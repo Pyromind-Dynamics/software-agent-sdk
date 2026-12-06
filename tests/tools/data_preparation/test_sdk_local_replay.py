@@ -6,22 +6,31 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 import httpx
 import pytest
 from PIL import Image
 from pyromind_sdk.client.studio import StudioClient
 
+from pyromind_common.platform import (
+    preparation as platform_preparation,
+    workflows as platform_workflows,
+)
 from pyromind_common.platform.preparation import (
     LocalDatasetExecutionError,
     LocalFiles,
     StagingDirectory,
     _prepare_local_dataset_runtime,
     _run_local_dataset_command,
+    prepare_pipeline,
     run_pipeline_locally,
     verify_pipeline_locally,
 )
-from pyromind_common.platform.recipe import read_prepared_dataset_recipe
+from pyromind_common.platform.recipe import (
+    VERIFIED_DATASET_SAMPLE,
+    read_prepared_dataset_recipe,
+)
 from pyromind_common.platform.scene_options import PipelineOptions
 from pyromind_runtime.application.sdk_execution_metadata import _verify_replay_command
 from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
@@ -38,6 +47,7 @@ from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
         (2, True, "messages", None, None),
         (6, True, "messages", None, "1-5 manifest rows"),
         (1, False, "vision", None, None),
+        (1, False, "vision_train_only", None, None),
         (1, False, "vision_missing_gt", None, "cannot read target"),
         (
             1,
@@ -76,6 +86,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     )
     # Map the two production mount spellings into this test's isolated filesystem.
     monkeypatch.setattr(StagingDirectory, "mounted", lambda path: staging)
+    monkeypatch.setattr(platform_preparation, "WORKSPACE_ROOT", str(mount))
     source = mount / "input.jsonl"
     vision = field.startswith("vision")
     optional_export = field.startswith("vision_optional_")
@@ -117,7 +128,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
                 f"(destination.parent / 'runtime_metadata.json').write_text("
                 f"{json.dumps(metadata)!r})\n"
             )
-    target = "    row['target'] = 'answer'\n" if field == "vision" else ""
+    target = (
+        "    row['target'] = 'answer'\n"
+        if field in {"vision", "vision_train_only"}
+        else ""
+    )
     if field == "vision_optional_missing":
         target = "    row['target'] = row['optional_info']\n"
     elif field == "vision_optional_null":
@@ -142,7 +157,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         + export_fields
         + "    rows.append(json.dumps(row) + '\\n')\n"
         "(output / 'train_messages.jsonl').write_text(rows[0])\n"
-        "(output / 'val_messages.jsonl').write_text(''.join(rows[1:]))\n"
+        + (
+            "(output / 'val_messages.jsonl').write_text(''.join(rows[1:]))\n"
+            if field != "vision_train_only"
+            else ""
+        )
     )
     real_process = subprocess.Popen
 
@@ -180,6 +199,17 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         replay_of_task_id=original_task,
     )
 
+    train_fields = (
+        {
+            "image_field": "media",
+            "user_prompt_field": "question",
+            "assistant_response_field": "target",
+            "system_prompt_field": "instructions",
+        }
+        if vision
+        else {"messages_field": field}
+    )
+
     def execute(replay: bool = bool(original_task)):
         run = verify_pipeline_locally if replay else run_pipeline_locally
         return run(
@@ -189,16 +219,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             runtime_dir=processing_scripts / "preparation",
             run_id=sdk_run_id,
             train_uses_validation=uses_validation,
-            train_fields=(
-                {
-                    "image_field": "media",
-                    "user_prompt_field": "question",
-                    "assistant_response_field": "target",
-                    "system_prompt_field": "instructions",
-                }
-                if vision
-                else {"messages_field": field}
-            ),
+            train_fields=train_fields,
         )
 
     marker = staging.local / "local-replay.json"
@@ -221,6 +242,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             assert exc.value.exit_code == 1
             assert (staging.local / "train_messages.jsonl").is_file()
         assert not marker.exists()
+        assert not (staging.local / VERIFIED_DATASET_SAMPLE).exists()
         if error.endswith("rows"):
             assert not (staging.local / "processed.jsonl").exists()
         return
@@ -252,6 +274,45 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         assert isinstance(outcome, dict)
         assert not marker.exists()
         assert Path(outcome["output_dir"]) == staging.local
+        if field == "messages":
+            monkeypatch.setattr(platform_workflows, "WORKSPACE_ROOT", str(mount))
+
+            def full_graph(fields, *, mounted=True):
+                full_id = uuid4()
+                return prepare_pipeline(
+                    options.model_copy(update={"input_path": "/workspace/full.jsonl"}),
+                    files=LocalFiles(root),
+                    staging=StagingDirectory(
+                        (root if mounted else root / "detached") / str(full_id),
+                        f"/workspace/conversation/{full_id}",
+                    ),
+                    runtime_dir=processing_scripts / "preparation",
+                    run_id=full_id,
+                    train_uses_validation=uses_validation,
+                    train_fields=fields,
+                )
+
+            workflow = full_graph(train_fields)
+            platform_workflows._check_dataset_sample(workflow, outcome["output_dir"])
+            with pytest.raises(ValueError, match="sample proof is missing"):
+                platform_workflows._check_dataset_sample(workflow, root)
+            changed = full_graph({"messages_field": "different_messages"})
+            with pytest.raises(ValueError, match="recipe differs"):
+                platform_workflows._check_dataset_sample(changed, outcome["output_dir"])
+            detached = full_graph(train_fields, mounted=False)
+            with pytest.raises(ValueError, match="missing or unreadable on Storage"):
+                platform_workflows._check_dataset_sample(
+                    detached, outcome["output_dir"]
+                )
+            command = workflow["nodes"][0]["data"]["config"]["command"]
+            receipt = read_prepared_dataset_recipe(command)
+            assert receipt is not None
+            asset = mount / receipt.assets[0].path.removeprefix("/workspace/")
+            asset.write_text("changed after staging")
+            with pytest.raises(ValueError, match="changed on Storage"):
+                platform_workflows._check_dataset_sample(
+                    workflow, outcome["output_dir"]
+                )
         assert Path(outcome["train_path"]).is_file()
         if uses_validation:
             assert (
@@ -275,6 +336,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         assert config["param"].startswith("{{pyromind.dataset-key:")
         assert "Replay requires 1-5 manifest rows" not in config["command"]
     assert "/target-workspace" in config["command"]
+    assert ("--train-only" in config["command"]) is not uses_validation
+    if field == "vision_train_only":
+        assert not (staging.local / "val_messages.jsonl").exists()
+        receipt = json.loads((staging.local / "verification.json").read_text())
+        assert receipt["val_rows"] == 0 and receipt["val_sha256"] is None
     recipe = read_prepared_dataset_recipe(config["command"])
     assert recipe is not None and result["recipe"] == recipe.model_dump(mode="json")
     assert recipe.replay_of_task_id == original_task

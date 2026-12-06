@@ -1,0 +1,142 @@
+// Each report uses a bundled layout. All trajectory values are read as JSON.
+(() => {
+  const config = JSON.parse(document.querySelector("#config").textContent);
+  const records = config.placeholder ? [] : window.__PYROMIND_EVALUATION__?.atifs ?? JSON.parse(document.querySelector("#records").textContent);
+  const reports = records.filter(record => Array.isArray(record?.atif?.steps));
+  const pending = new Map();
+  const urls = new Set();
+  const assetCache = new Map();
+  let nextAssetRequest = 0;
+  const storagePath = path => path.startsWith("/workspace/");
+  const allowed = path => {
+    const relative = storagePath(path) ? path.slice("/workspace/".length) : path;
+    return relative && !/[:\\]/.test(relative) &&
+      !relative.split("/").some(part => part === "" || part === ".." || part === ".");
+  };
+  const hostedPath = (asset, recordPath) => {
+    if (storagePath(asset) || !recordPath || !allowed(recordPath)) return asset;
+    const lastSlash = recordPath.lastIndexOf("/");
+    return lastSlash < 0 ? asset : recordPath.slice(0, lastSlash + 1) + asset;
+  };
+  if (!window.pyromindAsset) {
+    window.pyromindAsset = path => {
+      if (!allowed(path)) return Promise.reject(new Error("Invalid asset path"));
+      if (!config.hosted) {
+        const local = storagePath(path) ? config.storageAssets[path] : path;
+        if (!local) return Promise.reject(new Error("Asset unavailable"));
+        return Promise.resolve(local.split("/").map(encodeURIComponent).join("/"));
+      }
+      const id = `eval-asset-${++nextAssetRequest}`;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { pending.delete(id); reject(new Error("Asset timed out")); }, 30000);
+        pending.set(id, {resolve, reject, timer});
+        parent.postMessage({type: "pyromind-asset-request", id, path}, "*");
+      });
+    };
+    window.addEventListener("message", event => {
+      const data = event.data;
+      if (event.source !== parent || data?.type !== "pyromind-asset-response") return;
+      const waiter = pending.get(data.id);
+      if (!waiter) return;
+      clearTimeout(waiter.timer);
+      pending.delete(data.id);
+      if (data.error || !data.buffer) return waiter.reject(new Error("Asset unavailable"));
+      const url = URL.createObjectURL(new Blob([data.buffer], {type: data.mime}));
+      urls.add(url);
+      waiter.resolve(url);
+    });
+  }
+  window.addEventListener("pagehide", () => urls.forEach(url => URL.revokeObjectURL(url)));
+  async function media(value, key, recordPath) {
+    if (typeof value === "string") {
+      if (!["image", "url", "src", "path", "image_url", "screenshot"].includes(key) ||
+          !/\.(png|jpe?g|gif|webp|bmp|mp4|webm)$/i.test(value) || !allowed(value)) return value;
+      const scoped = !config.hosted && config.storageAssets[`${recordPath}:${value}`];
+      const path = config.hosted ? hostedPath(value, recordPath) : scoped || value;
+      if (!assetCache.has(path)) {
+        assetCache.set(path, window.pyromindAsset(path).catch(() => ""));
+      }
+      return assetCache.get(path);
+    }
+    if (Array.isArray(value)) return Promise.all(value.map(item => media(item, key, recordPath)));
+    if (value && typeof value === "object") {
+      const fields = await Promise.all(Object.entries(value).map(async ([name, item]) => [name, await media(item, name, recordPath)]));
+      return Object.fromEntries(fields);
+    }
+    return value;
+  }
+  const view = document.querySelector("#view");
+  const summary = document.querySelector(".eval-summary");
+  const task = document.querySelector(".eval-task");
+  const metrics = document.querySelector(".eval-metrics");
+  const raw = document.querySelector(".eval-raw");
+  const select = document.querySelector("#eval-sample");
+
+  function showSummary(evaluation) {
+    const fields = evaluation && typeof evaluation === "object" ? evaluation : {};
+    task.hidden = typeof fields.task !== "string" || !fields.task.trim();
+    task.querySelector("span").textContent = task.hidden ? "" : fields.task;
+    raw.hidden = !Object.keys(fields).length;
+    raw.querySelector("pre").textContent = raw.hidden ? "" : JSON.stringify(fields, null, 2);
+
+    const label = typeof fields.score_label === "string" ? fields.score_label.trim() : "";
+    const scoreLabel = label.toLowerCase() === "json exact match" ? "JSON 完全匹配" : label || "评测得分";
+    const entries = [];
+    if (Number.isFinite(fields.score)) {
+      entries.push([scoreLabel, fields.score]);
+    }
+    const validJson = fields.valid_json ?? fields.json_valid;
+    if (typeof validJson === "boolean") {
+      entries.push(["JSON 格式", validJson ? "有效" : "无效", validJson ? "valid" : "invalid"]);
+    }
+    if (Number.isFinite(fields.n)) entries.push(["样本数", fields.n]);
+
+    metrics.replaceChildren();
+    for (const [label, value, state] of entries) {
+      const field = document.createElement("div");
+      const term = document.createElement("dt");
+      const detail = document.createElement("dd");
+      term.textContent = label;
+      detail.textContent = value;
+      if (state) detail.dataset.state = state;
+      field.append(term, detail);
+      metrics.append(field);
+    }
+    metrics.hidden = !entries.length;
+  }
+
+  let revision = 0;
+  async function draw() {
+    const current = ++revision;
+    delete view.dataset.renderedSample;
+    delete view.dataset.renderError;
+    const {atif: source, path: recordPath} = reports[select.selectedIndex];
+    showSummary(source?.extra?.eval);
+    try {
+      const input = config.layout === "pcb" ? window.TrajPcbPrediction.adaptEvaluation(source) : source;
+      const atif = await media(input, "", recordPath);
+      if (current !== revision) return;
+      const id = "example_" + config.layout.replaceAll("-", "_");
+      const prediction = input === source ? window.TrajPcbPrediction.prepare(atif) : null;
+      const episode = TrajAdapters[id](atif);
+      const assets = TrajShell.assetMap(episode);
+      TrajRegistry.getLayout(id).render(episode, view, {assets});
+      if (prediction) window.TrajPcbPrediction.render(view, prediction);
+      view.dataset.renderedSample = String(select.selectedIndex);
+    } catch (error) {
+      if (current === revision) {
+        view.dataset.renderError = "true";
+        view.textContent = String(error);
+      }
+    }
+  }
+  reports.forEach((record, index) => {
+    const name = record.name;
+    const title = !name || name === "trajectory.atif.json" ? `样本 ${index + 1}` : name;
+    select.add(new Option(title, index));
+  });
+  select.onchange = draw;
+  summary.hidden = !reports.length;
+  select.disabled = reports.length < 2;
+  if (reports.length) draw(); else view.textContent = "等待评测结果";
+})();

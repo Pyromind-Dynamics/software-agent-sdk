@@ -97,7 +97,9 @@ async def test_observations_use_the_stored_project_id(
         store.require_cluster(info, context.x_cluster)
         return context, info, store
 
-    call = AsyncMock()
+    call = AsyncMock(
+        return_value=SimpleNamespace(nodes=(), model_copy=lambda **_: None)
+    )
     monkeypatch.setattr(echomind_observations, "_load_project", load_project)
     monkeypatch.setattr(
         echomind_observations,
@@ -112,6 +114,7 @@ async def test_observations_use_the_stored_project_id(
 def test_echomind_manager_planning_and_development_capabilities_are_explicit():
     assert ECHOMIND_PRODUCT_PROFILE.profile_id == "echomind"
     assert set(ECHOMIND_PRODUCT_PROFILE.tool_allowlist or ()) == {
+        "run_checkpoint_eval",
         "read",
         "find",
         "grep",
@@ -126,6 +129,7 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
     }
     assert ECHOMIND_PRODUCT_PROFILE.skill_allowlist == (
         "model-evaluation-preparation",
+        "training-resource-config",
         "rubric-elicitation",
         "avi-baseline-evaluation",
         "inference-evaluation",

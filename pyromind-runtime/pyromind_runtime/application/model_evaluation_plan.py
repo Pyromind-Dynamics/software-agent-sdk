@@ -68,6 +68,96 @@ def model_evaluation_tasks(
     return result
 
 
+def checkpoint_eval_tasks(
+    project: ProjectView, policy: PreparationPolicy | None
+) -> dict[str, str]:
+    """Bind model evaluations directly fed by a single approved Train task."""
+    model_tasks = model_evaluation_tasks(project, policy)
+    train_stages = {
+        stage.id
+        for stage in project.plan.stages
+        if stage.kind == "train" and stage.enabled
+    }
+    trainers = {task.id for task in project.plan.tasks if task.stage_id in train_stages}
+    bindings = {}
+    for task in project.plan.tasks:
+        if task.id not in model_tasks:
+            continue
+        upstream = {
+            item.task_id
+            for item in task.inputs
+            if item.task_id in trainers and evaluation_role(item) == "model"
+        }
+        if len(upstream) == 1:
+            [training_task] = upstream
+            bindings[task.id] = training_task
+    return bindings
+
+
+def has_checkpoint_eval_stage(
+    project: ProjectView,
+    policy: PreparationPolicy | None,
+    training_task: str,
+    stage: str,
+) -> bool:
+    """Allow candidate tasks to share one Watch when they share dataset inputs."""
+    bindings = checkpoint_eval_tasks(project, policy)
+    datasets = {
+        frozenset(
+            (item.resource_id, item.task_id, item.output_name)
+            for item in task.inputs
+            if evaluation_role(item) == "dataset"
+        )
+        for task in project.plan.tasks
+        if task.stage_id == stage and bindings.get(task.id) == training_task
+    }
+    return len(datasets) == 1
+
+
+def checkpoint_eval_stage_id(
+    project: ProjectView,
+    policy: PreparationPolicy | None,
+    training_task: str,
+    node_id: str,
+) -> str | None:
+    if has_checkpoint_eval_stage(project, policy, training_task, node_id):
+        return node_id
+    bindings = checkpoint_eval_tasks(project, policy)
+    if bindings.get(node_id) != training_task:
+        return None
+    task = next(task for task in project.plan.tasks if task.id == node_id)
+    if has_checkpoint_eval_stage(project, policy, training_task, task.stage_id):
+        return task.stage_id
+    return None
+
+
+def checkpoint_comparison_task(
+    project: ProjectView,
+    bindings: dict[str, str],
+    stage_id: str,
+    training_task: str,
+) -> ExperimentTask | None:
+    stage_evals = {
+        task.id
+        for task in project.plan.tasks
+        if task.stage_id == stage_id and task.id in bindings
+    }
+    candidates = []
+    for task in project.plan.tasks:
+        if (
+            task.stage_id != stage_id
+            or task.kind != "analysis"
+            or task.report_output is None
+        ):
+            continue
+        inputs = {
+            item.task_id for item in task.inputs if item.task_id is not None
+        } & stage_evals
+        if inputs and all(bindings[task_id] == training_task for task_id in inputs):
+            candidates.append(task)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def inference_paths(pipeline: PipelineRun | None) -> tuple[str, str] | None:
     if pipeline is None:
         return None

@@ -10,9 +10,13 @@ test("SDK environment is resolved from the private host RPC without caller ident
     PYROMIND_CLUSTER: "cn-east-1#pre2",
     PYROMIND_BASE_URL: "https://pre2-api-portal.pyromind.ai/api/v1",
     PYROMIND_SDK_PYTHON: "/opt/sdk/bin/python",
+    SSL_CERT_FILE: "/etc/ssl/certs/actor-ca.pem",
+    REQUESTS_CA_BUNDLE: "/etc/ssl/certs/actor-ca.pem",
     LLM_BASE_URL: "https://model.example",
     LLM_AUTH_TOKEN: "model-access-key",
     LLM_MODEL: "session-model",
+    WANDB_API_KEY: "W".repeat(40),
+    PYROMIND_TRAIN_PROCESSOR_PYTHON: "/opt/processor/bin/python",
   };
   const peer = { request: async (method: string, params: unknown) => {
     calls.push([method, params]);
@@ -46,6 +50,7 @@ test("SDK context rejects extra, incomplete and credential-bearing endpoint data
     { ...valid, PYROMIND_SANDBOX_DEFAULT_IMAGE: " \t" },
     { ...valid, PYROMIND_SANDBOX_DEFAULT_IMAGE: 123 },
     { ...valid, PYROMIND_SANDBOX_DEFAULT_IMAGE: "image\0name" },
+    { ...valid, PYROMIND_TRAIN_PROCESSOR_PYTHON: "python" },
     { ...valid, PYROMIND_TASK_ASSOCIATIONS: "" },
     { ...valid, PYROMIND_TASK_ASSOCIATIONS: " \t" },
     { ...valid, PYROMIND_TASK_ASSOCIATIONS: [] },
@@ -54,8 +59,12 @@ test("SDK context rejects extra, incomplete and credential-bearing endpoint data
     { ...valid, PYROMIND_TASK_CONTEXTS: {} },
     { ...valid, PYROMIND_PROJECT_EXECUTIONS: [] },
     { ...valid, PYROMIND_PROJECT_EXECUTIONS: "[]\0" },
+    { ...valid, PYROMIND_EVAL_SUBAGENT_ONLY: "0" },
+    { ...valid, PYROMIND_EVAL_SUBAGENT_ONLY: true },
     { ...valid, PYROMIND_DEBUG_STATE_PATH: "" },
     { ...valid, PYROMIND_DEBUG_STATE_PATH: "public_data/budget.json" },
+    { ...valid, SSL_CERT_FILE: "ca.pem" },
+    { ...valid, REQUESTS_CA_BUNDLE: "relative/ca.pem" },
     { ...valid, LLM_AUTH_TOKEN: "" },
     { ...valid, LLM_AUTH_TOKEN: 123 },
     { ...valid, LLM_BASE_URL: "model\0url" },
@@ -63,7 +72,7 @@ test("SDK context rejects extra, incomplete and credential-bearing endpoint data
     const peer = { request: async () => value } as unknown as JsonlRpcPeer;
     await assert.rejects(platformSdkEnvironment(peer), (error: unknown) => {
       assert(error instanceof Error);
-      assert.match(error.message, /platform SDK/);
+      assert.match(error.message, /platform SDK|training processor/);
       assert(!error.message.includes(valid.PYROMIND_API_KEY));
       assert(!error.message.includes("raw-cookie-secret"));
       return true;
@@ -90,6 +99,7 @@ test("SDK context preserves host task routing and Project execution references",
       project_id: "project-1", task_id: "train", attempt: 2,
       out_ids: { workflow_run: "server-signed-project-context" },
     }]),
+    PYROMIND_EVAL_SUBAGENT_ONLY: "1",
     PYROMIND_DEBUG_STATE_PATH: "/workspace/conversations/current/pi/business-state.json",
   };
   const peer = { request: async () => environment } as unknown as JsonlRpcPeer;

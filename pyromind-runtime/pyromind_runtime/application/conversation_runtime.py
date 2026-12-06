@@ -18,10 +18,23 @@ from collections.abc import (
 )
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
+from pyromind_common.platform.checkpoint_graph import (
+    TRAIN_SUBMISSION_DIRECTORY,
+    CheckpointProducer,
+    checkpoint_producer,
+    train_submission_filename,
+)
+from pyromind_common.platform.credentials import WORB_API_KEY_ENV, supplied_worb_key
+from pyromind_common.platform.evaluation_jobs import (
+    CheckpointEvalWatch,
+    sample_ids_digest,
+)
+from pyromind_common.platform.recipe import dataset_submission_filename
+from pyromind_runtime.application.checkpoint_ready import contains_saved_checkpoints
 from pyromind_runtime.application.consolidation_repairs import (
     consolidation_repair_active,
 )
@@ -58,6 +71,9 @@ from pyromind_runtime.application.lineage_deliveries import (
 )
 from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
+    checkpoint_comparison_task,
+    checkpoint_eval_stage_id,
+    checkpoint_eval_tasks,
     inference_paths,
     model_evaluation_tasks,
     submission_paths,
@@ -78,12 +94,14 @@ from pyromind_runtime.application.plan_artifact_delivery import (
     validate_plan_report,
 )
 from pyromind_runtime.application.plan_execution import (
+    DATASET_STUDIO_REOPENED,
     INVALID_PLAN_STATUS,
     PLAN_PATH,
     UNSUBMITTED_TURN_PAUSED,
     accepts_pending_retry,
     completed_callback_task,
     completed_plan_write,
+    dataset_output_within,
     delivery_rows,
     has_plan_report,
     independent_plan_steps,
@@ -101,13 +119,18 @@ from pyromind_runtime.application.plan_execution import (
     resolve_plan_output_paths,
     restore_saved_data_status,
     resumable_plan_execution,
+    runtime_task_records,
     shared_plan_tasks,
     with_plan_report,
     with_platform_states,
 )
-from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.application.preparation import (
+    PreparationBaselineRequired,
+    Preparations,
+)
 from pyromind_runtime.application.preparation_baseline import (
     import_init_receipt,
+    import_sdk_baseline,
     matches_validated_init,
     read_init_receipt,
     receipt_score,
@@ -147,6 +170,8 @@ from pyromind_runtime.application.sdk_execution_metadata import (
     IndependentReplayNeedsStudio,
     bind_sdk_execution_metadata,
     get_evaluation_registration,
+    matching_dataset_recipe,
+    portable_sdk_workflow,
     sdk_inference_receipts,
     verified_plan_retries,
     verified_sdk_inference_paths,
@@ -280,6 +305,7 @@ from pyromind_runtime.domain.stage_analysis import (
 )
 from pyromind_runtime.domain.storage_paths import (
     normalize_workspace_path,
+    resolve_conversation_storage_path,
     to_storage_api_path,
 )
 from pyromind_runtime.domain.task_correlation import (
@@ -287,6 +313,7 @@ from pyromind_runtime.domain.task_correlation import (
     ProjectTaskReference,
     TaskCorrelation,
     TaskOrigin,
+    parse_task_correlation,
 )
 from pyromind_runtime.domain.training_evaluation import CheckpointArtifact
 from pyromind_runtime.domain.user_input import (
@@ -316,6 +343,7 @@ from pyromind_runtime.infrastructure.file_product_store import (
     FileProductStore,
     ProductStoreError,
 )
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.development_lineage import DevelopmentLineage
 from pyromind_runtime.ports.experiment_index import ExperimentIndex
 from pyromind_runtime.ports.experiment_plans import (
@@ -374,6 +402,18 @@ _PREPARATION_REVIEW_INSTRUCTION = (
     "this turn, including when the saved plan is unchanged. If an essential "
     "decision is missing, use ask_user. Use the enabled preparation tools for "
     "prerequisites; wait for their results before submitting a plan."
+)
+_PREPARATION_INIT_INSTRUCTION = (
+    "Continue the current training request at its missing Prepare Init prerequisite. "
+    "As Main Agent, build and validate the baseline workflow and submit it as a "
+    "Studio task using the inference-evaluation skill. Check for an existing "
+    "receipt in this conversation and resume it when present. Use the user's "
+    "requested model and evaluation data. When references and scoring rules "
+    "are available, run the scored Init. Use prediction-only Init when scoring "
+    "requires calibration. Write the training_plan receipt to "
+    "/workspace/agent-runs/<conversation_id>/prepare-init.json in the SDK "
+    "submission command. After the verified baseline returns, "
+    "submit the plan for review and keep training pending user approval."
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -482,6 +522,7 @@ class ConversationRuntime:
     ) -> None:
         self._project_flywheel = project_flywheel
         self._graph_repair_submitter = graph_repair_submitter
+        self.checkpoint_evaluations: CheckpointEvaluationStore | None = None
         self.conversation_root = Path(conversation_root)
         self.adapters = (
             dict(adapters)
@@ -1543,7 +1584,7 @@ class ConversationRuntime:
             self._preparation_owner, conversation_id, context
         )
         assert self._preparations is not None
-        state = await self._plan_io(self._preparations.store.get, owner)
+        state = await self._plan_io(self._preparations.refresh_draft, owner)
         policy = self._store(conversation_id).preparation_policy()
         assert policy is not None
         if policy.baseline_required_for and not state.project_id and context.x_cluster:
@@ -1599,13 +1640,24 @@ class ConversationRuntime:
             and store.verify_task_correlation(t.correlation)
         }
         graphs = validated_init_graphs(snapshot)
-        if not tasks and not (graphs and self._accepted_workflow_reader):
-            return state
-        receipt = await asyncio.to_thread(
-            read_init_receipt, owner.conversation_id, storage
+        receipt = (
+            await asyncio.to_thread(
+                read_init_receipt,
+                owner.conversation_id,
+                storage,
+                allow_workspace_receipt=any(
+                    turn.task_id.startswith("preparation-init:")
+                    for turn in (snapshot.task_runs or {}).values()
+                ),
+                snapshot=snapshot,
+            )
+            if tasks or (graphs and self._accepted_workflow_reader)
+            else None
         )
         if receipt is None:
-            return state
+            return await self._import_legacy_eval_baseline(
+                owner, state, context, storage
+            )
         try:
             updated = await asyncio.to_thread(
                 import_init_receipt,
@@ -1739,6 +1791,78 @@ class ConversationRuntime:
         self._notify_preparation(owner.conversation_id, "preparation.changed")
         return saved
 
+    async def _import_legacy_eval_baseline(
+        self,
+        owner: PlanOwner,
+        state: PreparationState,
+        context: RequestContext,
+        storage: EvaluationStorage,
+    ) -> PreparationState:
+        if self.checkpoint_evaluations is not None and state.baseline is None:
+            assert self._preparations is not None
+            identity = await self._plan_io(self._preparations.store.identity, owner)
+            cluster = self._project_cluster(context)
+            if identity and identity.cluster == cluster:
+                rows = await asyncio.to_thread(
+                    self.checkpoint_evaluations.attempts,
+                    owner.user_id,
+                    owner.conversation_id,
+                    identity.project_id,
+                    cluster,
+                )
+                for row in reversed(rows):
+                    baseline = await asyncio.to_thread(
+                        import_sdk_baseline, row, cluster, storage
+                    )
+                    if baseline is None:
+                        continue
+                    saved = await self._plan_io(
+                        self._preparations.store.save,
+                        owner,
+                        state.model_copy(update={"baseline": baseline}),
+                        state.revision,
+                    )
+                    self._notify_preparation(
+                        owner.conversation_id, "preparation.changed"
+                    )
+                    return saved
+                self._queue_sdk_baseline_failure(
+                    self._store(owner.conversation_id), state, rows
+                )
+        return state
+
+    def _queue_sdk_baseline_failure(
+        self, store: FileProductStore, state: PreparationState, rows: list[dict]
+    ) -> None:
+        latest = next(
+            (row for row in reversed(rows) if row["kind"] == "baseline"), None
+        )
+        if state.plan or not latest or latest["status"] != "failed":
+            return
+        if not latest["receipt"].get("run_id"):
+            return
+        snapshot = store.load_snapshot()
+        if snapshot.automatic_turns_suspended:
+            return
+        task_id = f"preparation-eval-failed:{latest['id']}"
+        if any(event.event_id == f"queued:{task_id}" for event in store.replay()):
+            return
+        run_id = str(latest["receipt"]["run_id"])
+        if not run_id.isascii() or not run_id.isdecimal():
+            return
+        self._queue_task(
+            store,
+            snapshot.conversation_id,
+            task_id,
+            "preparation_eval_failure",
+            f"Baseline Eval Run {run_id} failed and automatic retries have ended. "
+            "Inspect the existing run and explain the failure. If a new evaluation is "
+            "needed within the approved scope, use the Prepare Init Studio workflow. "
+            "Keep training pending user approval.",
+            origin_turn_id=latest_origin(snapshot),
+        )
+        self._schedule_notification_retry(snapshot.conversation_id)
+
     def _queue_verified_preparation(
         self, store: FileProductStore, state: PreparationState
     ) -> None:
@@ -1805,15 +1929,42 @@ class ConversationRuntime:
                 raise ValueError("Preparation changed; review the latest inputs")
             current = await self._import_init_receipt(owner, current, context)
             revision = current.revision
-        updated = await self._plan_io(
-            self._preparations.set_plan,
-            owner,
-            plan,
-            policy,
-            revision,
-        )
+        try:
+            updated = await self._plan_io(
+                self._preparations.set_plan, owner, plan, policy, revision
+            )
+        except PreparationBaselineRequired:
+            if not policy.allowed_roles:
+                state = await self._plan_io(self._preparations.store.get, owner)
+                if state.baseline is None and state.project_id is None:
+                    self._queue_preparation_init(self._store(conversation_id))
+            raise
         self._notify_preparation(conversation_id, "preparation.changed")
         return {"phase": updated.phase, "revision": updated.revision}
+
+    def _queue_preparation_init(self, store: FileProductStore) -> None:
+        snapshot = store.load_snapshot()
+        user_turn = next(
+            (
+                item
+                for item in reversed(snapshot.timeline)
+                if isinstance(item, TimelineMessage)
+                and item.role == "user"
+                and item.status == "completed"
+            ),
+            None,
+        )
+        if user_turn is None or snapshot.automatic_turns_suspended:
+            return
+        self._queue_task(
+            store,
+            snapshot.conversation_id,
+            f"preparation-init:{user_turn.item_id}",
+            "preparation_init",
+            _PREPARATION_INIT_INSTRUCTION,
+            origin_turn_id=user_turn.item_id,
+        )
+        self._schedule_notification_retry(snapshot.conversation_id)
 
     async def _create_project(
         self,
@@ -1843,6 +1994,14 @@ class ConversationRuntime:
                     "wait for queued requirements, preparation and pending questions "
                     "to finish"
                 )
+            if project is None:
+                draft = await self._plan_io(
+                    self._preparations.refresh_draft, owner, approving=True
+                )
+                if draft.revision != command.expected_preparation_revision:
+                    raise PlanConflictError(
+                        "preparation changed; refresh the current plan"
+                    )
             receipt, _ = store.claim_command(command)
             if receipt.status == "completed":
                 return receipt
@@ -2085,7 +2244,12 @@ class ConversationRuntime:
         for task in project.plan.tasks:
             run = self._plan_attempt(snapshot, project, task.id)
             attempt = (run.plan_attempt or 1) if run else 1
-            if command == self._continuation_id(project, task.id, attempt):
+            continuation = self._continuation_id(project, task.id, attempt)
+            if command in {
+                continuation,
+                continuation + ":checkpoint-watch-ready",
+                continuation + ":dataset-ready",
+            }:
                 return task.id
         return None
 
@@ -2120,6 +2284,35 @@ class ConversationRuntime:
             return
         active.project_user_turns[command.command_id] = self._continuation_id(
             project, run.task_id, reference.attempt
+        )
+
+    @staticmethod
+    def _dataset_studio_task(
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        run: ExperimentExecutionView,
+    ) -> ExternalTaskState | None:
+        reference = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id=run.task_id,
+            attempt=run.plan_attempt or 1,
+        )
+        return next(
+            (
+                item
+                for item in snapshot.external_tasks
+                if item.task_id == run.platform_task_id
+                and item.kind == "data_preparation"
+                and item.output_dir
+                and item.correlation
+                and item.correlation.type == "main"
+                and item.correlation.cluster == project.cluster
+                and item.correlation.execution == reference
+                and store.verify_task_correlation(item.correlation)
+            ),
+            None,
         )
 
     def _submission_prerequisites(
@@ -2173,6 +2366,26 @@ class ConversationRuntime:
                 continue
             if not inputs or stages.get(task.stage_id) not in {"dataset", "train"}:
                 continue
+            if task.requires_dataset_studio:
+                studio = (
+                    self._dataset_studio_task(store, snapshot, project, run)
+                    if run
+                    else None
+                )
+                if (
+                    run is None
+                    or studio is None
+                    or studio.status != "succeeded"
+                    or not studio.output_dir
+                    or any(
+                        not dataset_output_within(
+                            run.execution_outputs.get(name), studio.output_dir
+                        )
+                        for name in inputs
+                    )
+                ):
+                    blockers.append(task.id)
+                    continue
             needs_registered_model = (
                 stages.get(task.stage_id) == "train" and task.id in platform_producers
             )
@@ -2254,6 +2467,8 @@ class ConversationRuntime:
                 "requirement",
                 "preparation_review",
                 "preparation_evidence",
+                "preparation_eval_failure",
+                "preparation_init",
             }:
                 continue
             task_id = str(item["task_id"])
@@ -2309,6 +2524,21 @@ class ConversationRuntime:
                 if not job or task_id != f"preparation-evidence:{job.run_id}":
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
+            elif kind in {"preparation_eval_failure", "preparation_init"}:
+                owner = self._preparation_owner(
+                    snapshot.conversation_id, active.context
+                )
+                assert self._preparations is not None
+                state = await self._plan_io(self._preparations.store.get, owner)
+                if state.baseline or state.plan or state.project_id:
+                    self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
+                    continue
+                if kind == "preparation_init" and any(
+                    task.kind == "workflow_run"
+                    and task.status in {"pending", "running", "waiting"}
+                    for task in snapshot.external_tasks
+                ):
+                    return
             elif kind == "preparation_review":
                 view = await self.get_preparation(
                     snapshot.conversation_id, active.context
@@ -2362,6 +2592,26 @@ class ConversationRuntime:
                         )
                         continue
                     attempt = self._ensure_plan_attempt(store, project, plan_task)
+                    # An upstream callback has no Train submission environment.
+                    # Give an already queued checkpoint Train its own turn to
+                    # verify prerequisites before accepting an unsubmitted block.
+                    first_train_turn = (
+                        attempt is not None
+                        and attempt.state == "needs_input"
+                        and not attempt.blockers
+                        and self._uses_checkpoint_eval(store)
+                        and plan_task in checkpoint_eval_tasks(project, policy).values()
+                        and task_id
+                        == self._continuation_id(
+                            project, plan_task, attempt.plan_attempt or 1
+                        )
+                        and not self._submission_prerequisites(
+                            store,
+                            current,
+                            project,
+                            next(t for t in project.plan.tasks if t.id == plan_task),
+                        )
+                    )
                 if attempt is None:
                     return
                 # A running Main turn may have picked this step up after it was
@@ -2369,7 +2619,7 @@ class ConversationRuntime:
                 if (
                     attempt.platform_task_id
                     or attempt.platform_task_ids
-                    or attempt.state != "queued"
+                    or (attempt.state != "queued" and not first_train_turn)
                 ):
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
@@ -2514,6 +2764,8 @@ class ConversationRuntime:
         cluster = project.cluster if project and project.cluster else context.x_cluster
         snapshot = store.load_snapshot()
         local_only = consolidation_repair_active(snapshot)
+        preparing = policy is not None and project is None
+        eval_only = self._uses_checkpoint_eval(store) and not preparing
         submission_target = None
         turn = (snapshot.task_runs or {}).get(snapshot.active_run_id or "")
         turn_task_id = turn.task_id if turn else None
@@ -2578,10 +2830,55 @@ class ConversationRuntime:
                     )
                 ).to_out_id()
                 for kind in PLATFORM_TASK_KINDS
+                if not eval_only or kind != "evaluation"
+            }
+
+        resumed_runs: set[str] = set()
+        if (
+            project is not None
+            and submission_target is None
+            and turn is not None
+            and turn.task_id.startswith("requirement:chat:")
+            and turn.task_id in snapshot.task_origins
+        ):
+            events = await asyncio.to_thread(store.replay, turn.seq)
+            resumed_runs = {
+                run_id
+                for event in events
+                if event.seq <= snapshot.through_seq
+                and event.type == "experiment_execution.changed"
+                and isinstance(row := event.payload.get("execution"), dict)
+                and row.get("state") == "preparing"
+                and isinstance(run_id := row.get("run_id"), str)
             }
 
         executions: list[JsonObject] = []
+        resumed_datasets: list[JsonObject] = []
+        worb_key = None
         if project is not None:
+            if not local_only and (context.cookie or context.authorization):
+                for item in reversed(snapshot.timeline):
+                    if not isinstance(item, TimelineMessage) or item.role != "user":
+                        continue
+                    text = "\n".join(
+                        part.text for part in item.content if part.type == "text"
+                    )
+                    if worb_key := supplied_worb_key(text):
+                        break
+            model_eval = model_evaluation_tasks(project, policy) if eval_only else set()
+            checkpoint_tasks = (
+                checkpoint_eval_tasks(project, policy) if eval_only else {}
+            )
+            watched = (
+                await asyncio.to_thread(
+                    self.checkpoint_evaluations.watches,
+                    context.user_id,
+                    cluster or "",
+                    conversation=conversation_id,
+                )
+                if self.checkpoint_evaluations is not None and eval_only
+                else []
+            )
             stages = {stage.id: stage for stage in project.plan.stages}
             baseline = preparation_baseline_execution(project)
             pending = [
@@ -2629,6 +2926,7 @@ class ConversationRuntime:
                     not blocked_by
                     and not waiting_for
                     and not (current and current.preparation_run_id)
+                    and task.id not in model_eval
                 ):
                     contexts.update(out_ids(execution))
                 entry: JsonObject = {
@@ -2639,11 +2937,38 @@ class ConversationRuntime:
                     "platform_task_ids": identities,
                     "out_ids": contexts,
                 }
+                if stage.kind == "train" and worb_key:
+                    entry["wandb_configured"] = True
+                if task.requires_dataset_studio:
+                    entry["requires_dataset_studio"] = True
+                if task.id in checkpoint_tasks.values():
+                    entry["requires_checkpoint_watch"] = True
+                    run_id = f"{project.project_id}:{task.id}:{execution.attempt}"
+                    entry["checkpoint_directory"] = next(
+                        (
+                            row["directory"]
+                            for row in watched
+                            if row["project"] == project.project_id
+                            and row["training_run"] == run_id
+                        ),
+                        None,
+                    )
                 if blocked_by:
                     entry["blocked_by"] = list(blocked_by)
                 if waiting_for:
                     entry["waiting_for"] = list(waiting_for)
+                if (
+                    contexts
+                    and stage.kind == "dataset"
+                    and current
+                    and current.state == "preparing"
+                    and current.run_id in resumed_runs
+                    and not identities
+                ):
+                    resumed_datasets.append(entry)
                 executions.append(entry)
+        if len(resumed_datasets) == 1:
+            resumed_datasets[0]["is_current_turn"] = True
         associations = [
             {
                 "task_id": task.task_id,
@@ -2660,11 +2985,322 @@ class ConversationRuntime:
                 {"task_id": identity, "run_id": run.run_id, "output_dir": None}
                 for identity in task_ids
             )
-        return {
+        environment = {
             "PYROMIND_TASK_CONTEXTS": json.dumps(out_ids()),
             "PYROMIND_PROJECT_EXECUTIONS": json.dumps(executions),
             "PYROMIND_TASK_ASSOCIATIONS": json.dumps(associations),
+            **({"PYROMIND_EVAL_SUBAGENT_ONLY": "1"} if eval_only else {}),
         }
+        if (
+            worb_key is not None
+            and submission_target is not None
+            and any(
+                row["is_current_turn"]
+                and row["task_id"] == submission_target.task_id
+                and row.get("wandb_configured")
+                and row["out_ids"]
+                for row in executions
+            )
+        ):
+            environment[WORB_API_KEY_ENV] = worb_key
+        return environment
+
+    async def configure_checkpoint_watch(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        request: CheckpointEvalWatch,
+    ) -> str | None:
+        store = await self._authorized_store(conversation_id, context)
+        project = await self.get_project(conversation_id, context)
+        if project is None:
+            return None
+        if context.x_cluster != project.cluster:
+            raise PermissionError(
+                "Checkpoint evaluation belongs to the project cluster"
+            )
+        snapshot = store.load_snapshot()
+        run = self._plan_attempt(snapshot, project, request.training_node)
+        attempt = (run.plan_attempt or 1) if run else 1
+        stages = {
+            stage.id: stage.kind for stage in project.plan.stages if stage.enabled
+        }
+        train = next(
+            (task for task in project.plan.tasks if task.id == request.training_node),
+            None,
+        )
+        eval_stage = checkpoint_eval_stage_id(
+            project, store.preparation_policy(), request.training_node, request.node_id
+        )
+        if (
+            train is None
+            or stages.get(train.stage_id) != "train"
+            or request.training_run != f"{project.project_id}:{train.id}:{attempt}"
+            or eval_stage is None
+        ):
+            raise ValueError(
+                "Use the current approved Train task/attempt and a downstream "
+                "Eval stage with shared dataset inputs"
+            )
+        if (
+            run is None or not run.platform_task_id
+        ) and self._evaluation_storage_factory:
+            storage = self._evaluation_storage_factory(context)
+            if await asyncio.to_thread(
+                contains_saved_checkpoints, storage, request.directory
+            ):
+                raise ValueError(
+                    "Use a fresh Storage directory without old checkpoints"
+                )
+        return eval_stage
+
+    def _uses_checkpoint_eval(self, store: FileProductStore) -> bool:
+        return self.checkpoint_evaluations is not None and store.permits_tool(
+            "run_checkpoint_eval"
+        )
+
+    async def checkpoint_training_task(
+        self, conversation_id: str, context: RequestContext, watch: dict
+    ) -> tuple[str, str] | None:
+        store = await self._authorized_store(conversation_id, context)
+        project = await self.get_project(conversation_id, context)
+        if project is None or project.cluster != context.x_cluster:
+            return None
+        snapshot = store.load_snapshot()
+        run = self._plan_attempt(snapshot, project, watch["training_node"])
+        if run is None or run.run_id != watch["training_run"]:
+            return None
+        if not run.platform_task_id:
+            return await self._recover_checkpoint_training(
+                store, project, run, watch, context
+            )
+        status = next(
+            (
+                task.status
+                for task in snapshot.external_tasks
+                if task.task_id == run.platform_task_id
+            ),
+            None,
+        )
+        return (run.platform_task_id, status) if status else None
+
+    async def checkpoint_comparison_criteria(
+        self, conversation_id: str, context: RequestContext, watch: dict
+    ) -> JsonObject | None:
+        store = await self._authorized_store(conversation_id, context)
+        project = await self.get_project(conversation_id, context)
+        if (
+            project is None
+            or project.project_id != watch["project"]
+            or project.cluster != context.x_cluster
+        ):
+            return None
+        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
+        task = checkpoint_comparison_task(
+            project,
+            bindings,
+            watch["config"]["node_id"],
+            watch["training_node"],
+        )
+        if task is None:
+            return None
+        reference_ids = {item.task_id for item in task.inputs} & bindings.keys()
+        criteria: JsonObject = {
+            "selection": task.description,
+            "ranking_direction": "Use '-' for lower-is-better metrics.",
+            "completion_conditions": [
+                item.description for item in task.completion_conditions
+            ],
+            "evaluation_tasks": [
+                upstream.description
+                for upstream in project.plan.tasks
+                if upstream.id in reference_ids and upstream.description
+            ],
+        }
+        baseline = project.baseline
+        if (
+            baseline is not None
+            and baseline.status == "completed"
+            and baseline.cluster == context.x_cluster
+            and baseline.task_id
+            and baseline.predictions_sha256
+            and baseline.sample_ids
+        ):
+            criteria["baseline"] = {
+                "metrics_schema_version": 4,
+                "studio_task_id": baseline.task_id,
+                "model_path": baseline.request.model_path,
+                "metrics_path": f"{baseline.output_dir.rstrip('/')}/metrics.json",
+                "num_samples": len(baseline.sample_ids),
+                "sample_ids_sha256": sample_ids_digest(
+                    [{"id": item} for item in baseline.sample_ids]
+                ),
+            }
+        return criteria
+
+    async def _recover_checkpoint_training(
+        self,
+        store: FileProductStore,
+        project: ProjectView,
+        run: ExperimentExecutionView,
+        watch: dict,
+        context: RequestContext,
+    ) -> tuple[str, str] | None:
+        """Resolve an SDK receipt when the Studio callback has not arrived."""
+        active = self._active.get(project.conversation_id)
+        if (
+            active is None
+            or self._accepted_workflow_reader is None
+            or self._external_task_query is None
+        ):
+            return None
+        reference = ProjectTaskReference(
+            project_id=project.project_id,
+            task_id=run.task_id,
+            attempt=run.plan_attempt or 1,
+            plan_sequence=project.plan_sequence,
+        )
+        receipt_path = (
+            f"{TRAIN_SUBMISSION_DIRECTORY}/{train_submission_filename(run.run_id)}"
+        )
+        receipt = await active.adapter.read_workspace_text(
+            active.handle, receipt_path, context, max_bytes=8192
+        )
+        if receipt:
+            data = json.loads(receipt)
+            correlation = parse_task_correlation(data.get("out_id"))
+            task_id = str(data.get("task_id") or "")
+            if (
+                not task_id.isascii()
+                or not task_id.isdecimal()
+                or correlation is None
+                or not store.verify_task_correlation(correlation)
+                or correlation.execution != reference
+                or correlation.cluster != project.cluster
+                or correlation.task_kind != "workflow_run"
+                or data.get("checkpoint_directory") != watch["directory"]
+            ):
+                raise ValueError("Invalid checkpoint training submission receipt")
+            accepted = await self._accepted_workflow_reader(task_id, context)
+            if checkpoint_producer(accepted).directory != watch["directory"]:
+                raise ValueError(
+                    "Studio training receipt names a different checkpoint directory"
+                )
+            return await self._bind_checkpoint_training_receipt(
+                task_id, correlation, context
+            )
+        text = await active.adapter.read_workspace_text(
+            active.handle, PLAN_PATH, context, max_bytes=1024 * 1024
+        )
+        if not text:
+            return None
+        rows = read_plan_tasks(text, project)
+        row = next(
+            (
+                item
+                for item in rows
+                if item.get("id") == run.task_id
+                and item.get("plan_attempt", item.get("attempt", 1)) == run.plan_attempt
+            ),
+            None,
+        )
+        if row is None:
+            return None
+        task_id = str(row.get("platform_task_id") or "")
+        if not task_id.isascii() or not task_id.isdecimal():
+            return None
+        records = runtime_task_records(json.loads(text).get("runtime")) or {}
+        record = records.get(run.task_id, {})
+        path = record.get("workflow", {}).get("validated_workflow_path") or record.get(
+            "verified_dsl_used"
+        )
+        if not isinstance(path, str):
+            return None
+        graph_path = PurePosixPath(path)
+        if (
+            not graph_path.is_relative_to("public_data/workflow-validation")
+            or ".." in graph_path.parts
+        ):
+            return None
+        submitted = await active.adapter.read_workspace_text(
+            active.handle, str(graph_path), context, max_bytes=4 * 1024 * 1024
+        )
+        if not submitted:
+            return None
+        accepted = await self._accepted_workflow_reader(task_id, context)
+        if checkpoint_producer(accepted).directory != watch["directory"]:
+            return None
+        expected = portable_sdk_workflow(json.loads(submitted))
+        actual = portable_sdk_workflow(accepted)
+        if any(expected.get(key) != actual.get(key) for key in ("nodes", "edges")):
+            logger.warning(
+                "Checkpoint training receipt %s differs from its graph", task_id
+            )
+            return None
+        turn_id = self._continuation_id(project, run.task_id, run.plan_attempt or 1)
+        origins = (store.load_snapshot().task_runs or {}).items()
+        origin = max(
+            (
+                (turn.seq, origin_id)
+                for origin_id, turn in origins
+                if turn.task_id
+                in {
+                    turn_id,
+                    turn_id + ":checkpoint-watch-ready",
+                    turn_id + ":dataset-ready",
+                }
+            ),
+            default=None,
+        )
+        correlation = store.issue_task_correlation(
+            TaskCorrelation(
+                conversation_id=project.conversation_id,
+                task_kind="workflow_run",
+                cluster=project.cluster,
+                origin_run_id=origin[1] if origin else None,
+                execution=reference,
+            )
+        )
+        return await self._bind_checkpoint_training_receipt(
+            task_id, correlation, context
+        )
+
+    async def _bind_checkpoint_training_receipt(
+        self, task_id: str, correlation: TaskCorrelation, context: RequestContext
+    ) -> tuple[str, str]:
+        assert self._external_task_query is not None
+        detail = await self._external_task_query.query(task_id, context)
+        status = _normalize_external_status(str(detail.get("status") or ""))
+        await self.deliver_external_task_status(
+            correlation.conversation_id,
+            task_id=task_id,
+            status=status,
+            correlation=correlation,
+            trusted_platform=True,
+        )
+        return task_id, status
+
+    async def checkpoint_training_graph(
+        self, task_id: str, context: RequestContext
+    ) -> CheckpointProducer | None:
+        if self._accepted_workflow_reader is None:
+            return None
+        return checkpoint_producer(
+            await self._accepted_workflow_reader(task_id, context)
+        )
+
+    def checkpoint_evaluation_changed(
+        self, conversation_id: str, context: RequestContext | None
+    ) -> None:
+        self._notify_preparation(conversation_id, "project.changed")
+        if context is not None:
+            self._version_recovery_completed.discard(conversation_id)
+            self._schedule_read_recovery(
+                conversation_id,
+                self._store(conversation_id),
+                context,
+                recover_execution=False,
+            )
 
     async def _bind_sdk_project_task(
         self, store: FileProductStore, task_id: str, correlation: TaskCorrelation
@@ -2937,6 +3573,300 @@ class ConversationRuntime:
         self._record_execution(store, baseline)
         return store.load_snapshot()
 
+    async def _recover_dataset_submissions(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        rows: list,
+        context: RequestContext,
+    ) -> bool:
+        """Restore a missing Studio callback using an owned, validated Dataset graph."""
+        reader = self._accepted_workflow_reader
+        if (
+            reader is None
+            or self._preparations is None
+            or not project.cluster
+            or project.cluster != self._project_cluster(context)
+        ):
+            return False
+        dataset_stages = {
+            stage.id for stage in project.plan.stages if stage.kind == "dataset"
+        }
+        if not dataset_stages:
+            return False
+        candidates = [
+            row
+            for row in rows
+            if isinstance(row, dict) and row.get("stage_id") in dataset_stages
+        ]
+        # Signed receipts belong to approved attempts, even if the agent's ledger
+        # is missing, truncated, or still lists a previous attempt.
+        for task in project.plan.tasks:
+            if not task.requires_dataset_studio or task.stage_id not in dataset_stages:
+                continue
+            current = self._plan_attempt(snapshot, project, task.id)
+            if current is None:
+                continue
+            attempt = current.plan_attempt or 1
+            if not any(
+                row.get("id") == task.id
+                and row.get("plan_attempt", row.get("attempt", 1)) == attempt
+                for row in candidates
+            ):
+                candidates.append({"id": task.id, "attempt": attempt})
+        known = {task.task_id for task in snapshot.external_tasks}
+        active = self._active.get(project.conversation_id)
+        restored = False
+        for row in candidates:
+            task_id = str(row.get("platform_task_id") or "")
+            plan_task_id = row.get("id")
+            if not isinstance(plan_task_id, str):
+                continue
+            run = self._plan_attempt(snapshot, project, plan_task_id)
+            if (
+                run is None
+                or run.platform_task_id
+                or run.platform_task_ids
+                or row.get("plan_attempt", row.get("attempt", 1))
+                != (run.plan_attempt or 1)
+                or not (
+                    run.state in {"queued", "preparing"}
+                    or UNSUBMITTED_TURN_PAUSED in run.blockers
+                )
+            ):
+                continue
+            attempt = run.plan_attempt or 1
+            reference = ProjectTaskReference(
+                project_id=project.project_id,
+                task_id=run.task_id,
+                attempt=attempt,
+                plan_sequence=project.plan_sequence,
+            )
+            turns = {self._continuation_id(project, run.task_id, attempt)}
+            if attempt == 1:
+                preparation = await self._plan_io(
+                    self._preparations.store.get, store.plan_owner()
+                )
+                if (
+                    preparation.entry_task
+                    and preparation.entry_task.request_id == run.task_id
+                ):
+                    turns.add(f"project-start:{project.project_id}")
+            origins = {
+                run_id: turn.seq
+                for run_id, turn in (snapshot.task_runs or {}).items()
+                if turn.task_id in turns
+            }
+            if not origins:
+                continue
+            correlation = None
+            receipt_workflow_id = None
+            if active is not None:
+                path = (
+                    f"{TRAIN_SUBMISSION_DIRECTORY}/"
+                    f"{dataset_submission_filename(run.run_id)}"
+                )
+                try:
+                    text = await active.adapter.read_workspace_text(
+                        active.handle, path, context, max_bytes=8192
+                    )
+                    receipt = json.loads(text) if text else None
+                except (OSError, ProductRuntimeError, ValueError):
+                    receipt = None
+                if isinstance(receipt, dict):
+                    signed = parse_task_correlation(receipt.get("out_id"))
+                    if (
+                        signed
+                        and signed.conversation_id == project.conversation_id
+                        and signed.execution == reference
+                        and signed.cluster == project.cluster
+                        and signed.task_kind == "data_preparation"
+                        and signed.origin_run_id in origins
+                        and store.verify_task_correlation(signed)
+                        and isinstance(receipt.get("workflow_id"), str)
+                    ):
+                        received_task = str(receipt.get("task_id") or "")
+                        if task_id and task_id != received_task:
+                            continue
+                        task_id = received_task
+                        receipt_workflow_id = receipt["workflow_id"]
+                        correlation = signed
+            if run.state == "queued" and correlation is None:
+                continue
+            reopened = DATASET_STUDIO_REOPENED in run.blockers
+            if not task_id and reopened:
+                task_id = self._dataset_terminal_receipt(snapshot, origins, reference)
+            if (
+                not task_id.isascii()
+                or not task_id.isdecimal()
+                or task_id in known
+                or self.resolve_external_task_owner(task_id)
+                not in (None, project.conversation_id)
+            ):
+                continue
+            retry_callbacks = ()
+            if attempt > 1:
+                previous_attempt = ProjectTaskReference(
+                    project_id=project.project_id,
+                    task_id=run.task_id,
+                    attempt=attempt - 1,
+                    plan_sequence=project.plan_sequence,
+                )
+                retry_callbacks = tuple(
+                    f"callback:{task.task_id}:{task.status}:"
+                    for task in snapshot.external_tasks
+                    if task.kind == "data_preparation"
+                    and task.status in {"failed", "error", "terminated"}
+                    and task.correlation is not None
+                    and task.correlation.execution == previous_attempt
+                    and task.correlation.cluster == project.cluster
+                    and store.verify_task_correlation(task.correlation)
+                )
+            submission_origin = max(origins, key=origins.__getitem__)
+            prior_requirement = (
+                max(
+                    (
+                        (turn.seq, turn_id)
+                        for turn_id, turn in (snapshot.task_runs or {}).items()
+                        if turn.task_id.startswith("requirement:")
+                        and turn.seq < origins[submission_origin]
+                    ),
+                    default=(0, ""),
+                )[1]
+                if reopened
+                else ""
+            )
+            # The failure callback can validate a replacement before its own
+            # Project attempt is dispatched. Attach it to the submission turn.
+            evidence = {
+                item.details.get("workflow_id"): (
+                    item.run_id if item.run_id in origins else submission_origin
+                )
+                for item in snapshot.timeline
+                if isinstance(item, TimelineOperation)
+                and item.name == "validate_workflow_dsl"
+                and item.status == "completed"
+                and item.run_id is not None
+                and isinstance(item.details, dict)
+                and isinstance(item.details.get("workflow_id"), str)
+                and (
+                    item.run_id in origins
+                    or item.run_id == prior_requirement
+                    or item.run_id.startswith(retry_callbacks)
+                    or item.details.get("workflow_id") == receipt_workflow_id
+                )
+            }
+            if not evidence:
+                continue
+            try:
+                accepted = await reader(task_id, context)
+                workflow_id = accepted.get("id")
+                if (
+                    not isinstance(workflow_id, str)
+                    or workflow_id not in evidence
+                    or (
+                        receipt_workflow_id is not None
+                        and workflow_id != receipt_workflow_id
+                    )
+                ):
+                    continue
+                validated = validated_init_graphs(snapshot).get(workflow_id)
+                recipe = (
+                    matching_dataset_recipe(validated, accepted) if validated else None
+                )
+                if recipe is None or recipe.replay_of_task_id:
+                    continue
+                output_root = resolve_conversation_storage_path(
+                    project.conversation_id, "public_data"
+                )
+                output_directory = PurePosixPath(recipe.output_directory)
+                if not (
+                    output_directory.is_relative_to(output_root)
+                    or (
+                        (reopened or correlation is not None)
+                        and recipe.assets
+                        and all(
+                            PurePosixPath(asset.path).is_relative_to(output_root)
+                            for asset in recipe.assets
+                        )
+                    )
+                    or (
+                        correlation is not None
+                        and recipe.assets
+                        and all(
+                            PurePosixPath(asset.path).is_relative_to(
+                                output_directory / "recipe-assets"
+                            )
+                            for asset in recipe.assets
+                        )
+                    )
+                ):
+                    continue
+            except (EvaluationStorageUnavailableError, OSError, ValueError):
+                continue
+            correlation = correlation or store.issue_task_correlation(
+                TaskCorrelation(
+                    conversation_id=project.conversation_id,
+                    task_kind="data_preparation",
+                    cluster=project.cluster,
+                    origin_run_id=evidence[workflow_id],
+                    execution=reference,
+                )
+            )
+            self.register_external_task(
+                project.conversation_id,
+                {
+                    "task_id": task_id,
+                    "kind": "data_preparation",
+                    "status": "pending",
+                    "run_id": correlation.origin_run_id,
+                    "correlation": correlation.model_dump(
+                        mode="json", exclude_none=True
+                    ),
+                    "output_dir": recipe.output_directory,
+                },
+            )
+            await self._bind_sdk_project_task(store, task_id, correlation)
+            known.add(task_id)
+            restored = True
+        return restored
+
+    @staticmethod
+    def _dataset_terminal_receipt(
+        snapshot: ConversationSnapshot,
+        origins: dict[str, int],
+        reference: ProjectTaskReference,
+    ) -> str:
+        candidates = set()
+        for item in snapshot.timeline:
+            if (
+                not isinstance(item, TimelineOperation)
+                or item.run_id not in origins
+                or item.name != "terminal"
+                or item.status != "completed"
+            ):
+                continue
+            for part in item.output:
+                if part.type != "text":
+                    continue
+                for line in part.text.splitlines():
+                    if len(line) > 512 or not line.lstrip().startswith("{"):
+                        continue
+                    try:
+                        receipt = json.loads(line)
+                    except ValueError:
+                        continue
+                    if (
+                        isinstance(receipt, dict)
+                        and receipt.get("plan_task_id") == reference.task_id
+                        and receipt.get("attempt") == reference.attempt
+                        and receipt.get("status") in ("Pending", "Running", "Success")
+                        and isinstance(receipt.get("task_id"), (str, int))
+                    ):
+                        candidates.add(str(receipt["task_id"]))
+        return next(iter(candidates)) if len(candidates) == 1 else ""
+
     async def _capture_plan_progress(
         self,
         active: _ActiveConversation,
@@ -2988,6 +3918,10 @@ class ConversationRuntime:
                         EvaluationStorageMissingError,
                     ):
                         pass
+                if await self._recover_dataset_submissions(
+                    store, snapshot, project, rows, active.context
+                ):
+                    snapshot = store.load_snapshot()
                 if not text:
                     rows = recover_plan_delivery_rows(snapshot, project)
                 registered = snapshot.experiment_executions or ()
@@ -3014,8 +3948,25 @@ class ConversationRuntime:
                 retries = await asyncio.to_thread(
                     verified_plan_retries, store, snapshot, project
                 )
+                dataset_output_dirs = {
+                    bound.run_id: studio.output_dir
+                    for task in project.plan.tasks
+                    if task.requires_dataset_studio
+                    and (bound := self._plan_attempt(snapshot, project, task.id))
+                    and (
+                        studio := self._dataset_studio_task(
+                            store, snapshot, project, bound
+                        )
+                    )
+                    and studio.status == "succeeded"
+                    and studio.output_dir
+                }
                 rows = delivery_rows(
-                    project, rows, registered, verified_retries=retries
+                    project,
+                    rows,
+                    registered,
+                    verified_retries=retries,
+                    dataset_output_dirs=dataset_output_dirs,
                 )
                 if not text and not rows:
                     if self.versions and self._observation_storage_factory:
@@ -3064,6 +4015,11 @@ class ConversationRuntime:
                             )
                         }
                 required = model_evaluation_tasks(project, policy)
+                checkpoint_training = (
+                    set(checkpoint_eval_tasks(project, policy).values())
+                    if self._uses_checkpoint_eval(store)
+                    else set()
+                )
                 pipelines = (
                     await asyncio.to_thread(store.load_pipeline_runs)
                     if required
@@ -3094,12 +4050,90 @@ class ConversationRuntime:
                     if previous and previous.preparation_run_id:
                         continue
                     if (
+                        previous is not None
+                        and DATASET_STUDIO_REOPENED in previous.blockers
+                        and not previous.platform_task_id
+                        and not previous.platform_task_ids
+                        and run.state in {"queued", "preparing", "succeeded"}
+                    ):
+                        # The archived local report cannot close the reopened task.
+                        continue
+                    if (
+                        run.state == "queued"
+                        and (run.stage_snapshot or {}).get("kind") == "dataset"
+                        and previous is not None
+                        and previous.state == "succeeded"
+                        and not previous.platform_task_id
+                        and not previous.platform_task_ids
+                        and snapshot.status in {"idle", "finished"}
+                        and snapshot.active_run_id is None
+                    ):
+                        # An explicit pending ledger entry can reopen a legacy local
+                        # Dataset completion for its first formal Studio submission.
+                        reopened = pause_unsubmitted_plan_execution(
+                            run.model_copy(
+                                update={
+                                    "state": "preparing",
+                                    "blockers": (DATASET_STUDIO_REOPENED,),
+                                }
+                            ),
+                            snapshot,
+                        )
+                        if reopened.state == "needs_input":
+                            self._record_execution(store, reopened)
+                        continue
+                    if (
                         run.state == "queued"
                         and (run.plan_attempt or 1) > 1
                         and not previous
                     ):
                         prior = self._plan_attempt(snapshot, project, run.task_id)
-                        if prior and accepts_pending_retry(prior, run, external):
+                        replace_completed_dataset = (
+                            prior is not None
+                            and prior.state == "succeeded"
+                            and plan_tasks[run.task_id].requires_dataset_studio
+                            and self._dataset_studio_task(
+                                store, snapshot, project, prior
+                            )
+                            is not None
+                            and any(
+                                stage.kind == "train"
+                                and stage.id == consumer.stage_id
+                                and any(
+                                    i.task_id == run.task_id for i in consumer.inputs
+                                )
+                                and (
+                                    submitted := max(
+                                        (
+                                            attempt
+                                            for attempt in registered
+                                            if attempt.project_id == project.project_id
+                                            and attempt.plan_sequence
+                                            == project.plan_sequence
+                                            and attempt.role_id == "main"
+                                            and attempt.task_id == consumer.id
+                                            and attempt.platform_task_id
+                                        ),
+                                        key=lambda attempt: attempt.plan_attempt or 1,
+                                        default=None,
+                                    )
+                                )
+                                is not None
+                                and submitted.platform_task_id is not None
+                                and external.get(submitted.platform_task_id) == "failed"
+                                for stage in project.plan.stages
+                                for consumer in project.plan.tasks
+                            )
+                        )
+                        if prior and accepts_pending_retry(
+                            prior,
+                            run,
+                            external,
+                            replace_completed_dataset=replace_completed_dataset,
+                            replace_incomplete_checkpoint_training=(
+                                run.task_id in checkpoint_training
+                            ),
+                        ):
                             self._record_execution(store, run)
                         # A pending retry has no submitted outputs of its own.
                         continue
@@ -3126,6 +4160,28 @@ class ConversationRuntime:
                                 "platform_task_ids": previous.platform_task_ids,
                             }
                         )
+                    if (
+                        task.requires_dataset_studio
+                        and run.state == "succeeded"
+                        and self._dataset_studio_task(store, snapshot, project, run)
+                        is None
+                    ):
+                        run = run.model_copy(
+                            update={
+                                "state": "preparing",
+                                "report_state": "not_started",
+                                "report_uri": None,
+                                "artifacts": (),
+                                "waiting_reason": (
+                                    "等待本次 Dataset Studio 作业。"
+                                    "请先运行同一流水线的小样校验，再提交正式作业。"
+                                ),
+                            }
+                        )
+                        if snapshot.status in {"idle", "finished"}:
+                            run = pause_unsubmitted_plan_execution(run, snapshot)
+                        self._record_execution(store, run)
+                        continue
                     if previous and (
                         previous.delivery_command_id or previous.delivery_outputs
                     ):
@@ -3260,6 +4316,12 @@ class ConversationRuntime:
                                     and isinstance(v, str)
                                     and v.startswith("/workspace/")
                                     and not is_superseded_output(v, failed_output_dirs)
+                                    and (
+                                        run.run_id not in dataset_output_dirs
+                                        or dataset_output_within(
+                                            v, dataset_output_dirs[run.run_id]
+                                        )
+                                    )
                                 }
                                 if confirmed:
                                     run = run.model_copy(
@@ -3351,11 +4413,41 @@ class ConversationRuntime:
                                     previous,
                                     platform_task_ids=source.platform_task_ids,
                                     failed_output_dirs=failed_output_dirs,
+                                    approved_constraints=project.plan.constraints,
                                     retry=retry_delivery_stage is not None
                                     and run.stage_id == retry_delivery_stage,
                                 )
-                    if run.state != "queued" or (
-                        previous and previous.waiting_reason == INVALID_PLAN_STATUS
+                    if (
+                        run.state == "queued"
+                        and previous is not None
+                        and previous.state == "needs_input"
+                        and previous.waiting_reason not in (None, INVALID_PLAN_STATUS)
+                        and not previous.blockers
+                        and snapshot.status in {"idle", "finished"}
+                        and snapshot.active_run_id is None
+                    ):
+                        # A cleared ledger blocker can resume the current attempt
+                        # through the ordinary Continue action.
+                        resumed = pause_unsubmitted_plan_execution(
+                            previous.model_copy(update={"state": "preparing"}),
+                            snapshot,
+                        )
+                        if resumed.state == "needs_input":
+                            run = resumed
+                    returned_to_pending = (
+                        run.state == "queued"
+                        and bool(text)
+                        and previous is not None
+                        and previous.state == "preparing"
+                        and not previous.platform_task_id
+                        and not previous.platform_task_ids
+                        and rows_by_task[run.task_id].get("business_status")
+                        == "pending"
+                    )
+                    if (
+                        run.state != "queued"
+                        or returned_to_pending
+                        or (previous and previous.waiting_reason == INVALID_PLAN_STATUS)
                     ):
                         if (
                             previous
@@ -3489,6 +4581,7 @@ class ConversationRuntime:
         retry: bool,
         platform_task_ids: tuple[str, ...] | None = None,
         failed_output_dirs: tuple[str, ...] = (),
+        approved_constraints: tuple[str, ...] = (),
     ) -> ExperimentExecutionView:
         if (
             not retry
@@ -3525,6 +4618,14 @@ class ConversationRuntime:
                 if output.kind != "report"
             )
             directories = platform_output_directories(run, snapshot.external_tasks)
+            if (
+                (run.stage_snapshot or {}).get("kind") == "train"
+                and run.waiting_reason
+                and not outputs_ready
+                and not directories
+            ):
+                # Preflight evidence does not let the report agent locate model outputs.
+                return run
             if not (
                 directories or row.get("verified_outputs") or row.get("evidence_paths")
             ):
@@ -3602,6 +4703,7 @@ class ConversationRuntime:
                     context,
                     job_id,
                     failed_output_dirs,
+                    approved_constraints=approved_constraints,
                 )
             )
             self._stage_analysis_workers[job_id] = worker
@@ -3626,6 +4728,8 @@ class ConversationRuntime:
         context: RequestContext,
         job_id: str,
         failed_output_dirs: tuple[str, ...] = (),
+        *,
+        approved_constraints: tuple[str, ...] = (),
     ) -> None:
         versions = self.versions
         factory = self._observation_storage_factory
@@ -3643,9 +4747,8 @@ class ConversationRuntime:
                         await asyncio.sleep(delay)
                     try:
                         storage = factory(context)
-                        directories = platform_output_directories(
-                            run, store.load_snapshot().external_tasks
-                        )
+                        external_tasks = store.load_snapshot().external_tasks
+                        directories = platform_output_directories(run, external_tasks)
                         report = None
                         if (
                             prepared_outputs is None
@@ -3696,7 +4799,12 @@ class ConversationRuntime:
                                         row,
                                         directories,
                                         on_tool,
+                                        platform_task_statuses={
+                                            platform_task.task_id: platform_task.status
+                                            for platform_task in external_tasks
+                                        },
                                         failed_output_dirs=failed_output_dirs,
+                                        approved_constraints=approved_constraints,
                                         is_current=lambda: (
                                             self._current_report_agent_attempt(
                                                 store.load_snapshot(), run
@@ -4149,7 +5257,21 @@ class ConversationRuntime:
         ):
             return
         scope = active.handle.session_id
+        managed_evals = (
+            checkpoint_eval_tasks(project, store.preparation_policy())
+            if self._uses_checkpoint_eval(store)
+            else {}
+        )
+        train_stages = {
+            stage.id for stage in project.plan.stages if stage.kind == "train"
+        }
+        studio_datasets = {
+            task.id for task in project.plan.tasks if task.requires_dataset_studio
+        }
+        dispatched = {turn.task_id for turn in (snapshot.task_runs or {}).values()}
         for task, inputs, analysis in independent_plan_steps(project, snapshot, rows):
+            if task.id in managed_evals:
+                continue
             if analysis is not None:
                 self._record_execution(
                     store,
@@ -4165,9 +5287,43 @@ class ConversationRuntime:
             run = self._plan_attempt(snapshot, project, task.id)
             attempt = (run.plan_attempt or 1) if run else 1
             command = self._continuation_id(project, task.id, attempt)
-            if any(
-                t.task_id == command for t in (snapshot.task_runs or {}).values()
-            ) or any(
+            uses_studio_dataset = any(
+                item.task_id in studio_datasets for item in task.inputs
+            )
+            if uses_studio_dataset and self._submission_prerequisites(
+                store, snapshot, project, task
+            ):
+                continue
+            if command in dispatched:
+                if (
+                    run is None
+                    or run.state != "queued"
+                    or run.platform_task_id
+                    or run.platform_task_ids
+                    or snapshot.status not in {"idle", "finished"}
+                ):
+                    continue
+                if task.stage_id in train_stages and uses_studio_dataset:
+                    # The original continuation may have ended before the repaired
+                    # Dataset became available. Dispatch once with the new input.
+                    command += ":dataset-ready"
+                elif (
+                    self.checkpoint_evaluations is not None
+                    and task.id in managed_evals.values()
+                    and any(
+                        watch["training_run"] == run.run_id
+                        and watch["config"].get("managed")
+                        for watch in self.checkpoint_evaluations.watches(
+                            active.context.user_id,
+                            project.cluster or "",
+                            conversation=scope,
+                        )
+                    )
+                ):
+                    command += ":checkpoint-watch-ready"
+                else:
+                    continue
+            if command in dispatched or any(
                 q.get("task_id") == command for q in snapshot.experiment_queue or ()
             ):
                 continue
@@ -4276,6 +5432,10 @@ class ConversationRuntime:
         if next_step is None:
             return
         task, inputs = next_step
+        if self._uses_checkpoint_eval(store) and task.id in checkpoint_eval_tasks(
+            project, store.preparation_policy()
+        ):
+            return
         existing = self._plan_attempt(snapshot, project, task.id)
         if existing and (existing.platform_task_id or existing.state != "queued"):
             return
@@ -5022,6 +6182,50 @@ class ConversationRuntime:
                 self._stage_analysis_rechecks[conversation_id] = asyncio.create_task(
                     recover()
                 )
+        if (
+            self.checkpoint_evaluations
+            and snapshot.project
+            and snapshot.project.cluster
+        ):
+            rows = await asyncio.to_thread(
+                self.checkpoint_evaluations.attempts,
+                context.user_id,
+                conversation_id,
+                project_id,
+                snapshot.project.cluster,
+            )
+            if rows:
+                nodes = []
+                for node in overview.nodes:
+                    attempts = []
+                    for row in rows:
+                        if row["node"] != node.id:
+                            continue
+                        receipt = row["receipt"]
+                        attempts.append(
+                            {
+                                "id": row["id"],
+                                "kind": row["kind"],
+                                "step": row["step"],
+                                "attempt": row["attempt"],
+                                "status": row["status"],
+                                "model": row["checkpoint"],
+                                "dataset": row["config"].get("recipe"),
+                                "metrics": receipt.get("sample_metrics", []),
+                                "run_id": receipt.get("run_id"),
+                                "platform_url": receipt.get("platform_url"),
+                                "report_path": receipt.get("report_path")
+                                if row["status"] == "completed"
+                                else None,
+                                "error": receipt.get("error") or receipt.get("reason"),
+                            }
+                        )
+                    nodes.append(
+                        node.model_copy(update={"evaluation_attempts": tuple(attempts)})
+                        if attempts
+                        else node
+                    )
+                overview = overview.model_copy(update={"nodes": tuple(nodes)})
         return overview
 
     async def retry_project_artifact_delivery(
@@ -5903,6 +7107,98 @@ class ConversationRuntime:
                     "Review saved; iteration context refresh pending for %s", run_id
                 )
 
+    async def _register_checkpoint_comparisons(
+        self, store: FileProductStore, context: RequestContext
+    ) -> None:
+        ledger, versions = self.checkpoint_evaluations, self.versions
+        policy = store.preparation_policy()
+        if ledger is None or versions is None or not policy:
+            return
+        scope = store.conversation_dir.name
+        project = await self.get_project(scope, context)
+        if project is None or not project.cluster:
+            return
+        bindings = checkpoint_eval_tasks(project, policy)
+        if not bindings:
+            return
+        watches = await asyncio.to_thread(
+            ledger.watches, context.user_id, project.cluster, conversation=scope
+        )
+        for watch in watches:
+            if watch["project"] != project.project_id or not watch["config"].get(
+                "managed"
+            ):
+                continue
+            stage_id = watch["config"]["node_id"]
+            snapshot = await asyncio.to_thread(store.load_snapshot)
+            train = self._plan_attempt(snapshot, project, watch["training_node"])
+            if train is None or train.run_id != watch["training_run"]:
+                continue
+            task = checkpoint_comparison_task(
+                project, bindings, stage_id, train.task_id
+            )
+            if task is None:
+                continue
+            comparison = await asyncio.to_thread(ledger.summary, watch)
+            if not comparison or not isinstance(path := comparison.get("path"), str):
+                continue
+            run = self._plan_attempt(snapshot, project, task.id)
+            if run is None:
+                [run] = plan_executions(
+                    project,
+                    [
+                        {
+                            "id": task.id,
+                            "stage_id": stage_id,
+                            "attempt": 1,
+                            "business_status": "completed",
+                        }
+                    ],
+                )
+            evidence = comparison["attempt_ids"]
+            if ranking_order := comparison.get("ranking_order"):
+                evidence = [evidence, ranking_order, comparison["selected_step"]]
+            if criteria_hash := comparison.get("selection_criteria_sha256"):
+                evidence = [evidence, criteria_hash]
+            if baseline := comparison.get("baseline"):
+                evidence = [evidence, baseline]
+            evidence_key = fingerprint(evidence)
+            if run.report_state == "ready" and run.report_evidence_key == evidence_key:
+                continue
+            version_project = await asyncio.to_thread(versions.project, scope, context)
+            assert version_project is not None and task.report_output is not None
+            report = await asyncio.to_thread(
+                versions.save,
+                version_project,
+                f"checkpoint-comparison:{run.run_id}:{evidence_key}",
+                SaveVersion(
+                    kind="report",
+                    logical_key=task.report_output.name,
+                    source=SnapshotSource(storage_ref=path, filename="comparison.json"),
+                    output_role=task.report_output.name,
+                    summary={
+                        "plan_execution": [run.plan_sequence, run.run_id],
+                        "selected_step": comparison["selected_step"],
+                    },
+                ),
+                context,
+            )
+            outputs = {task.report_output.name: f"/workspace{path}"}
+            models = [output.name for output in task.outputs if output.kind == "model"]
+            if len(models) == 1 and isinstance(
+                model := comparison.get("selected_model"), str
+            ):
+                outputs[models[0]] = model
+            completed = run.model_copy(
+                update={
+                    "state": "succeeded",
+                    "waiting_reason": None,
+                    "report_evidence_key": evidence_key,
+                    "delivery_outputs": outputs,
+                }
+            )
+            self._record_execution(store, with_plan_report(completed, report))
+
     async def reconcile_versions(
         self,
         conversation_id: str,
@@ -6044,6 +7340,16 @@ class ConversationRuntime:
                 type(exc).__name__,
             )
         if context is not None:
+            try:
+                await self._register_checkpoint_comparisons(store, context)
+            except (EvaluationStorageUnavailableError, OSError, ValueError) as exc:
+                complete = False
+                logger.warning(
+                    "Checkpoint comparison registration pending: "
+                    "conversation=%s error=%s",
+                    conversation_id,
+                    type(exc).__name__,
+                )
             await self._reconcile_eval_deliveries(conversation_id, context)
             await self._publish_artifacts(conversation_id, context)
         return await self._archive_version_runs(conversation_id, context) and complete
@@ -6868,12 +8174,125 @@ class ConversationRuntime:
         retries = await asyncio.to_thread(
             verified_plan_retries, store, snapshot, project
         )
-        return with_platform_states(
+        snapshot = with_platform_states(
             snapshot,
             required,
             pipelines.values(),
             sdk_receipts=sdk_receipts,
             dataset_retries=retries,
+        )
+        return await self._project_checkpoint_states(snapshot, store)
+
+    async def _project_checkpoint_states(
+        self, snapshot: ConversationSnapshot, store: FileProductStore
+    ) -> ConversationSnapshot:
+        ledger, project = self.checkpoint_evaluations, snapshot.project
+        if (
+            ledger is None
+            or project is None
+            or not project.cluster
+            or not self._uses_checkpoint_eval(store)
+        ):
+            return snapshot
+        owner = store.plan_owner()
+        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
+        if not bindings:
+            return snapshot
+        watches = await asyncio.to_thread(
+            ledger.watches,
+            owner.user_id,
+            project.cluster,
+            conversation=project.conversation_id,
+        )
+        watches = {
+            (watch["training_run"], watch["config"]["node_id"]): watch
+            for watch in watches
+            if watch["project"] == project.project_id and watch["config"].get("managed")
+        }
+        if not watches:
+            return snapshot
+        attempts = await asyncio.to_thread(
+            ledger.attempts,
+            owner.user_id,
+            project.conversation_id,
+            project.project_id,
+            project.cluster,
+        )
+        runs = {run.run_id: run for run in snapshot.experiment_executions or ()}
+        for task in project.plan.tasks:
+            source = bindings.get(task.id)
+            training = self._plan_attempt(snapshot, project, source) if source else None
+            if training is None or not training.platform_task_id:
+                continue
+            watch = watches.get((training.run_id, task.stage_id))
+            if watch is None:
+                continue
+            run = self._plan_attempt(snapshot, project, task.id)
+            if run is not None and run.platform_task_id:
+                continue
+            if run is None:
+                [run] = plan_executions(
+                    project,
+                    [
+                        {
+                            "id": task.id,
+                            "stage_id": task.stage_id,
+                            "attempt": 1,
+                            "business_status": "pending",
+                        }
+                    ],
+                )
+            rows = [
+                row
+                for row in attempts
+                if row["training_run"] == training.run_id
+                and row["node"] == task.stage_id
+                and row["kind"] == "checkpoint"
+            ]
+            comparison = await asyncio.to_thread(ledger.summary, watch)
+            if comparison:
+                path = comparison.get("path")
+                failed_steps = comparison.get("failed_steps") or [
+                    row["step"]
+                    for row in comparison.get("reports", [])
+                    if row.get("status") == "failed"
+                ]
+                state = {
+                    "state": "failed"
+                    if not path
+                    else "waiting"
+                    if failed_steps
+                    else "succeeded",
+                    "report_state": "ready" if path else "not_started",
+                    "report_uri": f"/workspace{path}" if path else None,
+                    "metrics": {
+                        "checkpoint_comparison": {
+                            k: comparison[k]
+                            for k in (
+                                "selected_step",
+                                "selected_checkpoint",
+                                "selected_model",
+                            )
+                            if k in comparison
+                        }
+                    },
+                    "waiting_reason": (
+                        "部分 checkpoint 评测失败，待复核："
+                        + ", ".join(map(str, failed_steps))
+                        if failed_steps and path
+                        else comparison.get("error")
+                    ),
+                }
+            else:
+                state = {
+                    "state": "running"
+                    if any(row["status"] == "running" for row in rows)
+                    else "waiting",
+                    "waiting_reason": "等待各 checkpoint 的平台评测和汇总。",
+                }
+            runs[run.run_id] = run.model_copy(update=state)
+        return snapshot.model_copy(
+            update={"experiment_executions": tuple(runs.values())}
         )
 
     async def _resume_archived_project_task(
@@ -7077,8 +8496,23 @@ class ConversationRuntime:
                     await self._recover_saved_project_step(
                         store, snapshot, recovery_context
                     )
+                pending_checkpoint_evaluation = (
+                    recover_execution
+                    and active is None
+                    and not snapshot.automatic_turns_suspended
+                    and self.checkpoint_evaluations is not None
+                    and recovery_context.x_cluster
+                    and (recovery_context.cookie or recovery_context.authorization)
+                    and await asyncio.to_thread(
+                        self.checkpoint_evaluations.has_active_attempts,
+                        recovery_context.user_id,
+                        conversation_id,
+                        recovery_context.x_cluster,
+                    )
+                )
                 if recover_execution and (
-                    (active is None and self._has_interrupted_turn(snapshot))
+                    pending_checkpoint_evaluation
+                    or (active is None and self._has_interrupted_turn(snapshot))
                     or self._has_pending_external_work(snapshot, context)
                 ):
                     try:
@@ -7170,6 +8604,19 @@ class ConversationRuntime:
             and run.platform_task_id in succeeded_tasks
             for run in snapshot.experiment_executions or ()
         )
+        pending_blocker_recovery = any(
+            run.role_id == "main"
+            and run.state == "needs_input"
+            and run.waiting_reason not in (None, INVALID_PLAN_STATUS)
+            and not run.blockers
+            and not (
+                run.platform_task_id or run.platform_task_ids or run.preparation_run_id
+            )
+            for run in snapshot.experiment_executions or ()
+        )
+        needs_projection = (
+            deliveries or pending_train_outputs or pending_blocker_recovery
+        )
         turn = max(
             (snapshot.task_runs or {}).items(),
             key=lambda item: item[1].seq,
@@ -7185,13 +8632,11 @@ class ConversationRuntime:
                 is None
             ):
                 turn = None
-        if turn is None and not (deliveries or pending_train_outputs):
+        if turn is None and not needs_projection:
             return
         cid = snapshot.conversation_id
         sequence = (
-            snapshot.through_seq
-            if deliveries or pending_train_outputs
-            else (turn[1].seq if turn else 0)
+            snapshot.through_seq if needs_projection else (turn[1].seq if turn else 0)
         )
         checked = self._plan_recovery_checks.get(cid)
         if checked and checked[0] == sequence and checked[1] > time.monotonic():
@@ -10111,7 +11556,8 @@ class ConversationRuntime:
         if not lock_held and lock is not None and lock.locked():
             return False
         try:
-            snapshot = self._store(active.handle.session_id).load_snapshot()
+            store = self._store(active.handle.session_id)
+            snapshot = store.load_snapshot()
         except (OSError, ProductStoreError):
             return False
         if _has_active_subagents(snapshot):
@@ -10122,6 +11568,30 @@ class ConversationRuntime:
             return False
         if snapshot.status not in _EVICTABLE_STATUSES:
             return False
+        ledger = self.checkpoint_evaluations
+        if ledger is not None and self._uses_checkpoint_eval(store):
+            if ledger.has_active_attempts(
+                active.context.user_id,
+                active.handle.session_id,
+                active.context.x_cluster or "",
+            ):
+                return False
+            runs = {
+                run.run_id
+                for run in snapshot.experiment_executions or ()
+                if run.platform_task_id
+            }
+            if any(
+                watch["config"].get("managed")
+                and watch["training_run"] in runs
+                and ledger.summary(watch) is None
+                for watch in ledger.watches(
+                    active.context.user_id,
+                    active.context.x_cluster or "",
+                    conversation=active.handle.session_id,
+                )
+            ):
+                return False
         return not any(
             task.status in {"pending", "running"} for task in snapshot.external_tasks
         )

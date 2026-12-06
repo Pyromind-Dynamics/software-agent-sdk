@@ -30,6 +30,168 @@ from pyromind_common.platform.workflows import (
 )
 
 
+def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch):
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    client = MagicMock()
+    with pytest.raises(PermissionError, match="run_checkpoint_eval"):
+        submit_workflow(
+            client,
+            {
+                "name": "old-evaluation",
+                "nodes": [{"data": {"nodeType": "ModelEvalApiNode"}}],
+                "edges": [],
+            },
+            out_id="signed",
+        )
+    client.studio.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("directory", "error"),
+    [
+        (None, "Register the Eval checkpoint watch"),
+        ("/workspace/other", "differs from"),
+    ],
+)
+def test_managed_training_requires_a_matching_watch(monkeypatch, directory, error):
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "train",
+                    "attempt": 1,
+                    "out_ids": {"workflow_run": "signed"},
+                    "is_current_turn": True,
+                    "requires_checkpoint_watch": True,
+                    "checkpoint_directory": directory,
+                }
+            ]
+        ),
+    )
+    client = MagicMock()
+    with pytest.raises(ValueError, match=error):
+        submit_workflow(
+            client,
+            {
+                "name": "sft",
+                "nodes": [
+                    {
+                        "id": "train",
+                        "data": {
+                            "nodeType": "ModelTrainSFTNode",
+                            "config": {"output_path": "/workspace/train"},
+                        },
+                    }
+                ],
+                "edges": [],
+            },
+            out_id="signed",
+        )
+    client.studio.create.assert_not_called()
+
+
+def test_checkpoint_training_publishes_the_accepted_sdk_receipt(
+    monkeypatch, tmp_path, direct_sdk, studio_http
+):
+    monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "train",
+                    "attempt": 1,
+                    "out_ids": {"workflow_run": "signed"},
+                    "is_current_turn": True,
+                    "requires_checkpoint_watch": True,
+                    "checkpoint_directory": "/workspace/train",
+                }
+            ]
+        ),
+    )
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
+    )
+    config = {"save_steps": 9, "save_total_limit": 2}
+    submit_workflow(
+        direct_sdk,
+        {
+            "name": "sft",
+            "nodes": [
+                {
+                    "id": "params",
+                    "data": {"nodeType": "TrainingConfigBuilderNode", "config": config},
+                },
+                {
+                    "id": "train",
+                    "data": {
+                        "nodeType": "ModelTrainSFTNode",
+                        "config": {"output_path": "/workspace/train"},
+                    },
+                },
+            ],
+            "edges": [
+                {
+                    "source": "params",
+                    "target": "train",
+                    "targetHandle": "training_config",
+                }
+            ],
+        },
+        out_id="signed",
+    )
+
+    (receipt,) = tmp_path.glob("*.json")
+    assert json.loads(receipt.read_bytes()) == {
+        "task_id": "111",
+        "out_id": "signed",
+        "checkpoint_directory": "/workspace/train",
+    }
+    assert len(studio_http.requests) == 1
+    nodes = studio_http.requests[0][1]["workflow"]["nodes"]
+    submitted_config = nodes[0]["data"]["config"]
+    assert submitted_config == {"save_steps": 9, "save_total_limit": 0}
+    assert config["save_total_limit"] == 2
+
+
+def test_dataset_studio_saves_its_accepted_project_receipt(
+    monkeypatch, tmp_path, direct_sdk, studio_http
+):
+    monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "dataset",
+                    "attempt": 1,
+                    "out_ids": {"data_preparation": "signed"},
+                    "is_current_turn": True,
+                }
+            ]
+        ),
+    )
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "112", "name": "Dataset", "status": "Pending"}})
+    )
+    submit_workflow(
+        direct_sdk,
+        {"id": "validated-dataset", "name": "Dataset", "nodes": [], "edges": []},
+        out_id="signed",
+    )
+    (receipt,) = tmp_path.glob("dataset-*.json")
+    assert json.loads(receipt.read_bytes()) == {
+        "task_id": "112",
+        "out_id": "signed",
+        "workflow_id": "validated-dataset",
+    }
+    assert len(studio_http.requests) == 1
+
+
 @pytest.mark.parametrize("case", ["current", "project", "task", "attempt"])
 def test_project_task_out_id_requires_exact_current_identity(case, monkeypatch):
     entry = {
@@ -829,3 +991,69 @@ def test_sft_submission_checks_answer_field_in_both_inputs(
             submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
         )
         assert len(studio_http.requests) == 1
+
+
+def test_sft_messages_rejects_mixed_arrow_content_before_submission(
+    tmp_path, studio_http, direct_sdk, monkeypatch
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    messages = [
+        {"role": "user", "content": [{"type": "image", "image": "/workspace/a.jpg"}]},
+        {"role": "assistant", "content": "answer"},
+    ]
+    path = tmp_path / "train.jsonl"
+    path.write_text(json.dumps({"messages": messages}) + "\n")
+    graph = {
+        "name": "sft",
+        "nodes": [
+            {
+                "id": "data",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {"train_data_path": "/workspace/train.jsonl"},
+                },
+            },
+            {"id": "reader", "data": {"nodeType": "DatasetConfigBuilderMessageNode"}},
+            {"id": "train", "data": {"nodeType": "ModelTrainSFTNode"}},
+        ],
+        "edges": [
+            {"source": "data", "target": "train", "targetHandle": "dataset_config"},
+            {
+                "source": "reader",
+                "target": "data",
+                "targetHandle": "dataset_kind_config",
+            },
+        ],
+    }
+    with pytest.raises(
+        ValueError, match="messages.content cannot mix strings and lists"
+    ):
+        submit_workflow(direct_sdk, graph, out_id="signed-context")
+    assert studio_http.requests == []
+
+    messages[1]["content"] = [{"type": "text", "text": "answer"}]
+    flat_messages = [
+        {"role": "user", "content": [{"type": "text", "text": "<image>Inspect"}]},
+        messages[1],
+    ]
+    path.write_text(
+        json.dumps({"messages": flat_messages, "images": ["/workspace/a.jpg"]}) + "\n"
+    )
+    with pytest.raises(ValueError, match="requires inline image blocks"):
+        submit_workflow(direct_sdk, graph, out_id="signed-context")
+    assert studio_http.requests == []
+
+    unsupported = [
+        {"role": "user", "content": [{"type": "image", "value": "/workspace/a.jpg"}]},
+        messages[1],
+    ]
+    path.write_text(json.dumps({"messages": unsupported}) + "\n")
+    with pytest.raises(ValueError, match="populated image or image_url fields"):
+        submit_workflow(direct_sdk, graph, out_id="signed-context")
+    assert studio_http.requests == []
+
+    path.write_text(json.dumps({"messages": messages}) + "\n")
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
+    )
+    assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"

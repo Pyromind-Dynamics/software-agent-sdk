@@ -1,0 +1,37 @@
+/* Examples host chrome (tabs / ATIF picker / eval strip / stage). */
+.ex-shell { height: 100vh; display: flex; flex-direction: column; }
+.ex-switch { display: flex; gap: 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--card); }
+.ex-switch button.active { border-color: var(--accent); color: var(--text); }
+.ex-home {
+  flex: none;
+  margin-right: 4px;
+  color: var(--muted);
+  text-decoration: none;
+  font-size: 13px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+.ex-home:hover { color: var(--text); background: var(--bg-soft); }
+.ex-scene-label {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+  margin-right: 8px;
+}
+.ex-atif-picker {
+  margin-left: auto;
+  max-width: min(420px, 48vw);
+  background: var(--bg-soft, #12151c);
+  color: var(--text, #e8ecf4);
+  border: 1px solid var(--border, #2a3040);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+.ex-atif-picker:disabled { opacity: .55; }
+.ex-eval { display: flex; flex-wrap: wrap; gap: 6px 4px; align-items: center; padding: 6px 12px; border-bottom: 1px solid var(--border); background: var(--bg-soft); color: var(--muted); font-size: 12.5px; }
+.ex-eval-sep { margin: 0 6px; opacity: .5; }
+.ex-eval-task { color: var(--text); font-weight: 650; }
+.ex-eval-state { text-transform: uppercase; letter-spacing: .4px; font-size: 11px; }
+.ex-eval strong { color: var(--text); font-weight: 650; }
+.ex-stage { flex: 1; min-height: 0; overflow: auto; }

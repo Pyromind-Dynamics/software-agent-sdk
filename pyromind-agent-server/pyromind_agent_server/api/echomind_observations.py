@@ -15,6 +15,8 @@ from pyromind_agent_server.echomind_tracer_observations import (
     TracerObservationReader,
 )
 from pyromind_agent_server.echomind_training_observations import graph_training_binding
+from pyromind_agent_server.evaluation_storage import build_evaluation_storage
+from pyromind_common.tools.utils.platform_env import platform_eval_run_url
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
 from pyromind_runtime.domain.observations import (
     ObservationOverview,
@@ -57,7 +59,7 @@ async def tracer_status(project_id: str, request: Request) -> TracerObservation:
 async def overview(project_id: str, request: Request) -> ObservationOverview:
     context, info, _ = _load_project(request, project_id, require_cluster=True)
     try:
-        return await get_product_runtime(request).get_project_observations(
+        result = await get_product_runtime(request).get_project_observations(
             info.project.conversation_id, info.project.project_id, context
         )
     except PermissionError as exc:
@@ -66,6 +68,49 @@ async def overview(project_id: str, request: Request) -> ObservationOverview:
         raise HTTPException(404, "Project conversation is unavailable") from exc
     except ValueError as exc:
         raise HTTPException(409, "Project plan is unavailable") from exc
+    nodes = []
+    for node in result.nodes:
+        attempts = tuple(
+            {
+                **attempt,
+                "platform_url": platform_eval_run_url(
+                    attempt.get("run_id"), info.project.cluster
+                ),
+            }
+            for attempt in node.evaluation_attempts
+        )
+        nodes.append(node.model_copy(update={"evaluation_attempts": attempts}))
+    return result.model_copy(update={"nodes": tuple(nodes)})
+
+
+@router.get("/evaluations/{attempt_id}/report-url")
+async def evaluation_attempt_report_url(
+    project_id: str, attempt_id: UUID, request: Request, response: Response
+) -> dict[str, str]:
+    context, info, _ = _load_project(request, project_id, require_cluster=True)
+    runtime = get_product_runtime(request)
+    store = runtime.checkpoint_evaluations
+    if store:
+        rows = await asyncio.to_thread(
+            store.attempts,
+            context.user_id,
+            info.project.conversation_id,
+            project_id,
+            info.project.cluster,
+        )
+        for row in rows:
+            if (
+                row["id"] == attempt_id.hex
+                and row["status"] == "completed"
+                and row["receipt"].get("report_path")
+            ):
+                _no_store(response)
+                url = await asyncio.to_thread(
+                    build_evaluation_storage(context).preview_url,
+                    row["receipt"]["report_path"],
+                )
+                return {"url": url}
+    raise HTTPException(404, "Evaluation report is unavailable")
 
 
 class ArtifactDeliveryRetry(BaseModel):

@@ -79,3 +79,17 @@ def platform_portal_url(url: str, headers: Mapping[str, str]) -> str:
         return url
     prefix = f"{env}-" if env in {"pre", "pre2"} else ""
     return parsed._replace(netloc=f"{prefix}{domain}").geturl()
+
+
+def platform_eval_run_url(run_id: int | str | None, route: str | None) -> str | None:
+    key = str(run_id)
+    if not key.isascii() or not key.isdecimal():
+        return None
+    env, _ = platform_cluster_target(route)
+    if env in _PROD_APP_ENVS:
+        domain = "console.pyromind.ai"
+    elif env in {"pre", "pre2"}:
+        domain = f"{env}-console.pyromind.ai"
+    else:
+        return None
+    return f"https://{domain}/evaluation/runs/{key}"

@@ -42,6 +42,7 @@ INVALID_PLAN_STATUS = (
     "blocked、completed 或 failed。"
 )
 UNSUBMITTED_TURN_PAUSED = "unsubmitted_turn_paused"
+DATASET_STUDIO_REOPENED = "dataset_studio_reopened"
 UNSUBMITTED_TURN_PAUSED_REASON = (
     "本轮执行已停止，当前步骤尚未提交平台任务。可继续当前步骤，沿用本次执行。"
 )
@@ -58,7 +59,7 @@ def resumable_plan_execution(
     project: ProjectView, snapshot: ConversationSnapshot
 ) -> ExperimentExecutionView | None:
     if (
-        snapshot.status not in {"idle", "finished", "paused"}
+        snapshot.status not in {"idle", "finished", "paused", "error"}
         or snapshot.active_run_id
         or snapshot.pending_inputs
         or snapshot.pending_permissions
@@ -130,7 +131,7 @@ def pause_unsubmitted_plan_execution(
     return run.model_copy(
         update={
             "state": "needs_input",
-            "waiting_reason": UNSUBMITTED_TURN_PAUSED_REASON,
+            "waiting_reason": run.waiting_reason or UNSUBMITTED_TURN_PAUSED_REASON,
             "blockers": (*run.blockers, UNSUBMITTED_TURN_PAUSED),
         }
     )
@@ -292,14 +293,20 @@ def preparation_baseline_execution(
     ):
         return None
     identities = {baseline.task_id, baseline.run_id}
-    stages = {
+    init_stages = {
         stage.id: stage
         for stage in project.plan.stages
-        if stage.kind == "init"
-        and stage.enabled
-        and not stage.placeholder
-        and identities.intersection(project.plan.stage_executions.get(stage.id, ()))
+        if stage.kind == "init" and stage.enabled and not stage.placeholder
     }
+    stages = {
+        stage_id: stage
+        for stage_id, stage in init_stages.items()
+        if identities.intersection(project.plan.stage_executions.get(stage_id, ()))
+    }
+    if baseline.purpose == "training_plan" and not any(
+        project.plan.stage_executions.get(stage_id) for stage_id in init_stages
+    ):
+        stages = init_stages
     tasks = [
         t for t in project.plan.tasks if t.kind == "bench" and t.stage_id in stages
     ]
@@ -374,6 +381,7 @@ def delivery_rows(
     runs: tuple[ExperimentExecutionView, ...],
     *,
     verified_retries: Mapping[str, DatasetRetrySource] | None = None,
+    dataset_output_dirs: Mapping[str, str] | None = None,
 ) -> list:
     """Apply accepted delivery inputs for the current attempts to workspace rows."""
     tasks = {task.id: task for task in project.plan.tasks}
@@ -438,6 +446,14 @@ def delivery_rows(
                     "platform_task_id": retry.selected,
                 }
         if (
+            row.get("business_status") == "pending"
+            and (run.stage_snapshot or {}).get("kind") == "dataset"
+            and not _platform_task_ids(run)
+        ):
+            # Keep an explicit request for a first Studio submission visible even
+            # when an older local completion supplied verified files and a report.
+            continue
+        if (
             run.report_input_paths
             and run.report_state != "ready"
             and row.get("business_status") not in {"blocked", "failed"}
@@ -490,6 +506,24 @@ def delivery_rows(
                 "verified_outputs": run.delivery_outputs,
             }
         task = tasks.get(task_id)
+        studio_dir = (dataset_output_dirs or {}).get(run.run_id)
+        if studio_dir and isinstance(
+            verified := original.get("verified_outputs"), dict
+        ):
+            # Keep a corrected, Studio-scoped path over a previously registered copy.
+            corrected = {
+                name: path
+                for name, path in verified.items()
+                if dataset_output_within(path, studio_dir)
+            }
+            if corrected:
+                row = {
+                    **row,
+                    "verified_outputs": {
+                        **(row.get("verified_outputs") or {}),
+                        **corrected,
+                    },
+                }
         if retry and task:
             model_paths = {
                 "merged_model": retry.merged_model_path,
@@ -624,6 +658,13 @@ def platform_output_directories(
         for task in tasks
         if task.task_id in ids and task.status == "succeeded" and task.output_dir
     )
+
+
+def dataset_output_within(value: object, directory: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    path = PurePosixPath(value)
+    return ".." not in path.parts and path.is_relative_to(directory)
 
 
 def completed_plan_write(event: ProductEvent, snapshot: ConversationSnapshot) -> bool:
@@ -769,7 +810,7 @@ def shared_plan_tasks(text: bytes, project: ProjectView) -> list:
     if (
         "tasks" in document
         and "task_records" not in document
-        and isinstance(runtime.get("tasks"), dict)
+        and runtime_task_records(runtime) is not None
     ):
         # This ledger has both an approved definition and a runtime record.
         # A stale top-level tasks copy must not shadow either of them.
@@ -778,20 +819,36 @@ def shared_plan_tasks(text: bytes, project: ProjectView) -> list:
 
 
 def plan_evidence_instruction(project: ProjectView) -> str:
+    dataset_instruction = (
+        "For a task marked requires_dataset_studio, run the same pipeline on a "
+        "small sample with run_pipeline_locally before validating the formal DSL. "
+        'When its SDK row has is_current_turn=true and out_ids["data_preparation"], '
+        "and there is no existing submission or prerequisite blocker, submit it "
+        "during this turn with the successful sample and record the Studio ID. "
+        "Local conversion alone is preliminary evidence. A downstream blocked_by "
+        "does not block this Dataset submission. Wait for the submitted Studio "
+        "task to succeed before recording the Dataset as completed. "
+        if any(task.requires_dataset_studio for task in project.plan.tasks)
+        else ""
+    )
     return (
         f"Use the write/edit tool with the conversation-relative path {PLAN_PATH}. "
         "Never put the ledger in the shared /workspace/public_data directory. "
         f"Set runtime.project_id={project.project_id}, "
         f"runtime.conversation_id={project.conversation_id} and "
         f"runtime.plan_sequence={project.plan_sequence}. "
-        "Record each completed task by its approved ID in runtime.tasks, including "
+        "Use an object keyed by approved task ID for runtime.tasks. "
+        "Record each completed task in that object, including "
         "business_status, attempt, verified non-report outputs and raw evidence_paths. "
-        'Use verified_outputs={"train_messages":"/workspace/run/train.jsonl"}: '
-        "use the exact output names declared by the approved task; "
+        "Use the exact output names declared by the approved task in verified_outputs; "
         "every value must be a /workspace/ absolute path string, never an object. "
+        "Use the files from this attempt. For Dataset Studio, register the actual "
+        "files inside the succeeded Studio task's output directory. Train consumes "
+        "those files by output name. Avoid shared paths and extra published copies. "
         "Save row counts, hashes and other metadata in evidence files and list their "
         "paths in evidence_paths. "
         "Do this for local tasks as well as platform submissions. "
+        f"{dataset_instruction}"
         "For every stage, write only these business_status values: "
         f"{', '.join(_BUSINESS_STATES)}. "
         "Use pending before execution or when waiting for prerequisites. "
@@ -805,6 +862,10 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "Before requesting the next submission context, record completed execution "
         "and its verified outputs. Keep unsubmitted work pending when blocked_by is "
         "reported by the SDK, then end the turn so the Runtime can dispatch it. "
+        "Keep the terminal platform submission and plan updates in separate calls. "
+        "Record the verified submission's task ID with the file edit or write tool. "
+        "If the terminal refused a mixed command before execution, separate the two "
+        "operations and continue the authorized task in this turn. "
         "The corresponding report Subagent generates and analyzes every stage report. "
         "Report registration does not block tasks whose execution inputs are ready. "
         "Leave the report output to that Subagent and wait for the registered receipt "
@@ -816,6 +877,32 @@ def read_plan_tasks(text: str, project: ProjectView | None = None) -> list:
     return _plan_task_rows(json.loads(text), project)
 
 
+def runtime_task_records(runtime: object) -> dict | None:
+    if not isinstance(runtime, dict):
+        return None
+    rows = runtime.get("tasks")
+    if isinstance(rows, dict):
+        return rows
+    if not isinstance(rows, list):
+        return None
+    records = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("Each runtime task must be an object with an approved ID")
+        ids = {
+            value
+            for field in ("task_id", "id", "plan_task_id")
+            if isinstance(value := row.get(field), str) and value
+        }
+        if len(ids) != 1:
+            raise ValueError("Each runtime task must have one unambiguous task ID")
+        task_id = ids.pop()
+        if task_id in records:
+            raise ValueError(f"Duplicate runtime task {task_id}")
+        records[task_id] = row
+    return records
+
+
 def validate_plan_write(text: str) -> None:
     """Validate new ledger writes without narrowing the historical reader."""
     try:
@@ -825,9 +912,10 @@ def validate_plan_write(text: str) -> None:
     if not isinstance(document, dict):
         raise ValueError("workflowPLAN.json must contain a JSON object")
     collections = [
-        document.get(key) for key in ("tasks", "task_states", "task_records")
+        *(document.get(key) for key in ("tasks", "task_states", "task_records")),
+        runtime_task_records(document.get("runtime")),
     ]
-    for key in ("plan", "project_plan", "runtime"):
+    for key in ("plan", "project_plan"):
         group = document.get(key)
         if isinstance(group, dict):
             collections.append(group.get("tasks"))
@@ -891,33 +979,38 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
                 for task in project.plan.tasks
                 if isinstance(record := records.get(task.id), dict)
             ]
-    runtime = plan.get("runtime")
-    records = runtime.get("tasks") if isinstance(runtime, dict) else None
+    records = runtime_task_records(plan.get("runtime"))
     if definition is None and project and plan.get("project_id") == project.project_id:
         definition = {}
     if not isinstance(definition, dict):
         raise ValueError("workflow plan requires a tasks array")
-    if isinstance(definition.get("tasks"), list):
-        tasks = definition["tasks"]
-    elif (
-        project is not None and "tasks" not in definition and isinstance(records, dict)
-    ):
+    defined_tasks = definition.get("tasks")
+    task_map = records if "tasks" not in definition else defined_tasks
+    if isinstance(defined_tasks, list):
+        tasks = defined_tasks
+    elif project is not None and isinstance(task_map, dict):
         if plan.get("project_id", project.project_id) != project.project_id:
             raise ValueError("workflow plan does not match the approved project ID")
         if definition.get("goal", project.plan.goal) != project.plan.goal:
             raise ValueError("workflow plan does not match the approved project goal")
         tasks = [
-            task.model_dump(include={"id", "stage_id", "outputs"}, mode="json")
+            {
+                **{key: record[key] for key in _RUNTIME_TASK_FIELDS if key in record},
+                **task.model_dump(include={"id", "stage_id", "outputs"}, mode="json"),
+            }
             for task in project.plan.tasks
-            if isinstance(record := records.get(task.id), dict)
+            if isinstance(record := task_map.get(task.id), dict)
             and record.get("id", task.id) == task.id
+            and record.get("task_id", task.id) == task.id
             and record.get("plan_task_id", task.id) == task.id
             and record.get("stage_id", task.stage_id) == task.stage_id
         ]
+        records = {}
     else:
         raise ValueError("workflow plan requires a tasks array")
     if not isinstance(records, dict):
         records = plan.get("task_states", plan.get("task_records", {}))
+    approved_tasks = {task.id: task for task in project.plan.tasks} if project else {}
     merged = []
     for task in tasks:
         if not isinstance(task, dict):
@@ -938,6 +1031,16 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
                 **{key: record[key] for key in _RUNTIME_TASK_FIELDS if key in record},
                 **task,
             }
+        approved = approved_tasks.get(task_id) if isinstance(task_id, str) else None
+        if approved is not None and "stage_id" not in task:
+            if isinstance(record, dict) and (
+                record.get("id", task_id) != task_id
+                or record.get("task_id", task_id) != task_id
+                or record.get("plan_task_id", task_id) != task_id
+                or record.get("stage_id", approved.stage_id) != approved.stage_id
+            ):
+                continue
+            task = {**task, "stage_id": approved.stage_id}
         outputs = task.get("verified_outputs")
         if isinstance(outputs, list):
             declared = task.get("outputs")
@@ -1068,6 +1171,9 @@ def accepts_pending_retry(
     previous: ExperimentExecutionView,
     candidate: ExperimentExecutionView,
     statuses: dict[str, str],
+    *,
+    replace_completed_dataset: bool = False,
+    replace_incomplete_checkpoint_training: bool = False,
 ) -> bool:
     if candidate.plan_attempt != (previous.plan_attempt or 1) + 1:
         return False
@@ -1076,6 +1182,22 @@ def accepts_pending_retry(
         return previous.state in {"failed", "cancelled"}
     failed = {"failed", "stopped", "terminated", "cancelled"}
     outcomes = {statuses.get(job) for job in jobs}
+    if (
+        replace_completed_dataset
+        and (previous.stage_snapshot or {}).get("kind") == "dataset"
+        and previous.state == "succeeded"
+        and outcomes == {"succeeded"}
+    ):
+        return True
+    if (
+        replace_incomplete_checkpoint_training
+        and (previous.stage_snapshot or {}).get("kind") == "train"
+        and previous.state == "failed"
+        and not previous.registered_report_ids
+        and outcomes == {"succeeded"}
+    ):
+        # The Studio job ran, but the required model artifacts were not delivered.
+        return True
     return outcomes <= failed | {"succeeded"} and bool(outcomes & failed)
 
 
@@ -1233,9 +1355,12 @@ def independent_plan_steps(
                     and not has_plan_report(producer, report.name)
                 ):
                     break
-                path = verified_input_path(
-                    item, {**producer.execution_outputs, **producer.delivery_outputs}
-                )
+                outputs = {**producer.execution_outputs, **producer.delivery_outputs}
+                if declaration.requires_dataset_studio and (
+                    report is None or report.name != item.output_name
+                ):
+                    outputs = producer.execution_outputs
+                path = verified_input_path(item, outputs)
             if not path:
                 break
             try:

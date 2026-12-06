@@ -27,7 +27,8 @@
       "tasks": [
         {
           "id": "clean_label",
-          "description": "生成可核验的数据版本与统计。"
+          "description": "用 run_pipeline_locally 校验同一流水线小样，随后通过 Dataset Studio 生成可核验的正式数据版本与统计。",
+          "requires_dataset_studio": true
         }
       ],
       "roles": []
@@ -47,7 +48,8 @@
     {
       "id": "eval",
       "name": "Eval",
-      "description": "训练后候选模型评测与对应结果分析。",
+      "max_instances": 1,
+      "description": "同一个 Eval 阶段承载各 checkpoint 的评测任务和结果汇总。",
       "roles": [],
       "tasks": [
         {

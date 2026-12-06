@@ -14,7 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from pyromind_sdk.client.base import ENV_CLUSTER, parse_cluster_code
+from pyromind_sdk.client.base import ENV_CLUSTER
 
 from pyromind_common.platform.paths import to_tool_storage_path
 from pyromind_common.platform.scene_options import CleaningOptions, PipelineOptions
@@ -66,7 +66,7 @@ def _pip_install_command(
 ) -> str:
     options = ["--timeout", "20", "--retries", "2", "--progress-bar", "off"]
     route = cluster if cluster is not None else os.environ.get(ENV_CLUSTER, "")
-    if parse_cluster_code(route)[0] == "cn-east-1":
+    if route.partition("#")[0].strip() == "cn-east-1":
         options.extend(
             [
                 "--index-url",
@@ -273,6 +273,14 @@ _LEGACY_RUNTIME_PACKAGES = (
 )
 
 
+def prepare_pillow_runtime(requirement: str) -> str:
+    log = '"$recipe_output/setup.log"'
+    install = _pip_install_command(
+        pip_path="/tmp/df-venv/bin/pip", arguments=[requirement]
+    )
+    return f"python3 -m venv /tmp/df-venv > {log} 2>&1\n{install} >> {log} 2>&1"
+
+
 def _build_dataflow_command(
     *,
     input_path: str,
@@ -292,6 +300,8 @@ def _build_dataflow_command(
     support_file_name: str | None = None,
     cluster: str | None = None,
     local_python: str | None = None,
+    pillow_requirement: str | None = None,
+    runtime_prepared: bool = False,
 ) -> str:
     """Assemble the DataFlow command for Studio or the existing sandbox runtime."""
     storage_mount = "/workspace" if local_python is not None else "/target-workspace"
@@ -354,13 +364,21 @@ def _build_dataflow_command(
 
     # Build the full command chain
     pip_path = "/tmp/df-venv/bin/pip"
-    install_commands = dataflow_pip_install_commands(
-        pip_path=pip_path, requirements_path=requirements, cluster=cluster
+    install_commands = (
+        (
+            _pip_install_command(
+                pip_path=pip_path, arguments=[pillow_requirement], cluster=cluster
+            ),
+        )
+        if pillow_requirement
+        else dataflow_pip_install_commands(
+            pip_path=pip_path, requirements_path=requirements, cluster=cluster
+        )
     )
     setup_output = f">> {shlex.quote(setup_log)} 2>&1"
     install = " && ".join(f"{command} {setup_output}" for command in install_commands)
     required_runtime_files = runtime_files
-    if reuse_runtime:
+    if reuse_runtime and len(install_commands) == 2:
         # Older runtime bundles were published without the dependency manifest.
         legacy_install = _pip_install_command(
             pip_path=pip_path,
@@ -383,7 +401,7 @@ def _build_dataflow_command(
             for filename in required_runtime_files
         ],
     ]
-    if local_python is None:
+    if local_python is None and not runtime_prepared:
         setup_steps.extend(
             [
                 f"python3 -m venv /tmp/df-venv > {shlex.quote(setup_log)} 2>&1",

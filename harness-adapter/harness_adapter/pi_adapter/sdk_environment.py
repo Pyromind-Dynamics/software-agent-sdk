@@ -1,6 +1,12 @@
 """Prepare the pinned platform SDK in the sandbox execution plane."""
 
-PLATFORM_SDK_VERSION = "0.1.17"
+PLATFORM_SDK_VERSION = "0.1.19.dev3"
+PLATFORM_SDK_WHEEL = (
+    "https://test-files.pythonhosted.org/packages/13/6b/"
+    "ac9a7768da44a218db7185446a4579d29dc1af83d739a4e966809fa0b519/"
+    f"pyromind_sdk-{PLATFORM_SDK_VERSION}-py3-none-any.whl"
+    "#sha256=28cbbc89238de4e2b50380ccba5c493066eda75a143ce98f4fa1c593e802f674"
+)
 SANDBOX_SDK_DIRECTORY = f"/tmp/pyromind-platform-sdk-{PLATFORM_SDK_VERSION}"
 SANDBOX_SDK_PYTHON = f"{SANDBOX_SDK_DIRECTORY}/bin/python"
 SDK_ATOMIC_TOOL_NAMES = frozenset(
@@ -25,11 +31,16 @@ SDK_REMOTE_STORAGE_TOOL_NAMES = frozenset(
 )
 PLATFORM_SDK_INSTRUCTIONS = """\
 Platform SDK access is enabled for this main terminal. Run SDK Python scripts
-with "$PYROMIND_SDK_PYTHON"; authentication, base URL and cluster are supplied
-automatically. SDK requests use the current signed-in platform account permissions.
+with "$PYROMIND_SDK_PYTHON", including import and signature checks with `-c` or
+a heredoc. Only use that interpreter's result to diagnose missing SDK packages.
+Authentication, base URL and cluster are supplied automatically. SDK requests
+use the current signed-in platform account permissions.
+If TLS certificate verification fails, report the endpoint and the trust error.
+Keep certificate verification enabled and use the operator-configured CA bundle.
 The SDK client and platform helpers use these imports:
 ```python
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.preparation import run_pipeline_locally
 from pyromind_common.platform.workflows import submit_workflow
 from pyromind_common.platform.evaluation_core import (
     EvaluationOptions, EvaluationConfig, DatasetMapping, GenerationOptions,
@@ -72,7 +83,7 @@ def platform_sdk_bootstrap_source(
 ) -> str:
     if (helper_wheel is None) != (helper_version is None):
         raise ValueError("The helper wheel and its version must be supplied together")
-    requirements = [f"pyromind-sdk=={PLATFORM_SDK_VERSION}"]
+    requirements = [PLATFORM_SDK_WHEEL]
     check = (
         "import pyromind_sdk; "
         "from importlib.metadata import version; "

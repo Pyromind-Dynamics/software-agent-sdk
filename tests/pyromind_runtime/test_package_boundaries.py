@@ -598,6 +598,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "graph_repair_proposal",
     }.intersection(tools)
     assert set(ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()) == {
+        "run_checkpoint_eval",
         "read",
         "find",
         "grep",

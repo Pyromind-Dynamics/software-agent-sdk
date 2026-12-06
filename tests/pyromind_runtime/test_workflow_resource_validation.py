@@ -250,6 +250,31 @@ async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
     assert "single_node_options" not in result["details"]["available_resources"][0]
 
 
+def test_sft_with_empty_tracking_secret_fails_before_resource_request(monkeypatch):
+    def unexpected_post(*args, **kwargs):
+        pytest.fail("Invalid SFT tracking config must fail locally")
+
+    monkeypatch.setattr(httpx, "post", unexpected_post)
+    workflow = {
+        "nodes": [
+            {"id": "sft", "data": {"nodeType": "ModelTrainSFTNode"}},
+            {
+                "id": "tracking",
+                "data": {
+                    "nodeType": "PyroMindWandbConfigBuilderNode",
+                    "config": {"wandb_api_key": ""},
+                },
+            },
+        ],
+        "edges": [
+            {"source": "tracking", "target": "sft", "targetHandle": "wandb_config"}
+        ],
+    }
+    result = ResourceValidatedWorkflowDslExecutor().validate_resources(workflow)
+    assert result.is_error and result.valid is False and result.retryable is False
+    assert "platform WORB API key" in result.text
+
+
 @pytest.mark.parametrize("workflow", [None, "bad", {}, {"nodes": None, "edges": []}])
 def test_missing_validated_workflow_fails_without_resource_request(
     monkeypatch, workflow

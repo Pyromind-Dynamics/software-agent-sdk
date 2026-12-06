@@ -322,7 +322,10 @@ def test_analysis_reads_metrics_from_evidence_and_rejects_new_numerals():
     ]
 
 
-def test_observation_details_read_bound_business_reports_before_analysis(tmp_path):
+@pytest.mark.parametrize("checkpoint_comparison", [None, "classification", "rubric"])
+def test_observation_details_read_bound_business_reports_before_analysis(
+    tmp_path, checkpoint_comparison
+):
     context = RequestContext(user_id="owner")
     snapshots = FileArtifactSnapshots(tmp_path / "storage")
     versions = Versions(
@@ -416,6 +419,40 @@ def test_observation_details_read_bound_business_reports_before_analysis(tmp_pat
         ),
         context,
     )
+    evaluation_report = {"metrics": [{"label": "score", "value": 0.9, "unit": "ratio"}]}
+    if checkpoint_comparison:
+        metrics = (
+            {
+                "quality_class": 0.33,
+                "macro_f1": 0.3,
+                "fail_recall": 0.41,
+                "box_f1": 0.08,
+                "json_valid": 1.0,
+            }
+            if checkpoint_comparison == "rubric"
+            else {
+                "classification_accuracy": 0.33,
+                "classification_macro_f1": 0.3,
+                "classification_per_class": {"fail": {"recall": 0.41}},
+                "box_f1": 0.08,
+                "json_valid_rate": 1.0,
+            }
+        )
+        evaluation_report = {
+            "selected_step": 18,
+            "reports": [
+                {
+                    "step": 9,
+                    "status": "completed",
+                    "metrics": {"classification_accuracy": 0.28},
+                },
+                {
+                    "step": 18,
+                    "status": "completed",
+                    "metrics": metrics,
+                },
+            ],
+        }
     evaluation = versions.save(
         scope,
         "evaluation",
@@ -424,7 +461,7 @@ def test_observation_details_read_bound_business_reports_before_analysis(tmp_pat
             logical_key="evaluation",
             summary={"plan_execution": [5, "project:score:1"]},
             source=SnapshotSource(
-                text='{"metrics":[{"label":"score","value":0.9,"unit":"ratio"}]}',
+                text=json.dumps(evaluation_report),
                 filename="evaluation.json",
             ),
         ),
@@ -622,9 +659,17 @@ def test_observation_details_read_bound_business_reports_before_analysis(tmp_pat
         context,
         report_version_id=evaluation.id,
     )
-    assert [(metric.label, metric.value) for metric in scored.metrics] == [
-        ("score", 0.9)
-    ]
+    assert [(metric.label, metric.value) for metric in scored.metrics] == (
+        [
+            ("result_accuracy", 0.33),
+            ("macro_f1", 0.3),
+            ("fail_recall", 0.41),
+            ("box_f1", 0.08),
+            ("json_valid_rate", 1.0),
+        ]
+        if checkpoint_comparison
+        else [("score", 0.9)]
+    )
     rows[0]["report_version_id"] = dataset.id
     wrong = snapshot.model_copy(
         update={

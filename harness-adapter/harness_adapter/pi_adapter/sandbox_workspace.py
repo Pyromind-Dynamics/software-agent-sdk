@@ -54,6 +54,11 @@ def _workspace_path(workspace: str, path: str | Path) -> str:
 class RemoteSandboxWorkspace(BaseWorkspace):
     """SDK file operations shared by remote sandbox transports."""
 
+    @property
+    @abstractmethod
+    def storage_path(self) -> str:
+        """Return the user Storage mount visible from this sandbox."""
+
     @abstractmethod
     def _upload_file(self, source: Path, destination: str) -> None: ...
 

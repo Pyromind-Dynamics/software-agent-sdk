@@ -1,0 +1,1737 @@
+import json
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.token import TokenError
+from requests.exceptions import SSLError
+
+from harness_adapter.pi_adapter import checkpoint_merge
+from harness_adapter.pi_adapter.report_browser import copy_report_assets
+from harness_adapter.workflow_validation import WorkflowResourceValidationObservation
+from pyromind_common.platform.checkpoint_graph import (
+    CheckpointProducer,
+    checkpoint_producer,
+)
+from pyromind_common.platform.evaluation_html import (
+    InvalidEvaluationHtml,
+    render_evaluation,
+    validate_evaluation_html,
+)
+from pyromind_common.platform.evaluation_jobs import (
+    CheckpointEvalRequest,
+    CheckpointEvaluation,
+    InvalidEvaluationScript,
+    can_repair_evaluation,
+    check_evaluation_routes,
+    executable_evaluation_script,
+    rank_checkpoint_reports,
+    report_media_paths,
+    restore_default_atif_manifest,
+    source_sample_examples,
+    source_sample_identity,
+    stage_report_assets,
+    validate_evaluation_sample_data,
+)
+from pyromind_runtime.application.checkpoint_ready import (
+    prepare_full_checkpoint_for_inference,
+    record_missing_checkpoints,
+    refresh_watch,
+)
+from pyromind_runtime.application.checkpoint_summary import (
+    comparison_evidence,
+    deliver_checkpoint_comparison,
+    load_checkpoint_baseline,
+)
+from pyromind_runtime.application.preparation_baseline import import_sdk_baseline
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
+from pyromind_runtime.ports.storage import (
+    EvaluationStorageAuthenticationError,
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+)
+
+
+class Storage(dict[str, bytes]):
+    def read(self, path: str) -> bytes:
+        if path not in self:
+            raise EvaluationStorageMissingError(path)
+        return self[path]
+
+    def write(self, path: str, payload: bytes) -> None:
+        self[path] = payload
+
+    def list(self, prefix: str) -> set[str]:
+        return {
+            key[len(prefix) + 1 :].split("/", 1)[0]
+            for key in self
+            if key.startswith(prefix + "/")
+        }
+
+
+@pytest.fixture
+def environment(tmp_path):
+    request = CheckpointEvalRequest(
+        recipe="pcb",
+        training_run="train1",
+        node_id="eval1",
+        step=1,
+        rubric="box IoU",
+        checkpoint="/workspace/ck-1",
+        model_path="/workspace/merged-1",
+        gpu_product="Test GPU",
+        sample_data="/workspace/data/valid.jsonl",
+        layout="pcb",
+    )
+    storage = Storage()
+
+    def create(request):
+        return CheckpointEvaluation(
+            tmp_path,
+            "test-account+route",
+            request,
+            storage=storage,
+            conversation_id="test",
+        )
+
+    client = Mock()
+    client.get_gpu_info.return_value = [SimpleNamespace(display_name="Test GPU")]
+    client.evaluations.create_job.return_value = {"id": 31}
+    client.evaluations.create_run.return_value = {"id": 8}
+    return request, storage, create, client
+
+
+def test_script_scope_and_submission_recovery(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    assert not work.restore_script()
+    state = work.submit(client, "print('score')")
+    assert state["job_id"] == 31
+    assert state["run_id"] == 8 and state["workflow_id"] is None
+    assert work.submit(client, None) == state
+    client.evaluations.create_run.assert_called_once()
+    job = client.evaluations.create_job.call_args.args[0]
+    assert job["script_id"] is None and job["script_source"] == "custom"
+    assert storage[state["placeholder_report_path"]] == job["html_template"].encode()
+    assert "report_path" not in state
+    second = create(
+        request.model_copy(
+            update={
+                "checkpoint": "/workspace/ck-2",
+                "model_path": "/workspace/merged-2",
+            }
+        )
+    )
+    second.script.unlink()
+    second.submit(client, None)
+    assert (
+        client.evaluations.create_job.call_args.args[0]["script_content"]
+        == "print('score')"
+    )
+
+
+def test_prepare_baseline_has_a_runtime_address_without_a_training_plan(environment):
+    request, _, _, _ = environment
+    input_data = request.model_dump(exclude={"training_run", "node_id", "step"})
+    baseline = CheckpointEvalRequest.model_validate({**input_data, "kind": "baseline"})
+    assert (baseline.training_run, baseline.node_id) == ("baseline", "init-baseline")
+    with pytest.raises(ValueError, match="training_run"):
+        CheckpointEvalRequest.model_validate({**input_data, "kind": "checkpoint"})
+
+
+def test_only_local_baseline_can_use_its_checkpoint_as_the_model(environment):
+    request, _, _, _ = environment
+    inputs = request.model_dump(exclude={"model_path"})
+    baseline = CheckpointEvalRequest.model_validate({**inputs, "kind": "baseline"})
+    assert baseline.model_path == baseline.checkpoint
+    with pytest.raises(ValueError, match="model_path"):
+        CheckpointEvalRequest.model_validate(inputs)
+    with pytest.raises(ValueError, match="bound /workspace"):
+        CheckpointEvalRequest.model_validate(
+            {**inputs, "kind": "baseline", "checkpoint": "/workspace/../elsewhere"}
+        )
+
+
+@pytest.mark.parametrize("format", ["path", "serialized", "object", "inline", "jsonl"])
+def test_generated_script_reads_samples_from_the_runner_config(tmp_path, format):
+    path = tmp_path / "val.jsonl"
+    rows = [{"id": "one"}, {"id": "two"}]
+    path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
+    envelope = {
+        "dataset": {"path": str(path), "records": 2},
+        "examples": [{"id": "example-only"}],
+    }
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "sample_data": {
+                    "path": str(path),
+                    "serialized": json.dumps(envelope),
+                    "object": envelope,
+                    "inline": json.dumps(rows),
+                    "jsonl": path.read_text(),
+                }[format],
+                "openai_endpoint": "http://inference.test:3000/v1/",
+                "extra_params": {
+                    "inference_mode": "local",
+                    "checkpoint_step": 18,
+                    "checkpoint_path": "/workspace/train/checkpoint-18",
+                    "model_path": "/workspace/train/checkpoint-18/merged-model",
+                },
+            }
+        )
+    )
+    source = executable_evaluation_script(
+        '"""Scoring recipe."""\nfrom __future__ import annotations\n'
+        f"config = echomind_read_runner_config({str(config)!r})\n"
+        "samples = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+        "request, controls = echomind_split_generation({"
+        "'temperature': 0, 'max_tokens': 1024, 'limit': 0, "
+        "'max_retries': 3, 'timeout_seconds': 240, 'workers': 2})\n",
+        require_sample_loader=True,
+    )
+    namespace = {}
+    exec(source, namespace)
+    assert namespace["samples"] == rows
+    assert namespace["config"]["inference_mode"] == "local"
+    assert namespace["config"]["checkpoint_step"] == 18
+    assert namespace["config"]["checkpoint_path"] == "/workspace/train/checkpoint-18"
+    assert namespace["config"]["model_path"] == (
+        "/workspace/train/checkpoint-18/merged-model"
+    )
+    assert namespace["endpoint"] == "http://inference.test:3000/v1"
+    assert namespace["request"] == {"temperature": 0, "max_tokens": 1024}
+    assert namespace["controls"] == {
+        "limit": 0,
+        "max_retries": 3,
+        "timeout_seconds": 240,
+        "workers": 2,
+    }
+    extract = namespace["echomind_extract_json_object"]
+    assert extract('<think>{"result":"pass"}</think>\n{"result":"defect"}') == {
+        "result": "defect"
+    }
+    assert extract('<think>{"result":"pass"}') is None
+    assert extract("[]") is None
+    assert executable_evaluation_script(source) == source
+
+
+def test_scoring_examples_preserve_ground_truth_shape_and_full_dataset_identity():
+    rows = [
+        {
+            "id": str(index),
+            "user_prompt": "Inspect the three images",
+            "gt": "<think>"
+            + (" detail" * 1000 if index == 0 else "detail")
+            + '</think>\n{"result":"pass"}',
+        }
+        for index in range(100)
+    ]
+    payload = "\n".join(json.dumps(row) for row in rows).encode()
+    storage = Storage({"/val.jsonl": payload})
+    source = '{"dataset":{"path":"/workspace/val.jsonl"}}'
+
+    examples = source_sample_examples(storage, source)
+    assert len(examples) == 3
+    assert len(examples[0]) <= 4096
+    assert "<think>" in examples[0] and '</think>\\n{\\"result\\"' in examples[0]
+    assert json.loads(examples[1]) == rows[1]
+    assert storage["/val.jsonl"] == payload
+    assert source_sample_identity(storage, source)["expected_sample_count"] == 100
+    assert source_sample_examples(storage, "/workspace/missing.jsonl") == []
+
+
+def test_missing_dataset_loader_is_rejected_before_creating_platform_job(environment):
+    request, _, create, client = environment
+    work = create(request)
+    with pytest.raises(InvalidEvaluationScript, match="echomind_load_samples"):
+        work.submit(client, "print('no dataset reader')", require_sample_loader=True)
+    with pytest.raises(InvalidEvaluationScript, match="echomind_read_runner_config"):
+        work.submit(client, "echomind_load_samples([])", require_sample_loader=True)
+    client.evaluations.create_job.assert_not_called()
+
+
+def test_evaluation_description_is_rejected_as_a_dataset_and_not_retried():
+    invalid = "验证集：/workspace/data/valid.jsonl。\n核对这 100 条样本。"
+    with pytest.raises(ValueError, match="dataset file path"):
+        validate_evaluation_sample_data(invalid)
+    assert not can_repair_evaluation(
+        {
+            "attempt": 1,
+            "status": "failed",
+            "config": {"sample_data": invalid},
+            "receipt": {
+                "run_id": 104,
+                "task_status": "Failed",
+                "error": "Missing file",
+            },
+        }
+    )
+    for sample in (
+        "/workspace/data/valid.jsonl",
+        '{"dataset_path":"/workspace/data/valid.jsonl"}',
+        '{"id":"a"}\n{"id":"b"}',
+    ):
+        validate_evaluation_sample_data(sample)
+
+
+def test_incomplete_dataset_result_is_not_published_and_can_be_repaired(environment):
+    request, storage, create, client = environment
+    bound_input = json.dumps({"dataset": {"path": request.sample_data, "records": 100}})
+    work = create(request.model_copy(update={"sample_data": bound_input}))
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    storage["/evaluations/output/runs/8/.runner/result.json"] = b'{"num_samples": 3}'
+
+    result = work.inspect(client)
+
+    assert result["phase"] == "failed" and "3 samples; expected 100" in result["error"]
+    assert result["task_status"] == "Succeeded"
+    assert "/evaluations/reports/run-8/report.html" not in storage
+    assert can_repair_evaluation({"attempt": 1, "status": "failed", "receipt": result})
+    client.evaluations.update_job.assert_not_called()
+
+
+@pytest.mark.parametrize("last_id", ["two", "example"])
+def test_platform_predictions_match_the_bound_storage_sample_ids(environment, last_id):
+    request, storage, create, client = environment
+    input_data = json.dumps(
+        {
+            "dataset_path": request.sample_data,
+            "samples": [{"id": "example"}],
+        }
+    )
+    work = create(request.model_copy(update={"sample_data": input_data}))
+    storage["/data/valid.jsonl"] = b'{"id":"one"}\n{"id":"two"}\n'
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)"
+    )
+    initial = work.submit(client, source, require_sample_loader=True)
+    checksum = initial["script_sha256"]
+    assert "def echomind_openai_endpoint" in work.previous_script(checksum)
+    repair_input = work.repair_source(checksum)
+    assert repair_input.strip() == source
+    assert executable_evaluation_script(repair_input, require_sample_loader=True)
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    storage["/evaluations/output/runs/8/.runner/result.json"] = (
+        b'{"num_samples":2,"predictions_path":"predictions.jsonl"}'
+    )
+    storage["/evaluations/output/runs/8/predictions.jsonl"] = (
+        '{"id":"one"}\n' + json.dumps({"id": last_id}) + "\n"
+    ).encode()
+
+    result = work.inspect(client)
+
+    if last_id == "two":
+        assert (
+            result["phase"] == "report_ready" and result["verified_sample_ids_sha256"]
+        )
+    else:
+        assert result["phase"] == "failed" and result["result_validation_failed"]
+        client.evaluations.update_job.assert_not_called()
+
+
+@pytest.mark.parametrize("model_path", ["/workspace/merged-1", "/workspace/merged-2"])
+def test_platform_runner_identity_controls_checkpoint_report(environment, model_path):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    job = client.evaluations.create_job.call_args.args[0]
+    assert job["extra_params"]["checkpoint_step"] == request.step
+    assert job["extra_params"]["checkpoint_path"] == request.checkpoint
+    client.evaluations.get_run.return_value = {"task_status": "Succeeded"}
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    storage["/evaluations/output/runs/8/.runner/config.json"] = json.dumps(
+        {"run_id": 8, "extra_params": {"model_path": model_path}}
+    ).encode()
+    storage["/evaluations/output/runs/8/metrics.json"] = (
+        b'{"accuracy":0.6,"step":99,"earlier_step":-99,'
+        b'"identity":{"step":99,"model_path":null,"served_model":"default"}}'
+    )
+
+    result = work.inspect(client)
+
+    if model_path != request.model_path:
+        assert result["phase"] == "failed" and result["result_validation_failed"]
+        assert "uses a different model" in result["error"]
+        client.evaluations.update_job.assert_not_called()
+        return
+    assert result["phase"] == "report_ready"
+    identity = result["verified_execution"]
+    assert identity["step"] == request.step and identity["model_path"] == model_path
+    metrics = json.loads(storage[result["metrics_path"]])
+    assert metrics["accuracy"] == 0.6
+    assert metrics["step"] == request.step
+    assert metrics["earlier_step"] == -request.step
+    assert metrics["identity"] == {"served_model": "default", **identity}
+
+
+def test_failed_evaluation_can_publish_new_script_version_for_later_steps(environment):
+    request, storage, create, client = environment
+    first = create(request)
+    original = first.submit(client, "print('original')")
+    retry = create(request.model_copy(update={"attempt": 2}))
+    reused = create(
+        request.model_copy(
+            update={"step": 2, "checkpoint": "/workspace/ck-2", "attempt": 2}
+        )
+    )
+    client.evaluations.create_run.side_effect = [{"id": 9}, {"id": 10}]
+
+    failed_sha = original["script_sha256"]
+    assert retry.previous_script(failed_sha) == "print('original')"
+    assert not retry.restore_script(exclude_sha256=failed_sha)
+    with pytest.raises(ValueError, match="changed scoring script"):
+        retry.submit(client, "print('original')", failed_script_sha256=failed_sha)
+    repaired = retry.submit(
+        client, "print('corrected')", failed_script_sha256=failed_sha
+    )
+    assert reused.restore_script(exclude_sha256=failed_sha)
+    later = reused.submit(client, None, failed_script_sha256=failed_sha)
+
+    assert repaired["run_id"] == 9 and later["run_id"] == 10
+    assert repaired["script_sha256"] != original["script_sha256"]
+    assert later["script_sha256"] == repaired["script_sha256"]
+    assert storage[
+        f"{first.storage_root}/versions/{original['script_sha256']}/score.py"
+    ]
+
+
+def test_no_second_post_after_uncertain_run(environment):
+    request, _, create, client = environment
+    work = create(request)
+    client.evaluations.create_run.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        work.submit(client, "pass")
+    client.evaluations.list_runs.return_value = {
+        "items": [{"id": 19, "workflow_id": "w19"}]
+    }
+    assert work.submit(client, None)["workflow_id"] == "w19"
+    client.evaluations.create_run.assert_called_once()
+
+
+def test_restore_recovers_an_escaped_multiline_scoring_script(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    script = '#!/usr/bin/env python3\nprint("line\\nnext")\n'
+    saved = script.replace("\\", r"\\").replace("\n", r"\n")
+    path = work.storage_root + "/score.py"
+    storage[path] = saved.encode()
+
+    assert work.restore_script()
+    assert work.script.read_text() == script
+    assert storage[path] == script.encode()
+    work.submit(client, None)
+    assert client.evaluations.create_job.call_args.args[0]["script_content"] == script
+
+
+def test_comment_only_script_is_not_submitted(environment):
+    request, _, create, client = environment
+    with pytest.raises(ValueError, match="no executable Python statements"):
+        create(request).submit(client, "# plain comment")
+    client.evaluations.create_job.assert_not_called()
+
+
+def test_undefined_scoring_variable_does_not_reach_platform(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    with pytest.raises(ValueError, match="undefined name 's'"):
+        work.submit(client, "rows = [{}]\nnext((s.get('prompt') for row in rows), '')")
+    assert not storage
+    client.evaluations.create_job.assert_not_called()
+    assert (
+        work.submit(
+            client, "rows = [{}]\nnext((row.get('prompt') for row in rows), '')"
+        )["run_id"]
+        == 8
+    )
+
+
+def test_completed_sdk_baseline_supplies_verified_preparation_predictions(environment):
+    _, storage, _, _ = environment
+    root = "/evaluations/reports/run-76"
+    row = {
+        "kind": "baseline",
+        "status": "completed",
+        "config": {
+            "sample_data": '{"id":"a"}\n{"id":"b"}',
+            "model_path": "/workspace/models/base",
+            "rubric": "Parse JSON",
+        },
+        "receipt": {
+            "phase": "report_ready",
+            "task_status": "Succeeded",
+            "run_id": 76,
+            "task_id": 1671,
+            "report_path": f"{root}/report.html",
+        },
+    }
+    storage[f"{root}/atifs.json"] = json.dumps(
+        [
+            {"atif": {"sample_id": "a", "final": {"raw_reply": '{"answer":1}'}}},
+            {
+                "atif": {
+                    "trajectory_id": "b",
+                    "steps": [{"source": "agent", "message": "ok"}],
+                }
+            },
+        ]
+    ).encode()
+    baseline = import_sdk_baseline(row, "cn-east-1#pre2", storage)
+    assert baseline is not None and baseline.status == "completed"
+    assert (baseline.run_id, baseline.task_id, baseline.sample_ids) == (
+        "76",
+        "1671",
+        ("a", "b"),
+    )
+    assert b'{"id": "b", "prediction": "ok"' in storage[f"{root}/predictions.jsonl"]
+    row["config"]["sample_data"] = '{"id":"a"}\n{"id":"foreign"}'
+    assert import_sdk_baseline(row, "cn-east-1#pre2", storage) is None
+
+
+def test_gpu_waits_without_post(environment):
+    request, _, create, client = environment
+    client.get_gpu_info.return_value = []
+    assert create(request).submit(client, "pass")["status"] == "waiting"
+    client.evaluations.create_job.assert_not_called()
+
+
+def test_stopped_sdk_run_reaches_terminal_status(environment):
+    request, _, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {"task_status": "Stopped", "live": False}
+    receipt = work.inspect(client)
+    assert receipt["phase"] == "failed" and receipt["task_status"] == "Stopped"
+    client.evaluations.read_atifs.assert_not_called()
+
+
+def test_run_lookup_failure_preserves_the_submitted_run(environment):
+    request, _, create, client = environment
+    work = create(request)
+    submitted = work.submit(client, "pass")
+    client.evaluations.get_run.side_effect = [
+        PyroMindAPIError("Gateway unavailable", status_code=502),
+        {"task_status": "Running", "live": True},
+    ]
+
+    pending = work.inspect(client)
+    assert pending["phase"] == "submitted" and pending["run_id"] == submitted["run_id"]
+    assert pending["stage"] == "get_run" and pending["http_status"] == 502
+
+    recovered = work.inspect(client)
+    assert recovered["run_id"] == submitted["run_id"]
+    assert recovered["task_status"] == "Running" and "reason" not in recovered
+    client.evaluations.create_run.assert_called_once()
+
+
+def test_terminal_run_needs_readable_atif(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    state = work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": []}
+    assert work.inspect(client)["phase"] == "waiting_report"
+    client.evaluations.read_atifs.return_value = {
+        "atifs": [
+            {
+                "index": 0,
+                "path": "trajectory.atif.json",
+                "atif": {
+                    "steps": [
+                        {
+                            "name": "load_sample",
+                            "output": {
+                                "images_loaded": [
+                                    {"source": "/workspace/data/board.jpg"}
+                                ]
+                            },
+                        }
+                    ],
+                    "extra": {"eval": {"score": 0}, "image": "assets/a.png"},
+                },
+            }
+        ]
+    }
+    client.evaluations.read_asset.return_value = SimpleNamespace(content=b"png")
+    result = work.inspect(client)
+    assert result["phase"] == "report_ready"
+    assert b'"score": 0' in storage[result["metrics_path"]]
+    output = "/evaluations/reports/run-8"
+    assert result["report_path"] == output + "/report.html"
+    assert storage[output + "/assets/a.png"] == b"png"
+    asset_reads = [
+        call.args[1] for call in client.evaluations.read_asset.call_args_list
+    ]
+    assert asset_reads == ["/workspace/data/board.jpg", "assets/a.png"]
+    (asset,) = (
+        path for path in storage if path.startswith(output + "/workspace-assets/")
+    )
+    assert storage[asset] == b"png"
+    assert asset.removeprefix(output + "/").encode() in storage[result["report_path"]]
+    assert b"/workspace/data/board.jpg" in storage[output + "/atifs.json"]
+    assert b"trajectory.atif.json" in storage[output + "/report.html"]
+    template = client.evaluations.create_job.call_args.args[0]["html_template"]
+    assert '"hosted": true' in template
+    assert '"placeholder": true' in template
+    assert "pyromind-asset-request" in template
+    assert '<script type="application/json" id="records">[]</script>' in template
+    assert result["placeholder_report_path"] == state["placeholder_report_path"]
+    assert work.inspect(client) == result
+    client.evaluations.update_job.assert_called_once()
+    assert (
+        '"placeholder": false'
+        in (client.evaluations.update_job.call_args.args[1]["html_template"])
+    )
+
+
+def test_succeeded_run_recovers_its_default_manifest_after_platform_fallback(
+    environment,
+):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    output = "/evaluations/output/runs/8"
+    default = output + "/trajectory.atif.json"
+    path = f"/workspace{output}/atif/sample/atif.json"
+    run = {
+        "task_status": "Succeeded",
+        "live": False,
+        "error_message": "ATIF was not registered",
+        "result_atif_source": "job_input",
+        "result_atif_path": f"/workspace{default}",
+    }
+    client.evaluations.get_run.return_value = run
+    client.evaluations.read_atifs.side_effect = PyroMindAPIError(
+        "Missing", status_code=400
+    )
+    manifest = output + "/atif_manifest.json"
+    storage[manifest] = b'{"atif_files": ["/workspace/another-run/atif.json"]}'
+    assert work.inspect(client)["phase"] == "waiting_report"
+    assert default not in storage
+
+    storage[manifest] = json.dumps({"atif_files": [path]}).encode()
+    assert work.inspect(client)["recovered_atif_manifest"]
+    assert storage[default] == storage[manifest]
+    assert not restore_default_atif_manifest(storage, 8, run)
+
+    client.evaluations.read_atifs.side_effect = None
+    client.evaluations.read_atifs.return_value = {
+        "atifs": [
+            {
+                "path": f"/workspace{output}/metrics.json",
+                "atif": {"num_samples": 100, "metrics": {"accuracy": 0.7}},
+            },
+            {"path": path, "atif": {"steps": []}},
+        ]
+    }
+    report = work.inspect(client)
+    assert report["phase"] == "report_ready"
+    assert report["atif_paths"] == [path]
+
+
+def test_failed_hosted_update_keeps_storage_report_and_waits_for_platform(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    submitted = work.submit(client, "pass")
+    submitted.pop("hosted_template_sha256")
+    work.receipt.write_text(json.dumps(submitted))
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    client.evaluations.update_job.side_effect = PyroMindAPIError(
+        "Gateway unavailable", status_code=502
+    )
+
+    report = work.inspect(client)
+
+    assert report["phase"] == "waiting_report"
+    assert report["report_path"] in storage
+    assert report["platform_html_update_error"]["http_status"] == 502
+    client.evaluations.update_job.assert_called_once()
+
+    client.evaluations.update_job.side_effect = None
+    report = work.inspect(client)
+    assert report["phase"] == "report_ready"
+    assert "platform_html_update_error" not in report
+
+
+def test_invalid_report_blocks_platform_submission_and_storage_delivery(
+    environment, monkeypatch
+):
+    request, storage, create, client = environment
+    work = create(request)
+    calls = Mock(side_effect=InvalidEvaluationHtml("Invalid report"))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "pyromind_common.platform.evaluation_jobs.render_evaluation", calls
+        )
+        waiting = work.submit(client, "pass")
+        assert waiting["reason"] == "Platform HTML validation failed"
+        client.evaluations.create_job.assert_not_called()
+
+    work.submit(client, None)
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    monkeypatch.setattr(
+        "pyromind_common.platform.evaluation_jobs.render_evaluation", calls
+    )
+    waiting = work.inspect(client)
+    assert waiting["reason"] == "Report HTML validation failed"
+    assert "/evaluations/reports/run-8/report.html" not in storage
+    client.evaluations.update_job.assert_not_called()
+
+
+def test_sandbox_browser_receipt_precedes_eval_submission_and_report_delivery(
+    environment,
+):
+    request, storage, create, client = environment
+    work = create(request)
+    browser = Mock(side_effect=InvalidEvaluationHtml("Sandbox browser unavailable"))
+    waiting = work.submit(client, "pass", validate_html=browser)
+    assert waiting["phase"] == "waiting_submission"
+    client.evaluations.create_job.assert_not_called()
+
+    browser.side_effect = None
+    browser.return_value = {"engine": "chromium", "sample_count": 0}
+    submitted = work.submit(client, None, validate_html=browser)
+    assert submitted["placeholder_browser_validation"] == browser.return_value
+    candidate = browser.call_args.args[0]
+    assert not candidate.records and candidate.local is None
+    assert (
+        candidate.hosted
+        == client.evaluations.create_job.call_args.args[0]["html_template"]
+    )
+
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    records = [{"atif": {"steps": []}}]
+    client.evaluations.read_atifs.return_value = {"atifs": records}
+    browser.side_effect = InvalidEvaluationHtml("Template failed inside browser")
+    waiting = work.inspect(client, validate_html=browser)
+    assert waiting["phase"] == "waiting_report"
+    assert "/evaluations/reports/run-8/report.html" not in storage
+    client.evaluations.update_job.assert_not_called()
+
+    browser.side_effect = None
+    browser.return_value = {"engine": "chromium", "sample_count": 1}
+    result = work.inspect(client, validate_html=browser)
+    candidate = browser.call_args.args[0]
+    assert candidate.records == records and candidate.local is not None
+    assert storage[result["report_path"]] == candidate.local.encode()
+    assert result["report_browser_validation"] == browser.return_value
+
+
+def test_legacy_pcb_chat_selects_multimodal_report_before_browser_validation(
+    environment,
+):
+    request, _, create, client = environment
+    work = create(request.model_copy(update={"layout": "defect"}))
+    browser = Mock(return_value={"engine": "chromium", "sample_count": 1})
+    work.submit(client, "pass", validate_html=browser)
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {
+        "atifs": [
+            {
+                "atif": {
+                    "schema_version": "atif-1.0",
+                    "steps": [
+                        {
+                            "role": "user",
+                            "content": [{"type": "image", "path": "images/p.jpg"}],
+                        },
+                        {"role": "assistant", "content": "Inspection result"},
+                    ],
+                    "extra": {"eval": {"score": 1, "json_valid": True}},
+                }
+            }
+        ]
+    }
+    client.evaluations.read_asset.return_value = SimpleNamespace(content=b"jpg")
+
+    result = work.inspect(client, validate_html=browser)
+
+    assert result["report_layout"] == "multimodal"
+    generated = browser.call_args.args[0]
+    assert '"layout": "multimodal"' in generated.local
+    assert (
+        client.evaluations.update_job.call_args.args[1]["html_template"]
+        == generated.hosted
+    )
+
+
+def test_report_asset_copy_keeps_the_completed_batch_after_a_transport_error():
+    files = {
+        f"/evaluations/output/image-{index}.jpg": (
+            f"/evaluations/reports/run-8/workspace-assets/image-{index}.jpg"
+        )
+        for index in range(150)
+    }
+    copied = list(files)[:100]
+    workspace = Mock(storage_path="/workspace")
+    workspace.execute_command.side_effect = [
+        SimpleNamespace(
+            exit_code=0,
+            timeout_occurred=False,
+            stdout=json.dumps(copied),
+        ),
+        ConnectionError("Second batch connection dropped"),
+    ]
+
+    assert copy_report_assets(workspace, files) == set(copied)
+    assert workspace.execute_command.call_count == 2
+
+
+def test_report_keeps_scoring_when_preview_assets_are_unavailable(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {
+        "atifs": [
+            {
+                "path": f"/workspace/runs/eval/{record}/trajectory.json",
+                "atif": {"steps": [], "extra": {"image": "images/photo.jpg"}},
+            }
+            for record in ("one", "two", "missing")
+        ]
+    }
+    storage["/runs/eval/one/images/photo.jpg"] = b"first"
+    storage["/runs/eval/two/images/photo.jpg"] = b"second"
+    client.evaluations.read_asset.side_effect = PyroMindAPIError(
+        message="Platform asset locator rejected", status_code=400
+    )
+    report = work.inspect(client)
+    assert report["phase"] == "report_ready"
+    assert report["preview_assets_missing"] == 1
+    assert {value for key, value in storage.items() if "/workspace-assets/" in key} == {
+        b"first",
+        b"second",
+    }
+    html = storage[report["report_path"]]
+    assert b"/workspace/runs/eval/one/trajectory.json:images/photo.jpg" in html
+    assert b"/workspace/runs/eval/two/trajectory.json:images/photo.jpg" in html
+
+
+@pytest.mark.parametrize(
+    "sample_key,predictions_key,answer_key",
+    [
+        ("sample_path", "predictions_path", "prediction"),
+        ("dataset_path", "result_predictions_path", "raw_response"),
+        (None, "predictions_path", "prediction"),
+    ],
+)
+def test_sdk_baseline_imports_all_predictions_beyond_preview(
+    environment, sample_key, predictions_key, answer_key
+):
+    _, storage, _, _ = environment
+    storage["/data/baseline.jsonl"] = b'{"id":"first"}\n{"id":"second"}\n'
+    root = "/evaluations/output/runs/80"
+    storage[f"{root}/.runner/result.json"] = json.dumps(
+        {predictions_key: "predictions.jsonl"}
+    ).encode()
+    additional = (
+        {"prediction": {"result": "fail"}} if answer_key == "raw_response" else {}
+    )
+    storage[f"{root}/predictions.jsonl"] = b"\n".join(
+        json.dumps(
+            {**additional, "id": sample, answer_key: answer, "weighted_score": score}
+        ).encode()
+        for sample, answer, score in (
+            ("first", "answer 1", 1),
+            ("second", "answer 2", 0),
+        )
+    )
+    report = "/evaluations/reports/run-80"
+    dataset = "/workspace/data/baseline.jsonl"
+    if sample_key is None:
+        storage[f"{report}/metrics.json"] = json.dumps({"dataset": dataset}).encode()
+    baseline = import_sdk_baseline(
+        {
+            "kind": "baseline",
+            "status": "completed",
+            "config": {
+                "sample_data": json.dumps({sample_key: dataset})
+                if sample_key is not None
+                else f"验证集：{dataset}。使用整份数据。",
+                "model_path": "/workspace/models/base",
+                "rubric": "Frozen rubric",
+            },
+            "receipt": {
+                "phase": "report_ready",
+                "task_status": "Succeeded",
+                "run_id": 80,
+                "task_id": 1706,
+                "report_path": f"{report}/report.html",
+            },
+        },
+        "cn-east-1#pre2",
+        storage,
+    )
+    assert baseline and baseline.sample_ids == ("first", "second")
+    assert baseline.request.dataset_path == "/data/baseline.jsonl"
+    assert b"answer 2" in storage[f"{report}/predictions.jsonl"]
+
+
+@pytest.mark.parametrize("http_status", [400, 404])
+def test_missing_atif_reconciles_the_same_platform_run(environment, http_status):
+    request, _, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+        "error_message": "Workflow finished without ATIF output",
+    }
+    client.evaluations.read_atifs.side_effect = [
+        PyroMindAPIError(message="ATIF is missing", status_code=http_status),
+        {"atifs": [{"atif": {"steps": []}}]},
+    ]
+    waiting = work.inspect(client)
+    assert waiting["phase"] == "waiting_report" and waiting["run_id"] == 8
+    assert waiting["stage"] == "read_atifs" and waiting["http_status"] == http_status
+    assert work.read() == waiting
+    delivered = work.inspect(client)
+    assert delivered["phase"] == "report_ready" and delivered["run_id"] == 8
+    assert "http_status" not in delivered
+    client.evaluations.create_run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (EvaluationStorageUnavailableError, "Storage report upload failed"),
+        (
+            EvaluationStorageAuthenticationError,
+            "Update the platform login to publish the evaluation report",
+        ),
+    ],
+)
+def test_storage_failure_keeps_platform_run_for_delivery_retry(
+    environment, monkeypatch, failure, reason
+):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    write = storage.write
+    monkeypatch.setattr(
+        storage,
+        "write",
+        Mock(side_effect=failure("storage down")),
+    )
+    waiting = work.inspect(client)
+    assert waiting["phase"] == "waiting_report"
+    assert waiting["reason"] == reason
+    assert waiting["task_status"] == "Succeeded" and waiting["run_id"] == 8
+    client.evaluations.update_job.assert_not_called()
+
+    monkeypatch.setattr(storage, "write", write)
+    delivered = work.inspect(client)
+    assert delivered["phase"] == "report_ready" and "reason" not in delivered
+    assert delivered["report_path"] == "/evaluations/reports/run-8/report.html"
+    client.evaluations.create_run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "layout", ["single-turn", "multi-turn", "multimodal", "pcb", "defect", "web-agent"]
+)
+def test_self_contained_layout(layout):
+    records = [{"atif": {"steps": [], "extra": {"eval": {"task": "</script><x>"}}}}]
+    local = render_evaluation(layout, records, hosted=False)
+    assert "registerLayout" in local and r"\u003c/script>" in local
+    assert len(render_evaluation(layout, [], hosted=True).encode()) < 2 * 1024 * 1024
+
+
+def test_evaluation_html_checks_viewer_structure_and_javascript():
+    html = render_evaluation("defect", [], hosted=True)
+    with pytest.raises(InvalidEvaluationHtml, match="unique viewer"):
+        validate_evaluation_html(
+            html.replace('id="view"', 'id="missing"'), "defect", hosted=True, records=[]
+        )
+    with pytest.raises(InvalidEvaluationHtml, match="SyntaxError"):
+        validate_evaluation_html(
+            html.replace("<script>", "<script>const = ;", 1),
+            "defect",
+            hosted=True,
+            records=[],
+        )
+
+
+def test_report_assets_copy_from_the_owner_mount_before_sdk_download(environment):
+    _, storage, _, client = environment
+    path = "/workspace/evaluations/output/runs/8/atif/sample/atif.json"
+    records = [{"path": path, "atif": {"extra": {"image": "images/a.jpg"}}}]
+    source = "/evaluations/output/runs/8/atif/sample/images/a.jpg"
+    copied = Mock(return_value={source})
+    result, missing = stage_report_assets(
+        client, storage, 8, "/evaluations/reports/run-8", records, copy_assets=copied
+    )
+    target = result[f"{path}:images/a.jpg"]
+    copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
+    client.evaluations.read_asset.assert_not_called()
+    assert missing == 0
+
+
+def test_only_stage_run_or_workspace_media():
+    records = [
+        {
+            "atif": {
+                "image": "../run.png",
+                "steps": [
+                    {"source": {"path": "a/b.png"}},
+                    {"url": "https://x/image.png"},
+                    {"image": "/tmp/unsafe.png"},
+                    {"image": "/workspace/../tmp/unsafe.png"},
+                    {"image": "/workspace//unsafe.png"},
+                    {"image": "/workspace/good.png"},
+                ],
+            }
+        }
+    ]
+    assert report_media_paths(records) == {"a/b.png", "/workspace/good.png"}
+
+
+def test_gpu_transport_failure_precedes_both_posts(environment):
+    request, _, create, client = environment
+    client.get_gpu_info.side_effect = ConnectionError("preflight unavailable")
+    with pytest.raises(ConnectionError):
+        create(request).submit(client, "pass")
+    client.evaluations.create_job.assert_not_called()
+    client.evaluations.create_run.assert_not_called()
+
+
+def test_external_model_skips_gpu_and_still_returns_run_id(environment):
+    request, _, create, client = environment
+    request = request.model_copy(
+        update={
+            "inference_mode": "external",
+            "model": "pcb",
+            "openai_endpoint": "https://model.example/v1",
+        }
+    )
+    result = create(request).submit(client, "pass")
+    client.get_gpu_info.assert_not_called()
+    assert result["run_id"] == 8
+    assert client.evaluations.create_job.call_args.args[0]["extra_params"] == {
+        "inference_mode": "external",
+        "output_path_mode": "auto",
+        "openai_endpoint": "https://model.example/v1",
+        "model": "pcb",
+        "checkpoint_step": request.step,
+    }
+
+
+def test_preflight_distinguishes_tls_from_platform_authorization(environment):
+    _, _, _, client = environment
+    client.evaluations.cluster = "cn-east-1#pre2"
+    client.evaluations.base_url = "https://pre2-api-portal.pyromind.ai/api/v1"
+    transport = TokenError("redacted transport diagnostic")
+    transport.__cause__ = SSLError("private exception")
+    client.get_gpu_info.side_effect = transport
+    client.evaluations.list_jobs.side_effect = PyroMindAPIError(
+        "Unauthorized", status_code=401
+    )
+    result = check_evaluation_routes(client)
+    assert result["gpu"] == {"stage": "token_exchange", "error": "SSLError"}
+    assert result["jobs"]["stage"] == "jobs"
+    assert result["jobs"]["http_status"] == 401
+    assert "private exception" not in str(result)
+    client.evaluations.create_run.assert_not_called()
+
+
+def test_create_run_token_failure_resumes_existing_job(environment):
+    request, _, create, client = environment
+    work = create(request)
+    client.evaluations.create_run.side_effect = [
+        TokenError("token exchange rejected (HTTP 401)"),
+        {"id": 8},
+    ]
+    blocked = work.submit(client, "pass")
+    assert blocked["stage"] == "token_exchange"
+    assert blocked["job_id"] == 31
+    assert blocked["http_status"] == 401
+    assert work.submit(client, None)["run_id"] == 8
+    client.evaluations.create_job.assert_called_once()
+    client.evaluations.list_runs.assert_not_called()
+
+
+def test_create_job_failure_remains_visible_while_reconciling(environment):
+    request, _, create, client = environment
+    work = create(request)
+    client.evaluations.create_job.side_effect = PyroMindAPIError(
+        "gateway response", status_code=503
+    )
+    client.evaluations.list_jobs.return_value = {"items": []}
+
+    first = work.submit(client, "pass")
+    pending = work.submit(client, None)
+    assert first["http_status"] == 503
+    assert pending["reason"] == "Job submission awaits reconciliation"
+    assert pending["submission_failure"]["http_status"] == 503
+    assert pending["submission_failure"]["stage"] == "create_job"
+    client.evaluations.create_job.assert_called_once()
+
+
+def test_sdk_task_id_reconciles_kafka_with_owner_and_route(environment, tmp_path):
+    request, _, create, client = environment
+    work = create(request)
+    client.evaluations.create_run.return_value = {
+        "id": 69,
+        "task_id": 1639,
+        "user_id": 10000633,
+    }
+    receipt = work.submit(client, "pass")
+    assert receipt["task_id"] == 1639 and receipt["workflow_id"] is None
+
+    wake = Mock()
+    store = CheckpointEvaluations(tmp_path, on_event=wake)
+    scope = dict(
+        owner="account",
+        conversation="conversation",
+        project="project",
+        route="cn-east-1#pre2",
+    )
+    attempt, _ = store.register(
+        **scope,
+        training_run="train",
+        node="eval",
+        checkpoint="/workspace/ck-1",
+        step=1,
+        kind="checkpoint",
+        attempt=1,
+        config={},
+    )
+    store.record(attempt, receipt)
+    event: dict[str, Any] = dict(
+        route=scope["route"],
+        owner="10000633",
+        workflow_id="1639",
+        message_id="event-1",
+        node="infer",
+        payload={"status": "Succeeded"},
+    )
+    assert not store.add_event(**{**event, "route": "cn-east-1"})
+    assert not store.add_event(**{**event, "owner": scope["owner"]})
+    assert not store.add_event(**{**event, "owner": "other"})
+    wake.assert_not_called()
+    assert store.add_event(**event)
+    assert store.add_event(**event)
+    wake.assert_called_once_with("conversation")
+    assert store.add_event(
+        **{
+            **event,
+            "workflow_id": "wf-eval-69",
+            "task_id": "1639",
+            "message_id": "event-2",
+        }
+    )
+    store.record(attempt, {**receipt, "workflow_id": "wf-eval-69"})
+    assert store.add_event(**{**event, "message_id": "event-3"})
+    assert not store.add_event(
+        **{
+            **event,
+            "workflow_id": "wrong-workflow",
+            "task_id": "1639",
+            "message_id": "event-4",
+        }
+    )
+    assert store.attempts(**scope)[0]["status"] == "running"
+    retry: dict[str, Any] = dict(
+        **scope,
+        training_run="train",
+        node="eval",
+        checkpoint="/workspace/ck-1",
+        step=1,
+        kind="checkpoint",
+        attempt=2,
+        config={},
+    )
+    with pytest.raises(ValueError, match="attempt 1 is still active"):
+        store.register(**retry)
+    store.record(attempt, {**receipt, "task_status": "Pending"})
+    assert store.attempts(**scope)[0]["status"] == "waiting"
+    with pytest.raises(ValueError, match="attempt 1 is still active"):
+        store.register(**retry)
+    store.record(attempt, {**receipt, "phase": "failed"})
+    new_attempt, _ = store.register(**retry)
+    assert new_attempt != attempt
+
+
+def test_retry_supersedes_only_unsubmitted_waiting_attempts(tmp_path):
+    store = CheckpointEvaluations(tmp_path)
+    scope = dict(
+        owner="user", conversation="conversation", project="project", route="pre2"
+    )
+    config: dict[str, Any] = dict(
+        **scope,
+        training_run="train",
+        node="eval",
+        checkpoint="/workspace/ck-1",
+        step=1,
+        kind="checkpoint",
+        attempt=1,
+        config={"gpu_product": "H20"},
+    )
+    key, worker = store.register(**config)
+    store.record(key, {"status": "waiting", "reason": "gpu_unavailable"})
+    next_key, next_worker = store.register(
+        **{**config, "attempt": 2, "config": {"gpu_product": "NVIDIA-H20"}}
+    )
+    assert worker == next_worker and key != next_key
+    terminal = store.terminal_receipt(key)
+    assert terminal is not None and terminal["reason"] == "superseded"
+    assert store.terminal_receipt(next_key) is None
+    store.record(key, {"phase": "submitted", "run_id": 99})
+    assert [row["status"] for row in store.attempts(**scope)] == ["failed", "waiting"]
+
+
+def test_checkpoint_watch_is_idempotent_and_skips_bad_manifests(tmp_path):
+    store = CheckpointEvaluations(tmp_path)
+    storage = Storage()
+    scope = dict(
+        owner="user", conversation="conversation", project="project", route="pre2"
+    )
+    store.watch(
+        **scope,
+        training_run="train",
+        training_node="sft",
+        directory="/workspace/train",
+        config={
+            "training_run": "train",
+            "node_id": "eval",
+            "recipe": "pcb",
+            "rubric": "JSON",
+            "sample_data": "/workspace/data.jsonl",
+            "gpu_product": "NVIDIA-H20",
+        },
+    )
+    (watch,) = store.watches("user", "pre2", conversation="conversation")
+    evidence = {
+        "training_run": "train",
+        "training_node": "sft",
+        "step": 4,
+        "checkpoint": "/workspace/train/checkpoint-4",
+        "model_path": "/workspace/models/step-4",
+    }
+    storage.write(
+        "/train/checkpoint-2/checkpoint-ready.json", json.dumps(evidence).encode()
+    )
+    storage.write(
+        "/train/checkpoint-4/checkpoint-ready.json", json.dumps(evidence).encode()
+    )
+    for _ in range(2):
+        assert refresh_watch(store, watch, storage) == ["checkpoint-2"]
+    (row,) = store.attempts(**scope)
+    assert row["step"] == 4 and row["status"] == "waiting"
+    assert row["config"]["model_path"] == "/workspace/models/step-4"
+    assert store.remember_watch_steps(watch, {4, 6}) == {4, 6}
+    restarted = CheckpointEvaluations(tmp_path)
+    current_steps = {4, 8}
+    observed = restarted.remember_watch_steps(watch, current_steps)
+    assert observed == {4, 6, 8}
+    record_missing_checkpoints(restarted, watch, observed - current_steps)
+    record_missing_checkpoints(restarted, watch, observed - current_steps)
+    remaining, missing = restarted.attempts(**scope)
+    assert (remaining["step"], remaining["status"]) == (4, "waiting")
+    assert (missing["step"], missing["status"]) == (6, "failed")
+    assert missing["receipt"]["error"] == "Saved checkpoint disappeared before Eval"
+
+
+@pytest.mark.parametrize("kind", ["full", "lora"])
+def test_native_checkpoint_starts_each_evaluation_after_its_own_model_is_ready(
+    tmp_path, kind
+):
+    store = CheckpointEvaluations(tmp_path)
+    storage = Storage()
+    scope = dict(
+        owner="user", conversation="conversation", project="project", route="pre2"
+    )
+    store.watch(
+        **scope,
+        training_run="project:sft:1",
+        training_node="sft",
+        directory="/workspace/train",
+        config={
+            "managed": True,
+            "training_run": "project:sft:1",
+            "node_id": "eval",
+            "recipe": "fixed",
+            "rubric": "JSON",
+            "sample_data": "/workspace/data.jsonl",
+            "gpu_product": "NVIDIA-H20",
+        },
+    )
+    [watch] = store.watches("user", "pre2", conversation="conversation")
+    nodes = [
+        {
+            "id": "trainer",
+            "data": {
+                "nodeType": "ModelTrainSFTNode",
+                "config": {"output_path": "/workspace/train"},
+            },
+        },
+        {
+            "id": "base",
+            "data": {
+                "nodeType": "ModelConfigBuilderNode",
+                "config": {"model_path": "/workspace/base"},
+            },
+        },
+        {"id": "adapter", "data": {"nodeType": "LoraConfigBuilderNode"}},
+    ]
+    edges = [
+        {"source": "base", "target": "trainer", "targetHandle": "model_config"},
+    ]
+    if kind == "lora":
+        edges.append(
+            {"source": "adapter", "target": "trainer", "targetHandle": "lora_config"}
+        )
+    producer = checkpoint_producer({"nodes": nodes, "edges": edges})
+    assert producer.kind == kind
+    if kind == "lora":
+        assert producer.base_model == "/workspace/base"
+    expected = {
+        18: "/workspace/train/checkpoint-18" + ("/merged" if kind == "lora" else ""),
+        36: "/workspace/train/checkpoint-36" + ("/merged" if kind == "lora" else ""),
+    }
+    merged = {36}  # Step 36 can become ready before the merge for step 18.
+    merge = Mock(side_effect=lambda _, step: expected[step] if step in merged else None)
+    for step in expected:
+        path = f"/train/checkpoint-{step}"
+        if kind == "full":
+            storage.write(f"{path}/config.json", b"{}")
+            storage.write(f"{path}/model.safetensors", b"weights")
+        else:
+            storage.write(f"{path}/adapter_config.json", b"{}")
+            storage.write(f"{path}/adapter_model.safetensors", b"weights")
+    assert (
+        refresh_watch(store, watch, storage, producer=producer, prepare_adapter=merge)
+        == []
+    )
+    assert store.attempts(**scope) == []
+    storage.write("/train/checkpoint-36/trainer_state.json", b'{"global_step":36}')
+    refresh_watch(store, watch, storage, producer=producer, prepare_adapter=merge)
+    [row] = store.attempts(**scope)
+    assert row["step"] == 36 and row["config"]["model_path"] == expected[36]
+    assert comparison_evidence(watch, [row], {18, 36}) is None
+    storage.write("/train/checkpoint-18/trainer_state.json", b'{"global_step":18}')
+    refresh_watch(store, watch, storage, producer=producer, prepare_adapter=merge)
+    if kind == "lora":
+        assert len(store.attempts(**scope)) == 1
+        merged.add(18)
+    for _ in range(2):
+        refresh_watch(store, watch, storage, producer=producer, prepare_adapter=merge)
+    rows = store.attempts(**scope)
+    assert {row["step"]: row["config"]["model_path"] for row in rows} == expected
+    if kind == "full":
+        merge.assert_not_called()
+    assert all(
+        f"/train/checkpoint-{step}/checkpoint-ready.json" in storage
+        for step in expected
+    )
+    for item in rows:
+        store.record(
+            item["id"],
+            {"phase": "report_ready", "report_path": f"/report/{item['step']}"},
+        )
+    reports = comparison_evidence(watch, store.attempts(**scope), {18, 36})
+    assert reports is not None
+    result = deliver_checkpoint_comparison(
+        storage,
+        watch,
+        reports,
+        {"selected_step": 36, "summary": "Step 36", "findings": []},
+    )
+    store.record_summary(watch, result)
+    receipt = store.summary(watch)
+    assert receipt is not None and receipt["selected_model"] == expected[36]
+    assert result["path"] in storage
+
+
+def test_full_qwen_checkpoint_exports_legacy_metadata_before_inference(environment):
+    request, _, _, _ = environment
+    directory = "/workspace/train"
+    checkpoint = f"{directory}/checkpoint-{request.step}"
+    path = checkpoint.removeprefix("/workspace")
+    request = request.model_copy(
+        update={"checkpoint": checkpoint, "model_path": checkpoint}
+    )
+    watch = {
+        "training_run": request.training_run,
+        "training_node": "sft",
+        "directory": directory,
+        "config": {"node_id": request.node_id, "managed": True},
+    }
+    metadata = {
+        "checkpoint-ready.json": {
+            "training_run": request.training_run,
+            "training_node": watch["training_node"],
+            "step": request.step,
+            "checkpoint": checkpoint,
+            "model_path": checkpoint,
+        },
+        "config.json": {"model_type": "qwen3_vl", "transformers_version": "5.2.0"},
+        "tokenizer_config.json": {
+            "eos_token": "<|im_end|>",
+            "extra_special_tokens": ["<|im_end|>", "<|image_pad|>"],
+            "additional_special_tokens": ["<|im_end|>"],
+        },
+        "processor_config.json": {
+            "processor_class": "Qwen3VLProcessor",
+            "image_processor": {"patch_size": 16, "merge_size": 2},
+            "video_processor": {"fps": 2},
+        },
+    }
+    storage = Storage(
+        {
+            f"{path}/{name}": json.dumps(value).encode()
+            for name, value in metadata.items()
+        }
+    )
+    storage.write(f"{path}/tokenizer.json", b"original tokenizer")
+    storage.write(f"{path}/model.safetensors", b"original weights")
+    original = dict(storage)
+
+    prepare_full_checkpoint_for_inference(
+        storage, {**watch, "training_run": "unrelated"}, request
+    )
+    assert storage == original
+    prepare_full_checkpoint_for_inference(storage, watch, request)
+    assert json.loads(storage[f"{path}/tokenizer_config.json"]) == {
+        "eos_token": "<|im_end|>",
+        "additional_special_tokens": ["<|im_end|>", "<|image_pad|>"],
+    }
+    assert json.loads(storage[f"{path}/preprocessor_config.json"]) == {
+        "patch_size": 16,
+        "merge_size": 2,
+        "processor_class": "Qwen3VLProcessor",
+    }
+    video = f"{path}/video_preprocessor_config.json"
+    assert json.loads(storage[video]) == {
+        "fps": 2,
+        "processor_class": "Qwen3VLProcessor",
+    }
+    for name in (
+        "checkpoint-ready.json",
+        "processor_config.json",
+        "tokenizer.json",
+        "model.safetensors",
+    ):
+        assert storage[f"{path}/{name}"] == original[f"{path}/{name}"]
+    storage.write(video, b'{"fps": 5}')
+    prepared = dict(storage)
+    prepare_full_checkpoint_for_inference(storage, watch, request)
+    assert storage == prepared
+
+
+def test_frozen_metric_order_rejects_a_disagreeing_selection(tmp_path):
+    ledger, storage = CheckpointEvaluations(tmp_path), Storage()
+    scope = {"owner": "owner", "conversation": "scope", "route": "pre2"}
+    watch = {
+        **scope,
+        "project": "project",
+        "training_run": "train",
+        "config": {"node_id": "eval"},
+    }
+    order = ["macro_f1", "fail_recall", "box_f1"]
+    reports = [
+        {
+            "attempt_id": str(step),
+            "step": step,
+            "checkpoint": f"/workspace/checkpoint-{step}",
+            "model_path": f"/workspace/model-{step}",
+            "status": "completed",
+            "metrics": dict(zip(order, values, strict=True), ranking_order=order),
+        }
+        for step, values in ((9, (0.283, 0.294, 0.052)), (18, (0.272, 0.735, 0.19)))
+    ]
+    result = {"selected_step": 18, "summary": "Higher fail recall", "findings": []}
+    ledger.record_summary(watch, {**result, "reports": reports})
+    assert ledger.has_active_attempts(**scope)
+    with pytest.raises(ValueError, match="frozen checkpoint ranking order"):
+        deliver_checkpoint_comparison(storage, watch, reports, result)
+    assert not storage
+
+    corrected = deliver_checkpoint_comparison(
+        storage,
+        watch,
+        reports,
+        {**result, "selected_step": 9, "summary": "Higher Macro-F1"},
+    )
+    ledger.record_summary(watch, corrected)
+    assert corrected["ranking_order"] == order
+    assert corrected["selected_model"] == "/workspace/model-9"
+    assert not corrected["path"].endswith("/comparison.json")
+    assert not ledger.has_active_attempts(**scope)
+
+
+def test_checkpoint_comparison_retains_prior_report_when_unranked_eval_is_retried():
+    storage = Storage()
+    watch = {"training_run": "train", "config": {"node_id": "eval"}}
+    rows = [
+        {
+            "attempt_id": f"attempt-{step}",
+            "step": step,
+            "checkpoint": f"/workspace/checkpoint-{step}",
+            "model_path": f"/workspace/model-{step}",
+            "status": "completed",
+            "metrics": {"macro_f1": 0.5},
+        }
+        for step in (9, 18)
+    ]
+    first = deliver_checkpoint_comparison(
+        storage, watch, rows, {"selected_step": 9, "summary": "First", "findings": []}
+    )
+    retried = [{**rows[0], "attempt_id": "step-9-retry"}, rows[1]]
+    selection = {"selected_step": 18, "summary": "Retried", "findings": []}
+    second = deliver_checkpoint_comparison(storage, watch, retried, selection)
+
+    assert second["path"] != first["path"]
+    assert json.loads(storage.read(first["path"]))["selected_step"] == 9
+    assert json.loads(storage.read(second["path"]))["selected_step"] == 18
+    assert deliver_checkpoint_comparison(storage, watch, retried, selection) == second
+
+
+def test_approved_checkpoint_order_overrides_scorer_order(tmp_path):
+    ledger, storage = CheckpointEvaluations(tmp_path), Storage()
+    scope = {"owner": "owner", "conversation": "scope", "route": "pre2"}
+    watch = {
+        **scope,
+        "project": "project",
+        "training_run": "train",
+        "config": {"node_id": "eval"},
+    }
+    criteria = "Rank by Macro-F1, breaking ties by fail recall, then label accuracy."
+    order = ["macro_f1", "per_class.fail.recall", "label_accuracy"]
+    reports = [
+        {
+            "attempt_id": str(step),
+            "step": step,
+            "checkpoint": f"/workspace/checkpoint-{step}",
+            "model_path": f"/workspace/model-{step}",
+            "status": "completed",
+            "metrics": {
+                "ranking_order": ["label_accuracy"],
+                "macro_f1": 0.4,
+                "label_accuracy": accuracy,
+                "per_class": {"fail": {"recall": recall}},
+            },
+        }
+        for step, accuracy, recall in ((9, 0.4, 0.8), (18, 0.5, 0.6))
+    ]
+    result = {"selected_step": 18, "summary": "Selected checkpoint", "findings": []}
+    with pytest.raises(ValueError, match="frozen checkpoint ranking order"):
+        deliver_checkpoint_comparison(
+            storage,
+            watch,
+            reports,
+            result,
+            approved_order=order,
+            selection_criteria=criteria,
+        )
+    with pytest.raises(ValueError, match="numeric value for each metric"):
+        deliver_checkpoint_comparison(
+            storage,
+            watch,
+            reports,
+            result,
+            approved_order=["missing_metric"],
+            selection_criteria=criteria,
+        )
+    comparison = deliver_checkpoint_comparison(
+        storage,
+        watch,
+        reports,
+        {**result, "selected_step": 9},
+        approved_order=order,
+        selection_criteria=criteria,
+    )
+    assert comparison["ranking_order"] == order
+    assert comparison["selected_step"] == 9
+    ledger.record_summary(watch, comparison)
+    assert not ledger.has_active_attempts(**scope)
+
+
+def test_approved_checkpoint_ranking_minimizes_error_rate():
+    reports = [
+        {
+            "status": "completed",
+            "step": step,
+            "metrics": {"macro_f1": 0.5, "business": {"false_accept_rate": rate}},
+        }
+        for step, rate in ((9, 0.2), (18, 0.1))
+    ]
+    order = ["macro_f1", "-business.false_accept_rate"]
+    assert rank_checkpoint_reports(reports, approved_order=order) == {
+        "order": order,
+        "eligible_steps": [18],
+    }
+    assert (
+        rank_checkpoint_reports(
+            reports,
+            approved_order=[
+                "business.false_accept_rate",
+                "-business.false_accept_rate",
+            ],
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("classification_rubric", "json_rubric"),
+    [
+        ("quality_class", "json_format"),
+        ("result_accuracy", "json_valid"),
+        ("classification", "json"),
+    ],
+)
+def test_checkpoint_comparison_uses_baseline_only_for_matching_samples(
+    classification_rubric,
+    json_rubric,
+):
+    path = "/init/metrics.json"
+    storage = Storage(
+        {
+            path: json.dumps(
+                {
+                    "total": 100,
+                    "evaluated_cases": [{"prediction": "a" * 60_000}],
+                    "rubric_metrics": {
+                        classification_rubric: {
+                            "classification": {
+                                "accuracy": 0.32,
+                                "macro_f1": 0.223,
+                                "confusion_matrix": {
+                                    "pass": {"pass": 20},
+                                    "defect": {"pass": 1, "defect": 20},
+                                    "fail": {"fail": 10},
+                                },
+                                "per_class": {
+                                    "defect": {"support": 25},
+                                    "fail": {"support": 25},
+                                },
+                            },
+                        },
+                        "localization": {"localization": {"f1": 0.021}},
+                        "defect_name": {"classification": {"accuracy": 0.0}},
+                        json_rubric: {"valid_rate": 0.99},
+                    },
+                }
+            ).encode(),
+        }
+    )
+    reference = {
+        "metrics_path": path,
+        "num_samples": 100,
+        "sample_ids_sha256": "same-samples",
+        "studio_task_id": "1871",
+    }
+    reports = [{"status": "completed", "verified_sample_ids_sha256": "same-samples"}]
+    baseline = load_checkpoint_baseline(storage, reference, reports)
+    assert baseline is not None
+    assert baseline["studio_task_id"] == "1871"
+    assert {item["label"]: item["value"] for item in baseline["metrics"]} == {
+        "evaluated_samples": 100,
+        "label_accuracy": 0.32,
+        "macro_f1": 0.223,
+        "box_f1": 0.021,
+        "name_match": 0.0,
+        "json_valid_rate": 0.99,
+        "false_accept_rate": 0.02,
+    }
+    reports[0]["verified_sample_ids_sha256"] = "different-samples"
+    assert load_checkpoint_baseline(storage, reference, reports) is None
+
+
+def test_lora_merge_reuses_task_and_checks_deployable_output(tmp_path, monkeypatch):
+    client, storage = Mock(), Storage()
+    validator = Mock(
+        return_value=WorkflowResourceValidationObservation(
+            valid=True,
+            validated_workflow={"nodes": [], "edges": []},
+        )
+    )
+    monkeypatch.setattr(
+        checkpoint_merge,
+        "ResourceValidatedWorkflowDslExecutor",
+        Mock(return_value=validator),
+    )
+    client.studio.create.return_value = SimpleNamespace(task_id="1678")
+    client.studio.get_task.return_value = SimpleNamespace(status="Running")
+    context = RequestContext(
+        user_id="owner",
+        profile_id="echomind",
+        x_cluster="cn-east-1#pre2",
+    )
+    producer = CheckpointProducer(
+        "/workspace/train", "lora", "/workspace/base", "qwen3vl"
+    )
+
+    def prepare():
+        return checkpoint_merge.prepare_checkpoint_adapter(
+            client,
+            context,
+            storage,
+            tmp_path,
+            producer,
+            training_task="54",
+            checkpoint="/workspace/train/checkpoint-36",
+            gpu_product="NVIDIA-H20",
+        )
+
+    assert prepare() is None
+    action = validator.call_args.args[0]
+    assert "model_path='/workspace/base'" in action.dsl
+    assert "lora_path='/workspace/train/checkpoint-36'" in action.dsl
+    assert "checkpoint-18" not in action.dsl
+    assert prepare() is None
+    model = action.dsl.split("output_path='", 1)[1].split("'", 1)[0]
+    client.studio.get_task.return_value = SimpleNamespace(status="Succeeded")
+    client.studio.get_node_output.return_value = {
+        "exit_code": "0",
+        "parameters": [{"name": "merged_model_path", "value": model}],
+    }
+    storage.write(model.removeprefix("/workspace") + "/config.json", b"{}")
+    assert prepare() is None
+    storage.write(model.removeprefix("/workspace") + "/model.safetensors", b"weights")
+    assert prepare() == prepare() == model
+    client.studio.create.assert_called_once()

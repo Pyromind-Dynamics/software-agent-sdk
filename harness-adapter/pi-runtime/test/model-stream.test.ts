@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createServer, type ServerResponse } from "node:http";
 import test from "node:test";
-import { modelIdleTimeoutMs } from "../src/model-stream.js";
+import { createAssistantMessageEventStream, isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
+import { modelIdleTimeoutMs, modelStreamWithIdleTimeout } from "../src/model-stream.js";
 import { createPiModelRuntime } from "../src/pi-model.js";
 
 test("model idle timeout has a bounded default and an explicit disable switch", () => {
@@ -11,6 +12,32 @@ test("model idle timeout has a bounded default and an explicit disable switch", 
     assert.throws(() => modelIdleTimeoutMs({ PYROMIND_PI_MODEL_IDLE_TIMEOUT_MS: value }));
   }
 });
+
+for (const reason of ["Upstream response stream was interrupted", "Upstream HTTP/2 stream failed"]) {
+  test(`the existing retry budget handles: ${reason}`, async () => {
+    const { model } = await createPiModelRuntime({ provider: "openai", modelId: "gateway-test",
+      apiKey: "test", baseUrl: "http://127.0.0.1:9000/v1" });
+    const message: AssistantMessage = {
+      role: "assistant", content: [], api: model.api, provider: model.provider, model: model.id,
+      timestamp: 0, stopReason: "error", errorMessage: reason,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    };
+    const streamed = await modelStreamWithIdleTimeout(model, undefined, () => {
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "error", reason: "error", error: message });
+      stream.end();
+      return stream;
+    }, 0).result();
+    assert.equal(isRetryableAssistantError(streamed), true);
+    assert.ok(streamed.errorMessage?.includes(reason));
+
+    const thrown = await modelStreamWithIdleTimeout(model, undefined, () => {
+      throw new Error(reason);
+    }).result();
+    assert.equal(isRetryableAssistantError(thrown), true);
+  });
+}
 
 function frame(response: ServerResponse, delta: object, reason: string | null = null): void {
   response.write(`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk",

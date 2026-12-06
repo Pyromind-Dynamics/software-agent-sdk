@@ -1,0 +1,11 @@
+.ex-multi-turn { padding: 16px; }
+.ex-multi-turn .conv-msg.conv-turn-flash {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  transition: outline-color .3s;
+}
+.ex-multi-turn .adv-table {
+  display: block;
+  max-height: 280px;
+  overflow: auto;
+}

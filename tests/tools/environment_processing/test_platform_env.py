@@ -6,6 +6,7 @@ import pytest
 
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_target,
+    platform_eval_run_url,
     platform_headers,
     platform_portal_url,
     resolve_platform_env,
@@ -49,3 +50,15 @@ def test_platform_route_uses_request_header(monkeypatch, route, target, header, 
 def test_explicit_env_is_stripped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("APP_ENV", "prod")
     assert resolve_platform_env("  pre2  ") == "pre2"
+
+
+@pytest.mark.parametrize(
+    ("route", "console"),
+    [
+        (None, "console.pyromind.ai"),
+        ("cn-east-1#pre", "pre-console.pyromind.ai"),
+        ("cn-east-1#pre2", "pre2-console.pyromind.ai"),
+    ],
+)
+def test_eval_run_links_open_the_platform_console(route, console):
+    assert platform_eval_run_url(158, route) == f"https://{console}/evaluation/runs/158"

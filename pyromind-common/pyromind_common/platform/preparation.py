@@ -21,26 +21,33 @@ from pathlib import Path, PurePosixPath
 from typing import IO, Any, Literal, Self, TypedDict
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from pyromind_common.platform.credentials import (
     dataflow_environment,
     dataset_key_parameter,
     runtime_environment_prefix,
 )
-from pyromind_common.platform.paths import to_agent_storage_path, to_storage_api_path
+from pyromind_common.platform.paths import (
+    WORKSPACE_ROOT,
+    to_agent_storage_path,
+    to_storage_api_path,
+)
 from pyromind_common.platform.recipe import (
     LOCAL_DATASET_STAGE_LOG,
     RECIPE_INPUT,
     RECIPE_OUTPUT,
+    VERIFIED_DATASET_SAMPLE,
     compose_recipe,
     dataset_public_profile,
+    dataset_recipe_fingerprint,
     read_prepared_dataset_recipe,
     recipe_asset,
 )
 from pyromind_common.platform.scene_core import (
     AGGREGATE_FILENAME,
     CLEANING_RUNTIME_FILENAMES,
+    DATAFLOW_REQUIREMENTS_FILENAME,
     DATAFLOW_RUNTIME_FILENAMES,
     MAX_CLEANING_SCRIPT_BYTES,
     RENDER_FILENAME,
@@ -57,6 +64,7 @@ from pyromind_common.platform.scene_core import (
     build_aggregate_command,
     build_edp_workflow,
     build_render_command,
+    prepare_pillow_runtime,
     runtime_bundle_fingerprint,
     runtime_public_names,
     validate_cleaning_script,
@@ -206,6 +214,9 @@ class _PipelineInputs(BaseModel):
     script_sha256: str
     runtime_directory: str
     runtime_sha256: str
+    pillow_requirement: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     model_profile: Literal["none", "text", "vision"]
     model_sha256: str
     output_schema: OutputSchema | None
@@ -249,6 +260,10 @@ def _pipeline_command(
         else None,
         support_file_name=inputs.support_file,
         local_python=local_python,
+        pillow_requirement=inputs.pillow_requirement,
+        runtime_prepared=bool(
+            inputs.pillow_requirement and options.prepare_script_path
+        ),
     )
 
 
@@ -295,8 +310,11 @@ def prepare_pipeline(
     runtime_dir: Path,
     run_id: UUID,
     train_fields: Mapping[str, str] | None = None,
+    train_uses_validation: bool = True,
 ) -> dict[str, Any]:
     """Freeze a pipeline revision; bind worker credentials only during submission."""
+    if options.fixed_validation_path and not train_uses_validation:
+        raise ValueError("A Train run without validation cannot bind fixed validation")
     resumed = options.mode == "resume"
     if resumed and options.resume_run_id != run_id:
         raise ValueError("resume_run_id must match the original run")
@@ -338,6 +356,13 @@ def prepare_pipeline(
     runtime_hash = runtime_bundle_fingerprint(
         effective_runtime, DATAFLOW_RUNTIME_FILENAMES
     )
+    pillow_requirement = None
+    if options.python_only:
+        requirements = (effective_runtime / DATAFLOW_REQUIREMENTS_FILENAME).read_text()
+        pins = re.findall(r"^Pillow==[0-9]+(?:\.[0-9]+)+$", requirements, re.M)
+        if len(pins) != 1:
+            raise ValueError("The Python-only Dataset runtime requires a pinned Pillow")
+        pillow_requirement = pins[0]
     script_hash = hashlib.sha256(script.read_bytes()).hexdigest()
     script_file = "pipeline.py"
     runtime_directory = "runtime"
@@ -390,6 +415,7 @@ def prepare_pipeline(
         input_path=to_storage_api_path(options.input_path),
         runtime_directory=runtime_directory,
         runtime_sha256=runtime_hash,
+        pillow_requirement=pillow_requirement,
         script_file=script_file,
         script_sha256=script_hash,
         model_profile=model_profile,
@@ -452,6 +478,12 @@ def prepare_pipeline(
             batch_label_source=options.batch_label_source,
             prepared_gateway=uses_gateway,
             train_fields=train_fields,
+            train_uses_validation=train_uses_validation,
+            runtime_setup=(
+                prepare_pillow_runtime(inputs.pillow_requirement)
+                if inputs.pillow_requirement and options.prepare_script_path
+                else None
+            ),
         )
         staging.write(
             "dataset-recipe.json",
@@ -492,7 +524,8 @@ def _verify_local_train_splits(
             if required:
                 raise ValueError(f"{path.name} must be nonempty")
             if receipt[f"{split}_rows"] != 0 or (
-                receipt[f"{split}_sha256"] != hashlib.sha256(b"").hexdigest()
+                receipt[f"{split}_sha256"]
+                not in (None, hashlib.sha256(b"").hexdigest())
             ):
                 raise ValueError(f"{path.name} changed after Dataset verification")
             continue
@@ -741,19 +774,43 @@ def _local_dataset_failure(
         "Empty message supervision or prompt",
         "Message image placeholders do not match top-level images",
         "Message images do not match training media order",
+        "The Message Train reader requires",
         "Vision image placeholders do not match training media",
+        "Incompatible Train reader types",
         "Sample does not identify one source record",
         "Sample duplicated across training or validation",
         "Empty training split",
         "Fixed train-time validation has changed",
         "Fixed validation overlaps with this batch",
         "Media resolves outside Storage",
+        "Missing relative image in the input manifest",
+        "Missing required Storage file",
         "Expected a regular Storage file without symlinks",
         "Pillow is required to decode training images",
         "Optional-field export check failed",
         *(f"cannot read {name}" for name in fields.values()),
     )
     reason = next((text for text in diagnostics if text in result.stderr), None)
+    if reason == "Missing relative image in the input manifest":
+        reason += (
+            "; resolve relative image paths against the original dataset directory"
+        )
+    if reason == "The Message Train reader requires":
+        match = re.search(
+            r"The Message Train reader requires (?:an (?:image|image_url) field "
+            r"on each image block|inline image blocks)",
+            result.stderr,
+        )
+        if match:
+            reason = match[0]
+    if reason == "Incompatible Train reader types":
+        match = re.search(
+            r"Incompatible Train reader types in [A-Za-z0-9_.\[\]-]{1,160}: "
+            r"(?:dict|list|str|number|bool) and (?:dict|list|str|number|bool)",
+            result.stderr,
+        )
+        if match:
+            reason = match[0]
     return LocalDatasetExecutionError(
         stage, directory, exit_code=result.returncode, diagnostic=reason
     )
@@ -776,11 +833,12 @@ def run_pipeline_locally(
         raise ValueError(
             "A Train run without validation must export the batch for training"
         )
+    workspace = files.root.resolve(strict=True)
     if (
         StagingDirectory.mounted(staging.local) != staging
         or staging.local.name != str(run_id)
         or staging.local.resolve() != staging.local
-        or not staging.local.is_relative_to(files.root.resolve(strict=True))
+        or not Path(WORKSPACE_ROOT).is_dir()
     ):
         raise ValueError("Local Dataset execution needs a fresh mounted run directory")
     staging.local.mkdir(parents=True)
@@ -793,6 +851,7 @@ def run_pipeline_locally(
         runtime_dir=runtime_dir,
         run_id=run_id,
         train_fields=train_fields,
+        train_uses_validation=train_uses_validation,
     )
     config = graph["nodes"][0]["data"]["config"]
     recipe = read_prepared_dataset_recipe(config["command"])
@@ -808,7 +867,7 @@ def run_pipeline_locally(
     _local_dataset_progress("runtime_preparation", started, staging.local)
     python = _prepare_local_dataset_runtime(
         runtime_dir=runtime_dir,
-        cwd=files.root,
+        cwd=workspace,
         environment=environment,
         directory=staging.local,
     )
@@ -836,6 +895,8 @@ def run_pipeline_locally(
             train_uses_validation and recipe.fixed_validation_path is None
         ),
         train_fields=train_fields,
+        train_uses_validation=recipe.train_uses_validation,
+        runtime_setup=recipe.runtime_setup,
     )
     exporter = next(asset for asset in recipe.assets if asset.role == "export")
     probe = [
@@ -857,7 +918,7 @@ def run_pipeline_locally(
     )
     execution, last_stage = _run_local_dataset_command(
         command,
-        cwd=files.root,
+        cwd=workspace,
         environment=environment,
         directory=staging.local,
         started=started,
@@ -869,6 +930,9 @@ def run_pipeline_locally(
         )
     _verify_local_train_splits(
         staging.local, uses_validation=train_uses_validation, fields=train_fields or {}
+    )
+    staging.write(
+        VERIFIED_DATASET_SAMPLE, dataset_recipe_fingerprint(recipe).encode("ascii")
     )
     counts = re.findall(
         r"^PYROMIND_DATASET_COUNTS source=[0-9]+ retained=[0-9]+ "

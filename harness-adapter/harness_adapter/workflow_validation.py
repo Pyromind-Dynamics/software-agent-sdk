@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
+from pyromind_common.platform.workflows import validate_sft_tracking
 from pyromind_common.tools.utils.platform_env import (
     platform_headers,
     platform_portal_url,
@@ -172,6 +173,16 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
     def validate_resources(
         self, workflow: dict[str, Any], *, headers: Mapping[str, str] | None = None
     ) -> WorkflowResourceValidationObservation:
+        try:
+            validate_sft_tracking(workflow)
+        except ValueError as exc:
+            return WorkflowResourceValidationObservation.from_text(
+                text=str(exc),
+                is_error=True,
+                valid=False,
+                failure_stage="platform_schema",
+                retryable=False,
+            )
         return self._request(
             self._resource_endpoint_url,
             workflow,

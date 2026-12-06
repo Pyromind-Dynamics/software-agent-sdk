@@ -8,13 +8,17 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from requests.adapters import HTTPAdapter
 
+from pyromind_common.platform.recipe import dataset_submission_filename
 from pyromind_common.platform.workflows import submit_workflow
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.echomind_chat import MANAGER_PROFILE
 from pyromind_runtime.application.plan_execution import (
+    DATASET_STUDIO_REOPENED,
     PLAN_PATH,
     UNSUBMITTED_TURN_PAUSED,
+    delivery_rows,
     pause_unsubmitted_plan_execution,
+    plan_evidence_instruction,
     plan_executions,
 )
 from pyromind_runtime.application.preparation import Preparations
@@ -25,8 +29,11 @@ from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
 from pyromind_runtime.domain.preparation import PreparationPolicy
-from pyromind_runtime.domain.snapshot import ExternalTaskState
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.snapshot import ExternalTaskState, TimelineOperation
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
@@ -135,6 +142,221 @@ async def _start_user_turn(case, command, *, context=None):
     )
 
 
+@pytest.mark.parametrize("requires_studio", [True, False])
+def test_approved_plan_explains_who_submits_the_current_dataset(
+    stopped_project, requires_studio
+):
+    case = stopped_project
+    task = case.task.model_copy(update={"requires_dataset_studio": requires_studio})
+    project = case.project.model_copy(
+        update={"plan": case.project.plan.model_copy(update={"tasks": (task,)})}
+    )
+    instructions = plan_evidence_instruction(project)
+    for detail in (
+        "same pipeline",
+        "run_pipeline_locally",
+        'out_ids["data_preparation"]',
+        "submit it during this turn",
+        "downstream blocked_by",
+    ):
+        assert (detail in instructions) is requires_studio
+
+
+async def test_train_waits_for_verified_dataset_studio_outputs(
+    stopped_project,
+):
+    case = stopped_project
+    dataset = case.task.model_copy(
+        update={
+            "requires_dataset_studio": True,
+            "outputs": (PlanOutput(name="train_messages", kind="dataset"),),
+        }
+    )
+    train = case.task.model_copy(
+        update={
+            "id": "train",
+            "stage_id": "train",
+            "inputs": (
+                PlanInput(
+                    name="data", task_id=dataset.id, output_name="train_messages"
+                ),
+            ),
+        }
+    )
+    plan = case.project.plan
+    train_stage = plan.stages[0].model_copy(update={"id": "train", "kind": "train"})
+    project = case.project.model_copy(
+        update={
+            "plan": plan.model_copy(
+                update={
+                    "tasks": (dataset, train),
+                    "stages": (*plan.stages, train_stage),
+                }
+            )
+        }
+    )
+    case.runtime.get_project.return_value = project
+    row = {**case.row, "business_status": "completed"}
+    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    snapshot = case.store.load_snapshot()
+    run = case.runtime._plan_attempt(snapshot, project, dataset.id)
+    assert run is not None and run.state in {"preparing", "needs_input"}
+
+    def blockers():
+        return case.runtime._submission_prerequisites(
+            case.store, case.store.load_snapshot(), project, train
+        )
+
+    assert blockers() == [dataset.id]
+    output_dir = "/workspace/project/dataset/full"
+    reference = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=dataset.id,
+        attempt=2,
+    )
+    correlation = case.store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=project.conversation_id,
+            task_kind="data_preparation",
+            cluster=project.cluster,
+            execution=reference,
+        )
+    )
+    case.runtime.register_external_task(
+        project.conversation_id,
+        {
+            "task_id": "123",
+            "kind": "data_preparation",
+            "status": "succeeded",
+            "output_dir": output_dir,
+            "correlation": correlation.model_dump(mode="json"),
+        },
+    )
+    run = run.model_copy(update={"state": "succeeded", "platform_task_id": "123"})
+    for path, expected in (
+        ("/workspace/sample/train_messages.jsonl", [dataset.id]),
+        (f"{output_dir}/../sample/train_messages.jsonl", [dataset.id]),
+        (f"{output_dir}/train_messages.jsonl", []),
+    ):
+        case.runtime._record_execution(
+            case.store,
+            run.model_copy(update={"execution_outputs": {"train_messages": path}}),
+        )
+        assert blockers() == expected
+
+    canonical = f"{output_dir}/train_messages.jsonl"
+    shared_copy = "/workspace/run/train.jsonl"
+    stored = run.model_copy(
+        update={
+            "execution_outputs": {"train_messages": shared_copy},
+            "delivery_outputs": {"train_messages": shared_copy},
+            "report_state": "ready",
+        }
+    )
+    correction = {**row, "verified_outputs": {"train_messages": canonical}}
+    [effective] = delivery_rows(
+        project, [correction], (stored,), dataset_output_dirs={run.run_id: output_dir}
+    )
+    assert effective["verified_outputs"]["train_messages"] == canonical
+    [untrusted] = delivery_rows(
+        project,
+        [
+            {
+                **correction,
+                "verified_outputs": {"train_messages": "/workspace/other/train.jsonl"},
+            }
+        ],
+        (stored,),
+        dataset_output_dirs={run.run_id: output_dir},
+    )
+    assert untrusted["verified_outputs"]["train_messages"] == shared_copy
+
+    retry = {**case.row, "attempt": 3, "business_status": "pending"}
+    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [retry]}))
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    snapshot = case.store.load_snapshot()
+    assert case.runtime._plan_attempt(snapshot, project, dataset.id).plan_attempt == 2
+
+    (train_attempt,) = plan_executions(
+        project,
+        [{"id": train.id, "stage_id": train.stage_id, "business_status": "failed"}],
+    )
+    case.runtime._record_execution(
+        case.store, train_attempt.model_copy(update={"platform_task_id": "124"})
+    )
+    case.runtime.register_external_task(
+        project.conversation_id,
+        {"task_id": "124", "kind": "workflow_run", "status": "failed"},
+    )
+    queued_train = train_attempt.model_copy(
+        update={
+            "run_id": f"{project.project_id}:{train.id}:2",
+            "plan_attempt": 2,
+            "state": "queued",
+        }
+    )
+    case.runtime._record_execution(case.store, queued_train)
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    snapshot = case.store.load_snapshot()
+    assert case.runtime._plan_attempt(snapshot, project, dataset.id).plan_attempt == 3
+
+
+async def test_preparing_execution_returns_to_pending_when_no_job_was_submitted(
+    stopped_project,
+):
+    case = stopped_project
+    pending = {**case.row, "business_status": "pending"}
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [pending]})
+    )
+
+    await case.runtime._capture_plan_progress(case.active, case.store)
+
+    run = case.runtime._plan_attempt(
+        case.store.load_snapshot(), case.project, case.task.id
+    )
+    assert run is not None and run.run_id == case.execution.run_id
+    assert run.state == "queued" and run.platform_task_id is None
+
+
+async def test_pending_ledger_reopens_local_dataset_for_its_first_studio_job(
+    stopped_project,
+):
+    case = stopped_project
+    case.runtime._record_execution(
+        case.store,
+        case.execution.model_copy(
+            update={
+                "state": "succeeded",
+                "report_state": "ready",
+                "execution_outputs": {
+                    "train_messages": "/workspace/sample/train.jsonl"
+                },
+                "delivery_outputs": {"train_messages": "/workspace/sample/train.jsonl"},
+            }
+        ),
+    )
+    row = {**case.row, "business_status": "pending"}
+    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    reopened = case.runtime._plan_attempt(
+        case.store.load_snapshot(), case.project, case.task.id
+    )
+    assert reopened is not None and reopened.state == "needs_input"
+    assert reopened.plan_attempt == case.execution.plan_attempt
+    assert reopened.blockers == (DATASET_STUDIO_REOPENED, UNSUBMITTED_TURN_PAUSED)
+    assert reopened.platform_task_id is None
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    assert (
+        case.runtime._plan_attempt(
+            case.store.load_snapshot(), case.project, case.task.id
+        )
+        == reopened
+    )
+
+
 async def test_first_sdk_context_keeps_admitted_scope_before_running_is_persisted(
     stopped_project, monkeypatch
 ):
@@ -216,6 +438,140 @@ async def test_pending_user_admissions_do_not_guess_the_current_turn(stopped_pro
     entries = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
     assert all(not entry["is_current_turn"] for entry in entries)
     assert not case.adapter.external_task_notifications
+
+
+@pytest.mark.parametrize("recovered_on_read", [False, True])
+async def test_cleared_ledger_blocker_exposes_the_same_attempt_to_continue(
+    stopped_project,
+    recovered_on_read,
+):
+    case = stopped_project
+    case.runtime._record_execution(
+        case.store,
+        case.execution.model_copy(
+            update={"state": "needs_input", "waiting_reason": "Awaiting configuration"}
+        ),
+    )
+    pending = {**case.row, "business_status": "pending"}
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [pending]})
+    )
+
+    if recovered_on_read:
+        await case.runtime._recover_saved_project_step(
+            case.store, case.store.load_snapshot(), case.context
+        )
+    else:
+        await case.runtime._capture_plan_progress(case.active, case.store)
+
+    snapshot = case.store.load_snapshot()
+    (resumable,) = snapshot.experiment_executions
+    assert resumable.run_id == case.execution.run_id
+    assert resumable.blockers == (UNSUBMITTED_TURN_PAUSED,)
+    assert not snapshot.experiment_queue
+
+
+async def test_continue_after_model_error_reuses_the_unsubmitted_attempt(
+    stopped_project,
+):
+    case = stopped_project
+    case.store.append(
+        ProductEvent(
+            conversation_id=case.project.conversation_id,
+            event_id="interrupted-model-turn",
+            type="status.changed",
+            payload={"status": "error"},
+        )
+    )
+    assert case.store.load_snapshot().status == "error"
+    command = UserMessageCommand(
+        command_id="continue-interrupted-plan",
+        immediate=True,
+        content=(TextContent(text="继续当前步骤"),),
+    )
+    entries = await _start_user_turn(case, command)
+    [current] = [entry for entry in entries if entry["is_current_turn"]]
+    assert (current["task_id"], current["attempt"]) == (case.task.id, 2)
+    assert current["out_ids"]["data_preparation"]
+    (run,) = case.store.load_snapshot().experiment_executions
+    assert run.run_id == case.execution.run_id
+
+
+@pytest.mark.parametrize("signed", [True, False])
+@pytest.mark.parametrize("state", ["preparing", "queued"])
+async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
+    stopped_project,
+    monkeypatch,
+    signed,
+    state,
+):
+    case = stopped_project
+    task = case.task.model_copy(update={"requires_dataset_studio": True})
+    project = case.project.model_copy(
+        update={
+            "plan": case.project.plan.model_copy(update={"tasks": (task,)}),
+        }
+    )
+    case.runtime.get_project.return_value = project
+    command = UserMessageCommand(
+        command_id="resume-without-ledger",
+        immediate=True,
+        content=(TextContent(text="继续数据准备"),),
+    )
+    [current] = await _start_user_turn(case, command)
+    receipt = {
+        "task_id": "431",
+        "workflow_id": "approved-workflow",
+        "out_id": current["out_ids"]["data_preparation"] if signed else "unsigned",
+    }
+    snapshot = case.store.load_snapshot()
+    validation = TimelineOperation(
+        item_id="validation",
+        started_seq=snapshot.through_seq,
+        status="completed",
+        name="validate_workflow_dsl",
+        details={"workflow_id": receipt["workflow_id"]},
+        run_id=command.command_id,
+    )
+    (run,) = snapshot.experiment_executions
+    snapshot = snapshot.model_copy(
+        update={
+            "timeline": (*snapshot.timeline, validation),
+            "experiment_executions": (run.model_copy(update={"state": state}),),
+        }
+    )
+    reader = AsyncMock(return_value={"id": receipt["workflow_id"]})
+    monkeypatch.setattr(case.runtime, "_accepted_workflow_reader", reader)
+    monkeypatch.setattr(
+        case.adapter, "read_workspace_text", AsyncMock(return_value=json.dumps(receipt))
+    )
+    monkeypatch.setattr(
+        "pyromind_runtime.application.conversation_runtime.validated_init_graphs",
+        lambda _snapshot: {receipt["workflow_id"]: {"nodes": []}},
+    )
+    output = "/workspace/approved-project/outputs/dataset/attempt_2"
+    monkeypatch.setattr(
+        "pyromind_runtime.application.conversation_runtime.matching_dataset_recipe",
+        lambda *_args: SimpleNamespace(
+            output_directory=output,
+            replay_of_task_id=None,
+            assets=(SimpleNamespace(path=f"{output}/recipe-assets/hash/pipeline.py"),),
+        ),
+    )
+    restored = await case.runtime._recover_dataset_submissions(
+        case.store,
+        snapshot,
+        project,
+        [] if signed else [{**case.row, "platform_task_id": "431"}],
+        case.context,
+    )
+    assert restored is signed
+    assert [task.task_id for task in case.store.load_snapshot().external_tasks] == (
+        ["431"] if signed else []
+    )
+    assert case.adapter.read_workspace_text.await_args.args[1].endswith(
+        dataset_submission_filename(case.execution.run_id)
+    )
 
 
 async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(

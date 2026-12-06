@@ -280,7 +280,8 @@ def test_prepared_shard_reaches_native_sdk_http_with_api_key_only(
     path, payload = studio_http.requests[0]
     assert path == "/studio/tasks"
     headers = {name.lower(): value for name, value in studio_http.headers[0].items()}
-    assert headers["authorization"] == "Bearer test-key"
+    assert headers["authorization"] == "Bearer test-ticket"
+    assert len(studio_http.token_requests) == 1
     assert "cookie" not in headers
     assert payload["out_id"] == "signed-edp-context"
     command = payload["workflow"]["nodes"][0]["data"]["config"]["command"]

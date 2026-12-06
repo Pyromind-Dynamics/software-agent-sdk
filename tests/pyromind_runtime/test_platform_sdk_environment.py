@@ -10,7 +10,10 @@ import pytest
 from pyromind_sdk import PyroMindAPIClient
 
 import harness_adapter.pi_adapter.business_tool_host as host_module
-from harness_adapter.pi_adapter.actor_workspace import ActorStartupUnconfirmed
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorStartupUnconfirmed,
+    ActorTransport,
+)
 from harness_adapter.pi_adapter.adapter import PI_CAPABILITIES, PiAdapter, _PiSession
 from harness_adapter.pi_adapter.business_tool_host import (
     PLATFORM_SDK_TOOL_NAMES,
@@ -373,18 +376,28 @@ async def test_sdk_rpc_credentials_failure_returns_no_environment(
     task_context.assert_not_awaited()
 
 
+@pytest.mark.parametrize("ca_bundle", [None, "/etc/ssl/certs/actor-ca.pem"])
 async def test_fixed_actor_keeps_local_sdk_when_portal_key_is_unavailable(
-    monkeypatch, sdk_session
+    monkeypatch, sdk_session, ca_bundle
 ):
     adapter, session, host = sdk_session
     monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_URL", "http://router.test")
     monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_TARGET", "dev/test")
+    if ca_bundle:
+        monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE", ca_bundle)
+    else:
+        monkeypatch.delenv("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE", raising=False)
     actor = FixedActorExecutionManager.from_env()
     assert actor is not None
     monkeypatch.setattr(adapter, "_sandbox", actor)
     monkeypatch.setattr(adapter, "_terminal_backend", "sandbox")
     python = "/tmp/actor-sdk/bin/python"
     monkeypatch.setattr(actor, "sdk_python", AsyncMock(return_value=python))
+    monkeypatch.setattr(
+        ActorTransport,
+        "execute",
+        Mock(side_effect=httpx.ConnectError("Optional processor probe unavailable")),
+    )
     monkeypatch.setattr(
         actor, "debug_state_path", AsyncMock(return_value="/workspace/state")
     )
@@ -401,6 +414,9 @@ async def test_fixed_actor_keeps_local_sdk_when_portal_key_is_unavailable(
     second = await adapter._runner_request(session, "platform.sdk_environment", {})
     assert second["PYROMIND_API_KEY"] == "fresh-ak"
     assert second["PYROMIND_SDK_PYTHON"] == python
+    assert "PYROMIND_TRAIN_PROCESSOR_PYTHON" not in second
+    assert second.get("REQUESTS_CA_BUNDLE") == ca_bundle
+    assert second.get("SSL_CERT_FILE") == ca_bundle
     signing.assert_awaited_once()
 
 
@@ -996,3 +1012,179 @@ async def test_sdk_rpc_refreshes_and_masks_rotated_keys_before_events(
     session.context = replace(session.context, cookie=None)
     assert await adapter._runner_request(session, "platform.sdk_environment", {}) == {}
     assert provider.await_count == 2
+
+
+async def test_eval_checks_project_route_before_access_key_exchange(
+    monkeypatch, sdk_session
+):
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind", tool_allowlist=["terminal", "run_checkpoint_eval"]
+    )
+    session.context = replace(
+        session.context, profile_id="echomind", x_cluster="cn-east-1"
+    )
+    exchange = AsyncMock()
+    monkeypatch.setattr(host, "sdk_environment", exchange)
+
+    with pytest.raises(ValueError, match=r"pre2.*bound to cn-east-1"):
+        await adapter._checkpoint_eval(
+            session, {"operation": "preflight", "expected_cluster": "cn-east-1#pre2"}
+        )
+
+    exchange.assert_not_awaited()
+
+
+async def test_eval_reports_portal_access_key_failure_without_running_actor(
+    monkeypatch, sdk_session
+):
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind", tool_allowlist=["terminal", "run_checkpoint_eval"]
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    monkeypatch.setattr(
+        host,
+        "sdk_environment",
+        AsyncMock(side_effect=PermissionError("Portal HTTP 401")),
+    )
+    stage = AsyncMock()
+    monkeypatch.setattr(adapter, "_stage_runner", stage)
+
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {
+            "tool_name": "run_checkpoint_eval",
+            "arguments": {
+                "operation": "preflight",
+                "expected_cluster": "cn-east-1#pre2",
+            },
+        },
+    )
+
+    assert result["is_error"] is False
+    assert result["details"] == {
+        "status": "waiting",
+        "stage": "access_key",
+        "cluster": "cn-east-1#pre2",
+        "reason": "Portal HTTP 401",
+    }
+    assert json.loads(result["content"][0]["text"]) == result["details"]
+    stage.assert_not_awaited()
+
+
+async def test_eval_watch_registers_before_exchanging_platform_credentials(
+    tmp_path, monkeypatch, sdk_session
+):
+    from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+        CheckpointEvaluations,
+    )
+
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind",
+        resource_scope="test-project",
+        tool_allowlist=["terminal", "run_checkpoint_eval"],
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    ledger = CheckpointEvaluations(tmp_path)
+    adapter.set_checkpoint_eval_storage(Mock(), ledger)
+    exchange = AsyncMock()
+    monkeypatch.setattr(host, "sdk_environment", exchange)
+    request = {
+        "operation": "watch",
+        "training_run": "train",
+        "training_node": "sft",
+        "directory": "/workspace/checkpoints",
+        "node_id": "eval",
+        "recipe": "pcb",
+        "rubric": "JSON",
+        "sample_data": "/workspace/val.jsonl",
+        "gpu_product": "NVIDIA-H20",
+    }
+    result = await adapter._checkpoint_eval(session, request)
+    assert result == {
+        "status": "waiting",
+        "reason": "checkpoint_manifest_pending",
+        "training_run": "train",
+        "checkpoint_directory": "/workspace/checkpoints",
+        "managed": False,
+    }
+    (watch,) = ledger.watches(
+        session.context.user_id, "cn-east-1#pre2", conversation=session.session_id
+    )
+    assert watch["project"] == "test-project" and watch["training_node"] == "sft"
+    assert watch["config"]["node_id"] == "eval"
+    exchange.assert_not_awaited()
+
+
+async def test_main_cannot_submit_new_baseline_to_platform_eval(
+    monkeypatch, sdk_session
+):
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind", tool_allowlist=["terminal", "run_checkpoint_eval"]
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    exchange = AsyncMock()
+    monkeypatch.setattr(host, "sdk_environment", exchange)
+
+    with pytest.raises(ValueError, match="Studio Init"):
+        await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "run_checkpoint_eval",
+                "arguments": {
+                    "kind": "baseline",
+                    "checkpoint": "/workspace/models/base",
+                    "recipe": "baseline",
+                    "rubric": "JSON",
+                    "sample_data": "/workspace/data/init.jsonl",
+                    "gpu_product": "NVIDIA-H20",
+                },
+            },
+        )
+    exchange.assert_not_awaited()
+
+
+async def test_inspect_uses_saved_eval_identity_without_resubmission(
+    tmp_path, monkeypatch, sdk_session
+):
+    from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+        CheckpointEvaluations,
+    )
+
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind",
+        resource_scope="test-project",
+        tool_allowlist=["terminal", "run_checkpoint_eval"],
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    ledger = CheckpointEvaluations(tmp_path)
+    adapter.set_checkpoint_eval_storage(Mock(), ledger)
+    exchange = AsyncMock()
+    monkeypatch.setattr(host, "sdk_environment", exchange)
+    attempt, _ = ledger.register(
+        owner=session.context.user_id,
+        conversation=session.session_id,
+        project="test-project",
+        route="cn-east-1#pre2",
+        training_run="train",
+        node="eval",
+        checkpoint="/workspace/models/base",
+        step=None,
+        kind="baseline",
+        attempt=1,
+        config={},
+    )
+    ledger.record(attempt, {"phase": "report_ready", "run_id": 80})
+    result = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "run_id": 80}
+    )
+    assert result == {"phase": "report_ready", "run_id": 80, "attempt_id": attempt}
+    with pytest.raises(ValueError, match="does not belong"):
+        await adapter._checkpoint_eval(session, {"operation": "inspect", "run_id": 81})
+    exchange.assert_not_awaited()

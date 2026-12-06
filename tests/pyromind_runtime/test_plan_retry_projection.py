@@ -6,9 +6,11 @@ import pytest
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
+    accepts_pending_retry,
     plan_executions,
     read_plan_tasks,
     restore_saved_data_status,
+    validate_plan_write,
     with_platform_states,
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
@@ -58,7 +60,30 @@ def test_verified_baseline_report_uses_the_single_canonical_platform_report():
     assert rows[0]["verified_outputs"] == {"baseline_report": "/workspace/report.json"}
 
 
-def test_runtime_task_map_projects_the_completed_baseline_on_its_bound_attempt():
+def test_runtime_task_list_preserves_execution_evidence_by_approved_id():
+    plan = {"tasks": [{"id": "data", "outputs": [{"name": "train"}]}]}
+    record = {
+        "task_id": "data",
+        "attempt": 1,
+        "business_status": "completed",
+        "verified_outputs": {"train": "/workspace/data/train.jsonl"},
+    }
+    document = {"plan": plan, "runtime": {"tasks": [record]}}
+    text = json.dumps(document)
+    validate_plan_write(text)
+    (row,) = read_plan_tasks(text)
+    assert row["business_status"] == "completed"
+    assert row["verified_outputs"] == record["verified_outputs"]
+
+    document["runtime"]["tasks"].append(record)
+    with pytest.raises(ValueError, match="Duplicate runtime task"):
+        validate_plan_write(json.dumps(document))
+
+
+@pytest.mark.parametrize("include_task_list", [False, True])
+def test_runtime_task_map_projects_the_completed_baseline_on_its_bound_attempt(
+    include_task_list,
+):
     task = {
         "id": "bench_base",
         "stage_id": "init",
@@ -88,15 +113,13 @@ def test_runtime_task_map_projects_the_completed_baseline_on_its_bound_attempt()
         "business_status": "completed",
         "verified_outputs": outputs,
     }
-    rows = read_plan_tasks(
-        json.dumps(
-            {
-                "project_id": "p",
-                "runtime": {"tasks": {"bench_base": record, "unknown-task": record}},
-            }
-        ),
-        project,
-    )
+    document = {
+        "project_id": "p",
+        "runtime": {"tasks": {"bench_base": record, "unknown-task": record}},
+    }
+    if include_task_list:
+        document["plan"] = {"tasks": [{"id": "bench_base"}]}
+    rows = read_plan_tasks(json.dumps(document), project)
     (row,) = rows
     assert row["verified_outputs"] == outputs
     assert row["stage_id"] == "init"
@@ -104,6 +127,8 @@ def test_runtime_task_map_projects_the_completed_baseline_on_its_bound_attempt()
     assert completed.run_id == bound.run_id
     assert completed.state == "succeeded"
     assert not list(plan_executions(project, rows, registered=[queued]))
+    record["stage_id"] = "train"
+    assert read_plan_tasks(json.dumps(document), project) == []
 
 
 def test_nested_plan_restores_saved_local_data_completion():
@@ -333,3 +358,39 @@ def test_runtime_task_map_uses_approved_tasks_and_bound_receipts():
     records_only["project_id"] = "another-project"
     with pytest.raises(ValueError, match="approved project ID"):
         read_plan_tasks(json.dumps(records_only), project)
+
+    replacement = {
+        "attempt": 2,
+        "business_status": "pending",
+        "verified_outputs": {},
+    }
+    retry_ledger = json.dumps(
+        {
+            "runtime": {"tasks": {"prelabel": record}},
+            "plan": {"tasks": {"prelabel": replacement, "unplanned": replacement}},
+        }
+    )
+    validate_plan_write(retry_ledger)
+    (retry_row,) = read_plan_tasks(retry_ledger, project)
+    (retry,) = plan_executions(project, [retry_row], registered=[bound])
+    assert retry_row["verified_outputs"] == {}
+    assert retry.platform_task_id is None
+    assert accepts_pending_retry(bound, retry, {"1379": "failed"})
+
+    failed_training = bound.model_copy(
+        update={"state": "failed", "stage_snapshot": {"kind": "train"}}
+    )
+    successful_studio = {"1379": "succeeded"}
+    assert not accepts_pending_retry(failed_training, retry, successful_studio)
+    assert accepts_pending_retry(
+        failed_training,
+        retry,
+        successful_studio,
+        replace_incomplete_checkpoint_training=True,
+    )
+    assert not accepts_pending_retry(
+        failed_training.model_copy(update={"state": "succeeded"}),
+        retry,
+        successful_studio,
+        replace_incomplete_checkpoint_training=True,
+    )

@@ -37,6 +37,21 @@ _BINDING = re.compile(
 )
 
 _DATASET_KEY = re.compile(r"\{\{pyromind\.dataset-key:(text|vision):([a-f0-9]{64})\}\}")
+WORB_API_KEY_ENV = "WANDB_API_KEY"
+_WORB_KEY_REFERENCES = frozenset(
+    {WORB_API_KEY_ENV, "$WANDB_API_KEY", "${WANDB_API_KEY}"}
+)
+_WORB_API_KEY = r"(?:wandb_[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{40})"
+_WORB_ASSIGNMENT = re.compile(
+    rf"\b{WORB_API_KEY_ENV}[ \t]*(?:[=:：]|[,，][ \t]*(?:直接)?填写)"
+    rf"[ \t]*[\"']?({_WORB_API_KEY})(?![A-Za-z0-9_-])"
+)
+
+
+def supplied_worb_key(text: str) -> str | None:
+    """Read an explicit WORB credential assignment from a user message."""
+    match = _WORB_ASSIGNMENT.search(text)
+    return match[1] if match else None
 
 
 def dataset_key_parameter(
@@ -161,7 +176,7 @@ def _bind_dataset_key(
 def materialize_runtime_environment(
     workflow: dict[str, Any], environ: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
-    """Copy the validated graph; bind only command environment declarations.
+    """Copy the validated graph and bind its declared runtime credentials.
 
     The returned graph is a transport payload, not a persistable artifact.
     Studio receives the same command environment as the existing workers.
@@ -199,7 +214,17 @@ def materialize_runtime_environment(
 
     prepared = deepcopy(workflow)
     for node in prepared.get("nodes", []):
-        config = node.get("data", {}).get("config", {})
+        data = node.get("data", {})
+        config = data.get("config", {})
+        if data.get("nodeType") == "PyroMindWandbConfigBuilderNode":
+            key = config.get("wandb_api_key")
+            if isinstance(key, str) and key in _WORB_KEY_REFERENCES:
+                value = environment.get(WORB_API_KEY_ENV, "")
+                if not re.fullmatch(_WORB_API_KEY, value):
+                    raise ValueError(
+                        "The approved Train turn has no valid WORB API key"
+                    )
+                config["wandb_api_key"] = value
         command = config.get("command")
         if not isinstance(command, str):
             continue

@@ -46,6 +46,11 @@ class MessageEvent:
     env: str | None = None  # 环境
     attempt: int | None = None  # 重试次数
     error_message: str | None = None  # 失败消息
+    task_id: str | int | None = None
+    out_id: str | None = None
+    workflow_name: str | None = None
+    user_id: str | int | None = None
+    metadata: dict[str, Any] | None = None
 
     def to_json(self) -> str:
         """序列化为 JSON 字符串，自动移除 None 字段保持消息精简"""

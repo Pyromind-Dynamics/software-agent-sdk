@@ -1,4 +1,5 @@
 import { PiAgentRuntime } from "./agent-runtime.js";
+import { evaluateCheckpoint } from "./checkpoint-evaluation.js";
 import { deliverStage } from "./stage-delivery.js";
 import { analyzeStage } from "./stage-analysis.js";
 import { JsonlRpcPeer } from "./rpc-peer.js";
@@ -17,6 +18,14 @@ peer.listen(async (method, params) => {
     }
     throw new Error("Stage analysis runner accepts only one request");
   }
+  if (method === "start" && params.mode === "checkpoint_evaluation") {
+    stageStarted = true;
+    return await evaluateCheckpoint(params, peer);
+  }
+  if (method === "start" && params.mode === "checkpoint_report_validation") {
+    stageStarted = true;
+    return await peer.request("validate_report", {});
+  }
   if (method === "start" && params.mode === "stage_report_observations") {
     stageStarted = true;
     await exportStageReport(params);
@@ -34,6 +43,17 @@ peer.listen(async (method, params) => {
       return result;
     } catch (error) {
       result = { error: error instanceof Error ? error.message : "Stage runner failed" };
+      if (params.role === "checkpoint_summary") {
+        const safeReason = error instanceof SyntaxError ? "invalid JSON" : [
+          "Stage analysis model deadline expired",
+          "Stage analysis provider failed",
+          "Stage analysis exhausted its response budget",
+          "Invalid stage analysis response",
+          "Invalid checkpoint selection",
+          "Invalid approved checkpoint ranking",
+        ].find(reason => reason === result?.error) ?? "runner failed";
+        console.error(`[checkpoint-summary] ${safeReason}`);
+      }
       throw error;
     } finally {
       await observation?.finish(status, result);

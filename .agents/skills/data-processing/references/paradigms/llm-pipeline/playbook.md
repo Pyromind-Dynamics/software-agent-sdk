@@ -71,7 +71,7 @@ EchoMind 完整 Dataset 配方在同一个执行命令内生成 Manifest，正�
 
 | Train 节点 | 小样 `train_fields` 示例 | 导出要求 |
 |---|---|---|
-| `DatasetConfigBuilderMessageNode` | `{"messages_field":"messages"}` | 消息列按节点契约编码文本和媒体。 |
+| `DatasetConfigBuilderMessageNode` | `{"messages_field":"messages"}` | 图片在消息 `content` 内用 `{"type":"image","image":"/workspace/…"}` 顺序排列。DataFlow 产物中的 `value` 需要在导出时转换；顶层 `images` 对应 Vision。 |
 | `DatasetConfigBuilderVisionNode` | `{"image_field":"images","system_prompt_field":"system_prompt","user_prompt_field":"user_prompt","assistant_response_field":"gt"}` | 同行保留消息列和读取器配置的顶层字段；图片保留顺序，路径必须在训练容器可读。 |
 
 小样向 `pyromind_common.platform.preparation.run_pipeline_locally` 传实际 `train_fields`，

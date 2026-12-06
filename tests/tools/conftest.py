@@ -26,6 +26,7 @@ class StudioHTTPFixture:
     requests: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     headers: list[dict[str, str]] = field(default_factory=list)
     responses: deque[tuple[int, dict[str, Any]]] = field(default_factory=deque)
+    token_requests: list[dict[str, Any]] = field(default_factory=list)
 
 
 @pytest.fixture
@@ -41,9 +42,22 @@ def studio_http() -> Iterator[StudioHTTPFixture]:
             self._respond({})
 
         def _respond(self, request: dict[str, Any]) -> None:
-            fixture.requests.append((self.path, request))
-            fixture.headers.append(dict(self.headers.items()))
-            status, document = fixture.responses.popleft()
+            if self.path == "/auth/token":
+                fixture.token_requests.append(request)
+                status, document = (
+                    200,
+                    {
+                        "data": {
+                            "token": "test-ticket",
+                            "expires_in": 3600,
+                            "api_base_url": fixture.url,
+                        }
+                    },
+                )
+            else:
+                fixture.requests.append((self.path, request))
+                fixture.headers.append(dict(self.headers.items()))
+                status, document = fixture.responses.popleft()
             payload = json.dumps(document).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")

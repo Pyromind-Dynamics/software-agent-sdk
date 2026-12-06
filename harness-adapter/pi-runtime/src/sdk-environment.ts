@@ -15,10 +15,16 @@ const ENVIRONMENT_NAMES = [
   "PYROMIND_TASK_ASSOCIATIONS",
   "PYROMIND_TASK_CONTEXTS",
   "PYROMIND_PROJECT_EXECUTIONS",
+  "PYROMIND_TRAIN_SUBMISSION_DIRECTORY",
+  "PYROMIND_TRAIN_PROCESSOR_PYTHON",
+  "PYROMIND_EVAL_SUBAGENT_ONLY",
   "PYROMIND_DEBUG_STATE_PATH",
+  "SSL_CERT_FILE",
+  "REQUESTS_CA_BUNDLE",
   "LLM_BASE_URL",
   "LLM_AUTH_TOKEN",
   "LLM_MODEL",
+  "WANDB_API_KEY",
 ] as const;
 
 export async function platformSdkEnvironment(
@@ -31,7 +37,8 @@ export async function platformSdkEnvironment(
   const environment: Record<string, string> = {};
   for (const [name, value] of Object.entries(result)) {
     if (!ENVIRONMENT_NAMES.some((allowed) => allowed === name) ||
-        typeof value !== "string" || !value.trim() || value.includes("\0")) {
+        typeof value !== "string" || !value.trim() || value.includes("\0") ||
+        (name === "PYROMIND_EVAL_SUBAGENT_ONLY" && value !== "1")) {
       throw new Error("Invalid platform SDK environment");
     }
     environment[name] = value;
@@ -40,6 +47,20 @@ export async function platformSdkEnvironment(
     throw new Error("Invalid platform SDK interpreter path");
   }
   if (Object.keys(environment).length === 1) return environment;
+  for (const name of ["SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"]) {
+    const path = environment[name];
+    if (path !== undefined && !isAbsolute(path)) {
+      throw new Error("Invalid platform SDK CA bundle path");
+    }
+  }
+  if (environment.PYROMIND_TRAIN_SUBMISSION_DIRECTORY !== undefined &&
+      !isAbsolute(environment.PYROMIND_TRAIN_SUBMISSION_DIRECTORY)) {
+    throw new Error("Invalid platform SDK submission directory");
+  }
+  if (environment.PYROMIND_TRAIN_PROCESSOR_PYTHON !== undefined &&
+      !isAbsolute(environment.PYROMIND_TRAIN_PROCESSOR_PYTHON)) {
+    throw new Error("Invalid training processor interpreter path");
+  }
   if (REQUIRED_ENVIRONMENT_NAMES.some((name) => !environment[name]) ||
       (environment.PYROMIND_DEBUG_STATE_PATH !== undefined &&
        !isAbsolute(environment.PYROMIND_DEBUG_STATE_PATH))) {

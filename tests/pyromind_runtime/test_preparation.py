@@ -177,6 +177,108 @@ def test_submit_plan_exposes_review_state_without_checklist(
         assert conn.scalar(sa.select(sa.func.count()).select_from(projects)) == 0
 
 
+def test_checkpoint_evaluations_and_comparison_share_one_draft_stage(preparation_setup):
+    store, owner, _ = preparation_setup
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    body = {
+        "entry_task_id": "first",
+        "plan": {
+            "goal": "Compare saved checkpoints",
+            "resources": [
+                {
+                    "id": "data",
+                    "name": "Validation",
+                    "storage_path": "/workspace/val.jsonl",
+                }
+            ],
+            "stages": [
+                {"id": "dataset", "kind": "dataset", "name": "Dataset"},
+                *[
+                    {"id": id_, "kind": "eval", "name": id_}
+                    for id_ in ("step9", "step18", "compare")
+                ],
+            ],
+            "tasks": [
+                {
+                    "id": "first",
+                    "kind": "clean_label",
+                    "stage_id": "dataset",
+                    "name": "Dataset",
+                    "inputs": [{"name": "dataset", "resource_id": "data"}],
+                },
+                *[
+                    {
+                        "id": id_,
+                        "kind": "model_eval",
+                        "stage_id": id_,
+                        "name": id_,
+                        "outputs": [{"name": "evaluation"}],
+                    }
+                    for id_ in ("step9", "step18")
+                ],
+                {
+                    "id": "compare",
+                    "kind": "analysis",
+                    "stage_id": "compare",
+                    "name": "Compare",
+                    "inputs": [
+                        {"name": id_, "task_id": id_, "output_name": "evaluation"}
+                        for id_ in ("step9", "step18")
+                    ],
+                },
+            ],
+            "edges": [
+                {"source": "dataset", "target": "step9"},
+                {"source": "dataset", "target": "step18"},
+                {"source": "step9", "target": "compare"},
+                {"source": "step18", "target": "compare"},
+            ],
+        },
+    }
+    request = SetPreparationPlan.model_validate(body)
+    preparation = Preparations(store)
+    saved = preparation.set_plan(owner, request, policy, 0)
+    assert saved.plan is not None
+    assert [stage.id for stage in saved.plan.stages] == ["dataset", "eval"]
+    assert [(edge.source, edge.target) for edge in saved.plan.edges] == [
+        ("dataset", "eval")
+    ]
+    assert [(task.id, task.stage_id) for task in saved.plan.tasks] == [
+        ("first", "dataset"),
+        ("step9", "eval"),
+        ("step18", "eval"),
+        ("compare", "eval"),
+    ]
+    assert saved.plan.tasks[-1].inputs == request.plan.tasks[-1].inputs
+    assert [task.id for task in saved.plan.tasks if task.requires_dataset_studio] == [
+        "first"
+    ]
+
+    legacy = store.save(
+        owner,
+        saved.model_copy(
+            update={
+                "plan": request.plan.model_copy(
+                    update={
+                        "tasks": (
+                            saved.plan.tasks[0],
+                            *request.plan.tasks[1:],
+                        )
+                    }
+                )
+            }
+        ),
+        saved.revision,
+    )
+    refreshed = preparation.refresh_draft(owner)
+    assert refreshed.plan == saved.plan and refreshed.revision == legacy.revision + 1
+    assert preparation.refresh_draft(owner) == refreshed
+    with pytest.raises(PlanConflictError):
+        store.activate(owner, legacy.revision, "old-preview")
+    assert store.activate(owner, refreshed.revision, "new-preview").plan == saved.plan
+
+
 def test_new_message_withdraws_ready_and_rejects_stale_context_and_button(
     preparation_setup, ready_request
 ):

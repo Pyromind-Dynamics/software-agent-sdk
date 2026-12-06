@@ -277,11 +277,19 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
   assert.equal(contexts, 1);
   assert.deepEqual(environments.map((environment) => environment?.PYROMIND_API_KEY),
     ["main-sdk-key", undefined, undefined]);
+  const mixedSubmission = await mainTerminal.execute("submit-and-write-plan", {
+    command: "python3 - <<'PY'\np = Path('public_data/workflowPLAN.json'); submit_workflow(); p.write_text('{}')\nPY",
+  });
+  assert.equal(mixedSubmission.details.resultCategory, "failure");
+  assert.match(JSON.stringify(mixedSubmission.content), /Command was blocked before execution/);
+  assert.match(JSON.stringify(mixedSubmission.content), /submit in a terminal command that does not write the plan/);
+  assert.equal(environments.length, 3);
   for (const command of [
     "cat public_data/workflowPLAN.json",
     "cat public_data/workflowPLAN.json > /tmp/plan-copy.json",
     "cp public_data/workflowPLAN.json /tmp/plan-copy.json",
     "python3 - <<'PY'\nplan_path = 'public_data/workflowPLAN.json'\nprint(open('public_data/inference_dataset_config.json').read())\nPY",
+    "python3 - <<'PY'\np = root/'public_data/workflowPLAN.json'\nprint(p.read_text())\nreceipt.write_text('{}')\nPY",
   ]) {
     const result = await mainTerminal.execute("read-plan", { command });
     assert.equal(result.details.resultCategory, "success", command);
@@ -290,6 +298,8 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
     "printf '{}' > public_data/workflowPLAN.json",
     "cat /tmp/plan.json | tee public_data/workflowPLAN.json",
     "sed -i 's/pending/running/' public_data/workflowPLAN.json",
+    "python3 - <<'PY'\np = root/'public_data/workflowPLAN.json'; plan = json.loads(p.read_text()); p.write_text(json.dumps(plan))\nPY",
+    "python3 -c 'Path(\"public_data/workflowPLAN.json\").write_bytes(b\"{}\")'",
   ]) {
     const result = await mainTerminal.execute("write-plan", { command });
     assert.equal(result.details.resultCategory, "failure", command);

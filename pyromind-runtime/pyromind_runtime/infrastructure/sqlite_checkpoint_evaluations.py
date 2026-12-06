@@ -1,0 +1,439 @@
+"""Checkpoint evaluation attempts, worker assignments and workflow correlations."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from collections.abc import Callable
+from contextlib import closing
+from pathlib import Path
+from uuid import uuid4
+
+from pyromind_common.platform.evaluation_jobs import (
+    can_repair_evaluation,
+    rank_checkpoint_reports,
+)
+from pyromind_common.platform.inspection import workflow_execution_state
+
+
+class CheckpointEvaluations:
+    def __init__(
+        self, root: Path, *, on_event: Callable[[str], None] | None = None
+    ) -> None:
+        self.path = root / ".checkpoint-evaluations.sqlite3"
+        self._on_event = on_event
+        with closing(self.connect()) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS eval_attempt (
+                    id TEXT PRIMARY KEY, owner TEXT NOT NULL,
+                    conversation TEXT NOT NULL,
+                    project TEXT NOT NULL, route TEXT NOT NULL,
+                    training_run TEXT NOT NULL,
+                    node TEXT NOT NULL, checkpoint TEXT NOT NULL, step INTEGER,
+                    kind TEXT NOT NULL, attempt INTEGER NOT NULL, worker TEXT NOT NULL,
+                    config TEXT NOT NULL, receipt TEXT NOT NULL DEFAULT '{}',
+                    workflow_id TEXT, status TEXT NOT NULL DEFAULT 'waiting',
+                    updated_at REAL NOT NULL DEFAULT (unixepoch()),
+                    UNIQUE(conversation, project, route, training_run,
+                           node, kind, checkpoint, attempt)
+                );
+                CREATE INDEX IF NOT EXISTS eval_by_workflow
+                    ON eval_attempt(route, workflow_id);
+                CREATE TABLE IF NOT EXISTS eval_watch (
+                    owner TEXT NOT NULL, conversation TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    route TEXT NOT NULL, training_run TEXT NOT NULL,
+                    training_node TEXT NOT NULL,
+                    directory TEXT NOT NULL, config TEXT NOT NULL,
+                    PRIMARY KEY(owner, conversation, project, route,
+                                training_run, training_node)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS eval_by_step ON eval_attempt(
+                    conversation, project, route, training_run, node, step, attempt)
+                    WHERE kind='checkpoint';
+                CREATE TABLE IF NOT EXISTS eval_event (
+                    route TEXT NOT NULL, workflow_id TEXT NOT NULL,
+                    message_id TEXT NOT NULL,
+                    node TEXT, payload TEXT NOT NULL,
+                    PRIMARY KEY(route,workflow_id,message_id)
+                );
+                CREATE TABLE IF NOT EXISTS eval_summary (
+                    owner TEXT NOT NULL, conversation TEXT NOT NULL,
+                    project TEXT NOT NULL, route TEXT NOT NULL,
+                    training_run TEXT NOT NULL, stage TEXT NOT NULL,
+                    result TEXT NOT NULL,
+                    PRIMARY KEY(owner,conversation,project,route,training_run,stage)
+                );
+                CREATE TABLE IF NOT EXISTS eval_watch_step (
+                    owner TEXT NOT NULL, conversation TEXT NOT NULL,
+                    project TEXT NOT NULL, route TEXT NOT NULL,
+                    training_run TEXT NOT NULL, stage TEXT NOT NULL,
+                    step INTEGER NOT NULL,
+                    PRIMARY KEY(owner,conversation,project,route,
+                                training_run,stage,step)
+                );
+            """)
+
+    def connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def register(
+        self,
+        *,
+        owner: str,
+        conversation: str,
+        project: str,
+        route: str,
+        training_run: str,
+        node: str,
+        checkpoint: str,
+        step: int | None,
+        kind: str,
+        attempt: int,
+        config: dict,
+    ) -> tuple[str, str]:
+        scope = (conversation, project, route, training_run, node, kind)
+        keys = (
+            "conversation=? AND project=? AND route=? AND training_run=? "
+            "AND node=? AND kind=?"
+        )
+        payload = json.dumps(config, sort_keys=True, ensure_ascii=False)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                f"SELECT * FROM eval_attempt WHERE {keys} "
+                "AND checkpoint=? AND attempt=?",
+                (*scope, checkpoint, attempt),
+            ).fetchone()
+            if row:
+                if row["owner"] != owner or row["config"] != payload:
+                    raise ValueError(
+                        "Evaluation attempt owner or configuration differs"
+                    )
+                return row["id"], row["worker"]
+            existing = db.execute(
+                "SELECT id, worker, attempt, status, receipt FROM eval_attempt "
+                f"WHERE {keys} AND checkpoint=? ORDER BY attempt DESC",
+                (*scope, checkpoint),
+            ).fetchall()
+            if existing and attempt <= existing[0]["attempt"]:
+                raise ValueError("A retry must advance the evaluation attempt")
+            for previous in existing:
+                if previous["status"] in {"completed", "failed"}:
+                    continue
+                receipt = json.loads(previous["receipt"])
+                if (
+                    previous["status"] == "running"
+                    or receipt.get("run_id")
+                    or receipt.get("phase")
+                    in {
+                        "creating_job",
+                        "job_created",
+                        "creating_run",
+                        "waiting_report",
+                    }
+                ):
+                    raise ValueError(
+                        f"Evaluation attempt {previous['attempt']} is still active; "
+                        "continue that attempt before retrying"
+                    )
+                receipt.update(
+                    phase="failed",
+                    reason="superseded",
+                    superseded_by_attempt=attempt,
+                )
+                db.execute(
+                    "UPDATE eval_attempt SET receipt=?, status='failed', "
+                    "updated_at=unixepoch() WHERE id=?",
+                    (json.dumps(receipt, ensure_ascii=False), previous["id"]),
+                )
+            available = (existing[0] if existing else None) or db.execute(
+                f"SELECT worker FROM eval_attempt WHERE {keys} GROUP BY worker "
+                "HAVING count(DISTINCT checkpoint)<10 ORDER BY min(rowid) LIMIT 1",
+                scope,
+            ).fetchone()
+            worker = available["worker"] if available else uuid4().hex
+            key = uuid4().hex
+            db.execute(
+                "INSERT INTO eval_attempt (id,owner,conversation,project,route,"
+                "training_run,node,checkpoint,"
+                "step,kind,attempt,worker,config) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    key,
+                    owner,
+                    conversation,
+                    project,
+                    route,
+                    training_run,
+                    node,
+                    checkpoint,
+                    step,
+                    kind,
+                    attempt,
+                    worker,
+                    payload,
+                ),
+            )
+            return key, worker
+
+    def terminal_receipt(self, key: str) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT receipt FROM eval_attempt WHERE id=? "
+                "AND status IN ('completed','failed')",
+                (key,),
+            ).fetchone()
+        return json.loads(row["receipt"]) if row else None
+
+    def record(self, key: str, receipt: dict) -> None:
+        phase = str(receipt.get("phase") or "")
+        task_status = str(receipt.get("task_status") or "")
+        queued = workflow_execution_state(task_status) == "pending"
+        status = {
+            "submitted": "waiting" if queued else "running",
+            "failed": "failed",
+            "report_ready": "completed",
+        }.get(phase, "waiting")
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "UPDATE eval_attempt SET receipt=?, status=?, "
+                "workflow_id=coalesce(?,workflow_id), "
+                "updated_at=unixepoch() WHERE id=? "
+                "AND status NOT IN ('completed','failed')",
+                (
+                    json.dumps(receipt, ensure_ascii=False),
+                    status,
+                    receipt.get("workflow_id"),
+                    key,
+                ),
+            )
+
+    def attempts(
+        self, owner: str, conversation: str, project: str, route: str
+    ) -> list[dict]:
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT id,training_run,kind,step,attempt,worker,node,checkpoint,"
+                "config,receipt,status FROM eval_attempt "
+                "WHERE owner=? AND conversation=? AND project=? AND route=? "
+                "ORDER BY rowid",
+                (owner, conversation, project, route),
+            )
+            return [
+                {
+                    **dict(row),
+                    "config": json.loads(row["config"]),
+                    "receipt": json.loads(row["receipt"]),
+                }
+                for row in rows
+            ]
+
+    def has_active_attempts(self, owner: str, conversation: str, route: str) -> bool:
+        with closing(self.connect()) as db:
+            pending_watch = db.execute(
+                "SELECT 1 FROM eval_watch AS watch "
+                "WHERE owner=? AND conversation=? AND route=? "
+                "AND NOT EXISTS (SELECT 1 FROM eval_summary AS summary "
+                "WHERE summary.owner=watch.owner AND summary.project=watch.project "
+                "AND summary.conversation=watch.conversation "
+                "AND summary.route=watch.route "
+                "AND summary.training_run=watch.training_run "
+                "AND summary.stage=json_extract(watch.config, '$.node_id')) LIMIT 1",
+                (owner, conversation, route),
+            ).fetchone()
+            if pending_watch:
+                return True
+            summaries = db.execute(
+                "SELECT result FROM eval_summary "
+                "WHERE owner=? AND conversation=? AND route=?",
+                (owner, conversation, route),
+            ).fetchall()
+            rows = db.execute(
+                "SELECT attempt,status,receipt FROM eval_attempt AS current "
+                "WHERE owner=? AND conversation=? AND route=? "
+                "AND NOT EXISTS (SELECT 1 FROM eval_attempt AS newer "
+                "WHERE newer.conversation=current.conversation "
+                "AND newer.project=current.project AND newer.route=current.route "
+                "AND newer.training_run=current.training_run "
+                "AND newer.node=current.node AND newer.kind=current.kind "
+                "AND newer.checkpoint=current.checkpoint "
+                "AND newer.attempt>current.attempt)",
+                (owner, conversation, route),
+            ).fetchall()
+        for row in summaries:
+            summary = json.loads(row["result"])
+            ranking = rank_checkpoint_reports(
+                summary.get("reports", []),
+                approved_order=(
+                    summary.get("ranking_order")
+                    if summary.get("selection_criteria_sha256")
+                    else None
+                ),
+            )
+            if (
+                ranking is not None
+                and summary.get("selected_step") not in ranking["eligible_steps"]
+            ):
+                return True
+        return any(
+            row["status"] not in {"completed", "failed"}
+            or can_repair_evaluation(
+                {**dict(row), "receipt": json.loads(row["receipt"])}
+            )
+            for row in rows
+        )
+
+    def add_event(
+        self,
+        *,
+        route: str,
+        workflow_id: str,
+        owner: str,
+        message_id: str,
+        node: str | None,
+        payload: dict,
+        task_id: str | None = None,
+    ) -> bool:
+        # An unsourced out_id cannot bind an arbitrary platform task to a project.
+        with closing(self.connect()) as db, db:
+            match = db.execute(
+                "SELECT conversation FROM eval_attempt WHERE route=? "
+                "AND COALESCE("
+                "CAST(json_extract(receipt, '$.platform_user_id') AS TEXT), owner)=? "
+                "AND (workflow_id=? OR "
+                "(CAST(json_extract(receipt, '$.task_id') AS TEXT)=? "
+                "AND (workflow_id IS NULL OR workflow_id=? OR ?=?)))",
+                (
+                    route,
+                    owner,
+                    workflow_id,
+                    task_id or workflow_id,
+                    workflow_id,
+                    task_id or workflow_id,
+                    workflow_id,
+                ),
+            ).fetchall()
+            if len(match) != 1:
+                return False
+            inserted = db.execute(
+                "INSERT OR IGNORE INTO eval_event VALUES (?,?,?,?,?)",
+                (
+                    route,
+                    workflow_id,
+                    message_id,
+                    node,
+                    json.dumps(payload, ensure_ascii=False),
+                ),
+            ).rowcount
+        if inserted and self._on_event is not None:
+            self._on_event(match[0]["conversation"])
+        return True
+
+    def watch(
+        self,
+        owner: str,
+        conversation: str,
+        project: str,
+        route: str,
+        training_run: str,
+        training_node: str,
+        directory: str,
+        config: dict,
+    ) -> None:
+        scope = (owner, conversation, project, route, training_run, training_node)
+        spec = json.dumps(config, sort_keys=True, ensure_ascii=False)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if (
+                config.get("managed")
+                and db.execute(
+                    "SELECT 1 FROM eval_watch WHERE owner=? AND route=? "
+                    "AND directory=? AND (conversation<>? OR project<>? "
+                    "OR training_run<>? OR training_node<>?)",
+                    (
+                        owner,
+                        route,
+                        directory,
+                        conversation,
+                        project,
+                        training_run,
+                        training_node,
+                    ),
+                ).fetchone()
+            ):
+                raise ValueError(
+                    "Use a fresh checkpoint directory for each training attempt"
+                )
+            row = db.execute(
+                "SELECT directory,config FROM eval_watch WHERE owner=? "
+                "AND conversation=? AND project=? AND route=? "
+                "AND training_run=? AND training_node=?",
+                scope,
+            ).fetchone()
+            if row and (row["directory"], row["config"]) != (directory, spec):
+                raise ValueError("Training watch configuration is frozen")
+            db.execute(
+                "INSERT OR IGNORE INTO eval_watch VALUES(?,?,?,?,?,?,?,?)",
+                (*scope, directory, spec),
+            )
+
+    def watches(
+        self, owner: str, route: str, *, conversation: str | None = None
+    ) -> list[dict]:
+        query = "SELECT * FROM eval_watch WHERE owner=? AND route=?"
+        params = [owner, route]
+        if conversation:
+            query += " AND conversation=?"
+            params.append(conversation)
+        with closing(self.connect()) as db:
+            return [
+                {**dict(r), "config": json.loads(r["config"])}
+                for r in db.execute(query, params)
+            ]
+
+    @staticmethod
+    def _summary_scope(watch: dict) -> tuple:
+        return (
+            watch["owner"],
+            watch["conversation"],
+            watch["project"],
+            watch["route"],
+            watch["training_run"],
+            watch["config"]["node_id"],
+        )
+
+    def summary(self, watch: dict) -> dict | None:
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT result FROM eval_summary WHERE owner=? AND conversation=? "
+                "AND project=? AND route=? AND training_run=? AND stage=?",
+                self._summary_scope(watch),
+            ).fetchone()
+            return json.loads(row["result"]) if row else None
+
+    def remember_watch_steps(self, watch: dict, steps: set[int]) -> set[int]:
+        scope = self._summary_scope(watch)
+        with closing(self.connect()) as db, db:
+            db.executemany(
+                "INSERT OR IGNORE INTO eval_watch_step VALUES(?,?,?,?,?,?,?)",
+                ((*scope, step) for step in steps),
+            )
+            return {
+                row["step"]
+                for row in db.execute(
+                    "SELECT step FROM eval_watch_step WHERE owner=? AND conversation=? "
+                    "AND project=? AND route=? AND training_run=? AND stage=?",
+                    scope,
+                )
+            }
+
+    def record_summary(self, watch: dict, result: dict) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO eval_summary VALUES(?,?,?,?,?,?,?) "
+                "ON CONFLICT(owner,conversation,project,route,training_run,stage) "
+                "DO UPDATE SET result=excluded.result",
+                (*self._summary_scope(watch), json.dumps(result, ensure_ascii=False)),
+            )

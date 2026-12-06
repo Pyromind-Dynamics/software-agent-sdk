@@ -117,7 +117,7 @@ def test_inline_message_images_keep_source_traceability_and_media_order(tmp_path
                     {"type": "text", "value": "describe"},
                 ],
             },
-            {"role": "assistant", "content": "yes"},
+            {"role": "assistant", "content": [{"type": "text", "value": "yes"}]},
         ]
     }
     train_path = output / "train_messages.jsonl"
@@ -678,7 +678,7 @@ def test_cpu_reader_checks_every_column_of_both_splits(
     for split in ("train", "val"):
         row = _message(split)
         if bad_split == split:
-            row["messages"][0]["content"] = [{"type": "text", "value": split}]
+            row["unused_metadata"] = 2**80
         _jsonl(output / f"{split}_messages.jsonl", [row])
     paths = DatasetReplayPaths("/source.jsonl", "/source.jsonl", "/replay")
     result = subprocess.run(

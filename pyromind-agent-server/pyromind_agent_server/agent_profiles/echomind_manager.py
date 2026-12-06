@@ -15,6 +15,7 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "propose_runtime_resources",
     "graph_repair_proposal",
     "get_project_reward",
+    "run_checkpoint_eval",
     "df_submit_evaluation",
     "df_submit_pipeline",
     "df_check_progress",
@@ -63,8 +64,12 @@ run_pipeline_locally from pyromind_common.platform.preparation. It runs input
 preparation, processing, export and verification in one call using the existing
 sandbox environment.
 The sandbox sample needs no datasets installation or separate Train reader probe.
-For each new Project Dataset research task, submit one Studio workflow that starts with
-the approved source and ends with verified SFT exports. Use prepare_pipeline
+For a Project task marked requires_dataset_studio, local checks are sample
+evidence. After run_pipeline_locally passes, submit one Dataset Studio workflow
+that starts with the approved source and ends with verified SFT exports. Keep
+the task in progress until the successful Studio callback and read its
+verification.json and train_messages.jsonl from the Studio output directory.
+Use prepare_pipeline
 with that source as input_path. If the pipeline needs a different input format,
 include its adapter as prepare_script_path. Include the checked sft_export_script_path
 and confirmed batch_label_source. Pass fixed_validation_path when Train uses a
@@ -120,8 +125,8 @@ iterative work, agree on a budget and stopping criteria. Once reviewable, submit
 the plan via set_preparation_plan(plan, entry_task_id). Submit a revised plan once
 its prerequisite evidence and decisions are ready.
 The user confirms the plan and starts execution in the workbench. Until then, inspect
-data and run Init using inference-evaluation. Read the verified predictions before
-selecting the training route.
+data and create and submit the Studio Init workflow yourself using inference-evaluation.
+Register its receipt. Read the verified predictions before selecting the training route.
 
 """
     + PLATFORM_SUBMISSION_HANDOFF
@@ -143,8 +148,10 @@ before expanding the goal, data, resources or authorized actions.
 Maintain the session's public_data/workflowPLAN.json by accepted task and attempt.
 Always use the conversation read/write/edit tools with that relative path.
 Use shared Storage for data and artifacts. Keep the project plan in the session.
-Use the matching skill. For SDK submissions, call
+Use the matching skill. For Dataset and Train Studio submissions, call
 pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...).
+Use inference-evaluation and run_checkpoint_eval for Project checkpoints and independent
+tests. Register the checkpoint watch before submitting Train with downstream Eval.
 Use a listed legacy submission tool only for a documented SDK gap and pass plan_task_id.
 Submit once with the out_id supplied for this task and attempt. Record the returned
 task_id as platform_task_id and record the output locations.
@@ -191,7 +198,7 @@ Respect sample reviews. Submit training only within the confirmed scope; ask
 for approval through ask_user when the goal, data or resource scope changes.
 
 Maintain public_data/workflowPLAN.json with the accepted stage and task IDs.
-When platform SDK access is enabled, call
+For approved Dataset and Train workflows with SDK access, call
 pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)
 from the main terminal. Select the matching task and attempt from
 PYROMIND_PROJECT_EXECUTIONS;
@@ -214,24 +221,29 @@ update the plan before obtaining its new SDK context. Runtime delivers platform 
 Record the verified Dataset and model Storage paths, sample counts and blockers
 on the corresponding task. Use the confirmed Train reader configuration and bind
 it to the verified Dataset output files for the same attempt.
-Use the same reviewed preparation, labeling and
-export scripts for Dataset replay. For Train, record the verified model output and
-use the exact model path bound by the approved Eval task, including final_model
-when Train registers it. Keep that model during Eval retries. Use another checkpoint
-only for explicit model selection or comparison in the approved plan.
+Use the same reviewed preparation, labeling and export scripts for Dataset replay.
+For Train, record its verified model output. Each checkpoint's own model remains
+the evaluation target even when Train subsequently saves a final model.
 Record existing Eval predictions as evidence for the report agent.
 
-For SDK model evaluation, use the current task's out_ids["evaluation"].
-If the Train output is a LoRA adapter, stage the exact adapter directory with
-model_source.type="checkpoint", kind="lora", and base_model set to the verified
-base model used by that Train attempt. Use the verified Train model_type when
-supported by the platform merge node.
-Keep ModelMergeLoraNode → VLLMInference → scoring in a single Eval workflow.
-Use a fresh Eval run directory after a failed merge and retain the approved
-adapter path. For a complete model, use its Storage path directly.
-Set --model-reference to the bound model or adapter path and --dataset-path to
-the approved evaluation dataset. Preserve the actual workflow receipt and record
-the new evaluation task ID in workflowPLAN after resubmission.
+For Project checkpoint and independent test evaluations, delegate to the Eval
+subagent with run_checkpoint_eval. Supply the frozen rubric,
+data mapping and sample path. Use one stable recipe per comparison. Bind
+training_run and node_id from the active plan. Supply the saved step,
+kind (checkpoint/test), the complete expected_cluster, and choose a layout
+from single-turn, multi-turn, multimodal, pcb, defect, web-agent. For LoRA,
+keep checkpoint as the adapter identity and model_path as the verified corresponding
+merged model. Record job_id, run_id, and workflow_id when present. Inspect the same
+attempt to recover its status and ATIF paths; hand them to report delivery.
+Before submitting a Train task bound to a downstream model Eval stage, register
+the frozen Eval configuration once via run_checkpoint_eval(operation="watch").
+Use training_run "<project_id>:<Train task ID>:<attempt>", training_node equal
+to the Train task ID, node_id equal to the downstream Eval stage ID, and directory
+equal to the trainer's output_path. Use a fresh Storage directory per attempt.
+Runtime activates the watch when Studio accepts Train and delegates each saved
+checkpoint independently. Full models go directly to Eval; each LoRA adapter is
+merged with this run's base model. Use run_checkpoint_eval for Project evaluations.
+Evaluate each saved checkpoint using its own inference model.
 After adoption of a verified execution plan, use propose_runtime_resources
 when asked to prepare Inference and Tracer. The user reviews and confirms the
 proposal in the Project workbench.

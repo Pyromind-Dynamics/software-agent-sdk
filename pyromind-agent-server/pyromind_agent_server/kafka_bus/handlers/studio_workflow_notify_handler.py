@@ -5,6 +5,10 @@ from enum import StrEnum
 
 from pyromind_sdk.client.models import StudioTaskStatus
 
+from pyromind_agent_server.kafka_bus.evaluation_events import (
+    record_evaluation_event,
+    unpack_field,
+)
 from pyromind_agent_server.kafka_bus.kafka_handler import MessageHandler
 from pyromind_agent_server.kafka_bus.kafka_topic import KafkaTopic
 from pyromind_agent_server.kafka_bus.message_event import MessageEvent
@@ -76,15 +80,16 @@ class StudioWorkflowNotifyHandler(MessageHandler):
 
         仅接受携带版本信息的 Agent JSON 回传地址。
         """
+        if record_evaluation_event(event):
+            return
         if event.event_type != TrainingTaskEventType.TRAINING_TASK_STATUS_CHANGED:
             return
 
         message_data = event.data
         logger.info(
-            "Kafka workflow notify received: message_id=%s event_type=%s data=%s",
+            "Kafka workflow notify received: message_id=%s event_type=%s",
             event.message_id,
             event.event_type,
-            message_data,
         )
 
         if not isinstance(message_data, dict):
@@ -93,7 +98,9 @@ class StudioWorkflowNotifyHandler(MessageHandler):
         if status is None:
             return
 
-        raw_task_id = message_data.get("task_id")
+        raw_task_id = message_data.get("task_id", event.task_id)
+        if event.task_id is not None and str(event.task_id) != str(raw_task_id):
+            return
         if raw_task_id is None or str(raw_task_id).strip() == "":
             logger.warning(
                 "Skip workflow notify: missing task_id message_id=%s",
@@ -102,7 +109,10 @@ class StudioWorkflowNotifyHandler(MessageHandler):
             return
         task_id = str(raw_task_id)
 
-        correlation = parse_task_correlation(message_data.get("out_id"))
+        out_id = message_data.get("out_id", event.out_id)
+        if event.out_id is not None and event.out_id != out_id:
+            return
+        correlation = parse_task_correlation(out_id)
         if correlation is None:
             # Empty / foreign out_id: not from this agent — discard.
             logger.info(
@@ -123,7 +133,9 @@ class StudioWorkflowNotifyHandler(MessageHandler):
             return
 
         # error_msg 是 base64+zlib 压缩的 JSON，_decode_error_msg 会解压成可读文本
-        error_log = _decode_error_msg(message_data.get("error_msg"))
+        error_log = _decode_error_msg(
+            message_data.get("error_msg") or message_data.get("error")
+        )
 
         result = await deliver_workflow_status(
             task_id=task_id,
@@ -190,6 +202,9 @@ def _decode_error_msg(raw: object | None) -> str | None:
     Format: {"node_code": ["line1", "line2", ...], ...}
     Returns a human-readable string, or None if empty/undecodable.
     """
+    if isinstance(raw, dict):
+        value = unpack_field(raw)
+        return value[:16000] if isinstance(value, str) else None
     if raw is None:
         return None
     raw_str = str(raw).strip()

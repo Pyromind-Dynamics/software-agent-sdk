@@ -89,6 +89,9 @@ class WorkflowTaskDefinition(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
     requires_report: bool = Field(default=False, exclude_if=lambda value: not value)
+    requires_dataset_studio: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
 
 
 class WorkflowNodeDefinition(ContractModel):

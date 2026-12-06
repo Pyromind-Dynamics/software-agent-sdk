@@ -27,8 +27,12 @@ def digest(value: object) -> str:
 
 
 def regular_file(path: Path) -> Path:
-    if not path.is_file() or path.resolve(strict=True) != path.absolute():
+    if path.resolve() != path.absolute():
         raise ValueError("Expected a regular Storage file without symlinks")
+    if not path.exists():
+        raise ValueError(f"Missing required Storage file: {path}")
+    if not path.is_file():
+        raise ValueError(f"Expected a regular Storage file: {path}")
     return path
 
 
@@ -52,7 +56,7 @@ def rows(path: Path):
             yield row
 
 
-def media_path(value: str, base: Path, mount: Path | None) -> Path:
+def media_path(value: object, base: Path, mount: Path | None) -> Path:
     if not isinstance(value, str) or not value or "://" in value:
         raise ValueError("Expected a local Storage media path")
     path = Path(value)
@@ -70,7 +74,7 @@ def media_path(value: str, base: Path, mount: Path | None) -> Path:
             if path.is_relative_to(alias):
                 path = mount / path.relative_to(alias)
                 break
-        if not (base / path).resolve(strict=True).is_relative_to(mount):
+        if not (base / path).resolve().is_relative_to(mount):
             raise ValueError("Media resolves outside Storage")
     resolved = regular_file(base / path)
     return resolved
@@ -88,26 +92,80 @@ def strings(row: dict, fields: tuple[str, ...]) -> set[str]:
     }
 
 
+def message_image_reference(
+    block: dict, *, require_inline_images: bool = False
+) -> object:
+    kind = block["type"]
+    if require_inline_images:
+        value = block.get(kind)
+        if not value:
+            raise ValueError(
+                f"The Message Train reader requires an {kind} field "
+                "on each image block."
+            )
+    else:
+        value = block.get("value", block.get("image_url", block.get("image")))
+        if value is None and kind == "image":
+            value = block.get("path")
+    return value.get("url") if isinstance(value, dict) else value
+
+
+def source_message_evidence(messages: object) -> tuple[set[str], list[object]]:
+    texts: set[str] = set()
+    images: list[object] = []
+    if not isinstance(messages, list):
+        return texts, images
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        from_user = message.get("role") == "user"
+        if isinstance(content, str) and from_user:
+            texts.add(content)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind in ("image", "image_url"):
+                images.append(message_image_reference(block))
+            if kind == "text" and from_user:
+                value = block.get("value", block.get("text"))
+                if isinstance(value, str) and value.strip():
+                    texts.add(value)
+    return texts, images
+
+
 def jsonl_source_ids(path: Path, mount: Path | None) -> dict[str, str]:
     identities = {}
     seen = set()
     for row in rows(path):
         keys = strings(row, ("id", "task_id", "sample_id", "source_id"))
         texts = strings(row, ("text", "prompt", "user_prompt", "question", "input"))
-        if isinstance(row.get("messages"), list):
-            texts.update(
-                m["content"]
-                for m in row["messages"]
-                if isinstance(m, dict)
-                and m.get("role") == "user"
-                and isinstance(m.get("content"), str)
-            )
+        message_texts, message_images = source_message_evidence(row.get("messages"))
+        texts.update(message_texts)
         aliases = {"id:" + item for item in keys} | {"text:" + item for item in texts}
         images = row.get("images")
         if isinstance(images, dict):
             images = list(images.values())
+        if not images:
+            images = message_images
         if isinstance(images, list) and images:
-            paths = [media_path(p, path.parent, mount) for p in images]
+            paths = []
+            for image in images:
+                try:
+                    paths.append(media_path(image, path.parent, mount))
+                except ValueError as error:
+                    if (
+                        isinstance(image, str)
+                        and not Path(image).is_absolute()
+                        and str(error).startswith("Missing required Storage file:")
+                    ):
+                        raise ValueError(
+                            f"Missing relative image in the input manifest: {path}"
+                        ) from error
+                    raise
             aliases.add("media:" + media_identity(paths))
         if not aliases:
             raise ValueError(
@@ -187,6 +245,7 @@ def read_message_row(
     image_sha: Callable[[Path], str] = decoded_image_sha,
     *,
     messages_field: str = "messages",
+    require_inline_images: bool = False,
 ) -> set[str]:
     messages = row.get(messages_field)
     if not isinstance(messages, list) or not messages:
@@ -221,11 +280,9 @@ def read_message_row(
                 raise ValueError("Invalid message block")
             kind = block.get("type")
             if kind in ("image", "image_url"):
-                value = block.get("value", block.get("image_url", block.get("image")))
-                if value is None and kind == "image":
-                    value = block.get("path")
-                if isinstance(value, dict):
-                    value = value.get("url")
+                value = message_image_reference(
+                    block, require_inline_images=require_inline_images
+                )
                 expected_images.append(media_path(value, base, mount))
             elif kind == "text":
                 value = block.get("value", block.get("text"))
@@ -239,6 +296,13 @@ def read_message_row(
                 raise ValueError("Unsupported SFT content block")
     if not {"user", "assistant"} <= roles:
         raise ValueError("Missing user prompt or assistant supervision")
+    if require_inline_images and (
+        placeholders or (row.get("images") and not expected_images)
+    ):
+        raise ValueError(
+            "The Message Train reader requires inline image blocks. "
+            "Use the Vision reader for a top-level images column."
+        )
     paths = expected_images
     if "images" in row or placeholders:
         images = row.get("images")
@@ -270,6 +334,7 @@ def read_training_row(
             mount,
             image_sha,
             messages_field=fields.get("messages_field", "messages"),
+            require_inline_images="messages_field" in fields,
         )
     for role in (
         "user_prompt_field",
@@ -319,6 +384,27 @@ def validate_train_fields(fields: dict[str, str]) -> None:
         raise ValueError("Vision reader requires image, prompt and answer fields")
 
 
+def check_train_column_types(
+    value: object, path: tuple[str, ...], types: dict[tuple[str, ...], str]
+) -> None:
+    """Check JSON types before the trainer builds its Arrow table."""
+    if value is None:
+        return
+    kind = "number" if type(value) in (int, float) else type(value).__name__
+    previous = types.setdefault(path, kind)
+    if previous != kind:
+        column = ".".join(path)
+        raise ValueError(
+            f"Incompatible Train reader types in {column}: {previous} and {kind}"
+        )
+    if isinstance(value, dict):
+        for key, item in value.items():
+            check_train_column_types(item, (*path, key), types)
+    elif isinstance(value, list):
+        for item in value:
+            check_train_column_types(item, (*path, "[]"), types)
+
+
 def verify(
     source: Path,
     output: Path,
@@ -328,7 +414,10 @@ def verify(
     *,
     decode_fixed_media: bool = True,
     train_fields: dict[str, str] | None = None,
+    train_only: bool = False,
 ) -> dict:
+    if train_only and fixed_validation is not None:
+        raise ValueError("Train-only verification cannot take fixed validation")
     fields = train_fields if train_fields is not None else {}
     validate_train_fields(fields)
     source = source.resolve(strict=True)
@@ -336,7 +425,9 @@ def verify(
     if output == source or output.is_relative_to(source):
         raise ValueError("Replay output must be separate from its input")
     kind, expected = source_ids(source, mount)
-    assigned: dict[str, list[str]] = {"train": [], "val": []}
+    assigned: dict[str, list[str]] = {"train": []}
+    if not train_only:
+        assigned["val"] = []
     fingerprints: dict[str, str] = {}
     seen: set[str] = set()
     for split in assigned:
@@ -356,8 +447,14 @@ def verify(
                 raise ValueError("Fixed train-time validation has changed")
             if not decode_fixed_media:
                 split_image_sha = file_sha
+        column_types: dict[tuple[str, ...], str] = {}
         for number, row in enumerate(rows(path), 1):
+            if number == 1:
+                # Dataset.from_list includes all columns present in the first row.
+                columns = tuple(row)
             try:
+                for name in columns:
+                    check_train_column_types(row.get(name), (name,), column_types)
                 aliases = read_training_row(
                     row, path.parent, mount, split_image_sha, fields
                 )
@@ -377,12 +474,21 @@ def verify(
             seen.add(identity)
             assigned[split].append(identity)
     required = set(expected.values()) - {""}
-    consumed = assigned["train"] + ([] if fixed_validation else assigned["val"])
+    validation_rows = assigned.get("val", [])
+    if train_only:
+        validation_path = output / "val_messages.jsonl"
+        if validation_path.exists() or validation_path.is_symlink():
+            fingerprints["val"] = file_sha(validation_path)
+            if any(rows(validation_path)):
+                raise ValueError("Train-only export requires an empty validation split")
+    consumed = assigned["train"] + ([] if fixed_validation else validation_rows)
     if not assigned["train"]:
         raise ValueError("Empty training split")
+    if train_only and set(consumed) != required:
+        raise ValueError("Exported splits do not cover the input batch exactly once")
     print(
         f"PYROMIND_DATASET_COUNTS source={len(required)} retained={len(consumed)} "
-        f"train={len(assigned['train'])} val={len(assigned['val'])} "
+        f"train={len(assigned['train'])} val={len(validation_rows)} "
         f"unconsumed={len(required) - len(consumed)}",
         file=sys.stderr,
     )
@@ -392,9 +498,9 @@ def verify(
         "source_sha256": digest(sorted(required)),
         "train_identity_sha256": digest(sorted(assigned["train"])),
         "train_sha256": fingerprints["train"],
-        "val_sha256": fingerprints["val"],
+        "val_sha256": fingerprints.get("val"),
         "train_rows": len(assigned["train"]),
-        "val_rows": len(assigned["val"]),
+        "val_rows": len(assigned.get("val", [])),
     }
 
 
@@ -538,12 +644,17 @@ def main() -> None:
     parser.add_argument("--fixed-validation", type=Path)
     parser.add_argument("--approved-source", type=Path)
     parser.add_argument("--read-only", action="store_true")
+    parser.add_argument("--train-only", action="store_true")
     parser.add_argument("--mount-root", type=Path)
     parser.add_argument("--train-fields", type=json.loads)
     parser.add_argument(
         "--defer-image-decode", nargs=3, type=int, metavar=("COUNT", "FILE", "TOTAL")
     )
     args = parser.parse_args()
+    if args.train_only and args.fixed_validation:
+        parser.error("Train-only verification cannot take --fixed-validation")
+    if args.read_only and not args.train_only and not args.approved_source:
+        parser.error("Read-only replay verification requires --approved-source")
     deferred = None
     if args.defer_image_decode:
         if (
@@ -574,11 +685,13 @@ def main() -> None:
         deferred.collect if deferred else decoded_image_sha,
         decode_fixed_media=not args.defer_image_decode,
         train_fields=args.train_fields,
+        train_only=args.train_only,
     )
     if args.read_only:
-        receipt["approved_source_member"] = approved_members(
-            args.source_batch, args.approved_source, args.mount_root
-        )
+        if args.approved_source:
+            receipt["approved_source_member"] = approved_members(
+                args.source_batch, args.approved_source, args.mount_root
+            )
         if deferred and deferred.media:
             receipt["deferred_media"] = deferred.media
         print(json.dumps(receipt, sort_keys=True))

@@ -1,0 +1,1393 @@
+"""Submit and reconcile one custom Evaluation SDK run per checkpoint attempt."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import json
+import math
+import os
+import re
+from collections.abc import Callable
+from importlib.metadata import version
+from inspect import getsource
+from pathlib import Path, PurePosixPath
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from filelock import FileLock
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pyflakes.checker import Checker
+from pyflakes.messages import (
+    UndefinedExport,
+    UndefinedLocal,
+    UndefinedName,
+)
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.token import TokenError
+
+from pyromind_common.platform.evaluation_dataset_loader import (
+    echomind_extract_json_object,
+    echomind_load_samples,
+    echomind_openai_endpoint,
+    echomind_read_runner_config,
+    echomind_split_generation,
+    evaluation_sample_source,
+)
+from pyromind_common.platform.evaluation_html import (
+    EvaluationHtml,
+    InvalidEvaluationHtml,
+    Layout,
+    render_evaluation,
+)
+from pyromind_common.platform.inspection import workflow_execution_state
+from pyromind_runtime.ports.storage import (
+    EvaluationStorage,
+    EvaluationStorageAuthenticationError,
+    EvaluationStorageMissingError,
+    EvaluationStorageTooLargeError,
+    EvaluationStorageUnavailableError,
+)
+
+
+MAX_EVALUATION_ATTEMPTS = 3
+_EVAL_LEGACY_HELPERS = (
+    evaluation_sample_source,
+    echomind_load_samples,
+    echomind_read_runner_config,
+    echomind_openai_endpoint,
+)
+_EVAL_ANSWER_HELPERS = (*_EVAL_LEGACY_HELPERS, echomind_extract_json_object)
+_EVAL_HOST_HELPERS = (*_EVAL_ANSWER_HELPERS, echomind_split_generation)
+
+
+class EvaluationPreflight(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_cluster: str | None = None
+    operation: Literal["preflight"]
+
+
+class CheckpointEvalInspection(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    operation: Literal["inspect"]
+    expected_cluster: str | None = None
+    run_id: int | None = Field(default=None, ge=1)
+    attempt_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+
+    @model_validator(mode="after")
+    def verify_identity(self):
+        if (self.run_id is None) == (self.attempt_id is None):
+            raise ValueError("Provide exactly one run_id or attempt_id")
+        return self
+
+
+def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> dict:
+    """Expose a credential-free platform failure through the Eval receipt."""
+    detail: dict[str, str | int | None] = {
+        "stage": "token_exchange" if isinstance(error, TokenError) else stage,
+        "error": type(error.__cause__ or error).__name__,
+    }
+    if isinstance(error, PyroMindAPIError):
+        detail.update(
+            http_status=error.status_code,
+            error_code=error.error_code,
+            trace_id=error.trace_id,
+        )
+    elif match := re.search(r"\(HTTP ([1-5]\d\d)\)", str(error)):
+        detail["http_status"] = int(match.group(1))
+    return detail
+
+
+def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
+    """Probe the selected account and route without creating platform resources."""
+
+    result: dict[str, Any] = {
+        "sdk_version": version("pyromind-sdk"),
+        "cluster": client.evaluations.cluster,
+        "portal": client.evaluations.base_url,
+    }
+    for name, request in (
+        (
+            "gpu",
+            lambda: [c.display_name for c in client.get_gpu_info(available_only=True)],
+        ),
+        (
+            "jobs",
+            lambda: {
+                "reachable": isinstance(
+                    client.evaluations.list_jobs(page_size=1)["items"], list
+                )
+            },
+        ),
+    ):
+        try:
+            result[name] = request()
+        except (TokenError, PyroMindAPIError) as error:
+            result[name] = evaluation_sdk_failure(error, name)
+    return result
+
+
+class CheckpointEvalWatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    operation: Literal["watch"]
+    expected_cluster: str | None = None
+    layout: Layout = "single-turn"
+    training_run: str = Field(min_length=1, max_length=128)
+    training_node: str = Field(min_length=1, max_length=128)
+    directory: str
+    node_id: str = Field(min_length=1, max_length=128)
+    recipe: str = Field(min_length=1, max_length=128)
+    rubric: str = Field(min_length=1, max_length=24000)
+    sample_data: str = Field(min_length=1, max_length=1000000)
+    gpu_product: str = Field(min_length=1)
+    gpu_count: int = Field(default=1, ge=1, le=8)
+
+    @model_validator(mode="after")
+    def verify_directory(self):
+        path = PurePosixPath(self.directory)
+        if (
+            not self.directory.startswith("/workspace/")
+            or str(path) != self.directory
+            or ".." in path.parts
+        ):
+            raise ValueError("Use a normalized checkpoint directory under /workspace")
+        return self
+
+
+class CheckpointEvalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    expected_cluster: str | None = None
+    layout: Layout = "single-turn"
+    kind: Literal["baseline", "checkpoint", "test"] = "checkpoint"
+    training_run: str = Field(min_length=1, max_length=128)
+    node_id: str = Field(min_length=1, max_length=128)
+    step: int | None = Field(default=None, ge=0)
+
+    recipe: str = Field(min_length=1, max_length=128)
+    rubric: str = Field(min_length=1, max_length=24000)
+    sample_data: str = Field(min_length=1, max_length=1000000)
+    inference_mode: Literal["local", "external"] = "local"
+    model_path: str | None = None
+    openai_endpoint: str | None = None
+    model: str | None = None
+    checkpoint: str
+    gpu_product: str | None = Field(default=None, min_length=1)
+    gpu_count: int = Field(default=1, ge=1, le=8)
+    attempt: int = Field(default=1, ge=1)
+    operation: Literal["submit", "inspect"] = "submit"
+
+    @model_validator(mode="before")
+    @classmethod
+    def default_baseline_address(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("kind") == "baseline":
+            baseline = {"training_run": "baseline", "node_id": "init-baseline", **data}
+            if (
+                baseline.get("inference_mode", "local") == "local"
+                and baseline.get("model_path") is None
+            ):
+                baseline["model_path"] = baseline.get("checkpoint")
+            return baseline
+        return data
+
+    @model_validator(mode="after")
+    def verify_model_paths(self):
+        if self.kind == "checkpoint" and self.step is None:
+            raise ValueError("A checkpoint evaluation requires the saved step")
+        if self.inference_mode == "local" and (
+            not self.model_path or not self.gpu_product
+        ):
+            raise ValueError("Local inference requires model_path and gpu_product")
+        if self.inference_mode == "external":
+            url = urlsplit(self.openai_endpoint or "")
+            if (
+                not self.model
+                or not url.hostname
+                or url.scheme not in {"https", "http"}
+                or url.username
+                or url.password
+                or url.query
+                or url.fragment
+            ):
+                raise ValueError(
+                    "External inference requires a model and an HTTP endpoint "
+                    "without credentials"
+                )
+        for value in filter(None, (self.model_path, self.checkpoint)):
+            if (
+                not value.startswith("/workspace/")
+                or ".." in PurePosixPath(value).parts
+            ):
+                raise ValueError("Use a bound /workspace model or checkpoint")
+        return self
+
+
+def digest(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def can_repair_evaluation(row: dict) -> bool:
+    receipt = row["receipt"]
+    sample_data = row.get("config", {}).get("sample_data")
+    if isinstance(sample_data, str):
+        try:
+            validate_evaluation_sample_data(sample_data)
+        except ValueError:
+            return False
+    return (
+        row["attempt"] < MAX_EVALUATION_ATTEMPTS
+        and row["status"] == "failed"
+        and bool(receipt.get("run_id"))
+        and (
+            str(receipt.get("task_status")).lower() == "failed"
+            or receipt.get("result_validation_failed") is True
+        )
+        and bool(receipt.get("error"))
+    )
+
+
+def write_receipt(path: Path, value: dict) -> None:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False))
+    os.replace(temporary, path)
+
+
+def sample_envelope(sample_data: str) -> dict | str:
+    if sample_data.lstrip().startswith("{"):
+        try:
+            return json.loads(sample_data)
+        except ValueError:
+            pass
+    return sample_data
+
+
+def validate_evaluation_sample_data(sample_data: str) -> None:
+    text = sample_data.strip()
+    envelope = sample_envelope(text)
+    source = evaluation_sample_source(envelope)
+    if text.startswith(("{", "[")) and not isinstance(envelope, dict):
+        source = None
+    if source is None:
+        rows = echomind_load_samples(envelope)
+        if rows and all(isinstance(row, dict) for row in rows):
+            return
+    elif (
+        source
+        and not any(ord(char) < 32 for char in source)
+        and (":" not in source or source.startswith("file:///"))
+        and PurePosixPath(source).suffix.lower() in {".json", ".jsonl", ".ndjson"}
+        and ".." not in PurePosixPath(source).parts
+    ):
+        return
+    raise ValueError(
+        "sample_data requires a dataset file path, JSON/JSONL sample objects, "
+        "or a JSON object with dataset_path; put instructions in rubric"
+    )
+
+
+def declared_sample_count(sample_data: str) -> int | None:
+    envelope = sample_envelope(sample_data)
+    if not isinstance(envelope, dict) or not evaluation_sample_source(envelope):
+        return None
+    for scope in (envelope.get("dataset"), envelope):
+        if not isinstance(scope, dict):
+            continue
+        for field in ("num_samples", "n_records", "records"):
+            count = scope.get(field)
+            if type(count) is int and count > 0:
+                return count
+    return None
+
+
+def sample_ids_digest(rows: list[dict]) -> str | None:
+    ids = [
+        value
+        for row in rows
+        if isinstance(value := row.get("id", row.get("sample_id")), str) and value
+    ]
+    if len(set(ids)) != len(rows):
+        return None
+    return digest(json.dumps(sorted(ids), ensure_ascii=False))
+
+
+def _mounted_evaluation_rows(
+    storage: EvaluationStorage, sample_data: str
+) -> list[dict]:
+    source = evaluation_sample_source(sample_envelope(sample_data))
+    if not isinstance(source, str) or not source.startswith("/workspace/"):
+        return []
+    path = PurePosixPath(source)
+    if ".." in path.parts or path.suffix.lower() not in (".json", ".jsonl", ".ndjson"):
+        return []
+    try:
+        raw = storage.read("/" + str(path.relative_to("/workspace")))
+    except (EvaluationStorageMissingError, EvaluationStorageTooLargeError):
+        return []
+    rows = echomind_load_samples(raw.decode("utf-8-sig"))
+    if not rows or not all(isinstance(row, dict) for row in rows):
+        raise ValueError(
+            "The bound evaluation dataset contains no usable sample objects"
+        )
+    return rows
+
+
+def source_sample_identity(storage: EvaluationStorage, sample_data: str) -> dict:
+    rows = _mounted_evaluation_rows(storage, sample_data)
+    if not rows:
+        return {}
+    return {
+        "expected_sample_count": len(rows),
+        "expected_sample_ids_sha256": sample_ids_digest(rows),
+    }
+
+
+def source_sample_examples(storage: EvaluationStorage, sample_data: str) -> list[str]:
+    """Provide bounded examples of the mounted data to the scoring-script author."""
+    try:
+        rows = _mounted_evaluation_rows(storage, sample_data)
+    except (EvaluationStorageUnavailableError, ValueError):
+        return []
+    examples = []
+    for row in rows[:3]:
+        sample = json.dumps(row, ensure_ascii=False)
+        if len(sample) > 4096:
+            sample = sample[:1536] + "\n[…]\n" + sample[-2555:]
+        examples.append(sample)
+    return examples
+
+
+def read_run_output_manifest(storage: EvaluationStorage, run_id: int) -> dict:
+    try:
+        manifest = json.loads(
+            storage.read(f"/evaluations/output/runs/{run_id}/.runner/result.json")
+        )
+    except EvaluationStorageMissingError:
+        return {}
+    return manifest if isinstance(manifest, dict) else {}
+
+
+def verified_run_identity(
+    storage: EvaluationStorage, run_id: int, request: CheckpointEvalRequest
+) -> dict:
+    try:
+        config = json.loads(
+            storage.read(f"/evaluations/output/runs/{run_id}/.runner/config.json")
+        )
+    except EvaluationStorageMissingError:
+        return {}
+    options = config.get("extra_params") if isinstance(config, dict) else None
+    if not isinstance(options, dict) or str(config.get("run_id")) != str(run_id):
+        raise ValueError("Platform Eval runner configuration has a different run ID")
+    field = "model_path" if request.inference_mode == "local" else "model"
+    if options.get(field) != getattr(request, field):
+        raise ValueError("Platform Eval runner configuration uses a different model")
+    return {
+        "run_id": run_id,
+        "training_run": request.training_run,
+        "stage": request.node_id,
+        "step": request.step,
+        "checkpoint": request.checkpoint,
+        field: options[field],
+    }
+
+
+def run_output_path(run_id: int, reference: str) -> str:
+    output = PurePosixPath(f"/evaluations/output/runs/{run_id}")
+    path = PurePosixPath(reference)
+    if path.is_relative_to("/workspace"):
+        path = PurePosixPath("/") / path.relative_to("/workspace")
+    if not path.is_absolute():
+        path = output / path
+    if not path.is_relative_to(output) or ".." in path.parts:
+        raise ValueError(
+            "Evaluation artifacts must be inside the platform run directory"
+        )
+    return str(path)
+
+
+def read_run_metrics(
+    storage: EvaluationStorage, run_id: int, manifest: dict
+) -> dict | None:
+    declared = manifest.get("metrics_path") or manifest.get("result_metrics_path")
+    reference = declared if isinstance(declared, str) and declared else "metrics.json"
+    try:
+        metrics = json.loads(storage.read(run_output_path(run_id, reference)))
+    except EvaluationStorageMissingError:
+        return None
+    return metrics if isinstance(metrics, dict) else None
+
+
+def bind_checkpoint_metric_step(metrics: dict, step: int | None) -> dict:
+    if type(step) is not int:
+        return metrics
+    nested = metrics.get("metrics")
+    values = nested if isinstance(nested, dict) else metrics
+    step_metrics = {"step": step, "earlier_step": -step}
+    corrected = {
+        **values,
+        **{key: step_metrics[key] for key in values.keys() & step_metrics},
+    }
+    return {**metrics, "metrics": corrected} if isinstance(nested, dict) else corrected
+
+
+def rank_checkpoint_reports(
+    reports: list[dict], *, approved_order: list[str] | None = None
+) -> dict | None:
+    """Rank by the approved metric order, or the shared scoring order."""
+    completed = [row for row in reports if row.get("status") == "completed"]
+    if not completed or any(
+        not isinstance(row.get("metrics"), dict) for row in completed
+    ):
+        return None
+    order = (
+        approved_order
+        if approved_order is not None
+        else completed[0]["metrics"].get("ranking_order")
+    )
+    if (
+        not isinstance(order, list)
+        or not order
+        or any(not isinstance(name, str) or not name for name in order)
+        or (
+            approved_order is None
+            and any(row["metrics"].get("ranking_order") != order for row in completed)
+        )
+    ):
+        return None
+
+    paths = [name.removeprefix("-") if approved_order else name for name in order]
+    if any(not path or path.startswith("-") for path in paths) or len(
+        set(paths)
+    ) != len(paths):
+        return None
+
+    def metric_value(metrics: dict, path: str):
+        if path in metrics:
+            return metrics[path]
+        value = metrics
+        for key in path.split("."):
+            if not isinstance(value, dict):
+                return None
+            value = value.get(key)
+        return value
+
+    scores_by_step = {}
+    for row in completed:
+        scores = []
+        for name, path in zip(order, paths, strict=True):
+            value = metric_value(row["metrics"], path)
+            if type(value) is not int and (
+                type(value) is not float or not math.isfinite(value)
+            ):
+                return None
+            scores.append(-value if name != path else value)
+        scores_by_step[row["step"]] = tuple(scores)
+    best = max(scores_by_step.values())
+    return {
+        "order": order,
+        "eligible_steps": sorted(
+            step for step, scores in scores_by_step.items() if scores == best
+        ),
+    }
+
+
+def restore_default_atif_manifest(
+    storage: EvaluationStorage, run_id: int, run: dict
+) -> bool:
+    output = PurePosixPath(f"/evaluations/output/runs/{run_id}")
+    default = output / "trajectory.atif.json"
+    if (
+        run.get("result_atif_source") != "job_input"
+        or run.get("result_atif_path") != f"/workspace{default}"
+    ):
+        return False
+    try:
+        storage.read(str(default))
+    except EvaluationStorageMissingError:
+        pass
+    else:
+        return False
+    try:
+        manifest = storage.read(str(output / "atif_manifest.json"))
+        paths = (
+            json.loads(manifest).get("atif_files") if len(manifest) <= 65536 else None
+        )
+    except (EvaluationStorageMissingError, AttributeError, ValueError):
+        return False
+    if not isinstance(paths, list) or not 1 <= len(paths) <= 50:
+        return False
+    for path in paths:
+        if not isinstance(path, str):
+            return False
+        entry = PurePosixPath(path)
+        if (
+            not entry.is_relative_to(f"/workspace{output}")
+            or ".." in entry.parts
+            or entry.suffix != ".json"
+            or str(entry) != path
+            or str(entry) == f"/workspace{default}"
+            or entry.name == "atif_manifest.json"
+        ):
+            return False
+    storage.write(str(default), manifest)
+    return True
+
+
+class InvalidEvaluationScript(ValueError):
+    pass
+
+
+def executable_evaluation_script(
+    content: str, *, require_sample_loader: bool = False
+) -> str:
+    # A tool call can double-escape a complete file into one line. A leading
+    # shebang then makes the whole payload a Python comment, which parses cleanly.
+    single_line = content.rstrip("\n")
+    if (
+        single_line.startswith("#!")
+        and "\n" not in single_line
+        and r"\n" in single_line
+    ):
+        content = re.sub(
+            r"(\\+)n",
+            lambda match: "\n" if len(match[1]) == 1 else match[1][1:] + "n",
+            single_line,
+        )
+    try:
+        module = ast.parse(content, filename="score.py")
+        if require_sample_loader:
+            content = embed_evaluation_sample_loader(content, module)
+            module = ast.parse(content, filename="score.py")
+        compile(module, "score.py", "exec")
+    except SyntaxError as error:
+        raise InvalidEvaluationScript(
+            f"score.py:{error.lineno}: {error.msg}"
+        ) from error
+    if not module.body:
+        raise InvalidEvaluationScript(
+            "Eval scoring script has no executable Python statements"
+        )
+    issues = [
+        str(issue)
+        for issue in Checker(module, "score.py").messages
+        if isinstance(issue, (UndefinedName, UndefinedLocal, UndefinedExport))
+    ]
+    if issues:
+        raise InvalidEvaluationScript("\n".join(issues[:8]))
+    return content
+
+
+def embed_evaluation_sample_loader(content: str, module: ast.Module) -> str:
+    nodes = list(ast.walk(module))
+    calls = {
+        node.func.id
+        for node in nodes
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    definitions = {
+        node.name
+        for node in nodes
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    for function in (
+        echomind_load_samples,
+        echomind_read_runner_config,
+        echomind_openai_endpoint,
+    ):
+        name = function.__name__
+        if name in definitions or name not in calls:
+            raise InvalidEvaluationScript(f"Call the host-provided {name} directly")
+
+    lines = content.splitlines(keepends=True)
+    header_end = next(
+        (
+            index
+            for index, line in enumerate(lines)
+            if line.strip() and not line.lstrip().startswith("#")
+        ),
+        len(lines),
+    )
+    for index, node in enumerate(module.body):
+        docstring = (
+            index == 0
+            and isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        )
+        future = isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        if not (docstring or future):
+            break
+        header_end = node.end_lineno or header_end
+    loader = "\n".join(getsource(function) for function in _EVAL_HOST_HELPERS)
+    lines.insert(header_end, "\n" + loader + "\n")
+    return "".join(lines)
+
+
+def authored_scoring_script(content: str) -> str:
+    """Remove the injected runner helper block before sending a script for repair."""
+    nodes = ast.parse(content, filename="score.py").body
+    for functions in (_EVAL_HOST_HELPERS, _EVAL_ANSWER_HELPERS, _EVAL_LEGACY_HELPERS):
+        helpers = tuple(function.__name__ for function in functions)
+        for offset in range(len(nodes) - len(helpers) + 1):
+            group = nodes[offset : offset + len(helpers)]
+            if tuple(getattr(node, "name", None) for node in group) == helpers and all(
+                isinstance(node, ast.FunctionDef) for node in group
+            ):
+                lines = content.splitlines(keepends=True)
+                del lines[group[0].lineno - 1 : group[-1].end_lineno]
+                return "".join(lines)
+    return content
+
+
+class CheckpointEvaluation:
+    def __init__(
+        self,
+        directory: Path,
+        scope: str,
+        request: CheckpointEvalRequest,
+        *,
+        storage: EvaluationStorage,
+        conversation_id: str,
+    ) -> None:
+        self.request = request
+        recipe = digest(
+            json.dumps(
+                [
+                    scope,
+                    request.training_run,
+                    request.recipe,
+                    request.rubric,
+                    request.sample_data,
+                ]
+            )
+        )
+        self.storage = storage
+        self.storage_root = f"/.pyromind-agent/{conversation_id}/evaluations/{recipe}"
+        self.root = directory / recipe
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.key = digest(recipe + request.model_dump_json(exclude={"operation"}))
+        self.receipt = self.root / (self.key + ".json")
+        self.script = self.root / "score.py"
+
+    def inference_params(self) -> dict:
+        params: dict[str, str | int] = {
+            "inference_mode": self.request.inference_mode,
+            "output_path_mode": "auto",
+        }
+        if self.request.step is not None:
+            params["checkpoint_step"] = self.request.step
+        if self.request.inference_mode == "external":
+            return {
+                **params,
+                "model": self.request.model,
+                "openai_endpoint": self.request.openai_endpoint,
+            }
+        if self.request.kind == "checkpoint":
+            params["checkpoint_path"] = self.request.checkpoint
+        return {
+            **params,
+            "model_path": self.request.model_path,
+            "gpu_count": self.request.gpu_count,
+            "gpu_product": self.request.gpu_product,
+        }
+
+    def read(self) -> dict:
+        return json.loads(self.receipt.read_text()) if self.receipt.exists() else {}
+
+    def restore_script(self, *, exclude_sha256: str | None = None) -> bool:
+        with FileLock(str(self.root / "script.lock")):
+            original = self._read_script()
+            try:
+                content = executable_evaluation_script(original)
+            except InvalidEvaluationScript:
+                return False
+            if digest(content) == exclude_sha256:
+                return False
+            if content != original or not self.script.is_file():
+                self._store_script(content, upload=content != original)
+            return True
+
+    def _read_script(self) -> str:
+        if self.script.is_file():
+            return self.script.read_text()
+        try:
+            return self.storage.read(self.storage_root + "/score.py").decode()
+        except EvaluationStorageMissingError:
+            return ""
+
+    def _store_script(self, content: str, *, upload: bool) -> None:
+        temporary = self.script.with_suffix(".tmp")
+        temporary.write_text(content)
+        if upload:
+            self.storage.write(
+                f"{self.storage_root}/versions/{digest(content)}/score.py",
+                content.encode(),
+            )
+            self.storage.write(self.storage_root + "/score.py", content.encode())
+        os.replace(temporary, self.script)
+
+    def previous_script(self, checksum: str) -> str:
+        if re.fullmatch(r"[a-f0-9]{64}", checksum):
+            try:
+                content = self.storage.read(
+                    f"{self.storage_root}/versions/{checksum}/score.py"
+                ).decode()
+            except EvaluationStorageMissingError:
+                pass
+            else:
+                if digest(content) == checksum:
+                    return content
+        current = self._read_script()
+        return current if digest(current) == checksum else ""
+
+    def repair_source(self, checksum: str) -> str:
+        return authored_scoring_script(self.previous_script(checksum))
+
+    def submit(
+        self,
+        client: PyroMindAPIClient,
+        script: str | None,
+        *,
+        failed_script_sha256: str | None = None,
+        validate_html: Callable[[EvaluationHtml], dict] | None = None,
+        require_sample_loader: bool = False,
+    ) -> dict:
+        state: dict[str, Any] = self.read()
+        if state.get("run_id"):
+            return state
+        with FileLock(str(self.root / "script.lock")):
+            original = self._read_script()
+            checksum = state.get("script_sha256")
+            if checksum and state.get("phase") != "waiting_submission":
+                content = self.previous_script(checksum)
+                if not content and not state.get("job_id"):
+                    raise InvalidEvaluationScript(
+                        "The accepted scoring script is missing"
+                    )
+            else:
+                try:
+                    content = executable_evaluation_script(original)
+                except InvalidEvaluationScript:
+                    content = ""
+                if not content or digest(content) == failed_script_sha256:
+                    if not script or len(script.encode()) > 1024 * 1024:
+                        raise InvalidEvaluationScript(
+                            "Provide a complete Python scoring script up to 1 MB"
+                        )
+                    content = executable_evaluation_script(
+                        script, require_sample_loader=require_sample_loader
+                    )
+                    if digest(content) == failed_script_sha256:
+                        raise InvalidEvaluationScript(
+                            "Repair requires a changed scoring script"
+                        )
+                if content != original or not self.script.is_file():
+                    self._store_script(content, upload=content != original)
+        api = client.evaluations
+        with FileLock(str(self.receipt) + ".lock"):
+            state = self.read()
+            if state.get("run_id"):
+                return state
+            placeholder_path = f"{self.storage_root}/{self.key}/report.html"
+            name = "echomind-eval-" + self.key[:32]
+            if state.get("phase") == "creating_job":
+                matches = [
+                    v
+                    for v in api.list_jobs(search_key=name)["items"]
+                    if v["name"] == name
+                ]
+                if len(matches) != 1:
+                    return {**state, "reason": "Job submission awaits reconciliation"}
+                state.pop("submission_failure", None)
+                state.update(job_id=matches[0]["id"], phase="job_created")
+                write_receipt(self.receipt, state)
+            if state.get("phase") == "creating_run":
+                runs = api.list_runs(state["job_id"])["items"]
+                if len(runs) != 1:
+                    return {**state, "reason": "Run submission awaits reconciliation"}
+                run = runs[0]
+            else:
+                if self.request.inference_mode == "local":
+                    try:
+                        cards = client.get_gpu_info(available_only=True)
+                    except (TokenError, PyroMindAPIError) as error:
+                        return {**state, **evaluation_sdk_failure(error, "gpu_check")}
+                    if not any(
+                        c.display_name == self.request.gpu_product for c in cards
+                    ):
+                        state.update(status="waiting", reason="gpu_unavailable")
+                        write_receipt(self.receipt, state)
+                        return state
+                if not state.get("job_id"):
+                    try:
+                        dataset_identity = (
+                            source_sample_identity(
+                                self.storage, self.request.sample_data
+                            )
+                            if require_sample_loader
+                            else {}
+                        )
+                        placeholder = render_evaluation(
+                            self.request.layout, [], hosted=True, placeholder=True
+                        )
+                        browser_validation = (
+                            validate_html(EvaluationHtml(hosted=placeholder))
+                            if validate_html
+                            else {}
+                        )
+                    except EvaluationStorageUnavailableError:
+                        state = {
+                            **state,
+                            "phase": "waiting_submission",
+                            "reason": "The bound evaluation dataset is unavailable",
+                        }
+                        write_receipt(self.receipt, state)
+                        return state
+                    except InvalidEvaluationHtml as error:
+                        state = {
+                            **state,
+                            "phase": "waiting_submission",
+                            "reason": "Platform HTML validation failed",
+                            "error": str(error),
+                        }
+                        write_receipt(self.receipt, state)
+                        return state
+                    self.storage.write(placeholder_path, placeholder.encode())
+                    state = {
+                        "phase": "creating_job",
+                        "script_sha256": digest(content),
+                        "placeholder_report_path": placeholder_path,
+                        "hosted_template_sha256": digest(placeholder),
+                        "layout": self.request.layout,
+                        **dataset_identity,
+                    }
+                    if browser_validation:
+                        state["placeholder_browser_validation"] = browser_validation
+
+                    write_receipt(self.receipt, state)
+                    try:
+                        job = api.create_job(
+                            {
+                                "name": name,
+                                "display_type": "custom_html",
+                                "workflow_name": "builtin/custom_html",
+                                "script_source": "custom",
+                                "script_id": None,
+                                "script_name": self.script.name,
+                                "script_content": content,
+                                "sample_data": self.request.sample_data,
+                                "html_template_name": "report.html",
+                                "html_template": placeholder,
+                                "write_mode": "overwrite",
+                                "extra_params": self.inference_params(),
+                            }
+                        )
+                    except TokenError as error:
+                        # The SDK only enters token exchange before the POST or
+                        # after a 401 response. This attempt can safely be retried.
+                        state["phase"] = "waiting_submission"
+                        write_receipt(self.receipt, state)
+                        return {**state, **evaluation_sdk_failure(error, "create_job")}
+                    except PyroMindAPIError as error:
+                        failure = evaluation_sdk_failure(error, "create_job")
+                        state["submission_failure"] = failure
+                        write_receipt(self.receipt, state)
+                        return {**state, **failure}
+                    state.update(job_id=job["id"], phase="job_created")
+                    write_receipt(self.receipt, state)
+                state["phase"] = "creating_run"
+                write_receipt(self.receipt, state)
+                try:
+                    run = api.create_run(state["job_id"])
+                except TokenError as error:
+                    state["phase"] = "job_created"
+                    write_receipt(self.receipt, state)
+                    return {**state, **evaluation_sdk_failure(error, "create_run")}
+                except PyroMindAPIError as error:
+                    failure = evaluation_sdk_failure(error, "create_run")
+                    state["submission_failure"] = failure
+                    write_receipt(self.receipt, state)
+                    return {**state, **failure}
+            state.pop("submission_failure", None)
+            state.update(
+                run_id=run["id"], workflow_id=run.get("workflow_id"), phase="submitted"
+            )
+            if run.get("task_status"):
+                state["task_status"] = run["task_status"]
+            if run.get("task_id"):
+                state["task_id"] = run["task_id"]
+            if run.get("user_id"):
+                state["platform_user_id"] = str(run["user_id"])
+            write_receipt(self.receipt, state)
+            return state
+
+    def inspect(
+        self,
+        client: PyroMindAPIClient,
+        *,
+        status_changed: Callable[[dict], None] | None = None,
+        validate_html: Callable[[EvaluationHtml], dict] | None = None,
+        copy_assets: Callable[[dict[str, str]], set[str]] | None = None,
+    ) -> dict:
+        with FileLock(str(self.receipt) + ".lock"):
+            return self._inspect(client, status_changed, validate_html, copy_assets)
+
+    def _inspect(
+        self,
+        client: PyroMindAPIClient,
+        status_changed: Callable[[dict], None] | None,
+        validate_html: Callable[[EvaluationHtml], dict] | None,
+        copy_assets: Callable[[dict[str, str]], set[str]] | None,
+    ) -> dict:
+        state = self.read()
+        if state.get("phase") == "report_ready":
+            return state
+        if not state.get("run_id"):
+            return state
+        try:
+            run = client.evaluations.get_run(state["run_id"])
+        except (TokenError, PyroMindAPIError) as error:
+            result = {
+                **state,
+                **evaluation_sdk_failure(error, "get_run"),
+                "reason": "Platform Eval Run lookup failed",
+            }
+            write_receipt(self.receipt, result)
+            return result
+        if state.get("reason") == "Platform Eval Run lookup failed":
+            for field in (
+                "reason",
+                "stage",
+                "error",
+                "http_status",
+                "error_code",
+                "trace_id",
+            ):
+                state.pop(field, None)
+        result = {
+            **state,
+            "task_status": run.get("task_status"),
+            "live": run.get("live"),
+        }
+        for field in ("workflow_id", "task_id"):
+            if run.get(field):
+                result[field] = run[field]
+        if run.get("user_id"):
+            result["platform_user_id"] = str(run["user_id"])
+        status = workflow_execution_state(str(result["task_status"] or ""))
+        if run.get("live") or status not in {"succeeded", "failed", "cancelled"}:
+            write_receipt(self.receipt, result)
+            return result
+        if status != "succeeded":
+            result.update(
+                phase="failed", error=str(run.get("error_message") or status)[:4000]
+            )
+            write_receipt(self.receipt, result)
+            return result
+        if state.get("phase") != "waiting_report":
+            result["phase"] = "waiting_report"
+            write_receipt(self.receipt, result)
+            if status_changed:
+                status_changed(result.copy())
+
+        try:
+            records = client.evaluations.read_atifs(state["run_id"]).get("atifs", [])
+        except (TokenError, PyroMindAPIError) as error:
+            if isinstance(error, PyroMindAPIError) and (
+                error.status_code == 404
+                or (error.status_code == 400 and run.get("error_message"))
+            ):
+                try:
+                    restored = restore_default_atif_manifest(
+                        self.storage, state["run_id"], run
+                    )
+                except EvaluationStorageUnavailableError:
+                    restored = False
+                if restored:
+                    result.update(
+                        phase="waiting_report",
+                        reason="Recovered ATIF manifest at the registered path",
+                        recovered_atif_manifest=True,
+                    )
+                    write_receipt(self.receipt, result)
+                    return result
+            detail = evaluation_sdk_failure(error, "read_atifs")
+            http_status = detail.get("http_status")
+            reason = "Platform ATIF read failed"
+            if http_status == 404:
+                reason = "ATIF not available"
+                detail.pop("error", None)
+            elif http_status == 400 and run.get("error_message"):
+                reason = "The run finished without a readable ATIF"
+                detail.pop("error", None)
+            elif http_status in {413, 422}:
+                reason = (
+                    "Platform ATIF output exceeds limits or has an invalid manifest"
+                )
+                detail.pop("error", None)
+            result.update(phase="waiting_report", reason=reason, **detail)
+            write_receipt(self.receipt, result)
+            return result
+        metrics_source = (
+            f"/workspace/evaluations/output/runs/{state['run_id']}/metrics.json"
+        )
+        records = [record for record in records if record.get("path") != metrics_source]
+        if not records or not all(
+            isinstance(r.get("atif"), dict) and isinstance(r["atif"].get("steps"), list)
+            for r in records
+        ):
+            result.update(phase="waiting_report", reason="ATIF not available")
+            write_receipt(self.receipt, result)
+            return result
+
+        # The placeholder and scoring script are internal. Deliver the finished
+        # report through the Storage port under a visible, run-scoped prefix.
+        output = f"/evaluations/reports/run-{state['run_id']}"
+        html_path = output + "/report.html"
+        layout = report_layout(self.request.layout, records)
+        metrics = []
+        for record in records:
+            metrics.append(
+                {
+                    "index": record.get("index"),
+                    "name": record.get("name"),
+                    "eval": (record["atif"].get("extra") or {}).get("eval") or {},
+                }
+            )
+        try:
+            manifest = read_run_output_manifest(self.storage, state["run_id"])
+            expected = state.get("expected_sample_count") or declared_sample_count(
+                self.request.sample_data
+            )
+            measured = manifest.get("num_samples")
+            error = None
+            if expected is not None and (
+                type(measured) is not int or measured != expected
+            ):
+                actual = measured if type(measured) is int else "unspecified"
+                error = (
+                    f"Evaluation scored {actual} samples; expected {expected} "
+                    "from the bound dataset"
+                )
+            if error is None and (
+                expected_ids := state.get("expected_sample_ids_sha256")
+            ):
+                reference = manifest.get("predictions_path") or manifest.get(
+                    "result_predictions_path"
+                )
+                if isinstance(reference, str) and reference:
+                    try:
+                        rows = echomind_load_samples(
+                            self.storage.read(
+                                run_output_path(state["run_id"], reference)
+                            ).decode("utf-8-sig")
+                        )
+                    except (EvaluationStorageMissingError, ValueError):
+                        rows = []
+                    if (
+                        len(rows) == expected
+                        and all(isinstance(row, dict) for row in rows)
+                        and sample_ids_digest(rows) == expected_ids
+                    ):
+                        result["verified_sample_ids_sha256"] = expected_ids
+                        result["predictions_path"] = "/workspace" + run_output_path(
+                            state["run_id"], reference
+                        )
+                    else:
+                        error = "Prediction IDs do not match the bound dataset"
+                else:
+                    error = "The Evaluation manifest omitted the predictions artifact"
+            if error is not None:
+                result.update(
+                    phase="failed", result_validation_failed=True, error=error
+                )
+                write_receipt(self.receipt, result)
+                return result
+            try:
+                identity = verified_run_identity(
+                    self.storage, state["run_id"], self.request
+                )
+            except ValueError as exc:
+                result.update(
+                    phase="failed", result_validation_failed=True, error=str(exc)
+                )
+                write_receipt(self.receipt, result)
+                return result
+            aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
+            if identity:
+                result["verified_execution"] = identity
+                if aggregate:
+                    aggregate = bind_checkpoint_metric_step(
+                        aggregate, identity.get("step")
+                    )
+                    reported = aggregate.get("identity")
+                    aggregate["identity"] = {
+                        **(reported if isinstance(reported, dict) else {}),
+                        **identity,
+                    }
+            storage_assets, missing_assets = stage_report_assets(
+                client,
+                self.storage,
+                state["run_id"],
+                output,
+                records,
+                copy_assets=copy_assets,
+            )
+            report = render_evaluation(
+                layout,
+                records,
+                hosted=False,
+                storage_assets=storage_assets,
+            )
+            template = render_evaluation(layout, records, hosted=True)
+            if validate_html:
+                result["report_browser_validation"] = validate_html(
+                    EvaluationHtml(template, report, records, output, storage_assets)
+                )
+            self.storage.write(
+                output + "/metrics.json",
+                json.dumps(aggregate or metrics, ensure_ascii=False).encode(),
+            )
+            self.storage.write(
+                output + "/atifs.json", json.dumps(records, ensure_ascii=False).encode()
+            )
+            self.storage.write(html_path, report.encode())
+        except InvalidEvaluationHtml as error:
+            result.update(
+                phase="waiting_report",
+                reason="Report HTML validation failed",
+                error=str(error),
+            )
+            write_receipt(self.receipt, result)
+            return result
+        except (TokenError, PyroMindAPIError) as error:
+            result.update(
+                phase="waiting_report", reason="Platform report asset download failed"
+            )
+            result.update(evaluation_sdk_failure(error, "read_asset"))
+            write_receipt(self.receipt, result)
+            return result
+        except EvaluationStorageAuthenticationError:
+            result.update(
+                phase="waiting_report",
+                reason="Update the platform login to publish the evaluation report",
+            )
+            write_receipt(self.receipt, result)
+            return result
+        except EvaluationStorageUnavailableError:
+            result.update(phase="waiting_report", reason="Storage report upload failed")
+            write_receipt(self.receipt, result)
+            return result
+        # Publish the data-driven template after both browser previews pass.
+        template_sha256 = digest(template)
+        if state.get("hosted_template_sha256") != template_sha256:
+            try:
+                client.evaluations.update_job(
+                    state["job_id"],
+                    {"html_template_name": "report.html", "html_template": template},
+                )
+            except (TokenError, PyroMindAPIError) as error:
+                result.update(
+                    phase="waiting_report",
+                    reason="Storage report ready; platform HTML update pending",
+                    report_path=html_path,
+                    platform_html_update_error=evaluation_sdk_failure(
+                        error, "update_job"
+                    ),
+                )
+                write_receipt(self.receipt, result)
+                return result
+            else:
+                result["hosted_template_sha256"] = template_sha256
+        for field in (
+            "reason",
+            "stage",
+            "error",
+            "http_status",
+            "error_code",
+            "trace_id",
+            "platform_html_update_error",
+        ):
+            result.pop(field, None)
+        result.update(
+            phase="report_ready",
+            report_path=html_path,
+            report_layout=layout,
+            metrics_path=output + "/metrics.json",
+            sample_metrics=metrics,
+            atif_paths=[r["path"] for r in records if r.get("path")],
+        )
+        if aggregate:
+            values = aggregate.get("metrics")
+            result["aggregate_metrics"] = (
+                {
+                    **{
+                        key: aggregate[key]
+                        for key in ("num_samples", "counts", "identity")
+                        if key in aggregate
+                    },
+                    "metrics": values,
+                }
+                if isinstance(values, dict)
+                else {
+                    key: value
+                    for key, value in aggregate.items()
+                    if key not in {"per_sample", "samples", "predictions"}
+                }
+            )
+        if type(measured) is int and measured >= 0:
+            result.setdefault("aggregate_metrics", {})["num_samples"] = measured
+        if missing_assets:
+            result["preview_assets_missing"] = missing_assets
+        for field in ("run_url", "console_url", "result_url"):
+            if isinstance(link := run.get(field), str) and link.startswith("https://"):
+                result["platform_url"] = link
+                break
+        write_receipt(self.receipt, result)
+        return result
+
+
+def report_layout(requested: Layout, records: list[dict]) -> Layout:
+    if requested != "defect":
+        return requested
+
+    # This viewer needs a fail-case comparison, beyond a PCB description or score.
+    def has_defect_comparison(atif: dict) -> bool:
+        extra = atif.get("extra")
+        return (
+            isinstance(extra, dict)
+            and isinstance(extra.get("stats"), dict)
+            and bool(extra["stats"])
+            and (
+                bool(extra.get("cases"))
+                or any(
+                    isinstance(step, dict)
+                    and step.get("source") == "user"
+                    and isinstance(step.get("message"), list)
+                    for step in atif["steps"]
+                )
+            )
+        )
+
+    if all(has_defect_comparison(record["atif"]) for record in records):
+        return requested
+    if report_media_paths(records):
+        return "multimodal"
+    if any(
+        sum(
+            isinstance(step, dict)
+            and (step.get("source") or step.get("role")) in ("assistant", "agent")
+            for step in record["atif"]["steps"]
+        )
+        > 1
+        for record in records
+    ):
+        return "multi-turn"
+    return "single-turn"
+
+
+def report_media_paths(records: list[dict]) -> set[str]:
+    """Read explicit media objects from the run or its user Storage."""
+    result: set[str] = set()
+    keys = {"image", "url", "src", "path", "image_url", "screenshot"}
+    suffixes = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".webm"}
+
+    def walk(item: object, key: str = "") -> None:
+        if isinstance(item, dict):
+            for k, v in item.items():
+                walk(v, k)
+        elif isinstance(item, list):
+            for v in item:
+                walk(v, key)
+        elif isinstance(item, str) and key in keys:
+            path = PurePosixPath(item)
+            if (
+                path.suffix.lower() in suffixes
+                and (not path.is_absolute() or item.startswith("/workspace/"))
+                and str(path) == item
+                and ".." not in path.parts
+                and ":" not in item
+                and chr(92) not in item
+                and item == item.strip()
+                and all(ord(char) >= 32 for char in item)
+            ):
+                result.add(item)
+
+    for record in records:
+        atif = record["atif"]
+        walk(atif)
+        for step in atif.get("steps", []):
+            if not isinstance(step, dict) or step.get("name") != "load_sample":
+                continue
+            output = step.get("output")
+            images = output.get("images_loaded", []) if isinstance(output, dict) else []
+            if isinstance(images, list):
+                for image in images:
+                    if isinstance(image, dict):
+                        walk(image.get("source"), "image")
+    return result
+
+
+def stage_report_assets(
+    client: PyroMindAPIClient,
+    storage: EvaluationStorage,
+    run_id: int,
+    output: str,
+    records: list[dict],
+    *,
+    copy_assets: Callable[[dict[str, str]], set[str]] | None = None,
+) -> tuple[dict[str, str], int]:
+    targets: dict[str, str] = {}
+    references: dict[str, str] = {}
+    for record in records:
+        atif_path = PurePosixPath(str(record.get("path") or ""))
+        for asset in sorted(report_media_paths([record])):
+            path = PurePosixPath(asset)
+            reference = asset
+            if not path.is_absolute() and atif_path.is_relative_to("/workspace"):
+                if ".." not in atif_path.parts:
+                    path = atif_path.parent / path
+            source = str(path)
+            target = (
+                f"workspace-assets/{digest(source)}{path.suffix.lower()}"
+                if path.is_absolute()
+                else reference
+            )
+            targets[source] = target
+            key = (
+                reference
+                if PurePosixPath(reference).is_absolute()
+                else f"{atif_path}:{reference}"
+            )
+            references[key] = source
+
+    mounted = {
+        source.removeprefix("/workspace"): f"{output}/{target}"
+        for source, target in targets.items()
+        if source.startswith("/workspace/")
+    }
+    copied = copy_assets(mounted) if copy_assets and mounted else set()
+    missing: set[str] = set()
+    for source, target in targets.items():
+        if (
+            source.startswith("/workspace/")
+            and source.removeprefix("/workspace") in copied
+        ):
+            continue
+        try:
+            payload = client.evaluations.read_asset(run_id, source).content
+        except (PyroMindAPIError, TokenError):
+            if not source.startswith("/workspace/"):
+                missing.add(source)
+                continue
+            try:
+                payload = storage.read(source.removeprefix("/workspace"))
+            except (EvaluationStorageMissingError, EvaluationStorageUnavailableError):
+                missing.add(source)
+                continue
+        storage.write(f"{output}/{target}", payload)
+    return {
+        key: targets[source]
+        for key, source in references.items()
+        if source not in missing
+    }, len(missing)

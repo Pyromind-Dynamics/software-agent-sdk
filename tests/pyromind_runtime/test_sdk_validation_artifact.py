@@ -11,6 +11,7 @@ from pydantic import SecretStr
 
 from harness_adapter.pi_adapter import PiAdapter
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
+from pyromind_common.platform.credentials import materialize_runtime_environment
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
 from pyromind_runtime.domain.context import RequestContext
@@ -68,6 +69,39 @@ async def test_validation_publishes_the_same_graph_idempotently(validation_conte
     assert json.loads(path.read_text()) == graph
     assert hashlib.sha256(path.read_bytes()).hexdigest() == first["sha256"]
     assert list(path.parent.glob("*.json")) == [path]
+
+
+@pytest.mark.parametrize("also_in_command", [False, True])
+async def test_validation_stores_approved_worb_key_as_a_reference(
+    validation_context, also_in_command
+):
+    key = "A" * 40
+    validation_context.sdk_secrets.update_secrets(
+        {"WANDB_API_KEY": StaticSecret(value=SecretStr(key))}
+    )
+    host = PiAdapter(
+        validation_context.workspace_root, terminal_backend="os-sandbox"
+    )._business_tools
+    graph = validated_graph({"wandb_api_key": key})
+    data = graph["nodes"][0]["data"]
+    data["nodeType"] = "PyroMindWandbConfigBuilderNode"
+    if also_in_command:
+        data["config"]["command"] = f"echo {key}"
+    details = {"raw_response": {"data": {"workflow": graph}}}
+
+    result = await host._publish_validated_workflow(details, validation_context)
+
+    if also_in_command:
+        assert "artifact_unavailable" in result
+        assert not list(validation_context.workspace_root.rglob("*.json"))
+        return
+    path = validation_context.workspace_root / result["validated_workflow_path"]
+    assert key not in path.read_text()
+    assert key not in json.dumps(details)
+    stored = json.loads(path.read_text())
+    assert stored["nodes"][0]["data"]["config"]["wandb_api_key"] == "WANDB_API_KEY"
+    submitted = materialize_runtime_environment(stored, {"WANDB_API_KEY": key})
+    assert submitted["nodes"][0]["data"]["config"]["wandb_api_key"] == key
 
 
 async def test_dataset_replay_persists_shared_model_routing(

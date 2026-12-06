@@ -48,6 +48,7 @@ from harness_adapter.version_tools import (
 )
 from harness_adapter.workflow_validation import check_workflow_resources
 from pyromind_common.platform.auth import parse_auth_token_from_cookie_header
+from pyromind_common.platform.credentials import WORB_API_KEY_ENV
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
 from pyromind_common.sdk.tool import ToolDefinition
@@ -784,7 +785,7 @@ class PyromindBusinessToolHost:
                 task_associations.extend(_legacy_task_associations(context))
                 environment = {
                     "PYROMIND_API_KEY": client.studio.api_key,
-                    "PYROMIND_BASE_URL": client.studio.base_url,
+                    "PYROMIND_BASE_URL": client.studio.exchange_base_url,
                     "PYROMIND_CLUSTER": client.studio.cluster,
                     "PYROMIND_SANDBOX_DEFAULT_IMAGE": default_image,
                     "PYROMIND_TASK_ASSOCIATIONS": json.dumps(task_associations),
@@ -814,7 +815,9 @@ class PyromindBusinessToolHost:
                 cluster,
                 reason,
             )
-            raise PermissionError("Platform SDK credentials are unavailable") from None
+            raise PermissionError(
+                f"Platform SDK credentials are unavailable ({env}, {cluster}): {reason}"
+            ) from None
 
     def specs(self, *, sandbox: bool = False) -> list[dict[str, Any]]:
         """Tool specs this session exposes.
@@ -1394,6 +1397,18 @@ class PyromindBusinessToolHost:
                 message="No validated graph is available; SDK submission must stop.",
             )
         try:
+            if context.sdk_secrets and (
+                key := context.sdk_secrets.get_secret_value(WORB_API_KEY_ENV)
+            ):
+                for node in workflow["nodes"]:
+                    node_data = node.get("data") if isinstance(node, dict) else None
+                    if not isinstance(node_data, dict) or (
+                        node_data.get("nodeType") != "PyroMindWandbConfigBuilderNode"
+                    ):
+                        continue
+                    config = node_data.get("config")
+                    if isinstance(config, dict) and config.get("wandb_api_key") == key:
+                        config["wandb_api_key"] = WORB_API_KEY_ENV
             _validate_persisted_execution(workflow, context, metadata={})
             document = json.dumps(
                 workflow, ensure_ascii=False, sort_keys=True, separators=(",", ":")

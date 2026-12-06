@@ -57,6 +57,7 @@ async def test_report_tools_only_read_and_deliver_current_retry_evidence(superse
         assert evidence["unresolved_output_names"] == ["data"]
         assert evidence["output_directories"] == [winner]
         assert evidence["platform_task_ids"] == ["2"]
+        assert evidence["platform_task_statuses"] == {"2": "succeeded"}
         assert (await tool("list_evidence", {"path": "/runs"}))["names"] == [
             "first-retry"
         ]
@@ -113,6 +114,7 @@ async def test_report_tools_only_read_and_deliver_current_retry_evidence(superse
         },
         (old, winner),
         lambda _: None,
+        platform_task_statuses={"1": "failed", "2": "succeeded"},
         failed_output_dirs=("/runs/first",),
         is_current=lambda: current,
     )
@@ -178,6 +180,19 @@ async def test_report_submission_reuses_the_verified_dataset_output():
         assert rejection["field"] == "checks"
         assert "booleans" in rejection["expected"]
         assert rejection["example"] == {"checks": {"counts_match_plan": True}}
+        rejection = await tool(
+            "submit_report",
+            {
+                "report": {
+                    "schema_version": 1,
+                    "metrics": [{"label": "samples", "value": "1"}],
+                }
+            },
+        )
+        assert rejection["error"] == "invalid_report_metrics"
+        assert rejection["field"] == "metrics[0].value"
+        assert "finite JSON number" in rejection["expected"]
+        assert rejection["example"]["metrics"][0]["value"] == 1.25
         storage.write.assert_not_called()
         assert await tool(
             "submit_report",

@@ -120,16 +120,22 @@ class PipelineOptions(BaseModel):
             "Resume inherits the prior profile when omitted."
         ),
     )
+    python_only: bool = Field(
+        default=False,
+        description=(
+            "For a deterministic Dataset recipe whose scripts use only the Python "
+            "standard library and Pillow. Requires model_profile='none'."
+        ),
+    )
     output_schema: OutputSchema | None = Field(
         default=None,
         description=(
             "Canonical output schema: text, dpo, vision, structured, multiturn, "
-            "function_call, "
-            "quality_evaluation, text2sql, or artifacts. New standard runs should "
-            "always set this; None is retained only for legacy pipelines. "
-            "Use structured for direct image annotations, vision for training "
-            "messages; "
-            "match ImagePipelineConfig.output_format."
+            "function_call, quality_evaluation, text2sql, or artifacts. "
+            "Choose the schema of the pipeline's intermediate output. "
+            "For a Dataset recipe with business-shaped intermediate rows, omit "
+            "this field and let the SFT export verifier check the final reader "
+            "contract. For ImagePipelineConfig, use its output_format."
         ),
     )
     convert_format: Literal["messages", "preference", "none"] = Field(
@@ -166,6 +172,12 @@ class PipelineOptions(BaseModel):
             or self.replay_of_task_id
         ) and not self.sft_export_script_path:
             raise ValueError("Reusable Dataset steps require sft_export_script_path")
+        if self.python_only and (
+            self.model_profile != "none" or not self.sft_export_script_path
+        ):
+            raise ValueError(
+                "python_only requires a Dataset recipe with model_profile='none'"
+            )
         if self.sft_export_script_path and self.mode == "resume":
             raise ValueError(
                 "A Dataset recipe replay uses full mode and a fresh output directory"

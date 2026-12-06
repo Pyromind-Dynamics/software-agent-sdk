@@ -11,9 +11,14 @@ from pathlib import PurePosixPath
 from typing import Any, Self
 from urllib.parse import urlsplit
 
+import httpx
 from filelock import FileLock
 
-from harness_adapter.pi_adapter.actor_workspace import ActorTransport, ActorWorkspace
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorStartupUnconfirmed,
+    ActorTransport,
+    ActorWorkspace,
+)
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.fixed_actor_resources import (
     prepare_actor_resources,
@@ -64,9 +69,17 @@ class FixedActorExecutionManager:
         transport: ActorTransport,
         *,
         resource_roots: Sequence[tuple[str, os.PathLike[str]]] = (),
+        sdk_ca_bundle: str | None = None,
     ) -> None:
+        if sdk_ca_bundle is not None and (
+            not PurePosixPath(sdk_ca_bundle).is_absolute() or "\0" in sdk_ca_bundle
+        ):
+            raise ValueError(
+                "PYROMIND_SANDBOX_ACTOR_CA_BUNDLE must be an absolute Actor file path"
+            )
         self._transport = transport
         self._resource_roots = tuple(resource_roots)
+        self._sdk_ca_bundle = sdk_ca_bundle
         self._locks: dict[str, asyncio.Lock] = {}
         self._prepared: dict[str, ActorWorkspace] = {}
         self._interpreters: dict[str, str] = {}
@@ -99,8 +112,32 @@ class FixedActorExecutionManager:
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target):
             raise ValueError("PYROMIND_SANDBOX_ACTOR_TARGET requires account/actor")
         return cls(
-            ActorTransport(base.rstrip("/"), target), resource_roots=resource_roots
+            ActorTransport(base.rstrip("/"), target),
+            resource_roots=resource_roots,
+            sdk_ca_bundle=os.environ.get("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE", "").strip()
+            or None,
         )
+
+    def sdk_trust_environment(self) -> dict[str, str]:
+        if self._sdk_ca_bundle is None:
+            return {}
+        return {
+            "SSL_CERT_FILE": self._sdk_ca_bundle,
+            "REQUESTS_CA_BUNDLE": self._sdk_ca_bundle,
+        }
+
+    async def processor_python(self) -> str | None:
+        python = "/opt/pyromind/processor-venv/bin/python"
+        try:
+            result = await asyncio.to_thread(
+                self._transport.execute,
+                shlex.join(["test", "-x", python]),
+                DEFAULT_MOUNT_PATH,
+                10,
+            )
+        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError):
+            return None
+        return python if result.exit_code == 0 else None
 
     def _workspace(self, conversation_id: str) -> ActorWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", conversation_id):

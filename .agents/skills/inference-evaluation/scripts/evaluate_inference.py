@@ -1774,16 +1774,24 @@ def evaluate_inference(
 
         def builder(sample, dataset, model_name, mapping):
             request = _default_request(sample, dataset, model_name, mapping)
-            request["messages"] = [
-                {"role": "system", "content": task_prompt},
-                *(
-                    {"role": "user", "content": message["content"]}
-                    for message in request["messages"]
-                    if message["role"] == "user"
-                ),
+            user = [
+                {"role": "user", "content": message["content"]}
+                for message in request["messages"]
+                if message["role"] == "user"
             ]
-            if len(request["messages"]) == 1:
+            if not user:
                 raise ValueError("generation requires user input")
+            system = [
+                {"role": "system", "content": message["content"]}
+                for message in request["messages"]
+                if baseline
+                and mapping.get("system_prompt_field")
+                and message["role"] == "system"
+            ]
+            request["messages"] = [
+                *(system or [{"role": "system", "content": task_prompt}]),
+                *user,
+            ]
             return request
 
     if business_scoring is not None:

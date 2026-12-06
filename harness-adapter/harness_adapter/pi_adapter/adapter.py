@@ -16,12 +16,13 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 from uuid import uuid4
 
 import httpx
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
+from pyromind_sdk import PyroMindAPIClient
 
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
 from harness_adapter.pi_adapter.actor_workspace import (
@@ -37,6 +38,7 @@ from harness_adapter.pi_adapter.business_tool_host import (
     _forward_headers,
 )
 from harness_adapter.pi_adapter.business_tools import ProjectRewardReader
+from harness_adapter.pi_adapter.checkpoint_merge import prepare_checkpoint_adapter
 from harness_adapter.pi_adapter.event_translator import (
     tool_operation_id,
     translate_runner_event,
@@ -49,6 +51,10 @@ from harness_adapter.pi_adapter.protocol import (
     PROTOCOL_VERSION,
     SandboxAuthorizationRequired,
 )
+from harness_adapter.pi_adapter.report_browser import (
+    copy_report_assets,
+    validate_report_in_sandbox,
+)
 from harness_adapter.pi_adapter.runner import (
     PiRunnerError,
     PiRunnerExit,
@@ -59,6 +65,7 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     SandboxExecutionManager,
     SandboxSettings,
 )
+from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
 from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_INSTRUCTIONS,
     SDK_ATOMIC_TOOL_NAMES,
@@ -71,6 +78,30 @@ from harness_adapter.pi_adapter.tool_output import (
     parse_business_tool_output_filename,
 )
 from harness_adapter.version_tools import ExecutionCall, VersionCall
+from pyromind_common.platform.checkpoint_graph import (
+    TRAIN_SUBMISSION_DIRECTORY,
+    TRAIN_SUBMISSION_ENVIRONMENT,
+    CheckpointProducer,
+)
+from pyromind_common.platform.credentials import WORB_API_KEY_ENV
+from pyromind_common.platform.evaluation_html import (
+    EvaluationHtml,
+    InvalidEvaluationHtml,
+)
+from pyromind_common.platform.evaluation_jobs import (
+    CheckpointEvalInspection,
+    CheckpointEvalRequest,
+    CheckpointEvaluation,
+    CheckpointEvalWatch,
+    EvaluationPreflight,
+    InvalidEvaluationScript,
+    can_repair_evaluation,
+    check_evaluation_routes,
+    digest,
+    rank_checkpoint_reports,
+    source_sample_examples,
+    validate_evaluation_sample_data,
+)
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
 from pyromind_common.sdk.workspace.base import BaseWorkspace
@@ -93,6 +124,18 @@ from pyromind_common.workflow_canvas.models import (
     SaveWorkflowCanvasEventSnapshotRequest,
 )
 from pyromind_common.workflow_canvas.store import FileWorkflowCanvasStore
+from pyromind_runtime.application.checkpoint_ready import (
+    checkpoint_steps,
+    is_checkpoint_tokenizer_load_error,
+    prepare_full_checkpoint_for_inference,
+    record_missing_checkpoints,
+    refresh_watch,
+)
+from pyromind_runtime.application.checkpoint_summary import (
+    comparison_evidence,
+    deliver_checkpoint_comparison,
+    load_checkpoint_baseline,
+)
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.application.plan_execution import validate_plan_write
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
@@ -133,6 +176,7 @@ from pyromind_runtime.domain.snapshot import (
 from pyromind_runtime.domain.task_correlation import TaskOrigin
 from pyromind_runtime.domain.user_input import PreparedUserInput, UserInputRequest
 from pyromind_runtime.infrastructure.mounted_lineage import MountedLineageWriter
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.harness import (
     AttachRecovery,
     ExternalTaskNotification,
@@ -147,6 +191,7 @@ from pyromind_runtime.ports.harness import (
 )
 from pyromind_runtime.ports.storage import (
     WORKFLOW_ARTIFACT_MAX_BYTES,
+    EvaluationStorage,
     EvaluationStorageMissingError,
     EvaluationStorageUnavailableError,
 )
@@ -339,6 +384,10 @@ class _PiSession:
     runner: PiRunnerProcess | None = None
     running: bool = False
     runner_restart_pending: bool = False
+    eval_monitor: asyncio.Task | None = None
+    eval_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    checkpoint_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
+    eval_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_permission: _PendingPermission | None = None
     permission_calls: dict[str, asyncio.Future[tuple[bool, str | None]]] = field(
         default_factory=dict
@@ -389,6 +438,24 @@ class PiAdapter:
         self._plan_submission: Callable[..., Awaitable[str | None]] | None = None
         self._external_wait_provider: (
             Callable[[str, str, RequestContext], Awaitable[tuple[str, ...]]] | None
+        ) = None
+        self._eval_slots = asyncio.Semaphore(2)
+        self._checkpoint_store: CheckpointEvaluationStore | None = None
+        self._eval_storage: Callable[[RequestContext], EvaluationStorage] | None = None
+        self._configure_checkpoint_watch: (
+            Callable[..., Awaitable[str | None]] | None
+        ) = None
+        self._checkpoint_training_task: (
+            Callable[..., Awaitable[tuple[str, str] | None]] | None
+        ) = None
+        self._checkpoint_training_graph: (
+            Callable[..., Awaitable[CheckpointProducer | None]] | None
+        ) = None
+        self._checkpoint_comparison_criteria: (
+            Callable[..., Awaitable[JsonObject | None]] | None
+        ) = None
+        self._checkpoint_eval_changed: (
+            Callable[[str, RequestContext | None], None] | None
         ) = None
         self._sdk_context_provider: (
             Callable[[str, RequestContext], Awaitable[dict[str, str]]] | None
@@ -529,6 +596,29 @@ class PiAdapter:
     ) -> None:
         self._plan_submission = callback
 
+    def set_checkpoint_eval_storage(
+        self,
+        factory: Callable[[RequestContext], EvaluationStorage],
+        store: CheckpointEvaluationStore,
+    ) -> None:
+        self._eval_storage = factory
+        self._checkpoint_store = store
+
+    def set_checkpoint_training_handlers(
+        self,
+        configure: Callable[..., Awaitable[str | None]],
+        task: Callable[..., Awaitable[tuple[str, str] | None]],
+        graph: Callable[..., Awaitable[CheckpointProducer | None]],
+        changed: Callable[[str, RequestContext | None], None],
+        *,
+        criteria: Callable[..., Awaitable[JsonObject | None]] | None = None,
+    ) -> None:
+        self._configure_checkpoint_watch = configure
+        self._checkpoint_training_task = task
+        self._checkpoint_training_graph = graph
+        self._checkpoint_eval_changed = changed
+        self._checkpoint_comparison_criteria = criteria
+
     def set_sdk_context_provider(
         self,
         callback: Callable[[str, RequestContext], Awaitable[dict[str, str]]],
@@ -596,7 +686,7 @@ class PiAdapter:
             raise PermissionError("Stage analysis has no tool access")
 
         return await self._stage_runner(
-            handle, role, evidence, context, deny, "stage_analysis"
+            handle.session_id, role, evidence, context, deny, "stage_analysis"
         )
 
     async def prepare_project_report(
@@ -608,19 +698,19 @@ class PiAdapter:
         tool: Callable[[str, JsonObject], Awaitable[JsonObject]],
     ) -> None:
         await self._stage_runner(
-            handle, role, evidence, context, tool, "stage_delivery"
+            handle.session_id, role, evidence, context, tool, "stage_delivery"
         )
 
     async def _stage_runner(
         self,
-        handle: SessionHandle,
+        session_id: str,
         role: str,
         evidence: JsonObject,
         context: RequestContext,
         tool: Callable,
         mode: str,
     ) -> JsonObject:
-        session = self._session(handle.session_id)
+        session = self._session(session_id)
         if (session.context.user_id, session.context.profile_id) != (
             context.user_id,
             context.profile_id,
@@ -636,7 +726,7 @@ class PiAdapter:
         plan_sequence = evidence.get("plan_sequence")
         stage_id = evidence.get("stage_id")
         group = (
-            (handle.session_id, project_id, plan_sequence, stage_id)
+            (session_id, project_id, plan_sequence, stage_id)
             if isinstance(project_id, str)
             and type(plan_sequence) is int
             and isinstance(stage_id, str)
@@ -663,13 +753,17 @@ class PiAdapter:
         runner = PiRunnerProcess(
             request_handler=request, event_handler=ignore, exit_handler=ignore
         )
+        timeout = 55 if mode == "stage_analysis" else 600
+        if role == "checkpoint_summary":
+            # Allow the comparison model's deadline plus runner cleanup.
+            timeout = 200
         try:
-            async with asyncio.timeout(600 if mode == "stage_delivery" else 55):
+            async with asyncio.timeout(timeout):
                 result = await runner.start(
                     {
                         "mode": mode,
                         "role": role,
-                        "conversation_id": handle.session_id,
+                        "conversation_id": session_id,
                         "stage_observation_grouped": group is not None,
                         "model": {
                             **session.config["model"],
@@ -776,6 +870,800 @@ class PiAdapter:
             )
         )
 
+    def _checkpoint_eval_enabled(self, session: _PiSession) -> bool:
+        return (
+            self._platform_sdk_enabled(session)
+            and session.context.profile_id == "echomind"
+            and "run_checkpoint_eval" in (session.config.get("tool_allowlist") or ())
+        )
+
+    def wake_checkpoint_evaluations(self, conversation_id: str) -> None:
+        if session := self._sessions.get(conversation_id):
+            session.eval_wakeup.set()
+            self._schedule_evaluations(session)
+
+    def _schedule_evaluations(self, session: _PiSession) -> None:
+        if not self._checkpoint_eval_enabled(session) or not self._checkpoint_store:
+            return
+        if session.eval_monitor is None or session.eval_monitor.done():
+            session.eval_monitor = asyncio.create_task(
+                self._monitor_evaluations(session)
+            )
+
+    async def _monitor_evaluations(self, session: _PiSession) -> None:
+        ledger = self._checkpoint_store
+        if ledger is None:
+            return
+        async with asyncio.TaskGroup() as workers:
+            workers.create_task(self._watch_ready_checkpoints(session, ledger))
+            workers.create_task(self._reconcile_eval_attempts(session, ledger))
+
+    async def _watch_ready_checkpoints(
+        self, session: _PiSession, ledger: CheckpointEvaluationStore
+    ) -> None:
+        producers: dict[str, CheckpointProducer] = {}
+        while True:
+            session.checkpoint_wakeup.clear()
+            project = str(session.config.get("resource_scope") or session.session_id)
+            route = session.context.x_cluster or ""
+            watches = []
+            if self._eval_storage is not None:
+                watches = await asyncio.to_thread(
+                    ledger.watches,
+                    session.context.user_id,
+                    route,
+                    conversation=session.session_id,
+                )
+                for watch in watches:
+                    if watch["project"] != project:
+                        continue
+                    try:
+                        invalid = await self._refresh_checkpoint_watch(
+                            session,
+                            ledger,
+                            watch,
+                            self._eval_storage(session.context),
+                            producers,
+                        )
+                    except Exception as error:
+                        logger.warning(
+                            "Checkpoint scan deferred: %s", type(error).__name__
+                        )
+                        continue
+                    if invalid:
+                        logger.warning(
+                            "Ignored %d invalid checkpoint manifests", len(invalid)
+                        )
+            if watches:
+                session.eval_wakeup.set()
+            try:
+                await asyncio.wait_for(
+                    session.checkpoint_wakeup.wait(), timeout=15 if watches else 60
+                )
+            except TimeoutError:
+                pass
+
+    async def _reconcile_eval_attempts(
+        self, session: _PiSession, ledger: CheckpointEvaluationStore
+    ) -> None:
+        while True:
+            session.eval_wakeup.clear()
+            project = str(session.config.get("resource_scope") or session.session_id)
+            route = session.context.x_cluster or ""
+            rows = await asyncio.to_thread(
+                ledger.attempts,
+                session.context.user_id,
+                session.session_id,
+                project,
+                route,
+            )
+
+            def attempt_group(row: dict) -> tuple:
+                return tuple(
+                    row[key] for key in ("training_run", "node", "kind", "checkpoint")
+                )
+
+            latest = {attempt_group(row): row for row in rows}
+            for row in latest.values():
+                legacy_baseline = row["kind"] == "baseline"
+                repair = not legacy_baseline and can_repair_evaluation(row)
+                if row["status"] in {"completed", "failed"} and not repair:
+                    continue
+                arguments = (
+                    {
+                        **row["config"],
+                        "operation": "submit",
+                        "attempt": row["attempt"] + 1,
+                    }
+                    if repair
+                    else {"operation": "inspect", "attempt_id": row["id"]}
+                    if row["receipt"].get("run_id")
+                    else {**row["config"], "operation": "submit"}
+                )
+                try:
+                    async with session.eval_lock, self._eval_slots:
+                        if legacy_baseline:
+                            result = await self._checkpoint_eval(
+                                session, arguments, resume_legacy_baseline=True
+                            )
+                        else:
+                            result = await self._checkpoint_eval(session, arguments)
+                    if self._checkpoint_eval_changed and any(
+                        result.get(key) != row["receipt"].get(key)
+                        for key in ("phase", "task_status", "reason", "run_id", "error")
+                    ):
+                        self._checkpoint_eval_changed(session.session_id, None)
+                except Exception as error:
+                    logger.warning(
+                        "Checkpoint reconciliation pending attempt=%s reason=%s",
+                        row["id"],
+                        type(error).__name__,
+                    )
+            try:
+                await asyncio.wait_for(session.eval_wakeup.wait(), timeout=15)
+            except TimeoutError:
+                pass
+
+    async def _refresh_checkpoint_watch(
+        self,
+        session: _PiSession,
+        ledger: CheckpointEvaluationStore,
+        watch: dict,
+        storage: EvaluationStorage,
+        producers: dict[str, CheckpointProducer],
+    ) -> list[str]:
+        if not watch["config"].get("managed"):
+            return await asyncio.to_thread(refresh_watch, ledger, watch, storage)
+        if not self._checkpoint_training_task or not self._checkpoint_training_graph:
+            return []
+        task = await self._checkpoint_training_task(
+            session.session_id, session.context, watch
+        )
+        if task is None:
+            return []
+        task_id, status = task
+        terminal = status in {"succeeded", "failed", "terminated", "stopped"}
+        if not terminal and status != "running":
+            return []
+        producer = producers.get(task_id)
+        if producer is None:
+            producer = await self._checkpoint_training_graph(task_id, session.context)
+            if producer is None:
+                return []
+            producers[task_id] = producer
+        if producer.directory != watch["directory"]:
+            raise ValueError(
+                "Checkpoint watch does not match the accepted training graph"
+            )
+        steps = await asyncio.to_thread(checkpoint_steps, storage, watch["directory"])
+        observed_steps = await asyncio.to_thread(
+            ledger.remember_watch_steps, watch, steps
+        )
+        result: list[str]
+        if producer.kind == "full":
+            result = await asyncio.to_thread(
+                refresh_watch, ledger, watch, storage, producer=producer, steps=steps
+            )
+        else:
+            client = await self._checkpoint_sdk_client(session)
+            if client is None:
+                return []
+            with client:
+                result = await asyncio.to_thread(
+                    refresh_watch,
+                    ledger,
+                    watch,
+                    storage,
+                    producer=producer,
+                    steps=steps,
+                    prepare_adapter=lambda checkpoint, _step: (
+                        prepare_checkpoint_adapter(
+                            client,
+                            session.context,
+                            storage,
+                            self._conversation_root
+                            / ".platform-eval"
+                            / session.session_id
+                            / "merges",
+                            producer,
+                            training_task=task_id,
+                            checkpoint=checkpoint,
+                            gpu_product=watch["config"]["gpu_product"],
+                        )
+                    ),
+                )
+        if terminal:
+            await asyncio.to_thread(
+                record_missing_checkpoints, ledger, watch, observed_steps - steps
+            )
+            await self._summarize_checkpoint_watch(
+                session, ledger, watch, storage, observed_steps
+            )
+        return result
+
+    async def _summarize_checkpoint_watch(
+        self,
+        session: _PiSession,
+        ledger: CheckpointEvaluationStore,
+        watch: dict,
+        storage: EvaluationStorage,
+        steps: set[int],
+    ) -> None:
+        previous = await asyncio.to_thread(ledger.summary, watch)
+        rows = await asyncio.to_thread(
+            ledger.attempts,
+            watch["owner"],
+            watch["conversation"],
+            watch["project"],
+            watch["route"],
+        )
+        reports = comparison_evidence(watch, rows, steps) if steps else []
+        if reports is None:
+            return
+        attempt_ids = [row["attempt_id"] for row in reports]
+        criteria = (
+            await self._checkpoint_comparison_criteria(
+                session.session_id, session.context, watch
+            )
+            if watch["config"].get("managed") and self._checkpoint_comparison_criteria
+            else None
+        )
+        criteria_spec = json.dumps(criteria, sort_keys=True) if criteria else None
+        criteria_hash = digest(criteria_spec) if criteria_spec else None
+        fallback_ranking = rank_checkpoint_reports(reports)
+        previous_order = (
+            previous.get("ranking_order")
+            if previous and criteria_hash and previous.get("selection_criteria_sha256")
+            else None
+        )
+        previous_ranking = rank_checkpoint_reports(
+            reports, approved_order=previous_order
+        )
+        has_current_comparison = (
+            previous is not None
+            and previous.get("attempt_ids") == attempt_ids
+            and previous.get("selection_criteria_sha256") == criteria_hash
+            and (
+                previous_ranking is None
+                or previous.get("selected_step") in previous_ranking["eligible_steps"]
+            )
+        )
+        reference = criteria.get("baseline") if criteria else None
+        if (
+            previous is not None
+            and has_current_comparison
+            and (not isinstance(reference, dict) or previous.get("baseline"))
+        ):
+            return
+        completed = [row for row in reports if row["status"] == "completed"]
+        versions = {row["script_sha256"] for row in completed}
+        error = None
+        if len(versions) > 1:
+            error = "Checkpoint reports use different scoring script versions"
+        elif not completed:
+            error = "No checkpoint completed evaluation"
+        if error:
+            failure = {"error": error, "reports": reports, "attempt_ids": attempt_ids}
+            if criteria_hash is not None:
+                failure["selection_criteria_sha256"] = criteria_hash
+            await asyncio.to_thread(ledger.record_summary, watch, failure)
+            if self._checkpoint_eval_changed:
+                self._checkpoint_eval_changed(session.session_id, None)
+            return
+
+        async def deny(_method: str, _params: JsonObject) -> JsonObject:
+            raise PermissionError("The summary agent can only compare existing reports")
+
+        evidence = cast(
+            JsonObject,
+            {
+                "language": "zh",
+                "rubric": watch["config"]["rubric"],
+                "reports": reports,
+                "ranking": fallback_ranking,
+            },
+        )
+        baseline = None
+        if criteria:
+            evidence["approved_comparison"] = {
+                key: value for key, value in criteria.items() if key != "baseline"
+            }
+            if isinstance(reference, dict):
+                baseline = await asyncio.to_thread(
+                    load_checkpoint_baseline, storage, reference, reports
+                )
+                if baseline is not None:
+                    evidence["baseline"] = baseline
+        if has_current_comparison and baseline is None:
+            return
+        if (
+            previous
+            and fallback_ranking
+            and not criteria
+            and previous.get("selected_step") not in fallback_ranking["eligible_steps"]
+        ):
+            evidence["supersedes_selection"] = previous.get("selected_step")
+        for _ in range(2):
+            result = await self._stage_runner(
+                session.session_id,
+                "checkpoint_summary",
+                evidence,
+                session.context,
+                deny,
+                "stage_analysis",
+            )
+            requested_order = result.get("ranking_order") if criteria else []
+            if not isinstance(requested_order, list) or any(
+                not isinstance(path, str) or not path for path in requested_order
+            ):
+                evidence["ranking_error"] = (
+                    "Return the ordered list of approved metric paths."
+                )
+                continue
+            order = cast(list[str], requested_order)
+            ranking = rank_checkpoint_reports(reports, approved_order=order or None)
+            if order and ranking is None:
+                evidence["ranking_error"] = (
+                    "Each approved metric needs a numeric path in every report."
+                )
+                continue
+            if (
+                ranking is None
+                or result.get("selected_step") in ranking["eligible_steps"]
+            ):
+                break
+            evidence["rejected_selection"] = result.get("selected_step")
+            evidence["verified_ranking"] = ranking
+        else:
+            raise ValueError(
+                "Eval child did not return a valid approved checkpoint ranking"
+            )
+        receipt = await asyncio.to_thread(
+            deliver_checkpoint_comparison,
+            storage,
+            watch,
+            reports,
+            result,
+            approved_order=order or None,
+            selection_criteria=criteria_spec,
+            baseline=baseline,
+        )
+        await asyncio.to_thread(ledger.record_summary, watch, receipt)
+        if self._checkpoint_eval_changed:
+            self._checkpoint_eval_changed(session.session_id, session.context)
+
+    def _checkpoint_evaluation_work(
+        self,
+        session: _PiSession,
+        request: CheckpointEvalRequest,
+        project: str,
+        route: str,
+    ) -> CheckpointEvaluation:
+        assert self._eval_storage is not None
+        return CheckpointEvaluation(
+            self._conversation_root / ".platform-eval" / session.session_id,
+            json.dumps([session.context.user_id, session.session_id, project, route]),
+            request,
+            storage=self._eval_storage(session.context),
+            conversation_id=session.session_id,
+        )
+
+    async def _checkpoint_report_validation(
+        self, session: _PiSession, worker: str, candidate: EvaluationHtml
+    ) -> JsonObject:
+        async def browser_tool(method: str, params: JsonObject) -> JsonObject:
+            if method != "validate_report" or params:
+                raise PermissionError(
+                    "This Eval child can only validate its bound report"
+                )
+            workspace = await self._workspace(session)
+            if not isinstance(workspace, RemoteSandboxWorkspace):
+                raise InvalidEvaluationHtml(
+                    "A project sandbox is required for Eval HTML"
+                )
+            return await asyncio.to_thread(
+                validate_report_in_sandbox, workspace, candidate
+            )
+
+        return await self._stage_runner(
+            session.session_id,
+            "checkpoint_report_validation",
+            {"worker_session_id": worker},
+            session.context,
+            browser_tool,
+            "checkpoint_report_validation",
+        )
+
+    async def _checkpoint_sdk_client(
+        self, session: _PiSession
+    ) -> PyroMindAPIClient | None:
+        env = await self._business_tools.sdk_environment(
+            self._control_tool_context(session)
+        )
+        if (
+            not env.get("PYROMIND_API_KEY")
+            or env.get("PYROMIND_CLUSTER") != session.context.x_cluster
+        ):
+            return None
+        return PyroMindAPIClient(
+            api_key=env["PYROMIND_API_KEY"],
+            base_url=env["PYROMIND_BASE_URL"],
+            cluster=env["PYROMIND_CLUSTER"],
+            max_retries=0,
+        )
+
+    async def _checkpoint_eval(
+        self,
+        session: _PiSession,
+        arguments: JsonObject,
+        *,
+        resume_legacy_baseline: bool = False,
+    ) -> JsonObject:
+        if not self._checkpoint_eval_enabled(session):
+            raise PermissionError("Eval requires an authorized EchoMind SDK session")
+        operation = arguments.get("operation")
+        try:
+            if operation == "preflight":
+                request = EvaluationPreflight.model_validate(arguments)
+            elif operation == "watch":
+                request = CheckpointEvalWatch.model_validate(arguments)
+            elif operation == "inspect" and {"run_id", "attempt_id"} & arguments.keys():
+                request = CheckpointEvalInspection.model_validate(arguments)
+            else:
+                request = CheckpointEvalRequest.model_validate(arguments)
+        except ValidationError as exc:
+            invalid = "; ".join(
+                f"{'.'.join(map(str, item['loc'])) or 'request'}: {item['msg']}"
+                for item in exc.errors(include_url=False, include_input=False)
+            )
+            raise ValueError(f"Invalid Eval request ({invalid})") from None
+        if (
+            isinstance(request, CheckpointEvalRequest)
+            and request.kind == "baseline"
+            and request.operation == "submit"
+            and not resume_legacy_baseline
+        ):
+            raise ValueError("Submit new Prepare baselines through Studio Init")
+        route = session.context.x_cluster
+        if request.expected_cluster and request.expected_cluster != route:
+            raise ValueError(
+                f"Eval requested {request.expected_cluster}, but the project "
+                f"is bound to {route or 'no cluster'}"
+            )
+        if isinstance(request, CheckpointEvalWatch) or (
+            isinstance(request, CheckpointEvalRequest) and request.operation == "submit"
+        ):
+            validate_evaluation_sample_data(request.sample_data)
+        if isinstance(request, CheckpointEvalInspection):
+            if not route or self._checkpoint_store is None:
+                raise RuntimeError("Evaluation attempt storage is unavailable")
+            project = str(session.config.get("resource_scope") or session.session_id)
+            rows = await asyncio.to_thread(
+                self._checkpoint_store.attempts,
+                session.context.user_id,
+                session.session_id,
+                project,
+                route,
+            )
+            requested_attempt = request.attempt_id
+            requested_run = request.run_id
+            matches = [
+                row
+                for row in rows
+                if (
+                    requested_attempt == row["id"]
+                    if requested_attempt
+                    else str(requested_run) == str(row["receipt"].get("run_id"))
+                )
+            ]
+            if len(matches) != 1:
+                raise ValueError(
+                    "Eval Run or attempt does not belong to this session and cluster"
+                )
+            [saved] = matches
+            if saved["status"] in {"completed", "failed"}:
+                return {**saved["receipt"], "attempt_id": saved["id"]}
+            request = CheckpointEvalRequest.model_validate(
+                {**saved["config"], "operation": "inspect"}
+            )
+        if isinstance(request, CheckpointEvalWatch):
+            if (
+                self._eval_storage is None
+                or self._checkpoint_store is None
+                or not route
+            ):
+                raise RuntimeError("Evaluation project Storage is unavailable")
+            project = str(session.config.get("resource_scope") or session.session_id)
+            stage = (
+                await self._configure_checkpoint_watch(
+                    session.session_id, session.context, request
+                )
+                if self._configure_checkpoint_watch is not None
+                else None
+            )
+            if stage is not None:
+                request = request.model_copy(update={"node_id": stage})
+            await asyncio.to_thread(
+                self._checkpoint_store.watch,
+                session.context.user_id,
+                session.session_id,
+                project,
+                route,
+                request.training_run,
+                request.training_node,
+                request.directory,
+                request.model_dump(
+                    exclude={
+                        "operation",
+                        "expected_cluster",
+                        "directory",
+                        "training_node",
+                    }
+                )
+                | ({"managed": True} if stage is not None else {}),
+            )
+            session.eval_wakeup.set()
+            session.checkpoint_wakeup.set()
+            return {
+                "status": "waiting",
+                "reason": "checkpoint_manifest_pending",
+                "training_run": request.training_run,
+                "checkpoint_directory": request.directory,
+                "managed": stage is not None,
+            }
+        try:
+            sdk = await self._checkpoint_sdk_client(session)
+        except PermissionError as error:
+            return {
+                "status": "waiting",
+                "stage": "access_key",
+                "cluster": route,
+                "reason": str(error),
+            }
+        if sdk is None or not route:
+            return {
+                "status": "waiting",
+                "stage": "access_key",
+                "cluster": route,
+                "reason": "Evaluation credentials are unavailable for this cluster",
+            }
+        with sdk as client:
+            if isinstance(request, EvaluationPreflight):
+                return await asyncio.to_thread(check_evaluation_routes, client)
+            if self._eval_storage is None or self._checkpoint_store is None:
+                raise RuntimeError("Evaluation project Storage is unavailable")
+            project = str(session.config.get("resource_scope") or session.session_id)
+            ledger = self._checkpoint_store
+            attempt_id, worker = ledger.register(
+                owner=session.context.user_id,
+                conversation=session.session_id,
+                project=project,
+                route=route,
+                training_run=request.training_run,
+                node=request.node_id,
+                checkpoint=request.checkpoint,
+                step=request.step,
+                kind=request.kind,
+                attempt=request.attempt,
+                config=request.model_dump(exclude={"operation", "expected_cluster"}),
+            )
+            if (terminal := ledger.terminal_receipt(attempt_id)) is not None:
+                return terminal
+            work = self._checkpoint_evaluation_work(
+                session,
+                request.model_copy(update={"expected_cluster": route}),
+                project,
+                route,
+            )
+            # Older monitor retries omitted expected_cluster from their receipt key.
+            # Prefer an already submitted Run over starting another platform write.
+            legacy = self._checkpoint_evaluation_work(
+                session,
+                request.model_copy(update={"expected_cluster": None}),
+                project,
+                route,
+            )
+            recorded = work.read()
+            legacy_receipt = legacy.read()
+            if not recorded.get("run_id") and (
+                legacy_receipt.get("run_id")
+                or (not recorded.get("job_id") and legacy_receipt.get("job_id"))
+                or (not recorded.get("phase") and legacy_receipt.get("phase"))
+            ):
+                work = legacy
+                recorded = legacy_receipt
+            event_loop = asyncio.get_running_loop()
+
+            def validate_html(candidate: EvaluationHtml) -> dict:
+                future = asyncio.run_coroutine_threadsafe(
+                    self._checkpoint_report_validation(session, worker, candidate),
+                    event_loop,
+                )
+                try:
+                    return future.result(timeout=180)
+                except TimeoutError as error:
+                    future.cancel()
+                    raise InvalidEvaluationHtml(
+                        "Eval sandbox browser validation timed out"
+                    ) from error
+                except Exception as error:
+                    raise InvalidEvaluationHtml(str(error)[:300]) from error
+
+            if request.operation == "inspect":
+
+                async def copy_mounted(files: dict[str, str]) -> set[str]:
+                    workspace = await self._workspace(session)
+                    if isinstance(workspace, RemoteSandboxWorkspace):
+                        return await asyncio.to_thread(
+                            copy_report_assets, workspace, files
+                        )
+                    return set()
+
+                def copy_assets(files: dict[str, str]) -> set[str]:
+                    future = asyncio.run_coroutine_threadsafe(
+                        copy_mounted(files), event_loop
+                    )
+                    try:
+                        return future.result(timeout=65)
+                    except Exception:
+                        future.cancel()
+                        return set()
+
+                def update_progress(receipt: dict) -> None:
+                    ledger.record(attempt_id, receipt)
+                    if self._checkpoint_eval_changed:
+                        event_loop.call_soon_threadsafe(
+                            self._checkpoint_eval_changed, session.session_id, None
+                        )
+
+                result = await asyncio.to_thread(
+                    work.inspect,
+                    client,
+                    status_changed=update_progress,
+                    validate_html=validate_html,
+                    copy_assets=copy_assets,
+                )
+                if result:
+                    ledger.record(attempt_id, result)
+                if (
+                    self._checkpoint_eval_changed
+                    and request.kind == "baseline"
+                    and result.get("phase") in {"report_ready", "failed"}
+                ):
+                    self._checkpoint_eval_changed(session.session_id, session.context)
+                return {**result, "attempt_id": attempt_id}
+
+            managed_watch = None
+            if (
+                request.kind == "checkpoint"
+                and request.model_path == request.checkpoint
+            ):
+                watches = await asyncio.to_thread(
+                    ledger.watches,
+                    session.context.user_id,
+                    route,
+                    conversation=session.session_id,
+                )
+                managed_watch = next(
+                    (
+                        watch
+                        for watch in watches
+                        if watch["project"] == project
+                        and watch["training_run"] == request.training_run
+                        and watch["config"].get("managed")
+                        and watch["config"]["node_id"] == request.node_id
+                    ),
+                    None,
+                )
+                if (
+                    managed_watch
+                    and not recorded.get("job_id")
+                    and not recorded.get("run_id")
+                ):
+                    await asyncio.to_thread(
+                        prepare_full_checkpoint_for_inference,
+                        work.storage,
+                        managed_watch,
+                        request,
+                    )
+
+            repair_from = None
+            if request.attempt > 1 and not recorded.get("script_sha256"):
+                for earlier in ledger.attempts(
+                    session.context.user_id, session.session_id, project, route
+                ):
+                    if (
+                        can_repair_evaluation(earlier)
+                        and earlier["training_run"] == request.training_run
+                        and earlier["node"] == request.node_id
+                        and earlier["kind"] == request.kind
+                        and earlier["checkpoint"] == request.checkpoint
+                        and earlier["config"]
+                        == {
+                            **request.model_dump(
+                                exclude={"operation", "expected_cluster"}
+                            ),
+                            "attempt": request.attempt - 1,
+                        }
+                    ):
+                        repair_from = earlier["receipt"]
+                        break
+
+            failed_script_sha256 = (
+                str(repair_from.get("script_sha256") or "")
+                if repair_from
+                and not (
+                    managed_watch
+                    and is_checkpoint_tokenizer_load_error(
+                        str(repair_from.get("error", ""))
+                    )
+                )
+                else None
+            )
+
+            async def submit(name: str, params: JsonObject) -> JsonObject:
+                if name != "submit_checkpoint":
+                    raise PermissionError("Unexpected checkpoint agent operation")
+                script = params.get("script_content")
+                if script is not None and not isinstance(script, str):
+                    raise ValueError("Invalid checkpoint evaluation script")
+                try:
+                    result = await asyncio.to_thread(
+                        work.submit,
+                        client,
+                        script,
+                        failed_script_sha256=failed_script_sha256,
+                        validate_html=validate_html,
+                        require_sample_loader=True,
+                    )
+                except InvalidEvaluationScript as error:
+                    return {"phase": "script_validation_failed", "error": str(error)}
+                result.update(attempt_id=attempt_id, worker_session_id=worker)
+                ledger.record(attempt_id, result)
+                return result
+
+            if recorded.get("phase") in {
+                "creating_job",
+                "job_created",
+                "creating_run",
+                "submitted",
+            }:
+                return await submit("submit_checkpoint", {})
+
+            if request.kind == "baseline":
+                return {**recorded, "attempt_id": attempt_id}
+
+            evidence = {
+                **request.model_dump(),
+                "worker_session_id": worker,
+                "script_exists": await asyncio.to_thread(
+                    work.restore_script, exclude_sha256=failed_script_sha256
+                ),
+            }
+            if repair_from is not None and not evidence["script_exists"]:
+                evidence["previous_failure"] = str(repair_from["error"])[-4000:]
+                evidence["previous_script"] = await asyncio.to_thread(
+                    work.repair_source, str(repair_from.get("script_sha256") or "")
+                )
+            if not evidence["script_exists"]:
+                examples = await asyncio.to_thread(
+                    source_sample_examples, work.storage, request.sample_data
+                )
+                if examples:
+                    evidence["dataset_examples"] = examples
+            result = await self._stage_runner(
+                session.session_id,
+                "checkpoint_evaluation",
+                evidence,
+                session.context,
+                submit,
+                "checkpoint_evaluation",
+            )
+            if not result.get("attempt_id"):
+                result = {**recorded, **result, "attempt_id": attempt_id}
+                ledger.record(attempt_id, result)
+            return result
+
     def _tool_specs(self, session: _PiSession) -> list[dict[str, Any]]:
         specs = self._business_tools.specs(sandbox=self._terminal_backend == "sandbox")
         if self._platform_sdk_enabled(session):
@@ -787,6 +1675,57 @@ class PiAdapter:
             if self._sdk_context_provider is not None:
                 migrated_tools = migrated_tools | _SDK_DIRECT_SUBMISSION_TOOLS
             specs = [spec for spec in specs if spec["name"] not in migrated_tools]
+        if self._checkpoint_eval_enabled(session):
+            submit_fields = CheckpointEvalRequest.model_json_schema()["properties"]
+            watch_fields = CheckpointEvalWatch.model_json_schema()["properties"]
+            for name in submit_fields.keys() - watch_fields.keys():
+                submit_fields[name]["description"] = "Submit only. Omit for watch."
+            specs.append(
+                {
+                    "name": "run_checkpoint_eval",
+                    "description": (
+                        "For preflight, supply only operation and expected_cluster "
+                        "to check GPU and Evaluation jobs routes. "
+                        "For inspect, supply just run_id or attempt_id. "
+                        "Submit requires checkpoint, recipe, rubric and sample_data. "
+                        "Set sample_data to the exact dataset file path, JSON/JSONL "
+                        "samples, or a JSON object with dataset_path. Put all "
+                        "instructions in rubric. "
+                        "Use Studio for a new Prepare Init baseline. Existing platform "
+                        "baseline Runs can be inspected by ID. Checkpoints require "
+                        "training_run, node_id and step. A standalone local submit "
+                        "requires model_path and gpu_product. "
+                        "Before training, use watch with training_run as "
+                        "<project_id>:<Train task ID>:<attempt>, training_node as the "
+                        "approved Train task ID, and node_id as the Eval stage ID "
+                        "or a bound Eval task ID. "
+                        "Include directory, recipe, rubric, sample_data "
+                        "and gpu_product. The watch derives the model from training. "
+                        "Runtime starts evaluating each checkpoint as it becomes ready."
+                    ),
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            **submit_fields,
+                            "training_node": {
+                                "type": "string",
+                                "description": "Watch only. Approved Train task ID.",
+                            },
+                            "directory": {
+                                "type": "string",
+                                "description": "Watch only. Training output directory.",
+                            },
+                            "run_id": {"type": "integer", "minimum": 1},
+                            "attempt_id": {"type": "string"},
+                            "operation": {
+                                "type": "string",
+                                "enum": ["preflight", "submit", "inspect", "watch"],
+                            },
+                        },
+                        "additionalProperties": False,
+                    },
+                }
+            )
         if self._graph_repair_handler is not None and GRAPH_REPAIR_PROPOSAL in (
             session.config.get("tool_allowlist") or ()
         ):
@@ -822,7 +1761,10 @@ class PiAdapter:
             descriptions = {
                 "set_preparation_plan": (
                     "Submit the complete workflow plan for user review once its "
-                    "inputs and scope are understood. Does not create a Project or "
+                    "prerequisites are verified. For a training plan, first create "
+                    "or resume this conversation's Prepare Init baseline in Studio "
+                    "as Main Agent and use its completed baseline_run_id. "
+                    "Does not create a Project or "
                     "start work. Select kinds from the Skill's workflow catalog. "
                     "Tasks use stage_id; edges connect stage IDs. entry_task_id "
                     "selects the first task with concrete resource inputs. "
@@ -2109,6 +3051,9 @@ class PiAdapter:
         if session is None:
             return
         try:
+            if session.eval_monitor is not None:
+                session.eval_monitor.cancel()
+                await asyncio.gather(session.eval_monitor, return_exceptions=True)
             self._cancel_permissions(session, "Session closed")
             if session.runner is not None:
                 await session.runner.close()
@@ -2159,6 +3104,7 @@ class PiAdapter:
             if session.session_id in self._sessions:
                 raise ValueError(f"Pi session is already active: {session.session_id}")
             self._sessions[session.session_id] = session
+            self._schedule_evaluations(session)
 
     async def _remove(self, session_id: str) -> _PiSession | None:
         async with self._lock:
@@ -2496,6 +3442,15 @@ class PiAdapter:
                         environment[
                             "PYROMIND_SDK_PYTHON"
                         ] = await self._sandbox.sdk_python(context, session.files)
+                        if isinstance(self._sandbox, FixedActorExecutionManager):
+                            environment.update(self._sandbox.sdk_trust_environment())
+                            if processor := await self._sandbox.processor_python():
+                                environment["PYROMIND_TRAIN_PROCESSOR_PYTHON"] = (
+                                    processor
+                                )
+                        workspace_path = self._sandbox.execution_workspace_path(
+                            session.session_id
+                        )
                         stage = "debug_budget_sync"
                         environment[
                             "PYROMIND_DEBUG_STATE_PATH"
@@ -2503,6 +3458,7 @@ class PiAdapter:
                             context, session.files, initialize_only=True
                         )
                     else:
+                        workspace_path = str(session.workspace_root)
                         environment["PYROMIND_SDK_PYTHON"] = await asyncio.to_thread(
                             prepare_host_sdk
                         )
@@ -2512,6 +3468,10 @@ class PiAdapter:
                                 self._business_tools.prepare_debug_budget,
                                 session.workspace_root,
                             )
+                        )
+                    if workspace_path:
+                        environment[TRAIN_SUBMISSION_ENVIRONMENT] = (
+                            workspace_path + "/" + TRAIN_SUBMISSION_DIRECTORY
                         )
                 except Exception as exc:
                     raise _sdk_setup_failure(session.session_id, stage, exc) from None
@@ -2523,6 +3483,16 @@ class PiAdapter:
                         sdk_context.get("PYROMIND_TASK_ASSOCIATIONS", "[]")
                     ) + json.loads(environment.get("PYROMIND_TASK_ASSOCIATIONS", "[]"))
                     environment.update(sdk_context)
+                    if key := sdk_context.get(WORB_API_KEY_ENV):
+                        name = (
+                            "PLATFORM_SDK_SECRET_"
+                            + hashlib.sha256(key.encode()).hexdigest()
+                        )
+                        secret = StaticSecret(value=SecretStr(key))
+                        session.sdk_secrets.update_secrets(
+                            {name: secret, WORB_API_KEY_ENV: secret}
+                        )
+                        session.sdk_secrets.get_secret_value(name)
                     environment["PYROMIND_TASK_ASSOCIATIONS"] = json.dumps(associations)
             return environment
         if method == "role.tool.execute":
@@ -2614,6 +3584,15 @@ class PiAdapter:
             if not isinstance(tool_arguments, dict):
                 raise ValueError("tool arguments must be an object")
             arguments = dict(tool_arguments)
+            if tool_name == "run_checkpoint_eval":
+                async with session.eval_lock, self._eval_slots:
+                    result = await self._checkpoint_eval(session, arguments)
+                self._schedule_evaluations(session)
+                return {
+                    "content": [{"type": "text", "text": json.dumps(result)}],
+                    "details": result,
+                    "is_error": False,
+                }
             if tool_name == GRAPH_REPAIR_PROPOSAL:
                 if self._graph_repair_handler is None or tool_name not in (
                     session.config.get("tool_allowlist") or ()

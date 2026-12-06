@@ -16,6 +16,7 @@ from pyromind_sdk.client.models import (
     TrainingTaskCreateResponse,
 )
 
+from pyromind_common.platform.workflows import validate_sft_tracking
 from pyromind_common.tools.utils.platform_env import (
     platform_client_route,
     platform_cluster_target,
@@ -227,6 +228,7 @@ def submit_workflow_task(
 ) -> TrainingTaskCreateResponse:
     """Submit a Studio task carrying the caller's return address as JSON text."""
     workflow = _workflow_for_cluster(workflow, str(client.studio.cluster))
+    validate_sft_tracking(workflow)
     scope = _submission_scope.get()
     recipient = origin or (scope.origin if scope else TaskOrigin())
     address = TaskCorrelation(

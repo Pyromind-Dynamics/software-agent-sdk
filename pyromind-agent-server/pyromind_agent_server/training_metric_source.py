@@ -547,6 +547,10 @@ class PlatformTrainingMetricSource:
                         json={"task_id": binding.task_id, "node_code": state.node},
                     )
                     entries = payload.get("entries")
+                    if entries == [] and not state.timestamp:
+                        # A cursorless scroll can return empty for existing logs.
+                        # Bootstrap from the bounded raw log and use its cursor.
+                        break
                     if isinstance(entries, list) and len(entries) > count:
                         state.rows.gap = True
                     return payload

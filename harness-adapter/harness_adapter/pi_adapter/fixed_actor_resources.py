@@ -5,7 +5,9 @@ from __future__ import annotations
 import shlex
 import tempfile
 from collections.abc import Callable, Sequence
+from importlib.metadata import distribution
 from pathlib import Path, PurePosixPath
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace
 from harness_adapter.pi_adapter.platform_helper_bundle import (
@@ -186,15 +188,40 @@ with open(directory + ".lock", "a") as lock:
 def prepare_actor_sdk(workspace: ActorWorkspace) -> str:
     with tempfile.TemporaryDirectory() as directory:
         bundle = build_platform_helper_wheel(Path(directory))
+        sdk = distribution("pyromind-sdk")
+        if sdk.version != PLATFORM_SDK_VERSION or not sdk.files:
+            raise RuntimeError("Host SDK does not match the Actor SDK version")
+        archive = Path(directory) / f"actor-sdk-{sdk.version}-{bundle.version}.zip"
+
+        def content() -> bytes:
+            with ZipFile(archive, "w", ZIP_DEFLATED) as target:
+                with ZipFile(bundle.path) as helper:
+                    for name in helper.namelist():
+                        target.writestr(name, helper.read(name))
+                for entry in sdk.files or ():
+                    if (
+                        entry.parts[0]
+                        in {
+                            "pyromind_sdk",
+                            f"pyromind_sdk-{sdk.version}.dist-info",
+                        }
+                        and "__pycache__" not in entry.parts
+                        and entry.name not in {"direct_url.json", "uv_cache.json"}
+                    ):
+                        target.write(str(sdk.locate_file(entry)), str(entry))
+            return archive.read_bytes()
+
         remote = (
             PurePosixPath(workspace.storage_path + PYROMIND_AGENT_RESOURCES_ROOT)
-            / bundle.path.name
+            / archive.name
         )
-        sdk_dir = f"/tmp/pyromind-actor-sdk-{PLATFORM_SDK_VERSION}-{bundle.version}"
+        sdk_dir = (
+            f"/tmp/pyromind-actor-sdk-bundle-{PLATFORM_SDK_VERSION}-{bundle.version}"
+        )
         _prepare_cached_file(
             workspace,
             remote,
-            bundle.path.read_bytes,
+            content,
             [
                 "/opt/pyromind/sdk-venv/bin/python",
                 "-I",

@@ -19,6 +19,7 @@ from harness_adapter.pi_adapter import PiAdapter
 from harness_adapter.pi_adapter.business_tool_host import PyromindBusinessToolHost
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.platform_helper_bundle import prepare_host_sdk
+from harness_adapter.pi_adapter.sdk_environment import PLATFORM_SDK_VERSION
 from pyromind_agent_server.workflow_status_dispatcher import WorkflowStatusDispatcher
 from pyromind_common.tools.utils import pyromind_api_client
 from pyromind_common.tools.workflow import (
@@ -32,6 +33,7 @@ from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
+from .conftest import register_sdk_ticket_exchange
 from .test_native_preparation import stream
 
 
@@ -149,6 +151,7 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
         return SDK_KEY
 
     app = web.Application()
+    sdk_ticket = register_sdk_ticket_exchange(app, SDK_KEY)
     app.router.add_post("/v1/chat/completions", model)
     app.router.add_post("/api/v1/studio/tasks", create)
     monkeypatch.setenv("LLM_API_KEY", "local-sdk-model-key")
@@ -218,7 +221,7 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
             assert len(create_requests) == 1
             authorization, cluster, cookie, payload = create_requests[0]
             assert (authorization, cluster, cookie) == (
-                f"Bearer {SDK_KEY}",
+                f"Bearer {sdk_ticket}",
                 CLUSTER,
                 None,
             )
@@ -246,7 +249,7 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
                     if message["role"] == "tool"
                 ]
             )
-            assert "SDK-VERSION:0.1.17" in results, results
+            assert f"SDK-VERSION:{PLATFORM_SDK_VERSION}" in results, results
             assert "HELPER-VERSION:" in results, results
             assert "SDK-TASK:native-sdk-task" in results, results
             processes = re.findall(r"SDK-PROCESS:(\d+)", results)
@@ -353,7 +356,7 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
     async def create(request: web.Request) -> web.Response:
         payload = await request.json()
         create_requests.append(payload)
-        assert request.headers.get("authorization") == f"Bearer {SDK_KEY}"
+        assert request.headers.get("authorization") == f"Bearer {sdk_ticket}"
         assert request.headers.get("x-cluster") == CLUSTER
         assert request.headers.get("cookie") is None
         assert payload["workflow"]["execution_argos"] == [{"execution_mode": "test"}]
@@ -372,6 +375,7 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
         )
 
     app = web.Application()
+    sdk_ticket = register_sdk_ticket_exchange(app, SDK_KEY)
     app.router.add_post("/v1/chat/completions", model)
     app.router.add_post("/api/v1/studio/tasks", create)
     monkeypatch.setenv("LLM_API_KEY", "local-sdk-model-key")
@@ -632,7 +636,7 @@ async def test_staged_evaluation_validates_with_host_identity_then_submits_sdk_g
     async def create(request: web.Request) -> web.Response:
         payload = await request.json()
         create_requests.append(payload)
-        assert request.headers.get("authorization") == f"Bearer {SDK_KEY}"
+        assert request.headers.get("authorization") == f"Bearer {sdk_ticket}"
         assert request.headers.get("cookie") is None
         assert request.headers.get("x-cluster") == CLUSTER
         assert store.load_snapshot().external_tasks == ()
@@ -658,6 +662,7 @@ async def test_staged_evaluation_validates_with_host_identity_then_submits_sdk_g
         )
 
     app = web.Application()
+    sdk_ticket = register_sdk_ticket_exchange(app, SDK_KEY)
     app.router.add_post("/v1/chat/completions", model)
     app.router.add_post("/workflows/dsl/validate", validate)
     app.router.add_post("/workflows/resources/validate", resources)

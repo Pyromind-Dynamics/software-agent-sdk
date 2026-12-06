@@ -5,6 +5,14 @@ description: 模型效果评测的统一入口，包括基模 Benchmark、训后
 
 # 模型推理评测
 
+### EchoMind 平台评测
+
+EchoMind 在项目启动前由 Main Agent 按下文生成、校验并提交 Studio Init 工作流，登记 Prepare 回执。项目内每个已保存的 checkpoint 和独立测试交给 Eval 子 Agent，使用 `run_checkpoint_eval`。先传 `operation=preflight` 和完整 `expected_cluster` 检查目标集群。使用已确认的训练 Run、工作台节点 ID、step、冻结 Rubric、样本来源和模型路径。首次生成并保存自定义脚本，后续沿用 recipe、Rubric 和同一验证集。LoRA 记录 adapter 的 checkpoint 路径和对应已验证的合并模型。资源等待、凭据错误和不确定回执均留在原任务记录，查询沿用相同的 attempt。
+
+启动带下游 Eval 的训练前，用 `operation=watch` 登记冻结配置。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>` 和训练图的 `output_path` 作为 `directory`。每次训练尝试使用独立 Storage 目录。Runtime 在 Studio 接收训练后开始扫描，全参 checkpoint 直接核验完整权重，LoRA checkpoint 先与原始基模合并。对应模型可推理后登记 `checkpoint-ready.json`，再由 Eval 子 Agent 提交。按每个 checkpoint 对应的模型分别评测。
+
+下文的 Studio 提交说明适用于 Prepare Init 和常规 Studio 评测。EchoMind 已提交的历史任务沿用原回执收尾。
+
 当前 Agent 负责理解任务和制定 rubric；被测模型只生成 prediction，固定的评测脚本负责评分。
 业务效果评测统一走本 Skill，包括训练前后的独立评测；不通过 generate-workflow-dsl
 另建 Metric/Eval 评测链。训练工作流负责训练及模型产物准备；已有预测评分不需要加载或合并模型。

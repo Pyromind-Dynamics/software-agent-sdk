@@ -87,6 +87,7 @@ _PREPARATION_TOOLS = (
     "terminal",
     "ask_user",
     "set_preparation_plan",
+    "run_checkpoint_eval",
     "validate_workflow_dsl",
     "get_storage_url",
     "review_reward_cases",
@@ -116,7 +117,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=59,
+    configuration_version=63,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -151,9 +152,10 @@ the agreed label source and split policy in the Dataset task.
 When the required evidence and decisions are ready, submit the reviewed plan.
 Include confirmed inputs and constraints in the plan, not a separate Checklist.
 The user may revise it in chat and confirms the plan with the UI button.
-Run Init in Prepare using inference-evaluation and the standard SDK workflow once the
-task, base model and representative inputs match. Choose the training method after
-receiving the terminal result and verifying the predictions.
+In Prepare, the Main Agent creates and submits a Studio Init workflow using
+inference-evaluation once the task, base model and representative inputs match.
+Register its receipt and choose the training method after the terminal result and
+prediction verification.
 Training starts after plan confirmation."""
     + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF,

@@ -272,6 +272,24 @@ def submitted_sdk_dataset_recipe(workflow: JsonObject) -> DatasetRecipeReceipt |
     return DatasetRecipeReceipt.model_validate(prepared.model_dump())
 
 
+def matching_dataset_recipe(
+    validated: JsonObject, accepted: JsonObject
+) -> DatasetRecipeReceipt | None:
+    """Match a Studio graph to its server validation without keeping credentials."""
+    if not validated.get("id") or any(
+        validated.get(field) != accepted.get(field) for field in ("id", "name")
+    ):
+        return None
+    expected = portable_sdk_workflow(validated)
+    actual = portable_sdk_workflow(accepted)
+    recipe = submitted_sdk_dataset_recipe(expected)
+    if recipe is None or recipe != submitted_sdk_dataset_recipe(actual):
+        return None
+    if any(expected[field] != actual[field] for field in ("nodes", "edges")):
+        return None
+    return recipe
+
+
 class IndependentReplayNeedsStudio(ValueError):
     def __init__(self, task_id: str, cluster: str):
         self.task_id = task_id
@@ -331,6 +349,8 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             else None,
             development_environment='export DF_API_KEY="$param"',
             train_fields=recipe.train_fields,
+            train_uses_validation=recipe.train_uses_validation,
+            runtime_setup=recipe.runtime_setup,
         )
     except (ValueError, KeyError, IndexError):
         raise invalid from None

@@ -30,7 +30,6 @@ from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 import certifi
 from pydantic import BaseModel, Field
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_sdk.client.base import resolve_base_url_from_cluster
 from pyromind_sdk.client.models import (
     PortMapping,
     ResourceConfig,
@@ -682,12 +681,21 @@ def terminal_base_url(
     environment = (env or "").strip()
     if route and "#" not in route and environment and environment not in PROD_ENVS:
         route = f"{route}#{environment}"
-    if route:
-        try:
-            return resolve_base_url_from_cluster(route)
-        except ValueError:
-            pass
-    return fallback
+    region, _, target = route.partition("#")
+    # The legacy PTY endpoint uses a cluster-direct host, unlike SDK REST calls.
+    hosts = {
+        "us-west-1": ("api.pyromind.ai", 8001),
+        "us-west-2": ("api-us-west-2.pyromind.ai", 8002),
+        "us-west-3": ("api-us-west-3.pyromind.ai", 8003),
+        "cn-east-1": ("api-cn-east-1.pyromind-asia.cn", 8002),
+    }
+    if region not in hosts or target not in {"", "prod", "pre", "pre2", "dev"}:
+        return fallback
+    host, port = hosts[region]
+    if target == "dev":
+        return f"http://localhost:{port}/api/v1"
+    prefix = f"{target}-" if target in {"pre", "pre2"} else ""
+    return f"https://{prefix}{host}/api/v1"
 
 
 def terminal_websocket_url(

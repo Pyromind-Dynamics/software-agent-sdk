@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -26,8 +27,20 @@ from pyromind_sdk.client.storage import StorageClient
 from requests import RequestException
 from requests.adapters import HTTPAdapter
 
+from pyromind_common.platform.checkpoint_graph import (
+    TRAIN_SUBMISSION_ENVIRONMENT,
+    checkpoint_producer,
+    retain_checkpoints_for_evaluation,
+    train_submission_filename,
+)
 from pyromind_common.platform.credentials import materialize_runtime_environment
 from pyromind_common.platform.paths import WORKSPACE_ROOT, to_storage_api_path
+from pyromind_common.platform.recipe import (
+    VERIFIED_DATASET_SAMPLE,
+    dataset_recipe_fingerprint,
+    dataset_submission_filename,
+    read_prepared_dataset_recipe,
+)
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
@@ -137,8 +150,38 @@ def prepare_workflow(
     return workflow
 
 
+def validate_sft_tracking(workflow: dict[str, Any]) -> None:
+    """Reject a connected SFT tracking config with an empty WORB API key."""
+    nodes = {
+        str(node["id"]): node["data"]
+        for node in workflow.get("nodes", [])
+        if isinstance(node, dict)
+        and "id" in node
+        and isinstance(node.get("data"), dict)
+    }
+    for edge in workflow.get("edges", []):
+        if edge.get("targetHandle") != "wandb_config":
+            continue
+        training = nodes.get(str(edge.get("target")), {})
+        tracking = nodes.get(str(edge.get("source")), {})
+        if (
+            training.get("nodeType") != "ModelTrainSFTNode"
+            or tracking.get("nodeType") != "PyroMindWandbConfigBuilderNode"
+        ):
+            continue
+        config = tracking.get("config")
+        key = config.get("wandb_api_key") if isinstance(config, dict) else None
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(
+                "SFT requires a platform WORB API key. Configure "
+                "PyroMindWandbConfigBuilderNode.wandb_api_key. The deployed SFT "
+                "node cannot disable W&B by leaving this field empty."
+            )
+
+
 def validate_resources(validator: httpx.Client, workflow: dict[str, Any]) -> None:
     """Check the graph that will actually be submitted, without reserving resources."""
+    validate_sft_tracking(workflow)
     _validated_response(
         validator.post("resources/validate", json={"workflow": workflow}), "resources"
     )
@@ -193,7 +236,7 @@ def _check_inference_storage(
 
 
 def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
-    """Check existing mounted SFT inputs against their configured answer field."""
+    """Check existing mounted SFT inputs against the selected reader."""
     nodes = {
         str(n["id"]): n["data"]
         for n in workflow.get("nodes", [])
@@ -221,9 +264,24 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
         ):
             continue
         reader = source(identity, "dataset_kind_config")
-        if not reader or reader.get("nodeType") != "DatasetConfigBuilderVisionNode":
+        reader_type = reader.get("nodeType") if reader else None
+        if reader_type not in (
+            "DatasetConfigBuilderVisionNode",
+            "DatasetConfigBuilderMessageNode",
+        ):
             continue
-        field = reader.get("config", {}).get("assistant_response_field", "gt")
+        assert reader is not None
+        messages = reader_type == "DatasetConfigBuilderMessageNode"
+        config = reader.get("config", {})
+        extra = source(identity, "dataset_extra_config") or {}
+        require_inline_images = messages and not extra.get("config", {}).get(
+            "sft_collator_entry"
+        )
+        field = (
+            config.get("messages_field", "messages")
+            if messages
+            else config.get("assistant_response_field", "gt")
+        )
         for port in ("train_data_path", "val_data_path"):
             path = data.get("config", {}).get(port)
             upstream = source(identity, port)
@@ -240,6 +298,7 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
             local = Path(WORKSPACE_ROOT) / to_storage_api_path(path).lstrip("/")
             if not local.is_file():
                 continue  # Non-mounted inputs cannot be inspected locally.
+            content_type = None
             with local.open(encoding="utf-8") as stream:
                 for line_number, line in enumerate(stream, 1):
                     if not line.strip():
@@ -248,10 +307,69 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
                     if not isinstance(record, dict) or field not in record:
                         raise ValueError(
                             f"SFT {port} {path}, line {line_number}: missing "
-                            f"answer field {field!r}. Train and validation use the "
-                            "same assistant_response_field; prepare matching "
-                            "datasets or correct the reader before submission."
+                            f"{'messages' if messages else 'answer'} field {field!r}. "
+                            "Prepare matching datasets or correct the reader."
                         )
+                    if messages:
+                        if not isinstance(record[field], list):
+                            raise ValueError(
+                                f"SFT {field!r} must contain a message list"
+                            )
+                        for message in record[field]:
+                            content = (
+                                message.get("content")
+                                if isinstance(message, dict)
+                                else None
+                            )
+                            if content is None:
+                                continue
+                            if not isinstance(content, (str, list)) or (
+                                content_type is not None
+                                and type(content) is not content_type
+                            ):
+                                raise ValueError(
+                                    f"SFT {port} {path}, line {line_number}: "
+                                    "messages.content cannot mix strings and lists. "
+                                    "For multimodal data wrap text as "
+                                    '[{"type":"text","text":value}] for every role.'
+                                )
+                            content_type = type(content)
+                        if require_inline_images and _invalid_message_media(
+                            record[field], record.get("images")
+                        ):
+                            raise ValueError(
+                                f"SFT {port} {path}, line {line_number}: "
+                                "the Message Train reader requires "
+                                "inline image blocks with populated image or "
+                                "image_url fields. "
+                                "Use the Vision reader for a top-level images column."
+                            )
+
+
+def _invalid_message_media(messages: list, images: object) -> bool:
+    inline_images = False
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if isinstance(content, str) and "<image>" in content:
+            return True
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            kind = block.get("type")
+            if kind in ("image", "image_url"):
+                media = block.get(kind)
+                if kind == "image_url" and isinstance(media, dict):
+                    media = media.get("url")
+                if not isinstance(media, str) or not media.strip():
+                    return True
+                inline_images = True
+            if kind == "text":
+                value = block.get("text", block.get("value"))
+                if isinstance(value, str) and "<image>" in value:
+                    return True
+    return bool(images) and not inline_images
 
 
 class _ProjectTaskContext(BaseModel):
@@ -262,6 +380,9 @@ class _ProjectTaskContext(BaseModel):
     is_current_turn: bool = False
     blocked_by: list[str] = Field(default_factory=list)
     waiting_for: list[str] = Field(default_factory=list)
+    checkpoint_directory: str | None = None
+    requires_checkpoint_watch: bool = False
+    requires_dataset_studio: bool = False
 
 
 def project_task_out_id(
@@ -304,8 +425,9 @@ def submit_workflow(
     *,
     out_id: str,
     name: str | None = None,
+    dataset_sample_dir: str | Path | None = None,
 ) -> TrainingTaskCreateResponse:
-    """Call SDK create once; association and Project updates remain caller-owned."""
+    """Call Studio once and retain a checkpoint producer's accepted task receipt."""
     if os.environ.get("PYROMIND_TASK_CONTEXTS") == "{}":
         raise ValueError("This execution context does not allow Studio submissions")
     if not out_id.strip():
@@ -318,13 +440,18 @@ def submit_workflow(
         raise ValueError(
             "Invalid Project execution context; refresh the current runtime context"
         ) from None
-    if executions and not any(
-        entry.is_current_turn
-        and not entry.blocked_by
-        and not entry.waiting_for
-        and out_id in entry.out_ids.values()
-        for entry in executions
-    ):
+    execution = next(
+        (
+            entry
+            for entry in executions
+            if entry.is_current_turn
+            and not entry.blocked_by
+            and not entry.waiting_for
+            and out_id in entry.out_ids.values()
+        ),
+        None,
+    )
+    if executions and execution is None:
         raise ValueError(
             "Project submission requires an out_id from the matching task and "
             "attempt marked is_current_turn in PYROMIND_PROJECT_EXECUTIONS, "
@@ -333,6 +460,27 @@ def submit_workflow(
             "end the turn and wait for Runtime scheduling; refresh the context "
             "when resuming."
         )
+    if execution is not None and execution.requires_dataset_studio:
+        if out_id != execution.out_ids.get("data_preparation"):
+            raise ValueError("Use the data_preparation out_id for Dataset Studio")
+        _check_dataset_sample(workflow, dataset_sample_dir)
+    if execution is not None and execution.requires_checkpoint_watch:
+        if execution.checkpoint_directory is None:
+            raise ValueError(
+                "Register the Eval checkpoint watch before starting training"
+            )
+        if checkpoint_producer(workflow).directory != execution.checkpoint_directory:
+            raise ValueError(
+                "The training graph output_path differs from the Eval watch"
+            )
+    if os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1" and (
+        inference_runtime_paths(workflow.get("nodes"))
+        or any(
+            node.get("data", {}).get("nodeType") == "ModelEvalApiNode"
+            for node in workflow.get("nodes", [])
+        )
+    ):
+        raise PermissionError("Submit model evaluations through run_checkpoint_eval")
     workflow_name = name or workflow.get("name")
     if not isinstance(workflow_name, str) or not workflow_name.strip():
         raise ValueError("Workflow name must not be empty")
@@ -343,12 +491,15 @@ def submit_workflow(
                 "Use PyroMindWandbConfigBuilderNode for the platform WORB instance "
                 "before submitting this workflow."
             )
+    validate_sft_tracking(workflow)
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
     _check_sft_answer_fields(workflow)
     _check_inference_storage(client, workflow)
     prepared = materialize_runtime_environment(workflow)
+    if execution is not None and execution.requires_checkpoint_watch:
+        retain_checkpoints_for_evaluation(prepared)
     request = TrainingTaskCreateRequest(
         name=workflow_name, workflow=prepared, out_id=out_id
     )
@@ -372,7 +523,95 @@ def submit_workflow(
         ) from None
     if not response.task_id:
         raise WorkflowSubmissionUncertain("Platform returned no task ID")
+    directory = os.environ.get(TRAIN_SUBMISSION_ENVIRONMENT)
+    if execution is not None and directory:
+        run_id = f"{execution.project_id}:{execution.task_id}:{execution.attempt}"
+        receipt: dict[str, Any] = {
+            "task_id": str(response.task_id),
+            "out_id": out_id,
+        }
+        if out_id == execution.out_ids.get("data_preparation"):
+            filename = dataset_submission_filename(run_id)
+            receipt["workflow_id"] = workflow.get("id")
+        elif execution.requires_checkpoint_watch:
+            filename = train_submission_filename(run_id)
+            receipt["checkpoint_directory"] = execution.checkpoint_directory
+        else:
+            return response
+        path = Path(directory) / filename
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            _save_submission_receipt(path, receipt)
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Could not save accepted Studio submission receipt"
+            )
     return response
+
+
+def _check_dataset_sample(
+    workflow: dict[str, Any], sample_dir: str | Path | None
+) -> None:
+    nodes = workflow.get("nodes", [])
+    data = nodes[0].get("data", {}) if len(nodes) == 1 else {}
+    command = data.get("config", {}).get("command")
+    recipe = (
+        read_prepared_dataset_recipe(command)
+        if data.get("nodeType") == "CustomCommandCPUNode" and isinstance(command, str)
+        else None
+    )
+    if recipe is None or recipe.replay_of_task_id:
+        raise ValueError(
+            "Prepare the formal Dataset Studio graph with prepare_pipeline"
+        )
+    if sample_dir is None:
+        raise ValueError(
+            "Run run_pipeline_locally and pass its output_dir as dataset_sample_dir"
+        )
+    proof = Path(sample_dir) / VERIFIED_DATASET_SAMPLE
+    if not (
+        proof.is_relative_to(WORKSPACE_ROOT)
+        and proof.resolve() == proof
+        and proof.is_file()
+        and proof.stat().st_size == 64
+    ) or proof.read_bytes() != dataset_recipe_fingerprint(recipe).encode("ascii"):
+        raise ValueError(
+            "The Dataset Studio recipe differs from the successful local sample, "
+            "or the local sample proof is missing. Use run_pipeline_locally with the "
+            "same scripts and Train reader contract before submitting."
+        )
+    root = Path(WORKSPACE_ROOT).resolve()
+    for asset in recipe.assets:
+        path = root / to_storage_api_path(asset.path).lstrip("/")
+        try:
+            source = path.resolve(strict=True)
+            if not source.is_relative_to(root) or not source.is_file():
+                raise ValueError("Recipe asset must be a regular file on Storage")
+            with source.open("rb") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Frozen Dataset asset {asset.role} is missing or unreadable "
+                "on Storage. "
+                "Use StagingDirectory.mounted with the formal output directory, "
+                "or publish the frozen staging files before submitting."
+            ) from exc
+        if actual != asset.sha256:
+            raise ValueError(
+                f"Frozen Dataset asset {asset.role} changed on Storage. "
+                "Rebuild the formal recipe from the validated scripts."
+            )
+
+
+def _save_submission_receipt(path: Path, receipt: dict[str, Any]) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            json.dump(receipt, output)
+            output.flush()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def submit_workflow_batch(

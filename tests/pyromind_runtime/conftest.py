@@ -49,17 +49,42 @@ def isolated_sdk_access_key_cache():
             pyromind_api_client._access_key_cache.clear()
 
 
+def register_sdk_ticket_exchange(app: web.Application, access_key: str) -> str:
+    ticket = "platform-test-ticket"
+
+    async def exchange(request: web.Request) -> web.Response:
+        assert request.headers.get("authorization") == f"Bearer {access_key}"
+        payload = await request.json()
+        assert payload["purpose"] in {"http", "ws-exec", "ws-terminal"}
+        return web.json_response(
+            {
+                "data": {
+                    "token": ticket,
+                    "expires_in": 3600,
+                    "api_base_url": f"{request.scheme}://{request.host}/api/v1",
+                }
+            }
+        )
+
+    app.router.add_post("/api/v1/auth/token", exchange)
+    return ticket
+
+
 @pytest.fixture
 def sdk_terminal_run(tmp_path, monkeypatch, isolated_sdk_access_key_cache):
     async def run(app: web.Application, script: str) -> str:
         key = "atomic-sdk-access-key"
         cluster = "cn-east-1#pre2"
+        ticket = register_sdk_ticket_exchange(app, key)
         model_requests = []
         platform_requests = []
 
         @web.middleware
         async def capture(request, handler):
-            if request.path.startswith("/api/v1/"):
+            if (
+                request.path.startswith("/api/v1/")
+                and request.path != "/api/v1/auth/token"
+            ):
                 platform_requests.append(
                     (
                         request.headers.get("authorization"),
@@ -134,7 +159,7 @@ def sdk_terminal_run(tmp_path, monkeypatch, isolated_sdk_access_key_cache):
                 assert snapshot.external_tasks == ()
                 assert platform_requests
                 assert all(
-                    headers == (f"Bearer {key}", cluster, None)
+                    headers == (f"Bearer {ticket}", cluster, None)
                     for headers in platform_requests
                 )
                 removed = {

@@ -33,7 +33,11 @@ class RecipeReceipt(BaseModel):
     fixed_validation_path: str | None = None
     replay_of_task_id: str | None = None
     uses_labeling_gateway: bool
+    train_uses_validation: bool = Field(default=True, exclude_if=lambda value: value)
     train_fields: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime_setup: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 
@@ -45,6 +49,21 @@ RECIPE_OUTPUT = "/__pyromind_recipe_output__"
 
 
 LOCAL_DATASET_STAGE_LOG = "local-stages.log"
+VERIFIED_DATASET_SAMPLE = "dataset-sample-verified.sha256"
+
+
+def dataset_submission_filename(project_attempt: str) -> str:
+    digest = hashlib.sha256(project_attempt.encode()).hexdigest()
+    return f"dataset-{digest}.json"
+
+
+def dataset_recipe_fingerprint(receipt: RecipeReceipt) -> str:
+    """Identify the pipeline and reader contract across separate input/output runs."""
+    template = receipt.command_template
+    output_suffix = receipt.output_directory.removeprefix("/workspace")
+    for mount in ("/workspace", "/target-workspace"):
+        template = template.replace(f"{mount}{output_suffix}/", "$recipe_output/")
+    return hashlib.sha256(template.encode("utf-8")).hexdigest()
 
 
 _RECIPE_COMMENT = "# pyromind-dataset-recipe-v1 "
@@ -164,7 +183,11 @@ def compose_recipe(
     local_python: str | None = None,
     require_batch_split: bool = False,
     train_fields: Mapping[str, str] | None = None,
+    train_uses_validation: bool = True,
+    runtime_setup: str | None = None,
 ) -> tuple[RecipeReceipt, str]:
+    if fixed_validation_path and not train_uses_validation:
+        raise ValueError("A Train run without validation cannot bind fixed validation")
     source_path = to_agent_storage_path(input_path)
     output_directory = to_agent_storage_path(output_dir)
     key = llm_env.get("DF_API_KEY")
@@ -194,14 +217,25 @@ def compose_recipe(
     checks = {}
     storage_mount = "/workspace" if local_python is not None else "/target-workspace"
     runtime_python = shlex.quote(local_python or "/tmp/df-venv/bin/python")
-    prepare_python = runtime_python if local_python is not None else "python3"
+    prepare_python = (
+        runtime_python if local_python is not None or runtime_setup else "python3"
+    )
     body = [
         "dataset_stage=asset_verification",
         'trap \'dataset_exit=$?; if [ "$dataset_exit" -ne 0 ]; then '
         'printf "\\nPYROMIND_DATASET_FAILURE stage=%s exit=%s\\n" '
         '"$dataset_stage" "$dataset_exit" >&2; fi\' 0',
-        f'recipe_source="{storage_mount}${{source_path#/workspace}}"',
-        f'recipe_output="{storage_mount}${{output_path#/workspace}}"',
+        f"recipe_mount={storage_mount}",
+    ]
+    if local_python is None:
+        # Use the public Storage path in recipe scripts when both mounts show
+        # the same directory. Cross-user executions still need the target mount.
+        body.append(
+            'if [ /workspace -ef "$recipe_mount" ]; then recipe_mount=/workspace; fi'
+        )
+    body += [
+        'recipe_source="$recipe_mount${source_path#/workspace}"',
+        'recipe_output="$recipe_mount${output_path#/workspace}"',
         'mkdir -p "$recipe_output"',
     ]
     local_stage_signal = (
@@ -227,6 +261,8 @@ def compose_recipe(
             return f"dataset_stage={name}\n{local_stage_signal}\n{command}"
         return f"dataset_stage={name}\n{command}"
 
+    if runtime_setup and local_python is None:
+        body.append(stage("runtime_preparation", runtime_setup))
     if "prepare" in paths:
         body += [
             'recipe_input="$recipe_output/manifest.jsonl"',
@@ -244,8 +280,8 @@ def compose_recipe(
     body.append(stage("processing", pipeline_step))
     fixed = ""
     if fixed_validation_path:
-        fixed = shlex.quote(
-            storage_mount + fixed_validation_path.removeprefix("/workspace")
+        fixed = '"$recipe_mount"' + shlex.quote(
+            fixed_validation_path.removeprefix("/workspace")
         )
     body.append(
         stage(
@@ -261,6 +297,7 @@ def compose_recipe(
         '--source-batch "$recipe_source" '
         '--output-dir "$recipe_output"'
         + (f" --fixed-validation {fixed}" if fixed else "")
+        + ("" if train_uses_validation else " --train-only")
         + (
             " --train-fields "
             + shlex.quote(json.dumps(dict(train_fields), sort_keys=True))
@@ -287,7 +324,9 @@ def compose_recipe(
         fixed_validation_path=fixed_validation_path,
         uses_labeling_gateway=gateway,
         replay_of_task_id=replay_of_task_id,
+        train_uses_validation=train_uses_validation,
         train_fields=dict(train_fields) if train_fields else None,
+        runtime_setup=runtime_setup,
     )
     development = _development_command(
         receipt,

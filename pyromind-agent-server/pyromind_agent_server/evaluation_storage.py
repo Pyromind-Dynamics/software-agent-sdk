@@ -12,6 +12,7 @@ import httpx
 from pyromind_common.tools.pyromind_dataset.definition import (
     StorageFileNotFoundError,
     StorageFileTooLargeError,
+    StorageReadError,
     _default_storage_base_url,
     _extract_api_data,
     download_file_from_pyromind,
@@ -27,6 +28,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.ports.storage import (
     WORKFLOW_ARTIFACT_MAX_BYTES,
     EvaluationStorage,
+    EvaluationStorageAuthenticationError,
     EvaluationStorageMissingError,
     EvaluationStorageTooLargeError,
     EvaluationStorageUnavailableError,
@@ -110,6 +112,14 @@ class PyromindEvaluationStorage(EvaluationStorage):
                 "Storage object exceeds the read limit", retryable=False
             ) from exc
         except Exception as exc:
+            if (
+                isinstance(exc, StorageReadError)
+                and exc.status_code == 401
+                and exc.reason in {"get_url", "authentication"}
+            ):
+                raise EvaluationStorageAuthenticationError(
+                    "Storage requires an updated platform login", retryable=False
+                ) from exc
             logger.error("evaluation storage read failed for %s: %s", path, exc)
             raise EvaluationStorageUnavailableError(
                 f"storage read failed for {path}"

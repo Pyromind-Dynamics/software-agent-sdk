@@ -31,6 +31,7 @@ HELPER_SOURCE_FILES = (
     "platform/inspection.py",
     "platform/progress.py",
     "platform/workflows.py",
+    "platform/checkpoint_graph.py",
     "platform/workflow_paths.py",
     "platform/workflow_replay.py",
     "platform/scene_options.py",

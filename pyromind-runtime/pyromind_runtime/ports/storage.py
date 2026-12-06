@@ -58,6 +58,10 @@ class EvaluationStorageTooLargeError(EvaluationStorageUnavailableError):
     """An object could not be downloaded within the read limit."""
 
 
+class EvaluationStorageAuthenticationError(EvaluationStorageUnavailableError):
+    """The Storage portal requires the owning account to sign in again."""
+
+
 class EvaluationStorage(Protocol):
     """Byte-level access to one run's Storage output directory.
 

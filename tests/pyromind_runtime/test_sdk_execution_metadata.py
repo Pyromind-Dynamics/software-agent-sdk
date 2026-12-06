@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -22,11 +23,21 @@ from pyromind_runtime.application.consolidation_evidence import (
     consolidation_definition_sha256,
     successful_dataset_recipe_runs,
 )
+from pyromind_runtime.application.plan_execution import (
+    DATASET_STUDIO_REOPENED,
+    plan_executions,
+)
 from pyromind_runtime.application.sdk_execution_metadata import (
     bind_sdk_execution_metadata,
 )
 from pyromind_runtime.application.sdk_workflow_archive import SdkWorkflowArchive
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.events import ProductEvent, ProductEventType
+from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.domain.versions import (
     SaveVersion,
     SnapshotSource,
@@ -64,8 +75,8 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
         ),
     )
 
-    def prepare(task_id="123", parent=None):
-        staging = StagingDirectory(tmp_path / task_id, f"/workspace/jobs/{task_id}")
+    def prepare(task_id="123", parent=None, output_root="/workspace/jobs"):
+        staging = StagingDirectory(tmp_path / task_id, f"{output_root}/{task_id}")
         graph = prepare_pipeline(
             PipelineOptions(
                 script_path="pipeline.py",
@@ -92,6 +103,212 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
 @pytest.fixture
 def sdk_recipe_metadata(sdk_recipe_factory):
     return sdk_recipe_factory()
+
+
+@pytest.mark.parametrize(
+    "validation_turn", ["submission", "repair", "unrelated_repair", "reopened"]
+)
+async def test_dataset_registration_recovers_only_the_validated_studio_task(
+    sdk_project_runtime, sdk_recipe_factory, monkeypatch, validation_turn
+):
+    runtime, context, active_project = sdk_project_runtime
+    task = {
+        "id": "label",
+        "stage_id": "dataset",
+        "kind": "clean_label",
+        "name": "Dataset",
+    }
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "plan": {
+                "stages": [{"id": "dataset", "kind": "dataset", "name": "Dataset"}],
+                "tasks": [task],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime._preparations.store, "project", lambda _owner: project)
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    reopened = validation_turn == "reopened"
+    attempt = 2 if validation_turn in {"repair", "unrelated_repair"} else 1
+    pending = {**task, "attempt": attempt, "business_status": "in_progress"}
+    rows = [pending] if reopened else [{**pending, "platform_task_id": 123}]
+    (run,) = plan_executions(project, [pending])
+    requirement_origin = "callback:requirement:repair-dataset:succeeded:request"
+    if reopened:
+        run = run.model_copy(update={"blockers": (DATASET_STUDIO_REOPENED,)})
+        store.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="task.queued",
+                payload={
+                    "task_id": "requirement:repair-dataset",
+                    "kind": "requirement",
+                    "origin_turn_id": "user-repair-request",
+                },
+            )
+        )
+        store.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="status.changed",
+                task_id="requirement:repair-dataset",
+                run_id=requirement_origin,
+                payload={"status": "running"},
+            )
+        )
+    runtime._record_execution(store, run)
+    origin = "dataset-turn"
+    command = runtime._continuation_id(project, run.task_id, attempt)
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="status.changed",
+            task_id=command,
+            run_id=origin,
+            payload={"status": "running"},
+        )
+    )
+    validation_origin = requirement_origin if reopened else origin
+    if attempt > 1:
+        previous = store.issue_task_correlation(
+            TaskCorrelation(
+                conversation_id=scope,
+                task_kind="data_preparation",
+                cluster=project.cluster,
+                execution=ProjectTaskReference(
+                    project_id=project.project_id,
+                    task_id=(run.task_id if validation_turn == "repair" else "other"),
+                    attempt=1,
+                    plan_sequence=project.plan_sequence,
+                ),
+            )
+        )
+        runtime.register_external_task(
+            scope,
+            {
+                "task_id": "122",
+                "kind": "data_preparation",
+                "status": "failed",
+                "correlation": previous.model_dump(mode="json"),
+            },
+        )
+        validation_origin = "callback:122:failed:repair-turn"
+    meta = sdk_recipe_factory(
+        output_root=f"/workspace/.pyromind-agent/{scope}/public_data"
+    )
+    graph = {**meta["workflow"], "id": "validated-dataset-graph"}
+    operation: JsonObject = {
+        "operation_id": "dataset-validation",
+        "name": "validate_workflow_dsl",
+    }
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id=validation_origin,
+            type="operation.started",
+            payload=operation,
+        )
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id=validation_origin,
+            type="operation.completed",
+            payload={
+                **operation,
+                "details": {
+                    "valid": True,
+                    "workflow_id": graph["id"],
+                    "raw_response": {"data": {"workflow": graph}},
+                },
+            },
+        )
+    )
+    accepted = materialize_runtime_environment(graph)
+    if reopened:
+        terminal: JsonObject = {
+            "operation_id": "dataset-submission",
+            "name": "terminal",
+        }
+        events: tuple[tuple[ProductEventType, JsonObject], ...] = (
+            ("operation.started", terminal),
+            (
+                "operation.completed",
+                {
+                    **terminal,
+                    "output": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(
+                                {
+                                    "task_id": "123",
+                                    "status": "Pending",
+                                    "plan_task_id": run.task_id,
+                                    "attempt": attempt,
+                                }
+                            ),
+                        }
+                    ],
+                },
+            ),
+        )
+        for event_type, payload in events:
+            store.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    run_id=origin,
+                    type=event_type,
+                    payload=payload,
+                )
+            )
+    wrong_graph = deepcopy(accepted)
+    wrong_graph["nodes"][0]["data"]["config"]["memory"] = 12345
+    reader = AsyncMock(side_effect=[wrong_graph, accepted])
+    monkeypatch.setattr(runtime, "_accepted_workflow_reader", reader)
+    context = replace(context, x_cluster=project.cluster)
+    if reopened:
+        snapshot = store.load_snapshot()
+        assert (
+            snapshot.task_runs[requirement_origin].seq < snapshot.task_runs[origin].seq
+        )
+        assert (
+            runtime._dataset_terminal_receipt(
+                snapshot,
+                {origin: snapshot.task_runs[origin].seq},
+                ProjectTaskReference(
+                    project_id=project.project_id,
+                    plan_sequence=project.plan_sequence,
+                    task_id=run.task_id,
+                    attempt=attempt,
+                ),
+            )
+            == "123"
+        )
+
+    async def recover():
+        return await runtime._recover_dataset_submissions(
+            store, store.load_snapshot(), project, rows, context
+        )
+
+    assert not await recover()
+    assert all(item.task_id != "123" for item in store.load_snapshot().external_tasks)
+    if validation_turn == "unrelated_repair":
+        reader.assert_not_awaited()
+        return
+    if reopened:
+        reader.assert_awaited_once()
+    assert await recover()
+    assert not await recover()
+    assert reader.await_count == 2
+    snapshot = store.load_snapshot()
+    external = next(item for item in snapshot.external_tasks if item.task_id == "123")
+    assert external.task_id == "123" and external.status == "pending"
+    assert store.verify_task_correlation(external.correlation)
+    assert external.correlation.origin_run_id == origin
+    assert runtime._plan_attempt(snapshot, project, "label").platform_task_id == "123"
 
 
 async def _owned_task(runtime, context, kind="data_preparation"):

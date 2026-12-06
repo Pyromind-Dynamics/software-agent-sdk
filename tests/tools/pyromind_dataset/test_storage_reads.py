@@ -84,6 +84,21 @@ def test_report_read_failure_classification_and_retry_limit(download, status):
     assert "credential" not in str(error.value)
 
 
+def test_expired_portal_login_is_an_authentication_failure(download):
+    run, waits = download
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            json={"success": True, "data": {"isLoggedIn": False}},
+        )
+
+    with pytest.raises(storage.StorageReadError, match="authentication") as error:
+        run(handler)
+    assert error.value.status_code == 401
+    assert waits == []
+
+
 def test_report_size_failure_is_not_retried(download):
     run, waits = download
     calls = []

@@ -228,6 +228,68 @@ async def test_long_studio_logs_scroll_and_keep_points_when_wandb_is_empty_or_de
     assert sum(path.endswith("/task_workflow_result") for path in calls) == 1
 
 
+async def test_empty_initial_scroll_bootstraps_training_logs_from_raw(monkeypatch):
+    binding = RunBinding(
+        project_node_id="train",
+        run_id="project:train:1",
+        task_id="1964",
+        business_status="succeeded",
+    )
+    metrics = (
+        MetricConfig(key="loss", title="Loss", axis="training_step", axis_key="step"),
+    )
+    context = RequestContext(user_id="owner", cookie="fixture")
+    client = httpx.AsyncClient
+    raw_reads = []
+    cursors = []
+
+    def route(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/task_workflow_result"):
+            return httpx.Response(
+                200, json={"nodes": [{"id": "train", "type": "ModelTrainSFTNode"}]}
+            )
+        if path.endswith("/internal/logs/scroll"):
+            cursors.append(request.url.params["timestamp"])
+            return httpx.Response(200, json={"size": 0, "entries": []})
+        assert path.endswith("/internal/logs/node/raw")
+        assert dict(request.url.params) == {"nodeId": "train", "taskId": "1964"}
+        raw_reads.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "size": 1,
+                "entries": [
+                    {
+                        "t": "2026-12-05T14:10:38.837Z",
+                        "m": "{'epoch': '2', 'loss': '0.65'}",
+                    }
+                ],
+            },
+        )
+
+    monkeypatch.setattr(
+        training_metric_source.httpx,
+        "AsyncClient",
+        lambda **kwargs: client(transport=httpx.MockTransport(route), **kwargs),
+    )
+    source = PlatformTrainingMetricSource()
+    first = await source.read(binding, metrics, 0, 100, context)
+    follow_up = await source.read(
+        binding,
+        metrics,
+        first.next_step,
+        100,
+        context,
+        previous_source=first.source_run_id,
+    )
+
+    assert [(point.epoch, point.value) for point in first.points] == [(2.0, 0.65)]
+    assert follow_up.points == first.points
+    assert len(raw_reads) == 1
+    assert cursors == ["", "2026-12-05T14:10:37Z"]
+
+
 @pytest.mark.parametrize("full_url", [True, False])
 async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
     monkeypatch,

@@ -4,7 +4,9 @@ import json
 import shutil
 import subprocess
 import sys
+from functools import partial
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import httpx
@@ -12,6 +14,7 @@ import pytest
 from pyromind_sdk.client.studio import StudioClient
 from pyromind_sdk.client.workflow import DslConverter
 
+from pyromind_common.platform import preparation as platform_preparation
 from pyromind_common.platform.credentials import materialize_runtime_environment
 from pyromind_common.platform.evaluation import prepare_evaluation, stage_evaluation
 from pyromind_common.platform.evaluation_core import (
@@ -20,11 +23,13 @@ from pyromind_common.platform.evaluation_core import (
 )
 from pyromind_common.platform.paths import StoragePathError, to_storage_api_path
 from pyromind_common.platform.preparation import (
+    LocalFiles,
     StagingDirectory,
     prepare_cleaning,
     prepare_edp_aggregate,
     prepare_edp_render,
     prepare_pipeline,
+    run_pipeline_locally,
 )
 from pyromind_common.platform.recipe import read_prepared_dataset_recipe
 from pyromind_common.platform.scene_options import (
@@ -81,6 +86,46 @@ def test_staging_preserves_frozen_configuration_and_explains_input_collision(
     with pytest.raises(ValueError, match="source configurations outside"):
         sdk_staging.write("dataset_config.json", normalized)
     assert frozen.read_bytes() == source
+
+
+def test_local_pipeline_accepts_fresh_project_storage_outside_script_root(
+    tmp_path, monkeypatch, processing_scripts
+):
+    mount = tmp_path.resolve() / "workspace"
+    script_root = mount / ".pyromind-agent" / "conversation"
+    script_root.mkdir(parents=True)
+    run_id = uuid4()
+    output = mount / "project" / "dataset" / str(run_id)
+    staging = StagingDirectory(output, str(output))
+    files = LocalFiles(script_root)
+    options = PipelineOptions(
+        script_path="pipeline.py",
+        input_path="/workspace/source.jsonl",
+        sft_export_script_path="export.py",
+        mode="full",
+    )
+    monkeypatch.setattr(platform_preparation, "WORKSPACE_ROOT", str(mount))
+    monkeypatch.setattr(
+        platform_preparation, "to_agent_storage_path", lambda path: path
+    )
+    prepare = Mock(side_effect=RuntimeError("reached pipeline preparation"))
+    monkeypatch.setattr(platform_preparation, "prepare_pipeline", prepare)
+    run = partial(
+        run_pipeline_locally,
+        options,
+        files=files,
+        staging=staging,
+        runtime_dir=processing_scripts / "preparation",
+        run_id=run_id,
+    )
+
+    with pytest.raises(RuntimeError, match="reached pipeline preparation"):
+        run()
+
+    assert output.is_dir()
+    with pytest.raises(FileExistsError):
+        run()
+    prepare.assert_called_once()
 
 
 def test_new_pipeline_run_needs_a_new_local_freeze_directory(
@@ -513,7 +558,13 @@ def test_pipeline_resume_cannot_switch_structured_output_contract(
 
 
 @pytest.mark.parametrize(
-    ("profile", "parent"), [("none", None), ("text", None), ("vision", "1379")]
+    ("profile", "parent", "python_only"),
+    [
+        ("none", None, False),
+        ("none", None, True),
+        ("text", None, False),
+        ("vision", "1379", False),
+    ],
 )
 def test_pipeline_recipe_reuses_frozen_business_builders(
     sdk_files,
@@ -524,6 +575,7 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
     sdk_validator,
     profile,
     parent,
+    python_only,
     monkeypatch,
 ):
     for name in ("pipeline.py", "export.py"):
@@ -532,12 +584,16 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
             if name == "pipeline.py" and profile == "vision"
             else "print('recipe')\n"
         )
+    if python_only:
+        (sdk_files.root / "prepare.py").write_text("from PIL import Image\n")
     options = PipelineOptions(
         script_path="pipeline.py",
+        prepare_script_path="prepare.py" if python_only else None,
         sft_export_script_path="export.py",
         input_path="/workspace/input.jsonl",
         model_profile=profile,
         replay_of_task_id=parent,
+        python_only=python_only,
     )
     graph = prepare_pipeline(
         options,
@@ -547,6 +603,18 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
         run_id=sdk_run_id,
     )
     command = graph["nodes"][0]["data"]["config"]["command"]
+    if python_only:
+        platform_command = command.split("\n", 1)[1]
+        assert platform_command.count("Pillow==12.1.1") == 1
+        assert platform_command.index("Pillow==12.1.1") < platform_command.index(
+            "dataset_stage=input_preparation"
+        )
+        prepare_line = platform_command.split("dataset_stage=input_preparation\n")[
+            1
+        ].splitlines()[0]
+        assert prepare_line.startswith("/tmp/df-venv/bin/python ")
+        assert "/prepare.py" in prepare_line
+        assert " -r " not in platform_command
     assert "sha256sum" in command
     assert list((sdk_staging.local / "recipe-assets").glob("*/verifier.py"))
     recipe = json.loads((sdk_staging.local / "dataset-recipe.json").read_text())
@@ -554,7 +622,7 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
         "pipeline",
         "export",
         "verifier",
-    }
+    } | ({"prepare"} if python_only else set())
     dsl = DslConverter().to_python(graph)
     validated = prepare_workflow(sdk_validator, dsl=dsl, name=graph["name"])
     parsed = read_prepared_dataset_recipe(command)

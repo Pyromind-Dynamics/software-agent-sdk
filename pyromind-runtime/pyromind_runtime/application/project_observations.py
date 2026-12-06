@@ -6,6 +6,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
+from typing import cast
 
 from pyromind_runtime.application.observation_forms import observation_detail_form
 from pyromind_runtime.application.stage_analysis import (
@@ -154,8 +155,20 @@ def project_observations(
             for task, run in stage_runs
             if task.kind != "analysis"
         } or states
+        checkpoint_reports = {
+            task.id
+            for task, run in stage_runs
+            if stage.kind == "eval"
+            and task.kind == "model_eval"
+            and run
+            and run.state == "succeeded"
+            and run.report_state == "ready"
+            and run.report_uri
+            and (run.metrics or {}).get("checkpoint_comparison")
+        }
         pending_report = any(
             run
+            and task.id not in checkpoint_reports
             and (task.report_output is not None or run.report_required)
             and run.state in {"succeeded", "waiting_analysis"}
             and not run.registered_report_ids
@@ -170,6 +183,8 @@ def project_observations(
                 for state in ("failed", "cancelled", "needs_input")
                 if state in states
             )
+        elif states <= {"queued", "waiting"} and "waiting" in states:
+            status = "waiting"
         elif "waiting_receipt" in execution_states:
             status = "waiting_receipt"
         elif states == {"succeeded"} and not pending_report:
@@ -694,12 +709,15 @@ def observation_report_details(
             report_checks = (
                 dataset_report_checks(body) if node.type == "dataset" else None
             )
-            for metric in report_metrics(
+            report_values = report_metrics(
                 body,
                 issues=collected,
                 checks=report_checks,
                 allow_comparisons=node.type == "eval",
-            ):
+            )
+            if node.type == "eval" and not report_values:
+                report_values = _selected_checkpoint_metrics(body)
+            for metric in report_values:
                 if metric not in metrics:
                     metrics.append(metric)
             if node.type == "dataset":
@@ -805,14 +823,98 @@ def observation_report_details(
     )
 
 
+def _selected_checkpoint_metrics(body: dict) -> list[StageAnalysisMetric]:
+    step, reports = body.get("selected_step"), body.get("reports")
+    if type(step) is not int or not isinstance(reports, list):
+        return []
+    candidates = [
+        report
+        for report in reports
+        if isinstance(report, dict)
+        and type(report.get("step")) is int
+        and report["step"] == step
+        and report.get("status") == "completed"
+    ]
+    if len(candidates) != 1:
+        return []
+    [candidate] = candidates
+    values = candidate.get("metrics")
+    if not isinstance(values, dict):
+        return []
+
+    def ratios(source: object) -> dict:
+        return source if isinstance(source, dict) else {}
+
+    recalls = ratios(values.get("class_recalls"))
+    fail = ratios(ratios(values.get("per_class")).get("fail"))
+    classification_fail = ratios(
+        ratios(values.get("classification_per_class")).get("fail")
+    )
+    aliases = {
+        "result_accuracy": (
+            values.get("result_accuracy"),
+            values.get("label_accuracy"),
+            values.get("accuracy"),
+            values.get("classification_accuracy"),
+            values.get("quality_class"),
+        ),
+        "macro_f1": (values.get("macro_f1"), values.get("classification_macro_f1")),
+        "fail_recall": (
+            values.get("fail_recall"),
+            recalls.get("fail"),
+            fail.get("recall"),
+            classification_fail.get("recall"),
+        ),
+        "box_f1": (
+            values.get("box_f1"),
+            values.get("global_bbox_f1"),
+            values.get("global_box_f1"),
+        ),
+        "json_valid_rate": (
+            values.get("json_valid_rate"),
+            values.get("json_parse_rate"),
+            values.get("json_validity"),
+            values.get("json_valid"),
+        ),
+    }
+    metrics = []
+    for label, values_for_label in aliases.items():
+        value = next(
+            (
+                item
+                for item in values_for_label
+                if type(item) in (int, float) and 0 <= item <= 1
+            ),
+            None,
+        )
+        if value is not None:
+            metrics.append(
+                StageAnalysisMetric(label=label, value=float(value), unit="ratio")
+            )
+    return metrics
+
+
 def baseline_evaluation_metrics(body: object) -> list[StageAnalysisMetric]:
     def fields(value: object) -> dict[str, object]:
         return value if isinstance(value, dict) else {}
 
     report = fields(body)
     rubrics = fields(report.get("rubric_metrics"))
-    scores = fields(fields(rubrics.get("label_accuracy")).get("classification"))
-    localization = fields(fields(rubrics.get("box_f1")).get("localization"))
+    scores = fields(
+        fields(
+            rubrics.get("label_accuracy")
+            or rubrics.get("quality_class")
+            or rubrics.get("result_accuracy")
+            or rubrics.get("classification")
+        ).get("classification")
+    )
+    localization = fields(
+        fields(rubrics.get("box_f1") or rubrics.get("localization")).get("localization")
+    )
+    name_scores = fields(fields(rubrics.get("defect_name")).get("classification"))
+    json_scores = fields(
+        rubrics.get("json_format") or rubrics.get("json_valid") or rubrics.get("json")
+    )
     results: list[dict[str, object]] = [
         {"label": label, "value": report.get(key), "unit": unit}
         for label, key, unit in (
@@ -830,6 +932,8 @@ def baseline_evaluation_metrics(body: object) -> list[StageAnalysisMetric]:
             ("box_f1", localization, "f1"),
             ("box_precision", localization, "precision"),
             ("box_recall", localization, "recall"),
+            ("name_match", name_scores, "accuracy"),
+            ("json_valid_rate", json_scores, "valid_rate"),
         )
     )
     classes = fields(scores.get("per_class"))
@@ -842,6 +946,25 @@ def baseline_evaluation_metrics(body: object) -> list[StageAnalysisMetric]:
         for label in ("pass", "defect", "fail")
         for key in ("precision", "recall")
     )
+    confusion = fields(scores.get("confusion_matrix"))
+    if {"pass", "defect", "fail"}.issubset(confusion):
+        support = [
+            fields(classes.get(label)).get("support") for label in ("defect", "fail")
+        ]
+        released = [
+            fields(confusion.get(label)).get("pass", 0) for label in ("defect", "fail")
+        ]
+        if all(type(value) is int and value >= 0 for value in support + released):
+            affected = sum(cast(list[int], support))
+            false_accepts = sum(cast(list[int], released))
+            if affected and false_accepts <= affected:
+                results.append(
+                    {
+                        "label": "false_accept_rate",
+                        "value": false_accepts / affected,
+                        "unit": "ratio",
+                    }
+                )
     return report_metrics({"metrics": results})
 
 

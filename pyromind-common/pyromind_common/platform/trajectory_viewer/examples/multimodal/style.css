@@ -1,0 +1,4 @@
+.ex-chat-wrap { padding: 16px; max-width: 960px; margin: 0 auto; }
+.ex-chat-wrap .card { min-height: 60vh; }
+.ex-chat-wrap .conv { padding: 12px 4px 24px; }
+.ex-chat-wrap .conv img { max-width: min(420px, 100%); border-radius: 8px; background: #111; }

@@ -1,0 +1,347 @@
+"""Turn atomic trainer save manifests into durable Eval attempts."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable
+from pathlib import PurePosixPath
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from pyromind_common.platform.checkpoint_graph import CheckpointProducer
+from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
+from pyromind_common.platform.paths import to_storage_api_path
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
+from pyromind_runtime.ports.storage import (
+    BoundedStorageReader,
+    EvaluationStorage,
+    EvaluationStorageMissingError,
+    EvaluationStorageTooLargeError,
+)
+
+
+class CheckpointReady(BaseModel):
+    model_config = ConfigDict(extra="ignore", frozen=True)
+    training_run: str
+    training_node: str
+    step: int = Field(ge=0)
+    checkpoint: str
+    model_path: str
+    base_model: str | None = None
+
+
+class CheckpointMergeFailed(ValueError):
+    """Studio rejected the merge or returned a terminal failure."""
+
+
+def _read_json(storage: EvaluationStorage, path: str, limit: int) -> dict:
+    content = (
+        storage.read_bounded(path, limit)
+        if isinstance(storage, BoundedStorageReader)
+        else storage.read(path)
+    )
+    if len(content) > limit or not isinstance(document := json.loads(content), dict):
+        raise ValueError("Invalid checkpoint JSON")
+    return document
+
+
+def complete_model(storage: EvaluationStorage, directory: str) -> bool:
+    files = storage.list(directory)
+    if "config.json" not in files:
+        return False
+    if {"model.safetensors", "pytorch_model.bin"} & files:
+        return True
+    for index in {
+        "model.safetensors.index.json",
+        "pytorch_model.bin.index.json",
+    } & files:
+        mapping = _read_json(storage, f"{directory}/{index}", 2 << 20).get("weight_map")
+        if (
+            isinstance(mapping, dict)
+            and mapping
+            and all(
+                isinstance(name, str) and name in files for name in mapping.values()
+            )
+        ):
+            return True
+    return False
+
+
+def prepare_full_checkpoint_for_inference(
+    storage: EvaluationStorage, watch: dict, request: CheckpointEvalRequest
+) -> None:
+    """Expose Qwen3-VL v5 processor metadata to the platform's v4 loader."""
+    if (
+        not watch["config"].get("managed")
+        or request.kind != "checkpoint"
+        or request.training_run != watch["training_run"]
+        or request.node_id != watch["config"]["node_id"]
+        or request.model_path != request.checkpoint
+        or request.checkpoint != f"{watch['directory']}/checkpoint-{request.step}"
+    ):
+        return
+    path = to_storage_api_path(request.checkpoint)
+    ready = CheckpointReady.model_validate(
+        _read_json(storage, f"{path}/checkpoint-ready.json", 64 << 10)
+    )
+    if (
+        ready.training_run,
+        ready.training_node,
+        ready.step,
+        ready.checkpoint,
+        ready.model_path,
+    ) != (
+        request.training_run,
+        watch["training_node"],
+        request.step,
+        request.checkpoint,
+        request.model_path,
+    ):
+        raise ValueError("Inference metadata requires the matching checkpoint receipt")
+
+    model = _read_json(storage, f"{path}/config.json", 2 << 20)
+    if model.get("model_type") != "qwen3_vl" or not str(
+        model.get("transformers_version", "")
+    ).startswith("5."):
+        return
+
+    tokenizer_path = f"{path}/tokenizer_config.json"
+    tokenizer = _read_json(storage, tokenizer_path, 2 << 20)
+    tokens = tokenizer.get("extra_special_tokens")
+    additional = tokenizer.get("additional_special_tokens", [])
+    if isinstance(tokens, list) and isinstance(additional, list):
+        tokenizer["additional_special_tokens"] = [
+            *additional,
+            *(token for token in tokens if token not in additional),
+        ]
+        del tokenizer["extra_special_tokens"]
+        storage.write(tokenizer_path, json.dumps(tokenizer).encode())
+
+    # Older AutoProcessor loads its image and video components independently.
+    files = storage.list(path)
+    components = {
+        "preprocessor_config.json": "image_processor",
+        "video_preprocessor_config.json": "video_processor",
+    }
+    missing = components.keys() - files
+    if missing and "processor_config.json" in files:
+        processor = _read_json(storage, f"{path}/processor_config.json", 2 << 20)
+        for filename in sorted(missing):
+            component = processor.get(components[filename])
+            if isinstance(component, dict):
+                config = {
+                    **component,
+                    "processor_class": processor.get("processor_class"),
+                }
+                storage.write(f"{path}/{filename}", json.dumps(config).encode())
+
+
+def is_checkpoint_tokenizer_load_error(error: str) -> bool:
+    return (
+        "self._set_model_specific_special_tokens" in error
+        and "AttributeError: 'list' object has no attribute 'keys'" in error
+    )
+
+
+def _native_checkpoint(
+    storage: EvaluationStorage,
+    watch: dict,
+    producer: CheckpointProducer,
+    path: str,
+    step: int,
+    prepare_adapter: Callable[[str, int], str | None] | None,
+) -> dict | None:
+    state = _read_json(storage, f"{path}/trainer_state.json", 16 << 20)
+    if type(state.get("global_step")) is not int or state["global_step"] != step:
+        return None
+    checkpoint = f"/workspace{path}"
+    if producer.kind == "full":
+        if not complete_model(storage, path):
+            return None
+        model = checkpoint
+    else:
+        files = storage.list(path)
+        if (
+            not prepare_adapter
+            or "adapter_config.json" not in files
+            or not {"adapter_model.safetensors", "adapter_model.bin"} & files
+        ):
+            return None
+        model = prepare_adapter(checkpoint, step)
+        if model is None:
+            return None
+    return CheckpointReady(
+        training_run=watch["training_run"],
+        training_node=watch["training_node"],
+        step=step,
+        checkpoint=checkpoint,
+        model_path=model,
+        base_model=producer.base_model,
+    ).model_dump(exclude_none=True)
+
+
+def register_ready(
+    ledger: CheckpointEvaluationStore, watch: dict, evidence: dict, *, directory: str
+) -> tuple[str, str]:
+    ready = CheckpointReady.model_validate(evidence)
+    if (ready.training_run, ready.training_node) != (
+        watch["training_run"],
+        watch["training_node"],
+    ):
+        raise ValueError("Checkpoint belongs to a different training execution")
+    root = PurePosixPath(watch["directory"])
+    path = PurePosixPath(ready.checkpoint)
+    if (
+        not path.is_relative_to(root)
+        or ".." in path.parts
+        or path.name != f"checkpoint-{ready.step}"
+        or str(path) != directory
+    ):
+        raise ValueError("Checkpoint does not match the watched directory and step")
+    model = PurePosixPath(ready.model_path)
+    if not model.is_relative_to("/workspace") or ".." in model.parts:
+        raise ValueError("Expected a deployable /workspace model")
+    request = CheckpointEvalRequest.model_validate(
+        dict(
+            {key: value for key, value in watch["config"].items() if key != "managed"},
+            checkpoint=ready.checkpoint,
+            model_path=ready.model_path,
+            kind="checkpoint",
+            step=ready.step,
+            attempt=1,
+        )
+    )
+    return ledger.register(
+        owner=watch["owner"],
+        conversation=watch["conversation"],
+        project=watch["project"],
+        route=watch["route"],
+        training_run=ready.training_run,
+        node=request.node_id,
+        checkpoint=ready.checkpoint,
+        step=ready.step,
+        kind="checkpoint",
+        attempt=1,
+        config=request.model_dump(exclude={"operation", "expected_cluster"}),
+    )
+
+
+def checkpoint_steps(storage: EvaluationStorage, directory: str) -> set[int]:
+    return {
+        int(name[11:])
+        for name in storage.list(to_storage_api_path(directory))
+        if name.startswith("checkpoint-")
+        and name[11:].isascii()
+        and name[11:].isdecimal()
+        and name == f"checkpoint-{int(name[11:])}"
+    }
+
+
+def contains_saved_checkpoints(storage: EvaluationStorage, directory: str) -> bool:
+    current = PurePosixPath("/")
+    for part in PurePosixPath(to_storage_api_path(directory)).parts[1:]:
+        if part not in storage.list(str(current)):
+            return False
+        current /= part
+    return bool(checkpoint_steps(storage, directory))
+
+
+def record_missing_checkpoints(
+    ledger: CheckpointEvaluationStore, watch: dict, steps: set[int]
+) -> None:
+    if not steps:
+        return
+    attempted = {
+        row["step"]
+        for row in ledger.attempts(
+            watch["owner"], watch["conversation"], watch["project"], watch["route"]
+        )
+        if row["training_run"] == watch["training_run"]
+        and row["node"] == watch["config"]["node_id"]
+        and row["kind"] == "checkpoint"
+    }
+    for step in sorted(steps - attempted):
+        checkpoint = f"{watch['directory'].rstrip('/')}/checkpoint-{step}"
+        attempt, _ = register_ready(
+            ledger,
+            watch,
+            {
+                "training_run": watch["training_run"],
+                "training_node": watch["training_node"],
+                "step": step,
+                "checkpoint": checkpoint,
+                "model_path": checkpoint,
+            },
+            directory=checkpoint,
+        )
+        ledger.record(
+            attempt,
+            {"phase": "failed", "error": "Saved checkpoint disappeared before Eval"},
+        )
+
+
+def refresh_watch(
+    ledger: CheckpointEvaluationStore,
+    watch: dict,
+    storage: EvaluationStorage,
+    *,
+    producer: CheckpointProducer | None = None,
+    prepare_adapter: Callable[[str, int], str | None] | None = None,
+    steps: set[int] | None = None,
+) -> list[str]:
+    directory = to_storage_api_path(watch["directory"])
+    invalid = []
+    for step in sorted(
+        steps if steps is not None else checkpoint_steps(storage, watch["directory"])
+    ):
+        name = f"checkpoint-{step}"
+        path = f"{directory}/{name}"
+        manifest = f"{path}/checkpoint-ready.json"
+        try:
+            try:
+                evidence = _read_json(storage, manifest, 64 * 1024)
+            except EvaluationStorageMissingError:
+                if producer is None:
+                    continue
+                evidence = _native_checkpoint(
+                    storage, watch, producer, path, step, prepare_adapter
+                )
+                if evidence is None:
+                    continue
+                storage.write(manifest, json.dumps(evidence).encode())
+            if producer is not None:
+                ready = CheckpointReady.model_validate(evidence)
+                if producer.kind == "full" and ready.model_path != ready.checkpoint:
+                    raise ValueError("Full checkpoint must be evaluated in place")
+                if producer.kind == "lora" and (
+                    ready.base_model != producer.base_model
+                    or ready.model_path == ready.checkpoint
+                ):
+                    raise ValueError(
+                        "LoRA evaluation requires the corresponding merged model"
+                    )
+            register_ready(
+                ledger,
+                watch,
+                evidence,
+                directory=f"/workspace{path}",
+            )
+        except EvaluationStorageMissingError:
+            continue
+        except CheckpointMergeFailed as error:
+            attempt, _ = register_ready(
+                ledger,
+                watch,
+                {
+                    "training_run": watch["training_run"],
+                    "training_node": watch["training_node"],
+                    "step": step,
+                    "checkpoint": f"/workspace{path}",
+                    "model_path": f"/workspace{path}",
+                },
+                directory=f"/workspace{path}",
+            )
+            ledger.record(attempt, {"phase": "failed", "error": str(error)})
+        except (ValueError, EvaluationStorageTooLargeError):
+            invalid.append(name)
+    return invalid

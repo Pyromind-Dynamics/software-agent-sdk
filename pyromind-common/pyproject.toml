@@ -13,6 +13,7 @@ dependencies = [
     "httpx[socks]>=0.27.0",
     "litellm>=1.97.0",
     "pillow>=12.1.1",
+    "pyflakes>=3.4,<4",
     "pydantic>=2.12.5",
     "python-json-logger>=3.3.0",
     "tenacity>=9.1.2",
@@ -25,7 +26,7 @@ dependencies = [
     "func-timeout>=4.3.5",
     "openpyxl>=3.1",
     "py-landlock>=0.1.1; sys_platform == 'linux'",
-    "pyromind-sdk>=0.1.17; python_full_version < '3.14'",
+    "pyromind-sdk==0.1.19.dev3; python_full_version < '3.14'",
     "python-socks>=1.0.0",
     "huggingface_hub>=0.25",
     "pyarrow>=17.0",
@@ -42,3 +43,5 @@ namespaces = true
 
 [tool.setuptools.package-data]
 "*" = ["py.typed", "*.j2", "*.profile"]
+
+"pyromind_common.platform" = ["trajectory_viewer/SOURCE", "trajectory_viewer/**/*.js", "trajectory_viewer/**/*.css", "trajectory_viewer/*.js"]

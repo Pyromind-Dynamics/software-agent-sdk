@@ -1,25 +1,36 @@
 import hashlib
 import json
 from dataclasses import replace
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.preparation_baseline import (
+    import_sdk_baseline,
+    read_init_receipt,
+)
 from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PREPARATION_TOOLS
 from pyromind_runtime.domain.reward_bundle import RewardBundle
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import parse_task_correlation
 from pyromind_runtime.domain.versions import SnapshotSource
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
 from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
 from pyromind_runtime.ports.harness import SessionSpec
-from pyromind_runtime.ports.storage import EvaluationStorageMissingError
+from pyromind_runtime.ports.storage import (
+    EvaluationStorage,
+    EvaluationStorageMissingError,
+)
 
 from .fake_adapter import FakeAdapter
 from .test_preparation import (
@@ -27,6 +38,101 @@ from .test_preparation import (
     ready_request as ready_request,
 )
 from .test_workflow_execution import FakeSubmission
+
+
+def test_prepare_training_continuation_recovers_workspace_receipt():
+    run_id = str(uuid4())
+    root = "/.pyromind-agent/conversation/public_data/init"
+    output = f"{root}/runs/{run_id}"
+    receipt = {
+        "run_id": run_id,
+        "task_id": "1914",
+        "name": f"agent-evaluation-{run_id[:8]}",
+        "output_dir": "/workspace" + output,
+    }
+    files = {
+        root + "/receipt.json": json.dumps(receipt).encode(),
+        output + "/evaluation-definition.json": json.dumps(
+            {
+                "run_id": run_id,
+                "input_path": "/samples/validation.jsonl",
+                "evaluation_config": {"task_prompt": "Inspect the sample"},
+            }
+        ).encode(),
+    }
+
+    def read(path: str) -> bytes:
+        if path not in files:
+            raise EvaluationStorageMissingError(path)
+        return files[path]
+
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.side_effect = read
+    assert read_init_receipt("conversation", storage) is None
+    assert read_init_receipt("conversation", storage, allow_workspace_receipt=True) == {
+        "run_id": run_id,
+        "task_id": "1914",
+        "purpose": "training_plan",
+        "source_path": "/workspace/samples/validation.jsonl",
+        "task_prompt": "Inspect the sample",
+        "output_dir": "/workspace" + output,
+    }
+    receipt["output_dir"] = receipt["output_dir"].replace("/conversation/", "/other/")
+    files[root + "/receipt.json"] = json.dumps(receipt).encode()
+    assert (
+        read_init_receipt("conversation", storage, allow_workspace_receipt=True) is None
+    )
+
+
+def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
+    output = "/evaluations/output/runs/99"
+    files = {
+        "/data/frozen.jsonl": b'{"id":"A"}\n',
+        f"{output}/.runner/result.json": b'{"predictions_path":"predictions.jsonl"}',
+        f"{output}/predictions.jsonl": (
+            b'{"id":"A","prediction":{"result":"pass"},"raw_output":"original reply"}\n'
+        ),
+    }
+
+    class Storage:
+        def read(self, path):
+            return files[path]
+
+        def write(self, path, payload):
+            files[path] = payload
+
+        def list(self, prefix):
+            return {p.removeprefix(prefix) for p in files if p.startswith(prefix)}
+
+    baseline = import_sdk_baseline(
+        {
+            "kind": "baseline",
+            "status": "completed",
+            "receipt": {
+                "phase": "report_ready",
+                "report_path": "/evaluations/reports/run-99/report.html",
+                "run_id": 99,
+                "task_id": 1740,
+                "task_status": "Succeeded",
+            },
+            "config": {
+                "model_path": "/workspace/base",
+                "rubric": "Inspect PCB",
+                "sample_data": json.dumps(
+                    {
+                        "dataset": {"path": "/workspace/data/frozen.jsonl"},
+                        "examples": [{"id": "excluded-example"}],
+                    }
+                ),
+            },
+        },
+        "test",
+        Storage(),
+    )
+
+    assert baseline is not None and baseline.sample_ids == ("A",)
+    imported = json.loads(files["/evaluations/reports/run-99/predictions.jsonl"])
+    assert imported["prediction"] == "original reply"
 
 
 @pytest.mark.parametrize("method", ["sft", "rule_rl", "rubric_rl"])
@@ -105,9 +211,10 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             return storage[path]
 
     root = tmp_path / "conversations"
+    root.mkdir()
 
     def restart():
-        return ConversationRuntime(
+        runtime = ConversationRuntime(
             root,
             FakeAdapter(),
             preparation_store=store,
@@ -120,6 +227,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ),
             evaluation_storage_factory=lambda _ctx: Storage(),
         )
+        runtime.checkpoint_evaluations = CheckpointEvaluations(root)
+        return runtime
 
     runtime = restart()
     scope = owner.conversation_id
@@ -131,23 +240,58 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 profile_id=owner.profile_id,
                 workspace_root=str(root / scope),
                 preparation_policy=policy,
-                tool_allowlist=tuple(PREPARATION_TOOLS),
+                tool_allowlist=(*PREPARATION_TOOLS, "run_checkpoint_eval"),
             ),
             ctx,
         )
 
-        async def call(name, args, context=ctx):
+        async def call(name: str, args: JsonObject, context=ctx) -> JsonObject:
             return await runtime.preparation_call(scope, name, args, context)
 
-        with pytest.raises(ValueError, match="completed preparation baseline"):
-            await call("set_preparation_plan", ready_request.model_dump(mode="json"))
+        product = runtime._store(scope)
+        product.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="message.started",
+                payload={"message_id": "training-request", "role": "user"},
+            )
+        )
+        product.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="message.completed",
+                payload={
+                    "message_id": "training-request",
+                    "role": "user",
+                    "content": [{"type": "text", "text": "Train the approved model"}],
+                },
+            )
+        )
+        for _ in range(2):
+            with pytest.raises(ValueError, match="completed preparation baseline"):
+                await call(
+                    "set_preparation_plan", ready_request.model_dump(mode="json")
+                )
+        (continuation,) = [
+            event
+            for event in product.replay()
+            if event.type == "task.queued"
+            and event.payload.get("kind") == "preparation_init"
+        ]
+        assert continuation.payload["origin_turn_id"] == "training-request"
+        instruction = continuation.payload["instruction"]
+        assert isinstance(instruction, str)
+        assert "Main Agent" in instruction
+        assert "Studio" in instruction
+
+        sdk_context = await runtime.platform_sdk_context(scope, ctx)
+        assert "PYROMIND_EVAL_SUBAGENT_ONLY" not in sdk_context
+        out_id = json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])["evaluation"]
+        correlation = parse_task_correlation(out_id)
+        assert correlation and correlation.task_kind == "evaluation"
+        assert correlation.cluster == ctx.x_cluster
 
         def callback(task_id):
-            correlation = runtime._store(scope).issue_task_correlation(
-                TaskCorrelation(
-                    conversation_id=scope, cluster="test", task_kind="evaluation"
-                )
-            )
             runtime.register_external_task(
                 scope,
                 {
@@ -477,6 +621,9 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             and project.baseline.predictions_sha256 == digest
         )
         assert store.project(owner) == project
+        sdk_context = await runtime.platform_sdk_context(scope, ctx)
+        assert sdk_context["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
+        assert "evaluation" not in json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])
         assert studio.submissions == []
     finally:
         await runtime.close()

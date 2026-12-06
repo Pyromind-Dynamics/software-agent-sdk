@@ -10,6 +10,8 @@ from aiohttp.test_utils import TestServer
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.exec_stream import SandboxExecStreamError
 
+from .conftest import register_sdk_ticket_exchange
+
 
 async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams() -> (
     None
@@ -19,9 +21,10 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
     output = b"binary-stdout\xff\n" + b"x" * (256 * 1024)
 
     async def execute(request: web.Request) -> web.WebSocketResponse:
-        assert request.query["token"] == key
         socket = web.WebSocketResponse()
         await socket.prepare(request)
+        assert await socket.receive_json() == {"type": "auth", "token": ticket}
+        await socket.send_json({"type": "auth_ok"})
         body = await socket.receive_json()
         requests.append(body)
         if body["command"] == "nonzero":
@@ -38,6 +41,7 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
         return socket
 
     app = web.Application()
+    ticket = register_sdk_ticket_exchange(app, key)
     app.router.add_get("/api/v1/sandboxes/existing/exec-stream", execute)
     async with TestServer(app) as server:
         client = PyroMindAPIClient(

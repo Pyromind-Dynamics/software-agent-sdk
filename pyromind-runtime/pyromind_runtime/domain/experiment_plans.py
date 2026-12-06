@@ -143,6 +143,11 @@ class CompletionCondition(ContractModel):
 
 
 class ExperimentTask(ContractModel):
+    requires_dataset_studio: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Set by the workflow catalog for Dataset Studio tasks.",
+    )
     kind: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,

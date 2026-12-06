@@ -4,6 +4,8 @@ import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.model_evaluation_plan import (
+    checkpoint_eval_stage_id,
+    has_checkpoint_eval_stage,
     model_evaluation_tasks,
     submission_paths,
     validate_evaluation_inputs,
@@ -71,6 +73,54 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
         project, ECHOMIND_PRODUCT_PROFILE.preparation_policy
     )
     assert required == {"evaluate"}
+    assert has_checkpoint_eval_stage(
+        project, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "eval"
+    )
+    assert (
+        checkpoint_eval_stage_id(
+            project, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "evaluate"
+        )
+        == "eval"
+    )
+    assert (
+        checkpoint_eval_stage_id(
+            project, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "predictions"
+        )
+        is None
+    )
+    candidate = project.plan.tasks[1]
+    second = candidate.model_copy(update={"id": "compare_second_checkpoint"})
+    two_candidates = project.model_copy(
+        update={
+            "plan": project.plan.model_copy(
+                update={"tasks": (*project.plan.tasks, second)}
+            )
+        }
+    )
+    assert has_checkpoint_eval_stage(
+        two_candidates, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "eval"
+    )
+    second_data = second.inputs[1].model_copy(update={"resource_id": "pred"})
+    second = second.model_copy(update={"inputs": (second.inputs[0], second_data)})
+    different_datasets = project.model_copy(
+        update={
+            "plan": project.plan.model_copy(
+                update={"tasks": (*project.plan.tasks, second)}
+            )
+        }
+    )
+    assert not has_checkpoint_eval_stage(
+        different_datasets, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "eval"
+    )
+    assert (
+        checkpoint_eval_stage_id(
+            different_datasets,
+            ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            "train",
+            "evaluate",
+        )
+        is None
+    )
     rows = [
         {"id": t["id"], "stage_id": t["stage_id"], "business_status": "completed"}
         for t in tasks

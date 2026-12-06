@@ -3,13 +3,15 @@
 import hashlib
 import json
 import math
+import re
 from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID
 
 from pyromind_common.platform.credentials import matches_bound_profile_command
+from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
-from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
@@ -19,7 +21,10 @@ from pyromind_runtime.domain.preparation import (
 )
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
-from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.storage_paths import (
+    from_storage_api_path,
+    to_storage_api_path,
+)
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
@@ -70,6 +75,229 @@ def verify_baseline(
             "sample_ids": tuple(ids),
             "failed_samples": len(rows) - usable,
         }
+    )
+
+
+def _sdk_full_predictions(storage: EvaluationStorage, run_id: str) -> list[dict] | None:
+    output = PurePosixPath(f"/evaluations/output/runs/{run_id}")
+    try:
+        result = json.loads(storage.read(f"{output}/.runner/result.json"))
+    except EvaluationStorageMissingError:
+        return None
+    if not isinstance(result, dict):
+        return None
+    reference = result.get("predictions_path") or result.get("result_predictions_path")
+    if not isinstance(reference, str):
+        return None
+    path = (
+        PurePosixPath(to_storage_api_path(reference))
+        if reference.startswith("/")
+        else output / reference
+    )
+    if not path.is_relative_to(output) or ".." in path.parts:
+        raise ValueError("Baseline predictions are outside the platform run directory")
+    rows = [
+        json.loads(line)
+        for line in storage.read(str(path)).splitlines()
+        if line.strip()
+    ]
+    predictions = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            return None
+        prediction = row.get("prediction")
+        if not isinstance(prediction, str):
+            prediction = next(
+                (
+                    raw
+                    for field in ("raw_response", "raw_output", "raw_reply")
+                    if isinstance(raw := row.get(field), str)
+                ),
+                prediction,
+            )
+        if not isinstance(prediction, (str, dict, list)) and not row.get("error"):
+            return None
+        predictions.append(
+            {
+                "id": row["id"],
+                "prediction": prediction,
+                "metrics": {
+                    key: row[key]
+                    for key in (
+                        "weighted_score",
+                        "items",
+                        "json_valid",
+                        "latency_seconds",
+                        "scores",
+                        "latency_s",
+                    )
+                    if key in row
+                },
+                **({"error": row["error"]} if row.get("error") else {}),
+            }
+        )
+    return predictions or None
+
+
+def import_sdk_baseline(
+    row: dict, cluster: str, storage: EvaluationStorage
+) -> PreparationBaseline | None:
+    receipt = row["receipt"]
+    run_id = str(receipt.get("run_id") or "")
+    task_id = str(receipt.get("task_id") or "")
+    if (
+        row["kind"] != "baseline"
+        or row["status"] != "completed"
+        or receipt.get("phase") != "report_ready"
+        or str(receipt.get("task_status")).lower() != "succeeded"
+        or not run_id.isascii()
+        or not run_id.isdecimal()
+        or not task_id.isascii()
+        or not task_id.isdecimal()
+    ):
+        return None
+    root = f"/evaluations/reports/run-{run_id}"
+    if receipt.get("report_path") != f"{root}/report.html":
+        return None
+    config = row["config"]
+    sample_data = config.get("sample_data")
+    model_path = config.get("model_path")
+    if not isinstance(sample_data, str) or not isinstance(model_path, str):
+        return None
+    try:
+        sample_configuration = json.loads(sample_data)
+    except ValueError:
+        sample_configuration = None
+    sample_path = evaluation_sample_source(
+        sample_configuration if isinstance(sample_configuration, dict) else sample_data
+    )
+    if sample_configuration is None and not sample_data.startswith(
+        ("{", "[", "/workspace/")
+    ):
+        # Some older attempts submitted instructions as sample_data. Recover only
+        # the path both the original request and the completed report identify.
+        metrics = json.loads(storage.read(f"{root}/metrics.json"))
+        reported_path = metrics.get("dataset") if isinstance(metrics, dict) else None
+        if (
+            isinstance(reported_path, str)
+            and reported_path.startswith("/workspace/")
+            and re.search(
+                r"(?<![\w./-])" + re.escape(reported_path) + r"(?![\w./-])", sample_data
+            )
+        ):
+            sample_path = reported_path
+    if isinstance(sample_path, str) and sample_path.startswith("/workspace/"):
+        dataset_path = to_storage_api_path(sample_path)
+        raw_data = storage.read(dataset_path)
+        if (
+            isinstance(sample_configuration, dict)
+            and isinstance(
+                expected_hash := sample_configuration.get("dataset_sha256"), str
+            )
+            and expected_hash != hashlib.sha256(raw_data).hexdigest()
+        ):
+            raise ValueError("Frozen baseline dataset fingerprint changed")
+    else:
+        dataset_path = f"{root}/baseline-input.jsonl"
+        raw_data = sample_data.encode()
+    try:
+        source = json.loads(raw_data)
+    except ValueError:
+        source = [json.loads(line) for line in raw_data.splitlines() if line.strip()]
+    if isinstance(source, dict):
+        source = source.get("samples", [source])
+    if (
+        not isinstance(source, list)
+        or not source
+        or any(not isinstance(row, dict) for row in source)
+    ):
+        return None
+    source_ids = {str(item.get("id", item.get("sample_id", ""))) for item in source}
+    if "" in source_ids or len(source_ids) != len(source):
+        return None
+    predictions = _sdk_full_predictions(storage, run_id)
+    if predictions is None:
+        records = json.loads(storage.read(f"{root}/atifs.json"))
+        predictions = []
+        for record in records:
+            atif = record["atif"]
+            fields = atif.get("extra", {}).get("eval", {})
+            sample_id = str(
+                atif.get("sample_id")
+                or fields.get("sample_id")
+                or atif.get("trajectory_id")
+            )
+            final = atif.get("final") or {}
+            prediction = final.get("raw_reply")
+            if not isinstance(prediction, str):
+                prediction = next(
+                    (
+                        step["message"]
+                        for step in reversed(atif["steps"])
+                        if step.get("source") in {"agent", "assistant"}
+                        and isinstance(step.get("message"), str)
+                    ),
+                    None,
+                )
+            if not isinstance(prediction, str) or not prediction.strip():
+                return None
+            predictions.append(
+                {"id": sample_id, "prediction": prediction, "metrics": fields}
+            )
+    if (
+        len(predictions) != len(source_ids)
+        or {p["id"] for p in predictions} != source_ids
+    ):
+        return None
+
+    def encoded(value):
+        return json.dumps(value, ensure_ascii=False).encode()
+
+    raw_predictions = b"\n".join(encoded(item) for item in predictions) + b"\n"
+    scores = [p["metrics"].get("weighted_score") for p in predictions]
+    report = {
+        "status": "succeeded",
+        "run_id": run_id,
+        "total": len(predictions),
+        "api_or_evaluation_errors": sum(bool(p.get("error")) for p in predictions),
+        "predictions_sha256": hashlib.sha256(raw_predictions).hexdigest(),
+    }
+    if all(type(score) in (float, int) and math.isfinite(score) for score in scores):
+        report["mean_overall_score"] = sum(scores) / len(scores)
+    input_ = BaselineInputs(
+        source_path=dataset_path,
+        dataset_path=dataset_path,
+        dataset_sha256=hashlib.sha256(raw_data).hexdigest(),
+        model_path=model_path,
+        task_prompt=config["rubric"],
+        dataset_mapping={},
+        gpu_product=config.get("gpu_product"),
+    )
+    if dataset_path == f"{root}/baseline-input.jsonl":
+        storage.write(dataset_path, raw_data)
+    storage.write(f"{root}/predictions.jsonl", raw_predictions)
+    storage.write(f"{root}/report.json", encoded(report))
+    storage.write(
+        f"{root}/run_manifest.json",
+        encoded(
+            {
+                "run_id": run_id,
+                "model_reference": to_storage_api_path(input_.model_path),
+                "dataset_sha256": input_.dataset_sha256,
+                "evaluation_config": {"task_prompt": input_.task_prompt},
+            }
+        ),
+    )
+    return verify_baseline(
+        PreparationBaseline(
+            run_id=run_id,
+            task_id=task_id,
+            output_dir=root,
+            cluster=cluster,
+            request=input_,
+            purpose="training_plan",
+        ),
+        storage,
     )
 
 
@@ -231,16 +459,98 @@ def matches_validated_init(
     return all(before.get(field) == after.get(field) for field in ("nodes", "edges"))
 
 
-def read_init_receipt(conversation_id: str, storage: EvaluationStorage) -> dict | None:
+def read_init_receipt(
+    conversation_id: str,
+    storage: EvaluationStorage,
+    *,
+    allow_workspace_receipt: bool = False,
+    snapshot: ConversationSnapshot | None = None,
+) -> dict | None:
     try:
         value = json.loads(
             storage.read(f"/agent-runs/{conversation_id}/prepare-init.json")
         )
     except EvaluationStorageMissingError:
-        return None
+        if not allow_workspace_receipt:
+            return None
+        return _read_workspace_init_receipt(conversation_id, storage, snapshot)
     if not isinstance(value, dict):
         raise ValueError("Invalid preparation receipt")
     return value
+
+
+def _read_workspace_init_receipt(
+    conversation_id: str,
+    storage: EvaluationStorage,
+    snapshot: ConversationSnapshot | None,
+) -> dict | None:
+    root = f"/.pyromind-agent/{conversation_id}/public_data/init"
+    try:
+        receipt = json.loads(storage.read(f"{root}/receipt.json"))
+    except (EvaluationStorageMissingError, ValueError):
+        receipt = _submitted_workspace_init(snapshot)
+    if not isinstance(receipt, dict):
+        return None
+    try:
+        run_id = str(UUID(str(receipt["run_id"])))
+        output = f"{root}/runs/{run_id}"
+        task_id = str(receipt["task_id"])
+        if (
+            not re.fullmatch(r"[0-9]+", task_id)
+            or receipt.get("name") != f"agent-evaluation-{run_id[:8]}"
+            or to_storage_api_path(receipt["output_dir"]) != output
+        ):
+            return None
+        definition = json.loads(storage.read(f"{output}/evaluation-definition.json"))
+        if definition["run_id"] != run_id:
+            return None
+        prompt = definition["evaluation_config"]["task_prompt"]
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None
+        return {
+            "run_id": run_id,
+            "task_id": task_id,
+            "output_dir": from_storage_api_path(output),
+            "source_path": from_storage_api_path(definition["input_path"]),
+            "task_prompt": prompt,
+            "purpose": "training_plan",
+        }
+    except (EvaluationStorageMissingError, TypeError, KeyError, ValueError):
+        return None
+
+
+def _submitted_workspace_init(snapshot: ConversationSnapshot | None) -> dict | None:
+    if snapshot is None:
+        return None
+    runs = {
+        run_id
+        for run_id, turn in (snapshot.task_runs or {}).items()
+        if turn.task_id.startswith("preparation-init:")
+    }
+    for entry in reversed(snapshot.timeline):
+        if (
+            not isinstance(entry, TimelineOperation)
+            or entry.name != "terminal"
+            or entry.status != "completed"
+            or entry.run_id not in runs
+        ):
+            continue
+        for block in entry.output:
+            if not isinstance(block, TextContent):
+                continue
+            for line in reversed(block.text.splitlines()):
+                try:
+                    receipt = json.loads(line)
+                except ValueError:
+                    continue
+                if (
+                    isinstance(receipt, dict)
+                    and receipt.get("task_id")
+                    and isinstance(name := receipt.get("name"), str)
+                    and name.startswith("agent-evaluation-")
+                ):
+                    return receipt
+    return None
 
 
 def import_init_receipt(

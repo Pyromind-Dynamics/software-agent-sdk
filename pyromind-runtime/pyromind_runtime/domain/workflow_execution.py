@@ -56,7 +56,11 @@ class DatasetRecipeReceipt(ContractModel):
     fixed_validation_path: str | None = None
     replay_of_task_id: str | None = Field(default=None, pattern=r"^[0-9]{1,64}$")
     uses_labeling_gateway: bool
+    train_uses_validation: bool = Field(default=True, exclude_if=lambda value: value)
     train_fields: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    runtime_setup: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

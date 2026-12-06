@@ -20,6 +20,7 @@ from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.ports.harness import SessionSpec
 
+from .conftest import register_sdk_ticket_exchange
 from .test_native_preparation import stream
 
 
@@ -142,6 +143,7 @@ async def test_main_terminal_uses_sdk_after_file_tools_are_withdrawn(
         return SDK_KEY
 
     app = web.Application()
+    sdk_ticket = register_sdk_ticket_exchange(app, SDK_KEY)
     app.router.add_post("/v1/chat/completions", model)
     app.router.add_get("/api/v1/sandboxes/existing/files/read", sandbox_file)
     app.router.add_delete("/api/v1/sandboxes/existing/files/delete", delete_file)
@@ -188,7 +190,7 @@ async def test_main_terminal_uses_sdk_after_file_tools_are_withdrawn(
                         break
                     await asyncio.sleep(0.02)
             assert platform_requests == [
-                (f"Bearer {SDK_KEY}", CLUSTER, None, path) for path in payloads
+                (f"Bearer {sdk_ticket}", CLUSTER, None, path) for path in payloads
             ], json.dumps(
                 [
                     message["content"]
@@ -201,7 +203,7 @@ async def test_main_terminal_uses_sdk_after_file_tools_are_withdrawn(
             assert snapshot.external_tasks == ()
             assert not deletable_files
             assert delete_requests == [
-                (f"Bearer {SDK_KEY}", CLUSTER, None, path, recursive)
+                (f"Bearer {sdk_ticket}", CLUSTER, None, path, recursive)
                 for path, recursive in (
                     ("/tmp/deletable.txt", "false"),
                     ("/tmp/directory", "true"),
@@ -279,7 +281,7 @@ async def test_main_terminal_uses_sdk_after_file_tools_are_withdrawn(
                         break
                     await asyncio.sleep(0.02)
             assert platform_requests[-1] == (
-                f"Bearer {SDK_KEY}",
+                f"Bearer {sdk_ticket}",
                 CLUSTER,
                 None,
                 "/tmp/example.txt",

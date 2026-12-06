@@ -149,6 +149,40 @@ def test_http_report_and_identical_resume(
     assert len((output / "processed.jsonl").read_text().splitlines()) == 1
 
 
+def test_baseline_uses_the_explicit_flat_system_prompt(
+    evaluation_module, evaluation_inputs, inference_server
+):
+    endpoint, state = inference_server
+    evaluation_inputs.update(
+        endpoint=endpoint,
+        dataset_config_json=json.dumps(
+            {
+                "system_prompt_field": "system_prompt",
+                "user_prompt_field": "user_prompt",
+            }
+        ),
+        evaluation_config_json=json.dumps(
+            {"mode": "baseline_predictions", "task_prompt": "general context"}
+        ),
+    )
+    Path(evaluation_inputs["dataset_path"]).write_text(
+        json.dumps(
+            {
+                "id": "a",
+                "system_prompt": "Return the decision as JSON.",
+                "user_prompt": "Inspect this board.",
+                "gt": "hidden ground truth",
+            }
+        )
+        + "\n"
+    )
+    evaluation_module.evaluate_inference(**evaluation_inputs)
+    messages = state["requests"][0]["messages"]
+    assert messages[0] == {"role": "system", "content": "Return the decision as JSON."}
+    assert "Inspect this board." in str(messages[1]["content"])
+    assert "hidden ground truth" not in str(messages)
+
+
 def test_baseline_keeps_unscored_predictions_and_resumes_without_generation(
     evaluation_module, evaluation_inputs, inference_server
 ):

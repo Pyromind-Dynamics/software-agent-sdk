@@ -105,6 +105,7 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         "validated_workflow_paths": [str(workflow_path)],
         "task_id": "existing-task",
         "output_dir": "/workspace/agent-runs/example/output",
+        "sample_output_dir": "/workspace/agent-runs/example/local-sample",
         "project_id": "current-project",
         "plan_task_id": "prepare-data",
         "attempt": 2,
@@ -154,6 +155,8 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
             if method == "submit_debug_workflow":
                 assert call["validated"] is True
                 assert call["budget"].state_path == tmp_path / "budget.json"
+            if kind == "data_preparation":
+                assert call["dataset_sample_dir"] == namespace["sample_output_dir"]
     network.assert_not_called()
 
 
@@ -188,6 +191,7 @@ def test_dataset_preparation_example_saves_the_returned_graph_as_dsl(
             "user_prompt_field": "user_prompt",
             "assistant_response_field": "gt",
         },
+        "train_uses_validation": False,
     }
     path = ".agents/skills/data-processing/SKILL.md"
     for index in (0, 1):

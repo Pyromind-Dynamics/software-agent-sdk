@@ -62,6 +62,17 @@ Operations should provision one Actor and the corresponding JuiceFS user disk
 per developer, with an egress policy for the required services. Pin the same
 image digest in every template. The tested `amd64-v3` digest is
 `sha256:ad1e8070460cec98cf0ca4eb8f7945a39e64ffff5bcd202a5246111c45ee025f`.
+For TLS inspection, provision a trusted PEM bundle containing the required
+public and egress trust anchors inside the Actor. Set
+`PYROMIND_SANDBOX_ACTOR_CA_BUNDLE` to its absolute Actor path so authenticated
+SDK terminal commands use it for Requests and OpenSSL-based clients.
+
+EchoMind Eval report validation runs inside the project Actor. Provision Python
+Playwright and Chromium with its system libraries in the Actor image. The Agent
+server can point to their sandbox paths with `PYROMIND_REPORT_BROWSER_PYTHON`
+and `PYROMIND_REPORT_CHROMIUM`. Use `PYROMIND_REPORT_BROWSER_PATH` to select a
+Playwright-managed browser cache. Eval submission and report delivery wait for
+the sandbox browser to verify the generated HTML.
 
 ### Run checks
 

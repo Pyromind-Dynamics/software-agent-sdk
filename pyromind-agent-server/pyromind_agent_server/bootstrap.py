@@ -56,6 +56,7 @@ from pyromind_agent_server.experiment_plan_projects import (
     EchoMindExperimentPlanProjectBinder,
 )
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
+from pyromind_agent_server.kafka_bus.evaluation_events import set_evaluation_event_sink
 from pyromind_agent_server.observability import build_execution_observer
 from pyromind_agent_server.plan_database import build_experiment_plan_store
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
@@ -82,6 +83,9 @@ from pyromind_runtime.domain.versions import VersionToolRequest
 from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sql_experiment_index import SQLExperimentIndex
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
 from pyromind_runtime.infrastructure.sqlite_task_monitor_store import (
     SQLiteTaskMonitorStore,
 )
@@ -276,6 +280,21 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
     pi_adapter.set_plan_submission_handler(runtime.bind_plan_submission)
     pi_adapter.set_graph_repair_handler(runtime.graph_repair_proposal)
     pi_adapter.set_external_wait_provider(runtime.pending_external_tasks)
+    checkpoint_evaluations = CheckpointEvaluations(
+        service.conversations_dir, on_event=pi_adapter.wake_checkpoint_evaluations
+    )
+    set_evaluation_event_sink(checkpoint_evaluations)
+    runtime.checkpoint_evaluations = checkpoint_evaluations
+    pi_adapter.set_checkpoint_eval_storage(
+        build_evaluation_storage, checkpoint_evaluations
+    )
+    pi_adapter.set_checkpoint_training_handlers(
+        runtime.configure_checkpoint_watch,
+        runtime.checkpoint_training_task,
+        runtime.checkpoint_training_graph,
+        runtime.checkpoint_evaluation_changed,
+        criteria=runtime.checkpoint_comparison_criteria,
+    )
     pi_adapter.set_sdk_context_provider(runtime.platform_sdk_context)
     pi_adapter.set_echo_chat_handler(
         runtime.echomind_chat.call, runtime.echomind_chat.model_history
@@ -582,6 +601,7 @@ async def stop_product_runtime(app: FastAPI) -> None:
     runtime = getattr(app.state, "product_runtime", None)
     if isinstance(runtime, ConversationRuntime):
         await runtime.close()
+    set_evaluation_event_sink(None)
     set_workflow_status_dispatcher(None)
     app.state.echomind_acquisition_tasks = None
     app.state.product_runtime = None

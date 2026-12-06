@@ -1,17 +1,75 @@
 """Exercise the default remote execution backend with the real Pi host."""
 
-from unittest.mock import AsyncMock
+import asyncio
+from contextlib import suppress
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
 
 from harness_adapter.pi_adapter import PiAdapter
+from harness_adapter.pi_adapter.adapter import _PiSession
+from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from pyromind_agent_server.api.router import create_product_router
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.domain.context import RequestContext
 
 from .test_preparation import preparation_setup as preparation_setup
 from .test_product_api import _app
+
+
+async def test_checkpoint_scan_continues_while_first_eval_script_is_pending(
+    tmp_path, monkeypatch
+):
+    adapter = PiAdapter(tmp_path / "conversations", terminal_backend="os-sandbox")
+    ledger = Mock()
+    ledger.watches.return_value = [{"project": "project"}]
+    ledger.attempts.return_value = [
+        {
+            "id": "first",
+            "training_run": "run",
+            "node": "eval",
+            "kind": "checkpoint",
+            "checkpoint": "/workspace/checkpoint-30",
+            "attempt": 1,
+            "status": "waiting",
+            "receipt": {},
+            "config": {},
+        }
+    ]
+    adapter.set_checkpoint_eval_storage(lambda _: Mock(), ledger)
+    first_eval, another_scan = asyncio.Event(), asyncio.Event()
+
+    async def generate_script(*_):
+        first_eval.set()
+        await asyncio.Future()
+
+    async def scan(*_):
+        if first_eval.is_set():
+            another_scan.set()
+        return []
+
+    monkeypatch.setattr(adapter, "_checkpoint_eval", generate_script)
+    monkeypatch.setattr(adapter, "_refresh_checkpoint_watch", scan)
+    session = _PiSession(
+        session_id="test",
+        workspace_root=tmp_path,
+        files=PiSessionFiles(tmp_path),
+        config={"resource_scope": "project"},
+        context=RequestContext(
+            user_id="user", profile_id="echomind", x_cluster="cluster"
+        ),
+    )
+    monitor = asyncio.create_task(adapter._monitor_evaluations(session))
+    try:
+        await asyncio.wait_for(first_eval.wait(), timeout=3)
+        session.checkpoint_wakeup.set()
+        await asyncio.wait_for(another_scan.wait(), timeout=3)
+    finally:
+        monitor.cancel()
+        with suppress(asyncio.CancelledError):
+            await monitor
 
 
 @pytest.mark.parametrize("backend", ["sandbox", "os-sandbox"])
@@ -74,8 +132,6 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             assert "request_experiment_task" not in {
                 item["name"] for item in adapter._tool_specs(session)
             }
-            from pyromind_runtime.domain.context import RequestContext
-
             await runtime._activate_development_policy(
                 session.session_id,
                 runtime._store(session.session_id),
@@ -90,9 +146,13 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             assert set(session.config["skill_allowlist"]) == set(
                 ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()
             )
-            assert {item["name"] for item in adapter._tool_specs(session)} == set(
-                session.config["tool_allowlist"]
-            ) - native
+            # This test uses debug identity without the platform session
+            # credential required to expose the Evaluation SDK tool.
+            expected_tools = set(session.config["tool_allowlist"]) - native
+            assert "run_checkpoint_eval" in expected_tools
+            assert {item["name"] for item in adapter._tool_specs(session)} == (
+                expected_tools - {"run_checkpoint_eval"}
+            )
             assert not (session.workspace_root / "pi" / "subagents").exists()
 
             execute = AsyncMock(

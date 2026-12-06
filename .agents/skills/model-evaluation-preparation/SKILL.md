@@ -26,7 +26,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 给出数据和训练目标时，先核对任务、标签语义、输入输出和基模。目标与样本不一致时用选择题确认。选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_workflow`。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
+用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 生成 Init DSL、调用 `validate_workflow_dsl`，再用 `pyromind_common.platform.workflows.submit_workflow` 在 Studio 创建任务并保存 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
 用户未指定基模时，先复用当前已核实的模型信息；不足时定向查询当前环境的 Clone Model
 候选，或检查 `/workspace/models/` 下可用的基模。已有可信候选不必重复探测两处。
@@ -126,6 +126,7 @@ print(task.task_id, task.status)
 
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
+训练后的 checkpoint 评测和汇总共用一个 `kind: "eval"` 阶段。每个候选评测任务和汇总任务都引用同一个 `stage_id`，用 `tasks[].inputs` 表达汇总对候选结果的依赖。各 checkpoint 的平台评测运行由 Runtime 独立跟踪。
 训练前 Init 已在 Prepare 完成并留存。Eval 用于训练后候选评测。未实现节点不启用。
 每个 `model_eval` 对应一次推理提交。按模型和评测集的组合分别建任务，用
 `evaluation_role: "model"` 与 `evaluation_role: "dataset"` 标明两个输入的角色。

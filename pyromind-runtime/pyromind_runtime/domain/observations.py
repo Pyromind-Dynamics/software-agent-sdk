@@ -134,6 +134,9 @@ class ObservationsConfig(ContractModel):
 
 
 class ObservationNode(ContractModel):
+    evaluation_attempts: tuple[dict, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     id: str
     title: str
     type: str

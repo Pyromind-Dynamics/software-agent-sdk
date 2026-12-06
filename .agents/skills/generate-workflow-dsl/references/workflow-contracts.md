@@ -118,17 +118,20 @@ Model Config 的 model_path 仍必填，平台声明的默认值为空字符串�
 `TrainingConfigBuilderNode.save_total_limit` 显式填写：未指定保留策略时使用 `300`，避免平台默认 `3`
 清理训后选模所需的 checkpoint。也可结合训练数据量、epoch、有效 batch 或明确的 `max_steps`
 估算总优化步数，按 `ceil(total_steps / save_steps) + 1` 预留保留数量。
-需要逐次评估选模时，保存间隔与 `eval_steps` 对齐（通常 `save_steps=eval_steps`），确保候选 step
-有对应 checkpoint；用户明确指定的保留策略优先。
+计划单独要求训练内验证时才为 Train 设置 `val_data_path`，按训练内验证频率配置
+`eval_steps`。当验证集只用于独立平台 Eval 时，Train 省略 `val_data_path`；
+候选的产生由 `save_steps` 决定，每个实际保存的 checkpoint 由独立 Eval 使用固定验证集评分。
+SDK 提交时会禁用训练器轮转，保留本次训练生成的所有候选。
 
 SFT 的 `wandb_config` 必填，连接 `PyroMindWandbConfigBuilderNode.wandb_config`；DPO/GRPO 的该输入可选，
 保留用户已有有效设置，需记录训练曲线时连接。
 `PyroMindWandbConfigBuilderNode.wandb_api_key` 接收实际 W&B/WORB API Key。
-用户为当前任务提供并要求使用时，按授权填写 DSL 和节点配置，不要求另建 Secret 或重复授权。
-普通 Builder 输入不会自动解析 Secret 名、字面量 `WANDB_API_KEY` 或 `${WANDB_API_KEY}`，
-不能用它们代替实际 Key。缺少可用 Key 时说明缺口，不猜测值或省略 SFT 必需的 W&B 配置。
+用户为当前任务提供并要求使用时，获批的 Train 回合可经项目 SDK 提交带 `WANDB_API_KEY` 绑定的 DSL。
+SDK 在发送 Studio 图前填入实际 Key。普通 Builder 输入需要实际值。
 `wandb_project` 必填，`wandb_name` 可选。`accelerate_config` 同样按必填连接，缺省会被校验拦截。
 DSL 静态校验只证明结构与参数类型合法，不代表 W&B 已认证成功。
+当前平台 SFT 节点会初始化 W&B，空 API Key 会导致训练启动失败。计划要求关闭 W&B 时，
+先核实当前平台是否有支持显式禁用的 SFT 节点，不能用空值代替开关。
 
 `GRPOTrainingExtraConfigBuilderNode` 平台默认：`max_steps=200`、`num_generations=8`、
 `temperature=0.7`、`max_prompt_length`/`max_completion_length=2048`；用户未指定时可不写这些
@@ -188,11 +191,13 @@ Inference 与 VLLMInference 的 startup_probe_max_duration 默认 1200 秒，可
 
 ## 平台边界
 
+- Studio Messages reader 读取 SFT JSONL 时不允许混用字符串和列表形式的 `messages.content`。
+  多模态训练集的纯文本角色也使用 `[{"type":"text","text":"原文"}]`。
 - 训练节点（SFT/DPO/GRPO）的 `accelerate_config`、`gpu_count`、`gpu_product` 端口必填。
 - Merge LoRA 的 `model_path`、`gpu_count`、`gpu_product` 同为必填；gpu_count 仅允许 1。
 - 训练、合并、推理及 GPU 命令节点的 `gpu_product` 以当前集群查询结果及节点校验为准。
 - 训练和推理 `gpu_count` 为 1～8（推理节点端口标 `gpu_count`、`gpu_product` 均必填）。
-- 用户授权的 W&B/WORB Key 可用于节点执行配置；回复、日志、报告和固化快照不得回显真实值。归档中的 `WANDB_API_KEY` 标记由 Runtime 专用绑定恢复，不是可直接提交的普通 Builder 输入。
+- 用户授权的 W&B/WORB Key 仅用于当前执行的 Studio 节点配置。回复、日志、报告和固化快照不回显真实值。归档中的 `WANDB_API_KEY` 标记由 SDK 提交绑定恢复。
 - DatasetValidator、DatasetToJsonl、DataPreprocess 不是训练生成默认阶段；格式不合规时停止，
   不自动插入清洗节点。
 - GPU 枚举随平台迭代漂移；生成后按 `validate_workflow_dsl` 的 `ENUM_VALUE_INVALID` 修正当前 DSL。

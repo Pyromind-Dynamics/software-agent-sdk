@@ -7,7 +7,9 @@ from pyromind_runtime.domain.experiment_execution import (
 from pyromind_runtime.domain.experiment_plans import (
     ExperimentContext,
     PlanConflictError,
+    PlanEdge,
     PlanOwner,
+    WorkflowPlan,
 )
 from pyromind_runtime.domain.preparation import (
     PreparationPolicy,
@@ -16,6 +18,78 @@ from pyromind_runtime.domain.preparation import (
 )
 from pyromind_runtime.domain.reward_bundle import TrainingMethod
 from pyromind_runtime.ports.preparation import PreparationStore
+
+
+def group_eval_tasks(plan: ExperimentContext) -> ExperimentContext:
+    evaluations = [
+        stage for stage in plan.stages if stage.kind == "eval" and stage.enabled
+    ]
+    if len(evaluations) < 2:
+        return plan
+
+    ids = {stage.id for stage in evaluations}
+    existing_ids = {stage.id for stage in plan.stages}
+    eval_id = evaluations[0].id if "eval" in existing_ids - ids else "eval"
+    grouped = evaluations[0].model_copy(
+        update={
+            "id": eval_id,
+            "name": "Eval",
+            "description": "\n".join(
+                dict.fromkeys(
+                    stage.description for stage in evaluations if stage.description
+                )
+            ),
+        }
+    )
+    stage_ids = {
+        stage.id: eval_id if stage.id in ids else stage.id for stage in plan.stages
+    }
+    stages = tuple(
+        grouped if stage.id == evaluations[0].id else stage
+        for stage in plan.stages
+        if stage.id not in ids or stage.id == evaluations[0].id
+    )
+    tasks = tuple(
+        task.model_copy(update={"stage_id": eval_id}) if task.stage_id in ids else task
+        for task in plan.tasks
+    )
+    edges = dict.fromkeys(
+        (stage_ids[edge.source], stage_ids[edge.target])
+        for edge in plan.edges
+        if edge.source not in ids or edge.target not in ids
+    )
+    stage_executions: dict[str, tuple[str, ...]] = {}
+    for stage_id, runs in plan.stage_executions.items():
+        target = stage_ids[stage_id]
+        stage_executions[target] = tuple(
+            dict.fromkeys((*stage_executions.get(target, ()), *runs))
+        )
+
+    grouped_plan = plan.model_copy(
+        update={
+            "stages": stages,
+            "tasks": tasks,
+            "edges": tuple(
+                PlanEdge(source=source, target=target) for source, target in edges
+            ),
+            "stage_executions": stage_executions,
+        }
+    )
+    try:
+        WorkflowPlan(
+            name="Preparation",
+            goal=plan.goal,
+            resources=plan.resources,
+            stages=stages,
+            tasks=tasks,
+            edges=grouped_plan.edges,
+        )
+    except ValueError as exc:
+        raise ValueError(
+            "Use one Eval stage and express checkpoint and comparison dependencies "
+            "through task inputs without introducing a stage cycle"
+        ) from exc
+    return grouped_plan
 
 
 def validate_workflow_catalog(
@@ -42,6 +116,10 @@ def validate_workflow_catalog(
             )
 
 
+class PreparationBaselineRequired(ValueError):
+    """A training plan does not have this conversation's completed baseline."""
+
+
 def validate_baseline_route(
     policy: PreparationPolicy,
     current: PreparationState,
@@ -57,7 +135,7 @@ def validate_baseline_route(
             or baseline.status != "completed"
             or baseline_run_id != baseline.run_id
         ):
-            raise ValueError(
+            raise PreparationBaselineRequired(
                 "Training requires this conversation's completed preparation baseline"
             )
         if not method:
@@ -79,6 +157,38 @@ class Preparations:
     def __init__(self, store: PreparationStore):
         self.store = store
 
+    def refresh_draft(
+        self, owner: PlanOwner, *, approving: bool = False
+    ) -> PreparationState:
+        current = self.store.get(owner)
+        if current.project_id or current.plan is None:
+            return current
+        try:
+            plan = group_eval_tasks(current.plan)
+        except ValueError:
+            if approving:
+                raise
+            return current
+        if plan is current.plan:
+            return current
+        entry = current.entry_task
+        if entry is not None:
+            task = next(
+                (task for task in plan.tasks if task.id == entry.request_id), None
+            )
+            if task is not None:
+                entry = entry.model_copy(update={"stage_id": task.stage_id})
+        try:
+            return self.store.save(
+                owner,
+                current.model_copy(update={"plan": plan, "entry_task": entry}),
+                current.revision,
+            )
+        except PlanConflictError:
+            if approving:
+                raise
+            return self.store.get(owner)
+
     def set_plan(
         self,
         owner: PlanOwner,
@@ -99,15 +209,31 @@ class Preparations:
         training_method = request.training_method or current.training_method
         plan = request.plan
         validate_workflow_catalog(policy, plan)
+        stage_kinds = {stage.id: stage.kind for stage in plan.stages}
+        studio_tasks = {
+            (node.id, task.id)
+            for node in policy.workflow_nodes
+            for task in node.tasks
+            if task.requires_dataset_studio
+        }
+        tasks = tuple(
+            task.model_copy(
+                update={
+                    "requires_dataset_studio": (stage_kinds[task.stage_id], task.kind)
+                    in studio_tasks
+                }
+            )
+            for task in plan.tasks
+        )
+        plan = plan.model_copy(update={"tasks": tasks})
+        plan = group_eval_tasks(plan)
         task = next(
-            (task for task in request.plan.tasks if task.id == request.entry_task_id),
+            (task for task in plan.tasks if task.id == request.entry_task_id),
             None,
         )
         if task is None:
             raise ValueError("entry_task_id must reference plan.tasks")
-        stage = next(
-            stage for stage in request.plan.stages if stage.id == task.stage_id
-        )
+        stage = next(stage for stage in plan.stages if stage.id == task.stage_id)
         if not stage.enabled or stage.placeholder:
             raise ValueError("entry task requires an enabled plan stage")
         node = next(node for node in policy.workflow_nodes if node.id == stage.kind)
@@ -142,7 +268,7 @@ class Preparations:
         validate_baseline_route(
             policy,
             current,
-            request.plan,
+            plan,
             training_method,
             request.baseline_run_id,
         )

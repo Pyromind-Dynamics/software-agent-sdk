@@ -18,6 +18,8 @@ SFT/GRPO/对话数据使用 messages 格式。
 - `content` 可以是非空字符串或多模态 content parts。文本 part 使用
   `{"type":"text","text":"..."}`；图片、视频、音频 part 使用相应 `type`
   并提供非空 `url` 或 `path`。
+- 同一份交给 Studio Messages reader 的 SFT JSONL 中，所有消息的 `content` 类型必须一致。
+  只要有一条多模态消息，所有角色都使用 content parts，纯文本消息以单个文本 part 保留原文。
 - assistant 只有在包含非空、合法的 `tool_calls` 时才允许空 `content`。
 - 标准工具调用使用 `type: "function"`、非空 `id`、非空函数名和对象类型的
   `arguments`。tool 消息使用 `tool_call_id` 关联已有调用，并保留或推断 `name`。

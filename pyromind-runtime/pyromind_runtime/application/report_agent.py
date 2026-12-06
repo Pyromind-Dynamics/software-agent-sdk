@@ -41,7 +41,9 @@ async def prepare_report_outputs(
     directories: tuple[str, ...],
     on_tool: Callable[[str | None], None],
     *,
+    platform_task_statuses: dict[str, str] | None = None,
     failed_output_dirs: tuple[str, ...] = (),
+    approved_constraints: tuple[str, ...] = (),
     is_current: Callable[[], bool] | None = None,
 ) -> dict[str, str] | None:
     primary = task.report_output
@@ -247,6 +249,15 @@ async def prepare_report_outputs(
                     "booleans; put supporting observations in findings as strings."
                 )
                 feedback["example"] = {"checks": {"counts_match_plan": True}}
+            elif exc.code == "invalid_report_metrics":
+                feedback["expected"] = (
+                    "Submit metrics as an array of objects with a label, a finite "
+                    "JSON number for value, and an optional unit. Omit unavailable "
+                    "measurements and describe the missing evidence in findings."
+                )
+                feedback["example"] = {
+                    "metrics": [{"label": "train_loss", "value": 1.25}]
+                }
             return feedback
         except (ValueError, LookupError) as exc:
             return {"error": str(exc)[:240]}
@@ -264,7 +275,13 @@ async def prepare_report_outputs(
         "run_id": run.run_id,
         "job_id": delivery_key(run, "report"),
         "task": task.model_dump(mode="json"),
+        "approved_constraints": list(approved_constraints),
         "platform_task_ids": ids,
+        "platform_task_statuses": {
+            task_id: status
+            for task_id, status in (platform_task_statuses or {}).items()
+            if task_id in ids
+        },
         "output_directories": sorted(map(str, roots)),
         "evidence_paths": sorted(paths),
         "known_outputs": outputs,

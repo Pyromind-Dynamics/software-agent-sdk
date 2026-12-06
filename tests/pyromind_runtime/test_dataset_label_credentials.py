@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import shlex
 import subprocess
 from traceback import format_exception
 from unittest.mock import AsyncMock, Mock
@@ -350,9 +351,11 @@ def test_dataset_refuses_unrelated_credential(label_backend, updates, context):
     client.studio.create.assert_not_called()
 
 
+@pytest.mark.parametrize("shared_workspace", [False, True])
 def test_development_recipe_submits_with_correct_model_profile_and_shanghai_index(
     label_backend,
     tmp_path,
+    shared_workspace,
 ):
     backend, first, client = label_backend
     client.studio.cluster = "cn-east-1"
@@ -459,14 +462,26 @@ def test_development_recipe_submits_with_correct_model_profile_and_shanghai_inde
     assert "install --no-deps open-dataflow==" in command
     assert "requirements-cpu.txt" in command
     assert "/development/batch-one" not in command
+    target_mount = tmp_path / "target-workspace"
+    target_mount.mkdir()
+    workspace_mount = tmp_path / "workspace"
+    if shared_workspace:
+        workspace_mount.symlink_to(target_mount, target_is_directory=True)
+    else:
+        workspace_mount.mkdir()
+    expected_mount = "/workspace" if shared_workspace else "/target-workspace"
     preamble = command.split('mkdir -p "$recipe_output"', 1)[0]
+    preamble = preamble.replace(
+        '/workspace -ef "$recipe_mount"',
+        f"{shlex.quote(str(workspace_mount))} -ef {shlex.quote(str(target_mount))}",
+    )
     check = (
         preamble
         + """
 test -z "${param+x}" && test "$DF_API_KEY" = "$EXPECTED_KEY" &&
 test "$DF_MODEL_NAME" = "$EXPECTED_MODEL" &&
 test "$DF_API_URL" = "$EXPECTED_ENDPOINT" &&
-test "$recipe_source" = '/target-workspace/new round/batch-2' &&
+test "$recipe_source" = "$EXPECTED_SOURCE" &&
 test "$recipe_output" = "$EXPECTED_OUTPUT" &&
 test "$PIP_INDEX_URL" = 'http://mirrors.cloud.aliyuncs.com/pypi/simple/' &&
 test "$PIP_TRUSTED_HOST" = 'mirrors.cloud.aliyuncs.com'
@@ -481,6 +496,7 @@ test "$PIP_TRUSTED_HOST" = 'mirrors.cloud.aliyuncs.com'
             "EXPECTED_KEY": _KEY,
             "EXPECTED_MODEL": _MODEL,
             "EXPECTED_ENDPOINT": _ENDPOINT,
-            "EXPECTED_OUTPUT": output.replace("/workspace", "/target-workspace", 1),
+            "EXPECTED_SOURCE": expected_mount + source_batch.removeprefix("/workspace"),
+            "EXPECTED_OUTPUT": expected_mount + output.removeprefix("/workspace"),
         },
     )

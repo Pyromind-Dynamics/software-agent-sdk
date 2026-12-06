@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
+from pyromind_common.platform.credentials import materialize_runtime_environment
 from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
 from pyromind_runtime.application import conversation_runtime
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
@@ -75,6 +76,190 @@ async def sdk_project_runtime(preparation_setup, ready_request, tmp_path):
 def correlation(environment, kind="workflow_run"):
     return TaskCorrelation.model_validate_json(
         json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
+    )
+
+
+async def test_supplied_worb_key_is_bound_only_for_approved_train_submission(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, active_project = sdk_project_runtime
+    secret = "A" * 40
+    context = replace(context, x_cluster=active_project.cluster, authorization="owner")
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "plan": {
+                "stages": [{"id": "train", "kind": "train", "name": "Train"}],
+                "tasks": [
+                    {"id": "sft", "stage_id": "train", "kind": "sft", "name": "SFT"}
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="message.completed",
+            payload={
+                "message_id": "user-worb",
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": f"WANDB_API_KEY，直接填写{secret}即可"}
+                ],
+            },
+        )
+    )
+    during_preparation = await runtime.platform_sdk_context(scope, context)
+    assert "WANDB_API_KEY" not in during_preparation
+    assert secret not in json.dumps(during_preparation)
+    (train_execution,) = json.loads(during_preparation["PYROMIND_PROJECT_EXECUTIONS"])
+    assert train_execution["wandb_configured"] is True
+    assert train_execution["is_current_turn"] is False
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="status.changed",
+            task_id=runtime._continuation_id(project, "sft", 1),
+            run_id="approved-training",
+            payload={"status": "running"},
+        )
+    )
+    environment = await runtime.platform_sdk_context(scope, context)
+    assert environment["WANDB_API_KEY"] == secret
+    graph = {
+        "nodes": [
+            {
+                "data": {
+                    "nodeType": "PyroMindWandbConfigBuilderNode",
+                    "config": {"wandb_api_key": "WANDB_API_KEY"},
+                }
+            }
+        ]
+    }
+    config = graph["nodes"][0]["data"]["config"]
+    with pytest.raises(ValueError, match="no valid WORB API key"):
+        materialize_runtime_environment(graph, {})
+    submitted = materialize_runtime_environment(graph, environment)
+    assert submitted["nodes"][0]["data"]["config"]["wandb_api_key"] == secret
+    assert config["wandb_api_key"] == "WANDB_API_KEY"
+
+
+@pytest.mark.parametrize("blockers", [(), ("dataset_unavailable",)])
+async def test_checkpoint_train_can_verify_an_upstream_block_in_its_own_turn(
+    sdk_project_runtime, monkeypatch, blockers
+):
+    runtime, _, active_project = sdk_project_runtime
+    task = {"id": "sft", "stage_id": "train", "kind": "sft", "name": "SFT"}
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "plan": {
+                "stages": [{"id": "train", "kind": "train", "name": "Train"}],
+                "tasks": [task],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_uses_checkpoint_eval", lambda _: True)
+    monkeypatch.setattr(
+        conversation_runtime, "checkpoint_eval_tasks", lambda *_: {"eval": "sft"}
+    )
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    active = runtime._active[scope]
+    command = runtime._continuation_id(project, "sft", 1)
+    runtime._queue_task(store, scope, command, "project_continue", "Train")
+    (run,) = plan_executions(project, [{**task, "business_status": "blocked"}])
+    runtime._record_execution(store, run.model_copy(update={"blockers": blockers}))
+
+    await runtime._dispatch_queued_tasks(active, store)
+
+    notifications = active.adapter.external_task_notifications
+    if blockers:
+        assert not notifications
+    else:
+        ((_, notification, _),) = notifications
+        assert notification.correlation.execution == ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id="sft",
+            attempt=1,
+        )
+    assert not store.load_snapshot().experiment_queue
+
+
+async def test_chat_resume_scopes_sdk_submission_to_dataset_prepared_in_turn(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, active_project = sdk_project_runtime
+    dataset = {
+        "id": "label",
+        "stage_id": "dataset",
+        "kind": "clean_label",
+        "name": "Label",
+    }
+    project = ProjectView.model_validate(
+        {
+            **active_project.model_dump(),
+            "plan": {
+                "stages": [{"id": "dataset", "kind": "dataset", "name": "Dataset"}],
+                "tasks": [dataset, {**dataset, "id": "other", "name": "Other"}],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    turns = [
+        {**task, "attempt": 1, "business_status": "in_progress"}
+        for task in (dataset, {**dataset, "id": "other"})
+    ]
+    resumed, stale = plan_executions(project, turns)
+    assert resumed.state == stale.state == "preparing"
+    runtime._record_execution(store, stale)
+    task_id = "requirement:chat:request"
+    runtime._queue_task(
+        store,
+        scope,
+        task_id,
+        "requirement",
+        "Resume Dataset",
+        origin_turn_id="user-turn",
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="status.changed",
+            run_id="resume-turn",
+            task_id=task_id,
+            payload={"status": "running"},
+        )
+    )
+    runtime._record_execution(store, resumed)
+    environment = await runtime.platform_sdk_context(scope, context)
+    rows = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    selected = [row for row in rows if row["is_current_turn"]]
+    assert [row["task_id"] for row in selected] == ["label"]
+    address = TaskCorrelation.model_validate_json(
+        selected[0]["out_ids"]["data_preparation"]
+    )
+    assert address.execution == ProjectTaskReference(
+        project_id=project.project_id,
+        task_id="label",
+        attempt=1,
+        plan_sequence=project.plan_sequence,
+    )
+    assert address.origin_run_id == "resume-turn"
+    assert store.verify_task_correlation(address)
+
+    runtime._record_execution(store, resumed.with_platform_binding("124", ("124",)))
+    environment = await runtime.platform_sdk_context(scope, context)
+    assert not any(
+        row["is_current_turn"]
+        for row in json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
     )
 
 
@@ -495,6 +680,7 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
                         "id": "train",
                         "stage_id": "train",
                         "business_status": "in_progress",
+                        "evidence_paths": ["/workspace/train/preflight.json"],
                     }
                 ]
             }
@@ -543,6 +729,7 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
         await asyncio.sleep(0.01)
     else:
         pytest.fail("model discovery failure was not surfaced")
+    assert delayed.report_state == "not_started"
     (terminal,) = store.load_snapshot().external_tasks
     await runtime._resume_archived_project_task(store, active.context, terminal)
     registered = runtime._plan_attempt(store.load_snapshot(), project, "train")
@@ -558,8 +745,82 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
     ]
 
 
+async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
+    sdk_project_runtime, version_runtime, monkeypatch
+):
+    runtime, context, original = sdk_project_runtime
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "stages": [
+                    {"id": "train", "kind": "train", "name": "Train"},
+                    {"id": "eval", "kind": "eval", "name": "Eval"},
+                ],
+                "tasks": [
+                    {"id": "train", "stage_id": "train", "name": "SFT"},
+                    {
+                        "id": "evaluate",
+                        "stage_id": "eval",
+                        "name": "Evaluate checkpoints",
+                        "outputs": [{"name": "scores", "kind": "report"}],
+                    },
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "name": "Compare",
+                        "inputs": [
+                            {
+                                "name": "scores",
+                                "task_id": "evaluate",
+                                "output_name": "scores",
+                            }
+                        ],
+                        "outputs": [{"name": "comparison", "kind": "report"}],
+                    },
+                ],
+            },
+        }
+    )
+    store = runtime._store(project.conversation_id)
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(
+        conversation_runtime, "checkpoint_eval_tasks", lambda *_: {"evaluate": "train"}
+    )
+    runtime.versions = version_runtime[0].versions
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    assert train is not None and runtime.versions is not None
+    watch = {
+        "project": project.project_id,
+        "training_run": train.run_id,
+        "training_node": "train",
+        "config": {"node_id": "eval", "managed": True},
+    }
+    ledger = Mock()
+    ledger.watches.return_value = [watch]
+    runtime.checkpoint_evaluations = ledger
+    version_ids = []
+    for attempt, step in [(1, 9), (2, 18), (2, 18)]:
+        path = f"/evaluations/comparison-{attempt}.json"
+        body = {"attempt_ids": [f"eval-{attempt}"], "selected_step": step}
+        source = runtime.versions.snapshots.path(path, context)
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(json.dumps(body))
+        ledger.summary.return_value = {**body, "path": path}
+
+        await runtime._register_checkpoint_comparisons(store, context)
+
+        comparison = runtime._plan_attempt(store.load_snapshot(), project, "compare")
+        assert comparison is not None and comparison.report_state == "ready"
+        assert comparison.delivery_outputs["comparison"] == f"/workspace{path}"
+        version_ids.append(comparison.registered_report_ids[0])
+    assert version_ids[0] != version_ids[1] == version_ids[2]
+
+
+@pytest.mark.parametrize("explicit_execution", [True, False])
 async def test_verified_preparation_baseline_is_imported_without_blocking_train(
-    sdk_project_runtime, monkeypatch
+    sdk_project_runtime, monkeypatch, explicit_execution
 ):
     runtime, context, active_project = sdk_project_runtime
     project = ProjectView.model_validate(
@@ -571,6 +832,7 @@ async def test_verified_preparation_baseline_is_imported_without_blocking_train(
                 "cluster": active_project.cluster,
                 "output_dir": "/agent-runs/conversation/baseline/preparation-run",
                 "status": "completed",
+                "purpose": "training_plan" if not explicit_execution else None,
                 "predictions_sha256": "a" * 64,
                 "request": {
                     "source_path": "/source.jsonl",
@@ -587,7 +849,7 @@ async def test_verified_preparation_baseline_is_imported_without_blocking_train(
                     {"id": "data", "kind": "dataset", "name": "Dataset"},
                     {"id": "train", "kind": "train", "name": "Train"},
                 ],
-                "stage_executions": {"init": ["1578"]},
+                "stage_executions": {"init": ["1578"]} if explicit_execution else {},
                 "tasks": [
                     {
                         "id": "baseline_bench",

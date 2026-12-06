@@ -7,13 +7,113 @@ from runpy import run_path
 import pytest
 from PIL import Image
 
-from pyromind_common.platform.preparation import _verify_local_train_splits
+from pyromind_common.platform.preparation import (
+    _local_dataset_failure,
+    _verify_local_train_splits,
+)
 
 
 VERIFIER = (
     Path(__file__).resolve().parents[2]
     / ".agents/skills/data-processing/scripts/preparation/verify_training_splits.py"
 )
+
+
+def test_moved_sample_reports_missing_relative_image_in_input_manifest(tmp_path):
+    original = tmp_path / "original"
+    original.mkdir()
+    image = original / "sample.png"
+    Image.new("RGB", (2, 2), "red").save(image)
+    source = tmp_path / "sample.jsonl"
+    source.write_text(json.dumps({"id": "one", "images": [image.name]}) + "\n")
+    output = tmp_path / "output"
+    output.mkdir()
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFIER),
+            "--source-batch",
+            str(source),
+            "--output-dir",
+            str(output),
+            "--train-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert str(tmp_path / image.name) in result.stderr
+    error = _local_dataset_failure(result, output, {}, "verification")
+    assert "resolve relative image paths against the original dataset directory" in str(
+        error
+    )
+    assert not (output / "verification.json").exists()
+
+
+@pytest.mark.parametrize("field", ["image", "image_url"])
+def test_message_train_reader_failure_preserves_the_required_image_field(
+    tmp_path, field
+):
+    result = subprocess.CompletedProcess(
+        ["verify_training_splits"],
+        1,
+        "",
+        f"ValueError: The Message Train reader requires an {field} field "
+        "on each image block.",
+    )
+    error = _local_dataset_failure(result, tmp_path, {}, "verification")
+    assert f"requires an {field} field on each image block" in str(error)
+
+
+def test_verifier_identifies_multimodal_message_sources_by_inline_media(tmp_path):
+    source = tmp_path / "source.jsonl"
+    output = tmp_path / "output"
+    output.mkdir()
+    records = []
+    for color in ("red", "blue"):
+        image = tmp_path / f"{color}.png"
+        Image.new("RGB", (2, 2), color).save(image)
+        records.append(
+            {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "image", "image": str(image)},
+                            {"type": "text", "text": "Inspect"},
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Defect"}],
+                    },
+                ]
+            }
+        )
+    data = "".join(json.dumps(row) + "\n" for row in records)
+    source.write_text(data)
+    (output / "train_messages.jsonl").write_text(data)
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFIER),
+            "--source-batch",
+            str(source),
+            "--output-dir",
+            str(output),
+            "--mount-root",
+            str(tmp_path),
+            "--train-fields",
+            '{"messages_field":"messages"}',
+            "--train-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert (output / "verification.json").is_file()
 
 
 @pytest.mark.parametrize(
@@ -25,6 +125,11 @@ VERIFIER = (
         ("fixed_filtered", None),
         ("fixed_overlap", "Fixed validation overlaps with this batch"),
         ("empty", "Empty training split"),
+        ("wrong_filename", "Missing required Storage file:"),
+        (
+            "mixed_unused_column",
+            "Incompatible Train reader types in messages.[].content",
+        ),
         ("duplicate", "Sample duplicated"),
         ("split_overlap", "Sample duplicated"),
         ("other_source", "does not identify one source"),
@@ -55,10 +160,16 @@ def test_flat_vision_verifier_keeps_storage_and_lineage_checks(
         media = tmp_path / "outside.png"
         Image.new("RGB", (2, 2), "blue").save(media)
     row = {"media": [str(media)], "prompt": "Inspect", "answer": "Defect"}
+    if problem == "mixed_unused_column":
+        row["messages"] = [
+            {"role": "system", "content": "Inspect"},
+            {"role": "user", "content": [{"type": "image", "image": str(media)}]},
+        ]
     rows = [] if problem == "empty" else [row, row] if problem == "duplicate" else [row]
-    (output / "train_messages.jsonl").write_text(
-        "".join(json.dumps(row) + "\n" for row in rows)
+    training_file = (
+        "train.jsonl" if problem == "wrong_filename" else "train_messages.jsonl"
     )
+    (output / training_file).write_text("".join(json.dumps(row) + "\n" for row in rows))
     validation = (
         {**row, "media": [str(source / "unconsumed.png")]}
         if problem == "fixed_filtered"
@@ -102,6 +213,8 @@ def test_flat_vision_verifier_keeps_storage_and_lineage_checks(
     if error:
         assert result.returncode != 0
         assert error in result.stderr
+        if problem == "wrong_filename":
+            assert str(output / "train_messages.jsonl") in result.stderr
         assert not (output / "verification.json").exists()
         return
     assert result.returncode == 0, result.stderr
@@ -123,14 +236,79 @@ def test_message_reader_uses_its_configured_column_and_still_requires_messages(
     tmp_path,
 ):
     read = run_path(str(VERIFIER))["read_training_row"]
-    row = {
-        "dialogue": [
-            {"role": "user", "content": "Inspect"},
-            {"role": "assistant", "content": "Defect"},
-        ]
-    }
+    dialogue: list[dict[str, object]] = [
+        {"role": "user", "content": "Inspect"},
+        {"role": "assistant", "content": "Defect"},
+    ]
+    row: dict[str, object] = {"dialogue": dialogue}
     assert read(
         row, tmp_path, None, lambda path: path.name, {"messages_field": "dialogue"}
     )
     with pytest.raises(ValueError, match="Missing messages"):
         read(row, tmp_path, None, lambda path: path.name, {})
+
+    picture = tmp_path / "pcb.png"
+    Image.new("RGB", (2, 2)).save(picture)
+    row["images"] = [str(picture)]
+    dialogue[0]["content"] = "<image>Inspect"
+    with pytest.raises(ValueError, match="requires inline image blocks"):
+        read(
+            row,
+            tmp_path,
+            tmp_path,
+            lambda path: path.name,
+            {"messages_field": "dialogue"},
+        )
+    dialogue[0]["content"] = [
+        {"type": "image", "value": str(picture)},
+        {"type": "text", "value": "Inspect"},
+    ]
+    with pytest.raises(ValueError, match="requires an image field"):
+        read(
+            row,
+            tmp_path,
+            tmp_path,
+            lambda path: path.name,
+            {"messages_field": "dialogue"},
+        )
+    dialogue[0]["content"] = [
+        {"type": "image", "image": str(picture)},
+        {"type": "text", "value": "Inspect"},
+    ]
+    assert read(
+        row, tmp_path, tmp_path, lambda path: path.name, {"messages_field": "dialogue"}
+    )
+
+
+def test_train_only_verifies_existing_export_without_a_validation_split(tmp_path):
+    source = tmp_path / "source.jsonl"
+    source.write_text('{"user_prompt":"Inspect"}\n')
+    output = tmp_path / "output"
+    output.mkdir()
+    rows = output / "train_messages.jsonl"
+    rows.write_text(
+        '{"messages":[{"role":"user","content":"Inspect"},'
+        '{"role":"assistant","content":"Defect"}]}\n'
+    )
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(VERIFIER),
+            "--source-batch",
+            str(source),
+            "--output-dir",
+            str(output),
+            "--mount-root",
+            str(tmp_path),
+            "--read-only",
+            "--train-only",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    receipt = json.loads(result.stdout)
+    assert receipt["train_rows"] == 1
+    assert receipt["val_rows"] == 0
+    assert receipt["val_sha256"] is None
+    assert list(output.iterdir()) == [rows]

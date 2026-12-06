@@ -23,7 +23,6 @@ export function modelStreamWithIdleTimeout(
   open: (options: SimpleStreamOptions) => AssistantMessageEventStream,
   timeoutMs = modelIdleTimeoutMs(),
 ): AssistantMessageEventStream {
-  if (timeoutMs === 0) return open(options ?? {});
   const output = createAssistantMessageEventStream();
   const controller = new AbortController();
   const signal = options?.signal
@@ -37,26 +36,27 @@ export function modelStreamWithIdleTimeout(
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
     };
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
+    const timer = timeoutMs === 0 ? undefined
+      : setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     try {
       for await (const event of open({ ...options, signal })) {
         if ("partial" in event) partial = event.partial;
         if ((event.type === "text_delta" || event.type === "thinking_delta" || event.type === "toolcall_delta") && event.delta) {
-          timer.refresh();
+          timer?.refresh();
         }
         if (timedOut && !options?.signal?.aborted) {
           throw new Error(`Model stream idle timeout: no generation progress for ${timeoutMs}ms`);
         }
-        output.push(event);
+        output.push(event.type === "error" ? { ...event, error: normalizeStreamError(event.error) } : event);
       }
     } catch (error) {
       const aborted = options?.signal?.aborted === true;
       output.push({
         type: "error", reason: aborted ? "aborted" : "error",
-        error: { ...partial, stopReason: aborted ? "aborted" : "error",
+        error: normalizeStreamError({ ...partial, stopReason: aborted ? "aborted" : "error",
           errorMessage: timedOut && !aborted
             ? `Model stream idle timeout: no generation progress for ${timeoutMs}ms`
-            : error instanceof Error ? error.message : String(error) },
+            : error instanceof Error ? error.message : String(error) }),
       });
     } finally {
       clearTimeout(timer);
@@ -64,4 +64,12 @@ export function modelStreamWithIdleTimeout(
     }
   })();
   return output;
+}
+
+function normalizeStreamError(message: AssistantMessage): AssistantMessage {
+  if (message.stopReason === "error" &&
+      /^Upstream (?:response stream was interrupted|HTTP\/2 stream failed)\.?$/i.test(message.errorMessage?.trim() ?? "")) {
+    return { ...message, errorMessage: `Connection lost: ${message.errorMessage}` };
+  }
+  return message;
 }

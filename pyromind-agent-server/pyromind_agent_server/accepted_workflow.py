@@ -30,7 +30,7 @@ async def read_accepted_workflow(task_id: str, context: RequestContext) -> JsonO
     base = platform_portal_url(
         "https://api-portal.pyromind.ai/std2/studio_api/", headers
     )
-    async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
         result = await bounded_json(
             client,
             "GET",

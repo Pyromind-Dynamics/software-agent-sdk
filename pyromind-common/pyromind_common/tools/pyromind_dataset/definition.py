@@ -506,6 +506,9 @@ def request_storage_url(
     payload = _decode_json_response(response, "Pyromind storage get_url API")
     if isinstance(payload, str):
         raise ValueError(payload)
+    session = payload.get("data")
+    if isinstance(session, dict) and session.get("isLoggedIn") is False:
+        raise StorageReadError("authentication", status_code=401)
     data = _extract_api_data("get_url", payload)
     if isinstance(data, str):
         raise ValueError(data)

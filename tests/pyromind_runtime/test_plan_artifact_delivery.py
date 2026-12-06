@@ -1561,6 +1561,127 @@ def test_merged_dataset_summary_uses_only_the_declared_train_and_validation_file
         )
 
 
+def test_checkpoint_comparison_populates_evaluation_status_and_selected_metrics(
+    tmp_path,
+):
+    context = RequestContext(user_id="42")
+    versions = Versions(
+        SQLiteVersionStore(tmp_path / "versions.db"),
+        FileArtifactSnapshots(tmp_path / "storage"),
+    )
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "session",
+            "plan_sequence": 3,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [{"id": "eval", "kind": "eval", "name": "Evaluation"}],
+                "tasks": [
+                    {
+                        "id": "checkpoint",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "name": "Checkpoint evaluation",
+                        "outputs": [{"name": "run", "kind": "report"}],
+                    },
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "name": "Comparison",
+                        "outputs": [{"name": "comparison", "kind": "report"}],
+                    },
+                ],
+            },
+        }
+    )
+    checkpoint, compare = plan_executions(
+        project,
+        [
+            {
+                "id": task.id,
+                "stage_id": "eval",
+                "attempt": 1,
+                "business_status": "completed",
+            }
+            for task in project.plan.tasks
+        ],
+    )
+    checkpoint = checkpoint.model_copy(
+        update={
+            "report_state": "ready",
+            "report_uri": "/workspace/evaluations/reports/comparison.json",
+            "metrics": {"checkpoint_comparison": {"selected_step": 9}},
+        }
+    )
+    comparison = {
+        "selected_step": 9,
+        "reports": [
+            {"step": 18, "status": "completed", "metrics": {"accuracy": 0.93}},
+            {
+                "step": 9,
+                "status": "completed",
+                "metrics": {
+                    "accuracy": 0.27,
+                    "macro_f1": 0.284,
+                    "class_recalls": {"fail": 0.0},
+                    "global_bbox_f1": 0.016,
+                    "json_parse_rate": 0.8,
+                },
+            },
+        ],
+    }
+    version_project = versions.project("session", context)
+    assert version_project is not None
+    artifact = versions.save(
+        version_project,
+        "comparison",
+        SaveVersion(
+            kind="report",
+            logical_key="comparison",
+            source=SnapshotSource(
+                text=json.dumps(comparison), filename="comparison.json"
+            ),
+            summary={"plan_execution": [compare.plan_sequence, compare.run_id]},
+        ),
+        context,
+    )
+    snapshot = ConversationSnapshot.model_validate(
+        {
+            "conversation_id": "session",
+            "capabilities": {},
+            "project": project,
+            "experiment_executions": (checkpoint, with_plan_report(compare, artifact)),
+        }
+    )
+    node = project_observations(snapshot, project.project_id).nodes[0]
+    assert node.business_status == "succeeded"
+    assert node.delivery_status is None
+    assert node.report_version_ids == (artifact.id,)
+    details = observation_report_details(
+        snapshot, project.project_id, "eval", None, versions, context
+    )
+    assert details.report_version_ids == (artifact.id,)
+    assert {metric.label: metric.value for metric in details.metrics} == {
+        "result_accuracy": 0.27,
+        "macro_f1": 0.284,
+        "fail_recall": 0.0,
+        "box_f1": 0.016,
+        "json_valid_rate": 0.8,
+    }
+    in_progress = checkpoint.model_copy(
+        update={"state": "running", "report_state": "not_started"}
+    )
+    active = snapshot.model_copy(
+        update={"experiment_executions": (in_progress, compare)}
+    )
+    assert (
+        project_observations(active, project.project_id).nodes[0].business_status
+        == "running"
+    )
+
+
 @pytest.mark.parametrize("report_name", [None, "final_report"])
 def test_evaluation_comparison_preserves_measured_metric_deltas(report_name):
     body = {

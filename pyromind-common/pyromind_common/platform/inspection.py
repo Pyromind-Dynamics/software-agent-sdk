@@ -28,6 +28,7 @@ _STATUS_GROUPS: dict[WorkflowExecutionState, tuple[str, ...]] = {
     "failed": ("failed", "failure", "error", "exception", "timeout", "timed out"),
     "running": ("running", "processing", "in progress", "started", "executing"),
     "pending": (
+        "new",
         "pending",
         "queued",
         "waiting",

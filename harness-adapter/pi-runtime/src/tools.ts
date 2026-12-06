@@ -349,7 +349,11 @@ function createSandboxLaneTools(
     exposeSessionEnvironment: false,
     spawnHook: ({ command }) => {
       if (writesProjectPlan(command)) {
-        throw new Error(`Use the conversation read/write/edit tools with relative path ${PROJECT_PLAN_PATH}.`);
+        throw new Error(
+          `Command was blocked before execution. Use the conversation read/write/edit tools with relative path ${PROJECT_PLAN_PATH}. ` +
+          "If this was a platform submission, check for an existing receipt, then submit in a terminal command that does not write the plan. " +
+          "Record the returned task ID with the edit/write tool after the submission.",
+        );
       }
       return {
         command,
@@ -365,6 +369,12 @@ function createSandboxLaneTools(
     "For external inputs, search only the dataset or project directory specified for this task. " +
     "If a file or credential is missing, ask for its approved source instead of broadening the search. " +
     "Use documented secret references or configured credentials without printing their values.";
+  if (options.platformSdkEnvironment) {
+    terminal.description +=
+      " When checking a model processor or multimodal token lengths, use the separate " +
+      "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
+      "PYROMIND_SDK_PYTHON is for platform operations and data pipelines.";
+  }
   return [
     bindPathTool(
       read,
@@ -407,7 +417,20 @@ function writesProjectPlan(command: string): boolean {
     String.raw`(?:^|[;&|\n])\s*sed\s+(?:-[^\s]*i[^\s]*|--in-place(?:=[^\s]+)?)\s[^\n;&|]*${planPath}(?![\w.-])`,
   );
   return destination.test(command) || directWrite.test(command)
-    || redirect.test(command) || inPlace.test(command);
+    || redirect.test(command) || inPlace.test(command) || writesProjectPlanFromPython(command);
+}
+
+function writesProjectPlanFromPython(command: string): boolean {
+  const pathLiteral = String.raw`["'](?:[^"'\n]*/)?workflowPLAN\.json["']`;
+  const writeCall = String.raw`\.(?:write_text|write_bytes)\s*\(`;
+  if (new RegExp(String.raw`${pathLiteral}\s*\)\s*${writeCall}`).test(command)) {
+    return true;
+  }
+  const bindings = new RegExp(String.raw`\b([a-zA-Z_]\w*)\s*=\s*[^\n;]*?${pathLiteral}`, "g");
+  for (const [, name] of command.matchAll(bindings)) {
+    if (new RegExp(String.raw`\b${name}\s*${writeCall}`).test(command)) return true;
+  }
+  return false;
 }
 
 function bindPathTool(
