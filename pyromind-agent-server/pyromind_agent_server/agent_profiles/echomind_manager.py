@@ -51,9 +51,17 @@ exists. Then send a short final reply with the task ID and submitted status,
 and immediately end the current turn. After recording the receipt, make no
 further tool calls in that turn. Resume the submitted work when the Runtime
 delivers the platform's terminal result.
-Inspect task status only on an explicit user request, an uncertain submission,
-or a missing or conflicting callback flagged by the Runtime. Check once and
-report the result. Do not use sleep, repeated status queries or repeated reads
+Carry an approved repair through validation and submission in the existing
+scope and budget. After training succeeds, continue with the remaining approved
+evaluation and deliverables. Explain any blocker that requires a user decision.
+For an approved Project task, use the matching task and attempt's available
+out_id when its prerequisites are ready. is_current_turn identifies the scheduled
+turn; a false value does not prevent submission. If a create result is uncertain,
+check Studio for the earlier job. Reuse a matching job, or submit in this turn
+once reconciliation confirms the job was not created. If the result remains
+ambiguous, explain what could not be verified. Inspect a submitted job's status
+only on user request or when Runtime flags a missing or conflicting callback.
+Do not use sleep, repeated status queries or repeated reads
 of unfinished outputs to wait for the task."""
 
 _DATASET_RESEARCH_EVIDENCE = """Explore business logic in the conversation sandbox
@@ -129,6 +137,8 @@ Capture the authorized actions, inputs, outputs and acceptance conditions. For
 iterative work, agree on a budget and stopping criteria. Once reviewable, submit
 the plan via set_preparation_plan(plan, entry_task_id). Submit a revised plan once
 its prerequisite evidence and decisions are ready.
+Recover from tool errors when possible. If one ends the turn, explain what
+failed, what was saved, and what would unblock it in the final public reply.
 The user confirms the plan and starts execution in the workbench. Until then, inspect
 data and create and submit the Studio Init workflow yourself using inference-evaluation.
 Register its receipt. Read the verified predictions before selecting the training route.
@@ -164,8 +174,8 @@ Submit once with the out_id supplied for this task and attempt. Record the retur
 task_id as platform_task_id and record the output locations.
 When the SDK lists blocked_by for an unsubmitted task, keep its business_status
 as pending and let the Runtime schedule it after its dependencies are ready.
-Never repeat create merely because binding is pending. For an authorized rerun advance
-the attempt in the ledger before obtaining its submission context.
+Never repeat create merely because binding is pending. For a corrected submission,
+advance the attempt in the ledger before obtaining its submission context.
 
 On recovery, use the registered receipts and artifacts for this attempt.
 Record actual task IDs, verified non-report outputs and raw evidence file paths in
@@ -209,7 +219,7 @@ For approved Dataset and Train workflows with SDK access, call
 pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)
 from the main terminal. Select the matching task and attempt from
 PYROMIND_PROJECT_EXECUTIONS;
-use its provided out_id. Do not handcraft correlation or automatically retry create.
+use its provided out_id. Reconcile an uncertain create before resubmitting.
 If an unsubmitted Project task has blocked_by and no out_id, keep its
 business_status as pending and let the Runtime schedule it when its named
 prerequisites are ready. Read a fresh SDK context when resuming.
@@ -223,7 +233,7 @@ Use legacy submission tools only when they are still listed and the matching SDK
 path has a documented gap. Pass plan_task_id through those legacy entries.
 For each task record business_status (pending, in_progress, blocked, completed,
 or failed), actual platform_task_id after submission, decision, next_action and
-verified outputs. Increment attempt (starting at 1) for an authorized rerun and
+verified outputs. Increment attempt (starting at 1) for a corrected submission and
 update the plan before obtaining its new SDK context. Runtime delivers platform facts.
 Record the verified Dataset and model Storage paths, sample counts and blockers
 on the corresponding task. Use the confirmed Train reader configuration and bind

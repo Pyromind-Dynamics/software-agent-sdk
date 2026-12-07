@@ -502,10 +502,10 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 current.revision,
             )
             plan["reward_approval_id"] = reward.approval_id
-            with pytest.raises(ValueError, match="Score the saved predictions"):
+            with pytest.raises(ValueError, match="user-approved Reward bundle"):
                 await call(
                     "set_preparation_plan",
-                    plan,
+                    {**plan, "reward_approval_id": "stale-approval"},
                     replace(ctx, preparation_revision=current.revision),
                 )
             # A short-lived score can fail before the first monitor observation.

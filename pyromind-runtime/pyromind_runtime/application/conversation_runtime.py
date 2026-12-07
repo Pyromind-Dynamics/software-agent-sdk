@@ -98,6 +98,7 @@ from pyromind_runtime.application.plan_execution import (
     INVALID_PLAN_STATUS,
     PLAN_PATH,
     UNSUBMITTED_TURN_PAUSED,
+    UNSUBMITTED_TURN_PAUSED_REASON,
     accepts_pending_retry,
     completed_callback_task,
     completed_plan_write,
@@ -1228,13 +1229,10 @@ class ConversationRuntime:
         updated = current.model_copy(
             update={
                 "case_review": receipt,
-                "reward_review": None,
-                "approved_reward": None,
-                "reward_approval_id": None,
                 "phase": "collecting",
                 "plan": None,
                 "entry_task": None,
-                "baseline": baseline.model_copy(update={"scoring": None}),
+                "reward_review": None,
             }
         )
         if request:
@@ -1279,7 +1277,7 @@ class ConversationRuntime:
         case_card: UserInputRequest,
         updated: PreparationState,
     ) -> PreparedUserInput:
-        assert self.versions and self._preparations
+        assert self.versions and self._preparations and updated.baseline
         for text in (*files.values(), request.requirements):
             for credential in (context.cookie, context.authorization):
                 if credential and credential in text:
@@ -1334,6 +1332,9 @@ class ConversationRuntime:
                 "training_method": "rubric_rl",
                 "reward_review": RewardReview(request_id=request_id, bundle=bundle),
                 "review_pending": True,
+                "approved_reward": None,
+                "reward_approval_id": None,
+                "baseline": updated.baseline.model_copy(update={"scoring": None}),
             }
         )
         await self._plan_io(
@@ -1410,7 +1411,8 @@ class ConversationRuntime:
             raise PermissionError("Reward bundle belongs to another cluster")
         if self.versions is None:
             raise ValueError("Reward version storage is unavailable")
-        self.versions.snapshots.verify(bundle.snapshot, context)
+        # Approval verified this immutable snapshot. Register the saved receipt;
+        # Train and Eval verify the files when they use the version.
         version_project = self.versions.project(project.conversation_id, context)
         assert version_project is not None
         key = f"prepared:{project.project_id}:{bundle.manifest_digest}"
@@ -1927,8 +1929,15 @@ class ConversationRuntime:
             current = await self._plan_io(self._preparations.store.get, owner)
             if current.revision != revision:
                 raise ValueError("Preparation changed; review the latest inputs")
-            current = await self._import_init_receipt(owner, current, context)
-            revision = current.revision
+            # An already verified baseline is sufficient for planning. Import on
+            # demand for a new baseline, independently of optional scoring jobs.
+            if (
+                not current.baseline
+                or current.baseline.run_id != plan.baseline_run_id
+                or current.baseline.status != "completed"
+            ):
+                current = await self._import_init_receipt(owner, current, context)
+                revision = current.revision
         try:
             updated = await self._plan_io(
                 self._preparations.set_plan, owner, plan, policy, revision
@@ -2081,9 +2090,7 @@ class ConversationRuntime:
                     + json.dumps(data, ensure_ascii=False),
                     origin_turn_id=latest_origin(snapshot),
                 )
-            await self._ensure_active(conversation_id, context)
-            self._notify_preparation(conversation_id, "project.changed")
-            return store.complete_command(
+            receipt = store.complete_command(
                 receipt.model_copy(
                     update={
                         "status": "completed",
@@ -2091,6 +2098,9 @@ class ConversationRuntime:
                     }
                 )
             )
+            self._notify_preparation(conversation_id, "project.changed")
+            await self._ensure_active(conversation_id, context)
+            return receipt
 
     async def enqueue_chat_requirement(
         self,
@@ -4417,32 +4427,25 @@ class ConversationRuntime:
                                     retry=retry_delivery_stage is not None
                                     and run.stage_id == retry_delivery_stage,
                                 )
-                    if (
-                        run.state == "queued"
-                        and previous is not None
-                        and previous.state == "needs_input"
-                        and previous.waiting_reason not in (None, INVALID_PLAN_STATUS)
-                        and not previous.blockers
-                        and snapshot.status in {"idle", "finished"}
-                        and snapshot.active_run_id is None
-                    ):
-                        # A cleared ledger blocker can resume the current attempt
-                        # through the ordinary Continue action.
-                        resumed = pause_unsubmitted_plan_execution(
-                            previous.model_copy(update={"state": "preparing"}),
-                            snapshot,
-                        )
-                        if resumed.state == "needs_input":
-                            run = resumed
                     returned_to_pending = (
                         run.state == "queued"
-                        and bool(text)
                         and previous is not None
-                        and previous.state == "preparing"
-                        and not previous.platform_task_id
-                        and not previous.platform_task_ids
-                        and rows_by_task[run.task_id].get("business_status")
-                        == "pending"
+                        and not (
+                            previous.platform_task_id or previous.platform_task_ids
+                        )
+                        and not (run.platform_task_id or run.platform_task_ids)
+                        and (
+                            (
+                                previous.state in {"preparing", "needs_input"}
+                                and bool(text)
+                                and rows_by_task[run.task_id].get("business_status")
+                                == "pending"
+                            )
+                            or (
+                                previous.state == "preparing"
+                                and (run.plan_attempt or 1) > 1
+                            )
+                        )
                     )
                     if (
                         run.state != "queued"
@@ -5671,11 +5674,7 @@ class ConversationRuntime:
             "error_summary": error_summary,
             "artifact_ids": await asyncio.to_thread(references),
         }
-        if (
-            status in {"failed", "stopped", "terminated"}
-            and task.correlation
-            and task.correlation.execution
-        ):
+        if status in {"failed", "stopped", "terminated"} and not blocks_origin_turn:
             facts["retry_instruction"] = (
                 "The scheduler can dispatch a pending next attempt of this failed "
                 "task. Use write/edit on public_data/workflowPLAN.json, increment "
@@ -8607,8 +8606,9 @@ class ConversationRuntime:
         pending_blocker_recovery = any(
             run.role_id == "main"
             and run.state == "needs_input"
-            and run.waiting_reason not in (None, INVALID_PLAN_STATUS)
-            and not run.blockers
+            and run.waiting_reason
+            not in (None, INVALID_PLAN_STATUS, UNSUBMITTED_TURN_PAUSED_REASON)
+            and run.blockers in ((), (UNSUBMITTED_TURN_PAUSED,))
             and not (
                 run.platform_task_id or run.platform_task_ids or run.preparation_run_id
             )
@@ -9910,7 +9910,8 @@ class ConversationRuntime:
             "resume_pending": (terminal or deferred or blocked)
             and not retired
             and (auto_run or task.kind != "workflow_run"),
-            "resume_auto_run": auto_run and not retired,
+            "resume_auto_run": (auto_run if notify else task.resume_auto_run)
+            and not retired,
             "completion_result": {**task.completion_result, **completion_result}
             if completion_result is not None
             else task.completion_result,
@@ -9930,15 +9931,6 @@ class ConversationRuntime:
         persisted, updated_snapshot = store.append(event)
         if updated_snapshot.through_seq != before_seq:
             self._publish(persisted)
-        if (
-            updated_snapshot.through_seq != before_seq
-            and terminal
-            and task.kind == "workflow_run"
-            and not auto_run
-        ):
-            persisted_status = persisted.payload.get("status")
-            if isinstance(persisted_status, str):
-                self._emit_task_completion_notice(store, task_id, persisted_status)
         task = next(
             (
                 item
@@ -9947,6 +9939,12 @@ class ConversationRuntime:
             ),
             task,
         )
+        if updated_snapshot.through_seq != before_seq and terminal and not auto_run:
+            text = task.workflow_completion_text()
+            if text:
+                self._emit_task_completion_notice(
+                    store, updated_snapshot, task_id, text
+                )
         if self._external_tasks is not None:
             try:
                 self._external_tasks.update_status(
@@ -10145,12 +10143,9 @@ class ConversationRuntime:
         self, conversation_id: str, task_id: str
     ) -> ExternalTaskState | None:
         store = self._store(conversation_id)
+        snapshot = store.load_snapshot()
         task = next(
-            (
-                task
-                for task in store.load_snapshot().external_tasks
-                if task.task_id == task_id
-            ),
+            (task for task in snapshot.external_tasks if task.task_id == task_id),
             None,
         )
         if (
@@ -10162,7 +10157,7 @@ class ConversationRuntime:
                 and store.verify_task_correlation(task.correlation)
             )
         ):
-            requested = any(
+            requested = task_id in _recorded_project_platform_task_ids(snapshot) or any(
                 request.task_id == task_id and request.continue_after_completion
                 for request in store.load_workflow_execution_requests().values()
             )
@@ -10214,27 +10209,30 @@ class ConversationRuntime:
                 self.task_monitor.register(conversation_id, task)
 
     def _emit_task_completion_notice(
-        self, store: FileProductStore, task_id: str, status: str
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        task_id: str,
+        text: str,
     ) -> None:
-        label = {
-            "succeeded": "已完成",
-            "failed": "失败",
-            "terminated": "已终止",
-            "stopped": "已停止",
-        }[status]
         message_id = f"external-task:{task_id}:notice"
-        payload = {
+        reply_key = (
+            "project_reply" if snapshot.experiment_executions else "preparation_reply"
+        )
+        payload: JsonObject = {
             "message_id": message_id,
             "role": "assistant",
-            "content": [{"type": "text", "text": f"工作流任务 {task_id} {label}。"}],
+            "content": [{"type": "text", "text": text}],
         }
         for kind in ("message.started", "message.completed"):
             event, _ = store.append(
                 ProductEvent(
                     event_id=f"{message_id}:{kind}",
-                    conversation_id=store.load_snapshot().conversation_id,
+                    conversation_id=snapshot.conversation_id,
                     type=kind,
-                    payload=payload,
+                    payload={**payload, reply_key: text}
+                    if kind == "message.completed"
+                    else payload,
                 )
             )
             self._publish(event)
@@ -11961,14 +11959,18 @@ def _history_external_waiting(result: JsonObject) -> JsonObject | None:
     return None
 
 
-def _project_platform_task_ids(snapshot: ConversationSnapshot) -> set[str]:
+def _recorded_project_platform_task_ids(snapshot: ConversationSnapshot) -> set[str]:
     return {
         task_id
         for run in snapshot.experiment_executions or ()
         if run.role_id == "main" and run.plan_sequence is not None
         for task_id in (*run.platform_task_ids, run.platform_task_id)
         if task_id
-    } | {
+    }
+
+
+def _project_platform_task_ids(snapshot: ConversationSnapshot) -> set[str]:
+    return _recorded_project_platform_task_ids(snapshot) | {
         task.task_id
         for task in snapshot.external_tasks
         if task.correlation

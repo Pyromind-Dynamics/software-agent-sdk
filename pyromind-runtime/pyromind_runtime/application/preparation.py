@@ -133,24 +133,13 @@ def validate_baseline_route(
         if (
             not baseline
             or baseline.status != "completed"
-            or baseline_run_id != baseline.run_id
+            or (baseline_run_id is not None and baseline_run_id != baseline.run_id)
         ):
             raise PreparationBaselineRequired(
                 "Training requires this conversation's completed preparation baseline"
             )
         if not method:
             raise ValueError("Select a training method for the plan")
-        if method == "rubric_rl" and (
-            not current.approved_reward
-            or not baseline.scoring
-            or baseline.scoring.status != "completed"
-            or baseline.scoring.reward_manifest_sha256
-            != current.approved_reward.manifest_digest
-        ):
-            raise ValueError(
-                "Score the saved predictions with the approved Reward "
-                "before starting training"
-            )
 
 
 class Preparations:
@@ -274,6 +263,13 @@ class Preparations:
         )
         if request.reward_approval_id is not None and training_method != "rubric_rl":
             raise ValueError("reward_approval_id requires training_method rubric_rl")
+        approval_id = request.reward_approval_id
+        if (
+            training_method == "rubric_rl"
+            and approval_id is None
+            and current.approved_reward
+        ):
+            approval_id = current.approved_reward.approval_id
         updated = current.model_copy(
             update={
                 "plan": plan,
@@ -282,7 +278,7 @@ class Preparations:
                 "review_pending": False,
                 "training_method": training_method,
                 "route_evidence": request.route_evidence,
-                "reward_approval_id": request.reward_approval_id,
+                "reward_approval_id": approval_id,
             }
         )
         updated.reward_for_plan()

@@ -4,6 +4,7 @@
 
 Project 任务使用 `PYROMIND_PROJECT_EXECUTIONS`，按当前批准计划的 project、task、attempt
 精确匹配，不按阶段顺序或列表首项猜测。每次恢复执行时读取当前环境，不复用上轮关联值。
+`is_current_turn` 仅提示调度器本轮选中的任务。用户在对话中继续已批准的实验时，可以直接提交匹配且已就绪的 attempt。
 任务有 `blocked_by`、`waiting_for` 或缺少本次操作的 `out_ids` 时不提交，交回 Runtime
 调度；不得退回 `PYROMIND_TASK_CONTEXTS` 绕过。上游平台任务成功不等于下游已满足全部执行条件。
 
@@ -39,4 +40,4 @@ out_id = entry["out_ids"][operation_kind]
 提交调用输出真实 `task_id` 和状态后，直接向用户回报并结束当前轮次，等待 Runtime 终态回调；
 不再另调工具修改 `workflowPLAN.json`、查询状态或读取未完成产物。
 回调恢复后，再用已保存的任务 ID 核对结果、更新账本并交付报告。
-创建结果不确定时先核对已有任务，不因未登记、未绑定或未收到回执就重新提交。
+创建没有返回任务 ID 时，主动用 `client.studio.list()` 按提交名称和时间查找，再按实际工作流或输出目录核实归属。找到已创建的任务就沿用其 ID 继续；确认创建失败后修复重试。结果仍有歧义时说明核对结果。

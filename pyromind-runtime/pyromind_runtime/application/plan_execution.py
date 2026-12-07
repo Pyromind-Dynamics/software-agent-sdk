@@ -822,7 +822,7 @@ def plan_evidence_instruction(project: ProjectView) -> str:
     dataset_instruction = (
         "For a task marked requires_dataset_studio, run the same pipeline on a "
         "small sample with run_pipeline_locally before validating the formal DSL. "
-        'When its SDK row has is_current_turn=true and out_ids["data_preparation"], '
+        'When its SDK row has out_ids["data_preparation"], '
         "and there is no existing submission or prerequisite blocker, submit it "
         "during this turn with the successful sample and record the Studio ID. "
         "Local conversion alone is preliminary evidence. A downstream blocked_by "
@@ -1179,7 +1179,10 @@ def accepts_pending_retry(
         return False
     jobs = _platform_task_ids(previous)
     if not jobs:
-        return previous.state in {"failed", "cancelled"}
+        return previous.state in {"preparing", "failed", "cancelled"} or (
+            previous.state == "needs_input"
+            and UNSUBMITTED_TURN_PAUSED in previous.blockers
+        )
     failed = {"failed", "stopped", "terminated", "cancelled"}
     outcomes = {statuses.get(job) for job in jobs}
     if (

@@ -441,15 +441,20 @@ async def test_pending_user_admissions_do_not_guess_the_current_turn(stopped_pro
 
 
 @pytest.mark.parametrize("recovered_on_read", [False, True])
-async def test_cleared_ledger_blocker_exposes_the_same_attempt_to_continue(
-    stopped_project,
-    recovered_on_read,
+@pytest.mark.parametrize("blockers", [(), (UNSUBMITTED_TURN_PAUSED,)])
+async def test_cleared_ledger_blocker_requeues_the_same_attempt(
+    stopped_project, monkeypatch, recovered_on_read, blockers
 ):
     case = stopped_project
+    monkeypatch.setattr(case.runtime, "_uses_report_agents", lambda active: True)
     case.runtime._record_execution(
         case.store,
         case.execution.model_copy(
-            update={"state": "needs_input", "waiting_reason": "Awaiting configuration"}
+            update={
+                "state": "needs_input",
+                "waiting_reason": "Awaiting configuration",
+                "blockers": blockers,
+            }
         ),
     )
     pending = {**case.row, "business_status": "pending"}
@@ -464,11 +469,16 @@ async def test_cleared_ledger_blocker_exposes_the_same_attempt_to_continue(
     else:
         await case.runtime._capture_plan_progress(case.active, case.store)
 
+    await case.runtime._capture_plan_progress(case.active, case.store)
     snapshot = case.store.load_snapshot()
-    (resumable,) = snapshot.experiment_executions
-    assert resumable.run_id == case.execution.run_id
-    assert resumable.blockers == (UNSUBMITTED_TURN_PAUSED,)
-    assert not snapshot.experiment_queue
+    (resumed,) = snapshot.experiment_executions
+    assert resumed.run_id == case.execution.run_id
+    assert resumed.state == "queued"
+    assert not resumed.blockers and resumed.waiting_reason is None
+    [queued] = [e for e in case.store.replay() if e.type == "task.queued"]
+    assert queued.payload["task_id"] == case.runtime._continuation_id(
+        case.project, case.task.id, resumed.plan_attempt
+    )
 
 
 async def test_continue_after_model_error_reuses_the_unsubmitted_attempt(
@@ -720,13 +730,18 @@ async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
         monkeypatch.setenv(name, value)
     entry = next(entry for entry in entries if entry["task_id"] == case.task.id)
     client = Mock()
-    with pytest.raises(ValueError, match="is_current_turn|out_id"):
-        submit_workflow(
-            client,
-            {"name": "must-not-submit", "nodes": []},
-            out_id=entry["out_ids"].get("data_preparation", ""),
-        )
-    client.studio.create.assert_not_called()
+    client.studio.session.get_adapter.return_value = HTTPAdapter(max_retries=0)
+    client.studio.create.return_value.task_id = "fixture-submission"
+    workflow = {"name": "explicit-submission", "nodes": []}
+    out_id = entry["out_ids"].get("data_preparation", "")
+    if case_name == "upstream":
+        with pytest.raises(ValueError, match="out_id"):
+            submit_workflow(client, workflow, out_id=out_id)
+        client.studio.create.assert_not_called()
+    else:
+        submit_workflow(client, workflow, out_id=out_id)
+        client.studio.create.assert_called_once()
+        assert client.studio.create.call_args.args[0].out_id == out_id
 
 
 async def test_ordinary_message_or_unowned_project_cannot_inherit_scope(

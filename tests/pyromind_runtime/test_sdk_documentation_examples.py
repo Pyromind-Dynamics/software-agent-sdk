@@ -79,6 +79,7 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
     }
     monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", json.dumps(contexts))
     project_out_id = "supplied-project-association/dataset:attempt-2"
+    workflow_out_id = "supplied-project-association/workflow:attempt-2"
     monkeypatch.setenv(
         "PYROMIND_PROJECT_EXECUTIONS",
         json.dumps(
@@ -87,7 +88,10 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
                     "project_id": "current-project",
                     "task_id": "prepare-data",
                     "attempt": 2,
-                    "out_ids": {"data_preparation": project_out_id},
+                    "out_ids": {
+                        "data_preparation": project_out_id,
+                        "workflow_run": workflow_out_id,
+                    },
                 }
             ]
         ),
@@ -147,9 +151,12 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         else:
             assert kind is not None
             assert call["client"] is client
-            assert call["out_id"] == (
-                project_out_id if kind == "data_preparation" else contexts[kind]
-            )
+            if path == ".agents/skills/workflow-execution/SKILL.md":
+                assert call["out_id"] == workflow_out_id
+            else:
+                assert call["out_id"] == (
+                    project_out_id if kind == "data_preparation" else contexts[kind]
+                )
             key = "workflows" if method == "submit_workflow_batch" else "workflow"
             assert call[key] == ([workflow] if key == "workflows" else workflow)
             if method == "submit_debug_workflow":

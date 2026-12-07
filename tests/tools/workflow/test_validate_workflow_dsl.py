@@ -112,6 +112,49 @@ def test_validation_uses_request_route(monkeypatch, route, endpoint, forwarded):
     assert calls[-1] == (custom, forwarded)
 
 
+@pytest.mark.parametrize(
+    ("accum", "workers", "dynamic_batch", "valid"),
+    [
+        (1, 1, False, False),
+        (2, 1, False, True),
+        (1, 2, False, True),
+        (1, 1, True, True),
+    ],
+)
+def test_grpo_validates_connected_generation_batch(
+    monkeypatch, accum, workers, dynamic_batch, valid
+):
+    def node(node_id, kind, **config):
+        return {"id": node_id, "data": {"nodeType": kind, "config": config}}
+
+    def edge(source, target, port):
+        return {"source": source, "target": target, "targetHandle": port}
+
+    response = _valid_response()
+    edges = [edge("6", "12", "training_config"), edge("9", "12", "grpo_extra_config")]
+    if dynamic_batch:
+        edges.append(edge("5", "6", "batch_size"))
+    response.json()["data"]["workflow"] = {
+        "nodes": [
+            node("5", "PrimitiveNode", value=2),
+            node("6", "TrainingConfigBuilderNode", batch_size=1, grad_accum=accum),
+            node("9", "GRPOTrainingExtraConfigBuilderNode", num_generations=2),
+            node("12", "ModelTrainGRPONode", gpu_count=workers),
+            node("13", "GRPOTrainingExtraConfigBuilderNode", num_generations=7),
+        ],
+        "edges": edges,
+    }
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: response)
+    result = ValidateWorkflowDslExecutor()(ValidateWorkflowDslAction(dsl="train"))
+    assert result.valid is valid
+    assert result.raw_response and result.raw_response["data"]["valid"] is valid
+    if not valid:
+        (issue,) = result.errors
+        assert (issue.node_id, issue.code) == ("12", "GRPO_GENERATION_BATCH_MISMATCH")
+        assert "generation_batch_size=1" in result.text
+        assert "num_generations=2" in result.text
+
+
 def test_validate_workflow_dsl_posts_payload_and_preserves_issue_fields(monkeypatch):
     calls: dict[str, Any] = {}
 

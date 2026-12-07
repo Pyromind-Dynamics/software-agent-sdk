@@ -9,7 +9,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 from uuid import UUID
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -17,6 +17,7 @@ import httpx
 
 from pyromind_common.platform.credentials import (
     dataflow_environment,
+    frozen_judge_profile,
     runtime_environment_prefix,
 )
 from pyromind_common.platform.evaluation_core import (
@@ -83,34 +84,12 @@ class StagedEvaluation:
 
 
 def _score_environment(reward: dict[str, Any], mount_path: Path) -> str | None:
-    manifest_bytes = mount_path.read_bytes()
-    if hashlib.sha256(manifest_bytes).hexdigest() != reward["manifest_sha256"]:
-        raise ValueError("Frozen Reward manifest changed before staging")
-    manifest = json.loads(manifest_bytes)
-    if manifest["judge_kind"] == "code":
+    profile = frozen_judge_profile(mount_path, reward["manifest_sha256"])
+    if profile is None:
         return None
-    calibration = json.loads(mount_path.with_name("calibration.json").read_bytes())
-    config = calibration[0] if calibration else {}
-    model = config.get("judge_model")
-    requested = config.get("judge_profile")
-    if not model and not requested:
-        return None
-    profiles: tuple[Literal["vision", "text"], ...] = ("vision", "text")
-    for name in profiles:
-        if requested and name != requested:
-            continue
-        try:
-            values = dataflow_environment(name)
-        except ValueError:
-            continue
-        if (
-            not model
-            or values["DF_MODEL_NAME"].rsplit("/", 1)[-1] == model.rsplit("/", 1)[-1]
-        ):
-            return runtime_environment_prefix(tuple(sorted(values)), profile=name)
-    if requested or "DF_MODEL_NAME" in manifest.get("requirements", ""):
-        raise ValueError("No configured worker profile matches the frozen Judge")
-    return None
+    return runtime_environment_prefix(
+        sorted(dataflow_environment(profile)), profile=profile
+    )
 
 
 def stage_evaluation(

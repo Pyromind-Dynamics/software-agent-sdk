@@ -1212,7 +1212,9 @@ def test_chat_handoff_uses_only_completed_public_preparation_answers():
     assert completed_chat_turns(snapshot, "new", preparation=True, budget=1) == []
 
 
+@pytest.mark.parametrize("prepared_in_chat", [False, True])
 async def test_pending_retry_survives_reprojection_and_dispatches_its_own_attempt(
+    prepared_in_chat,
     tmp_path,
     preparation_setup,
     monkeypatch,
@@ -1298,6 +1300,12 @@ async def test_pending_retry_survives_reprojection_and_dispatches_its_own_attemp
         request_retry(3)
         await runtime._capture_plan_progress(active, store)
         assert runtime._plan_attempt(store.load_snapshot(), project, "data") == old
+        if prepared_in_chat:
+            preparing = {**row, "attempt": 2, "business_status": "in_progress"}
+            plan.write_text(json.dumps({"tasks": [preparing]}))
+            await runtime._capture_plan_progress(active, store)
+            current = runtime._plan_attempt(store.load_snapshot(), project, "data")
+            assert current and current.state == "preparing"
         request_retry(2)
         for _ in range(2):
             rows = await runtime._capture_plan_progress(active, store)

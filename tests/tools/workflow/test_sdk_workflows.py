@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import runpy
 import shlex
 import subprocess
 from unittest.mock import MagicMock
@@ -252,6 +254,7 @@ def test_project_task_out_id_cannot_bypass_unavailable_context(case, monkeypatch
         "ordinary",
         "empty",
         "current",
+        "chat",
         "generic",
         "other",
         "stale",
@@ -277,6 +280,8 @@ def test_submission_checks_project_context_before_platform_create(
         "is_current_turn": False,
         "out_ids": {"workflow_run": "other-project-out-id"},
     }
+    if case == "chat":
+        entry["is_current_turn"] = False
     entries = [entry, other]
     if case in {"blocked", "waiting"}:
         entry["blocked_by" if case == "blocked" else "waiting_for"] = ["prior"]
@@ -301,7 +306,7 @@ def test_submission_checks_project_context_before_platform_create(
         "other": "other-project-out-id",
         "stale": "prior-attempt-out-id",
     }.get(case, "current-project-out-id")
-    if case in {"ordinary", "empty", "current"}:
+    if case in {"ordinary", "empty", "current", "other", "chat"}:
         studio_http.responses.append(
             (200, {"data": {"task_id": "111", "name": "training", "status": "Pending"}})
         )
@@ -1057,3 +1062,68 @@ def test_sft_messages_rejects_mixed_arrow_content_before_submission(
         (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
     )
     assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+
+
+@pytest.mark.parametrize("legacy_kwargs", [None, ""])
+def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
+    tmp_path, monkeypatch, direct_sdk, studio_http, legacy_kwargs
+):
+    content = tmp_path / "content"
+    content.mkdir()
+    script = content / "studio_entry.py"
+    script.write_text(
+        "import os\n"
+        "def studio_reward(completions):\n"
+        "    assert os.environ['DF_MODEL_NAME'] == 'reviewed-judge'\n"
+        "    assert os.environ['DF_API_URL'] == 'https://judge.test/v1'\n"
+        "    assert os.environ['DF_API_KEY'] == 'test-only-judge-key'\n"
+        "    return [1.0] * len(completions)\n"
+    )
+    (content / "manifest.json").write_text(
+        json.dumps(
+            {
+                "judge_kind": "llm",
+                "files": {script.name: hashlib.sha256(script.read_bytes()).hexdigest()},
+            }
+        )
+    )
+    (content / "calibration.json").write_text(
+        json.dumps([{"judge_model": "reviewed-judge", "judge_profile": "vision"}])
+    )
+    profile = {
+        "DF_MODEL_NAME": "reviewed-judge",
+        "DF_API_URL": "https://judge.test/v1",
+        "DF_API_KEY": "test-only-judge-key",
+    }
+    monkeypatch.setenv("PYROMIND_DATAFLOW_PROFILES", json.dumps({"vision": profile}))
+    config = {"entry": f"{script}:studio_reward", "name": "rubric", "weight": 1.0}
+    if legacy_kwargs is not None:
+        config["kwargs"] = legacy_kwargs
+    graph = {
+        "name": "frozen-training",
+        "nodes": [
+            {
+                "id": "reward",
+                "data": {"nodeType": "RewardItemBuilderCustomNode", "config": config},
+            },
+            {"id": "train", "data": {"nodeType": "ModelTrainGRPONode", "config": {}}},
+        ],
+        "edges": [],
+    }
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "2140", "name": graph["name"], "status": "Pending"}})
+    )
+    submit_workflow(direct_sdk, graph, out_id="signed")
+    [(_, request)] = studio_http.requests
+    bound = request["workflow"]["nodes"][0]["data"]["config"]
+    assert bound["entry"].endswith("/pyromind_reward_worker.py:build_reward")
+    assert config["entry"] == f"{script}:studio_reward"
+    assert config.get("kwargs") == legacy_kwargs
+    parameters = json.loads(bound["kwargs"])
+    assert parameters["environment"]["DF_API_KEY"] == profile["DF_API_KEY"]
+    monkeypatch.delenv("PYROMIND_DATAFLOW_PROFILES")
+    for name in profile:
+        monkeypatch.delenv(name, raising=False)
+    factory_file, factory_name = bound["entry"].rsplit(":", 1)
+    reward = runpy.run_path(factory_file)[factory_name](**parameters)
+    assert reward(["sample"]) == [1.0]

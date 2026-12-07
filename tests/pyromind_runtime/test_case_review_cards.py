@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.application.reward_reviews import case_review_card, read_case_html
 from pyromind_runtime.application.user_input_coordinator import (
     UserInputValidationError,
@@ -16,7 +17,11 @@ from pyromind_runtime.domain.commands import InputResponseCommand
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    BaselineScore,
+    PreparationBaseline,
+)
 from pyromind_runtime.domain.user_input import InputHtmlArtifact, PendingUserInput
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
@@ -25,7 +30,10 @@ from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionSt
 from pyromind_runtime.ports.harness import DelegatedRole, SessionSpec
 
 from .fake_adapter import FakeAdapter
-from .test_preparation import preparation_setup as preparation_setup
+from .test_preparation import (
+    preparation_setup as preparation_setup,
+    ready_request as ready_request,
+)
 
 
 def test_four_independent_visual_judgments():
@@ -104,7 +112,7 @@ def test_four_independent_visual_judgments():
 
 @pytest.mark.parametrize("use_snapshots", [True, False])
 async def test_only_reviewed_candidate_can_be_frozen(
-    preparation_setup, tmp_path, use_snapshots
+    preparation_setup, tmp_path, use_snapshots, ready_request
 ):
     store, owner, policy = preparation_setup
     context = RequestContext(
@@ -379,6 +387,43 @@ async def test_only_reviewed_candidate_can_be_frozen(
         assert rubric["levels"] == {"pass": 1, "fail": 0}
         assert rubric["items"][0]["evaluator"] == "code"
         assert rubric["items"][0]["id"]
+        # A frozen bundle can be bound before a separate Studio scoring job.
+        state = store.get(owner)
+        assert state.reward_approval_id == approved.approval_id
+        request = ready_request.model_copy(update={"training_method": "rubric_rl"})
+        training_policy = policy.model_copy(
+            update={"baseline_required_for": ("measure",)}
+        )
+        ready = Preparations(store).set_plan(
+            owner, request, training_policy, state.revision
+        )
+        assert ready.reward_for_plan() == approved
+        assert ready.baseline is not None
+        assert ready.baseline.scoring is None
+
+        # Feedback on these results does not replace the approved artifact.
+        score = BaselineScore(
+            run_id="score",
+            task_id="verified-score",
+            status="completed",
+            output_dir="/scores",
+            reward_directory=approved.snapshot.storage_ref,
+            reward_manifest_sha256=approved.manifest_digest,
+        )
+        store.save(
+            owner,
+            ready.model_copy(
+                update={"baseline": baseline.model_copy(update={"scoring": score})}
+            ),
+            ready.revision,
+        )
+        feedback = batch()
+        del feedback["candidate_directory"]
+        await review("review_reward_cases", feedback, "feedback")
+        persisted = store.get(owner)
+        assert persisted.case_review.request_id == "feedback"
+        assert persisted.reward_for_plan() == approved
+        assert persisted.baseline.scoring == score
         assert product.load_snapshot().pending_inputs == ()
     finally:
         await runtime.close()

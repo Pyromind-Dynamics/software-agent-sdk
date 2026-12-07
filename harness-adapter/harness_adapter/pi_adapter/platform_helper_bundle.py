@@ -28,6 +28,7 @@ HELPER_SOURCE_FILES = (
     "platform/__init__.py",
     "platform/paths.py",
     "platform/credentials.py",
+    "platform/reward_worker.py",
     "platform/inspection.py",
     "platform/progress.py",
     "platform/workflows.py",

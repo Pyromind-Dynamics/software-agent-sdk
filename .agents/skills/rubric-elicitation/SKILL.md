@@ -14,7 +14,7 @@ description: 在确认计划前，为需要人工定义质量标准的 RL 任务
 - 用 checklist 把质量标准写成可独立判断的条目，确认默认等权、例外权重、硬约束和总分规则。规则能准确判断的条目用 code，需要语义判断的条目用 LLM。只调用有宿主授权的模型，记录固定模型版本和判分 schema。LLM 判分时，给每项列出有明确边界的等级，让模型选一个；由评分代码把等级映射到分数。
 - 实际运行候选 reward.py，记录每项机器选择、理由、聚合总分。预测能对应原样本且可评分时，直接提交逐例复核。保留空答、截断、重复和格式错误的原始输出，按规则判分；仅在缺少推理证据或用户要求比较生成配置时重新推理。业务口径使用互斥选项澄清。独立测试集保留到最终评测。
 
-逐例校准使用 review_reward_cases。每条样本单独生成一个自包含 HTML（原始输入、预测、逐项评分和理由；图像任务展示原图，有位置证据时叠加标记），图片嵌入 data URI；有 GT 才画参考层。冻结本轮评分批次 public_data/rubric_work/round_1.json，传 batch_path 和文件字节 batch_sha256。批次示例：
+逐例校准使用 review_reward_cases。为每条样本生成供人复核的自包含 HTML，根据样本内容选择直观的呈现方式，让复核人容易对照原始输入、模型预测和逐项评分理由。图像嵌入 data URI，有 GT 才展示参考标注。冻结本轮评分批次 public_data/rubric_work/round_1.json，传 batch_path 和文件字节 batch_sha256。批次示例：
 ```json
 {"baseline_run_id":"<本次运行>","predictions_sha256":"<真实摘要>","cases":[{"case_id":"<真实样本ID>","overall_score":1.0,"html_artifact":{"path":"public_data/rubric_work/case_1.html","sha256":"<文件摘要>"},"criteria":[{"id":"value","label":"数值正确性","levels":["0","1"],"machine_level":"1","reason":"模型判断依据"}]}]}
 ```
@@ -35,7 +35,7 @@ description: 在确认计划前，为需要人工定义质量标准的 RL 任务
 - LLM 或混合判分需要 `calibration.json`，保存经确认的判分示例，特别是用户纠正过的边界例和理由。模型与密钥通过环境配置，按固定 schema 验证响应，失败应明确报错。
 
 候选随逐例复核卡一起提交。有纠正或待补证据时，读取本轮反馈并修订。全部认可后，用户可在卡片末尾查看规则、权重并确认冻结。
-拿到 `approval_id` 后，`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
+用户批准后即可提交计划，Train 和 Eval 共用这个冻结版本。若需要对照冻结前后的评分，`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
 
 ```python
 from pyromind_common.platform.evaluation import stage_evaluation
@@ -62,4 +62,4 @@ print(task.task_id, task.status)
 ```
 
 将 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json，产物目录为 `staging.storage`。等待回调后核对版本和逐项分差，将对训练的影响记录到路线依据。规则实现有误时修订候选，用原预测验证。
-评分口径可用后用 `set_preparation_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`、`baseline_run_id` 和 `route_evidence`。Project 绑定同一冻结版本，计划文件无需复制包引用。
+用 `set_preparation_plan` 提交 `training_method="rubric_rl"` 和路线依据；Runtime 会绑定本会话已批准的 Reward 包。

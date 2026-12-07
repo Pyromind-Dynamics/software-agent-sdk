@@ -24,8 +24,20 @@ def _visible_activity(activity: OperationActivity) -> OperationActivity:
     )
 
 
+def _preparation_callback(task_id: str | None) -> bool:
+    return bool(
+        task_id and task_id.startswith(("preparation-evidence:", "preparation-review:"))
+    )
+
+
 def execution_snapshot(snapshot: ConversationSnapshot) -> ConversationSnapshot:
     timeline = []
+    # Older Runtime completion messages predate public reply markers.
+    workflow_notices = {
+        f"external-task:{task.task_id}:notice": task
+        for task in snapshot.external_tasks
+        if task.kind == "workflow_run"
+    }
     for item in snapshot.timeline:
         if isinstance(item, TimelineOperation):
             item = item.model_copy(
@@ -39,15 +51,31 @@ def execution_snapshot(snapshot: ConversationSnapshot) -> ConversationSnapshot:
         elif isinstance(item, TimelineMessage) and item.role != "user":
             if item.role != "assistant":
                 continue
-            reply = item.project_reply or (
-                item.preparation_reply if not item.task_id else None
+            callback = (
+                _preparation_callback(item.task_id) and item.status == "completed"
             )
+            reply = item.project_reply or (
+                item.preparation_reply if not item.task_id or callback else None
+            )
+            if (
+                not reply
+                and item.status == "completed"
+                and item.item_id in workflow_notices
+            ):
+                task = workflow_notices[item.item_id]
+                reply = task.workflow_completion_text()
+                if reply and any(
+                    run.platform_task_id == task.task_id
+                    or task.task_id in run.platform_task_ids
+                    for run in snapshot.experiment_executions or ()
+                ):
+                    item = item.model_copy(update={"project_reply": reply})
             if not reply:
                 continue
             item = item.model_copy(
                 update={
                     "content": (TextContent(text=reply),),
-                    "preparation_reply": None,
+                    "preparation_reply": item.preparation_reply if callback else None,
                 }
             )
         timeline.append(item)
@@ -94,7 +122,10 @@ def execution_event(event: ProductEvent) -> ProductEvent:
                         }
                     }
                 )
-        if not event.task_id:
+        callback = event.type == "message.completed" and _preparation_callback(
+            event.task_id
+        )
+        if not event.task_id or callback:
             key = (
                 "preparation_reply_delta"
                 if event.type == "message.delta"
@@ -110,6 +141,8 @@ def execution_event(event: ProductEvent) -> ProductEvent:
                     visible["text"] = reply
                 else:
                     visible["content"] = [{"type": "text", "text": reply}]
+                    if callback:
+                        visible["preparation_reply"] = reply
                 return event.model_copy(update={"payload": visible})
         # The view still advances through every event for SSE cursor continuity.
         return event.model_copy(update={"payload": {}})

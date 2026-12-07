@@ -73,6 +73,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     PlatformSDKSetupError,
 )
 from harness_adapter.pi_adapter.stage_report_observations import StageReportObservations
+from harness_adapter.pi_adapter.system_prompts import system_prompt_for_model
 from harness_adapter.pi_adapter.terminal_backend import validate_pi_terminal_backend
 from harness_adapter.pi_adapter.tool_output import (
     parse_business_tool_output_filename,
@@ -282,16 +283,6 @@ _SDK_DIRECT_SUBMISSION_TOOLS = frozenset(
 )
 _WORKFLOW_PATH = Path("public_data/workflow_canvas/workflow.py")
 _MAX_WORKFLOW_DSL_BYTES = 2 * 1024 * 1024
-_SYSTEM_PROMPT = """You are a coding agent inside one conversation workspace.
-Prefer read for ordinary file inspection, write for file creation, and edit for
-targeted changes. Use terminal for shell commands and scripts. Keep generated files
-under public_data/. Every terminal call starts at the workspace root (`.`). You may
-use cd within one command, but never rely on a directory change from an earlier call.
-Workspace files use public_data/... paths; authorized absolute paths are also accepted.
-For documentation, pass the relative path starting with knowledge/ or
-.agents/skills/ directly to read. These prefixes select shared read-only resources.
-Do not prepend a workspace or Actor path, or search the filesystem for the docs.
-"""
 _PLAN_TOOL_INSTRUCTIONS = """\
 Use update_plan for complex, multi-step work. Each call must contain the complete
 plan snapshot; keep at most one step in_progress, mark completed steps promptly,
@@ -3233,7 +3224,8 @@ class PiAdapter:
         session.runner = runner
         started_at = time.perf_counter()
         tools = self._tool_specs(session)
-        system_prompt = _SYSTEM_PROMPT
+        model = session.config["model"]
+        system_prompt = system_prompt_for_model(f"{model['provider']}/{model['id']}")
         if any(tool["name"] == "update_plan" for tool in tools):
             system_prompt += _PLAN_TOOL_INSTRUCTIONS
         system_prompt += "\n" + str(session.config.get("product_instructions", ""))

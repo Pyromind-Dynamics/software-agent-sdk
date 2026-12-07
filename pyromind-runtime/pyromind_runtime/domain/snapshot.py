@@ -251,6 +251,21 @@ class ExternalTaskState(ContractModel):
     resume_auto_run: bool = True
     error_summary: str | None = None
 
+    def workflow_completion_text(self) -> str | None:
+        labels = {
+            "succeeded": "已完成",
+            "failed": "失败",
+            "terminated": "已终止",
+            "stopped": "已停止",
+        }
+        label = labels.get(self.status)
+        if self.kind != "workflow_run" or label is None:
+            return None
+        text = f"工作流任务 {self.task_id} {label}。"
+        if self.status != "succeeded" and self.error_summary:
+            text += f"\n\n{self.error_summary}"
+        return text
+
 
 class TaskRunProgress(ContractModel):
     task_id: str

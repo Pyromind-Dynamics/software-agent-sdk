@@ -282,10 +282,10 @@ When fixing invalid DSL, prefer detail.node_code, detail.target_node_code, and
 detail.source_node_code over xyflow-only fields because they point back to the
 original DSL statements.
 
-The observation also returns retryable and failure_stage. Retry only when
-retryable=true; when retryable=false (including HTTP 401), stop after one call
-and do not use terminal commands to probe credentials. Deterministic DSL/schema
-errors must be fixed instead of retried.
+retryable describes repeating the same request. For transport failures, stop
+when retryable=false (including HTTP 401) and do not use terminal commands to
+probe credentials. For DSL or parameter errors, fix the workflow and validate
+the revised DSL.
 
 Note: a successful tool call can still return valid=false. In that case, use
 the returned node_id, node_type, edge_id, field, and detail line information to
@@ -547,6 +547,57 @@ class ValidateWorkflowDslTool(
         ]
 
 
+def _grpo_batch_issues(workflow: dict[str, Any]) -> list[WorkflowValidationIssue]:
+    nodes = {n["id"]: n.get("data", {}) for n in workflow.get("nodes") or []}
+    sources = {
+        (e["target"], e["targetHandle"]): e["source"]
+        for e in workflow.get("edges") or []
+        if "targetHandle" in e
+    }
+
+    def literal(node_id: str | None, kind: str, field: str) -> int | None:
+        data = nodes.get(node_id, {})
+        if data.get("nodeType") != kind or (node_id, field) in sources:
+            return None
+        value = data.get("config", {}).get(field)
+        return value if type(value) is int and value > 0 else None
+
+    issues = []
+    for node_id, data in nodes.items():
+        if data.get("nodeType") != "ModelTrainGRPONode":
+            continue
+        training = sources.get((node_id, "training_config"))
+        extra = sources.get((node_id, "grpo_extra_config"))
+        batch = literal(training, "TrainingConfigBuilderNode", "batch_size")
+        accum = literal(training, "TrainingConfigBuilderNode", "grad_accum")
+        workers = literal(node_id, "ModelTrainGRPONode", "gpu_count")
+        candidates = literal(
+            extra, "GRPOTrainingExtraConfigBuilderNode", "num_generations"
+        )
+        if not (batch and accum and workers and candidates):
+            continue
+        generation_batch = batch * workers * accum
+        if generation_batch % candidates:
+            issues.append(
+                WorkflowValidationIssue(
+                    code="GRPO_GENERATION_BATCH_MISMATCH",
+                    level="error",
+                    node_id=str(node_id),
+                    node_type="ModelTrainGRPONode",
+                    field="num_generations",
+                    message=(
+                        f"generation_batch_size={generation_batch} "
+                        f"(batch_size={batch} × gpu_count={workers} × "
+                        f"grad_accum={accum}) must be divisible by "
+                        f"num_generations={candidates}. Revise the DSL and revalidate "
+                        f"(training_config node {training}, "
+                        f"grpo_extra_config node {extra})."
+                    ),
+                )
+            )
+    return issues
+
+
 def _observation_from_payload(
     payload: dict[str, Any],
 ) -> ValidateWorkflowDslObservation:
@@ -580,6 +631,20 @@ def _observation_from_payload(
     workflow_id = _optional_str(data.get("workflow_id"))
     errors = _parse_issues(data.get("errors"))
     warnings = _parse_issues(data.get("warnings"))
+    workflow = data.get("workflow")
+    if valid is True and isinstance(workflow, dict):
+        batch_issues = _grpo_batch_issues(workflow)
+        if batch_issues:
+            valid = False
+            errors.extend(batch_issues)
+            payload = {
+                **payload,
+                "data": {
+                    **data,
+                    "valid": False,
+                    "errors": [issue.model_dump(exclude_none=True) for issue in errors],
+                },
+            }
     text = _format_validation_summary(valid, workflow_id, errors, warnings)
 
     return ValidateWorkflowDslObservation.from_text(

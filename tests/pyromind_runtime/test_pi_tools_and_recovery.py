@@ -1147,8 +1147,19 @@ async def test_attach_rejects_symlinked_pi_before_loading_state(tmp_path) -> Non
         await adapter.attach_session("unsafe-pi", RequestContext(user_id="42"))
 
 
+@pytest.mark.parametrize(
+    ("model_name", "uses_gpt_prompt"),
+    [
+        ("gpt-5", True),
+        ("openai/gpt-5.5", True),
+        ("openrouter/OpenAI/GPT-5.5", True),
+        ("deepseek-chat", False),
+        ("DeepSeek/custom-model", False),
+        ("other-model", False),
+    ],
+)
 async def test_runner_loads_sandbox_skills_and_business_tools(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, model_name: str, uses_gpt_prompt: bool
 ) -> None:
     captured = {}
 
@@ -1171,7 +1182,8 @@ async def test_runner_loads_sandbox_skills_and_business_tools(
             conversation_id="conversation-skills",
             user_id="42",
             workspace_root=str(conversations / "conversation-skills"),
-            model_configuration={"model": "gpt-5", "api_key": "test-key"},
+            model_configuration={"model": model_name, "api_key": "test-key"},
+            product_instructions="Follow the session's product instructions.",
         ),
         RequestContext(user_id="42"),
     )
@@ -1214,8 +1226,24 @@ async def test_runner_loads_sandbox_skills_and_business_tools(
             "Use update_plan for complex, multi-step work." in captured["system_prompt"]
         )
         assert "/workspace/<path> does not resolve" not in captured["system_prompt"]
+        prompt = captured["system_prompt"]
+        assert ("# Working on tasks" in prompt) is uses_gpt_prompt
+        assert "Prefer read for ordinary file inspection" in prompt
+        assert "Follow the session's product instructions." in prompt
     finally:
         await adapter.close(handle)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_MODEL", "deepseek-chat" if uses_gpt_prompt else "gpt-5.5")
+    captured.clear()
+    restarted = PiAdapter(conversations, terminal_backend="os-sandbox")
+    restored = await restarted.attach_session(
+        "conversation-skills", RequestContext(user_id="42")
+    )
+    try:
+        assert captured["system_prompt"] == prompt
+    finally:
+        await restarted.close(restored)
 
 
 async def test_sandbox_session_prompt_steers_storage_reads(

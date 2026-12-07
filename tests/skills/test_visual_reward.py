@@ -1,10 +1,16 @@
 import base64
+import hashlib
 import io
 import json
+import os
 import runpy
 from pathlib import Path
 
 import pytest
+
+from pyromind_common.platform.preparation import StagingDirectory
+from pyromind_common.platform.reward_worker import prepare_training_reward
+from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 
 
 TEMPLATE = (
@@ -40,10 +46,12 @@ def test_visual_judge_request_and_train_eval_consume_same_evidence(
     monkeypatch.setenv("DF_API_URL", "http://localhost/v1")
     verdict = "partial"
     requests = []
+    authorizations = []
 
     def judge(request, *, timeout):
         body = json.loads(request.data)
         requests.append(body)
+        authorizations.append(request.get_header("Authorization"))
         parts = body["messages"][1]["content"]
         assert (
             base64.b64decode(parts[0]["image_url"]["url"].split(",")[1])
@@ -87,3 +95,54 @@ def test_visual_judge_request_and_train_eval_consume_same_evidence(
     monkeypatch.setenv("DF_MODEL_NAME", "different")
     with pytest.raises(ValueError, match="reviewed model"):
         reward["score_case"](case, "7 mm")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"judge_kind": "llm"}))
+    monkeypatch.setenv(
+        "PYROMIND_DATAFLOW_PROFILES",
+        json.dumps(
+            {
+                "vision": {
+                    "DF_MODEL_NAME": "test-vision",
+                    "DF_API_URL": "http://localhost/v1",
+                    "DF_API_KEY": "test-judge-key",
+                }
+            }
+        ),
+    )
+    worker_dir = tmp_path / "worker"
+    config = prepare_training_reward(
+        entry=f"{script}:studio_reward",
+        manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        staging=StagingDirectory(local=worker_dir, storage=str(worker_dir)),
+    )
+    workflow = convert_dsl_to_xyflow(
+        'reward = RewardItemBuilderCustomNode(name="rubric", weight=1.0, '
+        f"entry={config['entry']!r}, kwargs={config['kwargs']!r})"
+    )
+    config = workflow["nodes"][0]["data"]["config"]
+    parameters = json.loads(config["kwargs"])
+    monkeypatch.delenv("DF_MODEL_NAME")
+    monkeypatch.delenv("DF_API_URL")
+    monkeypatch.delenv("PYROMIND_DATAFLOW_PROFILES")
+    monkeypatch.setenv("DF_API_KEY", "unrelated-worker-key")
+    verdict = "partial"
+    factory_file, factory_name = config["entry"].rsplit(":", 1)
+    worker_reward = runpy.run_path(factory_file)[factory_name](**parameters)
+    assert worker_reward(["7 mm"], images=[[str(image)]]) == [0.5]
+    assert requests[-1] == requests[0]
+    assert authorizations[-1] == "Bearer test-judge-key"
+    assert "test-judge-key" not in Path(factory_file).read_text()
+    assert "DF_MODEL_NAME" not in os.environ
+    assert "DF_API_URL" not in os.environ
+    assert os.environ["DF_API_KEY"] == "unrelated-worker-key"
+    verdict = "insufficient"
+    with pytest.raises(ValueError, match="judgment"):
+        worker_reward(["7 mm"], images=[[str(image)]])
+    assert "DF_MODEL_NAME" not in os.environ
+    assert os.environ["DF_API_KEY"] == "unrelated-worker-key"
+    manifest.write_text(json.dumps({"judge_kind": "code"}))
+    assert prepare_training_reward(
+        entry=f"{script}:studio_reward",
+        manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+        staging=StagingDirectory(local=worker_dir, storage=str(worker_dir)),
+    ) == {"entry": f"{script}:studio_reward", "kwargs": ""}

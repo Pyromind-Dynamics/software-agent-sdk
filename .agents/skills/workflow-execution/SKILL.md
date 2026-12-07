@@ -19,29 +19,35 @@ actual `/workspace/.../workflow.py` Storage path.
    another tool call. Update the ledger after the terminal callback.
    Reconcile an uncertain create result before another submission.
 
-For flat Vision training, verify images in the final bound train/validation
+For training, compare a record from each bound split with the selected loader’s
+configured fields, including any reference field it reads. For flat Vision
+training, verify images in the final bound train/validation
 manifests using the training mount before submission.
 
 ## Submit the validated workflow
 
-Before submission, follow [submission context and waiting](references/submission-context.md).
-For a Project task, match the approved project/task/attempt and use its
-`out_ids["workflow_run"]`; blocked, waiting or missing contexts must not fall back
-to an ordinary context. Use the Project selection example in that reference.
+For a frozen model-based Reward, `submit_workflow` automatically binds the
+reviewed Judge through Custom Reward factory kwargs. Existing workflows may
+keep the frozen `studio_reward` entry. The terminal's configured model profiles
+supply the Judge values. Studio currently persists the resolved API key as
+plaintext. See [Reward assets](../generate-workflow-dsl/references/custom-python-assets.md).
 
-Use the returned `validated_workflow_path`. The example below is only for an
-ordinary, non-Project workflow.
+Before submission, follow [submission context and waiting](references/submission-context.md).
+For a Project, use its approved task and current attempt as shown below. If the
+task is blocked or waiting, let the Runtime resume it. For a standalone workflow,
+select `workflow_run` from `PYROMIND_TASK_CONTEXTS`.
 
 ```python
 import json
-import os
 from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
 
 workflow = json.loads(Path(validated_workflow_path).read_text())
-out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_run"]
+out_id = project_task_out_id(
+    project_id=project_id, task_id=plan_task_id, attempt=attempt, task_kind="workflow_run"
+)
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_workflow(client, workflow, out_id=out_id)
 print(json.dumps({"task_id": task.task_id, "status": task.status}))
@@ -54,8 +60,10 @@ On the terminal callback, use the submitted task ID:
 - Failed: call `pyromind_common.platform.inspection.inspect_workflow_task(client,
   task_id)`, then query the failed node with `node_id` and `include_log=True`.
   Missing node states remain unknown. Compare logs with the submitted DSL and
-  bound data; fix verified issues within the authorized scope, validate, and
-  submit the revised workflow.
+  bound data. The approved task covers corrective attempts within its scope and
+  budget. Repair the DSL, validate it, and submit a new attempt when the evidence
+  supports a fix. If progress requires a platform change or a user decision,
+  explain the blocker and the evidence in your reply.
 - Succeeded: verify the requested outputs. For authorized training follow-up,
   use [training-analysis](../training-analysis/SKILL.md) for artifacts and metrics,
   or [inference-evaluation](../inference-evaluation/SKILL.md) with the verified

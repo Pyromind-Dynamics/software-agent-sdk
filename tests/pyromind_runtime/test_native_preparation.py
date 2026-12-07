@@ -457,10 +457,12 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
                 with pytest.raises(OSError, match="temporarily unavailable"):
                     await runtime.submit_command(scope, command, context)
                 assert runtime._store(scope).permits_tool("review_reward_cases")
-            receipt = await runtime.submit_command(scope, command, context)
-            assert receipt.status == "completed"
-            assert not runtime._store(scope).permits_tool("review_reward_cases")
-            assert await runtime.submit_command(scope, command, context) == receipt
+            with monkeypatch.context() as patch:
+                patch.setattr(snapshots, "verify", unavailable)
+                receipt = await runtime.submit_command(scope, command, context)
+                assert receipt.status == "completed"
+                assert not runtime._store(scope).permits_tool("review_reward_cases")
+                assert await runtime.submit_command(scope, command, context) == receipt
             project = await runtime.get_project(scope, context)
             assert project is not None and project.reward_bundle is not None
             snapshot_ref = project.reward_bundle.snapshot
@@ -494,6 +496,23 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
             assert await runtime.validate_training_reward(scope, weighted, context) == {
                 "reward_bundle": version.id
             }
+            factory = convert_dsl_to_xyflow(
+                dsl.replace(
+                    project.reward_bundle.studio_entry,
+                    "/workspace/train/pyromind_reward_worker.py:build_reward",
+                )
+            )
+            factory["nodes"][0]["data"]["config"]["kwargs"] = json.dumps(
+                {"entry": project.reward_bundle.studio_entry, "environment": {}}
+            )
+            assert await runtime.validate_training_reward(scope, factory, context) == {
+                "reward_bundle": version.id
+            }
+            factory["nodes"][0]["data"]["config"]["kwargs"] = json.dumps(
+                {"entry": "/workspace/other.py:score", "environment": {}}
+            )
+            with pytest.raises(ValueError, match="Reward Custom Entry"):
+                await runtime.validate_training_reward(scope, factory, context)
             wrong_weight = convert_dsl_to_xyflow(
                 dsl.replace("weight=1.0", "weight=0.0")
             )

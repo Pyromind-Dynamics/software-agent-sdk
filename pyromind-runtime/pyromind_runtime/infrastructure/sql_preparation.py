@@ -173,7 +173,11 @@ class SQLPreparationStore:
                 return False
             if view.approved_reward != bundle:
                 updated = view.model_copy(
-                    update={"approved_reward": bundle, "revision": view.revision + 1}
+                    update={
+                        "approved_reward": bundle,
+                        "reward_approval_id": bundle.approval_id,
+                        "revision": view.revision + 1,
+                    }
                 )
                 conn.execute(
                     preparations.update()

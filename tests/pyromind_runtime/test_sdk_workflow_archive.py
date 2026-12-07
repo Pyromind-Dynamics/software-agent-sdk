@@ -446,3 +446,33 @@ async def test_legacy_dataset_archive_recovers_only_equivalent_validated_graph(
         )
     else:
         assert not receipts
+
+
+def test_bound_reward_archive_preserves_frozen_identity_without_transport_key():
+    entry = "/workspace/frozen/content/studio_entry.py:studio_reward"
+    original = {
+        "name": "training",
+        "nodes": [
+            {
+                "id": "reward",
+                "data": {
+                    "nodeType": "RewardItemBuilderCustomNode",
+                    "config": {"entry": entry, "weight": 1.0},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    bound = deepcopy(original)
+    config = bound["nodes"][0]["data"]["config"]
+    config.update(
+        entry="/workspace/frozen/training-runtime/pyromind_reward_worker.py:build_reward",
+        kwargs=json.dumps(
+            {"entry": entry, "environment": {"DF_API_KEY": "private-transport-key"}}
+        ),
+    )
+    portable = portable_sdk_workflow(bound)
+    assert portable == portable_sdk_workflow(original)
+    assert "private-transport-key" not in json.dumps(portable)
+    config["weight"] = 0.5
+    assert portable_sdk_workflow(bound) != portable

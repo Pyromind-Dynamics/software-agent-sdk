@@ -65,12 +65,33 @@ def business_reward(
     ]
 ```
 
-- 相同输入必须得到相同分数；不要调用外部不可控服务或读取明文凭证。
+- 规则评分保持确定性；使用模型 Judge 时沿用已复核的模型、规则和调用配置。
 - 返回长度必须与 completions 一致；处理嵌套 completion 前先规范化结构。
 - `entry` 使用已落位并核对的 Storage 路径；`kwargs` 非空时代表 factory 参数 YAML。
 - 多个 reward 通过 `RewardConfigBuilderNode.reward_item_1...reward_item_5` 组合。
-- 任务已提供冻结评分入口时，直接用原 `entry`，默认以 `weight=1`、空 `kwargs` 接入
-  `RewardConfigBuilderNode`，按训练方案组合奖励并连接到训练节点的 `reward_config`。
+- 冻结 Reward 使用模型 Judge 时，`submit_workflow` 会自动将原冻结入口包装为 factory，
+  通过 `kwargs` 传入已复核的 Judge 配置。平台当前把这些参数明文保存到任务配置，
+  包括 API key。单独准备或本地复现 factory 时可调用以下 helper，不要打印返回的 `kwargs`。
+
+```python
+from pyromind_common.platform.preparation import StagingDirectory
+from pyromind_common.platform.reward_worker import prepare_training_reward
+
+worker = prepare_training_reward(
+    entry=frozen_studio_entry,
+    manifest_sha256=frozen_manifest_sha256,
+    staging=StagingDirectory.mounted(training_assets_directory),
+)
+reward_dsl = (
+    'reward = RewardItemBuilderCustomNode(name="rubric", weight=1.0, '
+    f'entry={worker["entry"]!r}, kwargs={worker["kwargs"]!r})'
+)
+```
+
+将 `reward_dsl` 的字面量节点定义写入正式 DSL。factory 只提供执行配置，评分仍调用原冻结入口。
+生成文件应放在训练可读的 Storage 目录。
+本地复现时可清除独立进程的 `DF_*` 环境变量，按 `kwargs` 调用 factory，
+再用实际图像执行返回的评分函数。将该 reward 接入 `RewardConfigBuilderNode` 和训练节点的 `reward_config`。
 
 ## DSL 回填
 

@@ -117,7 +117,7 @@ print(task.task_id, task.status)
 
 用户给的样本足以完成本轮目标时，按给定数据和预算提交计划，注明小样本能验证的内容。扩大语料、额外人审或正式训练可作为后续建议，留到审阅之后决定。
 
-训练请求在路线确定后继续到可审阅计划；SFT 和规则 RL 直接调用 set_preparation_plan，rubric-RL 在用户确认冻结且同批预测重评通过后调用。传 baseline_run_id、training_method 和 route_evidence。明确的仅评测请求在报告处结束。
+训练请求在路线确定后，用 set_preparation_plan 提交训练方法和路线依据。Runtime 默认绑定本会话已完成的基线。rubric-RL 在用户批准并保存 Reward 包后即可提交。明确的仅评测请求在报告处结束。
 
 ## 可审阅计划
 

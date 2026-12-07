@@ -69,7 +69,11 @@ export class PiEventNormalizer {
         }
         return [this.make("message.delta", payload)];
       }
-      case "message_end": return this.endMessage(event.message, directReply, projectDialogue);
+      case "message_end": {
+        // A preparation callback can finish the user's request without a new user turn.
+        const callbackReply = preparation && !!this.taskId && /^(?:preparation-evidence|preparation-review):/.test(this.taskId);
+        return this.endMessage(event.message, directReply, projectDialogue, callbackReply);
+      }
       case "tool_execution_start":
         this.toolArguments.set(event.toolCallId, { args: sanitizeJson(event.args), turnId: this.turnId });
         return [this.make("tool.started", {
@@ -140,7 +144,7 @@ export class PiEventNormalizer {
     return [this.make("message.started", { message_id: this.messageId, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content: messageContent(message) })];
   }
 
-  private endMessage(message: AgentMessage, directReply: boolean, projectDialogue: boolean): RunnerEvent[] {
+  private endMessage(message: AgentMessage, directReply: boolean, projectDialogue: boolean, callbackReply: boolean): RunnerEvent[] {
     if (message.role !== "user" && message.role !== "assistant") return [];
     const id = this.messageRole === message.role && this.messageId ? this.messageId : randomUUID();
     this.messageId = undefined;
@@ -151,18 +155,18 @@ export class PiEventNormalizer {
       : undefined);
     // A final answer contains no tool calls. Intermediate tool commentary stays internal.
     let reply: string | undefined;
-    if ((directReply || projectDialogue) && message.role === "assistant" && message.stopReason === "stop"
+    if ((directReply || projectDialogue || callbackReply) && message.role === "assistant" && message.stopReason === "stop"
       && !message.content.some(block => block.type === "toolCall")) {
       const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n").trimStart();
       const marked = text.startsWith(PUBLIC_REPLY_HEADER);
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
       // Code spans can be identified safely once the complete reply is available.
       const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
-      if (!REASONING_TAG.test(prose)) reply = body.trim();
+      if ((!callbackReply || marked) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,
-      ...(directReply && reply !== undefined ? { preparation_reply: reply } : {}),
+      ...((directReply || callbackReply) && reply !== undefined ? { preparation_reply: reply } : {}),
       ...(projectDialogue && message.role === "assistant" && (reply || this.streamedProjectReply)
         ? { project_reply: reply || null } : {}),
     })];

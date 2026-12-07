@@ -41,6 +41,7 @@ from pyromind_common.platform.recipe import (
     dataset_submission_filename,
     read_prepared_dataset_recipe,
 )
+from pyromind_common.platform.reward_worker import bind_training_rewards
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
@@ -377,7 +378,6 @@ class _ProjectTaskContext(BaseModel):
     task_id: str
     attempt: int = Field(ge=1, strict=True)
     out_ids: dict[str, str]
-    is_current_turn: bool = False
     blocked_by: list[str] = Field(default_factory=list)
     waiting_for: list[str] = Field(default_factory=list)
     checkpoint_directory: str | None = None
@@ -444,8 +444,7 @@ def submit_workflow(
         (
             entry
             for entry in executions
-            if entry.is_current_turn
-            and not entry.blocked_by
+            if not entry.blocked_by
             and not entry.waiting_for
             and out_id in entry.out_ids.values()
         ),
@@ -453,12 +452,9 @@ def submit_workflow(
     )
     if executions and execution is None:
         raise ValueError(
-            "Project submission requires an out_id from the matching task and "
-            "attempt marked is_current_turn in PYROMIND_PROJECT_EXECUTIONS, "
-            "not PYROMIND_TASK_CONTEXTS or another ready task. "
-            "If out_ids is empty or the task is blocked_by or waiting_for, "
-            "end the turn and wait for Runtime scheduling; refresh the context "
-            "when resuming."
+            "Use the out_id from the ready Project task and attempt in "
+            "PYROMIND_PROJECT_EXECUTIONS. Refresh its context and check "
+            "blocked_by and waiting_for."
         )
     if execution is not None and execution.requires_dataset_studio:
         if out_id != execution.out_ids.get("data_preparation"):
@@ -498,6 +494,7 @@ def submit_workflow(
     _check_sft_answer_fields(workflow)
     _check_inference_storage(client, workflow)
     prepared = materialize_runtime_environment(workflow)
+    bind_training_rewards(prepared)
     if execution is not None and execution.requires_checkpoint_watch:
         retain_checkpoints_for_evaluation(prepared)
     request = TrainingTaskCreateRequest(
@@ -512,14 +509,16 @@ def submit_workflow(
                 "Platform rejected the submission; inspect validation and permissions",
                 status_code=exc.status_code,
             ) from None
+        cause = f"HTTP {exc.status_code}" if exc.status_code else "no HTTP status"
         raise WorkflowSubmissionUncertain(
-            "Submission result is unconfirmed; check the platform or callback "
-            "before submitting again"
+            f"Studio creation unconfirmed ({cause}). Use client.studio.list() "
+            "to check the submitted name and time, then verify the matching workflow."
         ) from None
-    except (RequestException, ValidationError, ValueError):
+    except (RequestException, ValidationError, ValueError) as exc:
         raise WorkflowSubmissionUncertain(
-            "Submission result is unconfirmed; check the platform or callback "
-            "before submitting again"
+            f"Studio creation unconfirmed ({type(exc).__name__}). "
+            "Check client.studio.list() for the submitted name and time, "
+            "then verify the matching workflow."
         ) from None
     if not response.task_id:
         raise WorkflowSubmissionUncertain("Platform returned no task ID")

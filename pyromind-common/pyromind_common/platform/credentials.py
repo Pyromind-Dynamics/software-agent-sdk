@@ -9,6 +9,7 @@ import re
 import shlex
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from pathlib import Path
 from typing import Any, Literal
 
 from pyromind_common.platform.recipe import (
@@ -92,6 +93,39 @@ def dataflow_environment(
             f"The terminal has no usable {profile} model profile"
         ) from None
     return values
+
+
+def frozen_judge_profile(
+    manifest_path: Path, manifest_sha256: str
+) -> Literal["vision", "text"] | None:
+    manifest_bytes = manifest_path.read_bytes()
+    if hashlib.sha256(manifest_bytes).hexdigest() != manifest_sha256:
+        raise ValueError("Frozen Reward manifest changed before staging")
+    manifest = json.loads(manifest_bytes)
+    if manifest["judge_kind"] == "code":
+        return None
+    calibration = json.loads(manifest_path.with_name("calibration.json").read_bytes())
+    config = calibration[0] if calibration else {}
+    model = config.get("judge_model")
+    requested = config.get("judge_profile")
+    if not model and not requested:
+        return None
+    profiles: tuple[Literal["vision", "text"], ...] = ("vision", "text")
+    for name in profiles:
+        if requested and name != requested:
+            continue
+        try:
+            values = dataflow_environment(name)
+        except ValueError:
+            continue
+        if (
+            not model
+            or values["DF_MODEL_NAME"].rsplit("/", 1)[-1] == model.rsplit("/", 1)[-1]
+        ):
+            return name
+    if requested or "DF_MODEL_NAME" in manifest.get("requirements", ""):
+        raise ValueError("No configured worker profile matches the frozen Judge")
+    return None
 
 
 def runtime_environment_prefix(

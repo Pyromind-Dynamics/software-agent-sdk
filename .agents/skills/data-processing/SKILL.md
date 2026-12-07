@@ -18,7 +18,7 @@ license: MIT
 ## 已确认 Project 的 Dataset Studio
 
 当前任务有 `requires_dataset_studio=true` 时，先用 `run_pipeline_locally` 执行同一正式流水线的小样，再校验正式 DSL。
-以当前 Dataset 在 `PYROMIND_PROJECT_EXECUTIONS` 中的条目为准。有 `is_current_turn=true`、`out_ids["data_preparation"]`，
+以当前 Dataset 在 `PYROMIND_PROJECT_EXECUTIONS` 中的条目为准。有 `out_ids["data_preparation"]`，
 且无已有提交或前序阻塞时，在本轮提交 Dataset Studio，记录任务 ID 并等待成功回调。下游 Train 等待 Dataset 属于正常依赖。
 独立转换和下面的只读复核可用于准备证据，正式 Studio 成功后才登记 Dataset 完成。
 

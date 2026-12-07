@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 
+from pyromind_common.platform.reward_worker import REWARD_FACTORY_FILENAME
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 
@@ -51,7 +53,17 @@ def validate_reward_workflow(workflow: JsonObject, bundle: RewardBundle) -> None
                 config, dict
             ):
                 continue
-            if config.get("entry") == bundle.studio_entry:
+            entry = config.get("entry")
+            if isinstance(entry, str) and entry.endswith(
+                f"/{REWARD_FACTORY_FILENAME}:build_reward"
+            ):
+                try:
+                    parameters = json.loads(str(config.get("kwargs", "")))
+                except ValueError:
+                    parameters = None
+                if isinstance(parameters, dict):
+                    entry = parameters.get("entry")
+            if entry == bundle.studio_entry:
                 weight = config.get("weight", 1)
                 if (
                     isinstance(weight, (int, float))

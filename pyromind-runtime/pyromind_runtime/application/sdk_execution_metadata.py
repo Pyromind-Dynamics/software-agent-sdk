@@ -21,6 +21,7 @@ from pyromind_common.platform.recipe import (
     compose_recipe,
     read_prepared_dataset_recipe,
 )
+from pyromind_common.platform.reward_worker import portable_reward_config
 from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
     validate_replay_binding,
@@ -148,6 +149,8 @@ def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
                 raise ValueError("Invalid W&B credential reference")
             if key:
                 config["wandb_api_key"] = "WANDB_API_KEY"
+        if data["nodeType"] == "RewardItemBuilderCustomNode":
+            portable_reward_config(config)
     for edge in edges:
         if not isinstance(edge, dict):
             raise ValueError("Invalid Studio edge")
@@ -670,7 +673,8 @@ def _bind_sdk_metadata(
                 and previous.dataset_recipe != request.dataset_recipe
             )
             or previous.summary.get("metadata_source") != "studio_task"
-            or portable_sdk_workflow(request.workflow) != previous.workflow
+            or portable_sdk_workflow(request.workflow)
+            != portable_sdk_workflow(previous.workflow)
         ):
             raise ValueError(
                 "SDK execution metadata is already frozen with different facts"

@@ -11,6 +11,7 @@ from harness_adapter.pi_adapter.business_tool_host import (
     PyromindBusinessToolHost,
     ToolExecutionContext,
 )
+from pyromind_agent_server.api.execution_view import execution_event, execution_snapshot
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.commands import (
     UserMessageCommand,
@@ -509,22 +510,65 @@ async def test_callback_arriving_during_create_waits_for_task_registration(tmp_p
     await runtime.close()
 
 
-async def test_default_workflow_callback_reports_without_starting_a_turn(tmp_path):
+@pytest.mark.parametrize(
+    ("status", "reason", "expected"),
+    [
+        ("Succeeded", None, "工作流任务 task-123 已完成。"),
+        (
+            "Failed",
+            "Missing loader field gt",
+            "工作流任务 task-123 失败。\n\nMissing loader field gt",
+        ),
+    ],
+)
+async def test_default_workflow_callback_reports_without_starting_a_turn(
+    tmp_path, status, reason, expected
+):
     runtime, adapter, _, context = await _runtime(tmp_path)
     try:
         conversation_id = "workflow-conversation"
         await runtime.prepare_workflow_execution(conversation_id, "/train.py", context)
-        await runtime.deliver_external_task_status(
-            conversation_id, task_id="task-123", status="Succeeded"
-        )
+        for _ in range(2):
+            await runtime.deliver_external_task_status(
+                conversation_id, task_id="task-123", status=status, error_summary=reason
+            )
         assert not any(
             entry[1].trigger_turn for entry in adapter.external_task_notifications
         )
-        assert any(
-            event.type == "message.completed"
+        store = FileProductStore(tmp_path / conversation_id)
+        notices = [
+            event
+            for event in store.replay()
+            if event.type == "message.completed"
             and event.payload.get("message_id") == "external-task:task-123:notice"
-            for event in FileProductStore(tmp_path / conversation_id).replay()
+        ]
+        (notice,) = notices
+        assert execution_event(notice).payload["content"] == [
+            {"type": "text", "text": expected}
+        ]
+        snapshot = store.load_snapshot()
+        (message,) = (
+            item
+            for item in snapshot.timeline
+            if item.kind == "message" and item.item_id == notice.payload["message_id"]
         )
+        legacy = snapshot.model_copy(
+            update={
+                "timeline": (
+                    message.model_copy(
+                        update={
+                            "preparation_reply": None,
+                            "content": (TextContent(text="old notice"),),
+                        }
+                    ),
+                )
+            }
+        )
+        for history in (snapshot, legacy):
+            assert any(
+                item.kind == "message" and item.content == (TextContent(text=expected),)
+                for item in execution_snapshot(history).timeline
+            )
     finally:
         await runtime.close()
 

@@ -177,6 +177,23 @@ test("only a direct preparation turn exposes the Main answer", () => {
   }
 });
 
+test("preparation callbacks publish only a marked, completed assistant reply", () => {
+  for (const task of ["preparation-evidence:baseline", "preparation-review:plan"]) {
+    const normalizer = new PiEventNormalizer("s", "callback", [], new Map(), task);
+    const finish = (text: string, stopReason = "stop", extra: unknown[] = []) =>
+      normalizer.translate({ type: "message_end", message: {
+        role: "assistant", stopReason, content: [{ type: "text", text }, ...extra],
+        usage: { input: 1, output: 1, cacheRead: 0, cost: { total: 0 } },
+      } } as unknown as AgentSessionEvent, false, true)[0]!;
+    const reply = finish("[[echomind:reply]]评分因证书错误中断");
+    assert.equal(reply.taskId, task);
+    assert.equal(reply.payload.preparation_reply, "评分因证书错误中断");
+    assert.equal(finish("internal").payload.preparation_reply, undefined);
+    assert.equal(finish("[[echomind:reply]]<think>internal").payload.preparation_reply, undefined);
+    assert.equal(finish("[[echomind:reply]]draft", "toolUse", [{ type: "toolCall" }]).payload.preparation_reply, undefined);
+  }
+});
+
 test("project rounds publish the final answer without tool commentary or reasoning", () => {
   const normalizer = new PiEventNormalizer("manager", "run", [], new Map(), "stage-task");
   const complete = (content: unknown[], projectDialogue = true) => {

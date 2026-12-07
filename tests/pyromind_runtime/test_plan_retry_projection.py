@@ -15,6 +15,7 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
@@ -393,4 +394,30 @@ def test_runtime_task_map_uses_approved_tasks_and_bound_receipts():
         retry,
         successful_studio,
         replace_incomplete_checkpoint_training=True,
+    )
+
+
+def test_approved_retry_without_a_registered_platform_receipt():
+    previous = ExperimentExecutionView(
+        run_id="project:train:3",
+        project_id="project",
+        task_id="train",
+        task_name="Train",
+        role_id="main",
+        plan_attempt=3,
+        state="preparing",
+        report_state="not_started",
+    )
+    retry = previous.model_copy(
+        update={"run_id": "project:train:4", "plan_attempt": 4, "state": "queued"}
+    )
+    assert accepts_pending_retry(previous, retry, {})
+    submitted = previous.model_copy(update={"platform_task_id": "1803"})
+    assert not accepts_pending_retry(submitted, retry, {"1803": "running"})
+    paused = previous.model_copy(
+        update={"state": "needs_input", "blockers": ("unsubmitted_turn_paused",)}
+    )
+    assert accepts_pending_retry(paused, retry, {})
+    assert not accepts_pending_retry(
+        paused.model_copy(update={"blockers": ()}), retry, {}
     )

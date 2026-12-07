@@ -1297,6 +1297,23 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                         },
                     )
                 )
+            callback_answer = (
+                "Calibration stopped after certificate verification failed"
+            )
+            callback_id = "preparation-evidence:baseline"
+            store.append(
+                ProductEvent(
+                    conversation_id=conversation_id,
+                    task_id=callback_id,
+                    type="message.completed",
+                    payload={
+                        "role": "assistant",
+                        "message_id": "callback",
+                        "content": blocks,
+                        "preparation_reply": callback_answer,
+                    },
+                )
+            )
             project_answer = "Project evaluation is complete"
             first_chunk = "Project evaluation"
             store.append(
@@ -1354,8 +1371,11 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             messages = [i for i in view.json()["timeline"] if i["kind"] == "message"]
             assert [m["content"] for m in messages] == [
                 [{"type": "text", "text": public_answer}],
+                [{"type": "text", "text": callback_answer}],
                 [{"type": "text", "text": project_answer}],
             ]
+            assert messages[1]["task_id"] == callback_id
+            assert messages[1]["preparation_reply"] == callback_answer
             assert store.load_snapshot().timeline[0].kind == "message"
             context = RequestContext(user_id="42", profile_id=profile.profile_id)
             events = _sse_stream(
@@ -1372,6 +1392,10 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                 assert any(public_answer in frame for frame in frames)
                 assert any(
                     "event: message.delta" in frame and first_chunk in frame
+                    for frame in frames
+                )
+                assert any(
+                    callback_answer in frame and callback_id in frame
                     for frame in frames
                 )
                 assert any(project_answer in frame for frame in frames)

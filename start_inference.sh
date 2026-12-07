@@ -101,8 +101,10 @@ fi
 # LLM Configuration
 # ----------------------------------------------------------
 # LiteLLM requires a provider prefix (e.g. openai/) for custom OpenAI-compatible endpoints.
-export LLM_MODEL="${LLM_MODEL:-deepseek-v4.1-flash-1017}"
-export LLM_BASE_URL="${LLM_BASE_URL:-https://token-plan-cn-east-1.pyromind-asia.cn/v1}"
+# export LLM_MODEL="${LLM_MODEL:-deepseek-v4.1-flash-1017}"
+export LLM_MODEL="${LLM_MODEL:-gpt-6.1-sol}"
+# export LLM_BASE_URL="${LLM_BASE_URL:-https://token-plan-cn-east-1.pyromind-asia.cn/v1}"
+export LLM_BASE_URL="https://api.aivr.cc/v1"
 # export LLM_MODEL="deepseek/deepseek-v4.1-flash-1017"
 # export LLM_BASE_URL="https://openrouter.ai/api/v1"
 export OPENAI_API_KEY="${OPENAI_API_KEY:-}"
@@ -119,9 +121,12 @@ if [[ -z "${OPENAI_API_KEY:-}" ]]; then
 fi
 
 
-export DF_API_BASE_URL="https://openrouter.ai/api/v1"
-export DF_API_URL="https://openrouter.ai/api/v1/chat/completions"
-export DF_MODEL_NAME="deepseek/deepseek-v4.1-flash-1017"
+# export DF_API_BASE_URL="https://openrouter.ai/api/v1"
+# export DF_API_URL="https://openrouter.ai/api/v1/chat/completions"
+# export DF_MODEL_NAME="deepseek/deepseek-v4.1-flash-1017"
+export DF_API_BASE_URL="https://token-plan-cn-east-1.pyromind-asia.cn/v1"
+export DF_API_URL="https://token-plan-cn-east-1.pyromind-asia.cn/v1/chat/completions"
+export DF_MODEL_NAME="deepseek-v4.1-flash-1017"
 export DF_API_KEY="${DF_API_KEY:-${OPENROUTER_API_KEY:-}}"
 if [[ -z "${DF_API_KEY:-}" ]]; then
   echo "ERROR: DF_API_KEY is required. Set DF_API_KEY or OPENROUTER_API_KEY." >&2

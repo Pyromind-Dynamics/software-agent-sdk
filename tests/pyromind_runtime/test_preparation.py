@@ -475,7 +475,7 @@ def test_preparation_policy_rejects_removed_checklist_fields(preparation_setup, 
 
 
 async def test_runtime_snapshot_restore_and_project_notification(
-    preparation_setup, ready_request, tmp_path
+    preparation_setup, ready_request, tmp_path, monkeypatch
 ):
     store, owner, policy = preparation_setup
     adapter = FakeAdapter()
@@ -526,7 +526,18 @@ async def test_runtime_snapshot_restore_and_project_notification(
         command = CreateProjectCommand(
             command_id="create", expected_preparation_revision=1
         )
-        receipt = await runtime.submit_command(owner.conversation_id, command, context)
+        attach = runtime._ensure_active
+
+        async def attach_after_commit(cid, ctx):
+            (saved,) = runtime._store(cid).command_receipts(command.command_id)
+            assert saved.status == "completed"
+            return await attach(cid, ctx)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(runtime, "_ensure_active", attach_after_commit)
+            receipt = await runtime.submit_command(
+                owner.conversation_id, command, context
+            )
         assert receipt.status == "completed"
         assert (
             await runtime.submit_command(owner.conversation_id, command, context)

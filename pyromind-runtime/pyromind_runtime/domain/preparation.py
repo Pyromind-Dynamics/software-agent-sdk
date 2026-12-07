@@ -227,7 +227,9 @@ class SetPreparationPlan(ContractModel):
     )
 
     training_method: TrainingMethod | None = None
-    baseline_run_id: str | None = None
+    baseline_run_id: str | None = Field(
+        default=None, description="Defaults to the conversation's completed baseline."
+    )
     route_evidence: str | None = Field(
         default=None,
         min_length=1,
@@ -235,7 +237,7 @@ class SetPreparationPlan(ContractModel):
     )
     reward_approval_id: str | None = Field(
         default=None,
-        description="Runtime approval ID required for rubric_rl.",
+        description="Defaults to this conversation's approved Reward for rubric_rl.",
     )
 
     @classmethod

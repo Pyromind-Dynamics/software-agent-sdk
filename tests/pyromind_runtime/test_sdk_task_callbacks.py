@@ -263,6 +263,42 @@ async def test_chat_resume_scopes_sdk_submission_to_dataset_prepared_in_turn(
     )
 
 
+async def test_monitor_wakes_main_on_failure_after_project_binds_a_workflow_receipt(
+    sdk_project_runtime,
+):
+    runtime, context, project = sdk_project_runtime
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    store.apply_configuration(SessionPolicy(command_allowlist=("enqueue_task",)))
+    task_id = "restored-workflow"
+    runtime.register_external_task(scope, {"task_id": task_id, "kind": "workflow_run"})
+    monitored = runtime.task_monitor_state(scope, task_id)
+    assert monitored and not monitored.resume_auto_run
+    await runtime.deliver_external_task_status(
+        scope, task_id=task_id, status="Running", auto_run=monitored.resume_auto_run
+    )
+    await runtime.bind_plan_submission(
+        scope, project.plan.tasks[0].id, 1, context, platform_task_id=task_id
+    )
+    monitored = runtime.task_monitor_state(scope, task_id)
+    assert monitored and monitored.resume_auto_run
+    for _ in range(2):
+        await runtime.deliver_external_task_status(
+            scope,
+            task_id=task_id,
+            status="Failed",
+            error_summary="Missing field",
+            auto_run=monitored.resume_auto_run,
+            trusted_platform=True,
+        )
+    adapter = runtime._active[scope].adapter
+    assert isinstance(adapter, FakeAdapter)
+    ((_, notification, _),) = adapter.external_task_notifications
+    assert notification.trigger_turn
+    facts = json.loads(notification.hidden_text)
+    assert facts["error_summary"] == "Missing field" and facts["retry_instruction"]
+
+
 async def test_failed_baseline_retry_is_projected_signed_and_dispatched_once(
     sdk_project_runtime, monkeypatch
 ):
@@ -1473,13 +1509,3 @@ async def test_sdk_submission_context_marks_only_the_dispatched_task_attempt(
         assert [(entry["task_id"], entry["attempt"]) for entry in targets] == [
             (first.id, attempt)
         ]
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
-    client = Mock()
-    other = next(entry for entry in entries if entry["task_id"] == "other")
-    assert other["out_ids"]
-    with pytest.raises(ValueError, match="is_current_turn"):
-        submit_workflow(
-            client, {"name": "wrong-task"}, out_id=other["out_ids"]["workflow_run"]
-        )
-    client.studio.create.assert_not_called()
