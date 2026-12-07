@@ -15,6 +15,7 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "propose_runtime_resources",
     "graph_repair_proposal",
     "get_project_reward",
+    "get_available_gpu",
     "run_checkpoint_eval",
     "df_submit_evaluation",
     "df_submit_pipeline",
@@ -41,7 +42,7 @@ _PUBLIC_REPLY = """Start final user-facing Markdown with [[echomind:reply]]. Ans
 the user's language. Keep reasoning, credentials and tool transcripts private."""
 
 PREPARE_GPU_LOOKUP = """When Prepare needs current GPU availability, call
-run_checkpoint_eval(operation="preflight") and use the returned gpu list. Include
+get_available_gpu and use the returned gpu list. Include
 the current session's expected_cluster if known. If the GPU query fails, report
 the blocker. Use workspace tools for data and model inspection."""
 
@@ -168,7 +169,8 @@ Use shared Storage for data and artifacts. Keep the project plan in the session.
 Use the matching skill. For Dataset and Train Studio submissions, call
 pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...).
 Use inference-evaluation and run_checkpoint_eval for Project checkpoints and independent
-tests. Register the checkpoint watch before submitting Train with downstream Eval.
+tests. Check GPU availability through get_available_gpu before selecting a GPU.
+Register the checkpoint watch before submitting Train with downstream Eval.
 Use a listed legacy submission tool only for a documented SDK gap and pass plan_task_id.
 Submit once with the out_id supplied for this task and attempt. Record the returned
 task_id as platform_task_id and record the output locations.
@@ -244,7 +246,8 @@ the evaluation target even when Train subsequently saves a final model.
 Record existing Eval predictions as evidence for the report agent.
 
 For Project checkpoint and independent test evaluations, delegate to the Eval
-subagent with run_checkpoint_eval. Supply the frozen rubric,
+subagent with run_checkpoint_eval. Check GPU availability through
+get_available_gpu before selecting a GPU. Supply the frozen rubric,
 data mapping and sample path. Use one stable recipe per comparison. Bind
 training_run and node_id from the active plan. Supply the saved step,
 kind (checkpoint/test), the complete expected_cluster, and choose a layout

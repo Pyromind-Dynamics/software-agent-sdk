@@ -7,7 +7,7 @@ description: 模型效果评测的统一入口，包括基模 Benchmark、训后
 
 ### EchoMind 平台评测
 
-EchoMind 在项目启动前由 Main Agent 按下文生成、校验并提交 Studio Init 工作流，登记 Prepare 回执。项目内每个已保存的 checkpoint 和独立测试交给 Eval 子 Agent，使用 `run_checkpoint_eval`。先传 `operation=preflight` 和完整 `expected_cluster` 检查目标集群。使用已确认的训练 Run、工作台节点 ID、step、冻结 Rubric、样本来源和模型路径。首次生成并保存自定义脚本，后续沿用 recipe、Rubric 和同一验证集。LoRA 记录 adapter 的 checkpoint 路径和对应已验证的合并模型。资源等待、凭据错误和不确定回执均留在原任务记录，查询沿用相同的 attempt。
+EchoMind 在项目启动前由 Main Agent 按下文生成、校验并提交 Studio Init 工作流，登记 Prepare 回执。项目内每个已保存的 checkpoint 和独立测试交给 Eval 子 Agent，使用 `run_checkpoint_eval`。选卡前调用 `get_available_gpu`，已知集群时传完整 `expected_cluster`。使用已确认的训练 Run、工作台节点 ID、step、冻结 Rubric、样本来源和模型路径。首次生成并保存自定义脚本，后续沿用 recipe、Rubric 和同一验证集。LoRA 记录 adapter 的 checkpoint 路径和对应已验证的合并模型。资源等待、凭据错误和不确定回执均留在原任务记录，查询沿用相同的 attempt。
 
 启动带下游 Eval 的训练前，用 `operation=watch` 登记冻结配置。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>` 和训练图的 `output_path` 作为 `directory`。每次训练尝试使用独立 Storage 目录。Runtime 在 Studio 接收训练后开始扫描，全参 checkpoint 直接核验完整权重，LoRA checkpoint 先与原始基模合并。对应模型可推理后登记 `checkpoint-ready.json`，再由 Eval 子 Agent 提交。按每个 checkpoint 对应的模型分别评测。
 
@@ -70,7 +70,7 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 `dataset_config_path`、`evaluation_config_path`，参见
 [执行契约](references/command-node-pipeline.md)。
 
-EchoMind 需要核对当前集群的可用 GPU 时，调用 `run_checkpoint_eval(operation="preflight")`，已知会话集群时同时传入完整的 `expected_cluster`。从后端返回的 `gpu` 列表选取 `gpu_product`，并复用本轮查询结果。Prepare 的基模评测继续提交 Studio Init，GPU 预检只读取资源信息。
+EchoMind 需要核对当前集群的可用 GPU 时，调用 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。从后端返回的 `gpu` 列表选取 `gpu_product`，并复用本轮查询结果。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
 独立 SDK 客户端可用 `client.get_gpu_info(available_only=True)` 查询当前集群，返回项的 `display_name` 对应 `gpu_product`。
 
 GPU 按任务实际需求选择：结合模型规模与精度、上下文长度、媒体分辨率和并发估算显存，

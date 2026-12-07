@@ -1,7 +1,9 @@
 import json
 import re
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -1014,12 +1016,12 @@ async def test_sdk_rpc_refreshes_and_masks_rotated_keys_before_events(
     assert provider.await_count == 2
 
 
-async def test_eval_checks_project_route_before_access_key_exchange(
+async def test_cluster_preflight_checks_project_route_before_access_key_exchange(
     monkeypatch, sdk_session
 ):
     adapter, session, host = sdk_session
     session.config.update(
-        profile_id="echomind", tool_allowlist=["terminal", "run_checkpoint_eval"]
+        profile_id="echomind", tool_allowlist=["terminal", "get_available_gpu"]
     )
     session.context = replace(
         session.context, profile_id="echomind", x_cluster="cn-east-1"
@@ -1028,19 +1030,24 @@ async def test_eval_checks_project_route_before_access_key_exchange(
     monkeypatch.setattr(host, "sdk_environment", exchange)
 
     with pytest.raises(ValueError, match=r"pre2.*bound to cn-east-1"):
-        await adapter._checkpoint_eval(
-            session, {"operation": "preflight", "expected_cluster": "cn-east-1#pre2"}
+        await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "get_available_gpu",
+                "arguments": {"expected_cluster": "cn-east-1#pre2"},
+            },
         )
 
     exchange.assert_not_awaited()
 
 
-async def test_eval_reports_portal_access_key_failure_without_running_actor(
+async def test_cluster_preflight_reports_portal_access_failure_without_actor(
     monkeypatch, sdk_session
 ):
     adapter, session, host = sdk_session
     session.config.update(
-        profile_id="echomind", tool_allowlist=["terminal", "run_checkpoint_eval"]
+        profile_id="echomind", tool_allowlist=["terminal", "get_available_gpu"]
     )
     session.context = replace(session.context, profile_id="echomind")
     monkeypatch.setattr(
@@ -1057,11 +1064,8 @@ async def test_eval_reports_portal_access_key_failure_without_running_actor(
         session,
         "tool.execute",
         {
-            "tool_name": "run_checkpoint_eval",
-            "arguments": {
-                "operation": "preflight",
-                "expected_cluster": "cn-east-1#pre2",
-            },
+            "tool_name": "get_available_gpu",
+            "arguments": {"expected_cluster": "cn-east-1#pre2"},
         },
     )
 
@@ -1074,6 +1078,74 @@ async def test_eval_reports_portal_access_key_failure_without_running_actor(
     }
     assert json.loads(result["content"][0]["text"]) == result["details"]
     stage.assert_not_awaited()
+    schedule.assert_not_called()
+
+
+async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_session):
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind", tool_allowlist=["terminal", "get_available_gpu"]
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    cluster = session.context.x_cluster
+    portal = "https://eval.example/api/v1"
+    exchange = AsyncMock(
+        return_value={
+            "PYROMIND_API_KEY": "test-key",
+            "PYROMIND_BASE_URL": portal,
+            "PYROMIND_CLUSTER": cluster,
+        }
+    )
+    monkeypatch.setattr(host, "sdk_environment", exchange)
+    client = Mock()
+    client.evaluations.cluster = cluster
+    client.evaluations.base_url = portal
+    client.evaluations.list_jobs.return_value = {"items": []}
+    client.get_gpu_info.return_value = [SimpleNamespace(display_name="NVIDIA-H20")]
+    sdk = Mock(return_value=nullcontext(client))
+    monkeypatch.setattr("harness_adapter.pi_adapter.adapter.PyroMindAPIClient", sdk)
+    schedule = Mock()
+    monkeypatch.setattr(adapter, "_schedule_evaluations", schedule)
+
+    tools = {spec["name"]: spec for spec in adapter._tool_specs(session)}
+    assert "run_checkpoint_eval" not in tools
+    assert set(tools["get_available_gpu"]["input_schema"]["properties"]) == {
+        "expected_cluster"
+    }
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "get_available_gpu", "arguments": {}},
+    )
+
+    assert result["details"]["cluster"] == cluster
+    assert result["details"]["gpu"] == ["NVIDIA-H20"]
+    assert result["details"]["jobs"] == {"reachable": True}
+    sdk.assert_called_once_with(
+        api_key="test-key", base_url=portal, cluster=cluster, max_retries=0
+    )
+    client.get_gpu_info.assert_called_once_with(available_only=True)
+    client.evaluations.list_jobs.assert_called_once_with(page_size=1)
+    client.evaluations.create_job.assert_not_called()
+    client.evaluations.create_run.assert_not_called()
+    schedule.assert_not_called()
+
+    session.config["tool_allowlist"] = ["terminal", "run_checkpoint_eval"]
+    tools = {spec["name"]: spec for spec in adapter._tool_specs(session)}
+    assert "get_available_gpu" not in tools
+    assert tools["run_checkpoint_eval"]["input_schema"]["properties"]["operation"][
+        "enum"
+    ] == ["submit", "inspect", "watch"]
+    with pytest.raises(ValueError, match="Invalid Eval request"):
+        await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "run_checkpoint_eval",
+                "arguments": {"operation": "preflight", "expected_cluster": cluster},
+            },
+        )
+    exchange.assert_awaited_once()
     schedule.assert_not_called()
 
 

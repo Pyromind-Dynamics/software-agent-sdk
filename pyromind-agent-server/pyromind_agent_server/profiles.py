@@ -88,6 +88,7 @@ _PREPARATION_TOOLS = (
     "terminal",
     "ask_user",
     "set_preparation_plan",
+    "get_available_gpu",
     "run_checkpoint_eval",
     "validate_workflow_dsl",
     "get_storage_url",
@@ -118,7 +119,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=66,
+    configuration_version=67,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",

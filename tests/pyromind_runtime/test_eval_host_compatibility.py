@@ -147,11 +147,12 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
                 ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()
             )
             # This test uses debug identity without the platform session
-            # credential required to expose the Evaluation SDK tool.
+            # credential required to expose the EchoMind SDK tools.
             expected_tools = set(session.config["tool_allowlist"]) - native
-            assert "run_checkpoint_eval" in expected_tools
+            echo_sdk_tools = {"get_available_gpu", "run_checkpoint_eval"}
+            assert echo_sdk_tools <= expected_tools
             assert {item["name"] for item in adapter._tool_specs(session)} == (
-                expected_tools - {"run_checkpoint_eval"}
+                expected_tools - echo_sdk_tools
             )
             assert not (session.workspace_root / "pi" / "subagents").exists()
 

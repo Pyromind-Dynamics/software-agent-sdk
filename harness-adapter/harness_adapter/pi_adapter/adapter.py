@@ -94,7 +94,7 @@ from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalRequest,
     CheckpointEvaluation,
     CheckpointEvalWatch,
-    EvaluationPreflight,
+    ClusterPreflightRequest,
     InvalidEvaluationScript,
     can_repair_evaluation,
     check_evaluation_routes,
@@ -862,10 +862,13 @@ class PiAdapter:
         )
 
     def _checkpoint_eval_enabled(self, session: _PiSession) -> bool:
+        return self._echomind_sdk_tool_enabled(session, "run_checkpoint_eval")
+
+    def _echomind_sdk_tool_enabled(self, session: _PiSession, name: str) -> bool:
         return (
             self._platform_sdk_enabled(session)
             and session.context.profile_id == "echomind"
-            and "run_checkpoint_eval" in (session.config.get("tool_allowlist") or ())
+            and name in (session.config.get("tool_allowlist") or ())
         )
 
     def wake_checkpoint_evaluations(self, conversation_id: str) -> None:
@@ -1036,7 +1039,7 @@ class PiAdapter:
                 refresh_watch, ledger, watch, storage, producer=producer, steps=steps
             )
         else:
-            client = await self._checkpoint_sdk_client(session)
+            client = await self._cluster_sdk_client(session)
             if client is None:
                 return []
             with client:
@@ -1265,7 +1268,7 @@ class PiAdapter:
             "checkpoint_report_validation",
         )
 
-    async def _checkpoint_sdk_client(
+    async def _cluster_sdk_client(
         self, session: _PiSession
     ) -> PyroMindAPIClient | None:
         env = await self._business_tools.sdk_environment(
@@ -1283,6 +1286,47 @@ class PiAdapter:
             max_retries=0,
         )
 
+    def _require_bound_cluster(
+        self, session: _PiSession, expected_cluster: str | None
+    ) -> str | None:
+        route = session.context.x_cluster
+        if expected_cluster and expected_cluster != route:
+            raise ValueError(
+                f"Requested {expected_cluster}, but the project "
+                f"is bound to {route or 'no cluster'}"
+            )
+        return route
+
+    async def _cluster_preflight(
+        self, session: _PiSession, arguments: JsonObject
+    ) -> JsonObject:
+        if not self._echomind_sdk_tool_enabled(session, "get_available_gpu"):
+            raise PermissionError(
+                "Cluster preflight requires an authorized EchoMind SDK session"
+            )
+        try:
+            request = ClusterPreflightRequest.model_validate(arguments)
+        except ValidationError:
+            raise ValueError(
+                "Cluster preflight accepts only an optional expected_cluster"
+            ) from None
+        route = self._require_bound_cluster(session, request.expected_cluster)
+        try:
+            sdk = await self._cluster_sdk_client(session)
+            if sdk is None or not route:
+                raise PermissionError(
+                    "Evaluation credentials are unavailable for this cluster"
+                )
+        except PermissionError as error:
+            return {
+                "status": "waiting",
+                "stage": "access_key",
+                "cluster": route,
+                "reason": str(error),
+            }
+        with sdk as client:
+            return await asyncio.to_thread(check_evaluation_routes, client)
+
     async def _checkpoint_eval(
         self,
         session: _PiSession,
@@ -1294,9 +1338,7 @@ class PiAdapter:
             raise PermissionError("Eval requires an authorized EchoMind SDK session")
         operation = arguments.get("operation")
         try:
-            if operation == "preflight":
-                request = EvaluationPreflight.model_validate(arguments)
-            elif operation == "watch":
+            if operation == "watch":
                 request = CheckpointEvalWatch.model_validate(arguments)
             elif operation == "inspect" and {"run_id", "attempt_id"} & arguments.keys():
                 request = CheckpointEvalInspection.model_validate(arguments)
@@ -1315,12 +1357,7 @@ class PiAdapter:
             and not resume_legacy_baseline
         ):
             raise ValueError("Submit new Prepare baselines through Studio Init")
-        route = session.context.x_cluster
-        if request.expected_cluster and request.expected_cluster != route:
-            raise ValueError(
-                f"Eval requested {request.expected_cluster}, but the project "
-                f"is bound to {route or 'no cluster'}"
-            )
+        route = self._require_bound_cluster(session, request.expected_cluster)
         if isinstance(request, CheckpointEvalWatch) or (
             isinstance(request, CheckpointEvalRequest) and request.operation == "submit"
         ):
@@ -1403,7 +1440,7 @@ class PiAdapter:
                 "managed": stage is not None,
             }
         try:
-            sdk = await self._checkpoint_sdk_client(session)
+            sdk = await self._cluster_sdk_client(session)
         except PermissionError as error:
             return {
                 "status": "waiting",
@@ -1419,8 +1456,6 @@ class PiAdapter:
                 "reason": "Evaluation credentials are unavailable for this cluster",
             }
         with sdk as client:
-            if isinstance(request, EvaluationPreflight):
-                return await asyncio.to_thread(check_evaluation_routes, client)
             if self._eval_storage is None or self._checkpoint_store is None:
                 raise RuntimeError("Evaluation project Storage is unavailable")
             project = str(session.config.get("resource_scope") or session.session_id)
@@ -1666,6 +1701,19 @@ class PiAdapter:
             if self._sdk_context_provider is not None:
                 migrated_tools = migrated_tools | _SDK_DIRECT_SUBMISSION_TOOLS
             specs = [spec for spec in specs if spec["name"] not in migrated_tools]
+        if self._echomind_sdk_tool_enabled(session, "get_available_gpu"):
+            specs.append(
+                {
+                    "name": "get_available_gpu",
+                    "description": (
+                        "Check available GPU products and Eval Jobs access on the "
+                        "bound EchoMind cluster without submitting work. Use the gpu "
+                        "list to choose gpu_product. Include the full expected_cluster "
+                        "if known."
+                    ),
+                    "input_schema": ClusterPreflightRequest.model_json_schema(),
+                }
+            )
         if self._checkpoint_eval_enabled(session):
             submit_fields = CheckpointEvalRequest.model_json_schema()["properties"]
             watch_fields = CheckpointEvalWatch.model_json_schema()["properties"]
@@ -1675,9 +1723,7 @@ class PiAdapter:
                 {
                     "name": "run_checkpoint_eval",
                     "description": (
-                        "Preflight checks GPU availability and Eval job access "
-                        "in the backend without submitting work. "
-                        "Use its gpu field for Prepare GPU availability. "
+                        "Use get_available_gpu to look up available GPUs. "
                         "Supply operation and expected_cluster if known. "
                         "For inspect, supply just run_id or attempt_id. "
                         "Submit requires checkpoint, recipe, rubric and sample_data. "
@@ -1712,7 +1758,7 @@ class PiAdapter:
                             "attempt_id": {"type": "string"},
                             "operation": {
                                 "type": "string",
-                                "enum": ["preflight", "submit", "inspect", "watch"],
+                                "enum": ["submit", "inspect", "watch"],
                             },
                         },
                         "additionalProperties": False,
@@ -3578,10 +3624,12 @@ class PiAdapter:
             if not isinstance(tool_arguments, dict):
                 raise ValueError("tool arguments must be an object")
             arguments = dict(tool_arguments)
-            if tool_name == "run_checkpoint_eval":
-                async with session.eval_lock, self._eval_slots:
-                    result = await self._checkpoint_eval(session, arguments)
-                if arguments.get("operation") != "preflight":
+            if tool_name in {"get_available_gpu", "run_checkpoint_eval"}:
+                if tool_name == "get_available_gpu":
+                    result = await self._cluster_preflight(session, arguments)
+                else:
+                    async with session.eval_lock, self._eval_slots:
+                        result = await self._checkpoint_eval(session, arguments)
                     self._schedule_evaluations(session)
                 return {
                     "content": [{"type": "text", "text": json.dumps(result)}],

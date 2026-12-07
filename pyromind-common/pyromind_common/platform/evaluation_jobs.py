@@ -62,10 +62,9 @@ _EVAL_ANSWER_HELPERS = (*_EVAL_LEGACY_HELPERS, echomind_extract_json_object)
 _EVAL_HOST_HELPERS = (*_EVAL_ANSWER_HELPERS, echomind_split_generation)
 
 
-class EvaluationPreflight(BaseModel):
+class ClusterPreflightRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_cluster: str | None = None
-    operation: Literal["preflight"]
 
 
 class CheckpointEvalInspection(BaseModel):
@@ -99,6 +98,10 @@ def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> 
     return detail
 
 
+def _available_gpu_products(client: PyroMindAPIClient) -> list[str | None]:
+    return [card.display_name for card in client.get_gpu_info(available_only=True)]
+
+
 def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
     """Probe the selected account and route without creating platform resources."""
 
@@ -108,10 +111,7 @@ def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
         "portal": client.evaluations.base_url,
     }
     for name, request in (
-        (
-            "gpu",
-            lambda: [c.display_name for c in client.get_gpu_info(available_only=True)],
-        ),
+        ("gpu", lambda: _available_gpu_products(client)),
         (
             "jobs",
             lambda: {
@@ -809,12 +809,10 @@ class CheckpointEvaluation:
             else:
                 if self.request.inference_mode == "local":
                     try:
-                        cards = client.get_gpu_info(available_only=True)
+                        products = _available_gpu_products(client)
                     except (TokenError, PyroMindAPIError) as error:
                         return {**state, **evaluation_sdk_failure(error, "gpu_check")}
-                    if not any(
-                        c.display_name == self.request.gpu_product for c in cards
-                    ):
+                    if self.request.gpu_product not in products:
                         state.update(status="waiting", reason="gpu_unavailable")
                         write_receipt(self.receipt, state)
                         return state

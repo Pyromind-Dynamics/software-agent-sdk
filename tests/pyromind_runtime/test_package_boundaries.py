@@ -566,9 +566,11 @@ def test_preparation_policy_is_trusted_profile_configuration():
     selected = ECHOMIND_PRODUCT_PROFILE.for_model(model_id)
     assert selected is not ECHOMIND_PRODUCT_PROFILE
     assert "run_checkpoint_eval" in tools
+    assert "get_available_gpu" in tools
     for profile in (ECHOMIND_PRODUCT_PROFILE, selected):
-        assert 'run_checkpoint_eval(operation="preflight")' in profile.instructions
+        assert "get_available_gpu" in profile.instructions
         assert "Studio Init" in profile.instructions
+        assert "get_available_gpu" in (profile.development_product_instructions or "")
     assert "set_preparation_plan" in selected.instructions
     assert "frozen-reward-evaluation" not in selected.instructions
     assert selected.development_product_instructions
@@ -602,6 +604,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "graph_repair_proposal",
     }.intersection(tools)
     assert set(ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()) == {
+        "get_available_gpu",
         "run_checkpoint_eval",
         "read",
         "find",
