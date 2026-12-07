@@ -70,7 +70,8 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 `dataset_config_path`、`evaluation_config_path`，参见
 [执行契约](references/command-node-pipeline.md)。
 
-可用 `client.get_gpu_info(available_only=True)` 查询客户端所在集群的可用 GPU，返回项的 `display_name` 对应 `gpu_product`。
+EchoMind 需要核对当前集群的可用 GPU 时，调用 `run_checkpoint_eval(operation="preflight")`，已知会话集群时同时传入完整的 `expected_cluster`。从后端返回的 `gpu` 列表选取 `gpu_product`，并复用本轮查询结果。Prepare 的基模评测继续提交 Studio Init，GPU 预检只读取资源信息。
+独立 SDK 客户端可用 `client.get_gpu_info(available_only=True)` 查询当前集群，返回项的 `display_name` 对应 `gpu_product`。
 
 GPU 按任务实际需求选择：结合模型规模与精度、上下文长度、媒体分辨率和并发估算显存，
 优先满足需求的最小卡型、最少卡数，并考虑平台资源可用性和排队情况。
@@ -78,8 +79,8 @@ GPU 按任务实际需求选择：结合模型规模与精度、上下文长度�
 不要默认使用 H200；仅在较小卡无法满足显存或必要性能要求，或用户明确指定时选用，
 并简述选卡依据。样本量大不直接等于需要大卡，可通过分批、降低并发控制资源需求。
 
-优先复用已确认的资源配置和本轮校验结果。缺少 GPU 枚举或资源字段时，只查当前节点
-定义或依据校验反馈补齐，查询结果在本轮复用。正常准备只查看用户指定的数据与当前
+优先复用已确认的资源配置和本轮校验结果。需要确认卡型可用性时使用上述查询，缺少节点
+资源字段时读当前节点定义或依据校验反馈补齐。正常准备只查看用户指定的数据与当前
 会话文件，不扫描共享 `public_data` 或其他会话来统计 GPU 用法。
 SDK 参数有具体缺口时定向读取对应参考，不先遍历源码或 schema，也不反复探测环境。
 

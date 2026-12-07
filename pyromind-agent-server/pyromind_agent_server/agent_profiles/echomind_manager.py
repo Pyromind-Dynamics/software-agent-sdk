@@ -40,6 +40,11 @@ ECHOMIND_MANAGER_DEVELOPMENT_SKILLS = (
 _PUBLIC_REPLY = """Start final user-facing Markdown with [[echomind:reply]]. Answer in
 the user's language. Keep reasoning, credentials and tool transcripts private."""
 
+PREPARE_GPU_LOOKUP = """When Prepare needs current GPU availability, call
+run_checkpoint_eval(operation="preflight") and use the returned gpu list. Include
+the current session's expected_cluster if known. If the GPU query fails, report
+the blocker. Use workspace tools for data and model inspection."""
+
 PLATFORM_SUBMISSION_HANDOFF = """When a platform submission returns a task ID,
 record its ID and submitted status. Update the workflow's task record if one
 exists. Then send a short final reply with the task ID and submitted status,
@@ -129,6 +134,8 @@ data and create and submit the Studio Init workflow yourself using inference-eva
 Register its receipt. Read the verified predictions before selecting the training route.
 
 """
+    + PREPARE_GPU_LOOKUP
+    + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF
     + "\n\n"
     + _PUBLIC_REPLY,

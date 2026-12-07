@@ -1684,8 +1684,10 @@ class PiAdapter:
                 {
                     "name": "run_checkpoint_eval",
                     "description": (
-                        "For preflight, supply only operation and expected_cluster "
-                        "to check GPU and Evaluation jobs routes. "
+                        "Preflight checks GPU availability and Eval job access "
+                        "in the backend without submitting work. "
+                        "Use its gpu field for Prepare GPU availability. "
+                        "Supply operation and expected_cluster if known. "
                         "For inspect, supply just run_id or attempt_id. "
                         "Submit requires checkpoint, recipe, rubric and sample_data. "
                         "Set sample_data to the exact dataset file path, JSON/JSONL "
@@ -3587,7 +3589,8 @@ class PiAdapter:
             if tool_name == "run_checkpoint_eval":
                 async with session.eval_lock, self._eval_slots:
                     result = await self._checkpoint_eval(session, arguments)
-                self._schedule_evaluations(session)
+                if arguments.get("operation") != "preflight":
+                    self._schedule_evaluations(session)
                 return {
                     "content": [{"type": "text", "text": json.dumps(result)}],
                     "details": result,

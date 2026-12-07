@@ -8,6 +8,7 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
     DEEPSEEK_PROMPTS,
     ECHOMIND_MANAGER_PROFILE,
     PLATFORM_SUBMISSION_HANDOFF,
+    PREPARE_GPU_LOOKUP,
 )
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
 from pyromind_runtime.application.product_instructions import DATA_FLYWHEEL_INSTRUCTIONS
@@ -117,7 +118,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=63,
+    configuration_version=64,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -157,6 +158,8 @@ inference-evaluation once the task, base model and representative inputs match.
 Register its receipt and choose the training method after the terminal result and
 prediction verification.
 Training starts after plan confirmation."""
+    + "\n\n"
+    + PREPARE_GPU_LOOKUP
     + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF,
     development_product_instructions="""Read the plan in the Project notification.

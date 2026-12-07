@@ -1050,6 +1050,8 @@ async def test_eval_reports_portal_access_key_failure_without_running_actor(
     )
     stage = AsyncMock()
     monkeypatch.setattr(adapter, "_stage_runner", stage)
+    schedule = Mock()
+    monkeypatch.setattr(adapter, "_schedule_evaluations", schedule)
 
     result = await adapter._runner_request(
         session,
@@ -1072,6 +1074,7 @@ async def test_eval_reports_portal_access_key_failure_without_running_actor(
     }
     assert json.loads(result["content"][0]["text"]) == result["details"]
     stage.assert_not_awaited()
+    schedule.assert_not_called()
 
 
 async def test_eval_watch_registers_before_exchanging_platform_credentials(
