@@ -20,6 +20,7 @@ from pyromind_runtime.application.plan_execution import (
     pause_unsubmitted_plan_execution,
     plan_evidence_instruction,
     plan_executions,
+    resumable_plan_execution,
 )
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import UserMessageCommand
@@ -29,11 +30,16 @@ from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
 from pyromind_runtime.domain.preparation import PreparationPolicy
-from pyromind_runtime.domain.snapshot import ExternalTaskState, TimelineOperation
+from pyromind_runtime.domain.snapshot import (
+    ExternalTaskState,
+    PendingPermission,
+    TimelineOperation,
+)
 from pyromind_runtime.domain.task_correlation import (
     ProjectTaskReference,
     TaskCorrelation,
 )
+from pyromind_runtime.domain.user_input import PendingUserInput, UserInputQuestion
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
@@ -442,7 +448,7 @@ async def test_pending_user_admissions_do_not_guess_the_current_turn(stopped_pro
 
 @pytest.mark.parametrize("recovered_on_read", [False, True])
 @pytest.mark.parametrize("blockers", [(), (UNSUBMITTED_TURN_PAUSED,)])
-async def test_cleared_ledger_blocker_requeues_the_same_attempt(
+async def test_pending_ledger_cannot_clear_waiting_without_the_matching_turn(
     stopped_project, monkeypatch, recovered_on_read, blockers
 ):
     case = stopped_project
@@ -471,14 +477,11 @@ async def test_cleared_ledger_blocker_requeues_the_same_attempt(
 
     await case.runtime._capture_plan_progress(case.active, case.store)
     snapshot = case.store.load_snapshot()
-    (resumed,) = snapshot.experiment_executions
-    assert resumed.run_id == case.execution.run_id
-    assert resumed.state == "queued"
-    assert not resumed.blockers and resumed.waiting_reason is None
-    [queued] = [e for e in case.store.replay() if e.type == "task.queued"]
-    assert queued.payload["task_id"] == case.runtime._continuation_id(
-        case.project, case.task.id, resumed.plan_attempt
-    )
+    (resumable,) = snapshot.experiment_executions
+    assert resumable.run_id == case.execution.run_id
+    assert resumable.state == "needs_input" and resumable.blockers == blockers
+    assert resumable_plan_execution(case.project, snapshot) == resumable
+    assert not snapshot.experiment_queue
 
 
 async def test_continue_after_model_error_reuses_the_unsubmitted_attempt(
@@ -654,19 +657,113 @@ async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(
     client.studio.create.assert_called_once()
 
 
+@pytest.mark.parametrize("resumed_status", ["pending", "in_progress"])
+async def test_sample_confirmation_keeps_scope_until_agent_resumes_ledger(
+    stopped_project, monkeypatch, resumed_status
+):
+    case = stopped_project
+    case.row.update(business_status="blocked", decision="等待确认小样标签口径")
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [case.row]})
+    )
+    case.runtime._record_execution(
+        case.store,
+        case.execution.model_copy(
+            update={"state": "needs_input", "waiting_reason": "等待确认小样标签口径"}
+        ),
+    )
+    command = UserMessageCommand(
+        command_id="accept-prelabel-sample",
+        immediate=True,
+        content=(TextContent(text="确认小样口径，继续平台全量处理"),),
+    )
+    entries = await _start_user_turn(case, command)
+    [entry] = [entry for entry in entries if entry["task_id"] == case.task.id]
+    assert not entry["is_current_turn"]
+    assert not entry["out_ids"]
+    snapshot = case.store.load_snapshot()
+    scope = case.runtime._continuation_id(case.project, case.task.id, 2)
+    assert snapshot.task_runs[command.command_id].task_id == scope
+    [waiting] = snapshot.experiment_executions
+    assert waiting.run_id == case.execution.run_id
+    assert waiting.state == "needs_input"
+    environment = await case.runtime.platform_sdk_context(
+        case.project.conversation_id, case.context
+    )
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    client = Mock()
+    client.studio.session.get_adapter.return_value = HTTPAdapter(max_retries=0)
+    client.studio.create.return_value.task_id = "confirmed-sample-submission"
+    with pytest.raises(ValueError, match="out_id"):
+        submit_workflow(
+            client,
+            {"name": "confirmed-sample", "nodes": []},
+            out_id=entry["out_ids"].get("data_preparation", ""),
+        )
+    client.studio.create.assert_not_called()
+
+    case.row.update(business_status=resumed_status, decision="小样已确认，准备提交全量")
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [case.row]})
+    )
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    environment = await case.runtime.platform_sdk_context(
+        case.project.conversation_id, case.context
+    )
+    [current] = [
+        entry
+        for entry in json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+        if entry["is_current_turn"]
+    ]
+    assert (current["task_id"], current["attempt"]) == (case.task.id, 2)
+    [resumed] = case.store.load_snapshot().experiment_executions
+    assert resumed.run_id == waiting.run_id
+    assert resumed.state == ("queued" if resumed_status == "pending" else "preparing")
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    assert (
+        submit_workflow(
+            client,
+            {"name": "confirmed-sample", "nodes": []},
+            out_id=current["out_ids"]["data_preparation"],
+        ).task_id
+        == "confirmed-sample-submission"
+    )
+    client.studio.create.assert_called_once()
+    assert not case.adapter.external_task_notifications
+
+
 @pytest.mark.parametrize(
     "case_name",
-    ["business_blocked", "external", "multiple", "upstream", "other_target"],
+    [
+        "business_blocked",
+        "hard_blocked",
+        "external",
+        "multiple",
+        "upstream",
+        "other_target",
+    ],
 )
 async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
     stopped_project, monkeypatch, case_name
 ):
     case = stopped_project
-    if case_name == "business_blocked":
+    if case_name in {"business_blocked", "hard_blocked"}:
+        case.row["business_status"] = "blocked"
+        (case.store.conversation_dir / PLAN_PATH).write_text(
+            json.dumps({"tasks": [case.row]})
+        )
         case.runtime._record_execution(
             case.store,
             case.execution.model_copy(
-                update={"state": "needs_input", "waiting_reason": "需要确认标签策略"}
+                update={
+                    "state": "needs_input",
+                    "waiting_reason": "需要确认标签策略",
+                    "blockers": ("upstream:dependency",)
+                    if case_name == "hard_blocked"
+                    else (),
+                }
             ),
         )
     elif case_name == "external":
@@ -734,7 +831,7 @@ async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
     client.studio.create.return_value.task_id = "fixture-submission"
     workflow = {"name": "explicit-submission", "nodes": []}
     out_id = entry["out_ids"].get("data_preparation", "")
-    if case_name == "upstream":
+    if case_name in {"business_blocked", "hard_blocked", "upstream"}:
         with pytest.raises(ValueError, match="out_id"):
             submit_workflow(client, workflow, out_id=out_id)
         client.studio.create.assert_not_called()
@@ -742,6 +839,62 @@ async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
         submit_workflow(client, workflow, out_id=out_id)
         client.studio.create.assert_called_once()
         assert client.studio.create.call_args.args[0].out_id == out_id
+
+
+@pytest.mark.parametrize("waiting", ["input", "permission", "terminal", "submitted"])
+async def test_sdk_context_withholds_addresses_for_waiting_or_submitted_attempts(
+    stopped_project, monkeypatch, waiting
+):
+    case = stopped_project
+    previous = await case.runtime.platform_sdk_context(
+        case.project.conversation_id, case.context
+    )
+    [ready] = json.loads(previous["PYROMIND_PROJECT_EXECUTIONS"])
+    address = ready["out_ids"]["data_preparation"]
+    if waiting == "input":
+        case.store.append(
+            ProductEvent(
+                conversation_id=case.project.conversation_id,
+                type="input.requested",
+                payload=PendingUserInput(
+                    request_id="confirm",
+                    questions=(UserInputQuestion(id="sample", prompt="确认小样"),),
+                ).model_dump(mode="json"),
+            )
+        )
+    elif waiting == "permission":
+        case.store.append(
+            ProductEvent(
+                conversation_id=case.project.conversation_id,
+                type="permission.requested",
+                payload=PendingPermission(permission_id="permission").model_dump(
+                    mode="json"
+                ),
+            )
+        )
+    else:
+        case.runtime._record_execution(
+            case.store,
+            case.execution.model_copy(
+                update={
+                    "state": "succeeded" if waiting == "terminal" else "preparing",
+                    "platform_task_id": "submitted-task"
+                    if waiting == "submitted"
+                    else None,
+                }
+            ),
+        )
+    environment = await case.runtime.platform_sdk_context(
+        case.project.conversation_id, case.context
+    )
+    [blocked] = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    assert not blocked["out_ids"]
+    for name, value in environment.items():
+        monkeypatch.setenv(name, value)
+    client = Mock()
+    with pytest.raises(ValueError, match="out_id|does not allow"):
+        submit_workflow(client, {"name": "must-wait", "nodes": []}, out_id=address)
+    client.studio.create.assert_not_called()
 
 
 async def test_ordinary_message_or_unowned_project_cannot_inherit_scope(

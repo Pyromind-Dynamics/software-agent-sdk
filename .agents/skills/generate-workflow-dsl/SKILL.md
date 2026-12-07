@@ -95,5 +95,10 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 
 ## 研发成果固化
 
-用户进入执行方案生成时，按[可重放绑定](../workflow-execution/references/replay-bindings.md)
-声明成功图的输入、输出替换位置；保留固定验证集、完整节点与脚本，不重新设计流程。
+通过 SDK 提交单个标准 LoRA `ModelTrainSFTNode`，且数据和 LoRA 配置来自对应 Builder 时，
+SDK 自动登记训练文件和 Train 输出目录的重放声明。训练文件支持直接路径或固定
+`/workspace` 根、未共享的 `PathJoinNode`；固定验证集、基模和其余配置沿用成功图。
+
+用户进入执行方案生成时，已有声明直接复用。含 Merge、自定义处理或不明确的路径绑定时，
+按[可重放绑定](../workflow-execution/references/replay-bindings.md)补充成功图的显式声明；
+保留完整节点、连线和脚本，不为适配自动识别而删除 Merge 或重新设计流程。

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any, Literal
 
+import pyarrow as pa
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
 
@@ -24,6 +25,36 @@ EXCLUDED_FILES = (
     "val_messages.jsonl",
     "verification.json",
 )
+
+
+def verify_train_reader(output: Path) -> bool:
+    for split in ("train", "val"):
+        path = output / f"{split}_messages.jsonl"
+        if not path.is_file():
+            continue
+        rows = [
+            json.loads(line)
+            for line in path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        try:
+            pa.Table.from_pylist(rows)
+        except pa.ArrowException as exc:
+            directory = output / "export-contract"
+            directory.mkdir(mode=0o700, exist_ok=True)
+            directory.chmod(0o700)
+            log_path = directory / f"{split}-reader.log"
+            descriptor = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as log:
+                os.fchmod(log.fileno(), 0o600)
+                log.write(str(exc))
+            print(
+                f"Train reader cannot load exported JSONL file={path.name} "
+                f"error={type(exc).__name__} log={log_path}",
+                file=sys.stderr,
+            )
+            return False
+    return True
 
 
 def annotation(row: dict[str, Any]) -> dict[str, Any]:
@@ -121,6 +152,8 @@ def run_exporter(
 
 
 def verify(exporter: Path, output: Path, fixed_validation: Path | None) -> int:
+    if not verify_train_reader(output):
+        return 1
     metadata_path = output / "runtime_metadata.json"
     if not metadata_path.is_file():
         print(json.dumps({"status": "skipped", "reason": "no_structured_schema"}))

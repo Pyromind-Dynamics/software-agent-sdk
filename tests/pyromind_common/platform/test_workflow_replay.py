@@ -1,8 +1,11 @@
+import shlex
 from copy import deepcopy
 
 import pytest
 
 from pyromind_common.platform.workflow_replay import (
+    attach_replay_declaration,
+    detach_replay_declaration,
     prepare_replay_binding,
     render_replay_workflow,
     replay_runtime_config,
@@ -72,6 +75,56 @@ def test_replay_restores_original_and_changes_only_declared_fields(
     assert runtime["workflow"] == original
     assert runtime["replay_binding"] == binding.model_dump(mode="json")
     assert "original_inputs" not in runtime
+
+
+def test_generated_declaration_round_trip_preserves_graph_and_extra(
+    replay_graph, binding_fields
+):
+    replay_graph["extra"] = {"label": "custom"}
+    original = deepcopy(replay_graph)
+    annotated = attach_replay_declaration(replay_graph, binding_fields)
+    clean, declaration = detach_replay_declaration(annotated)
+    assert declaration is not None
+    assert declaration == binding_fields
+    assert clean == original == replay_graph
+    assert "workflow_sha256" not in declaration
+    binding = prepare_replay_binding(clean, **declaration)
+    validate_replay_binding(clean, binding)
+
+
+def test_generated_declaration_rejects_unrestorable_metadata(
+    replay_graph, binding_fields
+):
+    binding_fields["original_inputs"]["candidate_model"] = "/workspace/wrong"
+    with pytest.raises(ValueError, match="restore"):
+        attach_replay_declaration(replay_graph, binding_fields)
+
+
+def test_shell_quoted_replay_arguments_are_safe_and_restore_exactly(
+    replay_graph, binding_fields
+):
+    original_path = "/workspace/user's model $(private)"
+    binding_fields["original_inputs"]["candidate_model"] = original_path
+    replay_graph["nodes"][0]["data"]["config"]["model_path"] = original_path
+    replay_graph["nodes"][0]["data"]["config"]["command"] = (
+        "python3 -u /workspace/eval.py --model "
+        + shlex.quote(original_path)
+        + " --out /workspace/results/original"
+    )
+    binding_fields["command_template"] = (
+        "python3 -u /workspace/eval.py --model {candidate_model!q} --out {output_uri!q}"
+    )
+    binding = prepare_replay_binding(replay_graph, **binding_fields)
+    rendered = render_replay_workflow(
+        replay_graph,
+        binding,
+        {"candidate_model": original_path, "output_uri": "/workspace/new run"},
+    )
+    assert shlex.split(rendered["nodes"][0]["data"]["config"]["command"])[-3:] == [
+        original_path,
+        "--out",
+        "/workspace/new run",
+    ]
 
 
 @pytest.mark.parametrize(

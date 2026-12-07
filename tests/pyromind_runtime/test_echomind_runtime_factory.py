@@ -17,6 +17,7 @@ from pyromind_agent_server.echomind_dataset_runtime import (
     DatasetRuntimeExecutor,
     DatasetWorkflowSpec,
 )
+from pyromind_agent_server.echomind_evaluator_runtime import EvaluatorRuntimeRouter
 from pyromind_agent_server.echomind_projects import (
     ProjectGraph,
     ProjectInfo,
@@ -70,6 +71,8 @@ def test_background_runtime_verifies_each_stage_via_bound_or_recorded_storage(
         projects_root=tmp_path, credential_store=credentials, recorded_storage=recorded
     )
     executor = scheduler.executor_registry.get(f"{kind}_runtime")
+    if isinstance(executor, EvaluatorRuntimeRouter):
+        executor = executor.workflow
     base = TrainWorkflowSpec(
         task_name="stage-task",
         conversation_id="conversation",

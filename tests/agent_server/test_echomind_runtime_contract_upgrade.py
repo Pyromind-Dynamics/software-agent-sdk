@@ -858,10 +858,11 @@ async def test_successful_debug_adoption_publishes_exact_snapshot_on_original_pr
             AsyncMock(return_value=Mock(store=slot_store, setup=setup)),
         )
         storage = Mock()
-        storage.list.return_value = {"adapter_config.json", "adapter_model.safetensors"}
+        storage.list.return_value = {"README.md"}
         storage.read.return_value = _HOOK
         build_storage = Mock(return_value=storage)
         monkeypatch.setattr(project_api, "build_evaluation_storage", build_storage)
+        monkeypatch.setattr(project_api, "_notify_resource_setup_repair", AsyncMock())
         adapter_proposal = prepare_runtime_resources(
             store.root,
             target,
@@ -877,7 +878,7 @@ async def test_successful_debug_adoption_publishes_exact_snapshot_on_original_pr
             json={"expected_digest": adapter_proposal.digest},
         )
         assert response.status_code == 409
-        assert "LoRA adapter" in response.json()["detail"]
+        assert "config.json" in response.json()["detail"]
         storage.list.assert_called_once_with("/models/adapter")
 
         storage.list.reset_mock()
@@ -886,10 +887,12 @@ async def test_successful_debug_adoption_publishes_exact_snapshot_on_original_pr
             json=adapter_proposal.setup.model_dump(mode="json"),
         )
         assert ensure.status_code == 409
-        assert "LoRA adapter" in ensure.json()["detail"]
+        assert "config.json" in ensure.json()["detail"]
         storage.list.assert_called_once_with("/models/adapter")
         setup.assert_not_awaited()
-        assert slot_store.load_optional(target_id) is None
+        invalid_slot = slot_store.load(target_id)
+        assert invalid_slot.resource_failure is not None
+        assert invalid_slot.resource_failure.phase == "validation"
 
         proposal = prepare_runtime_resources(
             store.root,
@@ -903,7 +906,7 @@ async def test_successful_debug_adoption_publishes_exact_snapshot_on_original_pr
 
         preview = await client.get(f"{base}/runtime-slot/proposal")
         assert preview.raise_for_status().json()["digest"] == proposal.digest
-        assert slot_store.load_optional(target_id) is None
+        assert slot_store.load_optional(target_id) == invalid_slot
         response = await client.post(
             f"{base}/runtime-slot/proposal/apply",
             json={"expected_digest": "sha256:" + "0" * 64},

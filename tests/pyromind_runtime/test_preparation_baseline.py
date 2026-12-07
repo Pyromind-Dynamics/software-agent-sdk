@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation_baseline import (
     import_sdk_baseline,
@@ -286,6 +287,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
 
         sdk_context = await runtime.platform_sdk_context(scope, ctx)
         assert "PYROMIND_EVAL_SUBAGENT_ONLY" not in sdk_context
+        assert runtime._uses_checkpoint_eval(product)
         out_id = json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])["evaluation"]
         correlation = parse_task_correlation(out_id)
         assert correlation and correlation.task_kind == "evaluation"
@@ -621,9 +623,31 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             and project.baseline.predictions_sha256 == digest
         )
         assert store.project(owner) == project
+        assert product.load_snapshot().project is None
+        assert runtime._uses_checkpoint_eval(product) == (method != "rubric_rl")
         sdk_context = await runtime.platform_sdk_context(scope, ctx)
-        assert sdk_context["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
-        assert "evaluation" not in json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])
+        if method == "rubric_rl":
+            assert "PYROMIND_EVAL_SUBAGENT_ONLY" not in sdk_context
+            assert "evaluation" in json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])
+            with pytest.raises(PermissionError, match="frozen-reward-evaluation"):
+                await runtime.configure_checkpoint_watch(
+                    scope,
+                    ctx,
+                    CheckpointEvalWatch(
+                        operation="watch",
+                        training_run=f"{project.project_id}:train:1",
+                        training_node="train",
+                        directory="/workspace/train/checkpoints",
+                        node_id="evaluation",
+                        recipe="reviewed",
+                        rubric="reviewed criteria",
+                        sample_data="/workspace/samples.jsonl",
+                        gpu_product="Test GPU",
+                    ),
+                )
+        else:
+            assert sdk_context["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
+            assert "evaluation" not in json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])
         assert studio.submissions == []
     finally:
         await runtime.close()

@@ -26,6 +26,7 @@ from pydantic import (
 )
 
 from pyromind_common.platform.paths import to_agent_storage_path, to_storage_api_path
+from pyromind_common.platform.workflow_replay import render_workflow_template
 
 
 INFERENCE_RUNTIME_FILENAMES = (
@@ -417,6 +418,69 @@ class _InferenceFiles(Protocol):
     def read_text(self, path: str) -> str: ...
 
 
+def inference_command_template(definition: dict[str, Any], output_dir: str) -> str:
+    options = definition["inference"]
+    if options["served_model_name"] != "default":
+        raise ValueError(
+            "平台推理服务仅支持 served_model_name='default'，请使用 default。"
+        )
+    source = EvaluationConfig.model_validate(
+        definition["evaluation_config"]
+    ).model_source
+    output = to_agent_storage_path(output_dir, field="output_dir")
+    dataset_path = to_agent_storage_path(definition["input_path"], field="input_path")
+
+    def literal(value: str) -> str:
+        return shlex.quote(value).replace("{", "{{").replace("}", "}}")
+
+    model = (
+        "/{candidate_model.storage_relative!q}"
+        if source.type in {"storage", "checkpoint"}
+        else literal(options["model_path"])
+    )
+    command = " ".join(
+        [
+            "python3",
+            literal(output + "/evaluate_inference.py"),
+            "--run-id",
+            "{graph_run_id!q}",
+            '--endpoint "$param"',
+            "--model",
+            literal(options["served_model_name"]),
+            "--model-reference",
+            model,
+            "--dataset-path",
+            literal(dataset_path),
+            "--dataset-config",
+            literal(output + "/dataset_config.json"),
+            "--evaluation-config",
+            literal(output + "/evaluation_config.json"),
+            *(
+                ["--report-spec", literal(output + "/report_spec.json")]
+                if definition.get("report_spec")
+                else []
+            ),
+            "--output-dir",
+            "{output_uri.parent!q}",
+            "--report-assets-dir",
+            literal(output),
+            *(
+                ["--frozen-reward", literal(output + "/frozen_reward.json")]
+                if definition.get("frozen_reward")
+                else []
+            ),
+            *(
+                ["--business-scoring", literal(output + "/business_scoring.json")]
+                if definition.get("business_scoring")
+                else []
+            ),
+        ]
+    )
+    if prefix := definition.get("reward_environment"):
+        command = prefix.replace("{", "{{").replace("}", "}}") + " " + command
+    return command
+
+
 def build_inference_dsl(
     definition: dict[str, Any], output_dir: str, run_id: str, files: _InferenceFiles
 ) -> str:
@@ -426,47 +490,18 @@ def build_inference_dsl(
     ).model_source
     reference = model_reference(options["model_path"], source)
     output = to_agent_storage_path(output_dir, field="output_dir")
-    dataset_path = to_agent_storage_path(definition["input_path"], field="input_path")
-    command = " ".join(
-        [
-            "python3",
-            shlex.quote(output + "/evaluate_inference.py"),
-            "--run-id",
-            shlex.quote(run_id),
-            '--endpoint "$param"',
-            "--model",
-            shlex.quote(options["served_model_name"]),
-            "--model-reference",
-            shlex.quote(options["model_path"]),
-            "--dataset-path",
-            shlex.quote(dataset_path),
-            "--dataset-config",
-            shlex.quote(output + "/dataset_config.json"),
-            "--evaluation-config",
-            shlex.quote(output + "/evaluation_config.json"),
-            *(
-                ["--report-spec", shlex.quote(output + "/report_spec.json")]
-                if definition.get("report_spec")
-                else []
+    command = render_workflow_template(
+        inference_command_template(definition, output_dir),
+        values={
+            "candidate_model": (
+                to_agent_storage_path(reference)
+                if source.type in {"storage", "checkpoint"}
+                else reference
             ),
-            "--output-dir",
-            shlex.quote(output),
-            "--report-assets-dir",
-            shlex.quote(output),
-            *(
-                ["--frozen-reward", shlex.quote(output + "/frozen_reward.json")]
-                if definition.get("frozen_reward")
-                else []
-            ),
-            *(
-                ["--business-scoring", shlex.quote(output + "/business_scoring.json")]
-                if definition.get("business_scoring")
-                else []
-            ),
-        ]
+            "output_uri": output + "/report.json",
+            "graph_run_id": run_id,
+        },
     )
-    if prefix := definition.get("reward_environment"):
-        command = f"{prefix} {command}"
     node_config = {
         key: options[key]
         for key in ("port", "gpu_count", "gpu_product", "max_model_len")
@@ -518,16 +553,19 @@ def build_inference_dsl(
     )
 
 
-def lora_merge_model_type(files: _InferenceFiles, base_model: str) -> str:
+def lora_merge_model_type(
+    files: _InferenceFiles, base_model: str, *, model_type: str | None = None
+) -> str:
     """Pick the platform loader from the base model's config, including aliases."""
-    try:
-        config = json.loads(files.read_text(f"{base_model}/config.json"))
-    except (OSError, ValueError):
-        return "auto"
-    model_type = config.get("model_type") if isinstance(config, dict) else None
-    if model_type == "qwen3_vl":
+    if model_type is None:
+        try:
+            config = json.loads(files.read_text(f"{base_model}/config.json"))
+        except (OSError, ValueError):
+            return "auto"
+        model_type = config.get("model_type") if isinstance(config, dict) else None
+    if model_type in ("qwen3_vl", "qwen3vl"):
         return "qwen3vl"
-    if model_type == "qwen3_5":
+    if model_type in ("qwen3_5", "qwen3.5"):
         return "qwen3.5"
     return "auto"
 

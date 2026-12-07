@@ -22,6 +22,10 @@ from pyromind_agent_server.echomind_development_lineage import (
     pin_adopted_nodes,
 )
 from pyromind_agent_server.echomind_graph_runs import GraphRunStore
+from pyromind_agent_server.echomind_native_evaluation import (
+    native_consolidation_evaluations,
+    native_evaluation_runtime,
+)
 from pyromind_agent_server.echomind_projects import (
     ProjectGraph,
     ProjectInfo,
@@ -49,6 +53,7 @@ from pyromind_agent_server.echomind_train_runtime import (
     TrainWorkflowSpec,
     prepare_workflow_for_submission,
 )
+from pyromind_common.platform.recipe import read_prepared_dataset_recipe
 from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
     replay_runtime_config,
@@ -61,6 +66,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     MODEL_EVALUATION_DATA_INPUTS,
 )
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import sft_reader
@@ -253,6 +259,15 @@ _SECRET_VALUE = re.compile(
 def _validate_credentials(
     value: object, *, wandb_reference: bool, path: tuple[str | int, ...] = ()
 ) -> None:
+    if isinstance(value, str):
+        recipe = read_prepared_dataset_recipe(value)
+        if recipe is not None:
+            _validate_credentials(
+                recipe.model_dump(mode="json"),
+                wandb_reference=wandb_reference,
+                path=path,
+            )
+            return
     if isinstance(value, dict):
         for key, item in value.items():
             field = (*path, key)
@@ -264,7 +279,7 @@ def _validate_credentials(
                 ):
                     continue
                 if (
-                    key == "dataflow_credential_task_id"
+                    key in {"dataflow_credential_task_id", "reward_credential_task_id"}
                     and isinstance(item, str)
                     and re.fullmatch(r"[0-9]{1,64}", item)
                 ):
@@ -316,6 +331,9 @@ def consolidation_context(
         store,
         task_ids=task_ids,
         approved_project=approved_project,
+        native_evaluations=native_consolidation_evaluations(
+            conversations_root, approved_project
+        ),
     )
     dataset_receipt = store.load_workflow_execution_requests().get(
         "sdk:" + evidence.dataset.task_id
@@ -557,10 +575,14 @@ def _stage_inputs_outputs(
         ),
     }
     bindings = config.get("workflow_bindings")
-    if (isinstance(bindings, dict) and "base_model" in bindings.values()) or (
-        "replay_binding" in config
-        and "base_model"
-        in ReplayBinding.model_validate(config["replay_binding"]).input_names()
+    if (
+        config.get("provider") == "pyromind.platform.evaluation"
+        or (isinstance(bindings, dict) and "base_model" in bindings.values())
+        or (
+            "replay_binding" in config
+            and "base_model"
+            in ReplayBinding.model_validate(config["replay_binding"]).input_names()
+        )
     ):
         inputs["base_model"] = _input(
             _TRAINED_MODEL, kind="literal", value=context.base_model
@@ -585,6 +607,10 @@ def compile_consolidation(
     for node in project.graph.nodes:
         executor = _EXECUTORS[node.type]
         config, provenance = configs[node.type]
+        if provenance.native_evaluation is not None and config != (
+            native_evaluation_runtime(provenance.native_evaluation)
+        ):
+            raise ValueError("Native Eval must retain its verified scoring recipe.")
         inputs, outputs = _stage_inputs_outputs(node.type, context, stage_nodes, config)
         if node.type == "dataset":
             outputs["val_messages"] = _VAL_ROWS.model_copy(
@@ -658,6 +684,9 @@ def validate_consolidation_stage(
         "train": context.evidence.train,
         "eval": context.evidence.eval,
     }
+    native = receipts[stage].native_evaluation
+    if native is not None and config != (native_evaluation_runtime(native)):
+        raise ValueError("Native Eval must retain its verified scoring recipe.")
     inputs, _ = _stage_inputs_outputs(node.type, context, nodes, config)
     return _validate_stage_config(
         node, config, inputs, receipts[stage].task_id, receipts[stage].definition_sha256
@@ -676,12 +705,20 @@ def _validate_stage_config(
         raise ValueError(
             "Dataset credential reference must use the selected research task."
         )
+    reward_task = config.get("reward_credential_task_id")
+    if reward_task is not None and (node.type != "train" or reward_task != task_id):
+        raise ValueError("Reward credential reference must use this Train task.")
     _validate_credentials(
         config,
         wandb_reference=(
             node.type == "train" and config.get("wandb_credential_task_id") == task_id
         ),
     )
+    if node.type == "evaluator" and config.get("provider") == (
+        "pyromind.platform.evaluation"
+    ):
+        FrozenNativeEvaluation.model_validate(config.get("native_evaluation"))
+        return None
     if "replay_binding" in config:
         declaration = ReplayBinding.model_validate(config["replay_binding"])
         if f"sha256:{declaration.workflow_sha256}" != definition_sha256:
@@ -730,16 +767,25 @@ def _validate_workflow_render(
         )
     if node.type == "train" and selection == "evaluation_report":
         errors.append(f"Stage {node.id} must produce a model.")
+    if "replay_binding" in config:
+        binding = ReplayBinding.model_validate(config["replay_binding"])
+        unknown = binding.input_names() - inputs.keys() - values.keys() - {"output_uri"}
+        if unknown:
+            errors.append(
+                f"Stage {node.id} references unavailable inputs: {sorted(unknown)}. "
+                f"Available inputs: {sorted(inputs)}."
+            )
 
     template = config.get("output_uri")
     output_uri = None
     try:
         if not isinstance(template, str) or not any(
-            field == "graph_run_id" for _, field, _, _ in Formatter().parse(template)
+            field in {"graph_run_id", "stage_run_id"}
+            for _, field, _, _ in Formatter().parse(template)
         ):
             errors.append(
                 f"Stage {node.id} needs a run-specific output_uri "
-                "with {graph_run_id}."
+                "with {graph_run_id} or {stage_run_id}."
             )
         if isinstance(template, str):
             output_uri = normalize_workspace_path(template.format_map(values))

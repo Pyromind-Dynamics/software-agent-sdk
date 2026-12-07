@@ -523,6 +523,7 @@ def get_lineage_run(
         else [],
         "observation_reports": _observation_reports(nodes, report),
         "report_candidate_id": report.candidate_id if report else None,
+        "report_provider": report.provider if report else None,
         "report_status": report.report_status if report else None,
         "report_metrics": report.metrics
         if report and report.report_status == "ready"

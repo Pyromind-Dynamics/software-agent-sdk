@@ -374,10 +374,7 @@ class ProjectFlywheelServices:
             candidate = self.report_service.refresh(
                 project_id, candidate.candidate_id, storage
             )
-        return (
-            candidate.report_status == "ready"
-            and candidate.evaluation_status == "validated"
-        )
+        return candidate.evaluation_completed
 
     def _reconcile_acquisition_batches(
         self, project_id: str, context: RequestContext
@@ -539,13 +536,12 @@ class ProjectFlywheelServices:
         report = self.report_service.get(project_id, candidate_id)
         if (
             report.execution_mode != "published"
-            or report.report_status != "ready"
-            or report.evaluation_status != "validated"
+            or not report.evaluation_completed
             or not report.deployment_model_uri
         ):
             raise ValueError(
-                "Deployment requires a validated published report "
-                "and merged model weights"
+                "Deployment requires a validated published report or a completed "
+                "native evaluation in a published run, and merged model weights"
             )
         return DeploymentCandidate(
             candidate_id=candidate_id, model_uri=report.deployment_model_uri

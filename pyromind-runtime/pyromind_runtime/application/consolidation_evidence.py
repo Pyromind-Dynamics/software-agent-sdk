@@ -5,11 +5,19 @@ import re
 from collections import Counter
 from collections.abc import Iterable, Mapping
 from hashlib import sha256
-from typing import Literal
+from typing import Literal, Self
 
+from pydantic import Field, model_validator
+
+from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
 from pyromind_runtime.application.model_evaluation_plan import (
+    checkpoint_comparison_task,
+    checkpoint_eval_stage_id,
+    checkpoint_eval_tasks,
+    evaluation_role,
     model_evaluation_tasks,
     validate_evaluation_inputs,
+    verified_input_path,
 )
 from pyromind_runtime.application.plan_execution import recover_plan_delivery_rows
 from pyromind_runtime.application.sdk_execution_metadata import (
@@ -18,6 +26,7 @@ from pyromind_runtime.application.sdk_execution_metadata import (
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
@@ -31,7 +40,9 @@ from pyromind_runtime.ports.product_store import ProductStore
 
 
 type Stage = Literal["dataset", "train", "eval"]
-type EvidenceSource = Literal["workflow_execution_request", "pipeline_run"]
+type EvidenceSource = Literal[
+    "workflow_execution_request", "pipeline_run", "checkpoint_evaluation"
+]
 
 _STAGES: tuple[Stage, ...] = ("dataset", "train", "eval")
 _TASK_ID = re.compile(r"[0-9]{1,64}")
@@ -58,6 +69,29 @@ class ConsolidationStageEvidence(ContractModel):
     source: EvidenceSource
     definition_sha256: str
     revision: int
+    native_evaluation: FrozenNativeEvaluation | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def verify_native_evaluation(self) -> Self:
+        native = self.native_evaluation
+        if self.source != "checkpoint_evaluation":
+            if native is not None:
+                raise ValueError(
+                    "Native evaluation requires checkpoint_evaluation source"
+                )
+            return self
+        if native is None:
+            raise ValueError("Checkpoint evaluation requires its frozen recipe")
+        if (
+            self.task_id != str(native.run_id)
+            or self.revision != native.config.attempt
+            or self.definition_sha256
+            != consolidation_definition_sha256(native.model_dump(mode="json"))
+        ):
+            raise ValueError("Checkpoint evaluation evidence differs from its recipe")
+        return self
 
 
 class ConsolidationEvidence(ContractModel):
@@ -72,15 +106,13 @@ def select_consolidation_evidence(
     *,
     approved_project: ProjectView | None = None,
     task_ids: Mapping[str, str] | None = None,
+    native_evaluations: Iterable[FrozenNativeEvaluation] = (),
 ) -> ConsolidationEvidence:
     selected = dict(task_ids or {})
     if selected.keys() - set(_STAGES) or any(
         not _TASK_ID.fullmatch(task_id) for task_id in selected.values()
     ):
         raise ConsolidationEvidenceError("Invalid stage or platform task ID")
-    if len(set(selected.values())) != len(selected):
-        raise ConsolidationEvidenceError("Each stage needs a distinct platform task")
-
     snapshot = store.load_snapshot()
     tasks = _successful_development_tasks(
         snapshot.external_tasks,
@@ -186,14 +218,135 @@ def select_consolidation_evidence(
         if missing is not None:
             raise ConsolidationWorkflowArchiveMissing(missing)
 
+    dataset = _select_stage("dataset", candidates["dataset"], selected.get("dataset"))
+    train = _select_stage("train", candidates["train"], selected.get("train"))
+    candidates["eval"].extend(
+        _native_evaluation_candidates(
+            store, snapshot, approved_project, train, native_evaluations
+        )
+    )
+    evaluation = _select_stage("eval", candidates["eval"], selected.get("eval"))
+    studio_ids = [
+        item.task_id
+        for item in (dataset, train, evaluation)
+        if item.source != "checkpoint_evaluation"
+    ]
+    if len(studio_ids) != len(set(studio_ids)):
+        raise ConsolidationEvidenceError("Each stage needs a distinct platform task")
     return ConsolidationEvidence(
         conversation_id=snapshot.conversation_id,
-        dataset=_select_stage(
-            "dataset", candidates["dataset"], selected.get("dataset")
-        ),
-        train=_select_stage("train", candidates["train"], selected.get("train")),
-        eval=_select_stage("eval", candidates["eval"], selected.get("eval")),
+        dataset=dataset,
+        train=train,
+        eval=evaluation,
     )
+
+
+def _native_evaluation_candidates(
+    store: FileProductStore,
+    snapshot: ConversationSnapshot,
+    project: ProjectView | None,
+    train: ConsolidationStageEvidence,
+    evaluations: Iterable[FrozenNativeEvaluation],
+) -> list[ConsolidationStageEvidence]:
+    if project is None:
+        return []
+    policy = store.preparation_policy()
+    bindings = checkpoint_eval_tasks(project, policy)
+    tasks = {task.id: task for task in project.plan.tasks}
+    candidates = []
+    for native in evaluations:
+        if (
+            native.owner_user_id != store.owner_id()
+            or native.conversation_id != snapshot.conversation_id
+            or native.project_id != project.project_id
+            or native.plan_sequence != project.plan_sequence
+            or native.cluster != project.cluster
+        ):
+            continue
+        stage_id = checkpoint_eval_stage_id(
+            project, policy, native.training_task_id, native.config.node_id
+        )
+        task = tasks.get(native.task_id)
+        comparison = checkpoint_comparison_task(
+            project, bindings, stage_id or "", native.training_task_id
+        )
+        if (
+            stage_id is None
+            or task is None
+            or task.stage_id != stage_id
+            or (
+                bindings.get(task.id) != native.training_task_id
+                and (comparison is None or comparison.id != task.id)
+            )
+        ):
+            continue
+        latest = max(
+            (
+                run
+                for run in snapshot.experiment_executions or ()
+                if run.project_id == project.project_id
+                and run.plan_sequence == project.plan_sequence
+                and run.role_id == "main"
+                and run.task_id == native.training_task_id
+            ),
+            key=lambda run: run.plan_attempt or 0,
+            default=None,
+        )
+        if (
+            latest is None
+            or latest.state != "succeeded"
+            or latest.plan_attempt != native.training_attempt
+            or latest.platform_task_id != train.task_id
+        ):
+            continue
+        sample_data = native.config.sample_data
+        try:
+            sample_data = json.loads(sample_data)
+        except ValueError:
+            pass
+        dataset = evaluation_sample_source(sample_data)
+        if not isinstance(dataset, str):
+            continue
+        evaluated_tasks = [
+            tasks[name]
+            for name, trainer in bindings.items()
+            if tasks[name].stage_id == stage_id and trainer == native.training_task_id
+        ]
+        resources = {item.id: item.reference for item in project.plan.resources}
+        outputs = {
+            row["id"]: row.get("verified_outputs", {})
+            for row in recover_plan_delivery_rows(snapshot, project)
+        }
+        datasets = [
+            resources.get(item.resource_id)
+            if item.resource_id
+            else verified_input_path(item, outputs.get(item.task_id, {}))
+            for evaluated in evaluated_tasks
+            for item in evaluated.inputs
+            if evaluation_role(item) == "dataset"
+        ]
+        try:
+            dataset_matches = bool(datasets) and all(
+                isinstance(expected, str)
+                and to_storage_api_path(expected) == to_storage_api_path(dataset)
+                for expected in datasets
+            )
+        except StoragePathError:
+            dataset_matches = False
+        if not dataset_matches:
+            continue
+        candidates.append(
+            ConsolidationStageEvidence(
+                task_id=str(native.run_id),
+                source="checkpoint_evaluation",
+                definition_sha256=consolidation_definition_sha256(
+                    native.model_dump(mode="json")
+                ),
+                revision=native.config.attempt,
+                native_evaluation=native,
+            )
+        )
+    return candidates
 
 
 def _missing_dataset_archive(

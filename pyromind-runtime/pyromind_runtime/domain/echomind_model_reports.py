@@ -25,6 +25,12 @@ class ModelEvaluationRecord(ContractModel):
     deployment_model_uri: str | None = None
     training_base_uri: str | None = None
     report_uri: str
+    provider: Literal["pyromind.platform.evaluation"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    metrics_uri: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     report_artifact_id: str
     evaluation_dataset_uri: str | None = None
     created_at: AwareDatetime
@@ -39,6 +45,11 @@ class ModelEvaluationRecord(ContractModel):
     comparison_group: str | None = None
     report_html_uri: str | None = None
     issues: tuple[str, ...] = ()
+
+    @property
+    def evaluation_completed(self) -> bool:
+        status = "completed" if self.provider else "validated"
+        return self.report_status == "ready" and self.evaluation_status == status
 
 
 class ModelReportCatalog(ContractModel):

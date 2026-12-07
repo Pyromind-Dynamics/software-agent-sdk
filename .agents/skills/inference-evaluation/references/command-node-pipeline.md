@@ -35,7 +35,8 @@ served_model_name 来自服务契约，默认 default，不从 checkpoint 路径
 准备函数接收 `files=LocalFiles(root)`、`staging=StagingDirectory(local, storage)`、
 本次 UUID `run_id` 和本 Skill 的 `scripts` 目录 `runtime_dir`，可选 `frozen_reward`、`selection`。
 `stage_evaluation` 不发 HTTP、不提交平台任务；返回的 `StagedEvaluation` 包含
-`name`、`dsl`、`workflow_path`、`frozen_files` 和 `requires_inference`。
+`name`、`dsl`、`workflow_path`、`frozen_files`、`requires_inference` 和
+`replay_declaration_path`。标准 Storage/checkpoint 推理评测同时冻结 replay 声明，固定验证集不参与动态绑定。
 
 Prepare 的 prediction-only Init 复用同一入口。以下新运行示例在本会话 terminal 的起始
 目录运行。`options_dict` 使用上表的输入、模型和资源字段；`dataset_config` 是输入字段
@@ -69,9 +70,10 @@ staged = stage_evaluation(
     runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
 )
 print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+print(staged.replay_declaration_path)
 ```
 
-记录 `run_id` 与 `staging.storage`，供提交回执和回调核验使用。恢复已有运行时沿用原
+记录 `run_id`、`staging.storage` 和 `replay_declaration_path`，供下一 terminal 提交及回调核验使用。恢复已有运行时沿用原
 `run_id`、目录和冻结配置，不按此新运行示例重新生成目录。
 
 ## 提交已校验评测
@@ -80,7 +82,8 @@ print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.stora
 `validate_workflow_dsl(dsl_path=staged.workflow_path.relative_to(root), name=staged.name)`。
 校验未提供实际图时停止。从返回的 `validated_workflow_path` 读取实际图，客户端从
 `pyromind_sdk` 导入；Init 和 Eval 使用本次 `evaluation` 关联值。Project 任务使用对应
-task/attempt 提供的完整关联值。
+task/attempt 提供的完整关联值。提交前通过原 `replay_declaration_path` 为实际校验图附加
+声明；跨 terminal 沿用准备时打印的 manifest 路径，不重新 stage，也不改节点、边或冻结资产。
 
 ```python
 import json
@@ -88,9 +91,11 @@ import os
 from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.evaluation import bind_evaluation_replay
 from pyromind_common.platform.workflows import submit_workflow
 
 workflow = json.loads(Path(validated_workflow_path).read_text())
+workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_workflow(client, workflow, out_id=out_id)

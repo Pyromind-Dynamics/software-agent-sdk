@@ -1,5 +1,6 @@
 import json
 from datetime import UTC, datetime
+from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
@@ -126,6 +127,35 @@ def test_invalid_eval_is_not_a_ready_candidate(candidate, evaluation_products):
     )
     assert record.report_status == "invalid"
     assert "evaluation_not_valid" in record.issues
+
+
+@pytest.mark.parametrize("metrics", [{"metrics": {"score": -0.2}}, []])
+def test_native_refresh_reads_metrics_and_preserves_successful_execution(
+    candidate, metrics
+):
+    native = candidate.model_copy(
+        update={
+            "provider": "pyromind.platform.evaluation",
+            "report_uri": "/workspace/evaluation/report.html",
+            "metrics_uri": "/workspace/evaluation/metrics.json",
+        }
+    )
+    store = Mock()
+    store.list_candidates.return_value = [native]
+    reader = Mock()
+    reader.read.return_value = json.dumps(metrics).encode()
+
+    updated = ProjectModelReports(store).refresh(
+        candidate.project_id, candidate.candidate_id, reader
+    )
+
+    reader.read.assert_called_once_with("/evaluation/metrics.json")
+    store.save_report.assert_called_once_with(updated)
+    assert updated.evaluation_completed
+    assert updated.evaluation_status == "completed"
+    assert updated.metrics == ({"score": -0.2} if metrics else {})
+    assert updated.report_html_uri == native.report_uri
+    assert updated.deployment_model_uri == candidate.deployment_model_uri
 
 
 @pytest.mark.parametrize("status", [None, "valid", "valid_with_case_errors"])

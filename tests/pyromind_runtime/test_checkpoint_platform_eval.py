@@ -8,7 +8,7 @@ from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.token import TokenError
 from requests.exceptions import SSLError
 
-from harness_adapter.pi_adapter import checkpoint_merge
+from harness_adapter import checkpoint_merge
 from harness_adapter.pi_adapter.report_browser import copy_report_assets
 from harness_adapter.workflow_validation import WorkflowResourceValidationObservation
 from pyromind_common.platform.checkpoint_graph import (
@@ -1682,8 +1682,26 @@ def test_checkpoint_comparison_uses_baseline_only_for_matching_samples(
     assert load_checkpoint_baseline(storage, reference, reports) is None
 
 
-def test_lora_merge_reuses_task_and_checks_deployable_output(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("declared_type", "base_type", "loader"),
+    [
+        ("qwen3vl", None, "qwen3vl"),
+        ("qwen3_vl", None, "qwen3vl"),
+        ("qwen3_5", None, "qwen3.5"),
+        (None, "qwen3_vl", "qwen3vl"),
+        (None, "qwen3_5", "qwen3.5"),
+        ("auto", "qwen3_vl", "auto"),
+        (None, None, "auto"),
+    ],
+)
+def test_lora_merge_reuses_task_and_checks_deployable_output(
+    tmp_path, monkeypatch, declared_type, base_type, loader
+):
     client, storage = Mock(), Storage()
+    if base_type is not None:
+        storage.write(
+            "/base/config.json", json.dumps({"model_type": base_type}).encode()
+        )
     validator = Mock(
         return_value=WorkflowResourceValidationObservation(
             valid=True,
@@ -1703,7 +1721,7 @@ def test_lora_merge_reuses_task_and_checks_deployable_output(tmp_path, monkeypat
         x_cluster="cn-east-1#pre2",
     )
     producer = CheckpointProducer(
-        "/workspace/train", "lora", "/workspace/base", "qwen3vl"
+        "/workspace/train", "lora", "/workspace/base", declared_type
     )
 
     def prepare():
@@ -1722,6 +1740,7 @@ def test_lora_merge_reuses_task_and_checks_deployable_output(tmp_path, monkeypat
     action = validator.call_args.args[0]
     assert "model_path='/workspace/base'" in action.dsl
     assert "lora_path='/workspace/train/checkpoint-36'" in action.dsl
+    assert f"model_type={loader!r}" in action.dsl
     assert "checkpoint-18" not in action.dsl
     assert prepare() is None
     model = action.dsl.split("output_path='", 1)[1].split("'", 1)[0]

@@ -243,6 +243,16 @@ async def prepare_report_outputs(
                     exc.field,
                 )
             feedback: JsonObject = {"error": exc.code, "field": exc.field}
+            if (
+                exc.code == "missing_output"
+                and exc.field is not None
+                and exc.field.startswith("verified_outputs.")
+            ):
+                feedback["unresolved_output_names"] = list(unresolved_outputs)
+                feedback["expected"] = (
+                    "Call submit_report again with outputs mapping these names "
+                    "to verified evidence file paths. Keep the report in report."
+                )
             if exc.code == "invalid_report" and exc.field == "checks":
                 feedback["expected"] = (
                     "Object mapping up to 32 check names (1-100 characters) to "

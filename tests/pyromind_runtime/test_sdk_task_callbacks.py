@@ -509,8 +509,8 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
     during_training = await contexts()
     assert during_training["sft"]["out_ids"] == {}
     assert during_training["sft"]["waiting_for"] == ["training-1"]
-    assert during_training["bench"]["out_ids"]
-    assert during_training["analysis"]["out_ids"]
+    assert not during_training["bench"]["out_ids"]
+    assert not during_training["analysis"]["out_ids"]
     assert await runtime.pending_external_tasks(scope, "foreground", context) == ()
 
     (retry,) = plan_executions(
@@ -525,7 +525,12 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
         ],
     )
     runtime._record_execution(store, retry)
-    assert (await contexts())["sft"]["blocked_by"] == ["bench"]
+    retry_contexts = await contexts()
+    assert retry_contexts["sft"]["blocked_by"] == ["bench"]
+    retry_address = TaskCorrelation.model_validate_json(
+        retry_contexts["bench"]["out_ids"]["workflow_run"]
+    )
+    assert retry_address.execution and retry_address.execution.attempt == 2
 
     await runtime.deliver_external_task_status(
         scope,
@@ -1302,13 +1307,19 @@ async def test_sdk_retry_clears_only_the_submission_block(sdk_project_runtime):
         "next_action": {"status": "blocked_before_submission"},
     }
     (blocked,) = plan_executions(project, [row])
-    runtime._record_execution(store, blocked)
+    (ready,) = plan_executions(project, [{**row, "business_status": "pending"}])
+    runtime._record_execution(store, ready)
     environment = await runtime.platform_sdk_context(scope, context)
     execution = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
     address = TaskCorrelation.model_validate_json(
         execution["out_ids"]["data_preparation"]
     )
     assert address.execution is not None and address.execution.attempt == 2
+    runtime._record_execution(store, blocked)
+    blocked_environment = await runtime.platform_sdk_context(scope, context)
+    assert not json.loads(blocked_environment["PYROMIND_PROJECT_EXECUTIONS"])[0][
+        "out_ids"
+    ]
     await runtime.deliver_external_task_status(
         scope,
         task_id="retry-task",

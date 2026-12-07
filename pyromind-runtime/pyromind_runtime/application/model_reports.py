@@ -61,6 +61,27 @@ class ProjectModelReports:
         self, project_id: str, candidate_id: str, reader: ModelReportReader
     ) -> ModelEvaluationRecord:
         candidate = self.get(project_id, candidate_id)
+        if candidate.provider == "pyromind.platform.evaluation":
+            if not candidate.metrics_uri:
+                raise ModelReportError("Native evaluation is missing its metrics URI")
+            report = _json(reader.read(to_storage_api_path(candidate.metrics_uri)))
+            if not isinstance(report, (dict, list)):
+                raise ModelReportError(
+                    "Native evaluation metrics must be an object or array"
+                )
+            values = report.get("metrics", report) if isinstance(report, dict) else {}
+            metrics = _numeric_metrics(values) if isinstance(values, dict) else {}
+            updated = candidate.model_copy(
+                update={
+                    "report_status": "ready",
+                    "evaluation_status": "completed",
+                    "metrics": metrics,
+                    "report_html_uri": candidate.report_uri,
+                    "issues": () if metrics else ("missing_numeric_metrics",),
+                }
+            )
+            self.store.save_report(updated)
+            return updated
         report_path = to_storage_api_path(candidate.report_uri)
         report = _object(reader.read(report_path))
         manifest_path = str(PurePosixPath(report_path).parent / "run_manifest.json")
@@ -92,10 +113,14 @@ class ProjectModelReports:
         )
 
 
-def _object(payload: bytes) -> dict[str, Any]:
+def _json(payload: bytes) -> Any:
     if len(payload) > 8 * 1024 * 1024:
         raise ModelReportError("Evaluation summary exceeds 8 MiB")
-    parsed = json.loads(payload)
+    return json.loads(payload)
+
+
+def _object(payload: bytes) -> dict[str, Any]:
+    parsed = _json(payload)
     if not isinstance(parsed, dict):
         raise ModelReportError("Evaluation summary must be an object")
     return parsed

@@ -7,7 +7,8 @@ import json
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -24,6 +25,7 @@ from pyromind_common.platform.evaluation_core import (
     _PREFLIGHT,
     INFERENCE_RUNTIME_FILENAMES,
     DatasetMapping,
+    EvaluationConfig,
     EvaluationOptions,
     EvaluationProductsOptions,
     InferenceOptions,
@@ -33,6 +35,7 @@ from pyromind_common.platform.evaluation_core import (
     build_inference_dsl,
     build_prediction_evaluation_dsl,
     build_products_dsl,
+    inference_command_template,
     model_reference,
     prepare_definition,
     prepare_products,
@@ -42,6 +45,7 @@ from pyromind_common.platform.evaluation_core import (
 from pyromind_common.platform.paths import to_agent_storage_path
 from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
 from pyromind_common.platform.scene_core import validate_pipeline_topology
+from pyromind_common.platform.workflow_replay import attach_replay_declaration
 from pyromind_common.platform.workflows import prepare_workflow
 
 
@@ -81,6 +85,91 @@ class StagedEvaluation:
     workflow_path: Path
     frozen_files: tuple[Path, ...]
     requires_inference: bool
+    replay_declaration: dict[str, Any] = field(default_factory=dict)
+    replay_declaration_path: Path | None = None
+
+
+def bind_evaluation_replay(
+    workflow: dict[str, Any], prepared: StagedEvaluation | Path
+) -> dict[str, Any]:
+    """Attach producer-declared bindings to the actual validated graph."""
+    declaration = (
+        json.loads(prepared.read_text(encoding="utf-8"))
+        if isinstance(prepared, Path)
+        else deepcopy(prepared.replay_declaration)
+    )
+    if not isinstance(declaration, dict):
+        raise ValueError("Evaluation replay declaration must be an object")
+    if not declaration:
+        return deepcopy(workflow)
+    positions = {}
+    for index, node in enumerate(workflow["nodes"]):
+        node_id = str(node["id"])
+        if node_id in positions:
+            raise ValueError("Evaluation workflow has duplicate node IDs")
+        positions[node_id] = index
+    for source, target in (
+        ("node_bindings", "workflow_bindings"),
+        ("node_templates", "workflow_templates"),
+    ):
+        fields = declaration.pop(source, {})
+        if fields.keys() - positions.keys():
+            raise ValueError(
+                "Evaluation replay node is missing from the validated graph"
+            )
+        declaration[target] = {
+            f"nodes[{positions[node_id]}].data.config.{parameter}": value
+            for node_id, parameters in fields.items()
+            for parameter, value in parameters.items()
+        }
+    return attach_replay_declaration(workflow, declaration)
+
+
+def _evaluation_replay_declaration(
+    definition: dict[str, Any],
+    staging: StagingDirectory,
+    run_id: UUID,
+    frozen_files: list[Path],
+) -> dict[str, Any]:
+    source = EvaluationConfig.model_validate(
+        definition["evaluation_config"]
+    ).model_source
+    if source.type not in {"storage", "checkpoint"}:
+        return {}
+    lora = source.type == "checkpoint" and source.kind == "lora"
+    candidate = to_agent_storage_path(
+        model_reference(definition["inference"]["model_path"], source)
+    )
+    node_templates = {
+        "2": {"command": inference_command_template(definition, staging.storage_path())}
+    }
+    if lora:
+        node_templates["3"] = {"output_path": "{output_uri.parent}/merged-model"}
+    return {
+        "node_bindings": {
+            "3" if lora else "1": {
+                "lora_path" if lora else "model_path": "candidate_model"
+            }
+        },
+        "node_templates": node_templates,
+        "original_inputs": {
+            "candidate_model": candidate,
+            "output_uri": to_agent_storage_path(staging.storage_path("report.json")),
+            "graph_run_id": str(run_id),
+        },
+        "output_uri": (
+            "/workspace/echomind/{project_id}/{graph_run_id}/{stage_run_id}/eval/report.json"
+        ),
+        "artifact_selection": "evaluation_report",
+        "assets": {
+            to_agent_storage_path(
+                staging.storage_path(
+                    path.relative_to(staging.local.resolve()).as_posix()
+                )
+            ): (hashlib.sha256(path.read_bytes()).hexdigest())
+            for path in frozen_files
+        },
+    }
 
 
 def _score_environment(reward: dict[str, Any], mount_path: Path) -> str | None:
@@ -309,6 +398,18 @@ def stage_evaluation(
         )
     for name, source in assets.items():
         frozen_files.append(staging.freeze(source, name))
+    replay_declaration = (
+        _evaluation_replay_declaration(
+            execution_definition, staging, run_id, frozen_files
+        )
+        if not (prediction or products)
+        else {}
+    )
+    replay_declaration_path = staging.write(
+        "replay-declaration.json",
+        json.dumps(replay_declaration, ensure_ascii=False, sort_keys=True).encode(),
+    )
+    frozen_files.append(replay_declaration_path)
     frozen_files.append(
         staging.write(
             f"workflows/{hashlib.sha256(dsl.encode()).hexdigest()}.py", dsl.encode()
@@ -330,6 +431,8 @@ def stage_evaluation(
         workflow_path=workflow_path,
         frozen_files=tuple(frozen_files),
         requires_inference=not (prediction or products),
+        replay_declaration=replay_declaration,
+        replay_declaration_path=replay_declaration_path,
     )
 
 
@@ -360,4 +463,4 @@ def prepare_evaluation(
     )
     workflow = prepare_workflow(validator, dsl=prepared.dsl, name=prepared.name)
     validate_pipeline_topology(workflow, require_inference=prepared.requires_inference)
-    return workflow
+    return bind_evaluation_replay(workflow, prepared)

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from datetime import UTC, datetime
 from functools import cache
 from hashlib import sha256
 from pathlib import Path
@@ -11,7 +12,7 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
-from filelock import Timeout as FileLockTimeout
+from filelock import AsyncFileLock, Timeout as FileLockTimeout
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -70,6 +71,10 @@ from pyromind_agent_server.echomind_graph_runs import (
     GraphRunStore,
     TaskRun,
 )
+from pyromind_agent_server.echomind_inference_models import (
+    ModelPreparationError,
+    build_inference_model_preparer,
+)
 from pyromind_agent_server.echomind_platform_tracer import (
     is_platform_tracer_script,
     prepare_platform_tracer_setup,
@@ -111,6 +116,11 @@ from pyromind_agent_server.echomind_repair_proposals import GraphRepairProposals
 from pyromind_agent_server.echomind_resource_proposals import (
     RuntimeResourceProposal,
     read_runtime_resource_proposal,
+)
+from pyromind_agent_server.echomind_resource_repairs import (
+    record_resource_setup_failure,
+    refresh_resource_repair_status,
+    request_resource_setup_repair,
 )
 from pyromind_agent_server.echomind_runtime_access import (
     build_runtime_credential_store,
@@ -158,6 +168,8 @@ from pyromind_agent_server.echomind_stage_runs import (
 )
 from pyromind_agent_server.echomind_storage import (
     ProjectLeaseTimeout,
+    canonical_sha256,
+    project_directory,
 )
 from pyromind_agent_server.echomind_tracer_admin import (
     build_tracer_admin_cipher,
@@ -661,11 +673,34 @@ async def _read_consolidation_proposal(
 
 def _consolidation_issue(error: ValueError, context: RequestContext) -> str:
     if isinstance(error, ValidationError):
-        fields = ", ".join(
-            ".".join(map(str, item["loc"])) or "JSON"
-            for item in error.errors(include_input=False)[:4]
-        )
-        fields = redact_graph_failure_text(fields, context)[:300]
+        issues = []
+        for item in error.errors(
+            include_input=False, include_context=False, include_url=False
+        )[:4]:
+            location = ".".join(map(str, item["loc"])) or "JSON"
+            details = [item["type"]]
+            if item["type"] == "json_invalid":
+                message = item["msg"]
+                reasons = {
+                    "EOF while parsing": "unexpected_eof",
+                    "trailing characters": "trailing_characters",
+                    "control character": "control_character",
+                    "invalid escape": "invalid_escape",
+                    "recursion limit exceeded": "nesting_limit",
+                    "expected value": "expected_value",
+                }
+                for prefix, reason in reasons.items():
+                    if message.startswith(f"Invalid JSON: {prefix}"):
+                        details.append(reason)
+                        break
+                position = message.rpartition(" at line ")[2]
+                line, _, column = position.partition(" column ")
+                if line.isascii() and line.isdecimal():
+                    details.append(f"line={int(line)}")
+                if column.isascii() and column.isdecimal():
+                    details.append(f"column={int(column)}")
+            issues.append(f"{location} ({'; '.join(details)})")
+        fields = redact_graph_failure_text(", ".join(issues), context)[:600]
         return f"Invalid execution proposal fields: {fields}."
     return redact_graph_failure_text(str(error), context)[:600]
 
@@ -1549,9 +1584,23 @@ async def get_echomind_runtime_slot(
     project_id: str,
     request: Request,
 ) -> RuntimeSlot:
-    _, _, store = _load_project(request, project_id)
+    context, project, store = _load_project(request, project_id)
     try:
-        return RuntimeSlotStore(store.root).load(project_id)
+        slots = RuntimeSlotStore(store.root)
+        slot = slots.load(project_id)
+        repair = slot.resource_repair
+        if repair is not None and repair.status == "pending":
+            return await _notify_resource_setup_repair(request, project, slots, context)
+        if repair is not None and repair.status == "working":
+            conversation = project.project.conversation_id
+            source = FileProductStore(
+                get_conversation_service(request).conversations_dir / conversation
+            )
+            if source.snapshot_path.is_file():
+                source.authorize(context.user_id, context.profile_id)
+                snapshot = await asyncio.to_thread(source.load_snapshot)
+                return await refresh_resource_repair_status(slots, slot, snapshot)
+        return slot
     except FileNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -1567,6 +1616,7 @@ async def ensure_echomind_runtime_slot(
     project_id: str,
     body: RuntimeSlotSetupRequest,
     request: Request,
+    background_tasks: BackgroundTasks,
 ) -> RuntimeSlot:
     context, project, store = _load_project(
         request,
@@ -1580,12 +1630,37 @@ async def ensure_echomind_runtime_slot(
             project_cluster=project.project.cluster,
             projects_root=store.root,
         )
-        await _check_inference_model(body, context=context)
+        needs_merge = await _check_inference_model(body, context=context)
         setup = await _prepare_tracer_script(
             body, project_id=project_id, context=context
         )
+        if needs_merge or setup.model_preparation is not None:
+            slot = service.store.load_optional(project_id) or RuntimeSlot(
+                project_id=project_id, active_release_id=published.release_id
+            )
+            async with service.store.lease(project_id):
+                slot = service.store.save(
+                    slot.model_copy(update={"status": "initializing", "error": None})
+                )
+            background_tasks.add_task(
+                _run_confirmed_resource_proposal,
+                service,
+                project,
+                published,
+                setup,
+                request.app.state.config,
+                context,
+                request,
+            )
+            return slot
         return await _setup_runtime_slot(
-            service, project, published, setup, request.app.state.config
+            service,
+            project,
+            published,
+            setup,
+            request.app.state.config,
+            context,
+            prepare_model=False,
         )
     except RuntimeSlotEnsureError as exc:
         raise HTTPException(409, detail=str(exc)) from exc
@@ -1658,13 +1733,55 @@ async def confirm_echomind_runtime_resource_proposal(
         raise HTTPException(
             409, detail="The resource proposal changed. Review it again."
         )
+    slots = RuntimeSlotStore(store.root)
+    slot = slots.load_optional(project_id)
+    if slot is not None and slot.resource_failure is not None:
+        if slot.resource_failure.proposal_digest == proposal.digest:
+            await _notify_resource_setup_repair(request, project, slots, context)
+            return {"status": "repairing"}
     service = await _runtime_slot_service(
         context, project_cluster=project.project.cluster, projects_root=store.root
     )
-    await _check_inference_model(proposal.setup, context=context)
-    setup = await _prepare_tracer_script(
-        proposal.setup, project_id=project_id, context=context
-    )
+    check = "model_storage"
+    try:
+        needs_merge = await _check_inference_model(proposal.setup, context=context)
+        check = "tracer_script"
+        setup = await _prepare_tracer_script(
+            proposal.setup, project_id=project_id, context=context
+        )
+    except HTTPException as exc:
+        await record_resource_setup_failure(
+            slots,
+            project,
+            published,
+            proposal.setup,
+            ModelPreparationError(
+                "validation",
+                f"{check}_check_failed",
+                str(exc.detail),
+                {"http_status": exc.status_code},
+            ),
+            context,
+            proposal.digest,
+        )
+        await _notify_resource_setup_repair(request, project, slots, context)
+        raise
+    async with slots.lease(project_id):
+        current = slots.load_optional(project_id) or RuntimeSlot(project_id=project_id)
+        if slot is not None and current.resource_failure != slot.resource_failure:
+            raise HTTPException(409, detail="资源失败记录已变化，请刷新后重试。")
+        slots.save(
+            current.model_copy(
+                update={
+                    "status": "ready" if current.status == "ready" else "initializing",
+                    "resource_failure": None,
+                    "resource_repair": None,
+                    "error": None,
+                    "active_release_id": published.release_id,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+        )
     background_tasks.add_task(
         _run_confirmed_resource_proposal,
         service,
@@ -1672,8 +1789,62 @@ async def confirm_echomind_runtime_resource_proposal(
         published,
         setup,
         request.app.state.config,
+        context,
+        request,
+        proposal.digest,
+        prepare_model=needs_merge or setup.model_preparation is not None,
     )
     return {"status": "accepted"}
+
+
+class ResourceRepairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    expected_failure_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/projects/{project_id}/runtime-slot/repair", response_model=RuntimeSlot)
+async def repair_echomind_runtime_resources(
+    project_id: str, body: ResourceRepairRequest, request: Request
+) -> RuntimeSlot:
+    context, project, store = _load_project(request, project_id, require_cluster=True)
+    slots = RuntimeSlotStore(store.root)
+    slot = slots.load_optional(project_id)
+    if (
+        slot is None
+        or slot.resource_failure is None
+        or slot.resource_failure.failure_id != body.expected_failure_id
+    ):
+        raise HTTPException(409, detail="资源失败记录已变化，请刷新后重试。")
+    return await _notify_resource_setup_repair(
+        request, project, slots, context, retry=True
+    )
+
+
+async def _notify_resource_setup_repair(
+    request: Request,
+    project: ProjectInfo,
+    slots: RuntimeSlotStore,
+    context: RequestContext,
+    *,
+    retry: bool = False,
+) -> RuntimeSlot:
+    try:
+        runtime = get_product_runtime(request)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        return slots.load(project.project.project_id)
+    except RuntimeError as exc:
+        logger.warning(
+            "Resource repair runtime is unavailable for %s (%s)",
+            project.project.project_id,
+            type(exc).__name__,
+        )
+        return slots.load(project.project.project_id)
+    return await request_resource_setup_repair(
+        slots, project, runtime, context, retry=retry
+    )
 
 
 async def _prepare_tracer_script(
@@ -1694,10 +1865,10 @@ async def _prepare_tracer_script(
 
 async def _check_inference_model(
     setup: RuntimeSlotSetupRequest, *, context: RequestContext
-) -> None:
+) -> bool:
     inference = setup.serving_inference_create
     if inference is None:
-        return
+        return False
 
     def list_model_files() -> set[str]:
         storage = build_evaluation_storage(context)
@@ -1716,14 +1887,13 @@ async def _check_inference_model(
         ) from None
 
     if "config.json" in files:
-        return
-    detail = (
-        "这个目录只有 LoRA adapter。请选择评测产出的合并模型目录，"
-        "或先合并 LoRA 再搭建 Inference。"
-        if "adapter_config.json" in files
-        else "Storage 模型目录缺少 config.json。请选择包含完整模型的目录后重试。"
+        return False
+    if "adapter_config.json" in files:
+        return True
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail="Storage 模型目录缺少 config.json 或 adapter_config.json。",
     )
-    raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
 
 async def _run_confirmed_resource_proposal(
@@ -1732,6 +1902,11 @@ async def _run_confirmed_resource_proposal(
     published: PublishedGraph,
     setup: RuntimeSlotSetupRequest,
     config: Config,
+    context: RequestContext,
+    request: Request | None = None,
+    proposal_digest: str | None = None,
+    *,
+    prepare_model: bool = True,
 ) -> None:
     try:
         store = ProjectStore(service.store.projects_root)
@@ -1741,13 +1916,44 @@ async def _run_confirmed_resource_proposal(
         current_release = _runtime_setup_release(store, current)
         if current_release.release_id != published.release_id:
             return
-        await _setup_runtime_slot(service, current, published, setup, config)
+        await _setup_runtime_slot(
+            service,
+            current,
+            published,
+            setup,
+            config,
+            context,
+            prepare_model=prepare_model,
+        )
     except Exception as exc:
         logger.warning(
             "Runtime resource setup ended for %s (%s)",
             project.project.project_id,
             type(exc).__name__,
         )
+        try:
+            slot = await record_resource_setup_failure(
+                service.store,
+                project,
+                published,
+                setup,
+                exc,
+                context,
+                proposal_digest
+                or canonical_sha256(
+                    {
+                        "project_id": project.project.project_id,
+                        "release_id": published.release_id,
+                        "setup": setup.model_dump(mode="json"),
+                    }
+                ),
+            )
+            if request is not None and slot.resource_repair is not None:
+                await _notify_resource_setup_repair(
+                    request, project, service.store, context
+                )
+        except FileLockTimeout:
+            return
 
 
 async def _setup_runtime_slot(
@@ -1756,12 +1962,72 @@ async def _setup_runtime_slot(
     published: PublishedGraph,
     setup: RuntimeSlotSetupRequest,
     config: Config,
+    context: RequestContext,
+    *,
+    model_timeout_seconds: float = 1800,
+    model_poll_seconds: float = 3,
+    prepare_model: bool = True,
 ) -> RuntimeSlot:
     project_id = project.project.project_id
-    slot = await service.setup(
-        project_id=project_id, release_id=published.release_id, request=setup
+    lock = project_directory(service.store.projects_root, project_id) / (
+        "resource_setup.lock"
     )
-    return await _discover_tracer_batch_access(service, slot, config)
+    try:
+        async with AsyncFileLock(str(lock), timeout=0):
+            if prepare_model and setup.serving_inference_create is not None:
+                preparer = build_inference_model_preparer(
+                    projects_root=service.store.projects_root, context=context
+                )
+                deadline = asyncio.get_running_loop().time() + model_timeout_seconds
+                retry_failed = True
+                while True:
+                    resolved = await preparer.prepare(
+                        project, published, setup, context, retry_failed=retry_failed
+                    )
+                    retry_failed = False
+                    if resolved is not None:
+                        setup = resolved
+                        break
+                    if asyncio.get_running_loop().time() >= deadline:
+                        return service.store.load(project_id)
+                    await asyncio.sleep(model_poll_seconds)
+            current = ProjectStore(service.store.projects_root).load(
+                project_id, owner_user_id=project.project.owner_user_id
+            )
+            if (
+                _runtime_setup_release(
+                    ProjectStore(service.store.projects_root), current
+                ).release_id
+                != published.release_id
+            ):
+                raise RuntimeSlotEnsureError(
+                    "执行方案已变化，请重新确认常驻资源搭建方案。"
+                )
+            slot = await service.setup(
+                project_id=project_id, release_id=published.release_id, request=setup
+            )
+            slot = await _discover_tracer_batch_access(service, slot, config)
+            if slot.status == "ready" and (
+                slot.resource_failure is not None or slot.resource_repair is not None
+            ):
+                async with service.store.lease(project_id):
+                    slot = service.store.save(
+                        service.store.load(project_id).model_copy(
+                            update={
+                                "resource_failure": None,
+                                "resource_repair": None,
+                                "error": None,
+                                "updated_at": datetime.now(UTC),
+                            }
+                        )
+                    )
+            return slot
+    except FileLockTimeout:
+        return service.store.load_optional(project_id) or RuntimeSlot(
+            project_id=project_id,
+            active_release_id=published.release_id,
+            status="initializing",
+        )
 
 
 async def _discover_tracer_batch_access(

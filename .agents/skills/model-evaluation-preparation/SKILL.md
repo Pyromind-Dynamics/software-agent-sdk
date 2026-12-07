@@ -26,7 +26,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 给出数据和训练目标时，先核对任务、标签语义、输入输出和基模。目标与样本不一致时用选择题确认。选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 生成 Init DSL、调用 `validate_workflow_dsl`，再用 `pyromind_common.platform.workflows.submit_workflow` 在 Studio 创建任务并保存 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
+用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `bind_evaluation_replay` → `pyromind_common.platform.workflows.submit_workflow`，在 Studio 创建 Init 任务并保存 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
 用户未指定基模时，先复用当前已核实的模型信息；不足时定向查询当前环境的 Clone Model
 候选，或检查 `/workspace/models/` 下可用的基模。已有可信候选不必重复探测两处。
@@ -34,6 +34,10 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 结合任务模态、训练方式、资源与预算给出候选和推荐理由；可用的完整缓存可直接复用。
 已有核实候选时用具体选项提问，推荐项在前，不让用户从零填写模型 ID。
 没有合适候选或查询不可用时说明缺口，允许用户提供模型来源；不编造固定候选名单。
+
+需要核对 GPU 可用性时，按 inference-evaluation 约定调用
+`get_available_gpu`；已知会话集群时传完整 `expected_cluster`。
+复用本轮预检结果。预检只查询资源，Prepare Init 仍由 Main Agent 按上述 Studio 流程执行。
 
 有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。视觉 Judge 可在原图上生成预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
@@ -84,6 +88,7 @@ staged = stage_evaluation(
     runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
 )
 print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+print(staged.replay_declaration_path)
 ```
 
 执行参数只放在 `EvaluationOptions`；字段映射只放在 `dataset_config.json`；
@@ -91,13 +96,17 @@ print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.stora
 复用现有 `model_validate` 错误中的字段位置修正对应对象或文件，不混到另一层。
 
 用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
+先为实际校验图附加绑定再提交，不重新 staging。
 
 ```python
 import json
 from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.evaluation import bind_evaluation_replay
 from pyromind_common.platform.workflows import submit_workflow
 workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
+workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
 print(task.task_id, task.status)

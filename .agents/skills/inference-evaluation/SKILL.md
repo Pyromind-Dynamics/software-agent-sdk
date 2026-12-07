@@ -98,6 +98,9 @@ download_source 支持 huggingface（默认）和 modelscope。
 `stage_evaluation` 冻结运行目录内的 workflow.py、脚本和配置，返回 `StagedEvaluation`。
 保留的校验 Tool 将服务端实际图保存为文件并返回路径；需要同步画布时使用同一份冻结 DSL，
 提交时读取返回路径下的实际图。
+标准 Storage/checkpoint 评测同时保存 `replay-declaration.json`，记录模型、输出和冻结资产的绑定。
+提交前调用 `bind_evaluation_replay` 将该声明附加到实际图；跨 terminal 使用原 staging 目录中的
+声明文件，不重新 staging，不重写节点、连边或固定评测集。
 storage 使用 Inference → CPU；clone/download 在 Inference 前增加对应模型准备节点，
 其 model_path 输出绑定 Inference.model_path，再连接 Inference.endpoint → CPU.param。
 将已确认的 LoRA 适配器原路径填入 model_path，例如 Train 登记的 final_model，
@@ -118,7 +121,8 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 `out_ids["evaluation"]`；未就绪或缺少关联值时不提交，也不退回通用上下文。
 提交调用输出任务 ID 和状态后结束当前轮次，回调恢复后再更新账本。
 
-`validated_workflow_path` 是校验工具返回的实际图。以下示例仅用于非 Project 评测，
+`validated_workflow_path` 是校验工具返回的实际图，`staging_directory` 是本次准备的运行目录。
+以下示例仅用于非 Project 评测，
 例如准备阶段独立基线；Project 评测使用上述约定中的选取示例替换 `out_id` 赋值。
 
 ```python
@@ -127,9 +131,13 @@ import os
 from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.evaluation import bind_evaluation_replay
 from pyromind_common.platform.workflows import submit_workflow
 
 workflow = json.loads(Path(validated_workflow_path).read_text())
+workflow = bind_evaluation_replay(
+    workflow, Path(staging_directory) / "replay-declaration.json"
+)
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_workflow(client, workflow, out_id=out_id)
@@ -210,5 +218,7 @@ rubric 变化后新建评分版本，保留旧结果和人工标注。
 
 ## 研发成果固化
 
-用户进入执行方案生成时，按[可重放绑定](../workflow-execution/references/replay-bindings.md)
-声明成功图的输入、输出替换位置；保留固定验证集、完整节点与脚本，不重新设计流程。
+标准 Storage/checkpoint 评测随成功图自动归档重放声明；执行方案生成时直接复用已有
+`runtime_candidate`。缺少生成声明的工作流按
+[可重放绑定](../workflow-execution/references/replay-bindings.md)补充替换位置；
+保留固定验证集、完整节点与脚本，不重新设计流程。

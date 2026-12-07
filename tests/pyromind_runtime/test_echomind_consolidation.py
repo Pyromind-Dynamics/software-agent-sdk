@@ -982,6 +982,44 @@ def test_script_compilation_requires_original_dataset_recipe_or_binding(
 
 
 @pytest.mark.parametrize(
+    "mutation", [None, "literal_key", "wandb_value", "changed_header", "changed_body"]
+)
+def test_dataset_recipe_credentials_use_decoded_metadata(mutation):
+    processing = "run_dataflow"
+    if mutation == "literal_key":
+        processing = "API_KEY=fixture-private-key run_dataflow"
+    elif mutation == "wandb_value":
+        processing = "echo 'wandb_" + "x" * 24 + "'; run_dataflow"
+    _, command = compose_recipe(
+        input_path="/workspace/source",
+        output_dir="/workspace/output",
+        assets=tuple(
+            RecipeAsset(role=role, path=f"/workspace/assets/{role}.py", sha256="a" * 64)
+            for role in ("prepare", "pipeline", "export", "verifier")
+        ),
+        dataflow_command=processing,
+        llm_env={"DF_API_URL": "https://model.example/v1", "DF_MODEL_NAME": "vision"},
+        fixed_validation_path=None,
+        replay_of_task_id=None,
+        prepared_gateway=True,
+    )
+    if mutation == "changed_header":
+        command = command.replace("run_dataflow", "changed_dataflow", 1)
+    elif mutation == "changed_body":
+        command += "\nAPI_KEY=fixture-private-key run_dataflow"
+    workflow = _workflow(command=command)
+    original = deepcopy(workflow)
+    if mutation is not None:
+        with pytest.raises(ValueError):
+            echomind_consolidation._validate_credentials(
+                workflow, wandb_reference=False
+            )
+    else:
+        echomind_consolidation._validate_credentials(workflow, wandb_reference=False)
+    assert workflow == original
+
+
+@pytest.mark.parametrize(
     "outcome",
     [
         "static",
@@ -1183,6 +1221,46 @@ def test_eval_preflight_reports_independent_contract_errors_together(
     assert "run-specific output_uri with {graph_run_id}" in message
     assert "output_uri must be the evaluation JSON report" in message
     assert "evaluation_report in artifact_selection" in message
+
+
+def test_declared_eval_accepts_independent_stage_run_directory(
+    project, archived_builder
+):
+    context, _, receipts = archived_builder
+    receipt = receipts["eval"]
+    assert receipt.replay_binding is not None
+    binding = receipt.replay_binding.model_copy(
+        update={"output_uri": "/workspace/runs/{stage_run_id}/eval/report.json"}
+    )
+    rendered = echomind_consolidation.validate_consolidation_stage(
+        project, context, "eval", replay_runtime_config(receipt.workflow, binding)
+    )
+    assert rendered is not None
+    assert "probe-stage/eval/report.json" in json.dumps(rendered)
+
+
+def test_declared_eval_reports_unknown_inputs_before_runtime_render(
+    project, archived_builder
+):
+    context, _, receipts = archived_builder
+    receipt = receipts["eval"]
+    assert receipt.replay_binding is not None
+    fields = receipt.replay_binding.model_dump(mode="json", exclude={"workflow_sha256"})
+    fields["command_template"] = fields["command_template"].replace(
+        "{candidate_model}", "{candidate_adapter}"
+    )
+    fields["original_inputs"]["candidate_adapter"] = fields["original_inputs"].pop(
+        "candidate_model"
+    )
+    binding = prepare_replay_binding(receipt.workflow, **fields)
+    with pytest.raises(
+        ValueError, match="unavailable inputs.*candidate_adapter"
+    ) as error:
+        echomind_consolidation.validate_consolidation_stage(
+            project, context, "eval", replay_runtime_config(receipt.workflow, binding)
+        )
+    assert "Available inputs" in str(error.value)
+    assert "candidate_model" in str(error.value)
 
 
 @pytest.mark.parametrize("diagnostic", [False, True, "fixture-value"])

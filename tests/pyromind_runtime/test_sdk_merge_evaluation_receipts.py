@@ -553,7 +553,9 @@ async def test_sdk_evaluation_plan_capture_checks_frozen_paths(
         AsyncMock(return_value=json.dumps({"tasks": rows})),
     )
     store = runtime._store(scope)
-    assert await runtime._capture_plan_progress(active, store) == rows
+    captured = await runtime._capture_plan_progress(active, store)
+    assert captured is not None and len(captured) == 1
+    assert {key: captured[0][key] for key in rows[0]} == rows[0]
     pending = store.load_snapshot().experiment_executions
     assert pending and pending[0].state == "waiting_receipt"
     assert not pending[0].registered_report_ids

@@ -39,6 +39,7 @@ from pyromind_common.platform.scene_options import (
     RenderOptions,
     ReuseAssessment,
 )
+from pyromind_common.platform.workflow_replay import detach_replay_declaration
 from pyromind_common.platform.workflows import prepare_workflow
 from pyromind_runtime.domain import storage_paths as product_paths
 
@@ -868,6 +869,8 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
         assert list(kinds) == ["VLLMInference", "CustomCommandCPUNode"]
     config_path = sdk_staging.local / "evaluation_config.json"
     definition_path = sdk_staging.local / "evaluation-definition.json"
+    declaration_path = sdk_staging.local / "replay-declaration.json"
+    original_declaration = declaration_path.read_bytes()
     config = json.loads(config_path.read_bytes())
     if lora:
         assert config["model_source"]["type"] == "checkpoint"
@@ -875,6 +878,7 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
         assert config["model_source"]["model_type"] == "qwen3vl"
     if source_type == "lora_adapter":
         # Reproduce files frozen by the older SDK before normalizing the source.
+        declaration_path.unlink()
         config["model_source"]["type"] = "lora_adapter"
         config["model_source"].pop("kind")
         definition = json.loads(definition_path.read_bytes())
@@ -901,6 +905,8 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
     )
     assert config_path.read_bytes() == original
     assert definition_path.read_bytes() == original_definition
+    if source_type != "lora_adapter":
+        assert declaration_path.read_bytes() == original_declaration
     worker = next(
         node
         for node in resumed_graph["nodes"]
@@ -1127,7 +1133,9 @@ def test_evaluation_wrapper_returns_the_actual_server_graph(
             selection=sdk_validation_selection,
             validator=client,
         )
-    assert graph == returned[0] == resources[0]
+    executed, declaration = detach_replay_declaration(graph)
+    assert executed == returned[0] == resources[0]
+    assert declaration is not None
 
 
 @pytest.mark.parametrize("scene", ["cleaning", "render", "aggregate"])

@@ -77,6 +77,9 @@ class TrainWorkflowSpec(BaseModel):
     wandb_credential_task_id: str | None = Field(
         default=None, pattern=r"^[0-9]+$", max_length=64
     )
+    reward_credential_task_id: str | None = Field(
+        default=None, pattern=r"^[0-9]+$", max_length=64
+    )
     bindings: dict[str, str] = Field(default_factory=dict)
     workflow_templates: dict[str, str] = Field(default_factory=dict)
     inputs: dict[str, Any] = Field(default_factory=dict)
@@ -406,6 +409,7 @@ class TrainRuntimeExecutor:
             workflow=_workflow_definition(config.get("workflow")),
             workflow_path=(_optional_string(config.get("workflow_path"))),
             wandb_credential_task_id=config.get("wandb_credential_task_id"),
+            reward_credential_task_id=config.get("reward_credential_task_id"),
             bindings=bindings,
             workflow_templates=_workflow_templates(config.get("workflow_templates")),
             inputs=dict(context.inputs),

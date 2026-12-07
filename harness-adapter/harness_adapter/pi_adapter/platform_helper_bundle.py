@@ -35,6 +35,7 @@ HELPER_SOURCE_FILES = (
     "platform/checkpoint_graph.py",
     "platform/workflow_paths.py",
     "platform/workflow_replay.py",
+    "platform/training_replay.py",
     "platform/scene_options.py",
     "platform/scene_core.py",
     "platform/recipe.py",

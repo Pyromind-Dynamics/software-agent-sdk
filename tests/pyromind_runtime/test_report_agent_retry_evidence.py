@@ -81,6 +81,11 @@ async def test_report_tools_only_read_and_deliver_current_retry_evidence(superse
         assert await tool("submit_report", {"report": body}) == {
             "error": "missing_output",
             "field": "verified_outputs.data",
+            "unresolved_output_names": ["data"],
+            "expected": (
+                "Call submit_report again with outputs mapping these names "
+                "to verified evidence file paths. Keep the report in report."
+            ),
         }
         args = {"outputs": {"data": failed}, "report": body}
         assert await tool("submit_report", args) == rejected

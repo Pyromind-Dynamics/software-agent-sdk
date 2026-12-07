@@ -18,7 +18,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO, Any, Literal, Self, TypedDict
+from typing import IO, Any, Literal, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -110,7 +110,7 @@ class StagingDirectory:
     storage: str
 
     @classmethod
-    def mounted(cls, path: str | Path) -> Self:
+    def mounted(cls, path: str | Path) -> StagingDirectory:
         """Use one directory on the mounted /workspace disk for frozen assets."""
         storage = to_agent_storage_path(str(path))
         if PurePosixPath(str(path)) != PurePosixPath(storage):
@@ -787,6 +787,7 @@ def _local_dataset_failure(
         "Missing required Storage file",
         "Expected a regular Storage file without symlinks",
         "Pillow is required to decode training images",
+        "Train reader cannot load exported JSONL",
         "Optional-field export check failed",
         *(f"cannot read {name}" for name in fields.values()),
     )

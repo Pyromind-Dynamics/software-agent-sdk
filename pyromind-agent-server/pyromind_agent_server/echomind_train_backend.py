@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -8,6 +9,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import UUID
@@ -18,6 +20,7 @@ from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import TrainingTaskResponse
 
 from harness_adapter.workflow_submission import PlatformWorkflowSubmission
+from pyromind_agent_server.accepted_workflow import read_accepted_workflow
 from pyromind_agent_server.echomind_lineage_submission import record_prepared_workflow
 from pyromind_agent_server.echomind_runtime_access import platform_request_token
 from pyromind_agent_server.echomind_runtime_contracts import (
@@ -39,6 +42,7 @@ from pyromind_agent_server.echomind_workflow_storage import (
     build_runtime_storage,
 )
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_common.platform.reward_worker import REWARD_FACTORY_FILENAME
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
@@ -52,9 +56,11 @@ from pyromind_common.tools.workflow.task_submission import (
     create_workflow_api_client,
     submit_workflow_task,
 )
+from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
+    normalize_workspace_path,
     to_storage_api_path,
 )
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
@@ -63,6 +69,7 @@ from pyromind_runtime.infrastructure.file_product_store import (
     FileProductStore,
     ProductStoreError,
 )
+from pyromind_runtime.ports.observation_source import ObservationForbiddenError
 from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
     EvidenceRangeReader,
@@ -98,11 +105,18 @@ def _without_sensitive_sdk_logs(enabled: bool) -> Iterator[None]:
 
 
 @contextmanager
-def _read_task_status(redact_wandb_key: bool) -> Iterator[None]:
-    with _without_sensitive_sdk_logs(redact_wandb_key):
+def _read_task_status(
+    redact_wandb_key: bool, *, redact_reward: bool = False
+) -> Iterator[None]:
+    with _without_sensitive_sdk_logs(redact_wandb_key or redact_reward):
         try:
             yield
         except PyroMindAPIError as exc:
+            if redact_reward:
+                raise PyroMindAPIError(
+                    message="Studio could not read the Reward task status.",
+                    status_code=exc.status_code,
+                ) from None
             if redact_wandb_key:
                 raise PyroMindAPIError(
                     message=_WANDB_KEY_PATTERN.sub("[REDACTED]", str(exc)),
@@ -110,6 +124,10 @@ def _read_task_status(redact_wandb_key: bool) -> Iterator[None]:
                 ) from None
             raise
         except Exception as exc:
+            if redact_reward:
+                raise TrainRuntimeError(
+                    "Studio could not read the Reward task status."
+                ) from None
             if redact_wandb_key:
                 raise TrainRuntimeError(
                     _WANDB_KEY_PATTERN.sub("[REDACTED]", str(exc))
@@ -152,7 +170,10 @@ class PlatformTrainWorkflowBackend:
             ) from exc
 
     def _task_read_scope(self, spec: TrainWorkflowSpec) -> AbstractContextManager[None]:
-        return _read_task_status(spec.wandb_credential_task_id is not None)
+        return _read_task_status(
+            spec.wandb_credential_task_id is not None,
+            redact_reward=spec.reward_credential_task_id is not None,
+        )
 
     def find_task_by_name(
         self,
@@ -295,9 +316,12 @@ class PlatformTrainWorkflowBackend:
         spec: TrainWorkflowSpec,
         request_context: RequestContext | None,
     ) -> tuple[str, ...]:
+        reward_keys = self._bind_reward_credentials(
+            workflow, spec=spec, request_context=request_context
+        )
         task_id = spec.wandb_credential_task_id
         if task_id is None:
-            return ()
+            return reward_keys
         archived = self._archived_credential_receipt(
             spec, request_context, task_id=task_id
         )
@@ -328,7 +352,7 @@ class PlatformTrainWorkflowBackend:
             ) as client:
                 for node_id in remote:
                     keys[node_id] = _studio_wandb_key(client, task_id, node_id)
-        bound: list[str] = []
+        bound: list[str] = list(reward_keys)
         for node_id, config in targets:
             key = keys[node_id]
             if not isinstance(key, str) or not _WANDB_KEY_PATTERN.fullmatch(key):
@@ -338,6 +362,113 @@ class PlatformTrainWorkflowBackend:
             config["wandb_api_key"] = key
             bound.append(key)
         return tuple(bound)
+
+    def _bind_reward_credentials(
+        self,
+        workflow: dict[str, Any],
+        *,
+        spec: TrainWorkflowSpec,
+        request_context: RequestContext | None,
+    ) -> tuple[str, ...]:
+        task_id = spec.reward_credential_task_id
+        if task_id is None:
+            return ()
+        archived = self._archived_credential_receipt(
+            spec, request_context, task_id=task_id
+        )
+        assert self.conversations_dir is not None
+        store = FileProductStore(self.conversations_dir / archived.conversation_id)
+        _verify_train_credential_receipt(store, archived, task_id, spec)
+        reference = archived.correlation.execution if archived.correlation else None
+        project_id = spec.template_values.get("project_id")
+        if (
+            reference is None
+            or not project_id
+            or reference.project_id.replace("-", "") != project_id.replace("-", "")
+        ):
+            raise TrainRuntimeError(
+                "The Reward credential source belongs to another Project."
+            )
+        targets = _reward_builder_configs(workflow)
+        sources = _reward_builder_configs(archived.workflow)
+        if not targets:
+            raise TrainRuntimeError("The Train workflow has no frozen Reward entry.")
+        for node_id, config in targets.items():
+            original = sources.get(node_id)
+            if (
+                original is None
+                or config.get("entry") != original.get("entry")
+                or config.get("kwargs") not in (None, "")
+            ):
+                raise TrainRuntimeError(
+                    "The Reward node differs from its frozen source."
+                )
+        if request_context is None or not (
+            request_context.cookie or request_context.authorization
+        ):
+            raise RuntimeCredentialUnavailableError(
+                "Reading the frozen Reward task requires its owner's Studio session."
+            )
+        try:
+            accepted = asyncio.run(
+                read_accepted_workflow(
+                    task_id, replace(request_context, x_cluster=spec.cluster)
+                )
+            )
+            if portable_sdk_workflow(accepted) != portable_sdk_workflow(
+                archived.workflow
+            ):
+                raise ValueError("The accepted Reward graph differs from its archive")
+            remote = _reward_builder_configs(accepted, factories=True)
+            updates: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            keys: list[str] = []
+            for node_id, config in targets.items():
+                source = remote.get(node_id)
+                if source is None:
+                    raise ValueError("The accepted Reward node is missing")
+                entry = source.get("entry")
+                if entry == config.get("entry") and source.get("kwargs") in (None, ""):
+                    continue
+                if not isinstance(entry, str) or not entry.endswith(
+                    f"/{REWARD_FACTORY_FILENAME}:build_reward"
+                ):
+                    raise ValueError("Invalid frozen Reward factory")
+                path, _ = entry.rsplit(":", 1)
+                if normalize_workspace_path(path) != path:
+                    raise ValueError("Invalid frozen Reward factory path")
+                parameters = json.loads(source["kwargs"])
+                if (
+                    not isinstance(parameters, dict)
+                    or set(parameters) != {"entry", "environment"}
+                    or parameters["entry"] != config.get("entry")
+                ):
+                    raise ValueError("The frozen Reward factory uses a different entry")
+                environment = parameters["environment"]
+                if (
+                    not isinstance(environment, dict)
+                    or set(environment)
+                    != {"DF_API_KEY", "DF_API_URL", "DF_API_BASE_URL", "DF_MODEL_NAME"}
+                    or any(
+                        not isinstance(value, str) or "\0" in value
+                        for value in environment.values()
+                    )
+                    or not environment["DF_API_KEY"]
+                ):
+                    raise ValueError("Invalid frozen Judge environment")
+                keys.append(environment["DF_API_KEY"])
+                updates.append((config, source))
+        except ObservationForbiddenError:
+            raise RuntimeCredentialUnavailableError(
+                "Studio requires a renewed Project owner session."
+            ) from None
+        except Exception:
+            raise TrainRuntimeError(
+                "The accepted Reward factory could not be verified; "
+                "no task was submitted."
+            ) from None
+        for config, source in updates:
+            config.update(entry=source["entry"], kwargs=source["kwargs"])
+        return tuple(keys)
 
     def _archived_credential_receipt(
         self,
@@ -447,6 +578,7 @@ class PlatformTrainWorkflowBackend:
                 if self.task_kind == "echomind_evaluator"
                 else "Train",
                 redact_wandb_key=redact_wandb_key,
+                redact_reward=spec.reward_credential_task_id is not None,
             ),
             output_uri=output_uri or spec.output_uri,
             observed_model_files=tuple(observed_model_files),
@@ -773,6 +905,31 @@ def _studio_wandb_key(
     return wandb_environment({"wandb_config": value}).get("WANDB_API_KEY")
 
 
+def _reward_builder_configs(
+    workflow: Mapping[str, Any], *, factories: bool = False
+) -> dict[str, dict[str, Any]]:
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list):
+        return {}
+    configs: dict[str, dict[str, Any]] = {}
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(data := node.get("data"), dict):
+            continue
+        if data.get("nodeType") != "RewardItemBuilderCustomNode":
+            continue
+        config = data.get("config")
+        entry = config.get("entry") if isinstance(config, dict) else None
+        if not isinstance(config, dict) or not isinstance(entry, str):
+            raise TrainRuntimeError("Invalid frozen Reward node configuration.")
+        if not factories and not entry.endswith(":studio_reward"):
+            continue
+        node_id = str(node.get("id"))
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", node_id) or node_id in configs:
+            raise TrainRuntimeError("Invalid or duplicate frozen Reward node ID.")
+        configs[node_id] = config
+    return configs
+
+
 def _wandb_builder_configs(workflow: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     nodes = workflow.get("nodes")
     if not isinstance(nodes, list):
@@ -886,8 +1043,13 @@ def _task_message(
     status: str,
     task_label: str,
     redact_wandb_key: bool = False,
+    redact_reward: bool = False,
 ) -> str:
     if status == "failed" and task.error_message:
+        if redact_reward:
+            return (
+                f"{task_label} task failed; inspect its platform logs while signed in."
+            )
         message = task.error_message
         if redact_wandb_key:
             message = _WANDB_KEY_PATTERN.sub("[REDACTED]", message)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shlex
 from collections.abc import Mapping
 from copy import deepcopy
 from pathlib import PurePosixPath
@@ -23,6 +24,7 @@ _RUNTIME_FIELDS = {
     "node_id",
 }
 _Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+REPLAY_DECLARATION_KEY = "pyromind_replay"
 
 
 def json_path_tokens(path: str) -> tuple[str | int, ...]:
@@ -70,7 +72,7 @@ def _template_fields(template: str) -> set[str]:
     fields = set()
     for _, name, spec, conversion in Formatter().parse(template):
         if name is not None:
-            if spec or conversion:
+            if spec or conversion not in (None, "q"):
                 raise ValueError("Unsupported workflow template placeholder")
             fields.add(_template_reference(name)[0])
     return fields
@@ -103,7 +105,9 @@ def render_workflow_template(template: str, *, values: Mapping[str, str]) -> str
                     value = value.removeprefix("/workspace/")
                 else:
                     value = str(path.parent) if projection == "parent" else path.name
-            if conversion is not None:
+            if conversion == "q":
+                value = shlex.quote(value)
+            elif conversion is not None:
                 value = {"s": str, "r": repr, "a": ascii}[conversion](value)
             rendered.append(format(value, spec or ""))
         return "".join(rendered)
@@ -285,6 +289,36 @@ def prepare_replay_binding(workflow: Mapping[str, Any], **fields: Any) -> Replay
     )
     validate_replay_binding(workflow, binding)
     return binding
+
+
+def detach_replay_declaration(
+    workflow: Mapping[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    graph = deepcopy(dict(workflow))
+    extra = graph.get("extra")
+    if not isinstance(extra, dict) or REPLAY_DECLARATION_KEY not in extra:
+        return graph, None
+    declaration = extra.pop(REPLAY_DECLARATION_KEY)
+    if not isinstance(declaration, dict) or "workflow_sha256" in declaration:
+        raise ValueError("Invalid generated workflow replay declaration")
+    if not extra:
+        graph.pop("extra")
+    return graph, declaration
+
+
+def attach_replay_declaration(
+    workflow: Mapping[str, Any], declaration: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Carry producer bindings with the graph; pin its digest after archiving."""
+    graph, _ = detach_replay_declaration(workflow)
+    if "workflow_sha256" in declaration:
+        raise ValueError("Replay declarations must not contain a workflow digest")
+    prepare_replay_binding(graph, **declaration)
+    extra = graph.setdefault("extra", {})
+    if not isinstance(extra, dict):
+        raise ValueError("Workflow extra must be an object")
+    extra[REPLAY_DECLARATION_KEY] = deepcopy(dict(declaration))
+    return graph
 
 
 def replay_runtime_config(

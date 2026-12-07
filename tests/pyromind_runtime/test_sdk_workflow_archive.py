@@ -2,13 +2,18 @@ import asyncio
 import json
 from copy import deepcopy
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from pyromind_common.platform.credentials import (
     materialize_runtime_environment,
     runtime_environment_prefix,
+)
+from pyromind_common.platform.training_replay import training_replay_declaration
+from pyromind_common.platform.workflow_replay import (
+    attach_replay_declaration,
+    validate_replay_binding,
 )
 from pyromind_runtime.application.sdk_execution_metadata import (
     bind_sdk_execution_metadata,
@@ -24,6 +29,7 @@ from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
 )
+from .test_sdk_merge_evaluation_receipts import inference_graph as inference_graph
 from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
 from .test_version_integration import version_runtime as version_runtime
 
@@ -197,6 +203,77 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
         )
 
 
+@pytest.mark.parametrize("existing_receipt", [False, True])
+async def test_evaluation_archive_registers_output_directory_before_notification(
+    sdk_project_runtime, version_runtime, inference_graph, existing_receipt
+):
+    runtime, context, project = sdk_project_runtime
+    runtime.versions = version_runtime[0].versions
+    scope = project.conversation_id
+    context = replace(context, x_cluster=project.cluster, cookie="session=owner")
+    environment = await runtime.platform_sdk_context(scope, context)
+    entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    correlation = TaskCorrelation.model_validate_json(entry["out_ids"]["evaluation"])
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="sdk-evaluation",
+        status="Succeeded",
+        correlation=correlation,
+        trusted_platform=True,
+        auto_run=False,
+    )
+    output_dir = "/workspace/eval/run"
+    inference_graph["nodes"][1]["data"]["config"]["command"] += (
+        f" --output-dir {output_dir}"
+    )
+    store = runtime._store(scope)
+    if existing_receipt:
+        receipt, _ = bind_sdk_execution_metadata(
+            store,
+            runtime.versions,
+            {"task_id": "sdk-evaluation", "workflow": inference_graph},
+            context,
+            platform_archive=True,
+        )
+        assert receipt.evaluation_output_dir == output_dir
+    (task,) = store.load_snapshot().external_tasks
+    assert task.output_dir is None
+    reader = AsyncMock(return_value=inference_graph)
+    register = Mock(wraps=runtime.register_external_task)
+    notifications = []
+
+    async def on_archived(archived_store, owner, archived_task):
+        register.assert_called_once_with(
+            scope, {"task_id": "sdk-evaluation", "output_dir": output_dir}
+        )
+        (registered,) = archived_store.load_snapshot().external_tasks
+        assert registered.output_dir == output_dir
+        assert registered.correlation == archived_task.correlation == correlation
+        assert owner == context
+        notifications.append(archived_task.task_id)
+
+    archive = SdkWorkflowArchive(
+        reader, runtime.versions, register, on_archived=on_archived
+    )
+    runtime._sdk_workflow_archive = archive
+    archive.schedule(store, context, (task,))
+    await asyncio.gather(*archive._workers.values())
+    receipt = store.load_workflow_execution_requests()["sdk:sdk-evaluation"]
+    assert receipt.evaluation_output_dir == output_dir
+    assert receipt.correlation == correlation
+    assert notifications == ["sdk-evaluation"]
+    archive.schedule(store, context, store.load_snapshot().external_tasks)
+    await asyncio.gather(*archive._workers.values())
+    assert register.call_count == 1
+    assert notifications == ["sdk-evaluation"]
+    assert store.load_workflow_execution_requests()["sdk:sdk-evaluation"] == receipt
+    if existing_receipt:
+        reader.assert_not_awaited()
+    else:
+        reader.assert_awaited_once_with("sdk-evaluation", context)
+    assert version_runtime[1].submissions == []
+
+
 @pytest.mark.parametrize(
     ("node_id", "other_id", "source", "target"),
     [
@@ -300,6 +377,111 @@ async def test_concurrent_platform_archive_rejects_unsafe_graph_and_reuses_confi
         "secret-alias-or-unfamiliar-key-format" not in serialized
         and "private-value" not in serialized
     )
+
+
+async def test_platform_archive_enriches_manual_receipt_once(
+    sdk_project_runtime, version_runtime
+):
+    runtime, context, project = sdk_project_runtime
+    versions = version_runtime[0].versions
+    runtime.versions = versions
+    scope = project.conversation_id
+    context = replace(context, x_cluster=project.cluster, cookie="session=owner")
+    environment = await runtime.platform_sdk_context(scope, context)
+    entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    correlation = TaskCorrelation.model_validate_json(entry["out_ids"]["workflow_run"])
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="21",
+        status="Running",
+        correlation=correlation,
+        trusted_platform=True,
+        auto_run=False,
+    )
+    workflow = {
+        "name": "SFT",
+        "nodes": [
+            {
+                "id": 1,
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {"train_data_path": "/workspace/train.jsonl"},
+                },
+            },
+            {
+                "id": 2,
+                "data": {"nodeType": "LoraConfigBuilderNode", "config": {}},
+            },
+            {
+                "id": 3,
+                "data": {
+                    "nodeType": "ModelTrainSFTNode",
+                    "config": {
+                        "output_path": "/workspace/train-output",
+                        "dataset_config": "resolved-dataset",
+                        "lora_config": "resolved-lora",
+                    },
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": source,
+                "sourceHandle": port,
+                "target": 3,
+                "targetHandle": port,
+            }
+            for source, port in ((1, "dataset_config"), (2, "lora_config"))
+        ],
+    }
+    store = runtime._store(scope)
+    manual, _ = bind_sdk_execution_metadata(
+        store, versions, {"task_id": "21", "workflow": workflow}, context
+    )
+    assert manual.replay_binding is None
+    assert manual.summary.get("metadata_source") is None
+    version_project = versions.project(scope, context, create=False)
+    assert version_project is not None
+    original_versions = versions.store.list_versions(version_project.id)
+    canonical_workflow = portable_sdk_workflow(workflow)
+    declaration = training_replay_declaration(canonical_workflow)
+    assert declaration is not None
+    reader = AsyncMock(return_value=attach_replay_declaration(workflow, declaration))
+    archive = SdkWorkflowArchive(reader, versions, runtime.register_external_task)
+    runtime._sdk_workflow_archive = archive
+    archive.schedule(store, context, store.load_snapshot().external_tasks)
+    await asyncio.gather(*archive._workers.values())
+
+    receipt = store.load_workflow_execution_requests()["sdk:21"]
+    assert receipt.workflow == canonical_workflow
+    assert receipt.workflow_path == manual.workflow_path
+    assert receipt.input_versions == manual.input_versions
+    assert receipt.correlation == manual.correlation == correlation
+    assert receipt.task_id == manual.task_id == "21"
+    assert receipt.revision == manual.revision + 1
+    assert receipt.summary["metadata_source"] == "studio_task"
+    assert receipt.replay_binding is not None
+    validate_replay_binding(receipt.workflow, receipt.replay_binding)
+    assert store.load_snapshot().external_tasks[0].status == "running"
+    assert versions.store.list_versions(version_project.id) == original_versions
+    reader.assert_awaited_once()
+
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="21",
+        status="Succeeded",
+        correlation=correlation,
+        trusted_platform=True,
+        auto_run=False,
+    )
+    await asyncio.gather(*archive._workers.values())
+    restored = SdkWorkflowArchive(reader, versions, runtime.register_external_task)
+    restored.schedule(store, context, store.load_snapshot().external_tasks)
+    await asyncio.gather(*restored._workers.values())
+    reader.assert_awaited_once()
+    assert store.load_workflow_execution_requests()["sdk:21"] == receipt
+    assert versions.store.list_versions(version_project.id) == original_versions
+    assert version_runtime[1].submissions == []
 
 
 @pytest.mark.parametrize(

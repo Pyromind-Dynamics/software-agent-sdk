@@ -97,7 +97,10 @@ def resumable_plan_execution(
         for run in current.values()
         if (
             run.state == "preparing"
-            or (run.state == "needs_input" and UNSUBMITTED_TURN_PAUSED in run.blockers)
+            or (
+                run.state == "needs_input"
+                and (not run.blockers or run.blockers == (UNSUBMITTED_TURN_PAUSED,))
+            )
         )
         and not run.platform_task_id
         and not run.platform_task_ids
@@ -911,25 +914,52 @@ def validate_plan_write(text: str) -> None:
         raise ValueError("workflowPLAN.json must contain complete JSON") from None
     if not isinstance(document, dict):
         raise ValueError("workflowPLAN.json must contain a JSON object")
-    collections = [
-        *(document.get(key) for key in ("tasks", "task_states", "task_records")),
-        runtime_task_records(document.get("runtime")),
-    ]
-    for key in ("plan", "project_plan"):
-        group = document.get(key)
-        if isinstance(group, dict):
-            collections.append(group.get("tasks"))
-    for rows in collections:
+    collections = {
+        key: document[key]
+        for key in ("tasks", "task_states", "task_records")
+        if key in document
+    }
+    for key in ("plan", "project_plan", "runtime"):
+        if key not in document:
+            continue
+        group = document[key]
+        if not isinstance(group, dict):
+            raise ValueError(f"workflowPLAN.json {key} must be an object")
+        if "tasks" in group:
+            collections[f"{key}.tasks"] = (
+                runtime_task_records(group) if key == "runtime" else group["tasks"]
+            )
+    has_tasks = False
+    for collection, rows in collections.items():
+        expected_type = (
+            (list, dict)
+            if collection in {"tasks", "plan.tasks", "project_plan.tasks"}
+            else dict
+        )
+        if not isinstance(rows, expected_type):
+            expected = (
+                "an array or object" if expected_type is not dict else "an object"
+            )
+            raise ValueError(f"workflowPLAN.json {collection} must be {expected}")
+        has_tasks |= bool(rows)
         if isinstance(rows, dict):
             records = rows.items()
-        elif isinstance(rows, list):
-            records = enumerate(rows)
         else:
-            continue
+            records = enumerate(rows)
         for task_key, row in records:
             if not isinstance(row, dict):
-                continue
-            task_id = row.get("id", row.get("plan_task_id", task_key))
+                raise ValueError(
+                    f"workflowPLAN.json {collection} records must be objects"
+                )
+            task_id = (
+                task_key
+                if isinstance(rows, dict)
+                else row.get("id", row.get("plan_task_id"))
+            )
+            if not isinstance(task_id, str) or not task_id.strip():
+                raise ValueError(
+                    f"workflowPLAN.json {collection} tasks require a non-empty task ID"
+                )
             field = f"task {task_id} verified_outputs"
             if "verified_outputs" in row:
                 outputs = row["verified_outputs"]
@@ -951,6 +981,27 @@ def validate_plan_write(text: str) -> None:
                         f"{INVALID_PLAN_STATUS} "
                         "等待依赖时保持 pending，由 Runtime 重新调度。"
                     )
+    if not has_tasks:
+        raise ValueError(
+            "workflowPLAN.json requires a non-empty task collection. Preserve the "
+            "whole plan and update runtime.tasks[<approved task ID>] "
+            "(for example runtime.tasks[evaluate]); do not replace it with one task"
+        )
+
+
+def _validate_plan_task_identity(row: dict, task: ExperimentTask) -> None:
+    expected = {
+        "id": task.id,
+        "task_id": task.id,
+        "plan_task_id": task.id,
+        "stage_id": task.stage_id,
+    }
+    for field, value in expected.items():
+        if field in row and row[field] != value:
+            raise ValueError(
+                f"workflow plan task {task.id!r} {field} must match the approved "
+                f"Project value {value!r}; correct workflowPLAN.json"
+            )
 
 
 def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
@@ -964,10 +1015,12 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
         if not isinstance(records, dict):
             raise ValueError("workflow plan task_records must be an object")
         if project is not None:
+            for task in project.plan.tasks:
+                if isinstance(record := records.get(task.id), dict):
+                    _validate_plan_task_identity(record, task)
             return [
                 {
-                    "id": task.id,
-                    "stage_id": task.stage_id,
+                    **task.model_dump(mode="json"),
                     "attempt": record.get("plan_attempt", 1),
                     "business_status": record.get("business_status"),
                     "blocked_by": record.get("blocked_by"),
@@ -993,6 +1046,9 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
             raise ValueError("workflow plan does not match the approved project ID")
         if definition.get("goal", project.plan.goal) != project.plan.goal:
             raise ValueError("workflow plan does not match the approved project goal")
+        for task in project.plan.tasks:
+            if isinstance(record := task_map.get(task.id), dict):
+                _validate_plan_task_identity(record, task)
         tasks = [
             {
                 **{key: record[key] for key in _RUNTIME_TASK_FIELDS if key in record},
@@ -1000,10 +1056,6 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
             }
             for task in project.plan.tasks
             if isinstance(record := task_map.get(task.id), dict)
-            and record.get("id", task.id) == task.id
-            and record.get("task_id", task.id) == task.id
-            and record.get("plan_task_id", task.id) == task.id
-            and record.get("stage_id", task.stage_id) == task.stage_id
         ]
         records = {}
     else:
@@ -1018,6 +1070,11 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
             continue
         if "plan_task_id" in task:
             if "id" in task and task["id"] != task["plan_task_id"]:
+                if project is not None:
+                    raise ValueError(
+                        "workflow plan task id and plan_task_id must match; "
+                        "correct workflowPLAN.json"
+                    )
                 continue
             task = {**task, "id": task["plan_task_id"]}
         task_id = task.get("id")
@@ -1026,21 +1083,23 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
             if isinstance(records, dict) and isinstance(task_id, str)
             else None
         )
+        approved = approved_tasks.get(task_id) if isinstance(task_id, str) else None
+        if project is not None:
+            if approved is None:
+                raise ValueError(
+                    f"workflow plan task {task_id!r} is not in the approved "
+                    "Project; correct workflowPLAN.json"
+                )
+            _validate_plan_task_identity(task, approved)
+            if isinstance(record, dict):
+                _validate_plan_task_identity(record, approved)
         if isinstance(record, dict) and record.get("plan_task_id", task_id) == task_id:
             task = {
                 **{key: record[key] for key in _RUNTIME_TASK_FIELDS if key in record},
                 **task,
             }
-        approved = approved_tasks.get(task_id) if isinstance(task_id, str) else None
-        if approved is not None and "stage_id" not in task:
-            if isinstance(record, dict) and (
-                record.get("id", task_id) != task_id
-                or record.get("task_id", task_id) != task_id
-                or record.get("plan_task_id", task_id) != task_id
-                or record.get("stage_id", approved.stage_id) != approved.stage_id
-            ):
-                continue
-            task = {**task, "stage_id": approved.stage_id}
+        if approved is not None:
+            task = {**task, **approved.model_dump(mode="json")}
         outputs = task.get("verified_outputs")
         if isinstance(outputs, list):
             declared = task.get("outputs")

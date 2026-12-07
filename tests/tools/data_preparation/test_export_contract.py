@@ -20,7 +20,8 @@ EXPORTER_HEADER = (
 SAFE_EXPORTER = (
     EXPORTER_HEADER
     + "(output / 'seen.json').write_text(json.dumps(rows))\n"
-    + "(output / 'train_messages.jsonl').write_text('exported')\n"
+    + "(output / 'train_messages.jsonl').write_text("
+    "json.dumps({'id': 'exported'}) + '\\n')\n"
 )
 
 
@@ -50,7 +51,7 @@ def export_probe(tmp_path):
     (output / "source_manifest.jsonl").write_text('{"upstream":true}\n')
     (output / "image.jpg").write_bytes(b"source image")
     for name in ("train_messages.jsonl", "val_messages.jsonl", "verification.json"):
-        (output / name).write_bytes(b"original artifact\n")
+        (output / name).write_bytes(b'{"id":"original artifact"}\n')
     exporter = tmp_path / "frozen" / "export.py"
     exporter.parent.mkdir()
     return output, exporter
@@ -68,6 +69,56 @@ def run_probe(output, exporter, fixed_validation=None):
     if fixed_validation is not None:
         command += ["--fixed-validation", str(fixed_validation)]
     return subprocess.run(command, capture_output=True, text=True, timeout=30)
+
+
+@pytest.mark.parametrize("split", ["train", "val"])
+def test_probe_rejects_unreadable_unused_columns_before_export(export_probe, split):
+    output, exporter = export_probe
+    path = output / f"{split}_messages.jsonl"
+    row = {
+        "images": ["image.jpg"],
+        "user_prompt": "Inspect",
+        "gt": "ok",
+        "messages": [
+            {"role": "system", "content": "private-content"},
+            {"role": "user", "content": [{"type": "text", "text": "Inspect"}]},
+        ],
+    }
+    path.write_text(json.dumps(row) + "\n")
+    original = path.read_bytes()
+    exporter.write_text("raise AssertionError('exporter must not run')\n")
+
+    result = run_probe(output, exporter)
+
+    assert result.returncode == 1
+    assert "Train reader cannot load exported JSONL" in result.stderr
+    assert f"file={path.name}" in result.stderr
+    assert "private-content" not in result.stderr + result.stdout
+    log = output / "export-contract" / f"{split}-reader.log"
+    assert "cannot mix list and non-list" in log.read_text()
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert path.read_bytes() == original
+    assert not (output / "export-contract" / "missing").exists()
+
+
+def test_probe_preserves_readable_unused_columns(export_probe):
+    output, exporter = export_probe
+    path = output / "train_messages.jsonl"
+    row = {
+        "user_prompt": "Inspect",
+        "gt": "ok",
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "Inspect"}]}
+        ],
+    }
+    path.write_text(json.dumps(row) + "\n")
+    original = path.read_bytes()
+    exporter.write_text(SAFE_EXPORTER)
+
+    result = run_probe(output, exporter)
+
+    assert result.returncode == 0, result.stderr
+    assert path.read_bytes() == original
 
 
 @pytest.mark.parametrize(

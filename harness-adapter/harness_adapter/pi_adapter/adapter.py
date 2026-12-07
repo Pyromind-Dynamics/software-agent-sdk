@@ -24,6 +24,7 @@ import httpx
 from pydantic import SecretStr, ValidationError
 from pyromind_sdk import PyroMindAPIClient
 
+from harness_adapter.checkpoint_merge import prepare_checkpoint_adapter
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
 from harness_adapter.pi_adapter.actor_workspace import (
     ActorStartupUnconfirmed,
@@ -38,7 +39,6 @@ from harness_adapter.pi_adapter.business_tool_host import (
     _forward_headers,
 )
 from harness_adapter.pi_adapter.business_tools import ProjectRewardReader
-from harness_adapter.pi_adapter.checkpoint_merge import prepare_checkpoint_adapter
 from harness_adapter.pi_adapter.event_translator import (
     tool_operation_id,
     translate_runner_event,

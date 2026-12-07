@@ -52,6 +52,7 @@ from pyromind_runtime.domain.graph_repair import (
     GraphRepairDraft,
     RuntimeGraphRepairChanges,
 )
+from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
 from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     normalize_workspace_path,
@@ -2199,6 +2200,12 @@ def _validate_executor(
             DatasetWorkflowConfig.model_validate(config).validate_workflow_inputs(
                 input_ports=node.inputs.keys()
             )
+        elif (
+            node.executor == "evaluator_runtime"
+            and isinstance(config, dict)
+            and config.get("provider") == "pyromind.platform.evaluation"
+        ):
+            FrozenNativeEvaluation.model_validate(config.get("native_evaluation"))
         else:
             _validate_platform_workflow_source(config)
     except (ValueError, RuntimeError) as exc:

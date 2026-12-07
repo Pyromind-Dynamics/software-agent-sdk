@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 from urllib.parse import urlsplit
 
 import httpx
@@ -41,6 +41,11 @@ from pyromind_agent_server.echomind_storage import (
 from pyromind_agent_server.echomind_tracer_batch_admin import (
     is_tracer_batch_admin_response,
 )
+from pyromind_runtime.domain.echomind_resource_repairs import (
+    ResourceRepairStatus,
+    ResourceSetupFailure,
+)
+from pyromind_runtime.domain.echomind_resources import RuntimeModelPreparationPlan
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
 
 
@@ -177,6 +182,7 @@ class RuntimeSlotSetupRequest(BaseModel):
     serving_inference_id: RuntimeResourceId | None = None
     serving_inference: ServingInferenceBinding | None = None
     serving_inference_create: ServingInferenceCreateConfig | None = None
+    model_preparation: RuntimeModelPreparationPlan | None = None
     tracer: TracerCreateConfig
     attach_existing_tracer_id: RuntimeResourceId | None = None
 
@@ -199,6 +205,10 @@ class RuntimeSlotSetupRequest(BaseModel):
             and self.serving_inference_create.model_name != self.tracer.origin_model
         ):
             raise ValueError("Tracer origin_model must match the Inference model name.")
+        if self.model_preparation is not None and self.serving_inference_create is None:
+            raise ValueError(
+                "Model preparation requires a new Inference configuration."
+            )
         return self
 
     def resource_id(self) -> str:
@@ -257,6 +267,26 @@ class BaselineSnapshot(BaseModel):
     evaluated_at: datetime
 
 
+class InferenceModelPreparation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    source_uri: str
+    base_model_uri: str | None = None
+    output_uri: str
+    task_name: str
+    task_id: str | None = None
+    status: Literal["preparing", "running", "succeeded", "failed", "uncertain"] = (
+        "preparing"
+    )
+    submission_pending: bool = False
+    attempt: PositiveInt = 1
+    error: str | None = Field(default=None, max_length=4000)
+    workflow: dict[str, Any] = Field(default_factory=dict)
+    plan_digest: str | None = None
+    workflow_path: str | None = None
+    workflow_sha256: str | None = None
+
+
 class RuntimeSlot(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -266,6 +296,9 @@ class RuntimeSlot(BaseModel):
     tracer: TracerRuntime | None = None
     serving_inference: ServingInferenceRuntime | None = None
     serving_inference_create: ServingInferenceCreateConfig | None = None
+    model_preparation: InferenceModelPreparation | None = None
+    resource_failure: ResourceSetupFailure | None = None
+    resource_repair: ResourceRepairStatus | None = None
     serving_inference_submission_pending: bool = False
     tracer_submission_pending: bool = False
     baseline: BaselineSnapshot | None = None
@@ -924,6 +957,9 @@ class RuntimeSlotService:
             serving_inference_create=existing.serving_inference_create
             if existing
             else None,
+            model_preparation=existing.model_preparation if existing else None,
+            resource_failure=existing.resource_failure if existing else None,
+            resource_repair=existing.resource_repair if existing else None,
             tracer=existing.tracer if existing else None,
             tracer_submission_pending=existing.tracer_submission_pending
             if existing

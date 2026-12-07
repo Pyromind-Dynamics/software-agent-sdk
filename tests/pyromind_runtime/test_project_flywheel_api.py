@@ -223,6 +223,38 @@ async def test_refresh_binds_html_cases_and_media_to_selected_report(
     ).status_code == 422
 
 
+async def test_native_report_displays_html_and_does_not_gate_on_score(flywheel, client):
+    _, service, candidate, files, storage = flywheel
+    native = candidate.model_copy(
+        update={
+            "provider": "pyromind.platform.evaluation",
+            "report_uri": "/workspace/evaluation/report.html",
+            "metrics_uri": "/workspace/evaluation/metrics.json",
+        }
+    )
+    service.report_service.store.save_report(native)
+    files["/evaluation/metrics.json"] = b'{"metrics":{"score":0.1,"delta":-0.2}}'
+    base = (
+        f"/api/echomind/projects/{candidate.project_id}"
+        f"/model-reports/{candidate.candidate_id}"
+    )
+    response = await client.post(
+        base + "/refresh", headers={"authorization": "Bearer ephemeral-browser-session"}
+    )
+    assert response.status_code == 200
+    assert response.json()["metrics"] == {"score": 0.1, "delta": -0.2}
+    assert response.json()["evaluation_status"] == "completed"
+    assert service._report_archived(candidate.project_id, candidate.run_id, None)
+    assert service._candidate(
+        candidate.project_id, candidate.candidate_id
+    ).model_uri == (candidate.deployment_model_uri)
+    storage.reset_mock()
+    document = await client.get(base + "/document")
+    assert document.status_code == 200
+    assert "Evaluation report" in document.json()["html"]
+    storage.assert_not_called()
+
+
 async def test_unverified_candidate_and_arbitrary_model_cannot_deploy(flywheel, client):
     _, service, candidate, _, _ = flywheel
     with pytest.raises(ValueError, match="validated published"):

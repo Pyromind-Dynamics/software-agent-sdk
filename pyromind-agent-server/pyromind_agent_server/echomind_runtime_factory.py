@@ -16,6 +16,10 @@ from pyromind_agent_server.echomind_evaluator_backend import (
 )
 from pyromind_agent_server.echomind_evaluator_runtime import (
     EvaluatorRuntimeExecutor,
+    EvaluatorRuntimeRouter,
+)
+from pyromind_agent_server.echomind_platform_evaluator_runtime import (
+    PlatformEvaluatorRuntimeExecutor,
 )
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_runtime_credentials import RuntimeCredentialStore
@@ -58,14 +62,22 @@ def build_echomind_runtime_scheduler(
                     request_context=request_context,
                 ),
             ),
-            "evaluator_runtime": EvaluatorRuntimeExecutor(
-                projects_root=str(projects_root),
-                backend=PlatformEvaluatorWorkflowBackend(
+            "evaluator_runtime": EvaluatorRuntimeRouter(
+                workflow=EvaluatorRuntimeExecutor(
+                    projects_root=str(projects_root),
+                    backend=PlatformEvaluatorWorkflowBackend(
+                        credential_store=credential_store,
+                        recorded_storage=recorded_storage,
+                        projects_root=projects_root,
+                    ),
+                    request_context=request_context,
+                ),
+                platform=PlatformEvaluatorRuntimeExecutor(
+                    projects_root=projects_root,
                     credential_store=credential_store,
                     recorded_storage=recorded_storage,
-                    projects_root=projects_root,
+                    request_context=request_context,
                 ),
-                request_context=request_context,
             ),
             "train_runtime": TrainRuntimeExecutor(
                 projects_root=str(projects_root),

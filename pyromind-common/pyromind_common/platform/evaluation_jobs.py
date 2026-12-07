@@ -639,6 +639,23 @@ def authored_scoring_script(content: str) -> str:
     return content
 
 
+def checkpoint_evaluation_storage_root(
+    scope: str, request: CheckpointEvalRequest, conversation_id: str
+) -> str:
+    recipe = digest(
+        json.dumps(
+            [
+                scope,
+                request.training_run,
+                request.recipe,
+                request.rubric,
+                request.sample_data,
+            ]
+        )
+    )
+    return f"/.pyromind-agent/{conversation_id}/evaluations/{recipe}"
+
+
 class CheckpointEvaluation:
     def __init__(
         self,
@@ -650,19 +667,11 @@ class CheckpointEvaluation:
         conversation_id: str,
     ) -> None:
         self.request = request
-        recipe = digest(
-            json.dumps(
-                [
-                    scope,
-                    request.training_run,
-                    request.recipe,
-                    request.rubric,
-                    request.sample_data,
-                ]
-            )
+        self.storage_root = checkpoint_evaluation_storage_root(
+            scope, request, conversation_id
         )
+        recipe = self.storage_root.rsplit("/", 1)[-1]
         self.storage = storage
-        self.storage_root = f"/.pyromind-agent/{conversation_id}/evaluations/{recipe}"
         self.root = directory / recipe
         self.root.mkdir(parents=True, exist_ok=True)
         self.key = digest(recipe + request.model_dump_json(exclude={"operation"}))

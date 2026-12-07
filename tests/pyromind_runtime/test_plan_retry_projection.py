@@ -7,6 +7,7 @@ from pyromind_runtime.application.conversation_runtime import ConversationRuntim
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
     accepts_pending_retry,
+    next_approved_task,
     plan_executions,
     read_plan_tasks,
     restore_saved_data_status,
@@ -129,7 +130,8 @@ def test_runtime_task_map_projects_the_completed_baseline_on_its_bound_attempt(
     assert completed.state == "succeeded"
     assert not list(plan_executions(project, rows, registered=[queued]))
     record["stage_id"] = "train"
-    assert read_plan_tasks(json.dumps(document), project) == []
+    with pytest.raises(ValueError, match="stage_id must match"):
+        read_plan_tasks(json.dumps(document), project)
 
 
 def test_nested_plan_restores_saved_local_data_completion():
@@ -301,7 +303,8 @@ def test_sdk_plan_completion_is_projected_against_the_registered_attempt():
 
     (completed,) = project_rows(saved)
     assert completed.run_id == receipt.run_id and completed.state == "succeeded"
-    assert not project_rows({**saved, "id": "ds_prelabel", "plan_task_id": "other"})
+    with pytest.raises(ValueError, match="id and plan_task_id must match"):
+        project_rows({**saved, "id": "ds_prelabel", "plan_task_id": "other"})
     assert not project_rows({**saved, "platform_task_id": "unregistered"})
 
 
@@ -346,8 +349,14 @@ def test_runtime_task_map_uses_approved_tasks_and_bound_receipts():
     (row,), (completed,) = project_record()
     assert row["verified_outputs"] == record["verified_outputs"]
     assert completed.run_id == bound.run_id and completed.state == "succeeded"
-    for conflict in [{"id": "other"}, {"stage_id": "train"}, {"plan_task_id": "other"}]:
-        assert project_record(**conflict) == ([], [])
+    for conflict in [
+        {"id": "other"},
+        {"task_id": "other"},
+        {"stage_id": "train"},
+        {"plan_task_id": "other"},
+    ]:
+        with pytest.raises(ValueError, match="approved Project.*workflowPLAN.json"):
+            project_record(**conflict)
     for mismatch in [{"attempt": 2}, {"platform_task_id": "different"}]:
         assert not project_record(**mismatch)[1]
 
@@ -420,4 +429,101 @@ def test_approved_retry_without_a_registered_platform_receipt():
     assert accepts_pending_retry(paused, retry, {})
     assert not accepts_pending_retry(
         paused.model_copy(update={"blockers": ()}), retry, {}
+    )
+
+
+@pytest.mark.parametrize(
+    ("definition_fields", "record_fields", "error"),
+    [
+        ({}, {}, None),
+        ({"stage_id": "other"}, {}, "stage_id must match"),
+        ({}, {"stage_id": "other"}, "stage_id must match"),
+        ({}, {"task_id": "other"}, "task_id must match"),
+        ({"id": "unapproved"}, {}, "not in the approved Project"),
+    ],
+)
+def test_approved_task_definitions_bind_pending_retry(
+    definition_fields, record_fields, error
+):
+    project = ProjectView.model_validate(
+        {
+            "project_id": "p",
+            "conversation_id": "c",
+            "plan_sequence": 3,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": "dataset", "name": "Dataset"},
+                    {"id": "train", "name": "Train"},
+                ],
+                "tasks": [
+                    {
+                        "id": "prelabel",
+                        "stage_id": "dataset",
+                        "name": "Prelabel",
+                        "outputs": [{"name": "messages"}],
+                    },
+                    {
+                        "id": "train_sft",
+                        "stage_id": "train",
+                        "name": "SFT",
+                        "inputs": [
+                            {
+                                "name": "dataset",
+                                "task_id": "prelabel",
+                                "output_name": "messages",
+                            }
+                        ],
+                        "outputs": [{"name": "adapter", "kind": "model"}],
+                    },
+                ],
+            },
+        }
+    )
+    document = {
+        "plan": {
+            "tasks": [
+                {"id": "prelabel", "outputs": [{"name": "unapproved"}]},
+                {"id": "train_sft", **definition_fields},
+            ]
+        },
+        "runtime": {
+            "tasks": {
+                "prelabel": {
+                    "business_status": "completed",
+                    "verified_outputs": ["/workspace/data/messages.jsonl"],
+                },
+                "train_sft": {
+                    "attempt": 3,
+                    "business_status": "pending",
+                    **record_fields,
+                },
+            }
+        },
+    }
+    if error:
+        with pytest.raises(ValueError, match=error):
+            read_plan_tasks(json.dumps(document), project)
+        return
+
+    rows = read_plan_tasks(json.dumps(document), project)
+    assert rows[1]["stage_id"] == "train"
+    assert (
+        rows[1]["outputs"] == project.plan.tasks[1].model_dump(mode="json")["outputs"]
+    )
+    (retry,) = [
+        run for run in plan_executions(project, rows) if run.task_id == "train_sft"
+    ]
+    assert (retry.plan_attempt, retry.state) == (3, "queued")
+    previous = retry.model_copy(
+        update={
+            "run_id": "p:train_sft:2",
+            "plan_attempt": 2,
+            "platform_task_id": "failed-train",
+        }
+    )
+    assert accepts_pending_retry(previous, retry, {"failed-train": "failed"})
+    assert next_approved_task(project, rows, "prelabel") == (
+        project.plan.tasks[1],
+        {"dataset": "/workspace/data/messages.jsonl"},
     )

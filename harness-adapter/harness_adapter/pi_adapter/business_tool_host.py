@@ -883,11 +883,25 @@ class PyromindBusinessToolHost:
             specs.append(
                 BusinessToolSpec(
                     _RUNTIME_RESOURCE_PROPOSAL_TOOL,
-                    "Prepare a Serving Inference and Tracer proposal for the "
-                    "current EchoMind Project. The user reviews and confirms it "
-                    "in the project workbench before resources are created or bound. "
-                    "Use the confirmed model name. To create Inference, provide "
-                    "the Storage model path and GPU type. To attach an existing "
+                    "Inspect or propose Serving Inference and Tracer resources for "
+                    "the current EchoMind Project. Use action=inspect without "
+                    "model_name to read the approved base model, current proposal "
+                    "and preparation failure before revising a proposal. "
+                    "The user reviews and confirms action=propose in "
+                    "the project workbench before resources are created or bound. "
+                    "A saved proposal returns status=awaiting_user_confirmation. "
+                    "Use the confirmed model name and GPU type. Omit model_path "
+                    "to use the approved Project base model. Set model_path only "
+                    "when the user explicitly selects a model or Train checkpoint. "
+                    "For an adapter or another model preparation, generate the "
+                    "workflow DSL and validate it with validate_workflow_dsl. "
+                    "Pass model_preparation.workflow_path as its returned "
+                    "validated_workflow_path and output_model_path as the fresh "
+                    "complete-model directory produced by that graph. The proposal "
+                    "freezes the validated graph; the engine executes it after "
+                    "confirmation. Inspect failures, revise and validate the graph "
+                    "before proposing again. "
+                    "To attach an existing "
                     "Tracer, also provide its current Inference ID. "
                     "Never pass credentials.",
                     RuntimeResourceProposalArguments.model_json_schema(),

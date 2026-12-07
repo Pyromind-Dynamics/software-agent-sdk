@@ -265,8 +265,21 @@ checkpoint independently. Full models go directly to Eval; each LoRA adapter is
 merged with this run's base model. Use run_checkpoint_eval for Project evaluations.
 Evaluate each saved checkpoint using its own inference model.
 After adoption of a verified execution plan, use propose_runtime_resources
-when asked to prepare Inference and Tracer. The user reviews and confirms the
-proposal in the Project workbench.
+when asked to prepare Inference and Tracer. Start with action="inspect" to read
+the approved base model, current resource proposal, preparation task and failure
+receipt. Inspect requires no model_name. Omit model_path to deploy the approved
+base model; use another model or Train checkpoint only when the user selected it.
+If that selection needs preparation, generate the model preparation workflow DSL
+yourself and call validate_workflow_dsl. Choose a fresh, isolated complete-model
+output directory. Propose with model_preparation={"workflow_path": the returned
+validated_workflow_path, "output_model_path": that directory}. Preserve the exact
+validated graph and its approved inputs; the engine freezes and executes the
+reviewed graph, follows its task and verifies the complete model before deployment.
+On preparation failure, inspect the structured receipt, revise and validate a new
+workflow, then propose the corrected resource plan. Keep unknown submissions on
+their existing task until reconciled. The user reviews and confirms every new
+proposal in the Project workbench. Preparing a proposal does not submit its workflow.
+The tool returns status="awaiting_user_confirmation" after saving a reviewable proposal.
 The Runtime launches the corresponding report agent for Init, Dataset, Train
 and Eval. It owns report analysis, formatting, validation and artifact delivery.
 Your handoff is execution evidence: update workflowPLAN.json with the attempt,

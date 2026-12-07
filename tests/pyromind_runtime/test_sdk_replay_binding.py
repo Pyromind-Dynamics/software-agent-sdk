@@ -2,7 +2,11 @@ from copy import deepcopy
 
 import pytest
 
-from pyromind_common.platform.workflow_replay import prepare_replay_binding
+from pyromind_common.platform.workflow_replay import (
+    attach_replay_declaration,
+    prepare_replay_binding,
+    validate_replay_binding,
+)
 from pyromind_runtime.application.sdk_execution_metadata import (
     bind_sdk_execution_metadata,
 )
@@ -12,10 +16,8 @@ from .test_version_integration import version_runtime as version_runtime
 
 
 @pytest.fixture
-async def archived_replay(version_runtime):
-    runtime, submission, context = version_runtime
-    await _owned_task(runtime, context, "workflow_run")
-    metadata = {
+def replay_metadata():
+    return {
         "task_id": "123",
         "workflow": {
             "name": "custom evaluation",
@@ -35,12 +37,11 @@ async def archived_replay(version_runtime):
             "edges": [],
         },
     }
-    store = runtime._store("c")
-    receipt, _ = bind_sdk_execution_metadata(
-        store, runtime.versions, metadata, context, platform_archive=True
-    )
-    binding = prepare_replay_binding(
-        receipt.workflow,
+
+
+def _replay_binding(workflow):
+    return prepare_replay_binding(
+        workflow,
         original_inputs={
             "candidate_model": "/workspace/model",
             "validation_dataset": "/workspace/val.jsonl",
@@ -53,6 +54,18 @@ async def archived_replay(version_runtime):
         output_node_id="worker",
         assets={"/workspace/custom.py": "a" * 64},
     )
+
+
+@pytest.fixture
+async def archived_replay(version_runtime, replay_metadata):
+    runtime, submission, context = version_runtime
+    await _owned_task(runtime, context, "workflow_run")
+    store = runtime._store("c")
+    metadata = replay_metadata
+    receipt, _ = bind_sdk_execution_metadata(
+        store, runtime.versions, metadata, context, platform_archive=True
+    )
+    binding = _replay_binding(receipt.workflow)
     return runtime, submission, context, store, metadata, receipt, binding
 
 
@@ -81,6 +94,77 @@ async def test_replay_annotation_preserves_execution_identity_and_archive(
         )
         assert current == after
     assert submission.submissions == []
+
+
+async def test_generated_declaration_is_archived_with_the_accepted_graph(
+    archived_replay,
+):
+    runtime, submission, context, store, metadata, before, binding = archived_replay
+    declaration = binding.model_dump(mode="json", exclude={"workflow_sha256"})
+    submitted = attach_replay_declaration(metadata["workflow"], declaration)
+    receipt, _ = bind_sdk_execution_metadata(
+        store,
+        runtime.versions,
+        {**metadata, "workflow": submitted},
+        context,
+        platform_archive=True,
+    )
+    assert receipt.workflow == before.workflow
+    assert receipt.replay_binding == binding
+    assert receipt.workflow_path == before.workflow_path
+    assert submission.submissions == []
+
+
+async def test_generated_declaration_digest_uses_credential_free_accepted_graph(
+    version_runtime,
+    replay_metadata,
+):
+    runtime, _, context = version_runtime
+    await _owned_task(runtime, context, "workflow_run")
+    store = runtime._store("c")
+    metadata = replay_metadata
+    workflow = deepcopy(metadata["workflow"])
+    workflow["nodes"].append(
+        {
+            "id": "wandb",
+            "data": {
+                "nodeType": "PyroMindWandbConfigBuilderNode",
+                "config": {"wandb_api_key": "test-worker-secret"},
+            },
+        }
+    )
+    binding = _replay_binding(workflow)
+    declaration = binding.model_dump(mode="json", exclude={"workflow_sha256"})
+    receipt, _ = bind_sdk_execution_metadata(
+        store,
+        runtime.versions,
+        {
+            **metadata,
+            "workflow": attach_replay_declaration(workflow, declaration),
+        },
+        context,
+        platform_archive=True,
+    )
+    assert "test-worker-secret" not in receipt.model_dump_json()
+    assert receipt.replay_binding is not None
+    validate_replay_binding(receipt.workflow, receipt.replay_binding)
+
+
+async def test_generated_declaration_rejects_changed_executed_input(archived_replay):
+    runtime, _, context, store, metadata, _, binding = archived_replay
+    submitted = attach_replay_declaration(
+        metadata["workflow"],
+        binding.model_dump(mode="json", exclude={"workflow_sha256"}),
+    )
+    submitted["nodes"][0]["data"]["config"]["command"] += " --changed"
+    with pytest.raises(ValueError, match="restore"):
+        bind_sdk_execution_metadata(
+            store,
+            runtime.versions,
+            {**metadata, "workflow": submitted},
+            context,
+            platform_archive=True,
+        )
 
 
 async def test_replay_annotation_can_be_corrected_without_rewriting_execution(

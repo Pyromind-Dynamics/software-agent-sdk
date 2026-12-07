@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -13,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from filelock import FileLock
@@ -45,9 +47,14 @@ from pyromind_common.platform.reward_worker import bind_training_rewards
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
+from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
     inference_runtime_paths,
     validate_persistent_output_paths,
+)
+from pyromind_common.platform.workflow_replay import (
+    attach_replay_declaration,
+    detach_replay_declaration,
 )
 
 
@@ -84,6 +91,72 @@ class WorkflowPreparationError(ValueError):
 
 class WorkflowSubmissionUncertain(RuntimeError):
     """The create response did not establish whether the platform accepted it."""
+
+
+_SUBMISSION_ERROR_CATEGORIES = {
+    "NameResolutionError": "dns",
+    "gaierror": "dns",
+    "ConnectTimeout": "connect_timeout",
+    "ConnectTimeoutError": "connect_timeout",
+    "ReadTimeout": "read_timeout",
+    "ReadTimeoutError": "read_timeout",
+    "SSLError": "tls",
+    "SSLCertVerificationError": "tls",
+    "HTTPError": "http",
+    "HTTPStatusError": "http",
+    "ConnectionError": "unknown",
+    "ConnectionRefusedError": "unknown",
+    "ConnectionResetError": "unknown",
+    "NewConnectionError": "unknown",
+    "RetryError": "unknown",
+    "MaxRetryError": "unknown",
+    "ResponseError": "unknown",
+    "Timeout": "unknown",
+    "PyroMindAPIError": "unknown",
+    "RequestException": "unknown",
+    "ValidationError": "unknown",
+    "ValueError": "unknown",
+}
+
+
+def _submission_diagnostic(error: Exception, base_url: str) -> str:
+    category, cause = "unknown", "unknown"
+    status_code = None
+    current: BaseException | None = error
+    seen: set[int] = set()
+    messages = []
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        status = None
+        if isinstance(current, PyroMindAPIError):
+            status = current.status_code
+            messages.append(current.message)
+        elif isinstance(current, RequestException) and current.response is not None:
+            status = current.response.status_code
+        if status_code is None and type(status) is int and 100 <= status <= 599:
+            status_code = status
+        name = type(current).__name__
+        if category == "unknown" and name in _SUBMISSION_ERROR_CATEGORIES:
+            category, cause = _SUBMISSION_ERROR_CATEGORIES[name], name
+        current = current.__cause__ or current.__context__
+    if category == "unknown" and status_code is None:
+        for name, kind in _SUBMISSION_ERROR_CATEGORIES.items():
+            if any(re.search(rf"\b{name}\b", message) for message in messages):
+                category, cause = kind, name
+                break
+    if category in {"unknown", "http"} and status_code is not None:
+        category = "server" if status_code >= 500 else "http"
+    try:
+        host = urlsplit(base_url).hostname or "unknown"
+    except ValueError:
+        host = "unknown"
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]+", host):
+        host = "unknown"
+    return (
+        f"category={category}; cause={cause}; "
+        f"status_code={status_code if status_code is not None else 'unknown'}; "
+        f"host={host}"
+    )
 
 
 class DebugBudgetPersistenceError(RuntimeError):
@@ -493,6 +566,11 @@ def submit_workflow(
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
     _check_sft_answer_fields(workflow)
     _check_inference_storage(client, workflow)
+    _, declaration = detach_replay_declaration(workflow)
+    if declaration is None:
+        declaration = training_replay_declaration(workflow)
+    if declaration is not None:
+        workflow = attach_replay_declaration(workflow, declaration)
     prepared = materialize_runtime_environment(workflow)
     bind_training_rewards(prepared)
     if execution is not None and execution.requires_checkpoint_watch:
@@ -509,16 +587,18 @@ def submit_workflow(
                 "Platform rejected the submission; inspect validation and permissions",
                 status_code=exc.status_code,
             ) from None
-        cause = f"HTTP {exc.status_code}" if exc.status_code else "no HTTP status"
+        diagnostic = _submission_diagnostic(exc, client.studio.base_url)
         raise WorkflowSubmissionUncertain(
-            f"Studio creation unconfirmed ({cause}). Use client.studio.list() "
+            "Submission result is unconfirmed; check the platform or callback "
+            f"before submitting again ({diagnostic}). Use client.studio.list() "
             "to check the submitted name and time, then verify the matching workflow."
         ) from None
     except (RequestException, ValidationError, ValueError) as exc:
+        diagnostic = _submission_diagnostic(exc, client.studio.base_url)
         raise WorkflowSubmissionUncertain(
-            f"Studio creation unconfirmed ({type(exc).__name__}). "
-            "Check client.studio.list() for the submitted name and time, "
-            "then verify the matching workflow."
+            "Submission result is unconfirmed; check the platform or callback "
+            f"before submitting again ({diagnostic}). Use client.studio.list() "
+            "to check the submitted name and time, then verify the matching workflow."
         ) from None
     if not response.task_id:
         raise WorkflowSubmissionUncertain("Platform returned no task ID")

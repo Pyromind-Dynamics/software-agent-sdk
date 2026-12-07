@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Callable
 from copy import deepcopy
@@ -8,9 +9,15 @@ from pathlib import PurePosixPath
 
 from pyromind_agent_server.echomind_consolidation import _validate_credentials
 from pyromind_agent_server.echomind_failure_evidence import redact_graph_failure_text
+from pyromind_agent_server.echomind_native_evaluation import (
+    native_consolidation_evaluations,
+    native_evaluation_runtime,
+    verify_native_evaluation_script,
+)
 from pyromind_agent_server.echomind_train_backend import (
     _WANDB_KEY_MARKER,
     _WANDB_KEY_PATTERN,
+    _reward_builder_configs,
 )
 from pyromind_agent_server.echomind_train_runtime import (
     TrainRuntimeError,
@@ -121,6 +128,11 @@ def consolidation_references(
             "train": evidence.train.task_id,
             "eval": evidence.eval.task_id,
         },
+        native_evaluations=native_consolidation_evaluations(
+            store.conversation_dir.parent, approved_project
+        )
+        if evidence.eval.source == "checkpoint_evaluation"
+        else (),
     )
     if current != evidence:
         raise ConsolidationEvidenceError("Development execution evidence changed")
@@ -128,7 +140,15 @@ def consolidation_references(
     receipts = tuple(store.load_workflow_execution_requests().values())
     dataset = _workflow_receipt(receipts, evidence.dataset, evidence.conversation_id)
     train = _workflow_receipt(receipts, evidence.train, evidence.conversation_id)
-    if evidence.eval.source == "workflow_execution_request":
+    if evidence.eval.source == "checkpoint_evaluation":
+        eval_reference = consolidation_evaluation_reference(
+            versions,
+            evidence,
+            request_context or _EMPTY_REQUEST,
+            store=store,
+            read_asset=read_asset,
+        )
+    elif evidence.eval.source == "workflow_execution_request":
         receipt = _workflow_receipt(receipts, evidence.eval, evidence.conversation_id)
         safe = _frozen_workflow_reference(receipt.workflow)
         eval_reference: JsonObject = {
@@ -210,6 +230,11 @@ def _declared_runtime(
     has_wandb = _has_wandb_credential(receipt.workflow)
     if has_wandb:
         runtime["wandb_credential_task_id"] = receipt.task_id
+    reward_manifests = {
+        str(PurePosixPath(config["entry"].rsplit(":", 1)[0]).with_name("manifest.json"))
+        for config in _reward_builder_configs(receipt.workflow).values()
+    }
+    code_manifests: set[str] = set()
     if (
         receipt.dataset_recipe is not None
         and receipt.dataset_recipe.uses_labeling_gateway
@@ -243,6 +268,15 @@ def _declared_runtime(
                 "runtime_blocker": f"已冻结的工作流资产摘要不匹配：{path}",
                 "standard_sdk": True,
             }
+        if path in reward_manifests:
+            try:
+                manifest = json.loads(content)
+            except ValueError:
+                manifest = None
+            if isinstance(manifest, dict) and manifest.get("judge_kind") == "code":
+                code_manifests.add(path)
+    if reward_manifests - code_manifests:
+        runtime["reward_credential_task_id"] = receipt.task_id
     return {"runtime_candidate": runtime, "assets": assets, "standard_sdk": True}
 
 
@@ -273,6 +307,26 @@ def consolidation_evaluation_reference(
     store: FileProductStore | None = None,
     read_asset: Callable[[str], bytes] | None = None,
 ) -> JsonObject:
+    if evidence.eval.source == "checkpoint_evaluation":
+        native = evidence.eval.native_evaluation
+        if native is None or context.user_id != native.owner_user_id:
+            raise ConsolidationEvidenceError("Native Eval belongs to another account")
+        if context.x_cluster != native.cluster:
+            raise ConsolidationEvidenceError("Native Eval belongs to another cluster")
+        if read_asset is None:
+            return {"runtime_blocker": "需要读取已验证 Eval 的冻结评分脚本。"}
+        verify_native_evaluation_script(native, read_asset(native.script_uri))
+        return {
+            "runtime_candidate": native_evaluation_runtime(native),
+            "assets": {
+                "scoring_script": {
+                    "path": native.script_uri,
+                    "sha256": native.script_sha256,
+                }
+            },
+            "report_uri": native.report_uri,
+            "model_uri": native.model_uri,
+        }
     if evidence.eval.source == "workflow_execution_request":
         if store is None:
             return {"runtime_blocker": "缺少 SDK 评测工作流的回执归档。"}

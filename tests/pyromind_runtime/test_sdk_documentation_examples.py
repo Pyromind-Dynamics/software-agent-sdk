@@ -22,6 +22,7 @@ from requests.adapters import HTTPAdapter
 from pyromind_common.platform import evaluation, preparation, progress, workflows
 from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
 from pyromind_common.platform.scene_options import PipelineOptions
+from pyromind_common.platform.workflow_replay import detach_replay_declaration
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -102,11 +103,49 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
     network = Mock(side_effect=AssertionError("Documentation must not send requests"))
     monkeypatch.setattr(requests.Session, "request", network)
     workflow = {"name": "validated-example", "nodes": [], "edges": []}
+    declaration_path = tmp_path / "replay-declaration.json"
+    if kind == "evaluation":
+        workflow["nodes"] = [
+            {
+                "id": "1",
+                "data": {"config": {"model_path": "/workspace/models/base"}},
+            },
+            {
+                "id": "2",
+                "data": {
+                    "config": {
+                        "command": "python score.py --output-dir /workspace/eval"
+                    }
+                },
+            },
+        ]
+        declaration_path.write_text(
+            json.dumps(
+                {
+                    "node_bindings": {"1": {"model_path": "candidate_model"}},
+                    "node_templates": {
+                        "2": {
+                            "command": (
+                                "python score.py --output-dir {output_uri.parent}"
+                            )
+                        }
+                    },
+                    "original_inputs": {
+                        "candidate_model": "/workspace/models/base",
+                        "output_uri": "/workspace/eval/report.json",
+                    },
+                    "output_uri": "/workspace/eval/{stage_run_id}/report.json",
+                    "artifact_selection": "evaluation_report",
+                }
+            )
+        )
     workflow_path = tmp_path / "workflow.json"
     workflow_path.write_text(json.dumps(workflow))
     namespace = {
         "validated_workflow_path": str(workflow_path),
         "validated_workflow_paths": [str(workflow_path)],
+        "staging_directory": str(tmp_path),
+        "replay_declaration_path": str(declaration_path),
         "task_id": "existing-task",
         "output_dir": "/workspace/agent-runs/example/output",
         "sample_output_dir": "/workspace/agent-runs/example/local-sample",
@@ -158,7 +197,15 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
                     project_out_id if kind == "data_preparation" else contexts[kind]
                 )
             key = "workflows" if method == "submit_workflow_batch" else "workflow"
-            assert call[key] == ([workflow] if key == "workflows" else workflow)
+            if kind == "evaluation":
+                graph, declaration = detach_replay_declaration(call[key])
+                assert graph == workflow
+                assert declaration and declaration["original_inputs"] == {
+                    "candidate_model": "/workspace/models/base",
+                    "output_uri": "/workspace/eval/report.json",
+                }
+            else:
+                assert call[key] == ([workflow] if key == "workflows" else workflow)
             if method == "submit_debug_workflow":
                 assert call["validated"] is True
                 assert call["budget"].state_path == tmp_path / "budget.json"

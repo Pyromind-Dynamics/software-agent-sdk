@@ -28,8 +28,7 @@ from pyromind_runtime.infrastructure.file_batch_schedule_store import (
 )
 
 
-@pytest.fixture
-def archived_candidate(tmp_path):
+def _archived_candidate(tmp_path, *, native=False):
     root = tmp_path / "projects"
     project_id, release_id, run_id, stage_id = (str(uuid4()) for _ in range(4))
     node = ProjectNode(
@@ -68,6 +67,14 @@ def archived_candidate(tmp_path):
             }
         },
     )
+    if native:
+        node = node.model_copy(
+            update={
+                "config": {
+                    "evaluator_runtime": {"provider": "pyromind.platform.evaluation"}
+                }
+            }
+        )
     published = PublishedGraph.build(
         release_id=release_id,
         project_id=project_id,
@@ -124,7 +131,15 @@ def archived_candidate(tmp_path):
     artifact, _ = stages.write_artifact(
         stage,
         StageArtifactPayload(
-            kind="evaluation.report", content={"uri": "/workspace/eval/report.json"}
+            kind="evaluation.report",
+            content={
+                "uri": "/workspace/eval/report.html",
+                "metrics_uri": "/workspace/eval/metrics.json",
+                "model_uri": "/workspace/model/merged",
+                "checkpoint_uri": "/workspace/model/adapter",
+            }
+            if native
+            else {"uri": "/workspace/eval/report.json"},
         ),
     )
     stages.save(
@@ -142,6 +157,30 @@ def archived_candidate(tmp_path):
         )
     )
     return root, project_id, run_id, stage_id
+
+
+@pytest.fixture
+def archived_candidate(tmp_path):
+    return _archived_candidate(tmp_path)
+
+
+def test_native_catalog_preserves_adapter_and_full_deployment_model(tmp_path):
+    root, project_id, _, _ = _archived_candidate(tmp_path, native=True)
+    store = GraphModelReportStore(root)
+    (record,) = store.list_candidates(project_id)
+    assert record.model_uri == "/workspace/model/adapter"
+    assert record.deployment_model_uri == "/workspace/model/merged"
+    assert record.provider == "pyromind.platform.evaluation"
+    assert record.report_uri == record.report_html_uri == "/workspace/eval/report.html"
+    assert record.metrics_uri == "/workspace/eval/metrics.json"
+    refreshed = record.model_copy(
+        update={"report_status": "ready", "evaluation_status": "completed"}
+    )
+    store.save_report(refreshed)
+    assert GraphModelReportStore(root).list_candidates(project_id) == [refreshed]
+    assert get_lineage_run(root, project_id, record.run_id)["report_provider"] == (
+        "pyromind.platform.evaluation"
+    )
 
 
 def test_catalog_projects_existing_run_and_does_not_promote(archived_candidate):

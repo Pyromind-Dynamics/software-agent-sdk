@@ -7,6 +7,7 @@ import re
 import secrets
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -36,6 +37,8 @@ from pyromind_agent_server.echomind_publication import (
 )
 from pyromind_agent_server.echomind_repair_proposals import GraphRepairProposals
 from pyromind_agent_server.echomind_resource_proposals import (
+    freeze_model_preparation_plan,
+    inspect_runtime_resources,
     prepare_runtime_resources,
 )
 from pyromind_agent_server.echomind_runtime_access import build_runtime_credential_store
@@ -46,6 +49,7 @@ from pyromind_agent_server.echomind_runtime_factory import (
 from pyromind_agent_server.echomind_runtime_scheduler import (
     RuntimeGraphPoller,
 )
+from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
 from pyromind_agent_server.echomind_tracer_admin import build_tracer_admin_cipher
 from pyromind_agent_server.echomind_tracer_observations import TracerObservationReader
 from pyromind_agent_server.evaluation_storage import (
@@ -76,6 +80,7 @@ from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.capabilities import ResourceLimits
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.echomind_resource_repairs import ResourceRepairStatus
 from pyromind_runtime.domain.echomind_resources import RuntimeResourceProposalArguments
 from pyromind_runtime.domain.events import ExecutionResource
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
@@ -332,13 +337,59 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
             raise ValueError(
                 "Adopt a verified execution plan before configuring runtime resources."
             ) from exc
+        proposal_arguments = RuntimeResourceProposalArguments.model_validate(arguments)
+        if proposal_arguments.action == "inspect":
+            return await asyncio.to_thread(
+                inspect_runtime_resources, projects.root, project, release
+            )
+        workflow_plan = None
+        if proposal_arguments.model_preparation is not None:
+            source = proposal_arguments.model_preparation
+            text = await runtime.read_persisted_workspace_text(
+                conversation_id, source.workflow_path, context, max_bytes=1024 * 1024
+            )
+            store = FileProductStore(service.conversations_dir / conversation_id)
+            snapshot = await asyncio.to_thread(store.load_snapshot)
+            workflow_plan = freeze_model_preparation_plan(
+                source, text, snapshot.timeline
+            )
         proposal = await asyncio.to_thread(
             prepare_runtime_resources,
             projects.root,
             project,
             release,
-            RuntimeResourceProposalArguments.model_validate(arguments),
+            proposal_arguments,
+            workflow_plan=workflow_plan,
         )
+        slots = RuntimeSlotStore(projects.root)
+        async with slots.lease(project.project.project_id):
+            slot = await asyncio.to_thread(
+                slots.load_optional, project.project.project_id
+            )
+            if (
+                slot is not None
+                and slot.resource_failure is not None
+                and slot.resource_failure.proposal_digest != proposal.digest
+            ):
+                repair = slot.resource_repair or ResourceRepairStatus(
+                    failure_id=slot.resource_failure.failure_id,
+                    status="awaiting_review",
+                    message="修订方案已生成，请审阅并继续搭建。",
+                )
+                await asyncio.to_thread(
+                    slots.save,
+                    slot.model_copy(
+                        update={
+                            "resource_repair": repair.model_copy(
+                                update={
+                                    "status": "awaiting_review",
+                                    "message": "修订方案已生成，请审阅并继续搭建。",
+                                }
+                            ),
+                            "updated_at": datetime.now(UTC),
+                        }
+                    ),
+                )
         return {
             "status": "awaiting_user_confirmation",
             "project_id": proposal.project_id,

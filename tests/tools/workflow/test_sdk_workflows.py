@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import runpy
 import shlex
 import subprocess
@@ -11,6 +12,8 @@ import httpx
 import pytest
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
+from requests import HTTPError, Response
+from requests.exceptions import ConnectTimeout, ReadTimeout, SSLError
 
 from pyromind_common.platform import workflows as sdk_workflows
 from pyromind_common.platform.credentials import (
@@ -29,6 +32,12 @@ from pyromind_common.platform.workflows import (
     submit_debug_workflow,
     submit_workflow,
     submit_workflow_batch,
+)
+
+
+PRIVATE_SUBMISSION_DETAILS = (
+    "Authorization: fakeKey; rawbody; Cookie: private-cookie; "
+    "https://private-user:private-password@studio.test/private-path?private-query=fakeKey"
 )
 
 
@@ -673,14 +682,114 @@ def test_preparation_and_sdk_use_server_graph_without_product_registration(
 
 
 @pytest.mark.parametrize("status", [403, 503])
-def test_create_failure_does_not_retry(studio_http, direct_sdk, status):
-    studio_http.responses.append((status, {"message": "rejected"}))
+def test_create_failure_does_not_retry(studio_http, direct_sdk, status, caplog, capsys):
+    studio_http.responses.append((status, {"message": PRIVATE_SUBMISSION_DETAILS}))
     error = PyroMindAPIError if status == 403 else WorkflowSubmissionUncertain
-    with pytest.raises(error):
-        submit_workflow(
-            direct_sdk, {"name": "one", "nodes": [], "edges": []}, out_id="ctx"
+    with caplog.at_level("DEBUG", logger="pyromind_sdk"):
+        with pytest.raises(error) as failure:
+            submit_workflow(
+                direct_sdk, {"name": "one", "nodes": [], "edges": []}, out_id="ctx"
+            )
+    message = str(failure.value)
+    if status == 403:
+        assert isinstance(failure.value, PyroMindAPIError)
+        assert failure.value.status_code == 403
+        assert failure.value.response is None
+        assert message == (
+            "Platform rejected the submission; inspect validation and permissions"
         )
+    else:
+        assert "category=unknown" in message
+        assert "cause=RetryError" in message
+        assert "status_code=unknown" in message
+        assert "host=127.0.0.1" in message
+    captured = capsys.readouterr()
+    public = message + caplog.text + captured.out + captured.err
+    for private in (
+        "fakeKey",
+        "rawbody",
+        "private-cookie",
+        "private-user",
+        "private-password",
+        "private-path",
+        "private-query",
+    ):
+        assert private not in public
     assert len(studio_http.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("error_type", "prefix", "category", "cause", "status"),
+    [
+        (PyroMindAPIError, "NameResolutionError", "dns", "NameResolutionError", None),
+        (PyroMindAPIError, "ConnectionError", "unknown", "ConnectionError", None),
+        (PyroMindAPIError, "", "server", "PyroMindAPIError", 503),
+        (ConnectTimeout, "", "connect_timeout", "ConnectTimeout", None),
+        (ReadTimeout, "", "read_timeout", "ReadTimeout", None),
+        (SSLError, "", "tls", "SSLError", None),
+        (HTTPError, "", "http", "HTTPError", 418),
+        (ValueError, "", "unknown", "ValueError", None),
+    ],
+)
+def test_uncertain_create_failure_exposes_only_safe_diagnostics(
+    studio_http,
+    direct_sdk,
+    monkeypatch,
+    caplog,
+    capsys,
+    error_type,
+    prefix,
+    category,
+    cause,
+    status,
+):
+    error = error_type(f"{prefix}: {PRIVATE_SUBMISSION_DETAILS}")
+    if isinstance(error, PyroMindAPIError):
+        error.status_code = status
+    if isinstance(error, HTTPError):
+        response = Response()
+        response.status_code = status
+        error.response = response
+    if isinstance(error, ConnectTimeout):
+        wrapped = PyroMindAPIError(f"NameResolutionError: {PRIVATE_SUBMISSION_DETAILS}")
+        wrapped.__cause__ = error
+        error = wrapped
+
+    def fail_create(request):
+        logging.getLogger("pyromind_sdk").error(PRIVATE_SUBMISSION_DETAILS)
+        raise error
+
+    create = MagicMock(side_effect=fail_create)
+    monkeypatch.setattr(direct_sdk.studio, "create", create)
+    monkeypatch.setattr(
+        direct_sdk.studio,
+        "base_url",
+        "https://private-user:private-password@studio.test/private-path?private-query=fakeKey",
+    )
+
+    with caplog.at_level("DEBUG", logger="pyromind_sdk"):
+        with pytest.raises(WorkflowSubmissionUncertain) as failure:
+            submit_workflow(direct_sdk, {"name": "one"}, out_id="ctx")
+
+    message = str(failure.value)
+    assert f"category={category}" in message
+    assert f"cause={cause}" in message
+    assert f"status_code={status if status is not None else 'unknown'}" in message
+    assert "host=studio.test" in message
+    captured = capsys.readouterr()
+    public = message + caplog.text + captured.out + captured.err
+    for private in (
+        "fakeKey",
+        "rawbody",
+        "private-cookie",
+        "private-user",
+        "private-password",
+        "private-path",
+        "private-query",
+    ):
+        assert private not in public
+    create.assert_called_once()
+    assert studio_http.requests == []
 
 
 def test_submit_rejects_default_sdk_retry_configuration(studio_http):

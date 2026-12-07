@@ -1305,7 +1305,7 @@ async def test_pending_retry_survives_reprojection_and_dispatches_its_own_attemp
             plan.write_text(json.dumps({"tasks": [preparing]}))
             await runtime._capture_plan_progress(active, store)
             current = runtime._plan_attempt(store.load_snapshot(), project, "data")
-            assert current and current.state == "preparing"
+            assert current and current.state == "queued"
         request_retry(2)
         for _ in range(2):
             rows = await runtime._capture_plan_progress(active, store)

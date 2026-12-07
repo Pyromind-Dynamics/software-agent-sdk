@@ -64,6 +64,8 @@ class GraphModelReportStore:
             and cached.report_uri == record.report_uri
             and cached.model_uri == record.model_uri
             and cached.report_artifact_id == record.report_artifact_id
+            and cached.provider == record.provider
+            and cached.metrics_uri == record.metrics_uri
         ):
             record = cached.model_copy(
                 update={
@@ -138,6 +140,25 @@ class GraphModelReportStore:
             _input_uri(training, "base_model", run, successful) if training else None
         ) or _input_uri(node, "base_model", run, successful)
         deployable = _merged_model_uri(node, evaluation, run)
+        provider = None
+        metrics_uri = None
+        if config.get("provider") == "pyromind.platform.evaluation":
+            metrics = document.content.get("metrics_uri")
+            evaluated_model = document.content.get("model_uri")
+            checkpoint = document.content.get("checkpoint_uri")
+            if not all(
+                isinstance(value, str)
+                for value in (metrics, evaluated_model, checkpoint)
+            ):
+                raise ValueError("Native evaluation is missing its model or metrics")
+            assert isinstance(metrics, str)
+            assert isinstance(evaluated_model, str)
+            assert isinstance(checkpoint, str)
+            if normalize_workspace_path(checkpoint) != normalize_workspace_path(model):
+                raise ValueError("Native evaluation belongs to a different candidate")
+            provider = "pyromind.platform.evaluation"
+            metrics_uri = normalize_workspace_path(metrics)
+            deployable = normalize_workspace_path(evaluated_model)
         if deployable is None and training is not None:
             runtime = training.config.get("train_runtime")
             if isinstance(runtime, dict) and runtime.get("artifact_selection") == (
@@ -157,6 +178,9 @@ class GraphModelReportStore:
             deployment_model_uri=deployable,
             training_base_uri=base_uri,
             report_uri=normalize_workspace_path(report_uri),
+            provider=provider,
+            metrics_uri=metrics_uri,
+            report_html_uri=normalize_workspace_path(report_uri) if provider else None,
             report_artifact_id=artifact_id,
             evaluation_dataset_uri=_input_uri(
                 node, "validation_dataset", run, successful

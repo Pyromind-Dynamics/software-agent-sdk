@@ -141,6 +141,10 @@ def _research_runtime_reference(
 ) -> JsonObject:
     if supplied is None:
         return reference
+    if stage.source == "checkpoint_evaluation":
+        if supplied != reference.get("runtime_candidate"):
+            raise ValueError("Native Eval must retain its verified scoring recipe.")
+        return reference
     retained = {
         key: value
         for key, value in reference.items()
@@ -176,7 +180,11 @@ def _research_runtime_reference(
         if isinstance(expected, dict):
             execution = dict(expected)
             authored = dict(supplied)
-            for field in ("wandb_credential_task_id", "dataflow_credential_task_id"):
+            for field in (
+                "wandb_credential_task_id",
+                "dataflow_credential_task_id",
+                "reward_credential_task_id",
+            ):
                 credential = execution.pop(field, None)
                 if authored.pop(field, credential) != credential:
                     raise ValueError("工作流凭据引用与所选研发任务不一致。")

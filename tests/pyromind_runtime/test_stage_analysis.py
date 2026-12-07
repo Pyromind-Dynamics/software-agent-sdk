@@ -211,7 +211,7 @@ def test_dataset_analysis_uses_this_attempt_and_requires_every_artifact(stored):
                 "tasks": [{"id": "train-split", "business_status": "failed"}],
                 "task_records": {
                     "train-split": {
-                        "stage_id": "untrusted-stage",
+                        "stage_id": "cleaning",
                         "platform_task_id": "untrusted-platform-task",
                         "plan_attempt": 2,
                         "business_status": "completed",

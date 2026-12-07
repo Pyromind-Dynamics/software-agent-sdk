@@ -685,7 +685,8 @@ async def test_request_id_is_generated_only_after_resource_admission(
         await runtime.close()
 
 
-async def test_pi_manager_can_propose_runtime_resources_for_review(tmp_path):
+@pytest.mark.parametrize("inspect", [False, True])
+async def test_pi_manager_can_propose_runtime_resources_for_review(tmp_path, inspect):
     skills = Path(__file__).parents[2] / ".agents" / "skills"
     host = PyromindBusinessToolHost(
         [skills / "data-processing", skills / "training-analysis"]
@@ -703,17 +704,22 @@ async def test_pi_manager_can_propose_runtime_resources_for_review(tmp_path):
         conversation_id: str, arguments: JsonObject, request_context: RequestContext
     ) -> JsonObject:
         calls.append((conversation_id, arguments, request_context))
-        return {"status": "awaiting_confirmation", "proposal_id": "proposal-1"}
+        return {"status": "awaiting_user_confirmation", "proposal_id": "proposal-1"}
 
     assert tool not in {spec["name"] for spec in host.specs()}
     host.set_runtime_resource_proposer(propose)
     assert tool in {spec["name"] for spec in host.specs()}
+    arguments = (
+        {"action": "inspect"}
+        if inspect
+        else {"inference_id": "inference-1", "model_name": "model", "batch_size": 12}
+    )
     result = await host.execute(
         tool,
-        {"inference_id": "inference-1", "model_name": "model", "batch_size": 12},
+        arguments,
         context,
     )
-    assert result["details"]["status"] == "awaiting_confirmation"
+    assert result["details"]["status"] == "awaiting_user_confirmation"
     invalid = await host.execute(tool, {"admin_key": "fixture-secret"}, context)
     assert invalid["is_error"]
     assert "fixture-secret" not in str(invalid)
@@ -732,7 +738,9 @@ async def test_pi_manager_can_propose_runtime_resources_for_review(tmp_path):
     assert calls == [
         (
             "conversation-1",
-            {"inference_id": "inference-1", "model_name": "model", "batch_size": 12},
+            {"action": "inspect", "batch_size": 20}
+            if inspect
+            else {"action": "propose", **arguments},
             context.request_context,
         )
     ]

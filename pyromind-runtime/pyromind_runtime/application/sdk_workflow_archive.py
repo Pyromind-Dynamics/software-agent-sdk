@@ -229,12 +229,17 @@ class SdkWorkflowArchive:
                     receipt = await self._archive_workflow(
                         store, context, task, workflow
                     )
-                if receipt.dataset_recipe is not None and task.output_dir is None:
+                output_dir = (
+                    receipt.dataset_recipe.output_directory
+                    if receipt.dataset_recipe is not None
+                    else receipt.evaluation_output_dir
+                )
+                if output_dir is not None and task.output_dir is None:
                     self.register_task(
                         key[0],
                         {
                             "task_id": task.task_id,
-                            "output_dir": receipt.dataset_recipe.output_directory,
+                            "output_dir": output_dir,
                         },
                     )
             # Notify after persistence so a failed continuation can retry from
@@ -330,6 +335,7 @@ class SdkWorkflowArchive:
                 if receipt.task_id == task.task_id
                 and receipt.correlation == correlation
                 and receipt.status == "submitted"
+                and receipt.summary.get("metadata_source") == "studio_task"
             ),
             None,
         )

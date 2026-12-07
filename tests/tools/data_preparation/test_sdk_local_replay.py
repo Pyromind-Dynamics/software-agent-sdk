@@ -52,6 +52,13 @@ from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
         (
             1,
             False,
+            "vision_mixed_messages",
+            None,
+            "Incompatible Train reader types in messages",
+        ),
+        (
+            1,
+            False,
             "vision_optional_missing",
             None,
             "Optional-field export check failed",
@@ -130,13 +137,18 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             )
     target = (
         "    row['target'] = 'answer'\n"
-        if field in {"vision", "vision_train_only"}
+        if field in {"vision", "vision_train_only", "vision_mixed_messages"}
         else ""
     )
     if field == "vision_optional_missing":
         target = "    row['target'] = row['optional_info']\n"
     elif field == "vision_optional_null":
         target = "    row['target'] = row.get('optional_info', 'answer').strip()\n"
+    elif field == "vision_mixed_messages":
+        target += (
+            "    row['messages'] = [{'role': 'system', 'content': 'Inspect'}, "
+            "{'role': 'user', 'content': [{'type': 'text', 'text': 'Inspect'}]}]\n"
+        )
     export_fields = (
         "    row['media'] = row.pop('images')\n"
         "    row['question'] = row['text']\n"
@@ -236,9 +248,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             assert "at verification" in str(exc.value)
             assert isinstance(exc.value, LocalDatasetExecutionError)
             assert exc.value.exit_code == 1
-        if optional_export:
+        if optional_export or field == "vision_mixed_messages":
             assert isinstance(exc.value, LocalDatasetExecutionError)
-            assert exc.value.stage == "export_contract"
+            assert exc.value.stage == (
+                "export_contract" if optional_export else "verification"
+            )
             assert exc.value.exit_code == 1
             assert (staging.local / "train_messages.jsonl").is_file()
         assert not marker.exists()

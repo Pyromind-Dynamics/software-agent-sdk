@@ -24,6 +24,8 @@ from pyromind_common.platform.recipe import (
 from pyromind_common.platform.reward_worker import portable_reward_config
 from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
+    detach_replay_declaration,
+    prepare_replay_binding,
     validate_replay_binding,
 )
 from pyromind_common.tools.utils.training_source import node_id
@@ -115,7 +117,7 @@ def _studio_node_id(value: object) -> str:
 
 def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
     """Remove Studio's task annotations and resolved values of connected inputs."""
-    result = deepcopy(workflow)
+    result, _ = detach_replay_declaration(workflow)
     nodes, edges = result.get("nodes"), result.get("edges")
     if not isinstance(nodes, list) or not nodes or not isinstance(edges, list):
         raise ValueError("Studio returned no executable graph")
@@ -527,7 +529,7 @@ def _bind_sdk_metadata(
     platform_archive: bool,
     accepted_workflow: JsonObject | None,
 ) -> tuple[WorkflowExecutionRequest, str | None]:
-    request.workflow = deepcopy(request.workflow)
+    request.workflow, declaration = detach_replay_declaration(request.workflow)
     embedded = submitted_sdk_dataset_recipe(request.workflow)
     if embedded is not None:
         if request.dataset_recipe is not None and request.dataset_recipe != embedded:
@@ -536,6 +538,11 @@ def _bind_sdk_metadata(
     if platform_archive:
         request.workflow = portable_sdk_workflow(request.workflow)
         validate_persisted_payload(request.workflow)
+    if declaration is not None:
+        generated = prepare_replay_binding(request.workflow, **declaration)
+        if request.replay_binding is not None and request.replay_binding != generated:
+            raise ValueError("Replay binding differs from the submitted declaration")
+        request.replay_binding = generated
     _validate_metadata(request, context)
     snapshot = store.load_snapshot()
     task = next(
@@ -631,8 +638,19 @@ def _bind_sdk_metadata(
         independently_verified = True
     if previous is not None and previous.correlation != correlation:
         raise ValueError("SDK task association cannot change")
+    archive_upgrade = (
+        platform_archive
+        and previous is not None
+        and previous.summary.get("metadata_source") != "studio_task"
+    )
+    if archive_upgrade:
+        assert previous is not None
+        if portable_sdk_workflow(previous.workflow) != request.workflow:
+            raise ValueError("Accepted Studio workflow differs from execution metadata")
     if request.replay_binding is not None:
-        if task.status != "succeeded":
+        if task.status != "succeeded" and not (
+            platform_archive and declaration is not None
+        ):
             raise ValueError("Replay binding requires a successful SDK task")
         if not platform_archive and (
             previous is None or previous.summary.get("metadata_source") != "studio_task"
@@ -640,11 +658,15 @@ def _bind_sdk_metadata(
             raise ValueError(
                 "Archive the accepted Studio workflow before binding replay"
             )
-        source = previous.workflow if previous is not None else request.workflow
+        source = (
+            previous.workflow
+            if previous is not None and not archive_upgrade
+            else request.workflow
+        )
         if portable_sdk_workflow(request.workflow) != portable_sdk_workflow(source):
             raise ValueError("Replay binding cannot change the accepted workflow")
         validate_replay_binding(source, request.replay_binding)
-        if previous is not None:
+        if previous is not None and not archive_upgrade:
             if request.code is not None or (
                 request.dataset_recipe is not None
                 and request.dataset_recipe != previous.dataset_recipe
@@ -663,6 +685,22 @@ def _bind_sdk_metadata(
             )
             return saved, output_dir
     digest = fingerprint(request.model_dump(mode="json", exclude={"replay_binding"}))
+    if archive_upgrade:
+        assert previous is not None
+        archived = previous.model_copy(
+            update={
+                "workflow": request.workflow,
+                "replay_binding": request.replay_binding or previous.replay_binding,
+                "dataset_recipe": request.dataset_recipe or previous.dataset_recipe,
+                "summary": {**previous.summary, "metadata_source": "studio_task"},
+                "fingerprint": digest,
+                "revision": previous.revision + 1,
+            }
+        )
+        saved, _ = store.save_workflow_execution_request(
+            archived, expected_revision=previous.revision, reuse_duplicate=True
+        )
+        return saved, output_dir
     if previous is not None:
         if platform_archive or previous.fingerprint == digest:
             return previous, output_dir
@@ -732,7 +770,12 @@ def _bind_sdk_metadata(
             **({"train_input": train_input} if train_input else {}),
             **(
                 {"metadata_source": "studio_task"}
-                if platform_archive or independently_verified
+                if platform_archive
+                or independently_verified
+                or (
+                    previous is not None
+                    and previous.summary.get("metadata_source") == "studio_task"
+                )
                 else {}
             ),
         },

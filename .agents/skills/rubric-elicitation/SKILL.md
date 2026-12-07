@@ -46,16 +46,21 @@ staged = stage_evaluation(
     frozen_reward=frozen_reward,
 )
 print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
+print(staged.replay_declaration_path)
 ```
 
 将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
+先为实际校验图附加绑定再提交，不重新 staging。
 
 ```python
 import json
 from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_common.platform.evaluation import bind_evaluation_replay
 from pyromind_common.platform.workflows import submit_workflow
 workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
+workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
 print(task.task_id, task.status)
