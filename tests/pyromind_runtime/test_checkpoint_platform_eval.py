@@ -1386,7 +1386,10 @@ def test_native_checkpoint_starts_each_evaluation_after_its_own_model_is_ready(
     assert result["path"] in storage
 
 
-def test_full_qwen_checkpoint_exports_legacy_metadata_before_inference(environment):
+@pytest.mark.parametrize("model_type", ["qwen3", "qwen3_vl"])
+def test_full_qwen_checkpoint_exports_legacy_metadata_before_inference(
+    environment, model_type
+):
     request, _, _, _ = environment
     directory = "/workspace/train"
     checkpoint = f"{directory}/checkpoint-{request.step}"
@@ -1408,7 +1411,7 @@ def test_full_qwen_checkpoint_exports_legacy_metadata_before_inference(environme
             "checkpoint": checkpoint,
             "model_path": checkpoint,
         },
-        "config.json": {"model_type": "qwen3_vl", "transformers_version": "5.2.0"},
+        "config.json": {"model_type": model_type, "transformers_version": "5.2.0"},
         "tokenizer_config.json": {
             "eos_token": "<|im_end|>",
             "extra_special_tokens": ["<|im_end|>", "<|image_pad|>"],
@@ -1439,16 +1442,20 @@ def test_full_qwen_checkpoint_exports_legacy_metadata_before_inference(environme
         "eos_token": "<|im_end|>",
         "additional_special_tokens": ["<|im_end|>", "<|image_pad|>"],
     }
-    assert json.loads(storage[f"{path}/preprocessor_config.json"]) == {
-        "patch_size": 16,
-        "merge_size": 2,
-        "processor_class": "Qwen3VLProcessor",
-    }
+    image = f"{path}/preprocessor_config.json"
     video = f"{path}/video_preprocessor_config.json"
-    assert json.loads(storage[video]) == {
-        "fps": 2,
-        "processor_class": "Qwen3VLProcessor",
-    }
+    if model_type == "qwen3_vl":
+        assert json.loads(storage[image]) == {
+            "patch_size": 16,
+            "merge_size": 2,
+            "processor_class": "Qwen3VLProcessor",
+        }
+        assert json.loads(storage[video]) == {
+            "fps": 2,
+            "processor_class": "Qwen3VLProcessor",
+        }
+    else:
+        assert image not in storage and video not in storage
     for name in (
         "checkpoint-ready.json",
         "processor_config.json",

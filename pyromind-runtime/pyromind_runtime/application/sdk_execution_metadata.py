@@ -320,7 +320,7 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
     ):
         raise invalid
     before, begin, rest = recipe.command_template.partition("\n(\n")
-    processing, end, _ = rest.rpartition("\n)\n")
+    processing, end, verification = rest.rpartition("\n)\n")
     if not begin or not end:
         raise invalid
     env = {}
@@ -356,6 +356,8 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             train_fields=recipe.train_fields,
             train_uses_validation=recipe.train_uses_validation,
             runtime_setup=recipe.runtime_setup,
+            verify_prepared_manifest=' --prepared-manifest "$recipe_input"'
+            in verification,
         )
     except (ValueError, KeyError, IndexError):
         raise invalid from None

@@ -1,10 +1,12 @@
 """Bounded platform/W&B reads; credentials remain local to each request."""
 
 import ast
+import asyncio
 import hashlib
 import json
 import os
 import re
+import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
@@ -14,6 +16,9 @@ from typing import Any
 
 import httpx
 
+from pyromind_agent_server.evaluation_storage import build_evaluation_storage
+from pyromind_common.platform.checkpoint_graph import checkpoint_producer
+from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.tools.utils.platform_env import platform_portal_url
 from pyromind_common.tools.utils.training_source import (
     PYROMIND_WANDB_BASE_URL,
@@ -28,6 +33,7 @@ from pyromind_common.tools.utils.training_source import (
     worb_run_api_url,
     worb_run_lookup_url,
 )
+from pyromind_runtime.application.checkpoint_ready import checkpoint_steps
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.observations import (
     MetricConfig,
@@ -39,9 +45,15 @@ from pyromind_runtime.ports.observation_source import (
     ObservationForbiddenError,
     ObservationUnavailableError,
 )
+from pyromind_runtime.ports.storage import (
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+)
 
 
 MAX_BYTES = 1024 * 1024
+CHECKPOINT_LOG_BYTES = 2 * MAX_BYTES
+CHECKPOINT_REFRESH_SECONDS = 15
 HISTORY_QUERY = """
 query ProjectTrainingHistory($entity: String!, $project: String!, $run: String!,
                              $specs: [JSONString!]!) {
@@ -271,6 +283,7 @@ def task_log_history(
     *,
     retained: TaskLogRows | None = None,
     previous_source: str = "",
+    source: str = "task-log",
 ) -> SourcePage | None:
     retained = retained or TaskLogRows()
     retained.add(logs, metrics)
@@ -278,7 +291,8 @@ def task_log_history(
     rows = retained.epochs if use_epoch else retained.steps
     if not rows:
         return None
-    source = "task-log-epoch-v2" if use_epoch else "task-log"
+    if use_epoch and source == "task-log":
+        source = "task-log-epoch-v2"
     source_run = f"{source}:{binding.run_id}:{binding.task_id}:{platform_node}"
     if previous_source and source_run != previous_source:
         start = 0
@@ -329,6 +343,37 @@ class TrainingLogState:
     scroll_supported: bool = True
     worb_run: tuple[str, str] | None = None
     worb_viewer: str = ""
+    checkpoint_directory: str | None = None
+    checkpoint_rows: TaskLogRows = field(default_factory=TaskLogRows)
+    checkpoint_checked_at: float = float("-inf")
+
+
+def checkpoint_history(
+    directory: str, metrics: tuple[MetricConfig, ...], context: RequestContext
+) -> TaskLogRows:
+    storage = build_evaluation_storage(
+        context, timeout=3, max_read_bytes=CHECKPOINT_LOG_BYTES, read_attempts=1
+    )
+    rows = TaskLogRows()
+    steps = sorted(checkpoint_steps(storage, directory), reverse=True)
+    for step in steps[:2]:
+        path = f"{to_storage_api_path(directory)}/checkpoint-{step}/trainer_state.json"
+        try:
+            state = json.loads(storage.read_bounded(path, CHECKPOINT_LOG_BYTES))
+        except (
+            EvaluationStorageMissingError,
+            EvaluationStorageUnavailableError,
+            ValueError,
+        ):
+            continue
+        if not isinstance(state, dict) or state.get("global_step") != step:
+            continue
+        history = state.get("log_history")
+        if isinstance(history, list):
+            rows.add("\n".join(json.dumps(item) for item in history), metrics)
+            if rows.steps:
+                break
+    return rows
 
 
 def scroll_timestamp(payload: dict[str, Any]) -> str:
@@ -408,6 +453,7 @@ class PlatformTrainingMetricSource:
                             base + "api/task_workflow_result",
                             params={"task_id": binding.task_id},
                             headers=headers,
+                            budget=ReadBudget(4 * MAX_BYTES),
                         )
                         nodes = find_nodes(payload)
                     return nodes
@@ -431,6 +477,65 @@ class PlatformTrainingMetricSource:
                             "Bind one real platform training node"
                         )
                     state = TrainingLogState(candidates[0])
+
+                async def checkpoint_page() -> SourcePage | None:
+                    now = time.monotonic()
+                    if now - state.checkpoint_checked_at >= CHECKPOINT_REFRESH_SECONDS:
+                        state.checkpoint_checked_at = now
+                        try:
+                            if state.checkpoint_directory is None:
+                                await workflow_nodes()
+                                graph = payload.get("workflow")
+                                if not isinstance(graph, dict):
+                                    return None
+                                extra = graph.get("extra")
+                                if (
+                                    isinstance(extra, dict)
+                                    and str(extra.get("taskId", binding.task_id))
+                                    != binding.task_id
+                                ):
+                                    return None
+                                state.checkpoint_directory = checkpoint_producer(
+                                    graph, node_id=state.node
+                                ).directory
+                            saved = await asyncio.to_thread(
+                                checkpoint_history,
+                                state.checkpoint_directory,
+                                metrics,
+                                context,
+                            )
+                            if saved.steps:
+                                state.checkpoint_rows = saved
+                        except (
+                            EvaluationStorageUnavailableError,
+                            ValueError,
+                            KeyError,
+                            TypeError,
+                            httpx.HTTPError,
+                        ):
+                            pass
+                    return task_log_history(
+                        "",
+                        binding,
+                        state.node,
+                        metrics,
+                        start_step,
+                        step_count,
+                        retained=state.checkpoint_rows,
+                        previous_source=previous_source,
+                        source="trainer-checkpoint",
+                    )
+
+                self._logs[identity] = state
+                self._logs.move_to_end(identity)
+                if len(self._logs) > 64:
+                    self._logs.popitem(last=False)
+                if previous_source.startswith("trainer-checkpoint:"):
+                    if page := await checkpoint_page():
+                        return page
+                    raise ObservationUnavailableError(
+                        "Trainer checkpoint history temporarily unavailable"
+                    )
 
                 async def wandb_page(ref: tuple[str, str, str]) -> SourcePage | None:
                     try:
@@ -471,7 +576,14 @@ class PlatformTrainingMetricSource:
                     ):
                         return page
 
-                log_page = await self._log_page(client, base, headers, binding, state)
+                try:
+                    log_page = await self._log_page(
+                        client, base, headers, binding, state
+                    )
+                except (ObservationUnavailableError, httpx.HTTPError):
+                    if page := await checkpoint_page():
+                        return page
+                    raise
                 logs = log_text(log_page)
                 state.timestamp = max(state.timestamp, scroll_timestamp(log_page))
                 ref = wandb_run_reference(logs)
@@ -487,11 +599,6 @@ class PlatformTrainingMetricSource:
                     retained=state.rows,
                     previous_source=previous_source,
                 )
-                self._logs[identity] = state
-                self._logs.move_to_end(identity)
-                if len(self._logs) > 64:
-                    self._logs.popitem(last=False)
-
                 if (
                     state.wandb
                     and not tried_wandb
@@ -510,6 +617,8 @@ class PlatformTrainingMetricSource:
                     )
                 if studio is not None:
                     return studio
+                if page := await checkpoint_page():
+                    return page
                 return SourcePage(
                     points=(),
                     next_step=0,

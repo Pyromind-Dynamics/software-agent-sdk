@@ -735,6 +735,68 @@ async def test_sample_confirmation_keeps_scope_until_agent_resumes_ledger(
 
 
 @pytest.mark.parametrize(
+    ("message", "blockers", "can_submit"),
+    [
+        ("用户要求继续已授权的任务。", (), True),
+        ("继续当前步骤", (), True),
+        ("Dataset 节点当前为什么阻塞？", (), False),
+        ("继续当前步骤", ("requires_configuration",), False),
+    ],
+)
+async def test_explicit_continue_can_retry_the_blocked_dataset_after_reopening_ledger(
+    stopped_project, message, blockers, can_submit
+):
+    case = stopped_project
+    case.row.update(business_status="blocked")
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [case.row]})
+    )
+    case.runtime._record_execution(
+        case.store,
+        case.execution.model_copy(
+            update={
+                "state": "needs_input",
+                "waiting_reason": "Dataset source verification failed",
+                "blockers": blockers,
+            }
+        ),
+    )
+    command = UserMessageCommand(
+        command_id="recover-dataset",
+        immediate=True,
+        content=(TextContent(text=message),),
+    )
+    [entry] = await _start_user_turn(case, command)
+    assert not entry["is_current_turn"]
+    assert not entry["out_ids"]
+    if can_submit:
+        case.row.update(business_status="in_progress")
+        (case.store.conversation_dir / PLAN_PATH).write_text(
+            json.dumps({"tasks": [case.row]})
+        )
+        await case.runtime._capture_plan_progress(case.active, case.store)
+        sdk = await case.runtime.platform_sdk_context(
+            case.project.conversation_id, case.context
+        )
+        [entry] = json.loads(sdk["PYROMIND_PROJECT_EXECUTIONS"])
+        assert entry["is_current_turn"]
+        correlation = TaskCorrelation.model_validate_json(
+            entry["out_ids"]["data_preparation"]
+        )
+        assert correlation.origin_run_id == command.command_id
+        assert correlation.execution == ProjectTaskReference(
+            project_id=case.project.project_id,
+            task_id=case.task.id,
+            attempt=2,
+            plan_sequence=case.project.plan_sequence,
+        )
+        assert case.store.verify_task_correlation(correlation)
+    [run] = case.store.load_snapshot().experiment_executions
+    assert run.run_id == case.execution.run_id
+    assert run.platform_task_id is None
+
+
+@pytest.mark.parametrize(
     "case_name",
     [
         "business_blocked",

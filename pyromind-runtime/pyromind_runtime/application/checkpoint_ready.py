@@ -70,10 +70,11 @@ def complete_model(storage: EvaluationStorage, directory: str) -> bool:
 def prepare_full_checkpoint_for_inference(
     storage: EvaluationStorage, watch: dict, request: CheckpointEvalRequest
 ) -> None:
-    """Expose Qwen3-VL v5 processor metadata to the platform's v4 loader."""
+    """Expose Qwen3 v5 tokenizer and processor metadata to the platform's v4 loader."""
     if (
         not watch["config"].get("managed")
         or request.kind != "checkpoint"
+        or request.inference_mode != "local"
         or request.training_run != watch["training_run"]
         or request.node_id != watch["config"]["node_id"]
         or request.model_path != request.checkpoint
@@ -100,7 +101,8 @@ def prepare_full_checkpoint_for_inference(
         raise ValueError("Inference metadata requires the matching checkpoint receipt")
 
     model = _read_json(storage, f"{path}/config.json", 2 << 20)
-    if model.get("model_type") != "qwen3_vl" or not str(
+    model_type = model.get("model_type")
+    if model_type not in ("qwen3", "qwen3_vl") or not str(
         model.get("transformers_version", "")
     ).startswith("5."):
         return
@@ -116,6 +118,9 @@ def prepare_full_checkpoint_for_inference(
         ]
         del tokenizer["extra_special_tokens"]
         storage.write(tokenizer_path, json.dumps(tokenizer).encode())
+
+    if model_type != "qwen3_vl":
+        return
 
     # Older AutoProcessor loads its image and video components independently.
     files = storage.list(path)

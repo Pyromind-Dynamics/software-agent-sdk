@@ -290,6 +290,103 @@ async def test_empty_initial_scroll_bootstraps_training_logs_from_raw(monkeypatc
     assert cursors == ["", "2026-12-05T14:10:37Z"]
 
 
+async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
+    monkeypatch,
+):
+    binding = RunBinding(
+        project_node_id="training",
+        run_id="project:train:1",
+        task_id="2113",
+        business_status="running",
+        platform_node_id="9",
+    )
+    metrics = (
+        MetricConfig(key="loss", title="Loss", axis="training_step", axis_key="step"),
+    )
+    context = RequestContext(user_id="owner", cookie="fixture")
+    native_client = httpx.AsyncClient
+    requests = []
+
+    def route(request):
+        requests.append(request.url.path)
+        if request.url.path.endswith("/task_workflow_result"):
+            return httpx.Response(
+                200,
+                json={
+                    "workflow": {
+                        "nodes": [
+                            {
+                                "id": "8",
+                                "data": {
+                                    "nodeType": "ModelTrainSFTNode",
+                                    "config": {"output_path": "/workspace/other"},
+                                },
+                            },
+                            {
+                                "id": "9",
+                                "data": {
+                                    "nodeType": "ModelTrainSFTNode",
+                                    "config": {
+                                        "output_path": "/workspace/training/2113"
+                                    },
+                                },
+                            },
+                        ],
+                        "edges": [],
+                        "extra": {"taskId": 2113},
+                    }
+                },
+            )
+        return httpx.Response(200, json={"entries": [{"m": "Training started"}]})
+
+    class CheckpointStorage:
+        def list(self, path):
+            assert path == "/training/2113"
+            return {"checkpoint-500", "checkpoint-1000"}
+
+        def read_bounded(self, path, limit):
+            assert path == "/training/2113/checkpoint-1000/trainer_state.json"
+            return json.dumps(
+                {
+                    "global_step": 1000,
+                    "log_history": [
+                        {"step": 10, "loss": 0.8},
+                        {"step": 20, "loss": 0.6},
+                    ],
+                }
+            ).encode()
+
+    monkeypatch.setattr(
+        training_metric_source.httpx,
+        "AsyncClient",
+        lambda **kwargs: native_client(transport=httpx.MockTransport(route), **kwargs),
+    )
+    monkeypatch.setattr(
+        training_metric_source,
+        "build_evaluation_storage",
+        lambda *args, **kwargs: CheckpointStorage(),
+    )
+    source = PlatformTrainingMetricSource()
+    first = await source.read(binding, metrics, 0, 1, context)
+    second = await source.read(
+        binding,
+        metrics,
+        first.next_step,
+        1,
+        context,
+        previous_source=first.source_run_id,
+    )
+    assert (
+        first.source_run_id
+        == second.source_run_id
+        == "trainer-checkpoint:project:train:1:2113:9"
+    )
+    assert [(p.training_step, p.value) for p in first.points] == [(10, 0.8)]
+    assert [(p.training_step, p.value) for p in second.points] == [(20, 0.6)]
+    assert first.has_more and not second.has_more
+    assert len(requests) == 2
+
+
 @pytest.mark.parametrize("full_url", [True, False])
 async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
     monkeypatch,

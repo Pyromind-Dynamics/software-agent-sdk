@@ -9,6 +9,8 @@ from pathlib import Path
 from uuid import uuid4
 
 import httpx
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from PIL import Image
 from pyromind_sdk.client.studio import StudioClient
@@ -45,6 +47,7 @@ from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
         (6, True, "messages", "1547", "1-5 manifest rows"),
         (2, True, "training_messages", "1547", "cannot read training_messages"),
         (2, True, "messages", None, None),
+        (4, True, "adapted_messages", None, None),
         (6, True, "messages", None, "1-5 manifest rows"),
         (1, False, "vision", None, None),
         (1, False, "vision_train_only", None, None),
@@ -94,7 +97,10 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     # Map the two production mount spellings into this test's isolated filesystem.
     monkeypatch.setattr(StagingDirectory, "mounted", lambda path: staging)
     monkeypatch.setattr(platform_preparation, "WORKSPACE_ROOT", str(mount))
-    source = mount / "input.jsonl"
+    adapted = field == "adapted_messages"
+    source = mount / ("raw-dataset" if adapted else "input.jsonl")
+    if adapted:
+        source.mkdir()
     vision = field.startswith("vision")
     optional_export = field.startswith("vision_optional_")
     source_rows = []
@@ -107,13 +113,26 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         if optional_export:
             row["optional_info"] = "answer"
         source_rows.append(row)
-    source.write_text("".join(json.dumps(row) + "\n" for row in source_rows))
+    if adapted:
+        pq.write_table(pa.Table.from_pylist(source_rows), source / "train.parquet")
+    else:
+        source.write_text("".join(json.dumps(row) + "\n" for row in source_rows))
     copy_script = (
         "import sys\nfrom pathlib import Path\n"
         "source, destination = map(Path, sys.argv[1:]); "
         "destination.write_bytes(source.read_bytes())\n"
     )
-    (root / "prepare.py").write_text(copy_script)
+    prepare_script = copy_script
+    if adapted:
+        prepare_script = (
+            "import json, sys\nfrom pathlib import Path\n"
+            "import pyarrow.parquet as pq\n"
+            "source, destination = map(Path, sys.argv[1:])\n"
+            "records = pq.read_table(source / 'train.parquet').to_pylist()\n"
+            "lines = (json.dumps(row) + '\\n' for row in records)\n"
+            "destination.write_text(''.join(lines))\n"
+        )
+    (root / "prepare.py").write_text(prepare_script)
     (root / "pipeline.py").write_text(
         "import os\nassert os.environ.get('DF_API_KEY')\n" + copy_script
     )
@@ -205,7 +224,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         script_path="pipeline.py",
         prepare_script_path="prepare.py",
         sft_export_script_path="export.py",
-        input_path="/workspace/input.jsonl",
+        input_path=f"/workspace/{source.name}",
         model_profile="text",
         batch_label_source="dataset",
         replay_of_task_id=original_task,
@@ -219,7 +238,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             "system_prompt_field": "instructions",
         }
         if vision
-        else {"messages_field": field}
+        else {"messages_field": "messages" if adapted else field}
     )
 
     def execute(replay: bool = bool(original_task)):
@@ -288,7 +307,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         assert isinstance(outcome, dict)
         assert not marker.exists()
         assert Path(outcome["output_dir"]) == staging.local
-        if field == "messages":
+        if field == "messages" or adapted:
             monkeypatch.setattr(platform_workflows, "WORKSPACE_ROOT", str(mount))
 
             def full_graph(fields, *, mounted=True):
@@ -321,6 +340,14 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             command = workflow["nodes"][0]["data"]["config"]["command"]
             receipt = read_prepared_dataset_recipe(command)
             assert receipt is not None
+            assert '--prepared-manifest "$recipe_input"' in command
+            if adapted:
+                assert receipt.source_path == "/workspace/full.jsonl"
+                verification = json.loads(
+                    (staging.local / "verification.json").read_text()
+                )
+                assert verification["train_rows"] == 1
+                assert verification["val_rows"] == 3
             asset = mount / receipt.assets[0].path.removeprefix("/workspace/")
             asset.write_text("changed after staging")
             with pytest.raises(ValueError, match="changed on Storage"):

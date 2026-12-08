@@ -413,6 +413,7 @@ def verify(
     image_sha: Callable[[Path], str] = decoded_image_sha,
     *,
     decode_fixed_media: bool = True,
+    prepared_manifest: Path | None = None,
     train_fields: dict[str, str] | None = None,
     train_only: bool = False,
 ) -> dict:
@@ -424,7 +425,15 @@ def verify(
     output = output.resolve(strict=True)
     if output == source or output.is_relative_to(source):
         raise ValueError("Replay output must be separate from its input")
-    kind, expected = source_ids(source, mount)
+    if prepared_manifest is None:
+        kind, expected = source_ids(source, mount)
+    else:
+        manifest = regular_file(
+            prepared_manifest.parent.resolve(strict=True) / prepared_manifest.name
+        )
+        if not manifest.is_relative_to(output):
+            raise ValueError("Prepared manifest must be inside the recipe output")
+        kind, expected = "jsonl", jsonl_source_ids(manifest, mount)
     assigned: dict[str, list[str]] = {"train": []}
     if not train_only:
         assigned["val"] = []
@@ -640,6 +649,7 @@ def main() -> None:
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-batch", type=Path, required=True)
+    parser.add_argument("--prepared-manifest", type=Path)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--fixed-validation", type=Path)
     parser.add_argument("--approved-source", type=Path)
@@ -671,6 +681,7 @@ def main() -> None:
         root = args.mount_root.resolve(strict=True)
         for path in (
             args.source_batch,
+            args.prepared_manifest,
             args.output_dir,
             args.fixed_validation,
             args.approved_source,
@@ -684,6 +695,7 @@ def main() -> None:
         args.mount_root,
         deferred.collect if deferred else decoded_image_sha,
         decode_fixed_media=not args.defer_image_decode,
+        prepared_manifest=args.prepared_manifest,
         train_fields=args.train_fields,
         train_only=args.train_only,
     )

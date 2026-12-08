@@ -185,6 +185,7 @@ def compose_recipe(
     train_fields: Mapping[str, str] | None = None,
     train_uses_validation: bool = True,
     runtime_setup: str | None = None,
+    verify_prepared_manifest: bool = True,
 ) -> tuple[RecipeReceipt, str]:
     if fixed_validation_path and not train_uses_validation:
         raise ValueError("A Train run without validation cannot bind fixed validation")
@@ -296,6 +297,11 @@ def compose_recipe(
         f"{runtime_python} {paths['verifier']} "
         '--source-batch "$recipe_source" '
         '--output-dir "$recipe_output"'
+        + (
+            ' --prepared-manifest "$recipe_input"'
+            if "prepare" in paths and verify_prepared_manifest
+            else ""
+        )
         + (f" --fixed-validation {fixed}" if fixed else "")
         + ("" if train_uses_validation else " --train-only")
         + (

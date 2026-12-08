@@ -24,9 +24,15 @@ class CheckpointProducer:
     model_type: str | None = None
 
 
-def _trainer_connections(workflow: dict) -> tuple[dict, dict]:
+def _trainer_connections(
+    workflow: dict, *, node_id: str | None = None
+) -> tuple[dict, dict]:
     nodes = {str(node["id"]): node["data"] for node in workflow["nodes"]}
-    trainers = [key for key, node in nodes.items() if node["nodeType"] in _TRAINERS]
+    trainers = [
+        key
+        for key, node in nodes.items()
+        if node["nodeType"] in _TRAINERS and (node_id is None or key == node_id)
+    ]
     if len(trainers) != 1:
         raise ValueError("Checkpoint evaluation needs exactly one supported trainer")
     [trainer] = trainers
@@ -52,8 +58,10 @@ def retain_checkpoints_for_evaluation(workflow: dict) -> None:
     builder.setdefault("config", {})["save_total_limit"] = 0
 
 
-def checkpoint_producer(workflow: dict) -> CheckpointProducer:
-    config, incoming = _trainer_connections(workflow)
+def checkpoint_producer(
+    workflow: dict, *, node_id: str | None = None
+) -> CheckpointProducer:
+    config, incoming = _trainer_connections(workflow, node_id=node_id)
     output = config.get("output_path")
     if not isinstance(output, str) or not output.startswith("/workspace/"):
         raise ValueError("The trainer needs a fixed checkpoint output_path in Storage")

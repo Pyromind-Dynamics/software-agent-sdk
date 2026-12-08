@@ -16,6 +16,7 @@ from pyromind_common.platform.preparation import (
     StagingDirectory,
     prepare_pipeline,
 )
+from pyromind_common.platform.recipe import RecipeAsset, compose_recipe
 from pyromind_common.platform.scene_options import PipelineOptions
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
@@ -28,6 +29,7 @@ from pyromind_runtime.application.plan_execution import (
     plan_executions,
 )
 from pyromind_runtime.application.sdk_execution_metadata import (
+    _verify_replay_command,
     bind_sdk_execution_metadata,
 )
 from pyromind_runtime.application.sdk_workflow_archive import SdkWorkflowArchive
@@ -43,6 +45,7 @@ from pyromind_runtime.domain.versions import (
     SnapshotSource,
     VersionToolRequest,
 )
+from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
@@ -690,6 +693,47 @@ async def test_sdk_metadata_checks_signed_project_task_and_attempt(
     else:
         result = await runtime.version_call(scope, request, "metadata", context)
         assert result["dataset_recipe_recorded"] is True
+
+
+@pytest.mark.parametrize("verify_prepared_manifest", [False, True])
+def test_independent_replay_accepts_frozen_recipe_with_prepare(
+    verify_prepared_manifest,
+):
+    roles = ("pipeline", "prepare", "export", "verifier")
+    receipt, command = compose_recipe(
+        input_path="/workspace/batch.jsonl",
+        output_dir="/workspace/jobs/121",
+        assets=tuple(
+            RecipeAsset(
+                role=role, path=f"/workspace/jobs/121/{role}.py", sha256="1" * 64
+            )
+            for role in roles
+        ),
+        dataflow_command="python pipeline.py",
+        llm_env={},
+        fixed_validation_path=None,
+        replay_of_task_id="120",
+        prepared_gateway=False,
+        verify_prepared_manifest=verify_prepared_manifest,
+    )
+    assert (
+        "--prepared-manifest" in receipt.command_template
+    ) == verify_prepared_manifest
+    workflow = {
+        "nodes": [
+            {
+                "id": "1",
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {"command": command},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    _verify_replay_command(
+        workflow, DatasetRecipeReceipt.model_validate(receipt.model_dump())
+    )
 
 
 @pytest.mark.parametrize(
