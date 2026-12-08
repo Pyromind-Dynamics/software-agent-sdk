@@ -2,6 +2,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pyromind_sdk.client.base import PyroMindAPIError
 
 from pyromind_agent_server.echomind_inference_models import ModelPreparationError
 from pyromind_agent_server.echomind_resource_repairs import (
@@ -9,7 +10,11 @@ from pyromind_agent_server.echomind_resource_repairs import (
     refresh_resource_repair_status,
     request_resource_setup_repair,
 )
-from pyromind_agent_server.echomind_runtime_slots import InferenceModelPreparation
+from pyromind_agent_server.echomind_runtime_slots import (
+    InferenceModelPreparation,
+    RuntimeResourcePending,
+    ServingInferenceRuntime,
+)
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
@@ -48,6 +53,7 @@ async def test_resource_failure_preserves_phase_and_notifies_main_once(
     assert failure is not None and failure.phase == "validation"
     assert failure.code == "resources_unavailable"
     assert failure.details["http_status"] == 400
+    assert not failure.retryable
     assert "private-login-value" not in slot.model_dump_json()
 
     working = await request_resource_setup_repair(store, project, runtime, context)
@@ -62,6 +68,63 @@ async def test_resource_failure_preserves_phase_and_notifies_main_once(
     assert call.kwargs["failure_id"] == failure.failure_id
     assert call.kwargs["evidence"]["failure"]["proposal_digest"] == "proposal-one"
     assert "private-login-value" not in str(call.kwargs["evidence"])
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ModelPreparationError(
+            "validation",
+            "storage_unavailable",
+            "Temporary Storage failure",
+            {"http_status": 502},
+        ),
+        PyroMindAPIError("Owner access needs renewal", status_code=401),
+        PyroMindAPIError("Temporary platform failure", status_code=502),
+    ],
+)
+async def test_temporary_failure_keeps_the_proposal_retryable_without_agent_repair(
+    failed_resource_setup, error
+):
+    project, release, setup, store, context, previous, _ = failed_resource_setup
+    assert previous.resource_repair is not None
+    slot = await record_resource_setup_failure(
+        store, project, release, setup, error, context, "proposal-one"
+    )
+    assert slot.resource_failure is not None and slot.resource_failure.retryable
+    assert slot.resource_failure.proposal_digest == "proposal-one"
+    assert slot.resource_repair is None
+
+
+async def test_known_resource_wait_clears_old_failure_and_blocked_agent_repair(
+    failed_resource_setup,
+):
+    project, release, setup, store, context, previous, _ = failed_resource_setup
+    assert previous.resource_repair is not None
+    previous = store.save(
+        previous.model_copy(
+            update={
+                "serving_inference": ServingInferenceRuntime(
+                    resource_id="known-inference", model_uri="/workspace/model"
+                ),
+                "resource_repair": previous.resource_repair.model_copy(
+                    update={"status": "blocked"}
+                ),
+            }
+        )
+    )
+    slot = await record_resource_setup_failure(
+        store,
+        project,
+        release,
+        setup,
+        RuntimeResourcePending("Continue setup to check the same resource"),
+        context,
+        "proposal-one",
+    )
+    assert slot.status == "degraded" and slot.error
+    assert slot.resource_failure is None and slot.resource_repair is None
+    assert slot.serving_inference == previous.serving_inference
 
 
 async def test_unconfirmed_notification_retries_the_same_handoff(failed_resource_setup):
@@ -102,7 +165,12 @@ async def test_uncertain_platform_submission_does_not_start_agent_repairs(
         project,
         release,
         setup,
-        ValueError("changed graph"),
+        ModelPreparationError(
+            "validation",
+            "storage_unavailable",
+            "Temporary Storage failure",
+            {"http_status": 502},
+        ),
         context,
         "proposal-one",
     )
@@ -124,7 +192,7 @@ async def test_uncertain_resource_creation_is_reconciled_without_agent_repairs(
         project,
         release,
         setup,
-        RuntimeError("submission unknown"),
+        PyroMindAPIError("Temporary platform failure", status_code=502),
         context,
         "proposal-one",
     )

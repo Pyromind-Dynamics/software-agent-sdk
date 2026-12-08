@@ -625,7 +625,10 @@ def compile_consolidation(
         )
         node_config = {
             **node.config,
-            executor: config,
+            executor: {**config, "checkpoint_evaluation": True}
+            if node.type == "train"
+            and context.evidence.eval.native_evaluation is not None
+            else config,
             "development_evidence": provenance.model_dump(mode="json"),
         }
         if node.type == "dataset":

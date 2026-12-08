@@ -48,8 +48,15 @@ from ..pyromind_runtime.test_native_evaluation_evidence import (
 )
 
 
+@pytest.fixture(params=["comparison"])
+def evaluation_shape(request):
+    return request.param
+
+
 @pytest.fixture(params=[None])
-def native_setup(native_evidence, project, tmp_path, monkeypatch, request):
+def native_setup(
+    native_evidence, project, tmp_path, monkeypatch, request, evaluation_shape
+):
     store, approved, original = native_evidence
     project = ProjectStore(tmp_path).save(
         project.model_copy(
@@ -77,6 +84,36 @@ def native_setup(native_evidence, project, tmp_path, monkeypatch, request):
     approved_data["plan"]["resources"][1]["storage_path"] = (
         "/workspace/data/fixed.jsonl"
     )
+    if evaluation_shape != "comparison":
+        approved_data["plan"]["tasks"] = [
+            task
+            for task in approved_data["plan"]["tasks"]
+            if task.get("kind") != "analysis"
+        ]
+        direct = next(
+            task
+            for task in approved_data["plan"]["tasks"]
+            if task["stage_id"] == "eval"
+        )
+        direct.update(id="eval_final", kind="model_eval")
+        policy = store.preparation_policy()
+        (node,) = policy.workflow_nodes
+        (model_task,) = node.tasks
+        store.preparation_policy.return_value = policy.model_copy(
+            update={
+                "workflow_nodes": (
+                    node.model_copy(
+                        update={
+                            "tasks": (
+                                model_task.model_copy(update={"id": "model_eval"}),
+                            )
+                        }
+                    ),
+                )
+            }
+        )
+        if evaluation_shape in {"explicit", "ambiguous"}:
+            approved_data["plan"]["tasks"].append({**direct, "id": "eval_other"})
     approved = ProjectView.model_validate(approved_data)
     snapshot = store.load_snapshot.return_value
     tasks = tuple(
@@ -162,6 +199,7 @@ def native_setup(native_evidence, project, tmp_path, monkeypatch, request):
         update={
             "training_run": f"{scope['project']}:train:1",
             "sample_data": "/workspace/data/fixed.jsonl",
+            "node_id": "eval_final" if evaluation_shape == "explicit" else "eval",
         }
     )
     script = b"print('score the frozen dataset')\n"
@@ -174,12 +212,12 @@ def native_setup(native_evidence, project, tmp_path, monkeypatch, request):
         training_run=config.training_run,
         training_node="train",
         directory="/workspace/train",
-        config={"node_id": "eval", "managed": True},
+        config={"node_id": config.node_id, "managed": True},
     )
     attempt, _ = ledger.register(
         **ledger_scope,
         training_run=config.training_run,
-        node="eval",
+        node=config.node_id,
         checkpoint=config.checkpoint,
         step=config.step,
         kind="checkpoint",
@@ -198,7 +236,7 @@ def native_setup(native_evidence, project, tmp_path, monkeypatch, request):
             "verified_execution": {
                 "run_id": 20,
                 "training_run": config.training_run,
-                "stage": "eval",
+                "stage": config.node_id,
                 "step": config.step,
                 "checkpoint": config.checkpoint,
                 "model_path": config.model_path,
@@ -221,6 +259,7 @@ def native_setup(native_evidence, project, tmp_path, monkeypatch, request):
         approved=approved,
         project=project,
         script=script,
+        evaluation_shape=evaluation_shape,
         context=RequestContext(user_id="42", x_cluster=scope["route"]),
     )
 
@@ -234,6 +273,7 @@ def context(native_setup):
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+@pytest.mark.parametrize("evaluation_shape", ["comparison", "direct"], indirect=True)
 def test_native_recipe_compiles_adopts_and_passes_production_validation(
     native_setup,
     context,
@@ -247,6 +287,9 @@ def test_native_recipe_compiles_adopts_and_passes_production_validation(
     )
     assert context.evidence == evidence
     assert evidence.eval.native_evaluation == native
+    assert native.task_id == (
+        "eval_final" if case.evaluation_shape == "direct" else "comparison"
+    )
     assert evidence.eval.task_id == "20" and "sdk:30" not in (
         case.store.load_workflow_execution_requests()
     )
@@ -294,6 +337,20 @@ def test_native_recipe_compiles_adopts_and_passes_production_validation(
     )
     evaluator = next(node for node in published.nodes if node.type == "evaluator")
     assert evaluator.config["evaluator_runtime"] == runtime
+    assert runtime["checkpoint_mode"] == "all_saved"
+    train = next(node for node in published.nodes if node.type == "train")
+    assert train.config["train_runtime"]["checkpoint_evaluation"] is True
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+@pytest.mark.parametrize("evaluation_shape", ["explicit", "ambiguous"], indirect=True)
+def test_native_watch_requires_an_unambiguous_direct_task(native_setup):
+    case = native_setup
+    selected = native_consolidation_evaluations(case.root, case.approved)
+    if case.evaluation_shape == "explicit":
+        assert len(selected) == 1 and selected[0].task_id == "eval_final"
+    else:
+        assert selected == ()
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)

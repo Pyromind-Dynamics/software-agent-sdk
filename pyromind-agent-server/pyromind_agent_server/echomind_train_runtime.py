@@ -15,12 +15,18 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeCredentialUnavailableError,
     RuntimeStageContext,
     RuntimeSubmissionNotAttemptedError,
+    RuntimeUpstreamTask,
     StageCancellationResult,
     StagePollResult,
     StagePreparationResult,
     StageSubmissionResult,
 )
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
+from pyromind_common.platform.checkpoint_graph import (
+    CheckpointProducer,
+    checkpoint_producer,
+    retain_checkpoints_for_evaluation,
+)
 from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
     json_path_tokens,
@@ -74,6 +80,9 @@ class TrainWorkflowSpec(BaseModel):
     workflow: dict[str, Any] | None = None
     workflow_path: str | None = Field(default=None, max_length=4000)
     workflow_prepared: bool = Field(default=False, exclude_if=lambda value: not value)
+    checkpoint_evaluation: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
     wandb_credential_task_id: str | None = Field(
         default=None, pattern=r"^[0-9]+$", max_length=64
     )
@@ -105,6 +114,12 @@ class TrainWorkflowSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_workflow_source(self) -> TrainWorkflowSpec:
+        if self.checkpoint_evaluation and (
+            self.workflow is None or self.output_uri is None
+        ):
+            raise ValueError(
+                "Checkpoint evaluation needs a frozen inline Train graph and output_uri"
+            )
         if self.artifact_selection is not None and self.output_uri is None:
             raise ValueError("Artifact selection requires a configured output URI")
         if self.artifact_selection == "lora_adapter" and self.output_node_id is None:
@@ -359,75 +374,151 @@ class TrainRuntimeExecutor:
         context: RuntimeStageContext,
         task_run: TaskRun | None,
     ) -> TrainWorkflowSpec:
-        project = ProjectStore(self.projects_root).load(
-            context.project_id,
-            owner_user_id=None,
-        )
-        config = _runtime_config(context.node.config, self.config_key)
-        task_name = (
-            _task_name(task_run.idempotency_key, prefix=self.task_name_prefix)
-            if task_run is not None
-            else str(config.get("task_name") or self.pending_task_name)
-        )
-        bindings = _bindings(config.get("workflow_bindings"))
-        for port in bindings.values():
-            if port not in context.inputs:
-                raise TrainRuntimeError(
-                    f"{self.runtime_name} workflow binding references "
-                    f"missing input: {port}"
-                )
-        output_uri = _render_output_uri(
-            _optional_string(config.get("output_uri"))
-            or _optional_string(config.get("output_path"))
-            or _optional_string(context.inputs.get(self.output_input_name)),
+        return build_train_workflow_spec(
+            projects_root=self.projects_root,
             context=context,
+            task_run=task_run,
+            config_key=self.config_key,
+            task_name_prefix=self.task_name_prefix,
+            pending_task_name=self.pending_task_name,
+            runtime_name=self.runtime_name,
+            output_input_name=self.output_input_name,
         )
-        artifact_uri = _render_output_uri(
-            _optional_string(config.get("artifact_uri")),
-            context=context,
-            output_uri=output_uri,
-        )
-        artifact_selection = config.get("artifact_selection")
-        if artifact_selection not in (
-            None,
-            "latest_lora_checkpoint",
-            "lora_adapter",
-            "merged_model",
-            "evaluation_report",
-        ):
-            raise TrainRuntimeError(f"Unknown artifact selection: {artifact_selection}")
-        replay = (
-            ReplayBinding.model_validate(config["replay_binding"])
-            if config.get("replay_binding") is not None
-            else None
-        )
-        spec = TrainWorkflowSpec(
-            task_name=task_name,
-            conversation_id=project.project.conversation_id,
-            cluster=project.project.cluster,
-            owner_user_id=project.project.owner_user_id,
-            workflow=_workflow_definition(config.get("workflow")),
-            workflow_path=(_optional_string(config.get("workflow_path"))),
-            wandb_credential_task_id=config.get("wandb_credential_task_id"),
-            reward_credential_task_id=config.get("reward_credential_task_id"),
-            bindings=bindings,
-            workflow_templates=_workflow_templates(config.get("workflow_templates")),
-            inputs=dict(context.inputs),
-            output_uri=output_uri,
-            artifact_uri=artifact_uri,
-            artifact_selection=artifact_selection,
-            output_node_id=_optional_string(config.get("output_node_id")),
-            output_parameter=(
-                _optional_string(config.get("output_parameter")) or "output_path"
-            ),
-            command_template=_optional_string(config.get("command_template")),
-            command_binding_path=_optional_string(config.get("command_binding_path")),
-            template_values=_template_values(context=context, output_uri=output_uri),
-            asset_sha256=dict(replay.assets) if replay is not None else {},
-        )
-        if spec.workflow is not None:
-            prepare_workflow_for_submission(spec.workflow, spec=spec)
-        return spec
+
+
+def build_train_workflow_spec(
+    *,
+    projects_root: str,
+    context: RuntimeStageContext,
+    task_run: TaskRun | None,
+    config_key: str = "train_runtime",
+    task_name_prefix: str = "echomind-train",
+    pending_task_name: str = "echomind-train-pending",
+    runtime_name: str = "Train",
+    output_input_name: str = "trained_model_uri",
+) -> TrainWorkflowSpec:
+    project = ProjectStore(projects_root).load(
+        context.project_id,
+        owner_user_id=None,
+    )
+    config = _runtime_config(context.node.config, config_key)
+    if config.get("checkpoint_evaluation"):
+        config = checkpoint_train_config(config)
+    task_name = (
+        _task_name(task_run.idempotency_key, prefix=task_name_prefix)
+        if task_run is not None
+        else str(config.get("task_name") or pending_task_name)
+    )
+    bindings = _bindings(config.get("workflow_bindings"))
+    for port in bindings.values():
+        if port not in context.inputs:
+            raise TrainRuntimeError(
+                f"{runtime_name} workflow binding references missing input: {port}"
+            )
+    output_uri = _render_output_uri(
+        _optional_string(config.get("output_uri"))
+        or _optional_string(config.get("output_path"))
+        or _optional_string(context.inputs.get(output_input_name)),
+        context=context,
+    )
+    artifact_uri = _render_output_uri(
+        _optional_string(config.get("artifact_uri")),
+        context=context,
+        output_uri=output_uri,
+    )
+    artifact_selection = config.get("artifact_selection")
+    if artifact_selection not in (
+        None,
+        "latest_lora_checkpoint",
+        "lora_adapter",
+        "merged_model",
+        "evaluation_report",
+    ):
+        raise TrainRuntimeError(f"Unknown artifact selection: {artifact_selection}")
+    replay = (
+        ReplayBinding.model_validate(config["replay_binding"])
+        if config.get("replay_binding") is not None
+        else None
+    )
+    spec = TrainWorkflowSpec(
+        task_name=task_name,
+        conversation_id=project.project.conversation_id,
+        cluster=project.project.cluster,
+        owner_user_id=project.project.owner_user_id,
+        workflow=_workflow_definition(config.get("workflow")),
+        workflow_path=(_optional_string(config.get("workflow_path"))),
+        wandb_credential_task_id=config.get("wandb_credential_task_id"),
+        reward_credential_task_id=config.get("reward_credential_task_id"),
+        checkpoint_evaluation=config.get("checkpoint_evaluation", False),
+        bindings=bindings,
+        workflow_templates=_workflow_templates(config.get("workflow_templates")),
+        inputs=dict(context.inputs),
+        output_uri=output_uri,
+        artifact_uri=artifact_uri,
+        artifact_selection=artifact_selection,
+        output_node_id=_optional_string(config.get("output_node_id")),
+        output_parameter=(
+            _optional_string(config.get("output_parameter")) or "output_path"
+        ),
+        command_template=_optional_string(config.get("command_template")),
+        command_binding_path=_optional_string(config.get("command_binding_path")),
+        template_values=_template_values(context=context, output_uri=output_uri),
+        asset_sha256=dict(replay.assets) if replay is not None else {},
+    )
+    if spec.workflow is not None:
+        prepare_workflow_for_submission(spec.workflow, spec=spec)
+    return spec
+
+
+def checkpoint_train_config(config: Mapping[str, Any]) -> dict[str, Any]:
+    effective = deepcopy(dict(config))
+    template = effective.get("output_uri")
+    if not isinstance(template, str) or not template.startswith("/workspace/"):
+        raise ValueError("Checkpoint Train needs an output_uri under /workspace")
+    if "{stage_run_id}" not in template:
+        scoped = template.rstrip("/") + "/train-{stage_run_id}"
+        effective["output_uri"] = scoped
+        for key in ("artifact_uri", "command_template"):
+            value = effective.get(key)
+            if isinstance(value, str):
+                effective[key] = value.replace(template, scoped)
+        effective["workflow_templates"] = {
+            path: value.replace(template, scoped)
+            for path, value in _workflow_templates(
+                effective.get("workflow_templates")
+            ).items()
+        }
+    effective["checkpoint_evaluation"] = True
+    return effective
+
+
+def checkpoint_training_spec(
+    *,
+    projects_root: str,
+    context: RuntimeStageContext,
+    upstream: RuntimeUpstreamTask,
+) -> tuple[TrainWorkflowSpec, CheckpointProducer, str]:
+    if upstream.node.type != "train":
+        raise ValueError("Checkpoint evaluation must bind a Train node")
+    training = RuntimeStageContext(
+        project_id=context.project_id,
+        release_id=context.release_id,
+        graph_run_id=context.graph_run_id,
+        stage_run_id=upstream.stage_run_id,
+        node=upstream.node,
+        inputs=upstream.inputs,
+    )
+    spec = build_train_workflow_spec(
+        projects_root=projects_root, context=training, task_run=upstream.task_run
+    )
+    if not spec.checkpoint_evaluation or spec.workflow is None:
+        raise ValueError("Train must declare an inline checkpoint-producing graph")
+    workflow = prepare_workflow_for_submission(spec.workflow, spec=spec)
+    producer = checkpoint_producer(workflow)
+    if spec.output_uri is None or producer.directory != spec.output_uri:
+        raise ValueError("Checkpoint directory differs from the bound Train output")
+    identity = f"graph:{context.graph_run_id}:{upstream.task_run.task_run_id}"
+    return spec, producer, identity
 
 
 def bind_workflow_inputs(
@@ -549,6 +640,8 @@ def prepare_workflow_for_submission(
             value=spec.output_uri,
         )
     normalize_wandb_builder_nodes(effective)
+    if spec.checkpoint_evaluation:
+        retain_checkpoints_for_evaluation(effective)
     return effective
 
 

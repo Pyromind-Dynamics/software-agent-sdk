@@ -17,6 +17,7 @@ from pyromind_sdk.client.models import (
 from pyromind_agent_server.echomind_runtime_slots import (
     EchoMindTracerProvider,
     RuntimeHealth,
+    RuntimeResourcePending,
     RuntimeSlot,
     RuntimeSlotEnsureError,
     RuntimeSlotEnsureRequest,
@@ -165,10 +166,11 @@ async def test_runtime_slot_setup_resumes_inference_before_creating_tracer(tmp_p
             poll_seconds=0.01,
         )
 
-    with pytest.raises(RuntimeSlotEnsureError, match="still starting"):
+    with pytest.raises(RuntimeResourcePending, match="still starting"):
         await setup()
     partial = service.store.load(project_id)
     assert partial.status == "degraded"
+    assert partial.resource_failure is None and partial.resource_repair is None
     assert partial.serving_inference is not None
     assert partial.serving_inference.resource_id == "inference-created"
     assert len(provider.inference_requests) == 1
@@ -195,6 +197,47 @@ async def test_runtime_slot_setup_resumes_inference_before_creating_tracer(tmp_p
     with pytest.raises(RuntimeSlotEnsureError, match="different Inference"):
         await setup(different)
     assert service.store.load(project_id) == ready
+    assert len(provider.inference_requests) == provider.created == 1
+
+
+@pytest.mark.parametrize("status", ["pending", "failed"])
+async def test_tracer_startup_wait_keeps_the_known_resource_for_continuation(
+    tmp_path, monkeypatch, status
+):
+    project_id, release_id = str(uuid4()), str(uuid4())
+    provider = _FakeTracerProvider()
+    observed = Mock(return_value=status)
+    monkeypatch.setattr(provider, "status", observed)
+    service = RuntimeSlotService(projects_root=tmp_path, provider=provider)
+    request = _setup_request()
+    with pytest.raises(RuntimeSlotEnsureError) as error:
+        await service.setup(
+            project_id=project_id,
+            release_id=release_id,
+            request=request,
+            timeout_seconds=0,
+            poll_seconds=0.01,
+        )
+    slot = service.store.load(project_id)
+    assert slot.tracer is not None and slot.tracer.resource_id == "tracer-created"
+    assert len(provider.inference_requests) == provider.created == 1
+    if status == "failed":
+        assert not isinstance(error.value, RuntimeResourcePending)
+        assert slot.status == "failed"
+        return
+    assert isinstance(error.value, RuntimeResourcePending)
+    assert slot.status == "degraded"
+    assert slot.resource_failure is None and slot.resource_repair is None
+    observed.return_value = "running"
+    ready = await service.setup(
+        project_id=project_id,
+        release_id=release_id,
+        request=request,
+        timeout_seconds=0,
+        poll_seconds=0.01,
+    )
+    assert ready.status == "ready"
+    assert ready.tracer is not None and ready.tracer.resource_id == "tracer-created"
     assert len(provider.inference_requests) == provider.created == 1
 
 

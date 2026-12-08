@@ -73,6 +73,9 @@ from pyromind_runtime.domain.echomind_deployments import (
     DeploymentTarget,
 )
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
+from pyromind_runtime.infrastructure.file_product_store import (
+    ProductStoreCorruptionError,
+)
 
 
 def test_tracer_batch_requires_ready_runtime_slot(tmp_path):
@@ -191,6 +194,46 @@ def test_train_runtime_waits_recovers_and_resumes_graph(tmp_path):
     assert all(stage.status == "succeeded" for stage in stages)
     train_stage = next(stage for stage in stages if stage.node_id == "train")
     assert [task.status for task in train_stage.task_runs] == ["succeeded"]
+
+
+def test_recovery_skips_corrupt_project_and_polls_next_run(
+    tmp_path, monkeypatch, caplog
+):
+    projects_root = tmp_path / "projects"
+    project, snapshot = _published_project(
+        projects_root, train_runtime=True, development=True
+    )
+    backend = _SchedulerTrainBackend()
+    scheduler = RuntimeGraphScheduler(
+        projects_root=projects_root,
+        executors={
+            "train_runtime": TrainRuntimeExecutor(
+                projects_root=str(projects_root), backend=backend
+            )
+        },
+    )
+    started = scheduler.start(
+        project=project,
+        published=snapshot,
+        request_id="recover-after-corrupt-project",
+        inputs=_run_inputs("batch-1"),
+        execution_mode="debug",
+    )
+    corrupt = projects_root / "00000000-0000-0000-0000-000000000000"
+    corrupt.mkdir()
+    load_project = scheduler.project_store.load
+
+    def load(project_id, *, owner_user_id):
+        if project_id == corrupt.name:
+            raise ProductStoreCorruptionError("product meta.json is invalid")
+        return load_project(project_id, owner_user_id=owner_user_id)
+
+    monkeypatch.setattr(scheduler.project_store, "load", load)
+    [recovered] = scheduler.recover_all()
+    assert recovered.run_id == started.run_id
+    assert recovered.status == "waiting_external"
+    assert backend.submit_count == 1
+    assert f"project={corrupt.name} error=ProductStoreCorruptionError" in caplog.text
 
 
 def test_debug_run_recovers_original_project_without_publishing(tmp_path):

@@ -9,9 +9,9 @@ from pyromind_common.platform.evaluation_jobs import (
     checkpoint_evaluation_storage_root,
 )
 from pyromind_runtime.application.model_evaluation_plan import (
-    checkpoint_comparison_task,
     checkpoint_eval_stage_id,
     checkpoint_eval_tasks,
+    checkpoint_evaluation_task,
 )
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
 from pyromind_runtime.domain.preparation import ProjectView
@@ -49,8 +49,12 @@ def native_consolidation_evaluations(
         )
         if stage is None:
             continue
-        task = checkpoint_comparison_task(
-            approved, bindings, stage, watch["training_node"]
+        task = checkpoint_evaluation_task(
+            approved,
+            bindings,
+            stage,
+            watch["training_node"],
+            node_id=watch["config"]["node_id"],
         )
         if task is None:
             continue
@@ -126,6 +130,7 @@ def native_consolidation_evaluations(
 def native_evaluation_runtime(evidence: FrozenNativeEvaluation) -> dict:
     return {
         "provider": "pyromind.platform.evaluation",
+        "checkpoint_mode": "all_saved",
         "native_evaluation": evidence.model_dump(mode="json"),
     }
 

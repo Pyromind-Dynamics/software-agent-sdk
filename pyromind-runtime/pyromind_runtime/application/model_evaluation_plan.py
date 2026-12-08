@@ -158,6 +158,29 @@ def checkpoint_comparison_task(
     return candidates[0] if len(candidates) == 1 else None
 
 
+def checkpoint_evaluation_task(
+    project: ProjectView,
+    bindings: dict[str, str],
+    stage_id: str,
+    training_task: str,
+    *,
+    node_id: str | None = None,
+) -> ExperimentTask | None:
+    comparison = checkpoint_comparison_task(project, bindings, stage_id, training_task)
+    if comparison is not None:
+        return comparison
+    candidates = [
+        task
+        for task in project.plan.tasks
+        if task.stage_id == stage_id and bindings.get(task.id) == training_task
+    ]
+    if node_id is not None:
+        selected = next((task for task in candidates if task.id == node_id), None)
+        if selected is not None:
+            return selected
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def inference_paths(pipeline: PipelineRun | None) -> tuple[str, str] | None:
     if pipeline is None:
         return None

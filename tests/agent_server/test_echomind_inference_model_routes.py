@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi import BackgroundTasks, HTTPException, Request
 from filelock import AsyncFileLock
+from pyromind_sdk.client.base import PyroMindAPIError
 
 from pyromind_agent_server.api import echomind_projects as project_api
 from pyromind_agent_server.config import Config
@@ -14,6 +15,7 @@ from pyromind_agent_server.echomind_resource_proposals import (
     read_runtime_resource_proposal,
 )
 from pyromind_agent_server.echomind_runtime_slots import (
+    RuntimeResourcePending,
     RuntimeSlot,
     RuntimeSlotEnsureError,
     RuntimeSlotStore,
@@ -21,6 +23,10 @@ from pyromind_agent_server.echomind_runtime_slots import (
 from pyromind_agent_server.echomind_storage import project_directory
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_resources import RuntimeResourceProposalArguments
+from pyromind_runtime.ports.storage import (
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+)
 
 from .test_echomind_resource_proposals import (
     resource_proposal_setup as resource_proposal_setup,
@@ -57,6 +63,46 @@ def model_deployment_setup(resource_proposal_setup, monkeypatch):
     monkeypatch.setattr(project_api, "_runtime_setup_release", lambda *_: release)
     context = RequestContext(user_id="42", x_cluster=project.project.cluster)
     return project, release, proposal.setup, service, preparer, context, slot
+
+
+@pytest.fixture
+def resource_apply(model_deployment_setup, monkeypatch):
+    project, release, setup, service, _, context, _ = model_deployment_setup
+    monkeypatch.setattr(
+        project_api,
+        "_load_project",
+        lambda *_, **__: (
+            context,
+            project,
+            Mock(root=service.store.projects_root),
+        ),
+    )
+    monkeypatch.setattr(
+        project_api, "_runtime_slot_service", AsyncMock(return_value=service)
+    )
+    monkeypatch.setattr(
+        project_api, "_check_inference_model", AsyncMock(return_value=False)
+    )
+    runtime = Mock(request_echomind_resource_repair=AsyncMock())
+    monkeypatch.setattr(project_api, "get_product_runtime", lambda _: runtime)
+    proposal = read_runtime_resource_proposal(
+        service.store.projects_root, project.project.project_id, release.release_id
+    )
+    assert proposal is not None
+    request = cast(
+        Request,
+        SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(config=Config()))),
+    )
+    return SimpleNamespace(
+        project=project,
+        release=release,
+        setup=setup,
+        service=service,
+        context=context,
+        runtime=runtime,
+        proposal=proposal,
+        request=request,
+    )
 
 
 @pytest.mark.parametrize(
@@ -345,3 +391,147 @@ async def test_confirming_a_failed_proposal_repairs_it_instead_of_resubmitting(
     preparer.prepare.assert_not_awaited()
     service.setup.assert_not_awaited()
     runtime.request_echomind_resource_repair.assert_awaited_once()
+
+
+@pytest.mark.parametrize("http_status", [400, 502])
+async def test_preflight_failure_reuses_only_temporary_proposals(
+    resource_apply, monkeypatch, http_status
+):
+    case = resource_apply
+    check = AsyncMock(
+        side_effect=HTTPException(http_status, "Storage preflight failed")
+    )
+    monkeypatch.setattr(project_api, "_prepare_tracer_script", check)
+    project_id = case.project.project.project_id
+    body = project_api.ConfirmRuntimeResourceProposal(
+        expected_digest=case.proposal.digest
+    )
+    tasks = BackgroundTasks()
+    with pytest.raises(HTTPException) as error:
+        await project_api.confirm_echomind_runtime_resource_proposal(
+            project_id, body, case.request, tasks
+        )
+    assert error.value.status_code == http_status
+    assert not tasks.tasks
+    failed = case.service.store.load(project_id)
+    failure = failed.resource_failure
+    assert failure is not None and failure.retryable is (http_status == 502)
+    assert failure.proposal_digest == case.proposal.digest
+    if http_status == 502:
+        assert failed.resource_repair is None
+        case.runtime.request_echomind_resource_repair.assert_not_awaited()
+        with pytest.raises(HTTPException) as repair_error:
+            await project_api.repair_echomind_runtime_resources(
+                project_id,
+                project_api.ResourceRepairRequest(
+                    expected_failure_id=failure.failure_id
+                ),
+                case.request,
+            )
+        assert repair_error.value.status_code == 409
+    else:
+        case.runtime.request_echomind_resource_repair.assert_awaited_once()
+    check.side_effect = None
+    check.return_value = case.setup
+    result = await project_api.confirm_echomind_runtime_resource_proposal(
+        project_id, body, case.request, tasks
+    )
+    if http_status == 502:
+        assert result == {"status": "accepted"}
+        assert len(tasks.tasks) == 1
+        assert case.service.store.load(project_id).resource_failure is None
+        case.runtime.request_echomind_resource_repair.assert_not_awaited()
+    else:
+        assert result == {"status": "repairing"}
+        assert not tasks.tasks
+        check.assert_awaited_once()
+        case.runtime.request_echomind_resource_repair.assert_awaited_once()
+
+
+async def test_temporary_background_failure_does_not_notify_main(
+    resource_apply, monkeypatch
+):
+    case = resource_apply
+    monkeypatch.setattr(
+        project_api,
+        "_setup_runtime_slot",
+        AsyncMock(
+            side_effect=(
+                PyroMindAPIError("Temporary platform failure", status_code=502)
+            )
+        ),
+    )
+    await project_api._run_confirmed_resource_proposal(
+        case.service,
+        case.project,
+        case.release,
+        case.setup,
+        Config(),
+        case.context,
+        case.request,
+        case.proposal.digest,
+    )
+    slot = case.service.store.load(case.project.project.project_id)
+    assert slot.resource_failure is not None and slot.resource_failure.retryable
+    assert slot.resource_repair is None
+    case.runtime.request_echomind_resource_repair.assert_not_awaited()
+
+
+@pytest.mark.parametrize("pending", [True, False])
+async def test_background_startup_wait_does_not_request_agent_repairs(
+    resource_apply, monkeypatch, pending
+):
+    case = resource_apply
+    error = (
+        RuntimeResourcePending("Resource is still starting")
+        if pending
+        else (RuntimeSlotEnsureError("Resource entered terminal failed status"))
+    )
+    monkeypatch.setattr(
+        project_api, "_setup_runtime_slot", AsyncMock(side_effect=error)
+    )
+    await project_api._run_confirmed_resource_proposal(
+        case.service,
+        case.project,
+        case.release,
+        case.setup,
+        Config(),
+        case.context,
+        case.request,
+        case.proposal.digest,
+    )
+    slot = case.service.store.load(case.project.project.project_id)
+    if pending:
+        assert slot.status == "degraded"
+        assert slot.resource_failure is None and slot.resource_repair is None
+        case.runtime.request_echomind_resource_repair.assert_not_awaited()
+    else:
+        assert slot.status == "failed"
+        assert slot.resource_failure is not None and not slot.resource_failure.retryable
+        assert (
+            slot.resource_repair is not None
+            and slot.resource_repair.status == "working"
+        )
+        case.runtime.request_echomind_resource_repair.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "http_status"),
+    [
+        (EvaluationStorageMissingError("missing"), 424),
+        (EvaluationStorageUnavailableError("temporarily unavailable"), 502),
+    ],
+)
+async def test_tracer_preflight_distinguishes_missing_and_unavailable_storage(
+    model_deployment_setup, monkeypatch, error, http_status
+):
+    project, _, setup, _, _, context, _ = model_deployment_setup
+    monkeypatch.setattr(project_api, "build_evaluation_storage", lambda _: Mock())
+    monkeypatch.setattr(
+        project_api, "prepare_platform_tracer_setup", Mock(side_effect=error)
+    )
+    with pytest.raises(HTTPException) as failure:
+        await project_api._prepare_tracer_script(
+            setup, project_id=project.project.project_id, context=context
+        )
+    assert failure.value.status_code == http_status

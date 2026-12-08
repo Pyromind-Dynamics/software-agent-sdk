@@ -24,7 +24,12 @@ class ModelEvaluationRecord(ContractModel):
     model_uri: str
     deployment_model_uri: str | None = None
     training_base_uri: str | None = None
-    report_uri: str
+    report_uri: str | None = None
+    checkpoint_step: int | None = Field(default=None, ge=0)
+    checkpoint_status: (
+        Literal["waiting", "running", "completed", "failed", "canceled"] | None
+    ) = None
+    checkpoint_attempt: int | None = Field(default=None, ge=1)
     provider: Literal["pyromind.platform.evaluation"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -49,7 +54,11 @@ class ModelEvaluationRecord(ContractModel):
     @property
     def evaluation_completed(self) -> bool:
         status = "completed" if self.provider else "validated"
-        return self.report_status == "ready" and self.evaluation_status == status
+        return (
+            self.checkpoint_status in {None, "completed"}
+            and self.report_status == "ready"
+            and self.evaluation_status == status
+        )
 
 
 class ModelReportCatalog(ContractModel):

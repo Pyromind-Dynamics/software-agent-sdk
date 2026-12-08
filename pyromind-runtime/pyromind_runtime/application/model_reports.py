@@ -61,6 +61,10 @@ class ProjectModelReports:
         self, project_id: str, candidate_id: str, reader: ModelReportReader
     ) -> ModelEvaluationRecord:
         candidate = self.get(project_id, candidate_id)
+        if candidate.checkpoint_status not in {None, "completed"}:
+            raise ModelReportError("Checkpoint evaluation has not completed")
+        if not candidate.report_uri:
+            raise ModelReportError("Evaluation has no report artifact")
         if candidate.provider == "pyromind.platform.evaluation":
             if not candidate.metrics_uri:
                 raise ModelReportError("Native evaluation is missing its metrics URI")
@@ -149,6 +153,8 @@ def normalize_report(
     report: dict[str, Any],
     manifest: dict[str, Any],
 ) -> ModelEvaluationRecord:
+    if not candidate.report_uri:
+        raise ModelReportError("Evaluation has no report artifact")
     summary = _EvaluationSummary.model_validate(report)
     metrics = summary.metrics
     if manifest.get("run_id") not in (None, candidate.run_id):

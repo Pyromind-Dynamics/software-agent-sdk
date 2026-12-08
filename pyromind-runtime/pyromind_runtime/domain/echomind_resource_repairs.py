@@ -21,6 +21,7 @@ class ResourceSetupFailure(BaseModel):
     ]
     code: str
     message: str
+    retryable: bool = False
     details: JsonObject = Field(default_factory=dict)
 
 

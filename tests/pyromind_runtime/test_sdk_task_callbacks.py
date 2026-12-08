@@ -18,8 +18,13 @@ from pyromind_runtime.application.plan_execution import (
     plan_executions,
 )
 from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.application.project_observations import (
+    observation_report_details,
+    project_observations,
+)
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.experiment_plans import PlanInput
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ExternalTaskState
@@ -790,8 +795,12 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
     ]
 
 
+@pytest.mark.parametrize(
+    ("owner", "verified_predictions"),
+    [("compare", True), ("evaluate", True), ("evaluate", False), ("no_report", True)],
+)
 async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
-    sdk_project_runtime, version_runtime, monkeypatch
+    sdk_project_runtime, version_runtime, monkeypatch, owner, verified_predictions
 ):
     runtime, context, original = sdk_project_runtime
     project = ProjectView.model_validate(
@@ -807,8 +816,12 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
                     {
                         "id": "evaluate",
                         "stage_id": "eval",
+                        "kind": "model_eval",
                         "name": "Evaluate checkpoints",
-                        "outputs": [{"name": "scores", "kind": "report"}],
+                        "outputs": [
+                            {"name": "scores", "kind": "report"},
+                            {"name": "case_predictions", "kind": "evaluation"},
+                        ],
                     },
                     {
                         "id": "compare",
@@ -828,6 +841,48 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
             },
         }
     )
+    consumer = None
+    if owner != "compare":
+        tasks = tuple(task for task in project.plan.tasks if task.id != "compare")
+        if owner == "no_report":
+            tasks = tuple(
+                task.model_copy(
+                    update={
+                        "outputs": tuple(
+                            output for output in task.outputs if output.kind != "report"
+                        )
+                    }
+                )
+                for task in tasks
+            )
+        else:
+            consumer = tasks[0].model_copy(
+                update={
+                    "id": "consume_report",
+                    "stage_id": "consume",
+                    "inputs": (
+                        PlanInput(
+                            name="result", task_id="evaluate", output_name="scores"
+                        ),
+                    ),
+                }
+            )
+            tasks = (*tasks, consumer)
+        project = project.model_copy(
+            update={
+                "plan": project.plan.model_copy(
+                    update={
+                        "tasks": tasks,
+                        "stages": (
+                            *project.plan.stages,
+                            project.plan.stages[-1].model_copy(
+                                update={"id": "consume"}
+                            ),
+                        ),
+                    }
+                )
+            }
+        )
     store = runtime._store(project.conversation_id)
     monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
     monkeypatch.setattr(
@@ -845,10 +900,29 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
     ledger = Mock()
     ledger.watches.return_value = [watch]
     runtime.checkpoint_evaluations = ledger
+    if owner == "evaluate":
+        assert consumer is not None
+        assert runtime._submission_prerequisites(
+            store, store.load_snapshot(), project, consumer
+        ) == ["evaluate"]
     version_ids = []
     for attempt, step in [(1, 9), (2, 18), (2, 18)]:
         path = f"/evaluations/comparison-{attempt}.json"
-        body = {"attempt_ids": [f"eval-{attempt}"], "selected_step": step}
+        predictions = f"/workspace/evaluations/run-{attempt}/predictions.jsonl"
+        body = {
+            "attempt_ids": [f"eval-{attempt}"],
+            "selected_step": step,
+            "reports": [
+                {
+                    "step": step,
+                    "status": "completed",
+                    "predictions_path": predictions,
+                    "verified_sample_ids_sha256": "a" * 64
+                    if verified_predictions
+                    else None,
+                }
+            ],
+        }
         source = runtime.versions.snapshots.path(path, context)
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text(json.dumps(body))
@@ -856,10 +930,40 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
 
         await runtime._register_checkpoint_comparisons(store, context)
 
-        comparison = runtime._plan_attempt(store.load_snapshot(), project, "compare")
+        snapshot = store.load_snapshot()
+        if owner == "no_report":
+            assert runtime._plan_attempt(snapshot, project, "evaluate") is None
+            continue
+        comparison = runtime._plan_attempt(snapshot, project, owner)
         assert comparison is not None and comparison.report_state == "ready"
-        assert comparison.delivery_outputs["comparison"] == f"/workspace{path}"
+        report_name = "comparison" if owner == "compare" else "scores"
+        assert comparison.delivery_outputs[report_name] == f"/workspace{path}"
         version_ids.append(comparison.registered_report_ids[0])
+        if owner == "evaluate":
+            assert consumer is not None
+            assert comparison.platform_task_id is None
+            assert comparison.report_evidence_key
+            assert comparison.delivery_outputs.get("case_predictions") == (
+                predictions if verified_predictions else None
+            )
+            assert (
+                runtime._submission_prerequisites(store, snapshot, project, consumer)
+                == []
+            )
+            snapshot = snapshot.model_copy(update={"project": project})
+            node = next(
+                node
+                for node in project_observations(snapshot, project.project_id).nodes
+                if node.id == "eval"
+            )
+            assert node.business_status == "succeeded" and node.execution_complete
+            details = observation_report_details(
+                snapshot, project.project_id, "eval", None, runtime.versions, context
+            )
+            assert details.report_version_ids == comparison.registered_report_ids
+    if owner == "no_report":
+        assert not version_ids
+        return
     assert version_ids[0] != version_ids[1] == version_ids[2]
 
 

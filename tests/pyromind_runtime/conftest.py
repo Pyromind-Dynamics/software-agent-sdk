@@ -361,3 +361,28 @@ def completion_review_response():
         )
 
     return respond
+
+
+@pytest.fixture
+def checkpoint_merge_node_schema():
+    return {
+        "ModelMergeLoraNode": {
+            "input": {
+                "required": {
+                    **{
+                        name: ["STRING"]
+                        for name in (
+                            "lora_path",
+                            "model_path",
+                            "output_path",
+                            "gpu_product",
+                            "model_type",
+                        )
+                    },
+                    "gpu_count": ["INT", {"min": 1}],
+                }
+            },
+            "output": ["STRING"],
+            "output_name": ["merged_model_path"],
+        }
+    }

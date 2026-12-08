@@ -103,8 +103,8 @@ class StagePollResult(BaseModel):
 
     @model_validator(mode="after")
     def validate_poll(self) -> StagePollResult:
-        if self.status != "completed" and self.artifacts:
-            raise ValueError("only a completed poll may include artifacts")
+        if self.status == "running" and self.artifacts:
+            raise ValueError("a running poll must not include artifacts")
         return self
 
 
@@ -113,6 +113,16 @@ class StageCancellationResult(BaseModel):
 
     status: CancellationStatus
     message: str = Field(min_length=1, max_length=4000)
+    artifacts: list[RuntimeArtifact] = Field(default_factory=list)
+
+
+class RuntimeUpstreamTask(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    node: ProjectNode
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    stage_run_id: str
+    task_run: TaskRun
 
 
 class RuntimeStageContext(BaseModel):
@@ -124,6 +134,7 @@ class RuntimeStageContext(BaseModel):
     stage_run_id: str
     node: ProjectNode
     inputs: dict[str, Any] = Field(default_factory=dict)
+    upstream_tasks: dict[str, RuntimeUpstreamTask] = Field(default_factory=dict)
 
 
 class RuntimeNodeExecutor(Protocol):

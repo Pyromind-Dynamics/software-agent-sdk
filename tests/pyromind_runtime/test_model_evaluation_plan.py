@@ -5,6 +5,7 @@ import pytest
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_stage_id,
+    checkpoint_evaluation_task,
     has_checkpoint_eval_stage,
     model_evaluation_tasks,
     submission_paths,
@@ -16,6 +17,7 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
@@ -89,6 +91,11 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
         is None
     )
     candidate = project.plan.tasks[1]
+    bindings = {candidate.id: "train"}
+    assert candidate.report_output is None
+    assert checkpoint_evaluation_task(project, bindings, "eval", "train") == candidate
+    assert checkpoint_evaluation_task(project, bindings, "eval", "other") is None
+    assert checkpoint_evaluation_task(project, bindings, "other", "train") is None
     second = candidate.model_copy(update={"id": "compare_second_checkpoint"})
     two_candidates = project.model_copy(
         update={
@@ -96,6 +103,45 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
                 update={"tasks": (*project.plan.tasks, second)}
             )
         }
+    )
+    bindings[second.id] = "train"
+    assert checkpoint_evaluation_task(two_candidates, bindings, "eval", "train") is None
+    assert (
+        checkpoint_evaluation_task(
+            two_candidates, bindings, "eval", "train", node_id=second.id
+        )
+        == second
+    )
+    comparison = project.plan.tasks[2].model_copy(
+        update={
+            "inputs": (
+                PlanInput(name="scores", task_id=candidate.id, output_name="scores"),
+            ),
+            "outputs": (PlanOutput(name="report", kind="report"),),
+        }
+    )
+    owners = {
+        comparison.id: comparison,
+        candidate.id: candidate.model_copy(
+            update={"outputs": (PlanOutput(name="scores", kind="report"),)}
+        ),
+    }
+    with_comparison = two_candidates.model_copy(
+        update={
+            "plan": two_candidates.plan.model_copy(
+                update={
+                    "tasks": tuple(
+                        owners.get(task.id, task) for task in two_candidates.plan.tasks
+                    )
+                }
+            )
+        }
+    )
+    assert (
+        checkpoint_evaluation_task(
+            with_comparison, bindings, "eval", "train", node_id=second.id
+        )
+        == comparison
     )
     assert has_checkpoint_eval_stage(
         two_candidates, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "eval"

@@ -1,5 +1,7 @@
 from datetime import UTC, datetime
-from uuid import uuid4
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -22,6 +24,11 @@ from pyromind_agent_server.echomind_run_lineage import get_lineage_run
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import project_directory, write_model
+from pyromind_agent_server.project_flywheel import ProjectFlywheelServices
+from pyromind_runtime.application.model_reports import (
+    ModelReportError,
+    ProjectModelReports,
+)
 from pyromind_runtime.domain.batch_schedule import BatchReceipt, BatchScheduleState
 from pyromind_runtime.infrastructure.file_batch_schedule_store import (
     FileBatchScheduleStore,
@@ -397,3 +404,162 @@ def test_catalog_resolves_the_evaluated_train_output(archived_candidate, selecti
     assert cached.deployment_model_uri == (
         trained_model if selection == "merged_model" else None
     )
+
+
+@pytest.fixture
+def checkpoint_candidates(tmp_path):
+    root, project_id, run_id, _ = _archived_candidate(tmp_path, native=True)
+    store = GraphModelReportStore(root)
+    run = store.runs.load(project_id=project_id, run_id=run_id)
+    store.runs.save(
+        run.model_copy(
+            update={"status": "paused", "finished_at": None, "outcome": None}
+        )
+    )
+    (stage,) = store.stages.list_for_graph_run(
+        project_id=project_id, graph_run_id=run_id
+    )
+    reports = [
+        {
+            "step": step,
+            "status": "completed" if step == 55 else "failed",
+            "checkpoint_uri": f"/workspace/train/checkpoint-{step}",
+            "model_uri": f"/workspace/train/merged-{step}" if step == 55 else None,
+            "report_uri": f"/workspace/eval/{step}/report.html" if step == 55 else None,
+            "metrics_uri": f"/workspace/eval/{step}/metrics.json"
+            if step == 55
+            else None,
+            "platform_receipt": {},
+            "error": None if step == 55 else "Evaluation failed",
+            "attempt": 1,
+        }
+        for step in (55, 95)
+    ]
+
+    def save(rows, status="failed"):
+        artifact, _ = store.stages.write_artifact(
+            stage,
+            StageArtifactPayload(
+                kind="evaluation.report", content={"checkpoint_reports": rows}
+            ),
+        )
+        store.stages.save(
+            stage.model_copy(
+                update={
+                    "status": status,
+                    "error": "A checkpoint failed" if status == "failed" else None,
+                    "artifacts": [artifact],
+                    "output_refs": [
+                        ArtifactRef(
+                            artifact_type="evaluation.report",
+                            uri=artifact.uri,
+                            metadata={"artifact_id": artifact.artifact_id},
+                        )
+                    ],
+                }
+            )
+        )
+
+    save(reports)
+    return SimpleNamespace(
+        root=root,
+        project_id=project_id,
+        run_id=run_id,
+        store=store,
+        reports=reports,
+        save=save,
+    )
+
+
+@pytest.mark.parametrize("stage_status", ["failed", "canceled"])
+def test_partial_checkpoint_catalog_preserves_successful_siblings(
+    checkpoint_candidates, stage_status
+):
+    case = checkpoint_candidates
+    case.save(case.reports, stage_status)
+    records = case.store.list_candidates(case.project_id)
+    assert [item.checkpoint_step for item in records] == [55, 95]
+    assert len({item.candidate_id for item in records}) == 2
+    assert all(str(UUID(item.candidate_id)) == item.candidate_id for item in records)
+    assert all(item.candidate_id != case.run_id for item in records)
+    assert GraphModelReportStore(case.root).list_candidates(case.project_id) == records
+    completed, failed = records
+    assert completed.deployment_model_uri == "/workspace/train/merged-55"
+    assert failed.checkpoint_status == "failed" and failed.deployment_model_uri is None
+    assert failed.report_uri is None
+    assert failed.issues == ("Evaluation failed",)
+    reader = Mock()
+    reader.read.return_value = b'{"accuracy":0.75}'
+    service = ProjectModelReports(case.store)
+    refreshed = service.refresh(case.project_id, completed.candidate_id, reader)
+    assert refreshed.evaluation_completed
+    reader.reset_mock()
+    with pytest.raises(ModelReportError, match="has not completed"):
+        service.refresh(case.project_id, failed.candidate_id, reader)
+    reader.read.assert_not_called()
+    api = ProjectFlywheelServices(
+        projects_root=case.root,
+        conversations_dir=case.root / "conversations",
+        credential_store=None,
+        cipher=None,
+    )
+    assert api._candidate(case.project_id, completed.candidate_id).model_uri == (
+        "/workspace/train/merged-55"
+    )
+    with pytest.raises(ValueError, match="Deployment requires"):
+        api._candidate(case.project_id, failed.candidate_id)
+    with pytest.raises(LookupError):
+        api._candidate(case.project_id, case.run_id)
+
+
+def test_checkpoint_retry_keeps_candidate_ids_and_successful_cached_metrics(
+    checkpoint_candidates,
+):
+    case = checkpoint_candidates
+    completed, failed = case.store.list_candidates(case.project_id)
+    case.store.save_report(
+        completed.model_copy(
+            update={
+                "report_status": "ready",
+                "evaluation_status": "completed",
+                "metrics": {"accuracy": 0.75},
+            }
+        )
+    )
+    (prior_stage,) = case.store.stages.list_for_graph_run(
+        project_id=case.project_id, graph_run_id=case.run_id
+    )
+    case.store.stages.save(
+        prior_stage.model_copy(
+            update={
+                "run_id": str(uuid4()),
+                "attempt": 2,
+                "status": "waiting_external",
+                "finished_at": None,
+                "error": None,
+                "artifacts": [],
+                "output_refs": [],
+            }
+        )
+    )
+    retained = case.store.list_candidates(case.project_id)
+    assert retained[0].candidate_id == completed.candidate_id
+    assert retained[0].evaluation_completed
+    retried = {
+        **case.reports[1],
+        "attempt": 2,
+        "status": "completed",
+        "model_uri": "/workspace/train/merged-95",
+        "report_uri": "/workspace/eval/95/retry/report.html",
+        "metrics_uri": "/workspace/eval/95/retry/metrics.json",
+        "error": None,
+    }
+    case.save([case.reports[0], retried], "succeeded")
+    records = GraphModelReportStore(case.root).list_candidates(case.project_id)
+    assert [item.candidate_id for item in records] == [
+        completed.candidate_id,
+        failed.candidate_id,
+    ]
+    assert records[0].metrics == {"accuracy": 0.75}
+    assert records[0].evaluation_completed
+    assert records[1].checkpoint_attempt == 2 and records[1].report_status == "pending"

@@ -10,7 +10,6 @@ from requests.exceptions import SSLError
 
 from harness_adapter import checkpoint_merge
 from harness_adapter.pi_adapter.report_browser import copy_report_assets
-from harness_adapter.workflow_validation import WorkflowResourceValidationObservation
 from pyromind_common.platform.checkpoint_graph import (
     CheckpointProducer,
     checkpoint_producer,
@@ -36,6 +35,7 @@ from pyromind_common.platform.evaluation_jobs import (
     validate_evaluation_sample_data,
 )
 from pyromind_runtime.application.checkpoint_ready import (
+    CheckpointMergeFailed,
     prepare_full_checkpoint_for_inference,
     record_missing_checkpoints,
     refresh_watch,
@@ -1702,24 +1702,14 @@ def test_checkpoint_comparison_uses_baseline_only_for_matching_samples(
     ],
 )
 def test_lora_merge_reuses_task_and_checks_deployable_output(
-    tmp_path, monkeypatch, declared_type, base_type, loader
+    tmp_path, checkpoint_merge_node_schema, declared_type, base_type, loader
 ):
     client, storage = Mock(), Storage()
     if base_type is not None:
         storage.write(
             "/base/config.json", json.dumps({"model_type": base_type}).encode()
         )
-    validator = Mock(
-        return_value=WorkflowResourceValidationObservation(
-            valid=True,
-            validated_workflow={"nodes": [], "edges": []},
-        )
-    )
-    monkeypatch.setattr(
-        checkpoint_merge,
-        "ResourceValidatedWorkflowDslExecutor",
-        Mock(return_value=validator),
-    )
+    client.studio.get_node_info.return_value = checkpoint_merge_node_schema
     client.studio.create.return_value = SimpleNamespace(task_id="1678")
     client.studio.get_task.return_value = SimpleNamespace(status="Running")
     context = RequestContext(
@@ -1744,13 +1734,14 @@ def test_lora_merge_reuses_task_and_checks_deployable_output(
         )
 
     assert prepare() is None
-    action = validator.call_args.args[0]
-    assert "model_path='/workspace/base'" in action.dsl
-    assert "lora_path='/workspace/train/checkpoint-36'" in action.dsl
-    assert f"model_type={loader!r}" in action.dsl
-    assert "checkpoint-18" not in action.dsl
+    client.studio.get_node_info.assert_called_once_with(names="ModelMergeLoraNode")
+    workflow = client.studio.create.call_args.args[0].workflow
+    config = workflow["nodes"][0]["data"]["config"]
+    assert config["model_path"] == "/workspace/base"
+    assert config["lora_path"] == "/workspace/train/checkpoint-36"
+    assert config["model_type"] == loader
     assert prepare() is None
-    model = action.dsl.split("output_path='", 1)[1].split("'", 1)[0]
+    model = config["output_path"]
     client.studio.get_task.return_value = SimpleNamespace(status="Succeeded")
     client.studio.get_node_output.return_value = {
         "exit_code": "0",
@@ -1761,3 +1752,74 @@ def test_lora_merge_reuses_task_and_checks_deployable_output(
     storage.write(model.removeprefix("/workspace") + "/model.safetensors", b"weights")
     assert prepare() == prepare() == model
     client.studio.create.assert_called_once()
+
+
+def test_lora_merge_retry_creates_a_separate_task_after_confirmed_failure(
+    tmp_path, checkpoint_merge_node_schema
+):
+    client = Mock()
+    client.studio.create.side_effect = [
+        SimpleNamespace(task_id="first-merge"),
+        SimpleNamespace(task_id="second-merge"),
+    ]
+    client.studio.get_node_info.return_value = checkpoint_merge_node_schema
+    context = RequestContext(user_id="owner", x_cluster="cn-east-1#pre2")
+    producer = CheckpointProducer("/workspace/train", "lora", "/workspace/base", "auto")
+
+    def prepare(attempt):
+        return checkpoint_merge.prepare_checkpoint_adapter(
+            client,
+            context,
+            Storage(),
+            tmp_path,
+            producer,
+            training_task="training-1",
+            checkpoint="/workspace/train/checkpoint-10",
+            gpu_product="test-gpu",
+            attempt=attempt,
+        )
+
+    assert prepare(1) is None
+    first_name = client.studio.create.call_args.args[0].name
+    first_workflow = client.studio.create.call_args.args[0].workflow
+    client.studio.get_task.return_value = SimpleNamespace(status="Failed")
+    with pytest.raises(CheckpointMergeFailed):
+        prepare(1)
+    assert prepare(2) is None
+    second_name = client.studio.create.call_args.args[0].name
+    second_workflow = client.studio.create.call_args.args[0].workflow
+    assert first_name != second_name
+    assert first_workflow != second_workflow
+    client.studio.get_task.return_value = SimpleNamespace(status="Running")
+    assert prepare(2) is None
+    assert client.studio.get_task.call_args.args == ("second-merge",)
+    assert client.studio.create.call_count == 2
+    with pytest.raises(CheckpointMergeFailed):
+        prepare(1)
+    assert client.studio.create.call_count == 2
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_lora_merge_requires_authoritative_schema_before_submission(
+    tmp_path, checkpoint_merge_node_schema, unavailable
+):
+    client = Mock()
+    if unavailable:
+        client.studio.get_node_info.return_value = {}
+    else:
+        checkpoint_merge_node_schema["ModelMergeLoraNode"]["input"]["required"][
+            "required_new_parameter"
+        ] = ["STRING"]
+        client.studio.get_node_info.return_value = checkpoint_merge_node_schema
+    with pytest.raises(CheckpointMergeFailed, match="schema"):
+        checkpoint_merge.prepare_checkpoint_adapter(
+            client,
+            RequestContext(user_id="owner", x_cluster="cn-east-1#pre2"),
+            Storage(),
+            tmp_path,
+            CheckpointProducer("/workspace/train", "lora", "/workspace/base", "auto"),
+            training_task="training-1",
+            checkpoint="/workspace/train/checkpoint-10",
+            gpu_product="test-gpu",
+        )
+    client.studio.create.assert_not_called()

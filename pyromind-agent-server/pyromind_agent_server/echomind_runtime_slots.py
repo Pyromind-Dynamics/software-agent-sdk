@@ -413,7 +413,11 @@ class RuntimeSlotEnsureError(RuntimeError):
     pass
 
 
-class _ServingInferencePending(RuntimeSlotEnsureError):
+class RuntimeResourcePending(RuntimeSlotEnsureError):
+    pass
+
+
+class _ServingInferencePending(RuntimeResourcePending):
     pass
 
 
@@ -1114,7 +1118,9 @@ class RuntimeSlotService:
             self.store.save(
                 initializing.model_copy(
                     update={
-                        "status": "failed",
+                        "status": "degraded"
+                        if isinstance(exc, RuntimeResourcePending)
+                        else "failed",
                         "error": (
                             str(exc)
                             if isinstance(exc, RuntimeSlotEnsureError)
@@ -1210,8 +1216,9 @@ class RuntimeSlotService:
                     f"EchoMind Tracer entered terminal status: {status}"
                 )
             if asyncio.get_running_loop().time() >= deadline:
-                raise RuntimeSlotEnsureError(
-                    f"Timed out waiting for EchoMind Tracer: {resource_id}"
+                raise RuntimeResourcePending(
+                    f"EchoMind Tracer {resource_id} is still starting. "
+                    "Continue setup to check the same job."
                 )
             await asyncio.sleep(poll_seconds)
 

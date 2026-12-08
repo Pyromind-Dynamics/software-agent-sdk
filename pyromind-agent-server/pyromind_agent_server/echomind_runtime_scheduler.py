@@ -60,6 +60,7 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeNodeExecutor,
     RuntimeStageContext,
     RuntimeSubmissionNotAttemptedError,
+    RuntimeUpstreamTask,
     StageSubmissionResult,
     utc_now,
 )
@@ -72,6 +73,7 @@ from pyromind_agent_server.echomind_storage import (
 )
 from pyromind_runtime.domain.echomind_deployments import TERMINAL_DEPLOYMENT_STATUSES
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
+from pyromind_runtime.infrastructure.file_product_store import ProductStoreError
 
 
 logger = logging.getLogger(__name__)
@@ -714,6 +716,17 @@ class RuntimeGraphScheduler:
                 failed_stages,
                 key=lambda stage: (stage.attempt, stage.created_at),
             )
+            cleanup_error = self._cancel_checkpoint_dependents(
+                published, run, failed_stage
+            )
+            if cleanup_error:
+                return self._pause_run(
+                    run=run,
+                    stage=failed_stage,
+                    category="external",
+                    message=(failed_stage.error or failed_stage.message)
+                    + f"; {cleanup_error}",
+                )
             node = _published_node(published, failed_stage.node_id)
             next_inputs = dict(run.inputs if inputs is None else inputs)
             resumable_task = _credential_blocked_task(failed_stage)
@@ -725,7 +738,8 @@ class RuntimeGraphScheduler:
                     )
                 _validate_retry_inputs(published, stages, run.inputs, next_inputs)
             try:
-                _, input_refs = resolve_stage_inputs(
+                _, input_refs = self._resolve_stage_inputs(
+                    published=published,
                     node=node,
                     run_inputs=next_inputs,
                     stages=stages,
@@ -834,7 +848,7 @@ class RuntimeGraphScheduler:
                 task = _latest_active_task(stage) or _credential_blocked_task(stage)
                 if task is not None:
                     try:
-                        self._cancel_task(published, run, stage, task)
+                        stage = self._cancel_task(published, run, stage, task)
                     except Exception as exc:
                         return self._pause_run(
                             run=run,
@@ -883,14 +897,24 @@ class RuntimeGraphScheduler:
         run: GraphRun,
         stage: StageRun,
         task: TaskRun,
-    ) -> None:
+    ) -> StageRun:
         if task.status == "submitting" and task.provider_run_id is None:
-            return
+            return stage
         context = self._resolved_stage_context(published, run, stage)
         executor = self.executor_registry.get(stage.executor)
         result = executor.cancel(context, task)
+        if result.artifacts:
+            stage = self.stage_run_store.save(
+                self._stage_artifacts(
+                    stage=stage,
+                    node=context.node,
+                    artifacts=result.artifacts,
+                    require_outputs=False,
+                )
+            )
         if result.status != "canceled":
             raise RuntimeSchedulerError(result.message)
+        return stage
 
     def recover(self, *, project: ProjectInfo, run_id: str) -> GraphRun:
         run = self.graph_run_store.load(
@@ -923,6 +947,13 @@ class RuntimeGraphScheduler:
                         project=project,
                         run_id=run.run_id,
                     )
+                )
+            except ProductStoreError as exc:
+                logger.warning(
+                    "EchoMind Project recovery skipped unreadable data: "
+                    "project=%s error=%s",
+                    project_dir.name,
+                    type(exc).__name__,
                 )
             except (OSError, ValueError, FileNotFoundError, RuntimeSchedulerError):
                 continue
@@ -1036,33 +1067,77 @@ class RuntimeGraphScheduler:
                 run.model_copy(update={"status": "running", "started_at": utc_now()})
             )
 
+        polled_stages: set[str] = set()
         while True:
             stages = self.stage_run_store.list_for_graph_run(
                 project_id=run.project_id,
                 graph_run_id=run.run_id,
             )
-            waiting = next(
-                (stage for stage in stages if stage.status == "waiting_external"),
+            failed_train = next(
+                (
+                    stage
+                    for node in published.nodes
+                    if node.type == "train"
+                    and (stage := _latest_stage_for_node(stages, node.id)) is not None
+                    and stage.status == "failed"
+                ),
                 None,
             )
-            if waiting is not None:
+            if failed_train is not None:
+                cleanup_error = self._cancel_checkpoint_dependents(
+                    published, run, failed_train
+                )
+                return self._pause_run(
+                    run=run,
+                    stage=failed_train,
+                    category="external",
+                    message=(failed_train.error or failed_train.message)
+                    + (f"; {cleanup_error}" if cleanup_error else ""),
+                )
+            waiting = [
+                stage
+                for stage in stages
+                if stage.status == "waiting_external"
+                and stage.run_id not in polled_stages
+            ]
+            for stage in waiting:
+                polled_stages.add(stage.run_id)
                 polled = self._poll_waiting_stage(
                     published=published,
                     run=run,
-                    stage=waiting,
+                    stage=stage,
                 )
                 if polled is not None:
-                    return polled
+                    run = polled
+                    if run.status == "paused":
+                        return run
+            if waiting:
                 continue
 
             node = self._next_node(published=published, stages=stages)
             if node is None:
-                return self._finalize(project=project, run=run, stages=stages)
+                if active := self._active_stage_ids(run):
+                    return self._save_run(
+                        run.model_copy(
+                            update={
+                                "status": "waiting_external",
+                                "current_stage_ids": active,
+                            }
+                        )
+                    )
+                return self._finalize(
+                    project=project, published=published, run=run, stages=stages
+                )
 
             stage = _latest_stage_for_node(stages, node.id)
+            if stage is not None and _stale_checkpoint_stage(
+                published, node, stage, stages
+            ):
+                stage = None
             if stage is None:
                 try:
-                    inputs, input_refs = resolve_stage_inputs(
+                    inputs, input_refs = self._resolve_stage_inputs(
+                        published=published,
                         node=node,
                         run_inputs=run.inputs,
                         stages=stages,
@@ -1079,12 +1154,17 @@ class RuntimeGraphScheduler:
                     node=node,
                     graph_run_id=run.run_id,
                     mode="published_run",
-                    attempt=1,
+                    attempt=max(
+                        (item.attempt for item in stages if item.node_id == node.id),
+                        default=0,
+                    )
+                    + 1,
                     input_refs=input_refs,
                 )
             else:
                 try:
-                    inputs, _ = resolve_stage_inputs(
+                    inputs, _ = self._resolve_stage_inputs(
+                        published=published,
                         node=node,
                         run_inputs=run.inputs,
                         stages=stages,
@@ -1116,7 +1196,7 @@ class RuntimeGraphScheduler:
                     run.model_copy(
                         update={
                             "status": "waiting_external",
-                            "current_stage_ids": [stage.run_id],
+                            "current_stage_ids": self._active_stage_ids(run),
                         }
                     )
                 )
@@ -1164,7 +1244,10 @@ class RuntimeGraphScheduler:
                     )
                 run = self._save_run(
                     run.model_copy(
-                        update={"status": "running", "current_stage_ids": []}
+                        update={
+                            "status": "running",
+                            "current_stage_ids": self._active_stage_ids(run),
+                        }
                     )
                 )
                 continue
@@ -1197,11 +1280,14 @@ class RuntimeGraphScheduler:
                 run.model_copy(
                     update={
                         "status": "waiting_external",
-                        "current_stage_ids": [stage.run_id],
+                        "current_stage_ids": self._active_stage_ids(run),
                     }
                 )
             )
-            return self._submit_task(run=run, stage=stage, task=task)
+            run = self._submit_task(run=run, stage=stage, task=task)
+            if run.status == "paused":
+                return run
+            polled_stages.add(stage.run_id)
 
     def _poll_waiting_stage(
         self,
@@ -1276,16 +1362,35 @@ class RuntimeGraphScheduler:
             )
             self._save_task(run=run, task=failed)
             stage = self._replace_task(stage, failed)
+            if polled.artifacts:
+                try:
+                    stage = self._stage_artifacts(
+                        stage=stage,
+                        node=_published_node(published, stage.node_id),
+                        artifacts=polled.artifacts,
+                        require_outputs=False,
+                    )
+                except Exception as exc:
+                    return self._pause_run(
+                        run=run,
+                        stage=stage,
+                        category="validation",
+                        message=f"{type(exc).__name__}: {exc}",
+                    )
             failed_stage = self._fail_stage(
                 stage=stage,
                 category=polled.failure_category,
                 message=polled.message,
             )
+            cleanup_error = self._cancel_checkpoint_dependents(
+                published, run, failed_stage
+            )
             return self._pause_run(
                 run=run,
                 stage=failed_stage,
                 category=polled.failure_category,
-                message=failed_stage.error or polled.message,
+                message=(failed_stage.error or polled.message)
+                + (f"; {cleanup_error}" if cleanup_error else ""),
             )
         succeeded = task.model_copy(
             update={
@@ -1422,7 +1527,7 @@ class RuntimeGraphScheduler:
             run.model_copy(
                 update={
                     "status": "waiting_external",
-                    "current_stage_ids": [stage.run_id],
+                    "current_stage_ids": self._active_stage_ids(run),
                 }
             )
         )
@@ -1477,6 +1582,15 @@ class RuntimeGraphScheduler:
             task_run=task,
         )
 
+    def _active_stage_ids(self, run: GraphRun) -> list[str]:
+        return [
+            stage.run_id
+            for stage in self.stage_run_store.list_for_graph_run(
+                project_id=run.project_id, graph_run_id=run.run_id
+            )
+            if stage.status in {"pending", "running", "waiting_external"}
+        ]
+
     def _complete_stage(
         self,
         *,
@@ -1484,6 +1598,25 @@ class RuntimeGraphScheduler:
         node: ProjectNode,
         message: str,
         artifacts: list[RuntimeArtifact],
+    ) -> StageRun:
+        stage = self._stage_artifacts(stage=stage, node=node, artifacts=artifacts)
+        return self.stage_run_store.save(
+            stage.model_copy(
+                update={
+                    "status": "succeeded",
+                    "message": message,
+                    "finished_at": utc_now(),
+                }
+            )
+        )
+
+    def _stage_artifacts(
+        self,
+        *,
+        stage: StageRun,
+        node: ProjectNode,
+        artifacts: list[RuntimeArtifact],
+        require_outputs: bool = True,
     ) -> StageRun:
         project_artifacts = []
         output_refs = []
@@ -1495,7 +1628,7 @@ class RuntimeGraphScheduler:
             for port, output in node.outputs.items()
             if output.required and port not in by_port
         ]
-        if missing:
+        if missing and require_outputs:
             raise RuntimeSchedulerError(
                 "Stage did not produce required outputs: " + ", ".join(missing)
             )
@@ -1524,17 +1657,56 @@ class RuntimeGraphScheduler:
                     },
                 )
             )
-        return self.stage_run_store.save(
-            stage.model_copy(
+        return stage.model_copy(
+            update={
+                "artifacts": [*stage.artifacts, *project_artifacts],
+                "output_refs": output_refs,
+            }
+        )
+
+    def _cancel_checkpoint_dependents(
+        self, published: PublishedGraph, run: GraphRun, failed: StageRun
+    ) -> str | None:
+        if failed.node_type != "train":
+            return None
+        stages = self.stage_run_store.list_for_graph_run(
+            project_id=run.project_id, graph_run_id=run.run_id
+        )
+        errors = []
+        for node in published.nodes:
+            source = _checkpoint_training(published, node, stages)
+            if source is None or source[1].run_id != failed.run_id:
+                continue
+            stage = _latest_stage_for_node(stages, node.id)
+            task = _latest_active_task(stage) if stage else None
+            if stage is None or task is None:
+                continue
+            try:
+                stage = self._cancel_task(published, run, stage, task)
+            except Exception as exc:
+                errors.append(
+                    f"{node.id} cancellation unconfirmed: {type(exc).__name__}"
+                )
+                continue
+            canceled = task.model_copy(
                 update={
-                    "status": "succeeded",
-                    "message": message,
-                    "artifacts": [*stage.artifacts, *project_artifacts],
-                    "output_refs": output_refs,
+                    "status": "canceled",
+                    "requires_request_credentials": False,
                     "finished_at": utc_now(),
+                    "error": None,
                 }
             )
-        )
+            self._save_task(run=run, task=canceled)
+            self.stage_run_store.save(
+                self._replace_task(stage, canceled).model_copy(
+                    update={
+                        "status": "canceled",
+                        "message": "Upstream Train failed; evaluation stopped.",
+                        "finished_at": utc_now(),
+                    }
+                )
+            )
+        return "; ".join(errors) or None
 
     def _fail_stage(
         self,
@@ -1577,7 +1749,12 @@ class RuntimeGraphScheduler:
             run.model_copy(
                 update={
                     "status": "paused",
-                    "current_stage_ids": [stage.run_id] if stage else [],
+                    "current_stage_ids": list(
+                        dict.fromkeys(
+                            ([stage.run_id] if stage else [])
+                            + self._active_stage_ids(run)
+                        )
+                    ),
                     "failure": failure,
                     "repair_handoffs": handoffs,
                 }
@@ -1588,6 +1765,7 @@ class RuntimeGraphScheduler:
         self,
         *,
         project: ProjectInfo,
+        published: PublishedGraph,
         run: GraphRun,
         stages: list[StageRun],
     ) -> GraphRun:
@@ -1613,6 +1791,21 @@ class RuntimeGraphScheduler:
                 category="infrastructure",
                 message=f"{type(exc).__name__}: {exc}",
             )
+        if any(
+            isinstance(config := node.config.get("evaluator_runtime"), dict)
+            and config.get("provider") == "pyromind.platform.evaluation"
+            and config.get("checkpoint_mode") == "all_saved"
+            for node in published.nodes
+        ):
+            result = result.model_copy(
+                update={
+                    "promotion_result": {
+                        key: value
+                        for key, value in result.promotion_result.items()
+                        if key != "candidate_id"
+                    }
+                }
+            )
         return self._save_run(
             run.model_copy(
                 update={
@@ -1631,14 +1824,52 @@ class RuntimeGraphScheduler:
         published: PublishedGraph,
         stages: list[StageRun],
     ) -> ProjectNode | None:
-        succeeded = {stage.node_id for stage in stages if stage.status == "succeeded"}
+        succeeded = {
+            node.id
+            for node in published.nodes
+            if (stage := _latest_stage_for_node(stages, node.id)) is not None
+            and stage.status == "succeeded"
+            and not _stale_checkpoint_stage(published, node, stage, stages)
+        }
         for node in ordered_graph_nodes(published):
             if node.id in succeeded:
+                continue
+            stage = _latest_stage_for_node(stages, node.id)
+            if stage is not None and stage.status == "waiting_external":
                 continue
             predecessors = _predecessors(published, node.id)
             if predecessors.issubset(succeeded):
                 return node
+            source = _checkpoint_training(published, node, stages)
+            if (
+                source is not None
+                and source[1].status == "waiting_external"
+                and source[2].status in {"submitted", "running", "unknown"}
+                and (predecessors - {source[0].id}).issubset(succeeded)
+            ):
+                return node
         return None
+
+    def _resolve_stage_inputs(
+        self,
+        *,
+        published: PublishedGraph,
+        node: ProjectNode,
+        run_inputs: dict[str, Any],
+        stages: list[StageRun],
+    ) -> tuple[dict[str, Any], list[str]]:
+        source = _checkpoint_training(published, node, stages)
+        if source is not None and source[1].status != "succeeded":
+            node = node.model_copy(
+                update={
+                    "inputs": {
+                        name: value
+                        for name, value in node.inputs.items()
+                        if name != "candidate_model"
+                    }
+                }
+            )
+        return resolve_stage_inputs(node=node, run_inputs=run_inputs, stages=stages)
 
     def _stage_context(
         self,
@@ -1647,13 +1878,30 @@ class RuntimeGraphScheduler:
         stage: StageRun,
         inputs: dict[str, Any],
     ) -> RuntimeStageContext:
+        node = _published_node(published, stage.node_id)
+        stages = self.stage_run_store.list_for_graph_run(
+            project_id=run.project_id, graph_run_id=run.run_id
+        )
+        upstream = {}
+        if source := _checkpoint_training(published, node, stages):
+            train, training, task = source
+            train_inputs, _ = resolve_stage_inputs(
+                node=train, run_inputs=run.inputs, stages=stages
+            )
+            upstream["candidate_model"] = RuntimeUpstreamTask(
+                node=train,
+                inputs=train_inputs,
+                stage_run_id=training.run_id,
+                task_run=task,
+            )
         return RuntimeStageContext(
             project_id=run.project_id,
             release_id=run.release_id,
             graph_run_id=run.run_id,
             stage_run_id=stage.run_id,
-            node=_published_node(published, stage.node_id),
+            node=node,
             inputs=inputs,
+            upstream_tasks=upstream,
         )
 
     def _resolved_stage_context(
@@ -1667,7 +1915,8 @@ class RuntimeGraphScheduler:
             project_id=run.project_id,
             graph_run_id=run.run_id,
         )
-        inputs, _ = resolve_stage_inputs(
+        inputs, _ = self._resolve_stage_inputs(
+            published=published,
             node=node,
             run_inputs=run.inputs,
             stages=stages,
@@ -1777,6 +2026,54 @@ def _repair_handoff_for_failure(
 
 def _predecessors(published: PublishedGraph, node_id: str) -> set[str]:
     return {edge.source for edge in published.edges if edge.target == node_id}
+
+
+def _checkpoint_training(
+    published: PublishedGraph, node: ProjectNode, stages: list[StageRun]
+) -> tuple[ProjectNode, StageRun, TaskRun] | None:
+    config = node.config.get("evaluator_runtime")
+    candidate = node.inputs.get("candidate_model")
+    if (
+        node.type != "evaluator"
+        or node.executor != "evaluator_runtime"
+        or not isinstance(config, dict)
+        or config.get("provider") != "pyromind.platform.evaluation"
+        or config.get("checkpoint_mode") != "all_saved"
+        or candidate is None
+        or candidate.binding.kind != "node_output"
+    ):
+        return None
+    train = _published_node(published, candidate.binding.node_id or "")
+    training_config = train.config.get("train_runtime")
+    if (
+        train.type != "train"
+        or train.executor != "train_runtime"
+        or not isinstance(training_config, dict)
+        or training_config.get("checkpoint_evaluation") is not True
+    ):
+        return None
+    stage = _latest_stage_for_node(stages, train.id)
+    if stage is None or not stage.task_runs:
+        return None
+    task = stage.task_runs[-1]
+    if not task.provider_run_id:
+        return None
+    return train, stage, task
+
+
+def _stale_checkpoint_stage(
+    published: PublishedGraph,
+    node: ProjectNode,
+    stage: StageRun,
+    stages: list[StageRun],
+) -> bool:
+    source = _checkpoint_training(published, node, stages)
+    return bool(
+        source is not None
+        and source[1].attempt > 1
+        and stage.finished_at is not None
+        and source[1].created_at > stage.finished_at
+    )
 
 
 def resolve_stage_inputs(

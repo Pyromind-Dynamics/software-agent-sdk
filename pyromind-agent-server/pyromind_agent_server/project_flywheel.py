@@ -230,7 +230,7 @@ class ProjectFlywheelServices:
 
     @staticmethod
     def _html_uri(record: ModelEvaluationRecord) -> str:
-        if not record.report_html_uri:
+        if not record.report_html_uri or not record.report_uri:
             raise FileNotFoundError("This candidate has no HTML report")
         uri = to_storage_api_path(record.report_html_uri)
         if (
@@ -248,7 +248,7 @@ class ProjectFlywheelServices:
     ) -> tuple[str, EvaluationStorage]:
         context = self._context(project_id, context)
         record = self.report_service.get(project_id, candidate_id)
-        if record.report_status not in {"ready", "invalid"}:
+        if not record.report_uri or record.report_status not in {"ready", "invalid"}:
             raise ValueError("Refresh the report before reading its cases")
         prefix = str(PurePosixPath(to_storage_api_path(record.report_uri)).parent)
         return prefix, _ReportCaseStorage(
@@ -364,17 +364,22 @@ class ProjectFlywheelServices:
         self, project_id: str, run_id: str, storage: EvaluationStorage | None
     ) -> bool:
         reports = self.report_service.catalog(project_id).candidates
-        candidate = next((item for item in reports if item.run_id == run_id), None)
-        if candidate is None:
+        candidates = [item for item in reports if item.run_id == run_id]
+        if not candidates:
             return False
-        if (
-            candidate.report_status in {"pending", "unavailable"}
-            and storage is not None
-        ):
-            candidate = self.report_service.refresh(
-                project_id, candidate.candidate_id, storage
-            )
-        return candidate.evaluation_completed
+        for candidate in candidates:
+            if candidate.checkpoint_status not in {None, "completed"}:
+                return False
+            if (
+                candidate.report_status in {"pending", "unavailable"}
+                and storage is not None
+            ):
+                candidate = self.report_service.refresh(
+                    project_id, candidate.candidate_id, storage
+                )
+            if not candidate.evaluation_completed:
+                return False
+        return True
 
     def _reconcile_acquisition_batches(
         self, project_id: str, context: RequestContext
@@ -442,9 +447,16 @@ class ProjectFlywheelServices:
                 saved = None
             if saved is not None and (saved.status == "released" or not admin_key):
                 continue
-            try:
-                candidate = self.report_service.get(project_id, run.run_id)
-            except LookupError:
+            candidate = next(
+                (
+                    item
+                    for item in self.report_service.catalog(project_id).candidates
+                    if item.run_id == run.run_id
+                    and item.checkpoint_status in {None, "completed"}
+                ),
+                None,
+            )
+            if candidate is None:
                 continue
             if runtime is None:
                 runtime = self._batch_runtime(project_id, context)

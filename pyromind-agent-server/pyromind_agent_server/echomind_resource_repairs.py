@@ -1,11 +1,14 @@
 from datetime import UTC, datetime
 from typing import Literal
 
+from pyromind_sdk.client.base import PyroMindAPIError
+
 from pyromind_agent_server.echomind_failure_evidence import redact_graph_failure_text
 from pyromind_agent_server.echomind_inference_models import ModelPreparationError
 from pyromind_agent_server.echomind_projects import ProjectInfo
 from pyromind_agent_server.echomind_publication import PublishedGraph
 from pyromind_agent_server.echomind_runtime_slots import (
+    RuntimeResourcePending,
     RuntimeSlot,
     RuntimeSlotEnsureError,
     RuntimeSlotSetupRequest,
@@ -45,6 +48,19 @@ async def record_resource_setup_failure(
             or preparation.status in {"running", "uncertain"}
         ):
             return slot
+        if isinstance(error, RuntimeResourcePending):
+            return store.save(
+                slot.model_copy(
+                    update={
+                        "status": "degraded",
+                        "resource_failure": None,
+                        "resource_repair": None,
+                        "error": redact_graph_failure_text(str(error), context)[:4000],
+                        "active_release_id": release.release_id,
+                        "updated_at": datetime.now(UTC),
+                    }
+                )
+            )
         phase: Literal[
             "planning",
             "validation",
@@ -88,24 +104,34 @@ async def record_resource_setup_failure(
                 "message": message,
             }
         ).removeprefix("sha256:")
+        http_status = details.get("http_status")
+        if isinstance(error, PyroMindAPIError):
+            http_status = error.status_code
+        retryable = (
+            isinstance(http_status, int)
+            and (http_status in {401, 403, 408, 429} or 500 <= http_status < 600)
+        ) or (isinstance(error, PyroMindAPIError) and error.status_code is None)
         failure = ResourceSetupFailure(
             failure_id=failure_id,
             proposal_digest=proposal_digest,
             phase=phase,
             code=code,
             message=message,
+            retryable=retryable,
             details=details,
         )
         previous = slot.resource_repair
-        repair = (
-            previous
-            if previous is not None and previous.failure_id == failure_id
-            else ResourceRepairStatus(
-                failure_id=failure_id,
-                status="pending",
-                message="资源搭建失败，准备交给主 Agent 修订方案。",
+        repair = None
+        if not retryable:
+            repair = (
+                previous
+                if previous is not None and previous.failure_id == failure_id
+                else ResourceRepairStatus(
+                    failure_id=failure_id,
+                    status="pending",
+                    message="资源搭建失败，准备交给主 Agent 修订方案。",
+                )
             )
-        )
         return store.save(
             slot.model_copy(
                 update={

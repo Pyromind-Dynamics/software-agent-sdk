@@ -19,7 +19,7 @@ from pydantic import SecretStr
 
 from pyromind_common.tools.utils.platform_env import (
     cluster_header,
-    platform_cluster_route,
+    platform_client_route,
     platform_cluster_target,
     platform_headers,
 )
@@ -296,7 +296,7 @@ def get_pyromind_api_client(
     max_retries: int = 3,
 ) -> PyroMindAPIClient:
     """Create an SDK client with an explicit route, defaulting to us-west-1."""
-    route = platform_cluster_route(cluster)
+    route = platform_client_route({}, cluster=cluster, env=env)
     if "#" in route:
         env, _ = platform_cluster_target(route)
     base_url = _api_url(env)

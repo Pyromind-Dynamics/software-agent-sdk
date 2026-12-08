@@ -1649,6 +1649,7 @@ def with_platform_states(
     *,
     sdk_receipts: Mapping[str, tuple[str, str] | None] | None = None,
     dataset_retries: Mapping[str, DatasetRetrySource] | None = None,
+    verified_native_evaluations: set[str] | None = None,
 ) -> ConversationSnapshot:
     receipts = {
         pipeline.task_id: pipeline for pipeline in pipelines if pipeline.task_id
@@ -1671,7 +1672,10 @@ def with_platform_states(
             runs.append(run)
             continue
         model_eval = (
-            run.role_id == "main" and model_evals and run.task_id in model_evals
+            run.role_id == "main"
+            and model_evals
+            and run.task_id in model_evals
+            and run.run_id not in (verified_native_evaluations or ())
         )
         source = plan_delivery_source(
             run,

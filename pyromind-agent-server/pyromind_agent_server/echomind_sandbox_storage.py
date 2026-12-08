@@ -24,6 +24,7 @@ from pyromind_agent_server.evaluation_storage import (
     REPORT_MAX_BYTES,
     build_evaluation_storage,
 )
+from pyromind_common.platform.evaluation_assets import COPY_EVALUATION_ASSETS
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
@@ -228,6 +229,7 @@ class SandboxEvaluationStorage:
         client: SandboxStorageClient,
         binding: ProjectStorageBinding,
         write_prefixes: tuple[str, ...] = (),
+        write_paths: tuple[str, ...] = (),
         max_read_bytes: int = 8 * 1024 * 1024,
         on_unavailable: Callable[[str], None] | None = None,
         require_writable_mount: bool = True,
@@ -235,9 +237,25 @@ class SandboxEvaluationStorage:
         self.client = client
         self.binding = binding
         self.write_prefixes = tuple(to_storage_api_path(p) for p in write_prefixes)
+        self.write_paths = tuple(to_storage_api_path(p) for p in write_paths)
         self.max_read_bytes = max_read_bytes
         self.on_unavailable = on_unavailable
         self.require_writable_mount = require_writable_mount
+
+    def with_write_prefixes(
+        self, *prefixes: str, write_paths: tuple[str, ...] = ()
+    ) -> SandboxEvaluationStorage:
+        if not self.require_writable_mount:
+            raise ValueError("A development Storage proxy is read-only")
+        return SandboxEvaluationStorage(
+            client=self.client,
+            binding=self.binding,
+            write_prefixes=(*self.write_prefixes, *prefixes),
+            write_paths=(*self.write_paths, *write_paths),
+            max_read_bytes=self.max_read_bytes,
+            on_unavailable=self.on_unavailable,
+            require_writable_mount=self.require_writable_mount,
+        )
 
     def _path(self, path: str) -> str:
         return self.binding.config.mount_root + to_storage_api_path(path)
@@ -280,16 +298,59 @@ class SandboxEvaluationStorage:
             )
         return payload
 
-    def write(self, path: str, payload: bytes) -> None:
+    def _write_path(self, path: str) -> str:
         storage_path = to_storage_api_path(path)
-        if not any(
+        if storage_path not in self.write_paths and not any(
             PurePosixPath(storage_path).is_relative_to(prefix)
             and storage_path != prefix
             for prefix in self.write_prefixes
         ):
             raise EvaluationStorageUnavailableError(
-                "Storage writes are restricted to this Project's batch artifacts"
+                "Storage writes are restricted to authorized Project artifacts"
             )
+        return storage_path
+
+    def copy_report_assets(self, files: dict[str, str]) -> set[str]:
+        entries = [
+            (source, to_storage_api_path(source), self._write_path(target))
+            for source, target in files.items()
+        ]
+        copied: set[str] = set()
+        for start in range(0, len(entries), 100):
+            batch = {
+                source: target for _, source, target in entries[start : start + 100]
+            }
+            try:
+                _require_sandbox(self.client, self.binding.config)
+            except StorageBindingBlocked as exc:
+                self._unavailable(str(exc))
+            try:
+                response = self.client.exec_command(
+                    self.binding.config.sandbox_id,
+                    [
+                        "python3",
+                        "-c",
+                        COPY_EVALUATION_ASSETS,
+                        self.binding.config.mount_root,
+                        json.dumps(batch),
+                    ],
+                    timeout=25,
+                )
+                if response.returncode != 0 or len(response.output) > 2 * 1024 * 1024:
+                    continue
+                names = json.loads(response.output)
+                if isinstance(names, list):
+                    copied.update(
+                        name
+                        for name in names
+                        if isinstance(name, str) and name in batch
+                    )
+            except Exception:
+                continue
+        return {original for original, source, _ in entries if source in copied}
+
+    def write(self, path: str, payload: bytes) -> None:
+        self._write_path(path)
         if len(payload) > self.max_read_bytes:
             raise EvaluationStorageUnavailableError(
                 "Storage payload exceeds the write limit"

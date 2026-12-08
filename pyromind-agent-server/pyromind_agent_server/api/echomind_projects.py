@@ -1736,7 +1736,10 @@ async def confirm_echomind_runtime_resource_proposal(
     slots = RuntimeSlotStore(store.root)
     slot = slots.load_optional(project_id)
     if slot is not None and slot.resource_failure is not None:
-        if slot.resource_failure.proposal_digest == proposal.digest:
+        if (
+            slot.resource_failure.proposal_digest == proposal.digest
+            and not slot.resource_failure.retryable
+        ):
             await _notify_resource_setup_repair(request, project, slots, context)
             return {"status": "repairing"}
     service = await _runtime_slot_service(
@@ -1750,7 +1753,7 @@ async def confirm_echomind_runtime_resource_proposal(
             proposal.setup, project_id=project_id, context=context
         )
     except HTTPException as exc:
-        await record_resource_setup_failure(
+        failed = await record_resource_setup_failure(
             slots,
             project,
             published,
@@ -1764,7 +1767,8 @@ async def confirm_echomind_runtime_resource_proposal(
             context,
             proposal.digest,
         )
-        await _notify_resource_setup_repair(request, project, slots, context)
+        if failed.resource_repair is not None:
+            await _notify_resource_setup_repair(request, project, slots, context)
         raise
     async with slots.lease(project_id):
         current = slots.load_optional(project_id) or RuntimeSlot(project_id=project_id)
@@ -1816,6 +1820,8 @@ async def repair_echomind_runtime_resources(
         or slot.resource_failure.failure_id != body.expected_failure_id
     ):
         raise HTTPException(409, detail="资源失败记录已变化，请刷新后重试。")
+    if slot.resource_failure.retryable:
+        raise HTTPException(409, detail="临时访问失败无需修订方案，请继续搭建资源。")
     return await _notify_resource_setup_repair(
         request, project, slots, context, retry=True
     )
@@ -1857,7 +1863,11 @@ async def _prepare_tracer_script(
             project_id=project_id,
             storage=build_evaluation_storage(context),
         )
-    except (EvaluationStorageMissingError, EvaluationStorageUnavailableError) as exc:
+    except EvaluationStorageUnavailableError as exc:
+        raise HTTPException(
+            502, detail="暂时无法访问 Storage，请恢复后继续搭建资源。"
+        ) from exc
+    except EvaluationStorageMissingError as exc:
         raise HTTPException(
             424, detail="无法在 Storage 中准备 EchoMind 触发脚本。"
         ) from exc

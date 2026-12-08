@@ -1,4 +1,5 @@
 import time
+from unittest.mock import Mock
 
 import httpx
 import jwt
@@ -15,6 +16,42 @@ from pyromind_common.tools.utils.pyromind_api_client import (
 
 
 TEST_SECRET = "test-secret-key-with-at-least-32-bytes"
+
+
+@pytest.mark.parametrize(
+    ("env", "cluster", "route", "domain"),
+    [
+        ("pre", "cn-east-1", "cn-east-1#pre", "pre-api-portal.pyromind.ai"),
+        ("pre2", "cn-east-1", "cn-east-1#pre2", "pre2-api-portal.pyromind.ai"),
+        ("prod", "cn-east-1", "cn-east-1", "api-portal.pyromind.ai"),
+        ("production", "cn-east-1", "cn-east-1", "api-portal.pyromind.ai"),
+        ("pre", "cn-east-1#pre2", "cn-east-1#pre2", "pre2-api-portal.pyromind.ai"),
+        ("pre2", "cn-east-1#pre", "cn-east-1#pre", "pre-api-portal.pyromind.ai"),
+        ("pre2", "cn-east-1#prod", "cn-east-1#prod", "api-portal.pyromind.ai"),
+        (None, "cn-east-1#pre2", "cn-east-1#pre2", "pre2-api-portal.pyromind.ai"),
+        (None, None, "us-west-1", "api-portal.pyromind.ai"),
+    ],
+)
+def test_sdk_client_keeps_environment_in_cluster_route(
+    monkeypatch, env, cluster, route, domain
+):
+    client_type = Mock()
+    monkeypatch.setattr(
+        pyromind_api_client, "_load_pyromind_api_client_type", lambda: client_type
+    )
+
+    client = pyromind_api_client.get_pyromind_api_client(
+        env=env, cluster=cluster, api_key="test-api-key", timeout=7, max_retries=0
+    )
+
+    assert client is client_type.return_value
+    client_type.assert_called_once_with(
+        api_key="test-api-key",
+        base_url=f"https://{domain}/api/v1",
+        cluster=route,
+        timeout=7,
+        max_retries=0,
+    )
 
 
 def test_find_secret_key_prefers_environment_override(

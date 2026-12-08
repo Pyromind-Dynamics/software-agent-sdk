@@ -74,6 +74,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_comparison_task,
     checkpoint_eval_stage_id,
     checkpoint_eval_tasks,
+    checkpoint_evaluation_task,
     inference_paths,
     model_evaluation_tasks,
     submission_paths,
@@ -4187,6 +4188,9 @@ class ConversationRuntime:
                             )
                         }
                 required = model_evaluation_tasks(project, policy)
+                verified_native = await self._verified_checkpoint_evaluations(
+                    store, snapshot, project
+                )
                 checkpoint_training = (
                     set(checkpoint_eval_tasks(project, policy).values())
                     if self._uses_checkpoint_eval(store)
@@ -4398,7 +4402,7 @@ class ConversationRuntime:
                         run = run.model_copy(
                             update={"execution_outputs": previous.execution_outputs}
                         )
-                    if run.task_id in required:
+                    if run.task_id in required and run.run_id not in verified_native:
                         row = rows_by_task[run.task_id]
                         selected = row.get("platform_task_id") or row.get(
                             "actual_platform_task_id"
@@ -7319,6 +7323,94 @@ class ConversationRuntime:
                     "Review saved; iteration context refresh pending for %s", run_id
                 )
 
+    async def _verified_checkpoint_evaluations(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+    ) -> set[str]:
+        ledger = self.checkpoint_evaluations
+        if (
+            ledger is None
+            or not project.cluster
+            or not self._uses_checkpoint_eval(store)
+        ):
+            return set()
+        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
+        if not bindings:
+            return set()
+        owner = store.owner_id()
+        watches = await asyncio.to_thread(
+            ledger.watches, owner, project.cluster, conversation=project.conversation_id
+        )
+        attempts = await asyncio.to_thread(
+            ledger.attempts,
+            owner,
+            project.conversation_id,
+            project.project_id,
+            project.cluster,
+        )
+        verified = set()
+        for watch in watches:
+            if watch["project"] != project.project_id or not watch["config"].get(
+                "managed"
+            ):
+                continue
+            training = self._plan_attempt(snapshot, project, watch["training_node"])
+            if training is None or training.run_id != watch["training_run"]:
+                continue
+            stage_id = watch["config"]["node_id"]
+            summary = await asyncio.to_thread(ledger.summary, watch)
+            if not summary or not isinstance(summary.get("path"), str):
+                continue
+            selected = [
+                row
+                for row in attempts
+                if row["training_run"] == training.run_id
+                and row["node"] == stage_id
+                and row["kind"] == "checkpoint"
+                and row["step"] == summary.get("selected_step")
+                and row["id"] in summary.get("attempt_ids", [])
+                and row["status"] == "completed"
+            ]
+            if len(selected) != 1:
+                continue
+            receipt, config = selected[0]["receipt"], selected[0]["config"]
+            identity = receipt.get("verified_execution")
+            if (
+                receipt.get("phase") != "report_ready"
+                or not receipt.get("run_id")
+                or config.get("training_run") != training.run_id
+                or config.get("node_id") != stage_id
+                or config.get("step") != selected[0]["step"]
+                or config.get("checkpoint") != selected[0]["checkpoint"]
+                or not isinstance(config.get("model_path"), str)
+                or not config["model_path"]
+                or config.get("model_path") != summary.get("selected_model")
+                or not isinstance(identity, dict)
+                or any(
+                    identity.get(key) != value
+                    for key, value in {
+                        "run_id": receipt.get("run_id"),
+                        "training_run": config.get("training_run"),
+                        "stage": config.get("node_id"),
+                        "step": config.get("step"),
+                        "checkpoint": config.get("checkpoint"),
+                        "model_path": config.get("model_path"),
+                    }.items()
+                )
+            ):
+                continue
+            verified.update(
+                run.run_id
+                for task in project.plan.tasks
+                if task.stage_id == stage_id
+                and bindings.get(task.id) == training.task_id
+                and (run := self._plan_attempt(snapshot, project, task.id)) is not None
+                and not (run.platform_task_id or run.platform_task_ids)
+            )
+        return verified
+
     async def _register_checkpoint_comparisons(
         self, store: FileProductStore, context: RequestContext
     ) -> None:
@@ -7346,10 +7438,10 @@ class ConversationRuntime:
             train = self._plan_attempt(snapshot, project, watch["training_node"])
             if train is None or train.run_id != watch["training_run"]:
                 continue
-            task = checkpoint_comparison_task(
-                project, bindings, stage_id, train.task_id
+            task = checkpoint_evaluation_task(
+                project, bindings, stage_id, train.task_id, node_id=stage_id
             )
-            if task is None:
+            if task is None or task.report_output is None:
                 continue
             comparison = await asyncio.to_thread(ledger.summary, watch)
             if not comparison or not isinstance(path := comparison.get("path"), str):
@@ -7396,6 +7488,22 @@ class ConversationRuntime:
                 context,
             )
             outputs = {task.report_output.name: f"/workspace{path}"}
+            evaluation_outputs = [
+                output.name for output in task.outputs if output.kind == "evaluation"
+            ]
+            selected_reports = [
+                item
+                for item in comparison.get("reports", [])
+                if isinstance(item, dict)
+                and item.get("step") == comparison["selected_step"]
+                and item.get("status") == "completed"
+            ]
+            if len(evaluation_outputs) == 1 and len(selected_reports) == 1:
+                selected = selected_reports[0]
+                if selected.get("verified_sample_ids_sha256") and isinstance(
+                    predictions := selected.get("predictions_path"), str
+                ):
+                    outputs[evaluation_outputs[0]] = predictions
             models = [output.name for output in task.outputs if output.kind == "model"]
             if len(models) == 1 and isinstance(
                 model := comparison.get("selected_model"), str
@@ -8386,17 +8494,24 @@ class ConversationRuntime:
         retries = await asyncio.to_thread(
             verified_plan_retries, store, snapshot, project
         )
+        verified_native = await self._verified_checkpoint_evaluations(
+            store, snapshot, project
+        )
         snapshot = with_platform_states(
             snapshot,
             required,
             pipelines.values(),
             sdk_receipts=sdk_receipts,
             dataset_retries=retries,
+            verified_native_evaluations=verified_native,
         )
-        return await self._project_checkpoint_states(snapshot, store)
+        return await self._project_checkpoint_states(snapshot, store, verified_native)
 
     async def _project_checkpoint_states(
-        self, snapshot: ConversationSnapshot, store: FileProductStore
+        self,
+        snapshot: ConversationSnapshot,
+        store: FileProductStore,
+        verified_native: set[str],
     ) -> ConversationSnapshot:
         ledger, project = self.checkpoint_evaluations, snapshot.project
         if (
@@ -8442,6 +8557,7 @@ class ConversationRuntime:
             run = self._plan_attempt(snapshot, project, task.id)
             if run is not None and run.platform_task_id:
                 continue
+            registered = run is not None
             if run is None:
                 [run] = plan_executions(
                     project,
@@ -8464,17 +8580,10 @@ class ConversationRuntime:
             comparison = await asyncio.to_thread(ledger.summary, watch)
             if comparison:
                 path = comparison.get("path")
-                failed_steps = comparison.get("failed_steps") or [
-                    row["step"]
-                    for row in comparison.get("reports", [])
-                    if row.get("status") == "failed"
-                ]
+                if path and registered and run.run_id not in verified_native:
+                    continue
                 state = {
-                    "state": "failed"
-                    if not path
-                    else "waiting"
-                    if failed_steps
-                    else "succeeded",
+                    "state": "succeeded" if path else "failed",
                     "report_state": "ready" if path else "not_started",
                     "report_uri": f"/workspace{path}" if path else None,
                     "metrics": {
@@ -8488,12 +8597,7 @@ class ConversationRuntime:
                             if k in comparison
                         }
                     },
-                    "waiting_reason": (
-                        "部分 checkpoint 评测失败，待复核："
-                        + ", ".join(map(str, failed_steps))
-                        if failed_steps and path
-                        else comparison.get("error")
-                    ),
+                    "waiting_reason": None if path else comparison.get("error"),
                 }
             else:
                 state = {

@@ -2,25 +2,20 @@
 
 import json
 from pathlib import Path
+from uuid import NAMESPACE_URL, uuid5
 
 from filelock import FileLock
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import TrainingTaskCreateRequest
+from pyromind_sdk.client.workflow import DslConverter, validate_workflow
 
-from harness_adapter.workflow_validation import (
-    ResourceValidatedWorkflowDslExecutor,
-    WorkflowResourceValidationObservation,
-)
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
 from pyromind_common.platform.evaluation_core import lora_merge_model_type
 from pyromind_common.platform.evaluation_jobs import digest, write_receipt
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.workflows import sdk_request_logging
-from pyromind_common.tools.workflow.validate_workflow_dsl import (
-    ValidateWorkflowDslAction,
-)
 from pyromind_runtime.application.checkpoint_ready import (
     CheckpointMergeFailed,
     complete_model,
@@ -53,8 +48,14 @@ def prepare_checkpoint_adapter(
     training_task: str,
     checkpoint: str,
     gpu_product: str,
+    attempt: int = 1,
 ) -> str | None:
-    key = digest(f"{context.x_cluster}:{training_task}:{checkpoint}")
+    if attempt < 1:
+        raise ValueError("LoRA merge attempt must be positive")
+    identity = f"{context.x_cluster}:{training_task}:{checkpoint}"
+    if attempt > 1:
+        identity += f":attempt:{attempt}"
+    key = digest(identity)
     name = f"echomind-lora-merge-{key[:24]}"
     model = f"{checkpoint}/merged-model-{key[:12]}"
     receipt_directory.mkdir(parents=True, exist_ok=True)
@@ -80,31 +81,20 @@ def prepare_checkpoint_adapter(
                 producer.base_model,
                 model_type=producer.model_type,
             )
-            headers = {
-                k: v
-                for k, v in {
-                    "cookie": context.cookie,
-                    "authorization": context.authorization,
-                    "x-cluster": context.x_cluster,
-                }.items()
-                if v
-            }
             dsl = (
                 f"merge = ModelMergeLoraNode(id=1, lora_path={checkpoint!r}, "
                 f"model_path={producer.base_model!r}, output_path={model!r}, "
                 f"gpu_count=1, gpu_product={gpu_product!r}, "
                 f"model_type={model_type!r})\n"
             )
-            validation = ResourceValidatedWorkflowDslExecutor(headers=headers)(
-                ValidateWorkflowDslAction(dsl=dsl, name=name)
-            )
-            if (
-                not isinstance(validation, WorkflowResourceValidationObservation)
-                or validation.is_error
-                or validation.valid is not True
-                or not (workflow := validation.validated_workflow)
-            ):
-                return None
+            node_info = client.studio.get_node_info(names="ModelMergeLoraNode")
+            if "ModelMergeLoraNode" not in node_info:
+                raise CheckpointMergeFailed("LoRA merge node schema is unavailable")
+            workflow = DslConverter(node_info).from_python(dsl, name=name)
+            workflow["id"] = str(uuid5(NAMESPACE_URL, f"pyromind:merge:{key}"))
+            valid, _ = validate_workflow(workflow, node_info=node_info)
+            if not valid:
+                raise CheckpointMergeFailed("LoRA merge workflow schema is invalid")
             write_receipt(receipt, {"creating": True})
             try:
                 with sdk_request_logging():

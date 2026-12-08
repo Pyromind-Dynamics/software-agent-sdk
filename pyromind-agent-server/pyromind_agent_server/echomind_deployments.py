@@ -9,7 +9,7 @@ import httpx
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import EchoMindJobRequest
 
-from pyromind_agent_server.echomind_graph_runs import GraphRunStore
+from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_runtime_access import (
     platform_request_token,
@@ -25,6 +25,7 @@ from pyromind_agent_server.echomind_runtime_slots import (
     _ServingInferencePending,
     _submission_was_rejected,
 )
+from pyromind_agent_server.echomind_stage_runs import ProjectRunStore
 from pyromind_agent_server.echomind_storage import ProjectLease
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
@@ -89,11 +90,20 @@ class PlatformDeploymentProvider:
 
     def current(self) -> DeploymentTarget:
         slot = self.slots.load(self.project_id)
+        runs = GraphRunStore(self.slots.projects_root)
+        active = runs.active(self.project_id)
+        paused_idle = active is not None and self._paused_round_is_idle(active, runs)
         if (
             slot.status != "ready"
-            or slot.active_graph_run_id is not None
-            or GraphRunStore(self.slots.projects_root).active(self.project_id)
-            is not None
+            or (active is not None and not paused_idle)
+            or (
+                slot.active_graph_run_id is not None
+                and (
+                    not paused_idle
+                    or active is None
+                    or slot.active_graph_run_id != active.run_id
+                )
+            )
         ):
             raise DeploymentConflictError(
                 "Project must be ready with no active training round"
@@ -113,6 +123,32 @@ class PlatformDeploymentProvider:
                 "Tracer does not target the recorded serving Inference"
             )
         return target
+
+    def _paused_round_is_idle(self, run: GraphRun, runs: GraphRunStore) -> bool:
+        if run.status != "paused":
+            return False
+        stages = ProjectRunStore(self.slots.projects_root).list_for_graph_run(
+            project_id=self.project_id, graph_run_id=run.run_id
+        )
+        latest = {
+            stage.node_id: stage
+            for stage in sorted(
+                stages, key=lambda item: (item.attempt, item.created_at)
+            )
+        }
+        training = [stage for stage in latest.values() if stage.node_type == "train"]
+        if not training or any(
+            stage.status not in {"succeeded", "failed", "canceled"}
+            for stage in training
+        ):
+            return False
+        return not any(
+            task.status in {"submitting", "submitted", "running", "unknown"}
+            or task.requires_request_credentials
+            for task in runs.list_task_runs(
+                project_id=self.project_id, graph_run_id=run.run_id
+            )
+        )
 
     def find(self, name: str, model_uri: str) -> DeploymentTarget | None:
         job = self.platform.find_serving_inference(name)

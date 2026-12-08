@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -13,7 +14,7 @@ from pyromind_agent_server.echomind_deployments import (
     PlatformDeploymentProvider,
     ProjectDeploymentStore,
 )
-from pyromind_agent_server.echomind_graph_runs import GraphRunStore
+from pyromind_agent_server.echomind_graph_runs import GraphRunStore, TaskRun
 from pyromind_agent_server.echomind_projects import (
     ProjectClusterMismatchError,
     ProjectGraph,
@@ -26,11 +27,13 @@ from pyromind_agent_server.echomind_runtime_slots import (
     RuntimeHealth,
     RuntimeSlot,
     RuntimeSlotStore,
+    ServingInferenceBinding,
     ServingInferenceCreateConfig,
     ServingInferenceRuntime,
     TracerBufferConfig,
     TracerRuntime,
 )
+from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import ProjectLease, ProjectLeaseTimeout
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_deployments import DeploymentTarget
@@ -230,6 +233,102 @@ def test_deployment_checks_actual_run_when_slot_pointer_is_stale(platform_deploy
     assert RuntimeSlotStore(root).load(project_id).active_graph_run_id is None
     with pytest.raises(ValueError, match="no active training round"):
         provider.current()
+    client.inference.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state", ["quiescent", "training_running", "cancellation_unknown"]
+)
+def test_deployment_allows_only_resource_idle_paused_rounds(
+    platform_deployment, monkeypatch, state
+):
+    provider, client, root, project_id = platform_deployment
+    runs = GraphRunStore(root)
+    run = runs.create(
+        project_id=project_id,
+        release_id=str(uuid4()),
+        release_digest="sha256:" + "0" * 64,
+        request_id="partial-checkpoint-round",
+        trigger="manual",
+        inputs={},
+    )
+    now = datetime.now(UTC)
+    runs.save(run.model_copy(update={"status": "paused", "started_at": now}))
+    stages = ProjectRunStore(root)
+    training_active = state == "training_running"
+    stages.save(
+        StageRun(
+            run_id=str(uuid4()),
+            graph_run_id=run.run_id,
+            project_id=project_id,
+            node_id="train",
+            node_type="train",
+            executor="train_runtime",
+            status="waiting_external" if training_active else "succeeded",
+            message="Train",
+            created_at=now,
+            started_at=now,
+            finished_at=None if training_active else now,
+        )
+    )
+    evaluation = StageRun(
+        run_id=str(uuid4()),
+        graph_run_id=run.run_id,
+        project_id=project_id,
+        node_id="eval",
+        node_type="evaluator",
+        executor="evaluator_runtime",
+        status="waiting_external" if state == "cancellation_unknown" else "failed",
+        message="Eval",
+        created_at=now,
+        started_at=now,
+        finished_at=None if state == "cancellation_unknown" else now,
+        error=None if state == "cancellation_unknown" else "A checkpoint failed",
+    )
+    stages.save(evaluation)
+    runs.save_task_run(
+        project_id=project_id,
+        graph_run_id=run.run_id,
+        task_run=TaskRun(
+            task_run_id=str(uuid4()),
+            stage_run_id=evaluation.run_id,
+            provider="pyromind.platform.evaluation",
+            provider_run_id="eval-task",
+            idempotency_key="partial-checkpoint-eval",
+            request_digest="sha256:" + "0" * 64,
+            status="unknown" if state == "cancellation_unknown" else "failed",
+            submitted_at=now,
+            finished_at=None if state == "cancellation_unknown" else now,
+            error="Cancellation is unconfirmed"
+            if state == "cancellation_unknown"
+            else "A checkpoint failed",
+        ),
+    )
+    slots = RuntimeSlotStore(root)
+    slot = slots.load(project_id)
+    slots.save(slot.model_copy(update={"active_graph_run_id": run.run_id}))
+    monkeypatch.setattr(
+        provider.platform,
+        "serving_binding",
+        Mock(
+            return_value=(
+                ServingInferenceBinding(
+                    resource_id="inf-old",
+                    endpoint="https://old.test",
+                    model_uri="/workspace/old",
+                ),
+                "local-key",
+            )
+        ),
+    )
+    monkeypatch.setattr(provider, "routes_to", lambda target: True)
+    if state == "quiescent":
+        assert provider.current().model_uri == "/workspace/old"
+    else:
+        with pytest.raises(ValueError, match="no active training round"):
+            provider.current()
+    assert runs.load(project_id=project_id, run_id=run.run_id).status == "paused"
+    assert slots.load(project_id).active_graph_run_id == run.run_id
     client.inference.get.assert_not_called()
 
 
