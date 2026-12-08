@@ -10,7 +10,8 @@
   必须为零。
 - 只有标签定义、样本未标注，等同无标签。
 - 无标签：按真实 schema 取少量样例行（文本最多 10 条，图片按需取样），生成带
-  稳定 ID、`single|multi` 和判定边界的 taxonomy；先试标 3 条并等待确认。
+  稳定 ID、`single|multi` 和判定边界的 taxonomy；先试标 3 条，核对其与任务定义及证据的一致性。
+  仅在标签语义存在无法从现有数据解决的业务歧义时请用户澄清。
 - 无法确定样本边界或无法排除验证集时停止，请用户指定。
 
 ## 执行契约
@@ -21,13 +22,13 @@
 同一脚本，再按 [llm-pipeline 的提交入口](llm-pipeline/playbook.md)准备并提交
 平台任务，对 Storage 源路径全量执行。
 
-Taxonomy 确认后，`N <= 1000` 全量标注；否则按 `sample_id`、固定 seed 做稳定
+Taxonomy 定义与试标验证通过后，`N <= 1000` 全量标注；否则按 `sample_id`、固定 seed 做稳定
 哈希抽样，严格取 1000 个唯一训练样本。文本选 DataFlow PromptedGenerator /
 FormatStrPromptedGenerator；图像或混合数据选 managed image runtime。模型输出
 必须符合严格 JSON Schema，解析失败、超时、unknown 写入 `failures.jsonl`。
 
 无标签的 3 条试标输入由直读 `/workspace` 提供，不由 `sandbox_sample.py` 截断。
-Taxonomy 确认后，业务抽样中的全部记录都应进入打标。
+Taxonomy 验证通过后，业务抽样中的全部记录都应进入打标。
 文本用 `model_profile=text`，图像用 `vision`；工具不接受 requirements。
 
 精确报告写 count/ratio；抽样报告同时写样本 count/ratio、总体数量估算和 95%
@@ -37,7 +38,8 @@ Wilson 区间，并标记 `sampled_estimate`。多标签比例允许总和超过
 
 Agent 基于报告和业务上下文起草 `gap_plan.json`；工具不硬编码“低频必补”。
 抽样时 `current_count` 是样本实测，`estimated_total_count` 才是总体估计。
-用户确认目标数量后将 Gap 状态改为 `approved`。
+按已授权的优化目标、实测分布和资源预算选择目标数量并记录依据后，将 Gap 状态改为 `approved`。
+需要新的业务定义或扩大资源范围时再向用户澄清。
 
 核心产物：`processed.jsonl`、`taxonomy.json`、`analysis_spec.json`、`labels.jsonl`、
 `distribution_report.json`、`gap_plan.json`、`progress.json`、

@@ -18,8 +18,15 @@ Preserve the source data, scoring version, and earlier human annotations.
 Combine measured
 results, review coverage, previous changes, goals, and budget to decide the next
 action. Separate observations from causal hypotheses and proposed experiments.
-Stop when the objective is met. Do not invent acceptance thresholds or automatically
-launch another training iteration. Use the existing skills for platform operations.
+For an authorized model improvement request, continue the training and evaluation
+loop, repairing technical failures and choosing the next experiment from the
+measured results. The original request covers ordinary iterations within its scope.
+Use the user's targets, resource limits and stopping criteria; when unspecified,
+record reasonable initial criteria and adapt them from evidence. A request only
+for analysis or evaluation completes with those deliverables. Stop when the
+objective is met, the stopping criteria are reached, the user stops, or a concrete
+external blocker prevents useful progress. Use the existing skills for platform
+operations.
 Prefer dedicated file tools for ordinary reading, creating, and editing files.
 Use shell execution for searches, bulk computation, and running saved scripts.
 Adapt annotation fields with field_map bindings rather than rewriting scored

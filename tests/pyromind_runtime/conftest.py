@@ -335,3 +335,29 @@ def train_reader_probe() -> TrainReaderProbe:
         datasets_version=version("datasets"),
         pyarrow_version=version("pyarrow"),
     )
+
+
+@pytest.fixture
+def completion_review_response():
+    def respond(payload):
+        system = payload["messages"][0].get("content", "")
+        if not str(system).startswith(
+            "Review whether the assistant can end the current work."
+        ):
+            return None
+        answer = json.dumps({"continue": False, "next_action": ""})
+        chunks = [
+            {
+                "choices": [
+                    {"index": 0, "delta": {"content": answer}, "finish_reason": None}
+                ]
+            },
+            {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        ]
+        return web.Response(
+            text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+            + "data: [DONE]\n\n",
+            content_type="text/event-stream",
+        )
+
+    return respond

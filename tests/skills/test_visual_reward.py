@@ -7,6 +7,7 @@ import runpy
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from pyromind_common.platform.preparation import StagingDirectory
 from pyromind_common.platform.reward_worker import prepare_training_reward
@@ -19,8 +20,9 @@ TEMPLATE = (
 )
 
 
+@pytest.mark.parametrize("image_kind", ["path", "pathlike", "data_url", "pil"])
 def test_visual_judge_request_and_train_eval_consume_same_evidence(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, image_kind
 ):
     script = tmp_path / "reward.py"
     script.write_bytes(TEMPLATE.read_bytes())
@@ -37,11 +39,14 @@ def test_visual_judge_request_and_train_eval_consume_same_evidence(
         )
     )
     image = tmp_path / "input.png"
-    image.write_bytes(
-        base64.b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jGQAAAABJRU5ErkJggg=="
-        )
-    )
+    Image.new("RGB", (2, 2), (255, 0, 0)).save(image)
+    reference = {
+        "path": str(image),
+        "pathlike": image,
+        "data_url": "data:image/png;base64,"
+        + base64.b64encode(image.read_bytes()).decode(),
+        "pil": Image.open(image),
+    }[image_kind]
     monkeypatch.setenv("DF_MODEL_NAME", "test-vision")
     monkeypatch.setenv("DF_API_URL", "http://localhost/v1")
     verdict = "partial"
@@ -87,8 +92,12 @@ def test_visual_judge_request_and_train_eval_consume_same_evidence(
         {"images": [str(image)], "reference_answer": "never send"}
     )
     assert reward["score_case"](case, "7 mm")["overall_score"] == 0.5
-    assert reward["studio_reward"](["7 mm"], images=[[str(image)]]) == [0.5]
+    assert reward["studio_reward"](["7 mm"], images=[[reference]]) == [0.5]
     assert requests[0] == requests[1]
+    assert reward["studio_reward"](
+        ["7 mm", "7 mm"], images=[[reference], [reference]]
+    ) == [0.5, 0.5]
+    assert reward["studio_reward"](["7 mm"], cases=[{"images": reference}]) == [0.5]
     verdict = "insufficient"
     with pytest.raises(ValueError, match="judgment"):
         reward["score_case"](case, "7 mm")
@@ -128,7 +137,7 @@ def test_visual_judge_request_and_train_eval_consume_same_evidence(
     verdict = "partial"
     factory_file, factory_name = config["entry"].rsplit(":", 1)
     worker_reward = runpy.run_path(factory_file)[factory_name](**parameters)
-    assert worker_reward(["7 mm"], images=[[str(image)]]) == [0.5]
+    assert worker_reward(["7 mm"], images=[[reference]]) == [0.5]
     assert requests[-1] == requests[0]
     assert authorizations[-1] == "Bearer test-judge-key"
     assert "test-judge-key" not in Path(factory_file).read_text()
@@ -137,7 +146,7 @@ def test_visual_judge_request_and_train_eval_consume_same_evidence(
     assert os.environ["DF_API_KEY"] == "unrelated-worker-key"
     verdict = "insufficient"
     with pytest.raises(ValueError, match="judgment"):
-        worker_reward(["7 mm"], images=[[str(image)]])
+        worker_reward(["7 mm"], images=[[reference]])
     assert "DF_MODEL_NAME" not in os.environ
     assert os.environ["DF_API_KEY"] == "unrelated-worker-key"
     manifest.write_text(json.dumps({"judge_kind": "code"}))

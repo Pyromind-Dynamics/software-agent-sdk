@@ -568,6 +568,65 @@ test("business failures retain details through real hooks, events, persistence a
   assert.deepEqual(restored[0].message.details, failureDetails);
 });
 
+test("completion review carries unfinished work through tools in the same run", { timeout: 15000 }, async (context) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-completion-review-")));
+  await Promise.all([mkdir(join(root, "public_data")), mkdir(join(root, "skills")),
+    mkdir(join(root, "pi", "terminal-output"), { recursive: true })]);
+  context.after(() => rm(root, { recursive: true, force: true }));
+  let mainCalls = 0;
+  let reviewCalls = 0;
+  const server = createServer(async (request, response) => {
+    const body = await readJson(request);
+    if (JSON.stringify(body.messages).includes("Review whether the assistant can end the current work.")) {
+      reviewCalls++;
+      sendText(response, JSON.stringify({
+        continue: mainCalls === 1,
+        next_action: "Write public_data/result.txt with the verified result.",
+      }));
+    } else if (++mainCalls === 1) {
+      sendText(response, "[[echomind:reply]]I will create the requested result.");
+    } else if (mainCalls === 2) {
+      sendToolCall(response, "write", { path: "public_data/result.txt", content: "verified" }, "write-result");
+    } else {
+      sendText(response, "[[echomind:reply]]Created and verified the requested result.");
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address() as AddressInfo;
+  const events: RunnerEvent[] = [];
+  let finish!: () => void;
+  const finished = new Promise<void>(resolve => { finish = resolve; });
+  const peer = {
+    emit(event: RunnerEvent) {
+      events.push(event);
+      if (event.kind === "run.finished") finish();
+    },
+    request: async () => ({}),
+  } as unknown as JsonlRpcPeer;
+  const runtime = new PiAgentRuntime(peer);
+  context.after(() => runtime.handle("close", {}));
+  await runtime.handle("start", {
+    session_id: "completion-review", workspace_root: root,
+    session_path: join(root, "session.jsonl"), terminal_backend: "os-sandbox",
+    preparation_dialogue: true, system_prompt: "Complete the requested work.",
+    skill_root: join(root, "skills"),
+    model: { provider: "openai", id: "custom-chat-model", api_key: "test-key",
+      base_url: `http://127.0.0.1:${address.port}/v1` },
+    tool_allowlist: ["write"], tools: [],
+  });
+  await runtime.handle("prompt", {
+    run_id: "long-task", content: [{ type: "text", text: "Create the result file." }],
+  });
+  await finished;
+  assert.equal(reviewCalls, 2, JSON.stringify({ mainCalls, reviewCalls, events }));
+  assert.equal(await readFile(join(root, "public_data/result.txt"), "utf8"), "verified");
+  assert.equal(mainCalls, 3);
+  assert.equal(reviewCalls, 2);
+  assert.equal(events.filter(event => event.kind === "run.finished").length, 1);
+  assert.equal(events.filter(event => event.kind === "message.started" && event.payload.role === "user").length, 1);
+});
+
 async function readJson(request: IncomingMessage): Promise<JsonObject> {
   let body = "";
   for await (const chunk of request) body += String(chunk);

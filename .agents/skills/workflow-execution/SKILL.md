@@ -9,14 +9,16 @@ Use `public_data/workflow_canvas/workflow.py` for the generated canvas, or the
 actual `/workspace/.../workflow.py` Storage path.
 
 1. Call `validate_workflow_dsl` and read the graph from its visible
-   `validated_workflow_path`. Stop if the path is missing or `artifact_unavailable`
-   is returned, even when `valid=true`.
+   `validated_workflow_path`. If the graph is missing or `artifact_unavailable`
+   is returned, recover or regenerate the DSL and validate again. Submit only
+   an available validated graph; explain an unresolved artifact failure.
 2. In the current terminal, call
    `pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)`
    with `PyroMindAPIClient(max_retries=0)` and the current task's supplied out_id.
    Complete plan/configuration edits before submission. Print the returned task ID
-   and status in that submission call, report them, and end the turn without
-   another tool call. Update the ledger after the terminal callback.
+   and status in that submission call and record the receipt as progress.
+   Runtime waits for the terminal callback and resumes execution automatically.
+   On callback, verify outputs, update the ledger and continue the user's goal.
    Reconcile an uncertain create result before another submission.
 
 For training, compare a record from each bound split with the selected loader’s
@@ -34,7 +36,8 @@ plaintext. See [Reward assets](../generate-workflow-dsl/references/custom-python
 
 Before submission, follow [submission context and waiting](references/submission-context.md).
 For a Project, use its approved task and current attempt as shown below. If the
-task is blocked or waiting, let the Runtime resume it. For a standalone workflow,
+task is blocked, inspect its prerequisites and complete available authorized
+work. Runtime resumes dependent work when those prerequisites are ready. For a standalone workflow,
 select `workflow_run` from `PYROMIND_TASK_CONTEXTS`.
 
 ```python
@@ -70,4 +73,6 @@ On the terminal callback, use the submitted task ID:
   model and specified dataset. Select checkpoints only when requested, using
   matching saved validation predictions. Identify the run analyzed when there
   are several training stages.
-- Stopped or terminated: report the task status.
+- Stopped or terminated: establish the cause. Honor a user cancellation;
+  otherwise repair recoverable technical failures and retry within the task's
+  scope and budget. Explain a genuine external blocker with the evidence.

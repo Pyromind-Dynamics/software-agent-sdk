@@ -222,6 +222,13 @@ class PreparationView(PreparationState):
 
 class SetPreparationPlan(ContractModel):
     plan: ExperimentContext
+    start_execution: bool = Field(
+        default=False,
+        description=(
+            "Start this plan when the user has already authorized its execution "
+            "scope. Otherwise save it for review."
+        ),
+    )
     entry_task_id: str = Field(
         min_length=1, description="ID from plan.tasks of the task to run first"
     )

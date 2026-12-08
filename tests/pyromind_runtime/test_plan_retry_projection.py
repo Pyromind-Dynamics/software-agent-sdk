@@ -398,7 +398,7 @@ def test_runtime_task_map_uses_approved_tasks_and_bound_receipts():
         successful_studio,
         replace_incomplete_checkpoint_training=True,
     )
-    assert not accepts_pending_retry(
+    assert accepts_pending_retry(
         failed_training.model_copy(update={"state": "succeeded"}),
         retry,
         successful_studio,
@@ -423,6 +423,11 @@ def test_approved_retry_without_a_registered_platform_receipt():
     assert accepts_pending_retry(previous, retry, {})
     submitted = previous.model_copy(update={"platform_task_id": "1803"})
     assert not accepts_pending_retry(submitted, retry, {"1803": "running"})
+    completed = submitted.model_copy(
+        update={"state": "succeeded", "stage_snapshot": {"kind": "train"}}
+    )
+    assert accepts_pending_retry(completed, retry, {"1803": "succeeded"})
+    assert not accepts_pending_retry(completed, retry, {})
     paused = previous.model_copy(
         update={"state": "needs_input", "blockers": ("unsubmitted_turn_paused",)}
     )

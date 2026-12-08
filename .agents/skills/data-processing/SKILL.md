@@ -236,10 +236,11 @@ with PyroMindAPIClient(max_retries=0) as client:
 training-analysis；模型效果评测 → inference-evaluation；
 生成训练工作流 → generate-workflow-dsl；工作流调试 →
 debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独立 sandbox 容器
-（Pi 会话自带的执行沙箱不属于此列）。路由不确定时先向用户提问确认，不要猜。
+（Pi 会话自带的执行沙箱不属于此列）。根据用户目标、实际数据与文档选择处理范式，
+技术选型可在既有授权内自行验证和调整。
 
-本 skill 中的「向用户提问确认」：用文字把缺口/候选方案讲清楚并结束本轮，等用户
-回复后再继续，不要自行假设一个答案继续执行。
+只有缺少无法从现有证据获取的业务事实，或需要扩大任务与资源范围时才向用户澄清。
+需要回答才能推进的操作使用 ask_user 记录问题，继续其他不依赖该答案的已授权工作。
 
 ## 通用 SOP（所有场景共享的控制面骨架）
 
@@ -273,7 +274,7 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    `references/paradigms/llm-pipeline/pipeline-reference.md` 的导入路径表，算子名、参数与
    语义以 case 文档为准；不要用 `import dataflow` 加 `getattr` 探测，或翻
    site-packages 反查算子签名。
-4. **门禁**：Taxonomy 与合成小样通过后必须获得用户明确确认才提交后续全量；
+4. **小样验证**：Taxonomy 与合成小样验证通过后，推进已授权范围内的全量处理；缺少业务判断依据或需要扩大范围时再澄清；
    已有标签的确定性全量统计不设人工门禁，且模型调用必须为零。
 5. **全量**：需要平台执行时，按范式准备实际图并通过 SDK 提交。提交前先按
    llm-pipeline playbook 的「平台全量输入」确认 `input_path` 已指向 Storage 输入，
@@ -315,7 +316,7 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    [挂载进度参考](references/storage-progress.md) 从已知输出目录读取一次；不循环轮询。
    需介入平台任务时先用 `client.studio.stop(task_id)`，确认终态后再修改。
 6. **分诊**：回调后先看 report.json / validation / verdicts，按失败分类决定
-   resume 还是新 run；终止/失败不自动重提交，交用户决策。
+   resume 还是新 run；终止/失败时核实已有回执，修复可恢复的问题，在授权范围内继续执行。
    report.failures 非空时（failures.jsonl：无响应/截止/解析失败的记录），
    把其中的 input 行重组为子集输入补跑同一 pipeline 并合并产出，单条挂起
    不再阻塞整轮（墙钟截止见 llm-pipeline 的 pipeline-reference.md）。子集保留相对图片路径时，

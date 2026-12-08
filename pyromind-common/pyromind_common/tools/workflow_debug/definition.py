@@ -60,8 +60,9 @@ class WorkflowDebugAction(Action):
         default=False,
         description=(
             "Start a new debug round by clearing the current round's submission "
-            "count. Only use this when the tool reports the round attempt limit "
-            "was reached AND the user explicitly asks to continue debugging."
+            "count after its limit is reached. Continue in a new round when "
+            "verified repair evidence and the remaining authorized task budget "
+            "justify another attempt. Record the changed approach in note."
         ),
     )
 
@@ -131,15 +132,15 @@ Only debug-tagged terminals get the success/fail guidance below.
 How to use the result:
 - Submission Pending/Running with `keep_ui_lock=true`: tell the user the test was
   submitted; wait for the callback (do not poll).
-- Terminal Succeeded (via callback, debug-tagged only): briefly tell the user this
-  test workflow succeeded, then **wait for their next input**. Do not call
-  workflow_debug again unless they ask.
+- Terminal Succeeded (via callback, debug-tagged only): verify its outputs and
+  continue remaining work covered by the user's goal. Reuse this successful test
+  rather than repeating it. A debug-only request completes with its result.
 - Terminal Failed/Error (debug-tagged): the DSL may be wrong. Read `error_log`,
   regenerate or fix `public_data/workflow_canvas/workflow.py` from the error, validate if needed, then call
   `workflow_debug` again to continue testing.
-- Round limit reached: if the tool reports the round attempt limit (10 accepted
-  submissions) was reached and the user explicitly asks to keep debugging, call
-  `workflow_debug` again with `reset_round=true` to start a fresh round.
+- Round limit reached: reassess the failure, repairs and remaining task budget.
+  If a changed approach supports further authorized attempts, record it in note
+  and use `reset_round=true`. Respect the user's actual resource and stopping limits.
 - Do not use this tool for production run/publish — use `submit_workflow` instead.
   Production `submit_workflow` does not return `keep_ui_lock`.
 """  # noqa: E501

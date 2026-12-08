@@ -314,7 +314,7 @@ async def test_workflow_submits_directly_once_and_resumes_followup(
             notification.hidden_text
         )
         assert "score saved validation predictions" in notification.hidden_text
-        assert "Do not rerun automatically" in notification.hidden_text
+        assert "decide the next authorized improvement" in notification.hidden_text
     else:
         assert "inference-evaluation" not in notification.hidden_text
         assert "without a training node" in notification.hidden_text
@@ -616,7 +616,7 @@ async def test_pi_tool_exposes_direct_workflow_submission(tmp_path, delegated):
     assert result["details"]["status"] == "submitted"
     assert result["details"]["task_id"] == "task-123"
     receipt_text = result["content"][0]["text"]
-    assert ("The terminal callback resumes your task" in receipt_text) == delegated
+    assert ("resumes your task directly" in receipt_text) == delegated
     assert calls == [
         (
             "conversation-1",

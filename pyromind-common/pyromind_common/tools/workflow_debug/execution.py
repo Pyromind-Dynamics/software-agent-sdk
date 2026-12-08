@@ -61,9 +61,9 @@ class WorkflowDebugSubmissionAction(Action):
         default=False,
         description=(
             "Start a new round by clearing the current round's "
-            "submission count. Only use this when the tool reports "
-            "the round attempt limit was reached AND the user "
-            "explicitly asks to continue debugging."
+            "submission count after its limit is reached, when a verified "
+            "repair and remaining authorized task budget support another "
+            "attempt. Record the changed approach in note."
         ),
     )
 
@@ -133,9 +133,10 @@ class WorkflowDebugSubmissionRunner:
             return WorkflowDebugSubmissionObservation.from_text(
                 text=(
                     f"Reached the maximum of {self._max_attempts} accepted "
-                    "submissions for this round. If the user explicitly asks "
-                    "to continue, call again with reset_round=true to start a "
-                    "new round; otherwise report the remaining failure to the user."
+                    "submissions for this round. Reassess the cause and remaining "
+                    "authorized task budget. If a verified repair supports "
+                    "another attempt, record the changed approach in note and "
+                    "use reset_round=true. Otherwise explain the actual blocker."
                 ),
                 status="Error",
                 attempt=attempts,

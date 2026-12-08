@@ -6,10 +6,12 @@ import logging
 import runpy
 import shlex
 import subprocess
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
+from PIL import Image
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 from requests import HTTPError, Response
@@ -20,6 +22,7 @@ from pyromind_common.platform.credentials import (
     materialize_runtime_environment,
     runtime_environment_prefix,
 )
+from pyromind_common.platform.reward_worker import bind_training_rewards
 from pyromind_common.platform.workflows import (
     DebugBudget,
     DebugBudgetPersistenceError,
@@ -1182,10 +1185,15 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
     script = content / "studio_entry.py"
     script.write_text(
         "import os\n"
-        "def studio_reward(completions):\n"
+        "def studio_reward(completions, *, images=None, cases=None):\n"
         "    assert os.environ['DF_MODEL_NAME'] == 'reviewed-judge'\n"
         "    assert os.environ['DF_API_URL'] == 'https://judge.test/v1'\n"
         "    assert os.environ['DF_API_KEY'] == 'test-only-judge-key'\n"
+        "    records = cases or [{'images': group} for group in (images or [])]\n"
+        "    for record in records:\n"
+        "        refs = record['images']\n"
+        "        refs = [refs] if isinstance(refs, str) else refs\n"
+        "        assert all(ref.startswith('data:image/') for ref in refs)\n"
         "    return [1.0] * len(completions)\n"
     )
     (content / "manifest.json").write_text(
@@ -1236,3 +1244,12 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
     factory_file, factory_name = bound["entry"].rsplit(":", 1)
     reward = runpy.run_path(factory_file)[factory_name](**parameters)
     assert reward(["sample"]) == [1.0]
+    decoded = Image.new("RGB", (2, 2), (255, 0, 0))
+    assert reward(["sample"], images=[[decoded]]) == [1.0]
+    case = {"images": [decoded], "sample_id": "original"}
+    assert reward(["sample"], cases=[case]) == [1.0]
+    assert case["images"][0] is decoded
+    Path(factory_file).write_text("raise RuntimeError('outdated worker')\n")
+    bind_training_rewards(request["workflow"])
+    refreshed = runpy.run_path(factory_file)[factory_name](**parameters)
+    assert refreshed(["sample"], images=[[decoded]]) == [1.0]

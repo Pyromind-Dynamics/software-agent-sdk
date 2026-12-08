@@ -5,8 +5,9 @@
 Project 任务使用 `PYROMIND_PROJECT_EXECUTIONS`，按当前批准计划的 project、task、attempt
 精确匹配，不按阶段顺序或列表首项猜测。每次恢复执行时读取当前环境，不复用上轮关联值。
 `is_current_turn` 仅提示调度器本轮选中的任务。用户在对话中继续已批准的实验时，可以直接提交匹配且已就绪的 attempt。
-任务有 `blocked_by`、`waiting_for` 或缺少本次操作的 `out_ids` 时不提交，交回 Runtime
-调度；不得退回 `PYROMIND_TASK_CONTEXTS` 绕过。上游平台任务成功不等于下游已满足全部执行条件。
+任务有 `blocked_by` 时核对并推进可完成的前置工作；`waiting_for` 表示等待已提交任务的回调。
+缺少本次操作的 `out_ids` 时核对计划和前置回执，由 Runtime 更新调度；不拼造关联值，
+不得退回 `PYROMIND_TASK_CONTEXTS` 绕过。上游平台任务成功不等于下游已满足全部执行条件。
 
 以下 `project_id`、`plan_task_id`、`attempt` 来自当前批准计划；`operation_kind` 按本次
 提交用途选择，例如训练为 `workflow_run`、评测为 `evaluation`、数据准备为 `data_preparation`。
@@ -37,7 +38,7 @@ out_id = entry["out_ids"][operation_kind]
 ## 提交与等待
 
 提交前完成计划、脚本和配置修改，并保存已知的运行标识与产物目录。
-提交调用输出真实 `task_id` 和状态后，直接向用户回报并结束当前轮次，等待 Runtime 终态回调；
-不再另调工具修改 `workflowPLAN.json`、查询状态或读取未完成产物。
-回调恢复后，再用已保存的任务 ID 核对结果、更新账本并交付报告。
+提交调用输出真实 `task_id` 和状态后，保存回执并简报进度。Runtime 在任务等待期间挂起执行，
+终态回调后自动接续原目标，无需用户再次发消息。正常等待依赖回调，避免轮询或读取未完成产物。
+回调恢复后，用已保存的任务 ID 核对结果、更新账本并继续剩余的数据、训练、评测或报告工作。
 创建没有返回任务 ID 时，主动用 `client.studio.list()` 按提交名称和时间查找，再按实际工作流或输出目录核实归属。找到已创建的任务就沿用其 ID 继续；确认创建失败后修复重试。结果仍有歧义时说明核对结果。

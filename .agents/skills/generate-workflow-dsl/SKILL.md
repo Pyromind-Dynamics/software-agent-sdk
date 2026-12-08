@@ -4,7 +4,8 @@ description: >-
   为 Pyromind 生成、修改或校验工作流 Python DSL，包括单节点工作流和模型训练。
   用于修改画布、检查 workflow.py、SFT/DPO/GRPO 或其他平台节点工作流；
   基模 Benchmark、训后效果评测、GT 对比和报告统一使用 inference-evaluation。
-  负责按需读取节点契约、绑定产物并校验 DSL。不执行正式工作流，不在训练生成场景自动清洗数据。
+  负责读取节点契约、绑定产物并校验 DSL。已授权的执行衔接 workflow-execution，
+  测试衔接 debug-workflow；仅生成请求交付 DSL。不在训练生成场景自动清洗数据。
 ---
 
 # 生成 Pyromind 工作流
@@ -38,7 +39,7 @@ description: >-
 - SFT 的 `wandb_config` 必填；DPO/GRPO 的该输入可选，保留用户已有有效配置，需记录训练曲线时连接。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
 - Studio 的 `wandb_api_key` 接收实际 API Key。用户在会话中明确授权当前任务使用时，获批的 Train 终端可使用 `WANDB_API_KEY`。经项目 SDK 提交的 DSL 可以在 `PyroMindWandbConfigBuilderNode.wandb_api_key` 中使用 `"WANDB_API_KEY"`，由 SDK 在提交前填入实际值。直接调用普通 Builder 时需要实际值。回复、日志、报告和固化快照不回显真实 Key。
 - 在 Train 回合开始前，通过 `PYROMIND_PROJECT_EXECUTIONS` 中对应 Train 任务的 `wandb_configured` 查看用户已提供的配置。该字段为 `true` 时，可完成当前阶段的交接，由获批的 Train 回合读取密钥并提交工作流。
-- 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败停止，不伪造路径。
+- 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败时根据错误修复并重试，不伪造路径；确实无法上传时说明具体阻塞。
 - 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接落图。
 
 缺少目标节点定义时，在当前会话 terminal 用 `"$PYROMIND_SDK_PYTHON"` 只读查询。

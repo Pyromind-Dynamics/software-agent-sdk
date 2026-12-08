@@ -24,7 +24,7 @@ runner 的硬截止、心跳、账本与 verdicts 契约；agent 不持有长任
 
 ## 架构边界
 
-- `data-processing` 负责统一路由和用户确认门禁。
+- `data-processing` 负责统一路由、小样验证和按原任务授权接续执行。
 - 本 case 描述具身数据契约、质量门和执行顺序。
 - EDP 渲染和分片准备函数保留冻结运行时；**禁止**
   手工逐条创建沙箱并执行命令、手工搭建替代画布、使用已弃用
@@ -74,7 +74,7 @@ runner 的硬截止、心跳、账本与 verdicts 契约；agent 不持有长任
       "episode_id": "episode_index",
       "source": {"fixed": "/workspace/datasets/<name>"},
       "work_root": {"fixed": "/workspace/.pyromind-agent/<conversation>/embodied-cleaning/<run-id>"},
-      "task_text": {"fixed": "<一次性向用户确认的 dataset 级 task text>"},
+      "task_text": {"fixed": "<依据数据集元信息或用户任务确定的 dataset 级 task text>"},
       "motion_speed_threshold": {"fixed": 0.02},
       "idle_min_duration_s": {"fixed": 1.5},
       "context_s": {"fixed": 0.5},
@@ -94,8 +94,8 @@ runner 的硬截止、心跳、账本与 verdicts 契约；agent 不持有长任
   把 N 次 create/pip-install 摊薄成每分片一次；tmax 每条记录镜像不同，
   保持默认 `per_record` 逐条隔离。小数据集（≤ ~20 episodes）也可直接用
   runtime 的 `--mode full` 单沙箱跑全量，不走编排。
-- task text / 阈值是**全数据集一次确认**的门禁产物，作为模板 fixed 值写入；
-  用户确认前禁止渲染/提交。
+- task text 优先从任务说明与数据集元信息确定，阈值依据任务与小样结果选择，作为模板 fixed 值保存。
+  只有无法确定业务语义或用户要求人工审核时才请求确认。
 - merge 记录（单条）用 `embodied-cleaning-merge` profile 单独提交，其
   config_json 含 `work_root` / `target` / `expected_episode_ids`。
 
@@ -116,16 +116,16 @@ runner 的硬截止、心跳、账本与 verdicts 契约；agent 不持有长任
    自采集源先构建并上传 episode 索引（见上）。
 0. **无需 wheel 预置**：runtime wheel 已内置于 skill bundle，由 EDP 分片
    随冻结包自动暂存；提交报"wheel bundle is missing"才是部署配置错误。
-2. EDP 渲染任务 渲染 episode 分片（shard_size 与用户确认）。
+2. EDP 渲染任务渲染 episode 分片，按样本耗时和资源配额选择 shard_size。
 3. **plan 阶段**：对代表 episode 先小样跑 `--mode plan`（或以 smoke 片代替），
    向用户展示 representative plan + inspection 摘要。
-4. 用户一次性确认：task text、子任务区间约定、next-state 动作约定、阈值、
-   target path。
+4. 按任务说明、数据契约及小样验证确定 task text、子任务区间、next-state 动作约定、
+   阈值和 target path；仅对缺失的业务事实向用户澄清。
 5. EDP 分片业务参数显式填写 `manifest`、`limit=3`、
    `profile_name="embodied-cleaning"`
    smoke → verdicts 分诊（镜像缺件类 error 单独分桶，可修镜像回收）。
-6. 用户确认后默认串行全量提交（每次一片，终态后再提交下一片）；仅当
-   用户明确要求时才并发 2-5 片。按[挂载进度参考](../../../storage-progress.md)
+6. 小样验证后继续已授权的全量处理，按资源和任务配额选择串行或并发 2-5 片。
+   按[挂载进度参考](../../../storage-progress.md)
    从实际分片输出目录读取进度；任务终态仍等待平台回调。
 7. 全部 episode 终态后提交 merge 记录（`embodied-cleaning-merge`），
    Kafka 回调后校验 target 发布物与聚合 report（直读 `/workspace`）。

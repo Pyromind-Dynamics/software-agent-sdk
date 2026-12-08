@@ -168,8 +168,10 @@ def test_approved_plan_explains_who_submits_the_current_dataset(
         assert (detail in instructions) is requires_studio
 
 
+@pytest.mark.parametrize("consumer_status", ["failed", "succeeded"])
 async def test_train_waits_for_verified_dataset_studio_outputs(
     stopped_project,
+    consumer_status,
 ):
     case = stopped_project
     dataset = case.task.model_copy(
@@ -294,7 +296,7 @@ async def test_train_waits_for_verified_dataset_studio_outputs(
     )
     case.runtime.register_external_task(
         project.conversation_id,
-        {"task_id": "124", "kind": "workflow_run", "status": "failed"},
+        {"task_id": "124", "kind": "workflow_run", "status": consumer_status},
     )
     queued_train = train_attempt.model_copy(
         update={

@@ -23,7 +23,8 @@ print(staged.replay_declaration_path)
 ```
 
 将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。
-出现 `artifact_unavailable` 时停止。使用校验返回的 `validated_workflow_path`，`workflow_name` 取 `staged.name`。
+出现 `artifact_unavailable` 时核对冻结资产与实际图，修复并重新校验；仍不可用时说明具体缺口。
+使用校验返回的 `validated_workflow_path`，`workflow_name` 取 `staged.name`。
 从 `PYROMIND_PROJECT_EXECUTIONS` 选择当前任务和尝试提供的 `out_ids["evaluation"]` 作为 `out_id`。
 记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
 先为实际校验图附加绑定再提交，不重新 staging。

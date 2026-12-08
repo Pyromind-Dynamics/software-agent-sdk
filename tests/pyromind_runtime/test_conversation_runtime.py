@@ -1036,7 +1036,10 @@ async def test_runtime_owns_workflow_debug_callback_policy(tmp_path) -> None:
     assert failed.trigger_turn is True
     assert failed.reset_attempt_budget is False
     assert succeeded.reset_attempt_budget is True
-    assert "do not submit workflow_debug again" in succeeded.hidden_text
+    assert "continue remaining work covered by the user's goal" in (
+        succeeded.hidden_text
+    )
+    assert "wait for the next request" not in succeeded.hidden_text
     await runtime.close()
 
 

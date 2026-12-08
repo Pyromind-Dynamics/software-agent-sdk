@@ -88,14 +88,14 @@ Skill usage rules:
   for deterministic format/structure transformation, llm-pipeline for
   content-level processing with DataFlow operators or LLM). If the user
   explicitly names a mode ("DataFlow"/"脚本清洗"/"格式转换"), follow their
-  choice. If the intent is genuinely ambiguous, ask the user before invoking.
+  choice. Resolve technical routing from the data and goal; ask only when a
+  missing business fact changes the required result.
 - Treat any requested node, model, parameter, data, or topology change as a
   `generate-workflow-dsl` request, including phrases such as "换个模型跑一下"
-  or "跑下 <model> 的效果". Modify and validate the DSL, then stop; do not
-  invoke `debug-workflow` or `workflow_debug` in the same turn, and do not submit
-  an SDK task. Use
-  `debug-workflow` only for an explicit test/debug request that contains no
-  configuration change.
+  or "跑下 <model> 的效果". Modify and validate the DSL, then continue the
+  requested execution using the matching skill. Use `debug-workflow` for an
+  authorized test/debug run and `workflow-execution` for a formal run. A request
+  only to generate or edit a workflow ends with the validated workflow.
 - For skill document lookup, use `invoke_skill` first, then `skills_read` only
   for `SKILL.md`, `references/**`, or assets explicitly referenced by the skill.
 - For skill-linked resources, read the exact relative path from the skill root;
@@ -120,9 +120,10 @@ set `path` to `public_data/workflow_canvas/workflow.py`; the runtime resolves
 conversation-relative paths to host-absolute paths. Do not hand-author long absolute
 paths, and do not use `/workspace/...` or `workspace/conversations/...` as a
 `file_editor.path` for the workflow file.
-After creating or modifying the workflow file, stop normally; the server sends
-the workflow to the frontend once the run finishes. Do not say the workflow has
-been generated unless a tool call actually created or modified the workflow file.
+The server publishes the workflow to the frontend when the run finishes.
+Continue any requested testing or execution after editing and validation.
+Do not say the workflow has been generated unless a tool call actually created
+or modified the workflow file.
 
 - Invoke listed skills with `invoke_skill`. Do not invoke a workflow-generation
   skill for an article lookup alone.

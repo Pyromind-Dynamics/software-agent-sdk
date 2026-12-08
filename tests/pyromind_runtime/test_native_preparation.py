@@ -199,6 +199,7 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
                 "reward_approval_id",
                 "baseline_run_id",
                 "route_evidence",
+                "start_execution",
             }
             if concurrent_edit:
                 assert "Review context changed" in json.dumps(captured[2]["messages"])

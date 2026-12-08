@@ -17,8 +17,10 @@ from pyromind_common.platform.preparation import StagingDirectory
 
 REWARD_FACTORY_FILENAME = "pyromind_reward_worker.py"
 REWARD_FACTORY_SOURCE = """\
+import base64
 import hashlib
 import importlib.util
+import io
 import os
 import sys
 import threading
@@ -26,6 +28,25 @@ from contextlib import contextmanager
 from functools import wraps
 
 _LOCK = threading.RLock()
+
+
+def _image_reference(value):
+    if value is None:
+        return None
+    if isinstance(value, (str, os.PathLike)):
+        return os.fspath(value)
+    if isinstance(value, (list, tuple)):
+        return [_image_reference(item) for item in value]
+    from PIL import Image
+
+    if isinstance(value, Image.Image):
+        buffer = io.BytesIO()
+        value.save(buffer, format="PNG")
+        return (
+            "data:image/png;base64,"
+            + base64.b64encode(buffer.getvalue()).decode("ascii")
+        )
+    return value
 
 
 @contextmanager
@@ -55,6 +76,14 @@ def build_reward(entry, environment):
 
     @wraps(score)
     def reward(*args, **kwargs):
+        if "images" in kwargs:
+            kwargs["images"] = _image_reference(kwargs["images"])
+        if kwargs.get("cases") is not None:
+            kwargs["cases"] = [
+                {**case, "images": _image_reference(case["images"])}
+                if "images" in case else case
+                for case in kwargs["cases"]
+            ]
         with _environment(environment):
             return score(*args, **kwargs)
 
@@ -93,6 +122,13 @@ def bind_training_rewards(workflow: dict[str, Any]) -> None:
         data = node.get("data", {})
         config = data.get("config", {})
         entry = config.get("entry")
+        if (
+            data.get("nodeType") == "RewardItemBuilderCustomNode"
+            and isinstance(entry, str)
+            and entry.endswith(f"/{REWARD_FACTORY_FILENAME}:build_reward")
+        ):
+            Path(entry.rsplit(":", 1)[0]).write_text(REWARD_FACTORY_SOURCE)
+            continue
         if (
             data.get("nodeType") != "RewardItemBuilderCustomNode"
             or not isinstance(entry, str)

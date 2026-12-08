@@ -119,7 +119,8 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 提交前按[任务关联与等待约定](../workflow-execution/references/submission-context.md)
 选择上下文并完成计划、脚本和配置修改。Project 评测使用匹配 project/task/attempt 的
 `out_ids["evaluation"]`；未就绪或缺少关联值时不提交，也不退回通用上下文。
-提交调用输出任务 ID 和状态后结束当前轮次，回调恢复后再更新账本。
+保存提交调用返回的任务 ID 和状态并简报进度。Runtime 在终态回调后自动恢复，
+核验结果、更新账本并继续原目标中的剩余工作，无需用户再次发消息。
 
 `validated_workflow_path` 是校验工具返回的实际图，`staging_directory` 是本次准备的运行目录。
 以下示例仅用于非 Project 评测，
@@ -179,7 +180,7 @@ print(task.task_id, task.status)
 回调后直读 output_dir 下的 report.json 和 metrics.json，核对样本数、
 成功 prediction 数、完成评分数、通过率及执行错误。平台成功且计划要求的执行产物可读时，
 记录 Eval 执行完成。报告如实列出质量未达标、模型返回无效、评分覆盖不足
-等结果及其影响。指标未达标时保留本次评测报告，有下一步决策时交给用户确认。
+等结果及其影响。指标未达标时保留评测报告。在已授权的模型改进闭环中，结合训练指标、badcase 和数据分布决定下一轮实验并继续执行；需要范围外资源或用户独有业务取舍时再澄清。
 实际执行失败或必需的产物缺失、不可读时，记录对应的技术原因。
 
 评测报告的**首选交付链接**是

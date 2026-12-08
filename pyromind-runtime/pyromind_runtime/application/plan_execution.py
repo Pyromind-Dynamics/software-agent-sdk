@@ -863,8 +863,10 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "evidence_paths. "
         "The Runtime confirms analysis completion after report registration. "
         "Before requesting the next submission context, record completed execution "
-        "and its verified outputs. Keep unsubmitted work pending when blocked_by is "
-        "reported by the SDK, then end the turn so the Runtime can dispatch it. "
+        "and its verified outputs. When the SDK reports blocked_by, inspect the named "
+        "prerequisites and complete or repair the available authorized work. Keep "
+        "dependent work pending until its inputs are ready; Runtime dispatches it "
+        "after the prerequisite records are updated. "
         "Keep the terminal platform submission and plan updates in separate calls. "
         "Record the verified submission's task ID with the file edit or write tool. "
         "If the terminal refused a mixed command before execution, separate the two "
@@ -1260,7 +1262,14 @@ def accepts_pending_retry(
     ):
         # The Studio job ran, but the required model artifacts were not delivered.
         return True
-    return outcomes <= failed | {"succeeded"} and bool(outcomes & failed)
+    return outcomes <= failed | {"succeeded"} and (
+        bool(outcomes & failed)
+        or (
+            bool(outcomes)
+            and previous.state == "succeeded"
+            and (previous.stage_snapshot or {}).get("kind") in {"train", "eval"}
+        )
+    )
 
 
 def independent_plan_steps(

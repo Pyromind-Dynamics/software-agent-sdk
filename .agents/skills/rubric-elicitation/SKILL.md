@@ -22,6 +22,11 @@ description: 在确认计划前，为需要人工定义质量标准的 RL 任务
 
 需要视觉语义时可复制 [视觉 Reward 候选模板](references/visual_reward.py) 到候选目录作为 reward.py。模板的 calibration.json 首项为 {"judge_model":"本轮已核验的精确模型标识"}，若同一模型有多个网关，可同时指定 judge_profile 为 text 或 vision，后续项是经复核的示例。模板读取原图、预测、任务指令、同版规则及确认示例，逐项选择 fail／partial／pass；按任务约定调整离散等级、权重、聚合和实际数据映射。分别验证 Prepare、Studio 训练和评测 worker 能读取原图和同一授权 Judge 配置，记录非空 scored_batch 和冻结摘要。
 
+冻结前，用当前训练 reader 解码后的少量真实样本，按训练回调的批量结构调用 `studio_reward`。
+图片入口兼容 reader 实际返回的 `PIL.Image.Image`，以及评测中的路径和 data URL，统一转换后供 `score_case` 使用。
+对照同一样本的逐例评分，核对分数个数、有限值和图片内容；有多图样本时保留其对应关系。
+这项接口小样可在本地或 CPU 环境完成。使用 Pillow 等图片依赖时，将其写入候选的 requirements。
+
 在 `public_data/rubric_work/` 保存草稿、case 索引、版本和反馈。生成复用键包含输入、任务描述、模型版本和生成配置，评分复用再加输出和评分包摘要。凭据、模型地址和签名 URL 由运行环境提供。
 
 ## 冻结和计划

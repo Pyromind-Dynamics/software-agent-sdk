@@ -115,7 +115,7 @@ print(task.task_id, task.status)
 在同一次 SDK 提交脚本中，将 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`
 保存到绝对路径 `/workspace/agent-runs/<conversation_id>/prepare-init.json`，再输出任务号和状态。
 产物目录为 `staging.storage`，训练准备使用 `purpose="training_plan"`，单独评测使用 `"evaluation_only"`。
-提交成功后结束当前轮次，不再另调 write 或 terminal 补回执；回调后再读取和更新。
+提交成功后保存任务回执并简报进度。Runtime 等待终态回调后自动恢复，继续核验基线和推进原训练目标。
 报告任务 ID，等待回调后读原目录的 report.json 和 predictions.jsonl。恢复先读回执，复用已完成的推理。Runtime 根据已验证产物接续规划。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
@@ -124,7 +124,7 @@ print(task.task_id, task.status)
 - 基模已能生成有意义的候选，奖励可由既定规则验证：选规则 RL。奖励依赖人工取舍或多维偏好：进入 rubric-elicitation，用真实预测发起校准卡。
 - 关键证据缺失时指出哪项会改变路线，用最小补测或具体选择题解决。达到目标可结束。
 
-用户给的样本足以完成本轮目标时，按给定数据和预算提交计划，注明小样本能验证的内容。扩大语料、额外人审或正式训练可作为后续建议，留到审阅之后决定。
+用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
 
 训练请求在路线确定后，用 set_preparation_plan 提交训练方法和路线依据。Runtime 默认绑定本会话已完成的基线。rubric-RL 在用户批准并保存 Reward 包后即可提交。明确的仅评测请求在报告处结束。
 
@@ -177,7 +177,7 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 }
 ```
 
-提交成功后沿用聊天中的计划预览，用户可继续修改；用户点击“创建并启动”后执行计划中的待办任务。
+用户已要求执行训练或模型改进闭环时，在 set_preparation_plan 传 start_execution=true，直接启动已授权范围内的计划。仅要求规划时保存预览，start_execution=false。
 创建后将已批准的计划原样保存到 `public_data/workflowPLAN.json` 的 `plan` 字段，保留 `plan.tasks`，由主会话执行已确认的入口任务。
 执行中按任务 ID 更新 `runtime.tasks`，记录当前 `attempt` 和实际执行状态。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。

@@ -2,7 +2,7 @@
 
 - **基底**：沙箱小样（`sandbox_sample.py` 直参优先，用法见 [terminal-cli](../../terminal-cli.md)；
   它在会话沙箱内隔离子进程执行 DataFlow 算子）→
-  用户确认后平台全量（普通准备函数 + SDK）
+  小样验证后在已授权范围内平台全量（普通准备函数 + SDK）
 - **适用**：内容级处理——规则清洗（词数/语言/MinHash 去重/PII/毒性/HTML）、
   LLM 生成与改写、质量评分、格式化；覆盖 SFT、推理、代码、知识问答、
   Agentic RAG、多轮对话、Function Call、质量评估、Text2SQL、化学抽取和
@@ -10,7 +10,7 @@
 - **不适用**：纯格式转换/字段映射/简单过滤 → format-conversion；
   需在特定环境执行复杂流程的编排式处理（验证/筛选/执行判定）→ environment-processing
 
-先在沙箱验证最多 3 条 Sample；用户明确确认后，才提交 Pyromind 全量任务。
+先在沙箱验证最多 3 条 Sample；验证通过后，直接推进用户已授权的 Pyromind 全量任务。
 本页字段是 `pyromind_common.platform.scene_options.PipelineOptions` 的业务参数。
 `pyromind_common.platform.preparation.prepare_pipeline` 支持 `model_profile="none"`、`"text"`、`"vision"`。
 冻结脚本和运行库后，用 `validate_workflow_dsl` 校验，再由
@@ -21,7 +21,7 @@
 - 工作区中间文件放在 `public_data/data-preparation/`。
 - Storage 挂载为 `/workspace`，直接用 `read`/`terminal` 查看数据和平台产物，
   `sandbox_sample.py` 的输入也直接写 `/workspace/...`。
-- `sandbox_sample.py` 只运行沙箱小样；用户确认前不得提交平台全量。
+- `sandbox_sample.py` 只运行沙箱小样；验证通过后继续已授权的全量处理。
 - 平台全量输入必须已经存在于 Storage：`input_path` 不接受工作区路径。
   工作区写好的 Manifest 直接写到图片所在的 Storage 目录 `/workspace/<dir>/`
   （见[平台全量输入](#平台全量输入)）。
@@ -106,11 +106,11 @@ EchoMind 完整 Dataset 小样使用主 Skill 的 `run_pipeline_locally` 示例�
    `processed.jsonl`、`validation.json` 和 `report.json`。
 5. Sample 结果不符合预期（质量、格式、字段映射等问题）时，直接修正 pipeline 并
    重新试跑，直到结果符合预期；迭代过程不向用户展示。
-6. 展示符合预期的 Sample 结果并等待用户明确确认。
+6. 记录符合预期的 Sample 结果；在现有执行授权内继续，缺少业务判断依据或需要扩大范围时再澄清。
 7. 确认输入已按[平台全量输入](#平台全量输入)落到 Storage 后，提交
    DataFlow 全量任务，业务参数使用 `mode="full"`；先准备并发布冻结资产，通过保留的
    `validate_workflow_dsl` 取得实际图，再调用 `pyromind_common.platform.workflows.submit_workflow`。
-   取得真实任务 ID 后结束本轮等待回调。收到 Kafka callback 后，直接读取
+   保存真实任务 ID 和回执，Runtime 等待 Kafka callback 后自动接续，直接读取
    `/workspace/<output_dir>/report.json`；如失败，再查看同目录的
    `failure.json`、`validation.json` 和必要的
    `llm_calls.jsonl`。
@@ -121,7 +121,7 @@ EchoMind 完整 Dataset 小样使用主 Skill 的 `run_pipeline_locally` 示例�
    - 旧结果仍可用：`mode="resume"`，沿用原 `resume_run_id` 和冻结目录；无变更时省略
      脚本复用冻结运行库，有变更时提供覆盖 pipeline/prompt/model/schema/runtime 实际变化的
      `reuse_assessment` 和可选新脚本。修订另存，原资产不覆盖；不得更换原输入。
-   - 旧结果不可用：重新执行 Sample、人工确认并创建新的 full run。
+   - 旧结果不可用：修正后重新验证 Sample，在已授权范围内创建新的 full run。
 9. 提交后需要查看进度时，按[挂载进度参考](../../storage-progress.md)，将已保存的实际
    `output_dir` 交给普通 `read_progress`，读取计数、ETA 和最近产出一次，不循环轮询。
    若用户预览后发现不符合预期、要介入调整，先用 `client.studio.stop(task_id)` 停止平台任务。

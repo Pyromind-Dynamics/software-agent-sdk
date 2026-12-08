@@ -24,7 +24,8 @@
 ## 沙箱路径（默认）
 
 1. 查看用户给出的 Storage 路径：直接读 `/workspace/<path>`。目录包含多个候选文件时，
-   先让用户确认输入；确认字段语义、对话分组、过滤规则、system prompt 和有损转换。
+   结合现有计划、schema 和样本定位输入，沿用已明确的字段语义、分组和转换要求。
+   仅对无法从证据确定且影响结果的业务含义或有损取舍向用户澄清。
 2. 做标准格式转换时使用 [target-formats.md](target-formats.md)：完整的
    prompt/chosen/rejected 自动按 DPO 清洗，不丢弃任一分支；其他数据输出 messages。
    筛选已有平铺 Vision 数据供对应 Builder 使用时，保留原图片列和监督列。
@@ -34,8 +35,8 @@
 4. 先跑小样或全量并打印保留/丢弃计数，再按交付格式
    校验输出：顶层字段、messages 角色与 content、DPO 三分支都要检查。校验失败
    修改脚本重跑，不要把未校验的产物交给用户。
-5. 校验通过后展示最多三条结果并等待用户明确确认；未通过的试跑迭代不向用户展示。
-6. 用户确认后再跑全量，产物落在 `/workspace` 下并报告路径与统计。
+5. 校验通过后记录最多三条结果，在用户已授权的范围内继续全量处理；未通过的试跑迭代不向用户展示。
+6. 全量产物落在 `/workspace` 下，核验后报告路径与统计，并继续原任务的后续步骤。
 
 ### 平铺 Vision 训练清单
 
@@ -76,20 +77,21 @@ write_split(output_dir / "val.jsonl", val_rows, val_image_root)
    `limit=3`。保存 `run_id` 及 `pyromind_common.platform.preparation.StagingDirectory`；
    `staging.storage` 是冻结文件与产物的 Storage 目录，须与本地或挂载目录准确对应。
    直接使用 `/workspace/<dir>/<name>`，由准备函数转换平台内部路径，不手工删除挂载前缀。
-   提交后结束本轮，等待完成通知。
+   保存提交回执，Runtime 在终态回调后自动接续结果核验与后续工作。
 3. 收到通用 callback 后，读取提交时保存的 `run_id` 和 `staging.storage`。
    按该 Storage 目录（如 `/workspace/runs/xxx`）直读 `report.json` 和 `output.jsonl`。
    `report.json` 包含格式校验、统计、错误样本和 checkpoint。格式失败或存在系统性
    清洗错误时修改脚本并创建新的试跑，不恢复错误 run。失败且没有报告时按启动失败
    处理，不要解码 callback 的不透明 `error_log`。
-4. 格式和语义检查通过后，展示最多三条结果并等待用户明确确认；未通过的试跑迭代
-   不向用户展示。确认后优先用
+4. 格式和语义检查通过后，记录最多三条结果，在用户已授权的范围内继续全量处理；未通过的试跑迭代
+   不向用户展示。验证通过后优先用
    `<sample_output_dir>/clean_script.py` 创建一个不传 `limit` 的新全量 run。
 5. 只有平台或进程中断且脚本逻辑正确时，才传原 `input_path` 和
    `resume_run_id` 恢复；恢复时不传新脚本。Pending/Running 时等待 callback，
    不重复提交。
-6. 提交返回不透明 400、且本地 preflight 已通过时，不要原样重试。向用户报告平台
-   提交失败，并按默认沙箱路径继续完成转换；用户明确要平台产物时再排查平台侧。
+6. 提交返回不透明 400 时，核对实际图、输入、冻结资产及平台错误，修复后重试。
+   平台确实不可用且原任务允许本地交付时，按默认沙箱路径完成转换并说明限制；
+   原目标需要 Studio 回执时保留真实阻塞，不以本地成功代替平台完成。
 
 ## 平台脚本契约
 

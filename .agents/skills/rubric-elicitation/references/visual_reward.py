@@ -1,6 +1,6 @@
 """Candidate template for a weighted visual rubric using discrete levels.
 
-Each input record has 'images' containing mounted paths or embedded image URLs.
+Each record has 'images' containing paths, embedded URLs or decoded PIL images.
 calibration.json contains the reviewed demonstrations for the current rubric.
 Set the authorized vision profile's DF_API_URL, DF_MODEL_NAME and DF_API_KEY
 in every execution environment, including the training worker.
@@ -9,11 +9,14 @@ in every execution environment, including the training worker.
 from __future__ import annotations
 
 import base64
+import io
 import json
 import mimetypes
 import os
 import urllib.request
 from pathlib import Path
+
+from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parent
@@ -22,15 +25,23 @@ LEVELS = {"fail": 0.0, "partial": 0.5, "pass": 1.0}
 
 def parse_record(record):
     images = record.get("images")
-    if isinstance(images, str):
+    if isinstance(images, (str, os.PathLike, Image.Image)):
         images = [images]
+    if isinstance(images, tuple):
+        images = list(images)
     if not isinstance(images, list) or not images:
         raise ValueError("Visual scoring requires original images for this prediction")
     return {"images": images}
 
 
 def image_part(reference):
-    if reference.startswith("data:image/"):
+    if isinstance(reference, Image.Image):
+        buffer = io.BytesIO()
+        reference.save(buffer, format="PNG")
+        url = "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode(
+            "ascii"
+        )
+    elif isinstance(reference, str) and reference.startswith("data:image/"):
         url = reference
     else:
         path = Path(reference)

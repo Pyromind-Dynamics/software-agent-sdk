@@ -23,6 +23,7 @@ from pyromind_runtime.application.preparation import (
 from pyromind_runtime.domain.commands import CreateProjectCommand, UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import (
     ExperimentContext,
     PlanConflictError,
@@ -148,6 +149,7 @@ def test_plan_submission_schema():
         "reward_approval_id",
         "baseline_run_id",
         "route_evidence",
+        "start_execution",
     }
     assert {"training_method", "reward_approval_id"}.isdisjoint(schema["required"])
     assert {"goal", "stages", "tasks"} <= set(
@@ -474,8 +476,9 @@ def test_preparation_policy_rejects_removed_checklist_fields(preparation_setup, 
         PreparationPolicy.model_validate({**policy.model_dump(), field: {}})
 
 
+@pytest.mark.parametrize("start_execution", [False, True])
 async def test_runtime_snapshot_restore_and_project_notification(
-    preparation_setup, ready_request, tmp_path, monkeypatch
+    preparation_setup, ready_request, tmp_path, monkeypatch, start_execution
 ):
     store, owner, policy = preparation_setup
     adapter = FakeAdapter()
@@ -512,12 +515,32 @@ async def test_runtime_snapshot_restore_and_project_notification(
                 context,
             )
         revision = await runtime.preparation_revision(owner.conversation_id, context)
+        if start_execution:
+            runtime._store(owner.conversation_id).append(
+                ProductEvent(
+                    conversation_id=owner.conversation_id,
+                    type="status.changed",
+                    payload={"status": "running"},
+                    run_id="preparing",
+                )
+            )
+            ready_request = ready_request.model_copy(update={"start_execution": True})
         result = await runtime.preparation_call(
             owner.conversation_id,
             "set_preparation_plan",
             ready_request.model_dump(mode="json"),
             replace(context, preparation_revision=revision),
         )
+        if start_execution:
+            assert result["phase"] == "executing"
+            project = store.project(owner)
+            assert project is not None
+            saved = runtime._store(owner.conversation_id).load_snapshot()
+            assert any(
+                task.get("task_id") == f"project-start:{project.project_id}"
+                for task in saved.experiment_queue or ()
+            )
+            return
         assert result == {"phase": "ready", "revision": 1}
         snapshot = await runtime.get_snapshot(owner.conversation_id, context)
         assert snapshot.preparation is not None

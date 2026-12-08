@@ -108,7 +108,7 @@ async def test_manager_summaries_rank_newer_saved_chat_activity(tmp_path):
 
 @pytest.mark.parametrize("open_first", [True, False])
 async def test_bound_report_delivery_stays_in_main_agent(
-    tmp_path, open_first, preparation_setup, monkeypatch
+    tmp_path, open_first, preparation_setup, monkeypatch, completion_review_response
 ):
     preparation, owner, policy = preparation_setup
     snapshots = FileArtifactSnapshots(tmp_path / "storage")
@@ -120,7 +120,10 @@ async def test_bound_report_delivery_stays_in_main_agent(
     )
 
     async def main_model(request):
-        requests.append(await request.json())
+        payload = await request.json()
+        if (review := completion_review_response(payload)) is not None:
+            return review
+        requests.append(payload)
         chunks = [
             dict(
                 choices=[
@@ -499,7 +502,7 @@ async def test_saved_report_remains_readable_without_chat_delivery(
 
 
 async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
-    preparation_setup, tmp_path, monkeypatch
+    preparation_setup, tmp_path, monkeypatch, completion_review_response
 ):
     preparation, owner, policy = preparation_setup
     root = tmp_path / "conversations"
@@ -524,7 +527,10 @@ async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
     tool_receipts = []
 
     async def main_model(request):
-        main_requests.append(await request.json())
+        payload = await request.json()
+        if (review := completion_review_response(payload)) is not None:
+            return review
+        main_requests.append(payload)
         if not first_main_model.is_set():
             first_main_model.set()
             await release_main.wait()

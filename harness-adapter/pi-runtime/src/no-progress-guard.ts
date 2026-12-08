@@ -15,8 +15,8 @@ import { isRecord } from "./protocol.js";
 /** Appended to the second identical result, before any call is blocked. */
 const REPEATED_RESULT_NOTICE =
   "[no new information: this call returned the same result as the identical " +
-  "previous call, so repeating it cannot add anything. Change approach or " +
-  "report what you have.]";
+  "previous call, so repeating it cannot add anything. Change approach and " +
+  "continue the remaining authorized work.]";
 
 const REPEATED_RESULT_NOTICE_AT = 2;
 const REPEATED_CALL_BLOCK_AT = 3;
@@ -30,8 +30,8 @@ const UNGUARDED_TOOLS = new Set(["df_check_progress"]);
 const BLOCK_REASON =
   "Blocked: this exact call already returned the same result " +
   `${REPEATED_CALL_BLOCK_AT} times, so it cannot produce new information. ` +
-  "Stop repeating it and report what you have found, or ask the user how to " +
-  "proceed.";
+  "Use the existing result, change approach or repair the inputs, then continue " +
+  "the authorized task. Report a blocker only when further progress is unavailable.";
 
 const INVALID_ARGUMENTS_BLOCK_REASON =
   "Blocked: this exact call already failed argument validation. Correct the " +

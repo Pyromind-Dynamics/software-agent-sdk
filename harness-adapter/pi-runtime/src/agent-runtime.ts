@@ -147,6 +147,8 @@ export class PiAgentRuntime {
         } : {}),
         onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
         automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
+        completionReviewAllowed: async () => !this.stageRunning() &&
+          (params.await_external_tasks !== true || !await this.waitingForExternalTask()),
         onSubagentWake: (text) => this.subagentWakeTexts.add(text),
         currentUserCommandId: () => this.latestUserCommandId,
       },

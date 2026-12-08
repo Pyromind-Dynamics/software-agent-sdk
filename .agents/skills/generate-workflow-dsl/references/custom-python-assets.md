@@ -88,7 +88,7 @@ reward_dsl = (
 )
 ```
 
-将 `reward_dsl` 的字面量节点定义写入正式 DSL。factory 只提供执行配置，评分仍调用原冻结入口。
+将 `reward_dsl` 的字面量节点定义写入正式 DSL。factory 规范化训练图片并调用原冻结评分入口。
 生成文件应放在训练可读的 Storage 目录。
 本地复现时可清除独立进程的 `DF_*` 环境变量，按 `kwargs` 调用 factory，
 再用实际图像执行返回的评分函数。将该 reward 接入 `RewardConfigBuilderNode` 和训练节点的 `reward_config`。

@@ -586,14 +586,14 @@ def test_skill_guides_sandbox_default_and_platform_fallback():
     ).read_text(encoding="utf-8")
 
     assert "limit=3" in skill
-    assert "等待用户明确确认" in skill
+    assert "在用户已授权的范围内继续全量处理" in skill
     assert "确定性格式转换默认在会话沙箱内完成" in skill
     assert "不需要下载数据到沙箱之外" in skill
     assert "用户 Storage 已挂载为 `/workspace`" in skill
     assert "直接读 `/workspace/<path>`" in skill
     assert "用 `write` 写转换脚本，用 `terminal` 执行" in skill
-    assert "都直接使用 `/workspace/<dir>/<name>`" in skill
-    assert "不要原样重试" in skill
+    assert "直接使用 `/workspace/<dir>/<name>`" in skill
+    assert "核对实际图、输入、冻结资产及平台错误，修复后重试" in skill
     assert "不要查看、搜索或反复读取 `cleaning_utils.py`" in skill
     assert "prompt/chosen/rejected 自动按 DPO 清洗" in skill
     assert "不透明 `error_log`" in skill

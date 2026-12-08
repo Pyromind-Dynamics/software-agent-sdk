@@ -87,7 +87,10 @@ def _submit_error_text(exc: Exception) -> str:
 class RunDatasetCleaningAction(CleaningOptions, Action):
     continue_after_completion: bool = Field(
         default=False,
-        description="Enable only when the user asks for work after cleaning completes.",
+        description=(
+            "Enable when the requested outcome includes checking cleaning results "
+            "or downstream work, including a model training loop."
+        ),
     )
 
     @property
@@ -144,9 +147,10 @@ does not execute the script or read dataset content. Use `limit=3` for a sample
 run. To continue an interrupted run, call this tool again with `resume_run_id`;
 the platform reuses all frozen runtime files and passes `--resume`.
 
-Set continue_after_completion=true only when the user explicitly asks to check
-the results or do further work after cleaning. Otherwise the backend reports
-completion. End the current turn after submission, without sleeping or polling.
+Set continue_after_completion=true when the requested outcome requires
+checking the cleaning results or further work, including a model training loop.
+For a submission-only request the backend can report completion. Runtime waits
+for the terminal callback; do not sleep or poll while the task is pending.
 When the terminal workflow callback resumes the conversation, use the
 `output_dir` returned by this tool: read report.json for validation,
 counters, errors, and checkpoint state, then output.jsonl for cleaned rows.

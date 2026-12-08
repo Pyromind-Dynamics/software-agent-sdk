@@ -850,7 +850,8 @@ class PyromindBusinessToolHost:
                     "Submit a Storage workflow directly for formal execution. "
                     "The server validates the frozen definition and returns the "
                     "platform task ID without a confirmation dialog. "
-                    "Call only when the user asks to run the workflow.",
+                    "Use for execution covered by the user's task, "
+                    "including training loops.",
                     {
                         "type": "object",
                         "properties": {
@@ -867,10 +868,10 @@ class PyromindBusinessToolHost:
                                 "type": "boolean",
                                 "default": False,
                                 "description": (
-                                    "Set true only when the user explicitly asks "
-                                    "for result analysis or further work after "
-                                    "completion. The host resumes the agent then; "
-                                    "never wait or poll in this turn."
+                                    "Set true when the user's goal requires result "
+                                    "verification or downstream work, including "
+                                    "a model training loop. The host resumes "
+                                    "execution on callback; do not poll while pending."
                                 ),
                             },
                         },
@@ -1084,8 +1085,9 @@ class PyromindBusinessToolHost:
                     and prepared.get("task_id")
                 ):
                     text += (
-                        "\nEnd this turn after reporting the submitted task ID. "
-                        "The terminal callback resumes your task directly. "
+                        "\nRecord the task ID as progress. Runtime waits for the "
+                        "terminal callback and resumes your task directly, "
+                        "then continue the authorized work. "
                         "Do not poll or wait in a terminal command."
                     )
                 return BusinessToolResult(

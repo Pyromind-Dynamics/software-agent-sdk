@@ -867,9 +867,10 @@ class PipelineSubmissionRunner:
                 "Python pipeline submitted. "
                 f"task_id={task_id}, run_id={run_id}, "
                 f"revision={execution_revision}, "
-                f"output_dir={agent_output_dir}. End this turn now. Runtime will "
-                "wait for the terminal callback and resume you for the report "
-                "phase. Do not poll for progress."
+                f"output_dir={agent_output_dir}. Runtime waits for the terminal "
+                "callback and resumes execution automatically. On callback, "
+                "verify the outputs, report the results and continue remaining "
+                "authorized work. Do not poll for progress."
             ),
             status=response.status,
             task_id=task_id,

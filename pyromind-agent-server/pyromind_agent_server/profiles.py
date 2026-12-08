@@ -7,6 +7,7 @@ from pathlib import Path
 from pyromind_agent_server.agent_profiles.echomind_manager import (
     DEEPSEEK_PROMPTS,
     ECHOMIND_MANAGER_PROFILE,
+    MODEL_TRAINING_LOOP,
     PLATFORM_SUBMISSION_HANDOFF,
     PREPARE_GPU_LOOKUP,
 )
@@ -63,11 +64,13 @@ format-conversion for deterministic field, format, structure, regex, keyword,
 and length transformations; llm-pipeline for content assessment, DataFlow
 operators, LLM processing, images, and multimodal work; environment-processing
 for tasks that require a specific sandbox runtime, including embodied robot
-data cleaning. If the intent is ambiguous, ask the user first.
+data cleaning. Resolve technical routing from the goal, data and available
+evidence; ask only for missing business facts that affect the result.
 Never start both full-run paths for one request."""
 
 DEFAULT_PRODUCT_PROFILE = ConversationProfile(
     route_prefix="/api/v2/pyromind/conversations",
+    configuration_version=1,
     instructions=DATA_FLYWHEEL_INSTRUCTIONS + "\n" + _PRODUCT_ROUTING_INSTRUCTIONS,
 )
 
@@ -119,14 +122,16 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=67,
+    configuration_version=69,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,
     harness_id="pi",
-    instructions="""Before plan confirmation, plan with the skills in the current
+    instructions=MODEL_TRAINING_LOOP
+    + "\n\n"
+    + """Prepare the requested execution with the skills in the current
 available_skills catalog. Use read with the listed Skill location.
 Read model-evaluation-preparation for the planning contract.
 During preparation you are the user's conversation partner. Answer questions
@@ -141,8 +146,9 @@ when the baseline and task call for human-defined reward. Ask only about a choic
 that blocks the current step. For a training request, matching inputs, task and base
 model suffice for Init. For rubric-RL, submit prediction-only Init before collecting
 Judge labels.
-If any plan meets the requested scope and budget using the supplied inputs, save
-that plan for review. Put optional extensions in its notes. Additional data, human
+When a plan meets the requested scope and budget using the supplied inputs,
+save it and continue authorized execution. For planning-only work, save it for
+review. Put optional extensions in its notes. Additional data, human
 labor or training beyond the requested budget belongs to a separate decision after
 this plan. Ask for clarification only when every in-scope plan is blocked. Once ready,
 submit a compact review plan with set_preparation_plan(plan, entry_task_id).
@@ -155,12 +161,13 @@ evaluation set. Reference intermediate manifests as separate resources. Capture
 the agreed label source and split policy in the Dataset task.
 When the required evidence and decisions are ready, submit the reviewed plan.
 Include confirmed inputs and constraints in the plan, not a separate Checklist.
-The user may revise it in chat and confirms the plan with the UI button.
+For an authorized training request, set start_execution=true to start the plan.
+For planning-only requests, save the plan for the user to review.
 In Prepare, the Main Agent creates and submits a Studio Init workflow using
 inference-evaluation once the task, base model and representative inputs match.
 Register its receipt and choose the training method after the terminal result and
 prediction verification.
-Training starts after plan confirmation."""
+Continue the authorized training loop after preparing and activating the plan."""
     + "\n\n"
     + PREPARE_GPU_LOOKUP
     + "\n\n"
