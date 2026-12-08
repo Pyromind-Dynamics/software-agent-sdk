@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _ANALYSIS_IDLE_SECONDS = 10
 _DELIVERY_IDLE_SECONDS = 900
 
-GroupKey = tuple[str, str, int, str]
+GroupKey = tuple[str, str, int, str] | tuple[str, str, None, str, str]
 
 
 @dataclass(slots=True)
@@ -28,6 +28,7 @@ class _Phase:
     role: str
     start_ms: int
     end_ms: int = 0
+    runners: list[JsonObject] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -44,7 +45,9 @@ class StageReportObservations:
         self._pending: dict[GroupKey, _Report] = {}
         self._exports: dict[asyncio.Task[None], str] = {}
 
-    def begin(self, key: GroupKey, phase: str, role: str) -> JsonObject:
+    def begin(
+        self, key: GroupKey, phase: str, role: str, *, start_ms: int | None = None
+    ) -> JsonObject:
         report = self._pending.get(key)
         if report is None:
             report = self._pending[key] = _Report()
@@ -52,18 +55,23 @@ class StageReportObservations:
             report.timer.cancel()
             report.timer = None
         report.active += 1
+        started = start_ms if start_ms is not None else time_ns() // 1_000_000
         if phase not in report.phases:
-            report.phases[phase] = _Phase(
-                uuid4().hex[:16], role, time_ns() // 1_000_000
-            )
-        return {"traceId": report.trace_id, "spanId": report.phases[phase].span_id}
+            report.phases[phase] = _Phase(uuid4().hex[:16], role, started)
+        interval = report.phases[phase]
+        interval.start_ms = min(interval.start_ms, started)
+        return {"traceId": report.trace_id, "spanId": interval.span_id}
 
-    def finish(self, key: GroupKey, phase: str) -> None:
+    def finish(
+        self, key: GroupKey, phase: str, *, runner: JsonObject | None = None
+    ) -> None:
         report = self._pending[key]
         interval = report.phases[phase]
         interval.end_ms = max(
             interval.end_ms, interval.start_ms, time_ns() // 1_000_000
         )
+        if runner is not None:
+            interval.runners.append(runner)
         report.active -= 1
         if report.active == 0:
             delay = (
@@ -105,7 +113,7 @@ class StageReportObservations:
         runner = PiRunnerProcess(
             request_handler=deny, event_handler=ignore, exit_handler=ignore
         )
-        conversation_id, project_id, plan_sequence, stage_id = key
+        conversation_id, project_id, plan_sequence, stage_id = key[:4]
         try:
             async with asyncio.timeout(10):
                 await runner.start(
@@ -124,6 +132,7 @@ class StageReportObservations:
                                 "start_ms": phase.start_ms,
                                 "end_ms": phase.end_ms,
                                 "span_id": phase.span_id,
+                                "runners": phase.runners,
                             }
                             for name, phase in report.phases.items()
                         ],

@@ -3,7 +3,7 @@ import { evaluateCheckpoint } from "./checkpoint-evaluation.js";
 import { deliverStage } from "./stage-delivery.js";
 import { analyzeStage } from "./stage-analysis.js";
 import { JsonlRpcPeer } from "./rpc-peer.js";
-import { exportStageReport, startStageObservation, type StageObservation } from "./observability/stage-observation.js";
+import { exportStageReport, startStageObservation, type StageObservation, type StageOutcome } from "./observability/stage-observation.js";
 import type { JsonObject } from "./protocol.js";
 
 const peer = new JsonlRpcPeer(process.stdin, process.stdout);
@@ -34,14 +34,22 @@ peer.listen(async (method, params) => {
   if (method === "start" && (params.mode === "stage_analysis" || params.mode === "stage_delivery")) {
     stageStarted = true;
     observation = await startStageObservation(params.mode, params, peer);
-    let status: "completed" | "error" = "error";
+    let status: StageOutcome = "error";
+    let errorCode: string | undefined;
     let result: JsonObject | undefined;
     try {
-      result = params.mode === "stage_delivery"
-        ? await deliverStage(params, peer, observation) : await analyzeStage(params, observation);
-      if (result.accepted !== false) status = "completed";
+      if (params.mode === "stage_delivery") {
+        const delivery = await deliverStage(params, peer, observation);
+        status = delivery.outcome;
+        errorCode = delivery.errorCode;
+        result = { accepted: delivery.accepted };
+      } else {
+        result = await analyzeStage(params, observation);
+        status = "completed";
+      }
       return result;
     } catch (error) {
+      errorCode = params.mode === "stage_analysis" ? "analysis_error" : "runner_error";
       result = { error: error instanceof Error ? error.message : "Stage runner failed" };
       if (params.role === "checkpoint_summary") {
         const safeReason = error instanceof SyntaxError ? "invalid JSON" : [
@@ -56,7 +64,7 @@ peer.listen(async (method, params) => {
       }
       throw error;
     } finally {
-      await observation?.finish(status, result);
+      await observation?.finish(status, result, errorCode);
     }
   }
   return runtime.handle(method, params);

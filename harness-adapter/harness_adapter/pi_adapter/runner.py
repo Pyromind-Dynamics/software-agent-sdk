@@ -8,6 +8,7 @@ import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -76,6 +77,8 @@ class PiRunnerProcess:
         # which waits for a human answer); they must end with the runner.
         self._request_tasks: set[asyncio.Task[None]] = set()
         self._pending: dict[str, asyncio.Future[Any]] = {}
+        self._start_request_id: str | None = None
+        self._start_response_at: float | None = None
         self._write_lock = asyncio.Lock()
         self._planned_exit_reason: PlannedPiRunnerExitReason | None = None
         self._exit_notified = False
@@ -90,6 +93,10 @@ class PiRunnerProcess:
     def pid(self) -> int | None:
         return self._pid
 
+    @property
+    def start_response_at(self) -> float | None:
+        return self._start_response_at
+
     async def start(self, config: dict[str, Any]) -> Any:
         if self.running:
             raise PiRunnerError("Pi runner is already running")
@@ -97,6 +104,8 @@ class PiRunnerProcess:
             raise PiRunnerError(
                 f"Pi runner is not built: {self._entrypoint}; run npm run build"
             )
+        self._start_request_id = None
+        self._start_response_at = None
         self._planned_exit_reason = None
         self._exit_notified = False
         self._owns_process_group = os.name == "posix"
@@ -142,6 +151,8 @@ class PiRunnerProcess:
         request_id = uuid4().hex
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
+        if method == "start":
+            self._start_request_id = request_id
         try:
             await self._write(
                 {
@@ -273,6 +284,8 @@ class PiRunnerProcess:
             future = self._pending.get(request_id)
             if future is None or future.done():
                 return
+            if request_id == self._start_request_id:
+                self._start_response_at = monotonic()
             error = frame.get("error")
             if isinstance(error, dict):
                 future.set_exception(

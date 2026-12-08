@@ -284,6 +284,7 @@ async def prepare_report_outputs(
         "stage_id": run.stage_id,
         "run_id": run.run_id,
         "job_id": delivery_key(run, "report"),
+        "report_evidence_key": run.report_evidence_key,
         "task": task.model_dump(mode="json"),
         "approved_constraints": list(approved_constraints),
         "platform_task_ids": ids,

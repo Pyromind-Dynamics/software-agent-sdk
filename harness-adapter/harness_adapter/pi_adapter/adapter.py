@@ -72,7 +72,10 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SDK_REMOTE_STORAGE_TOOL_NAMES,
     PlatformSDKSetupError,
 )
-from harness_adapter.pi_adapter.stage_report_observations import StageReportObservations
+from harness_adapter.pi_adapter.stage_report_observations import (
+    GroupKey,
+    StageReportObservations,
+)
 from harness_adapter.pi_adapter.system_prompts import system_prompt_for_model
 from harness_adapter.pi_adapter.terminal_backend import validate_pi_terminal_backend
 from harness_adapter.pi_adapter.tool_output import (
@@ -401,6 +404,18 @@ class _PiSession:
     sdk_secrets: SecretRegistry = field(default_factory=SecretRegistry, repr=False)
 
 
+def _stage_trace_env_enabled() -> bool:
+    return (
+        os.getenv("LANGFUSE_TRACING_ENABLED", "").strip().lower() != "false"
+        and bool(os.getenv("LANGFUSE_PUBLIC_KEY", "").strip())
+        and bool(os.getenv("LANGFUSE_SECRET_KEY", "").strip())
+        and bool(
+            os.getenv("LANGFUSE_BASE_URL", "").strip()
+            or os.getenv("LANGFUSE_HOST", "").strip()
+        )
+    )
+
+
 class PiAdapter:
     def __init__(
         self,
@@ -700,6 +715,9 @@ class PiAdapter:
         context: RequestContext,
         tool: Callable,
         mode: str,
+        *,
+        observation_key: str | None = None,
+        checkpoint_scope: tuple[str, str] | None = None,
     ) -> JsonObject:
         session = self._session(session_id)
         if (session.context.user_id, session.context.profile_id) != (
@@ -716,28 +734,52 @@ class PiAdapter:
         project_id = evidence.get("project_id")
         plan_sequence = evidence.get("plan_sequence")
         stage_id = evidence.get("stage_id")
-        group = (
-            (session_id, project_id, plan_sequence, stage_id)
-            if isinstance(project_id, str)
-            and type(plan_sequence) is int
-            and isinstance(stage_id, str)
-            else None
-        )
+        attempt_id = uuid4().hex
+        group: GroupKey | None = None
+        if mode in {"stage_analysis", "stage_delivery"}:
+            if role == "checkpoint_summary" and checkpoint_scope is not None:
+                project_id, stage_id = checkpoint_scope
+                group = (session_id, project_id, None, stage_id, attempt_id)
+            elif (
+                isinstance(project_id, str)
+                and type(plan_sequence) is int
+                and isinstance(stage_id, str)
+            ):
+                group = (session_id, project_id, plan_sequence, stage_id)
         phase = "Analysis" if mode == "stage_analysis" else "Delivery"
         parent: JsonObject | None = None
-        timing_open = False
+        trace_evidence = dict(evidence)
+        delivery_key = trace_evidence.pop("report_evidence_key", None)
+        evidence_key = observation_key or delivery_key
+        started_ms = time.time_ns() // 1_000_000
+        monotonic_started = time.monotonic()
+        ready_ms: int | None = None
+        observation_done: float | None = None
+        observation_done_ms: int | None = None
+        reported_outcome: str | None = None
+        reported_error: str | None = None
 
         async def request(method: str, params: JsonObject) -> JsonObject:
-            nonlocal parent, timing_open
+            nonlocal parent, ready_ms, observation_done, observation_done_ms
+            nonlocal reported_outcome, reported_error
             if method == "stage.observation.begin" and group is not None:
                 if parent is None:
-                    parent = self._stage_report_observations.begin(group, phase, role)
-                    timing_open = True
+                    parent = self._stage_report_observations.begin(
+                        group, phase, role, start_ms=started_ms
+                    )
+                    ready_ms = max(started_ms, time.time_ns() // 1_000_000)
                 return parent
             if method == "stage.observation.end" and group is not None:
-                if timing_open:
-                    self._stage_report_observations.finish(group, phase)
-                    timing_open = False
+                if parent is not None and observation_done is None:
+                    observation_done = time.monotonic()
+                    observation_done_ms = time.time_ns() // 1_000_000
+                    status = params.get("outcome")
+                    if status in ("completed", "error", "cancelled", "superseded"):
+                        assert isinstance(status, str)
+                        reported_outcome = status
+                    code = params.get("error_code")
+                    if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,60}", code):
+                        reported_error = code
                 return {}
             return await tool(method, params)
 
@@ -748,30 +790,88 @@ class PiAdapter:
         if role == "checkpoint_summary":
             # Allow the comparison model's deadline plus runner cleanup.
             timeout = 200
+        outcome = "error"
+        timeout_source = None
+        deadline = asyncio.timeout(timeout)
         try:
-            async with asyncio.timeout(timeout):
+            async with deadline:
                 result = await runner.start(
                     {
                         "mode": mode,
                         "role": role,
                         "conversation_id": session_id,
                         "stage_observation_grouped": group is not None,
+                        "runner_attempt_id": attempt_id,
+                        "report_evidence_key": evidence_key,
+                        "observation_project_id": project_id if group else None,
+                        "observation_stage_id": stage_id if group else None,
                         "model": {
                             **session.config["model"],
                             "api_key": _api_key(session.model_configuration),
                         },
-                        "evidence": evidence,
+                        "evidence": trace_evidence,
                     }
                 )
             if not isinstance(result, dict):
                 raise ValueError("Invalid stage analysis response")
+            outcome = reported_outcome or (
+                "error" if result.get("accepted") is False else "completed"
+            )
             return result
+        except TimeoutError:
+            if deadline.expired():
+                timeout_source = "runner_deadline"
+            raise
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            timeout_source = "cancelled"
+            raise
         finally:
             try:
                 await runner.close()
             finally:
-                if timing_open and group is not None:
-                    self._stage_report_observations.finish(group, phase)
+                if group is not None:
+                    if (
+                        parent is None
+                        and outcome != "completed"
+                        and _stage_trace_env_enabled()
+                    ):
+                        parent = self._stage_report_observations.begin(
+                            group, phase, role, start_ms=started_ms
+                        )
+                    if parent is not None:
+                        rpc_finished = runner.start_response_at
+                        self._stage_report_observations.finish(
+                            group,
+                            phase,
+                            runner={
+                                "start_ms": started_ms,
+                                "ready_ms": ready_ms,
+                                "observation_done_ms": observation_done_ms,
+                                "end_ms": max(started_ms, time.time_ns() // 1_000_000),
+                                "duration_ms": round(
+                                    (time.monotonic() - monotonic_started) * 1000
+                                ),
+                                "export_wait_ms": round(
+                                    (rpc_finished - observation_done) * 1000
+                                )
+                                if rpc_finished is not None
+                                and observation_done is not None
+                                and rpc_finished >= observation_done
+                                else None,
+                                "runner_attempt_id": attempt_id,
+                                "evidence_key": evidence_key,
+                                "job_id": trace_evidence.get("job_id"),
+                                "run_id": trace_evidence.get("run_id"),
+                                "outcome": outcome,
+                                "error_code": reported_error
+                                if outcome == reported_outcome
+                                and timeout_source is None
+                                else None,
+                                "timeout_source": timeout_source,
+                                "deadline_ms": timeout * 1000,
+                            },
+                        )
 
     async def read_submission_receipt(
         self,
@@ -1177,6 +1277,9 @@ class PiAdapter:
             and previous.get("selected_step") not in fallback_ranking["eligible_steps"]
         ):
             evidence["supersedes_selection"] = previous.get("selected_step")
+        observation_key = digest(
+            json.dumps(evidence, sort_keys=True, ensure_ascii=False)
+        )
         for _ in range(2):
             result = await self._stage_runner(
                 session.session_id,
@@ -1185,6 +1288,8 @@ class PiAdapter:
                 session.context,
                 deny,
                 "stage_analysis",
+                observation_key=observation_key,
+                checkpoint_scope=(watch["project"], watch["config"]["node_id"]),
             )
             requested_order = result.get("ranking_order") if criteria else []
             if not isinstance(requested_order, list) or any(

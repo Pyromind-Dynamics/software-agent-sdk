@@ -662,3 +662,41 @@ def test_subagent_display_uses_existing_operation_events():
         assert event.payload["category"] == "subagent"
         assert event.payload["operation_id"] == "subagent:child-1"
         assert event.payload["details"] == details
+
+
+@pytest.mark.parametrize("failed", [False, True])
+async def test_runner_records_start_response_frame_before_cleanup(tmp_path, failed):
+    entrypoint = tmp_path / "start-response.mjs"
+    entrypoint.write_text("""
+import { createInterface } from 'node:readline';
+for await (const line of createInterface({input: process.stdin})) {
+ const request = JSON.parse(line);
+ const reply = request.params.failed
+   ? {error:{code:'request_failed',message:'test failure'}}
+   : {result:{ready:true}};
+ console.log(JSON.stringify({
+   protocolVersion:2,type:'response',requestId:request.requestId,...reply
+ }));
+}
+""")
+
+    async def noop(*args):
+        pass
+
+    runner = PiRunnerProcess(
+        request_handler=noop,
+        event_handler=noop,
+        exit_handler=noop,
+        entrypoint=entrypoint,
+    )
+    try:
+        if failed:
+            with pytest.raises(PiRunnerError, match="test failure"):
+                await runner.start({"failed": True})
+        else:
+            assert await runner.start({"failed": False}) == {"ready": True}
+        received = runner.start_response_at
+        assert received is not None
+    finally:
+        await runner.close()
+    assert runner.start_response_at == received
