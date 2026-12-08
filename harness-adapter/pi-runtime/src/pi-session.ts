@@ -488,6 +488,11 @@ export async function createPiSession(
               "Set continue=true when authorized work remains and tools can advance it, " +
               "including after clarification or a recoverable tool/configuration failure. " +
               "A promise, proposed next step or unexecuted plan does not finish an action request. " +
+              "Respect the requested phase: a planning request can finish with a reviewable plan " +
+              "and explicit implementation uncertainties. Earlier assistant TODOs do not create " +
+              "new requirements. Do not prolong work for optional preflights, exhaustive file " +
+              "discovery or integration proof that belongs to later execution. If required work " +
+              "remains, choose the smallest step that produces or verifies its next artifact. " +
               "Set continue=false for a completed request, a submitted job awaiting its callback, " +
               "execution already queued by Runtime, a user stop, or a concrete blocker that " +
               "requires unavailable information, credentials or expanded authorization. " +

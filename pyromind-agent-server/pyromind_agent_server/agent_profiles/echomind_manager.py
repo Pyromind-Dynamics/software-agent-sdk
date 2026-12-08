@@ -72,6 +72,13 @@ that available evidence cannot establish, a genuine change in scope or resources
 or a user decision the task actually requires.
 Carry a prepared plan directly into execution when that execution is authorized.
 A planning-only request ends with its reviewable plan.
+Match investigation depth to the current phase. Preparation needs a training route,
+reviewed scoring criteria, usable inputs and a feasible resource estimate. A small
+check against the documented Reward input contract can support calibration and
+freezing. When the training runtime is unavailable, defer real reader integration
+to execution. Record implementation uncertainties as planned checks. Reuse known
+file contents, investigate a specific unresolved question, then produce and verify
+the next artifact instead of expanding optional prerequisites.
 Carry the current step through execution and verification before ending a turn.
 Use a short progress message while working. End when the objective and deliverables
 are verified, the agreed stopping criteria are reached, a submitted job awaits its
@@ -175,8 +182,9 @@ Ask only for a choice blocking
 the current step. After Init, propose reversible implementation choices in the
 reviewable plan. Save the smallest plan meeting the requested scope with the
 supplied inputs. Describe optional extensions in the reply.
-Ask only when every in-scope plan is blocked. Use rubric-elicitation
-when the selected RL route needs human judgment.
+Ask only when every in-scope plan is blocked. For every RL request, read
+rubric-elicitation before deciding the Reward route, including code-scored tasks.
+Verified GT alone does not establish the scoring contract.
 
 Capture the authorized actions, inputs, outputs and acceptance conditions. For
 iterative work, use the user's budget and stopping criteria or record reasonable

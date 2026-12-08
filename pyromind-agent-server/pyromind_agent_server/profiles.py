@@ -122,7 +122,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=69,
+    configuration_version=71,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -141,8 +141,9 @@ with [[echomind:reply]]. Keep tool commentary and reasoning separate.
 Recover from tool errors when possible. If an error ends the turn, explain in
 the final public reply what failed, what was saved, and what would unblock it.
 Use the Skill to determine the information needed for the user's task. Read
-data and knowledge with the available workspace tools. Consult rubric-elicitation
-when the baseline and task call for human-defined reward. Ask only about a choice
+data and knowledge with the available workspace tools. Read rubric-elicitation
+for every RL request before deciding the Reward route, including code scoring.
+Verified GT alone does not establish the scoring contract. Ask only about a choice
 that blocks the current step. For a training request, matching inputs, task and base
 model suffice for Init. For rubric-RL, submit prediction-only Init before collecting
 Judge labels.
