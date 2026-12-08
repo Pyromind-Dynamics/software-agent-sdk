@@ -24,10 +24,21 @@ from pyromind_runtime.domain.storage_paths import (
 )
 from pyromind_runtime.domain.versions import canonical, check_persistable, fingerprint
 from pyromind_runtime.ports.harness import ProjectReportAgent, SessionHandle
+from pyromind_runtime.ports.observability import (
+    StageTimestamp,
+    active_stage_report,
+    record_stage_step,
+)
 from pyromind_runtime.ports.storage import EvaluationStorage, EvidenceRangeReader
 
 
 logger = logging.getLogger(__name__)
+
+
+class EvidenceRequestError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(message)
 
 
 async def prepare_report_outputs(
@@ -46,6 +57,7 @@ async def prepare_report_outputs(
     approved_constraints: tuple[str, ...] = (),
     is_current: Callable[[], bool] | None = None,
 ) -> dict[str, str] | None:
+    preparation_started = StageTimestamp.now()
     primary = task.report_output
     assert primary is not None
     ledger_outputs = row.get("verified_outputs") or {}
@@ -101,25 +113,32 @@ async def prepare_report_outputs(
 
     def scope_path(value: object) -> str:
         if not isinstance(value, str):
-            raise ValueError("Expected an evidence path")
-        path = from_storage_api_path(value)
+            raise EvidenceRequestError(
+                "invalid_evidence_path", "Expected an evidence path"
+            )
+        try:
+            path = from_storage_api_path(value)
+        except ValueError as exc:
+            raise EvidenceRequestError("invalid_evidence_path", str(exc)) from exc
         if is_superseded_output(path, failed_output_dirs):
             raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
         if path not in paths and not any(
             PurePosixPath(path).is_relative_to(root) for root in roots
         ):
-            raise ValueError(
+            raise EvidenceRequestError(
+                "evidence_path_out_of_scope",
                 "Path outside the current task evidence. A file does not authorize "
                 "its parent directory; read the exact evidence_paths or use an "
-                "authorized output_directories path."
+                "authorized output_directories path.",
             )
         return path
 
-    def execute(method: str, args: JsonObject) -> JsonObject:
+    def execute(method: str, args: JsonObject, metrics: JsonObject) -> JsonObject:
         if method in {"list_evidence", "read_evidence"}:
             workspace_path = scope_path(args.get("path"))
             path = to_storage_api_path(workspace_path)
             if method == "list_evidence":
+                metrics.update(storage_request_count=1, cache_hit=False)
                 names = sorted(
                     name
                     for name in storage.list(path)
@@ -133,12 +152,16 @@ async def prepare_report_outputs(
                 return {"names": [*names[:1000]], "total": len(names)}
             offset = args.get("offset", 0)
             if type(offset) is not int or offset < 0:
-                raise ValueError("Invalid offset")
+                raise EvidenceRequestError("invalid_evidence_offset", "Invalid offset")
             size = 16 * 1024
+            metrics.update(storage_request_count=1, cache_hit=False)
             if isinstance(storage, EvidenceRangeReader):
                 chunk = storage.read_evidence_range(path, offset, size)
+                metrics["bytes_read"] = len(chunk)
             else:
-                chunk = storage.read(path)[offset : offset + size]
+                data = storage.read(path)
+                metrics["bytes_read"] = len(data)
+                chunk = data[offset : offset + size]
             decoder = codecs.getincrementaldecoder("utf-8")()
             text = decoder.decode(chunk, final=len(chunk) < size)
             if text.strip():
@@ -152,6 +175,7 @@ async def prepare_report_outputs(
         if method != "submit_report":
             raise ValueError("Unknown report tool")
         if accepted:
+            metrics.update(storage_request_count=0, cache_hit=True)
             return {"accepted": True}
         body, other = args.get("report"), args.get("outputs")
         if not inspected_paths:
@@ -196,6 +220,14 @@ async def prepare_report_outputs(
             f"reports/{attempt_dir}/{fingerprint(body)}.json",
         )
         mapped[primary.name] = report_path
+        storage_calls = 0
+
+        def list_for_validation(path: str) -> set[str]:
+            nonlocal storage_calls
+            storage_calls += 1
+            metrics["storage_request_count"] = storage_calls
+            return storage.list(path)
+
         validate_plan_report(
             storage,
             task,
@@ -204,6 +236,7 @@ async def prepare_report_outputs(
             require_schema_version=True,
             draft_report=body,
             failed_output_dirs=failed_output_dirs,
+            list_directory=list_for_validation,
         )
         if (run.stage_snapshot or {}).get("kind") == "init" and task.kind == "analysis":
             if not body.get("findings"):
@@ -217,6 +250,7 @@ async def prepare_report_outputs(
                 )
             ):
                 raise InvalidPlanDelivery("invalid_report", "evidence_paths")
+        metrics["storage_request_count"] = storage_calls + 1
         storage.write(to_storage_api_path(report_path), payload)
         accepted.update(mapped)
         return {"accepted": True}
@@ -225,14 +259,23 @@ async def prepare_report_outputs(
         nonlocal last_error, superseded
         if method not in {"list_evidence", "read_evidence", "submit_report"}:
             return {"error": "Unknown report tool"}
+        metrics: JsonObject = {"storage_request_count": 0, "cache_hit": False}
+        if method == "read_evidence":
+            metrics["bytes_read"] = 0
+
+        def measured(result: JsonObject) -> JsonObject:
+            if active_stage_report() is not None:
+                result["_stage_observation"] = metrics
+            return result
+
         if is_current is not None and (
             superseded or not await asyncio.to_thread(is_current)
         ):
             superseded = True
-            return {"error": "delivery_superseded"}
+            return measured({"error": "delivery_superseded"})
         on_tool(method)
         try:
-            return await asyncio.to_thread(execute, method, args)
+            return measured(await asyncio.to_thread(execute, method, args, metrics))
         except InvalidPlanDelivery as exc:
             last_error = exc
             if method == "submit_report":
@@ -268,12 +311,15 @@ async def prepare_report_outputs(
                 feedback["example"] = {
                     "metrics": [{"label": "train_loss", "value": 1.25}]
                 }
-            return feedback
+            return measured(feedback)
+        except EvidenceRequestError as exc:
+            metrics["error_code"] = exc.code
+            return measured({"error": str(exc)[:240]})
         except (ValueError, LookupError) as exc:
-            return {"error": str(exc)[:240]}
+            return measured({"error": str(exc)[:240]})
         except Exception:
             # Transport exceptions can carry a signed download URL.
-            return {"error": "storage_unavailable"}
+            return measured({"error": "storage_unavailable"})
         finally:
             on_tool(None)
 
@@ -299,6 +345,16 @@ async def prepare_report_outputs(
         "unresolved_output_names": unresolved_outputs,
         "language": context.accept_language or "zh-CN",
     }
+    record_stage_step(
+        "delivery.prepare_evidence",
+        preparation_started,
+        StageTimestamp.now(),
+        {
+            "outcome": "completed",
+            "evidence_path_count": len(paths),
+            "unresolved_output_count": len(unresolved_outputs),
+        },
+    )
     await agent.prepare_project_report(handle, role, evidence, context, tool)
     if superseded:
         return None

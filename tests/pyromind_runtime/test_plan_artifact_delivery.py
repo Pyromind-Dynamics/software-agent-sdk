@@ -39,7 +39,11 @@ from pyromind_runtime.application.project_observations import (
     summary_only_attribution,
 )
 from pyromind_runtime.application.stage_analysis import ready_stage_analyses
-from pyromind_runtime.application.versions import Versions, snapshot_result
+from pyromind_runtime.application.versions import (
+    Versions,
+    VersionSnapshotError,
+    snapshot_result,
+)
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -981,6 +985,10 @@ def test_legacy_detection_preserves_summary_reports_and_skips_oversized_non_repo
 
 async def test_attribution_submission_requires_findings_and_read_evidence():
     from pyromind_runtime.application.report_agent import prepare_report_outputs
+    from pyromind_runtime.ports.observability import (
+        StageReportWork,
+        current_stage_report,
+    )
 
     source = "/workspace/public_data/run/errors.json"
     body = {"schema_version": 1, "summary": "probe"}
@@ -993,7 +1001,10 @@ async def test_attribution_submission_requires_findings_and_read_evidence():
             "kind": "analysis",
             "stage_id": "init",
             "name": "Diagnosis",
-            "outputs": [{"kind": "report", "name": "diagnosis"}],
+            "outputs": [
+                {"kind": "report", "name": "diagnosis"},
+                {"kind": "dataset", "name": "diagnostic_dataset"},
+            ],
         }
     )
     run = ExperimentExecutionView(
@@ -1011,6 +1022,14 @@ async def test_attribution_submission_requires_findings_and_read_evidence():
 
     async def prepare(handle, role, evidence, context, tool):
         await tool("list_evidence", {"path": "/workspace/public_data/run"})
+        blocked = await tool("read_evidence", {"path": "/workspace/outside.txt"})
+        assert "Path outside" in blocked["error"]
+        assert blocked["_stage_observation"] == {
+            "storage_request_count": 0,
+            "cache_hit": False,
+            "bytes_read": 0,
+            "error_code": "evidence_path_out_of_scope",
+        }
         assert "text" in await tool("read_evidence", {"path": source})
         args = {"outputs": {}, "report": body}
         assert (await tool("submit_report", args))["field"] == "findings"
@@ -1019,23 +1038,32 @@ async def test_attribution_submission_requires_findings_and_read_evidence():
         assert (await tool("submit_report", args))["field"] == "evidence_paths"
         storage.write.assert_not_called()
         body["evidence_paths"] = [source]
-        assert await tool("submit_report", args) == {"accepted": True}
+        assert await tool("submit_report", args) == {
+            "accepted": True,
+            "_stage_observation": {"storage_request_count": 2, "cache_hit": False},
+        }
 
-    outputs = await prepare_report_outputs(
-        Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
-        SessionHandle(
-            session_id="session",
-            adapter_session_ref="session",
-            capabilities=HarnessCapabilities(),
-        ),
-        RequestContext(user_id="42"),
-        storage,
-        task,
-        run,
-        {},
-        ("/workspace/public_data/run",),
-        lambda _: None,
+    token = current_stage_report.set(
+        StageReportWork(record=lambda _: None, job_id="job")
     )
+    try:
+        outputs = await prepare_report_outputs(
+            Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
+            SessionHandle(
+                session_id="session",
+                adapter_session_ref="session",
+                capabilities=HarnessCapabilities(),
+            ),
+            RequestContext(user_id="42"),
+            storage,
+            task,
+            run,
+            {"verified_outputs": {"diagnostic_dataset": source}},
+            ("/workspace/public_data/run",),
+            lambda _: None,
+        )
+    finally:
+        current_stage_report.reset(token)
     assert outputs is not None and "diagnosis" in outputs
     assert json.loads(storage.write.call_args.args[1])["evidence_paths"] == [source]
 
@@ -1332,8 +1360,9 @@ def test_legacy_report_rebuild_reuses_owned_source_and_keeps_the_previous_versio
         )
 
 
+@pytest.mark.parametrize("version_failure", [False, True])
 async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, version_failure
 ):
     context = RequestContext(user_id="42")
     versions = Versions(
@@ -1366,7 +1395,11 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
         }
     )
     register = Mock(
-        side_effect=[
+        side_effect=VersionSnapshotError(
+            "version temporarily unavailable", retryable=True
+        )
+        if version_failure
+        else [
             EvaluationStorageUnavailableError("temporary gateway", retryable=True),
             None,
         ]
@@ -1397,6 +1430,7 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
             active, store, task, run, {}, failed, retry=False
         )
         assert pending.report_state == "registering"
+        assert pending.report_delivery_attempt == 1
         (worker,) = runtime._stage_analysis_workers.values()
 
         # Another unauthenticated requester cannot replace the in-flight state.
@@ -1407,11 +1441,23 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
             )
             == pending
         )
-        with pytest.raises(OSError, match="temporary notification failure"):
+        if version_failure:
+            runtime._record_execution(store, pending)
             await worker
-        assert register.call_count == 2
-        publish.assert_awaited_once()
-        recheck.assert_called_once_with("session", active, store)
+            executions = store.load_snapshot().experiment_executions
+            assert executions is not None
+            (recorded,) = executions
+            assert recorded.report_state == "registration_failed"
+            assert recorded.delivery_error == "version_error"
+            assert recorded.report_delivery_attempt == 3
+            assert register.call_count == 3
+            publish.assert_not_awaited()
+        else:
+            with pytest.raises(OSError, match="temporary notification failure"):
+                await worker
+            assert register.call_count == 2
+            publish.assert_awaited_once()
+            recheck.assert_called_once_with("session", active, store)
     finally:
         await runtime.close()
 
@@ -1477,6 +1523,7 @@ async def test_report_starts_with_evidence_before_all_outputs_are_bound(
         assert pending.report_state == "registering" and pending.state == "preparing"
         assert not pending.execution_outputs
         assert len(runtime._stage_analysis_workers) == 1
+        runtime._record_execution(store, pending)
 
         outputs = {"prelabeled_messages": "/workspace/data/train.jsonl"}
         ready = run.model_copy(update={"execution_outputs": outputs})
@@ -1491,8 +1538,33 @@ async def test_report_starts_with_evidence_before_all_outputs_are_bound(
         )
         assert result.report_state == "registering"
         assert result.state == "succeeded" and result.execution_outputs == outputs
+        assert result.report_evidence_key != pending.report_evidence_key
+        assert (
+            result.report_delivery_attempt_evidence_key == pending.report_evidence_key
+        )
+        runtime._record_execution(store, result)
         await asyncio.gather(*runtime._stage_analysis_workers.values())
         register.assert_awaited_once()
+        executions = store.load_snapshot().experiment_executions
+        assert executions is not None
+        (projected,) = executions
+        next_attempt = runtime._schedule_plan_delivery(
+            active,
+            store,
+            task,
+            ready,
+            {**row, "verified_outputs": outputs},
+            projected,
+            retry=False,
+        )
+        await asyncio.gather(*runtime._stage_analysis_workers.values())
+        assert next_attempt.report_delivery_attempt == 1
+        assert (
+            next_attempt.report_delivery_attempt_evidence_key
+            == result.report_evidence_key
+        )
+        assert register.await_args is not None
+        assert register.await_args.kwargs["retry_reason"] == "evidence_changed"
     finally:
         await runtime.close()
 

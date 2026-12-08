@@ -12,6 +12,9 @@ let stageStarted = false;
 let observation: StageObservation | undefined;
 peer.listen(async (method, params) => {
   if (stageStarted) {
+    if (method === "stage.observation.drain" && observation) {
+      return await observation.drainExport();
+    }
     if (method === "close") {
       await observation?.finish("cancelled");
       return {};
@@ -28,8 +31,7 @@ peer.listen(async (method, params) => {
   }
   if (method === "start" && params.mode === "stage_report_observations") {
     stageStarted = true;
-    await exportStageReport(params);
-    return {};
+    return { flushed: await exportStageReport(params) };
   }
   if (method === "start" && (params.mode === "stage_analysis" || params.mode === "stage_delivery")) {
     stageStarted = true;

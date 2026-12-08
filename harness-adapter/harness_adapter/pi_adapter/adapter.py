@@ -12,7 +12,8 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -192,6 +193,14 @@ from pyromind_runtime.ports.harness import (
     RestoreWorkflowSpec,
     SessionHandle,
     SessionSpec,
+)
+from pyromind_runtime.ports.observability import (
+    StageReportWork,
+    StageTimestamp,
+    active_stage_report,
+    current_stage_report,
+    record_stage_step,
+    stage_step,
 )
 from pyromind_runtime.ports.storage import (
     WORKFLOW_ARTIFACT_MAX_BYTES,
@@ -405,9 +414,10 @@ class _PiSession:
 
 
 def _stage_trace_env_enabled() -> bool:
-    return (
-        os.getenv("LANGFUSE_TRACING_ENABLED", "").strip().lower() != "false"
-        and bool(os.getenv("LANGFUSE_PUBLIC_KEY", "").strip())
+    if os.getenv("LANGFUSE_TRACING_ENABLED", "").strip().lower() == "false":
+        return False
+    return (Path.home() / ".pi/agent/langfuse.json").is_file() or (
+        bool(os.getenv("LANGFUSE_PUBLIC_KEY", "").strip())
         and bool(os.getenv("LANGFUSE_SECRET_KEY", "").strip())
         and bool(
             os.getenv("LANGFUSE_BASE_URL", "").strip()
@@ -681,6 +691,88 @@ class PiAdapter:
         self._preparation_revision = revision
         self._preparation_review = review
 
+    @contextmanager
+    def stage_report_work(
+        self,
+        conversation_id: str,
+        project_id: str,
+        plan_sequence: int | None,
+        stage_id: str,
+        phase: Literal["Delivery", "Analysis"],
+        role: str,
+        started: StageTimestamp,
+        *,
+        job_id: str,
+        run_id: str | None = None,
+        evidence_key: str | None = None,
+    ) -> Iterator[StageReportWork | None]:
+        if not _stage_trace_env_enabled():
+            yield None
+            return
+        key: GroupKey = (
+            (conversation_id, project_id, plan_sequence, stage_id)
+            if plan_sequence is not None
+            else (conversation_id, project_id, None, stage_id, job_id)
+        )
+        observations = self._stage_report_observations
+        trace = observations.begin(key, phase, role, start_ms=started.wall_ms)
+        logger.info(
+            "Stage Report job selected trace=%s phase=%s role=%s job=%s",
+            trace["traceId"],
+            phase,
+            role,
+            job_id,
+        )
+
+        def record(step: JsonObject) -> None:
+            observations.record_step(
+                key,
+                phase,
+                {
+                    **step,
+                    "job_id": job_id,
+                    "run_id": run_id,
+                    "evidence_key": evidence_key,
+                },
+            )
+
+        work = StageReportWork(
+            record=record, job_id=job_id, run_id=run_id, evidence_key=evidence_key
+        )
+        token = current_stage_report.set(work)
+        try:
+            yield work
+        except asyncio.CancelledError:
+            work.outcome = "cancelled"
+            raise
+        except Exception:
+            work.outcome = "error"
+            raise
+        finally:
+            work.active = False
+            current_stage_report.reset(token)
+            observations.finish(
+                key,
+                phase,
+                outcome={
+                    "job_id": job_id,
+                    "run_id": run_id,
+                    "evidence_key": evidence_key,
+                    "attempt_index": work.attempt_index,
+                    "retry_reason": work.retry_reason,
+                    "outcome": work.outcome,
+                    "error_code": work.error_code,
+                },
+                end_ms=work.finished.wall_ms if work.finished else None,
+            )
+            logger.info(
+                "Stage Report job terminal trace=%s phase=%s outcome=%s job=%s",
+                trace["traceId"],
+                phase,
+                work.outcome,
+                job_id,
+            )
+
     async def analyze_project_stage(
         self,
         handle: SessionHandle,
@@ -735,11 +827,18 @@ class PiAdapter:
         plan_sequence = evidence.get("plan_sequence")
         stage_id = evidence.get("stage_id")
         attempt_id = uuid4().hex
+        work = active_stage_report()
         group: GroupKey | None = None
         if mode in {"stage_analysis", "stage_delivery"}:
             if role == "checkpoint_summary" and checkpoint_scope is not None:
                 project_id, stage_id = checkpoint_scope
-                group = (session_id, project_id, None, stage_id, attempt_id)
+                group = (
+                    session_id,
+                    project_id,
+                    None,
+                    stage_id,
+                    work.job_id if work else attempt_id,
+                )
             elif (
                 isinstance(project_id, str)
                 and type(plan_sequence) is int
@@ -750,24 +849,37 @@ class PiAdapter:
         parent: JsonObject | None = None
         trace_evidence = dict(evidence)
         delivery_key = trace_evidence.pop("report_evidence_key", None)
-        evidence_key = observation_key or delivery_key
+        evidence_key = (
+            observation_key or delivery_key or (work.evidence_key if work else None)
+        )
         started_ms = time.time_ns() // 1_000_000
         monotonic_started = time.monotonic()
         ready_ms: int | None = None
+        ready_monotonic: float | None = None
+        ready_duration_ms: int | None = None
         observation_done: float | None = None
         observation_done_ms: int | None = None
+        attempt_observation: JsonObject = {}
+        export_result: str | None = None
         reported_outcome: str | None = None
         reported_error: str | None = None
+        host_error: str | None = None
+        business_finished = False
 
         async def request(method: str, params: JsonObject) -> JsonObject:
             nonlocal parent, ready_ms, observation_done, observation_done_ms
-            nonlocal reported_outcome, reported_error
+            nonlocal reported_outcome, reported_error, export_result
+            nonlocal ready_duration_ms, ready_monotonic
             if method == "stage.observation.begin" and group is not None:
                 if parent is None:
                     parent = self._stage_report_observations.begin(
                         group, phase, role, start_ms=started_ms
                     )
                     ready_ms = max(started_ms, time.time_ns() // 1_000_000)
+                    ready_monotonic = time.monotonic()
+                    ready_duration_ms = round(
+                        (ready_monotonic - monotonic_started) * 1000
+                    )
                 return parent
             if method == "stage.observation.end" and group is not None:
                 if parent is not None and observation_done is None:
@@ -780,7 +892,26 @@ class PiAdapter:
                     code = params.get("error_code")
                     if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,60}", code):
                         reported_error = code
+                    span_id = params.get("attempt_span_id")
+                    if isinstance(span_id, str) and re.fullmatch(
+                        r"[0-9a-f]{16}", span_id
+                    ):
+                        attempt_observation["attempt_span_id"] = span_id
+                    for key in ("model_call_count", "tool_call_count"):
+                        count = params.get(key)
+                        if type(count) is int and 0 <= count <= 2**31 - 1:
+                            attempt_observation[key] = count
                 return {}
+            if method == "stage.observation.export" and group is not None:
+                status = params.get("status")
+                if status in ("flushed", "failed", "budget_exceeded"):
+                    assert isinstance(status, str)
+                    export_result = status
+                return {}
+            if business_finished:
+                raise PermissionError(
+                    "The Stage Report runner has finished business work"
+                )
             return await tool(method, params)
 
         runner = PiRunnerProcess(
@@ -802,6 +933,11 @@ class PiAdapter:
                         "conversation_id": session_id,
                         "stage_observation_grouped": group is not None,
                         "runner_attempt_id": attempt_id,
+                        "observation_attempt_index": work.attempt_index if work else 1,
+                        "observation_retry_reason": work.retry_reason if work else None,
+                        "observation_job_id": work.job_id if work else None,
+                        "observation_run_id": work.run_id if work else None,
+                        "stage_deadline_ms": timeout * 1000,
                         "report_evidence_key": evidence_key,
                         "observation_project_id": project_id if group else None,
                         "observation_stage_id": stage_id if group else None,
@@ -821,56 +957,123 @@ class PiAdapter:
         except TimeoutError:
             if deadline.expired():
                 timeout_source = "runner_deadline"
+                host_error = "runner_deadline"
             raise
         except asyncio.CancelledError:
             outcome = "cancelled"
             timeout_source = "cancelled"
             raise
+        except Exception as exc:
+            host_error = (
+                "runner_error" if isinstance(exc, PiRunnerError) else type(exc).__name__
+            )
+            raise
         finally:
+            business_finished = True
+            response_ended = StageTimestamp.now()
+            needs_drain = (
+                parent is not None
+                and export_result == "budget_exceeded"
+                and runner.start_response_at is not None
+                and outcome != "cancelled"
+            )
+            deferred = (
+                needs_drain
+                and self._stage_report_observations.can_drain_runner_export()
+            )
             try:
-                await runner.close()
+                if not deferred:
+                    await runner.close()
             finally:
                 if group is not None:
-                    if (
-                        parent is None
-                        and outcome != "completed"
-                        and _stage_trace_env_enabled()
-                    ):
+                    if parent is None and _stage_trace_env_enabled():
                         parent = self._stage_report_observations.begin(
                             group, phase, role, start_ms=started_ms
                         )
                     if parent is not None:
                         rpc_finished = runner.start_response_at
-                        self._stage_report_observations.finish(
-                            group,
-                            phase,
-                            runner={
-                                "start_ms": started_ms,
-                                "ready_ms": ready_ms,
-                                "observation_done_ms": observation_done_ms,
-                                "end_ms": max(started_ms, time.time_ns() // 1_000_000),
-                                "duration_ms": round(
-                                    (time.monotonic() - monotonic_started) * 1000
+                        # Deferred export ends outside this business interval.
+                        finished = StageTimestamp.now()
+                        response_wall_ms = runner.start_response_wall_ms
+                        cleanup_start = (
+                            rpc_finished
+                            if rpc_finished is not None
+                            else response_ended.monotonic_seconds
+                        )
+                        execute_end = (
+                            observation_done
+                            if observation_done is not None
+                            else cleanup_start
+                        )
+                        runner_observation: JsonObject = {
+                            **attempt_observation,
+                            "start_ms": started_ms,
+                            "ready_ms": ready_ms,
+                            "startup_end_ms": max(started_ms, response_ended.wall_ms),
+                            "startup_duration_ms": ready_duration_ms
+                            if ready_duration_ms is not None
+                            else round(
+                                (response_ended.monotonic_seconds - monotonic_started)
+                                * 1000
+                            ),
+                            "observation_done_ms": observation_done_ms,
+                            "response_ms": response_wall_ms,
+                            "cleanup_start_ms": response_wall_ms
+                            if response_wall_ms is not None
+                            else response_ended.wall_ms,
+                            "execute_duration_ms": max(
+                                0, round((execute_end - ready_monotonic) * 1000)
+                            )
+                            if ready_monotonic is not None
+                            else None,
+                            "cleanup_duration_ms": max(
+                                0,
+                                round(
+                                    (finished.monotonic_seconds - cleanup_start) * 1000
                                 ),
-                                "export_wait_ms": round(
-                                    (rpc_finished - observation_done) * 1000
-                                )
-                                if rpc_finished is not None
-                                and observation_done is not None
-                                and rpc_finished >= observation_done
-                                else None,
-                                "runner_attempt_id": attempt_id,
-                                "evidence_key": evidence_key,
-                                "job_id": trace_evidence.get("job_id"),
-                                "run_id": trace_evidence.get("run_id"),
-                                "outcome": outcome,
-                                "error_code": reported_error
-                                if outcome == reported_outcome
-                                and timeout_source is None
-                                else None,
-                                "timeout_source": timeout_source,
-                                "deadline_ms": timeout * 1000,
-                            },
+                            ),
+                            "end_ms": max(started_ms, finished.wall_ms),
+                            "duration_ms": round(
+                                (finished.monotonic_seconds - monotonic_started) * 1000
+                            ),
+                            "export_wait_ms": round(
+                                (rpc_finished - observation_done) * 1000
+                            )
+                            if rpc_finished is not None
+                            and observation_done is not None
+                            and rpc_finished >= observation_done
+                            else None,
+                            "runner_attempt_id": attempt_id,
+                            "attempt_index": work.attempt_index if work else 1,
+                            "retry_reason": work.retry_reason if work else None,
+                            "export_result": export_result,
+                            "background_export_status": (
+                                "capacity_exhausted"
+                                if needs_drain and not deferred
+                                else None
+                            ),
+                            "cleanup_deferred": deferred,
+                            "evidence_key": evidence_key,
+                            "job_id": work.job_id
+                            if work
+                            else trace_evidence.get("job_id"),
+                            "run_id": (work.run_id if work else None)
+                            or trace_evidence.get("run_id"),
+                            "outcome": outcome,
+                            "error_code": reported_error
+                            if reported_error
+                            and outcome == reported_outcome
+                            and timeout_source is None
+                            else host_error,
+                            "timeout_source": timeout_source,
+                            "deadline_ms": timeout * 1000,
+                        }
+                        if deferred:
+                            self._stage_report_observations.drain_runner_export(
+                                group, runner, runner_observation
+                            )
+                        self._stage_report_observations.finish(
+                            group, phase, runner=runner_observation
                         )
 
     async def read_submission_receipt(
@@ -1183,6 +1386,7 @@ class PiAdapter:
         storage: EvaluationStorage,
         steps: set[int],
     ) -> None:
+        claim_started = StageTimestamp.now()
         previous = await asyncio.to_thread(ledger.summary, watch)
         rows = await asyncio.to_thread(
             ledger.attempts,
@@ -1204,6 +1408,22 @@ class PiAdapter:
         )
         criteria_spec = json.dumps(criteria, sort_keys=True) if criteria else None
         criteria_hash = digest(criteria_spec) if criteria_spec else None
+        lookup_key = digest(
+            json.dumps(
+                [watch["route"], watch["training_run"], reports, criteria_hash],
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        )
+
+        def record_reuse() -> None:
+            self._stage_report_observations.record_checkpoint_reuse(
+                session.session_id,
+                watch["project"],
+                watch["config"]["node_id"],
+                lookup_key,
+            )
+
         fallback_ranking = rank_checkpoint_reports(reports)
         previous_order = (
             previous.get("ranking_order")
@@ -1215,6 +1435,7 @@ class PiAdapter:
         )
         has_current_comparison = (
             previous is not None
+            and not previous.get("error")
             and previous.get("attempt_ids") == attempt_ids
             and previous.get("selection_criteria_sha256") == criteria_hash
             and (
@@ -1228,6 +1449,7 @@ class PiAdapter:
             and has_current_comparison
             and (not isinstance(reference, dict) or previous.get("baseline"))
         ):
+            record_reuse()
             return
         completed = [row for row in reports if row["status"] == "completed"]
         versions = {row["script_sha256"] for row in completed}
@@ -1237,10 +1459,49 @@ class PiAdapter:
         elif not completed:
             error = "No checkpoint completed evaluation"
         if error:
+            if (
+                previous is not None
+                and previous.get("error") == error
+                and previous.get("reports") == reports
+                and previous.get("attempt_ids") == attempt_ids
+                and previous.get("selection_criteria_sha256") == criteria_hash
+            ):
+                record_reuse()
+                return
             failure = {"error": error, "reports": reports, "attempt_ids": attempt_ids}
             if criteria_hash is not None:
                 failure["selection_criteria_sha256"] = criteria_hash
-            await asyncio.to_thread(ledger.record_summary, watch, failure)
+            with self.stage_report_work(
+                session.session_id,
+                watch["project"],
+                None,
+                watch["config"]["node_id"],
+                "Analysis",
+                "checkpoint_summary",
+                claim_started,
+                job_id=lookup_key,
+                run_id=watch["training_run"],
+                evidence_key=lookup_key,
+            ) as work:
+                record_stage_step(
+                    "checkpoint.claim",
+                    claim_started,
+                    StageTimestamp.now(),
+                    {
+                        "outcome": "ineligible",
+                        "claim_mode": "existing_summary_lookup",
+                        "lookup_key": lookup_key,
+                        "reuse_count": 0,
+                    },
+                )
+                with stage_step("checkpoint.publish") as published:
+                    await asyncio.to_thread(ledger.record_summary, watch, failure)
+                    published["outcome"] = "failure_recorded"
+                if work:
+                    work.outcome, work.error_code = (
+                        "error",
+                        "ineligible_checkpoint_reports",
+                    )
             if self._checkpoint_eval_changed:
                 self._checkpoint_eval_changed(session.session_id, None)
             return
@@ -1269,6 +1530,7 @@ class PiAdapter:
                 if baseline is not None:
                     evidence["baseline"] = baseline
         if has_current_comparison and baseline is None:
+            record_reuse()
             return
         if (
             previous
@@ -1280,54 +1542,106 @@ class PiAdapter:
         observation_key = digest(
             json.dumps(evidence, sort_keys=True, ensure_ascii=False)
         )
-        for _ in range(2):
-            result = await self._stage_runner(
-                session.session_id,
-                "checkpoint_summary",
-                evidence,
-                session.context,
-                deny,
-                "stage_analysis",
-                observation_key=observation_key,
-                checkpoint_scope=(watch["project"], watch["config"]["node_id"]),
-            )
-            requested_order = result.get("ranking_order") if criteria else []
-            if not isinstance(requested_order, list) or any(
-                not isinstance(path, str) or not path for path in requested_order
-            ):
-                evidence["ranking_error"] = (
-                    "Return the ordered list of approved metric paths."
-                )
-                continue
-            order = cast(list[str], requested_order)
-            ranking = rank_checkpoint_reports(reports, approved_order=order or None)
-            if order and ranking is None:
-                evidence["ranking_error"] = (
-                    "Each approved metric needs a numeric path in every report."
-                )
-                continue
-            if (
-                ranking is None
-                or result.get("selected_step") in ranking["eligible_steps"]
-            ):
-                break
-            evidence["rejected_selection"] = result.get("selected_step")
-            evidence["verified_ranking"] = ranking
-        else:
-            raise ValueError(
-                "Eval child did not return a valid approved checkpoint ranking"
-            )
-        receipt = await asyncio.to_thread(
-            deliver_checkpoint_comparison,
-            storage,
-            watch,
-            reports,
-            result,
-            approved_order=order or None,
-            selection_criteria=criteria_spec,
-            baseline=baseline,
+        job_id = digest(
+            json.dumps([watch["route"], watch["training_run"], observation_key])
         )
-        await asyncio.to_thread(ledger.record_summary, watch, receipt)
+        with self.stage_report_work(
+            session.session_id,
+            watch["project"],
+            None,
+            watch["config"]["node_id"],
+            "Analysis",
+            "checkpoint_summary",
+            claim_started,
+            job_id=job_id,
+            run_id=watch["training_run"],
+            evidence_key=observation_key,
+        ) as work:
+            record_stage_step(
+                "checkpoint.claim",
+                claim_started,
+                StageTimestamp.now(),
+                {
+                    "outcome": "scheduled",
+                    "claim_mode": "existing_summary_lookup",
+                    "lookup_key": lookup_key,
+                    "reuse_count": 0,
+                },
+            )
+            retry_started = None
+            retry_reason = None
+            for attempt in range(1, 3):
+                if work:
+                    work.attempt_index = attempt
+                    work.retry_reason = retry_reason
+                if retry_started is not None:
+                    record_stage_step(
+                        "checkpoint.retry_wait",
+                        retry_started,
+                        StageTimestamp.now(),
+                        {"outcome": "retry_started"},
+                    )
+                result = await self._stage_runner(
+                    session.session_id,
+                    "checkpoint_summary",
+                    evidence,
+                    session.context,
+                    deny,
+                    "stage_analysis",
+                    observation_key=observation_key,
+                    checkpoint_scope=(watch["project"], watch["config"]["node_id"]),
+                )
+                validation_started = StageTimestamp.now()
+                requested_order = result.get("ranking_order") if criteria else []
+                if not isinstance(requested_order, list) or any(
+                    not isinstance(path, str) or not path for path in requested_order
+                ):
+                    evidence["ranking_error"] = (
+                        "Return the ordered list of approved metric paths."
+                    )
+                    retry_started, retry_reason = (
+                        StageTimestamp.now(),
+                        "invalid_ranking_order",
+                    )
+                    continue
+                order = cast(list[str], requested_order)
+                ranking = rank_checkpoint_reports(reports, approved_order=order or None)
+                if order and ranking is None:
+                    evidence["ranking_error"] = (
+                        "Each approved metric needs a numeric path in every report."
+                    )
+                    retry_started, retry_reason = (
+                        StageTimestamp.now(),
+                        "missing_rank_metric",
+                    )
+                    continue
+                if (
+                    ranking is None
+                    or result.get("selected_step") in ranking["eligible_steps"]
+                ):
+                    break
+                evidence["rejected_selection"] = result.get("selected_step")
+                evidence["verified_ranking"] = ranking
+                retry_started, retry_reason = (
+                    StageTimestamp.now(),
+                    "ineligible_checkpoint",
+                )
+            else:
+                raise ValueError(
+                    "Eval child did not return a valid approved checkpoint ranking"
+                )
+            with stage_step("checkpoint.publish", start=validation_started):
+                receipt = await asyncio.to_thread(
+                    deliver_checkpoint_comparison,
+                    storage,
+                    watch,
+                    reports,
+                    result,
+                    approved_order=order or None,
+                    selection_criteria=criteria_spec,
+                    baseline=baseline,
+                )
+                await asyncio.to_thread(ledger.record_summary, watch, receipt)
         if self._checkpoint_eval_changed:
             self._checkpoint_eval_changed(session.session_id, session.context)
 

@@ -8,7 +8,7 @@ import signal
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time_ns
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -79,6 +79,7 @@ class PiRunnerProcess:
         self._pending: dict[str, asyncio.Future[Any]] = {}
         self._start_request_id: str | None = None
         self._start_response_at: float | None = None
+        self.start_response_wall_ms: int | None = None
         self._write_lock = asyncio.Lock()
         self._planned_exit_reason: PlannedPiRunnerExitReason | None = None
         self._exit_notified = False
@@ -106,6 +107,7 @@ class PiRunnerProcess:
             )
         self._start_request_id = None
         self._start_response_at = None
+        self.start_response_wall_ms = None
         self._planned_exit_reason = None
         self._exit_notified = False
         self._owns_process_group = os.name == "posix"
@@ -286,6 +288,7 @@ class PiRunnerProcess:
                 return
             if request_id == self._start_request_id:
                 self._start_response_at = monotonic()
+                self.start_response_wall_ms = time_ns() // 1_000_000
             error = frame.get("error")
             if isinstance(error, dict):
                 future.set_exception(
@@ -373,6 +376,8 @@ def _runner_environment() -> dict[str, str]:
         "LANGFUSE_TRACING_ENABLED",
         "LANGFUSE_TRACING_ENVIRONMENT",
         "LANGFUSE_RELEASE",
+        "OPENHANDS_BUILD_GIT_SHA",
+        "PYROMIND_BUILD_DIRTY",
         "LANGFUSE_MEDIA_UPLOAD_ENABLED",
         "PI_LANGFUSE_MAX_CHARS",
         "PI_LANGFUSE_DEBUG",

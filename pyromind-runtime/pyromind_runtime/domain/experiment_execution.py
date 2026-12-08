@@ -60,6 +60,18 @@ class ExperimentExecutionView(ContractModel):
     report_evidence_key: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    report_delivery_attempt: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+    report_delivery_attempt_evidence_key: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    report_delivery_failed_at_ms: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    report_ready_at_ms: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     delivery_command_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

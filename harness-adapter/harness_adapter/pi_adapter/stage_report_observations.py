@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from dataclasses import dataclass, field
-from time import time_ns
+from time import monotonic, time_ns
 from uuid import uuid4
 
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 # analysis. A delivery-only report still needs to become visible in Langfuse.
 _ANALYSIS_IDLE_SECONDS = 10
 _DELIVERY_IDLE_SECONDS = 900
+_RUNNER_EXPORT_DRAIN_SECONDS = 20
+_MAX_RUNNER_EXPORT_DRAINS = 16
 
 GroupKey = tuple[str, str, int, str] | tuple[str, str, None, str, str]
 
@@ -29,6 +31,8 @@ class _Phase:
     start_ms: int
     end_ms: int = 0
     runners: list[JsonObject] = field(default_factory=list)
+    steps: list[JsonObject] = field(default_factory=list)
+    outcomes: list[JsonObject] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -38,12 +42,59 @@ class _Report:
     phases: dict[str, _Phase] = field(default_factory=dict)
     active: int = 0
     timer: asyncio.TimerHandle | None = None
+    runner_exports: list[asyncio.Task[None]] = field(default_factory=list)
 
 
 class StageReportObservations:
     def __init__(self) -> None:
         self._pending: dict[GroupKey, _Report] = {}
         self._exports: dict[asyncio.Task[None], str] = {}
+        self._runner_export_count = 0
+
+    def can_drain_runner_export(self) -> bool:
+        return self._runner_export_count < _MAX_RUNNER_EXPORT_DRAINS
+
+    def drain_runner_export(
+        self, key: GroupKey, runner: PiRunnerProcess, observation: JsonObject
+    ) -> None:
+        self._runner_export_count += 1
+        self._pending[key].runner_exports.append(
+            asyncio.create_task(self._drain_runner_export(runner, observation))
+        )
+
+    async def _drain_runner_export(
+        self, runner: PiRunnerProcess, observation: JsonObject
+    ) -> None:
+        started = monotonic()
+        status = "failed"
+        try:
+            async with asyncio.timeout(_RUNNER_EXPORT_DRAIN_SECONDS):
+                result = await runner.request("stage.observation.drain", {})
+            if isinstance(result, dict) and result.get("status") == "flushed":
+                status = "flushed"
+        except TimeoutError:
+            status = "timed_out"
+        except asyncio.CancelledError:
+            status = "cancelled"
+            raise
+        except Exception as exc:
+            logger.debug(
+                "Stage Report background export failed: %s", type(exc).__name__
+            )
+        finally:
+            cleanup_started = monotonic()
+            observation["background_export_status"] = status
+            observation["background_export_wait_ms"] = round(
+                (cleanup_started - started) * 1000
+            )
+            try:
+                with contextlib.suppress(Exception):
+                    await runner.terminate(reason="shutdown")
+            finally:
+                observation["background_cleanup_ms"] = round(
+                    (monotonic() - cleanup_started) * 1000
+                )
+                self._runner_export_count -= 1
 
     def begin(
         self, key: GroupKey, phase: str, role: str, *, start_ms: int | None = None
@@ -63,25 +114,79 @@ class StageReportObservations:
         return {"traceId": report.trace_id, "spanId": interval.span_id}
 
     def finish(
-        self, key: GroupKey, phase: str, *, runner: JsonObject | None = None
+        self,
+        key: GroupKey,
+        phase: str,
+        *,
+        runner: JsonObject | None = None,
+        outcome: JsonObject | None = None,
+        end_ms: int | None = None,
     ) -> None:
         report = self._pending[key]
         interval = report.phases[phase]
         interval.end_ms = max(
-            interval.end_ms, interval.start_ms, time_ns() // 1_000_000
+            interval.end_ms,
+            interval.start_ms,
+            end_ms if end_ms is not None else time_ns() // 1_000_000,
         )
         if runner is not None:
             interval.runners.append(runner)
+            runner_end = runner.get("end_ms")
+            if isinstance(runner_end, int):
+                interval.end_ms = max(interval.end_ms, runner_end)
+        if outcome is not None:
+            interval.outcomes.append(outcome)
         report.active -= 1
         if report.active == 0:
+            analysis = report.phases.get("Analysis")
             delay = (
-                _ANALYSIS_IDLE_SECONDS
-                if "Analysis" in report.phases
+                0
+                if analysis
+                and analysis.role != "checkpoint_summary"
+                and any(
+                    item.get("outcome") == "completed" for item in analysis.outcomes
+                )
+                else _ANALYSIS_IDLE_SECONDS
+                if analysis
                 else _DELIVERY_IDLE_SECONDS
             )
             report.timer = asyncio.get_running_loop().call_later(
                 delay, self._flush, key
             )
+
+    def record_step(self, key: GroupKey, phase: str, step: JsonObject) -> None:
+        interval = self._pending[key].phases[phase]
+        start = step.get("start_ms")
+        if isinstance(start, int):
+            interval.start_ms = min(interval.start_ms, start)
+        end = step.get("end_ms")
+        if isinstance(end, int):
+            interval.end_ms = max(interval.end_ms, end)
+        interval.steps.append(step)
+
+    def record_checkpoint_reuse(
+        self, conversation_id: str, project_id: str, stage_id: str, lookup_key: str
+    ) -> None:
+        for key, report in reversed(self._pending.items()):
+            if key[:4] != (conversation_id, project_id, None, stage_id):
+                continue
+            phase = report.phases.get("Analysis")
+            for step in reversed(phase.steps if phase is not None else []):
+                output = step.get("output")
+                if (
+                    step.get("name") == "checkpoint.claim"
+                    and isinstance(output, dict)
+                    and output.get("lookup_key") == lookup_key
+                    and isinstance(count := output.get("reuse_count"), int)
+                ):
+                    output["reuse_count"] = count + 1
+                    return
+        logger.info(
+            "Stage Report checkpoint reuse conversation=%s stage=%s lookup=%s count=1",
+            conversation_id,
+            stage_id,
+            lookup_key,
+        )
 
     def _flush(self, key: GroupKey) -> None:
         report = self._pending[key]
@@ -90,9 +195,14 @@ class StageReportObservations:
         del self._pending[key]
         if report.timer:
             report.timer.cancel()
-        task = asyncio.create_task(self._export(key, report))
+        task = asyncio.create_task(self._export_after_draining(key, report))
         self._exports[task] = key[0]
         task.add_done_callback(self._exports.pop)
+
+    async def _export_after_draining(self, key: GroupKey, report: _Report) -> None:
+        if report.runner_exports:
+            await asyncio.gather(*report.runner_exports)
+        await self._export(key, report)
 
     async def close(self, session_id: str) -> None:
         for key in tuple(self._pending):
@@ -114,9 +224,10 @@ class StageReportObservations:
             request_handler=deny, event_handler=ignore, exit_handler=ignore
         )
         conversation_id, project_id, plan_sequence, stage_id = key[:4]
+        started = monotonic()
         try:
             async with asyncio.timeout(10):
-                await runner.start(
+                result = await runner.start(
                     {
                         "mode": "stage_report_observations",
                         "conversation_id": conversation_id,
@@ -133,14 +244,25 @@ class StageReportObservations:
                                 "end_ms": phase.end_ms,
                                 "span_id": phase.span_id,
                                 "runners": phase.runners,
+                                "steps": phase.steps,
+                                "outcomes": phase.outcomes,
                             }
                             for name, phase in report.phases.items()
                         ],
                     }
                 )
+            logger.info(
+                "Stage Report exporter finished: trace=%s duration_ms=%d flushed=%s",
+                report.trace_id,
+                round((monotonic() - started) * 1000),
+                result.get("flushed") if isinstance(result, dict) else None,
+            )
         except Exception as exc:
             logger.warning(
-                "Could not export Langfuse Stage Report: %s", type(exc).__name__
+                "Stage Report export failed: trace=%s duration_ms=%d error=%s",
+                report.trace_id,
+                round((monotonic() - started) * 1000),
+                type(exc).__name__,
             )
         finally:
             with contextlib.suppress(Exception):

@@ -144,6 +144,15 @@ if [[ -f "${LANGFUSE_ENV_FILE}" ]]; then
   set +a
 fi
 
+if [[ -z "${OPENHANDS_BUILD_GIT_SHA:-}" ]] &&
+   build_git_sha="$(git -C "${SCRIPT_DIR}" rev-parse --verify HEAD 2>/dev/null)"; then
+  export OPENHANDS_BUILD_GIT_SHA="${build_git_sha}"
+  export PYROMIND_BUILD_DIRTY=false
+  if ! git -C "${SCRIPT_DIR}" diff --quiet HEAD --; then
+    export PYROMIND_BUILD_DIRTY=true
+  fi
+fi
+
 # ----------------------------------------------------------
 # Agent Server Configuration
 # ----------------------------------------------------------

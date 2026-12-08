@@ -11,12 +11,55 @@ import { observationRunKind, redact } from "./recorder.js";
 
 type StageMode = "stage_delivery" | "stage_analysis";
 type ChildObservation = LangfuseGeneration | LangfuseTool;
+type StageExportResult = "flushed" | "failed";
+type StageExportState = { completion?: Promise<StageExportResult> };
 export type StageOutcome = "completed" | "error" | "cancelled" | "superseded";
 const REPORT_NAME = "Stage Report";
+const FOREGROUND_EXPORT_BUDGET_MS = 3000;
+const STAGE_EXPORT_TRANSPORT_SECONDS = 15;
 const TOOL_ERROR_CODES = new Set([
   "delivery_superseded", "missing_output", "invalid_output", "invalid_report",
   "invalid_report_metrics", "storage_unavailable", "credentials_required",
+  "invalid_evidence_path", "evidence_path_out_of_scope", "invalid_evidence_offset",
 ]);
+const BUSINESS_STEP_NAMES = new Set([
+  "delivery.queue_wait", "delivery.prepare_evidence", "delivery.register_artifacts", "delivery.publish_artifacts",
+  "delivery.retry_wait", "delivery.load_artifact_index", "delivery.check_reserved_report",
+  "analysis.recheck", "analysis.plan_lock_wait", "analysis.stage_ready", "analysis.queue_wait",
+  "analysis.prepare_evidence", "analysis.persist_result", "analysis.lookup_reusable", "analysis.retry_wait",
+  "analysis.publish_result", "checkpoint.claim", "checkpoint.retry_wait", "checkpoint.publish",
+]);
+
+function buildSha(config: LangfuseConfig): string | undefined {
+  return [process.env.OPENHANDS_BUILD_GIT_SHA, config.release].find(value => /^[a-f\d]{7,40}$/i.test(value ?? ""));
+}
+
+function buildDirty(): boolean | undefined {
+  const value = process.env.PYROMIND_BUILD_DIRTY;
+  return value === "true" ? true : value === "false" ? false : undefined;
+}
+
+function providerStatus(value: unknown): number | undefined {
+  if (!isRecord(value)) return undefined;
+  const status = value.status ?? value.statusCode ?? value.status_code;
+  return typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599
+    ? status : undefined;
+}
+
+function providerRetryAfterMs(value: unknown): number | undefined {
+  if (!isRecord(value)) return undefined;
+  const headers = value.headers;
+  const header = headers instanceof Headers ? headers.get("retry-after")
+    : isRecord(headers) ? (headers["retry-after"] ?? headers["Retry-After"]) : undefined;
+  if (typeof header !== "string" && typeof header !== "number") return undefined;
+  const text = String(header).trim();
+  if (/^\d+$/.test(text)) {
+    const delay = Number(text) * 1000;
+    return Number.isSafeInteger(delay) ? delay : undefined;
+  }
+  const when = Date.parse(text);
+  return Number.isFinite(when) ? Math.max(0, when - Date.now()) : undefined;
+}
 
 export function stageToolErrorCode(value: JsonValue | undefined): string {
   return typeof value === "string" && TOOL_ERROR_CODES.has(value) ? value : "unknown";
@@ -67,21 +110,21 @@ function traceAttributes(config: LangfuseConfig, conversationId: JsonValue | und
   };
 }
 
-function reportMetadata(input: JsonObject) {
+function reportMetadata(input: Record<string, unknown>) {
   const userName = process.env.PYROMIND_OBSERVABILITY_USER_NAME?.trim();
   return { ...input, observation_schema_version: 2, run_kind: observationRunKind(), ...(userName ? { user_name: userName } : {}) };
 }
 
-function startReport(input: JsonObject, role: JsonValue | undefined, startTime?: Date): LangfuseSpan {
+function startReport(input: Record<string, unknown>, role: JsonValue | undefined, startTime?: Date): LangfuseSpan {
   return startObservation(REPORT_NAME, {
     input, output: { phase_observation_types: ["Analysis", "Delivery"] },
     metadata: { ...reportMetadata(input), subagent_role: role },
   }, { asType: "agent", startTime });
 }
 
-function startPhase(input: JsonObject, role: JsonValue | undefined, phase: string, parent: SpanContext, startTime?: Date): LangfuseSpan {
+function startPhase(input: Record<string, unknown>, role: JsonValue | undefined, phase: string, parent: SpanContext, startTime?: Date, outcomes: JsonValue[] = []): LangfuseSpan {
   return startObservation(phase, {
-    input: { ...input, role }, output: { attempt_observation: `${phase} attempt` },
+    input: { ...input, role }, output: { attempt_observation: `${phase} attempt`, ...(outcomes.length ? { outcomes } : {}) },
     metadata: { ...reportMetadata(input), subagent_role: role, subagent_phase: phase.toLowerCase() },
   }, { asType: "span", parentSpanContext: parent, startTime });
 }
@@ -108,12 +151,15 @@ export async function startStageObservation(mode: StageMode, request: JsonObject
       project_id: request.observation_project_id ?? evidence.project_id,
       plan_sequence: evidence.plan_sequence,
       stage_id: request.observation_stage_id ?? evidence.stage_id,
+      build_sha: buildSha(config),
+      build_dirty: buildDirty(),
     };
     const grouped = request.stage_observation_grouped === true;
     const remoteParent = grouped
       ? parentContext(await peer.request("stage.observation.begin", {}, AbortSignal.timeout(500)))
       : undefined;
-    const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id));
+    const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id),
+      undefined, true, undefined, grouped ? STAGE_EXPORT_TRANSPORT_SECONDS : undefined);
     const report = remoteParent ? undefined : startReport(groupInput, request.role);
     const phaseSpan = report && startPhase(groupInput, request.role, phase, report.otelSpan.spanContext());
     const attempt = startObservation(`${phase} attempt`, {
@@ -121,39 +167,57 @@ export async function startStageObservation(mode: StageMode, request: JsonObject
       metadata: {
         ...reportMetadata(groupInput),
         subagent_role: request.role,
-        job_id: evidence.job_id,
+        job_id: request.observation_job_id ?? evidence.job_id,
         runner_attempt_id: request.runner_attempt_id,
+        attempt_index: request.observation_attempt_index,
+        retry_reason: request.observation_retry_reason ?? undefined,
         evidence_key: request.report_evidence_key,
-        build_sha: /^[a-f\d]{7,40}$/i.test(config.release ?? "") ? config.release : undefined,
-        run_id: evidence.run_id,
+        run_id: request.observation_run_id ?? evidence.run_id,
         run_ids: evidence.run_ids,
         subagent_phase: phase.toLowerCase(),
       },
-    }, { asType: "agent", parentSpanContext: remoteParent ?? phaseSpan?.otelSpan.spanContext() });
-    return new StageObservation(attempt, async (outcome, errorCode) => {
+    }, { asType: "agent", parentSpanContext: remoteParent ?? phaseSpan?.otelSpan.spanContext(), startTime: new Date() });
+    const exportState: StageExportState = {};
+    return new StageObservation(attempt, async (outcome, errorCode, counts) => {
       const completed = grouped
-        ? peer.request("stage.observation.end", { outcome, ...(errorCode ? { error_code: errorCode } : {}) }, AbortSignal.timeout(500))
+        ? peer.request("stage.observation.end", {
+          outcome, ...(errorCode ? { error_code: errorCode } : {}),
+          attempt_span_id: attempt.otelSpan.spanContext().spanId, ...counts,
+        }, AbortSignal.timeout(500))
           .catch(() => console.error("[pi-langfuse] Could not record stage completion"))
         : undefined;
       phaseSpan?.end();
       report?.end();
-      await runtime.provider.shutdown();
+      exportState.completion = runtime.provider.shutdown().then(() => "flushed", () => "failed");
+      let timer: NodeJS.Timeout | undefined;
+      const exportStatus = await Promise.race([
+        exportState.completion,
+        new Promise<"budget_exceeded">(resolve => {
+          timer = setTimeout(() => resolve("budget_exceeded"), FOREGROUND_EXPORT_BUDGET_MS);
+        }),
+      ]).finally(() => clearTimeout(timer));
       await completed;
-    }, secrets);
+      if (grouped) {
+        await peer.request("stage.observation.export", { status: exportStatus }, AbortSignal.timeout(200))
+          .catch(() => console.error("[pi-langfuse] Could not record stage export outcome"));
+      }
+    }, secrets, exportState);
   } catch {
     console.error("[pi-langfuse] Could not start stage observation");
     return undefined;
   }
 }
 
-export async function exportStageReport(request: JsonObject): Promise<void> {
+export async function exportStageReport(request: JsonObject): Promise<boolean> {
   const config = loadConfig();
-  if (!config || !Array.isArray(request.phases) || !request.phases.length) return;
+  if (!config || !Array.isArray(request.phases) || !request.phases.length) return false;
   const groupInput = {
     conversation_id: request.conversation_id,
     project_id: request.project_id,
     plan_sequence: request.plan_sequence,
     stage_id: request.stage_id,
+    build_sha: buildSha(config),
+    build_dirty: buildDirty(),
   };
   const root = parentContext({ traceId: request.trace_id, spanId: request.span_id });
   const phases = request.phases.map(phase => {
@@ -165,8 +229,13 @@ export async function exportStageReport(request: JsonObject): Promise<void> {
     return {
       name: phase.name, role: phase.role, start: phase.start_ms, end: phase.end_ms,
       spanId: context.spanId, runners: Array.isArray(phase.runners) ? phase.runners : [],
+      steps: Array.isArray(phase.steps) ? phase.steps.flatMap(step => isRecord(step) ? [step] : []) : [],
+      outcomes: Array.isArray(phase.outcomes) ? phase.outcomes : [],
     };
   });
+  const timingScope = phases.every(phase => phase.outcomes.length > 0) ? "business"
+    : phases.some(phase => phase.outcomes.length > 0) ? "partial" : "runner";
+  const group = { ...groupInput, timing_scope: timingScope };
   const spanIds = [root.spanId, ...phases.map(phase => phase.spanId)];
   const idGenerator = new RandomIdGenerator();
   const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id), undefined, true, {
@@ -174,40 +243,181 @@ export async function exportStageReport(request: JsonObject): Promise<void> {
     generateSpanId: () => spanIds.shift() ?? idGenerator.generateSpanId(),
   });
   try {
-    const report = startReport(groupInput, phases[0].role, new Date(Math.min(...phases.map(phase => phase.start))));
+    const report = startReport(group, phases[0].role, new Date(Math.min(...phases.map(phase => phase.start))));
+    let droppedSpans = 0;
+    let attemptsExpected = 0;
+    let attemptsUnconfirmed = 0;
+    let attemptsMissingCapture = 0;
+    let attemptsFlushedInBackground = 0;
     const phaseSpans = phases.map(phase =>
-      startPhase(groupInput, phase.role, phase.name, report.otelSpan.spanContext(), new Date(phase.start)));
+      startPhase(group, phase.role, phase.name, report.otelSpan.spanContext(), new Date(phase.start), phase.outcomes));
     for (const [index, phase] of phases.entries()) {
       const span = phaseSpans[index];
+      const stepParents = new Map<string, { span: LangfuseSpan; start: number; end: number }[]>();
+      const phaseInput = { ...group, phase: phase.name, subagent_role: phase.role, subagent_phase: phase.name.toLowerCase() };
+      const steps = phase.steps.sort((left, right) => Number(Boolean(left.parent)) - Number(Boolean(right.parent)));
+      for (const step of steps) {
+        if (typeof step.name !== "string" || !BUSINESS_STEP_NAMES.has(step.name) ||
+            typeof step.start_ms !== "number" || typeof step.end_ms !== "number" ||
+            step.start_ms < phase.start || step.end_ms > phase.end || step.end_ms < step.start_ms) {
+          droppedSpans++;
+          continue;
+        }
+        const input = {
+          ...phaseInput, job_id: step.job_id, run_id: step.run_id,
+          evidence_key: step.evidence_key, attempt_index: step.attempt_index, retry_reason: step.retry_reason ?? undefined,
+        };
+        const output = { ...(isRecord(step.output) ? step.output : {}), duration_ms: step.duration_ms };
+        const start = step.start_ms;
+        const end = step.end_ms;
+        const parent = stepParents.get(`${step.job_id}:${step.parent}`)?.findLast(
+          candidate => candidate.start <= start && candidate.end >= end,
+        )?.span ?? span;
+        const child = startObservation(step.name, {
+          input, output, metadata: reportMetadata({ ...input, ...output }),
+          ...(isRecord(step.output) && step.output.outcome === "error" ? { level: "ERROR" as const } : {}),
+        }, { asType: "span", parentSpanContext: parent.otelSpan.spanContext(), startTime: new Date(step.start_ms) });
+        const key = `${step.job_id}:${step.name}`;
+        const siblings = stepParents.get(key) ?? [];
+        siblings.push({ span: child, start, end });
+        stepParents.set(key, siblings);
+        child.end(new Date(end));
+      }
       for (const runner of phase.runners) {
+        if (isRecord(runner) && (typeof runner.ready_ms === "number" || runner.outcome === "completed")) {
+          attemptsExpected++;
+          if (typeof runner.attempt_span_id !== "string") attemptsMissingCapture++;
+          if (typeof runner.attempt_span_id !== "string" ||
+              (runner.background_export_status ?? runner.export_result) !== "flushed") attemptsUnconfirmed++;
+          if (runner.background_export_status === "flushed") attemptsFlushedInBackground++;
+        }
         if (!isRecord(runner) || typeof runner.start_ms !== "number" ||
             typeof runner.end_ms !== "number" || runner.start_ms < phase.start ||
-            runner.end_ms > phase.end || runner.end_ms < runner.start_ms) continue;
-        const metadata = {
+            runner.end_ms > phase.end || runner.end_ms < runner.start_ms) {
+          droppedSpans++;
+          continue;
+        }
+        const input = {
+          ...phaseInput,
           runner_attempt_id: runner.runner_attempt_id, evidence_key: runner.evidence_key,
-          job_id: runner.job_id, run_id: runner.run_id, outcome: runner.outcome, error_code: runner.error_code,
+          job_id: runner.job_id, run_id: runner.run_id, deadline_ms: runner.deadline_ms,
+          attempt_index: runner.attempt_index, retry_reason: runner.retry_reason ?? undefined,
+        };
+        const output = {
+          outcome: runner.outcome, error_code: runner.error_code,
           timeout_source: runner.timeout_source, duration_ms: runner.duration_ms,
-          export_wait_ms: runner.export_wait_ms, deadline_ms: runner.deadline_ms,
+          export_wait_ms: runner.export_wait_ms, export_status: runner.export_result,
+          background_export_status: runner.background_export_status,
+          background_export_wait_ms: runner.background_export_wait_ms,
+          background_cleanup_ms: runner.background_cleanup_ms,
+          attempt_span_id: runner.attempt_span_id,
+          model_call_count: runner.model_call_count, tool_call_count: runner.tool_call_count,
           runner_ready_ms: runner.ready_ms, runner_observation_done_ms: runner.observation_done_ms,
+          runner_response_ms: runner.response_ms,
         };
         const host = startObservation("runner.host", {
-          metadata: reportMetadata(metadata),
+          input, output, metadata: reportMetadata({ ...input, ...output }),
           ...(runner.outcome === "error" ? { level: "ERROR" as const } : {}),
         }, { asType: "span", parentSpanContext: span.otelSpan.spanContext(), startTime: new Date(runner.start_ms) });
-        if (typeof runner.ready_ms === "number" && runner.ready_ms >= runner.start_ms &&
-            runner.ready_ms <= runner.end_ms) {
-          startObservation("runner.startup", {}, {
-            asType: "span", parentSpanContext: host.otelSpan.spanContext(), startTime: new Date(runner.start_ms),
-          }).end(new Date(runner.ready_ms));
+        const ready = typeof runner.ready_ms === "number" && runner.ready_ms >= runner.start_ms && runner.ready_ms <= runner.end_ms;
+        const startupEnd = ready ? Number(runner.ready_ms)
+          : typeof runner.startup_end_ms === "number" ? Math.min(runner.end_ms, Math.max(runner.start_ms, runner.startup_end_ms)) : runner.end_ms;
+        const startupOutput = {
+          outcome: ready ? "ready" : runner.outcome === "cancelled" ? "cancelled" : "handshake_missing",
+          duration_ms: runner.startup_duration_ms ?? (startupEnd - runner.start_ms),
+          timeout_source: ready ? undefined : runner.timeout_source,
+          error_code: ready ? undefined : runner.error_code,
+        };
+        startObservation("runner.startup", {
+          input, output: startupOutput, metadata: reportMetadata({ ...input, ...startupOutput }),
+          ...(!ready && runner.outcome === "error" ? { level: "ERROR" as const } : {}),
+        }, { asType: "span", parentSpanContext: host.otelSpan.spanContext(), startTime: new Date(runner.start_ms) }).end(new Date(startupEnd));
+        const cleanupStart = runner.cleanup_start_ms;
+        const done = runner.observation_done_ms;
+        const response = runner.response_ms;
+        const segments = [
+          ["runner.execute", ready ? startupEnd : undefined, done ?? cleanupStart, runner.execute_duration_ms, runner.outcome],
+          ["runner.export_wait", done, response, runner.export_wait_ms, runner.export_result ?? "unknown"],
+          ["runner.cleanup", cleanupStart, runner.end_ms, runner.cleanup_duration_ms,
+            runner.cleanup_deferred === true ? "deferred" : "completed"],
+        ] as const;
+        for (const [name, start, end, duration, outcome] of segments) {
+          if (start == null || end == null || duration == null) continue;
+          if (typeof start !== "number" || typeof end !== "number" ||
+              start < runner.start_ms || end > runner.end_ms || end < start) {
+            droppedSpans++;
+            continue;
+          }
+          const segmentOutput = { outcome, duration_ms: duration };
+          startObservation(name, { input, output: segmentOutput, metadata: reportMetadata({ ...input, ...segmentOutput }) },
+            { asType: "span", parentSpanContext: host.otelSpan.spanContext(), startTime: new Date(start) }).end(new Date(end));
         }
         host.end(new Date(runner.end_ms));
       }
       span.end(new Date(phase.end));
     }
+    const delivery = phases.find(phase => phase.name === "Delivery");
+    const analysis = phases.find(phase => phase.name === "Analysis");
+    const published = delivery?.steps.filter(step =>
+      step.name === "delivery.publish_artifacts" && isRecord(step.output) &&
+      step.output.outcome === "completed" && typeof step.run_id === "string") ?? [];
+    let linkedHandoffs = 0;
+    let readyMarkers = 0;
+    for (const ready of analysis?.steps ?? []) {
+      if (ready.name !== "analysis.stage_ready" || !isRecord(ready.output) ||
+          !Array.isArray(ready.output.upstream_run_ids) || typeof ready.start_ms !== "number") continue;
+      const readyMs = ready.start_ms;
+      const upstream = [...new Set(ready.output.upstream_run_ids)];
+      if (!upstream.length) continue;
+      readyMarkers++;
+      const sources = upstream.flatMap(runId => {
+        const source = published.filter(step => step.run_id === runId &&
+          typeof step.end_ms === "number" && step.end_ms <= readyMs)
+          .sort((left, right) => Number(right.end_ms) - Number(left.end_ms))[0];
+        return source ? [source] : [];
+      }).sort((left, right) => Number(left.end_ms) - Number(right.end_ms));
+      if (sources.length !== upstream.length) continue;
+      linkedHandoffs++;
+      const first = sources[0];
+      const last = sources[sources.length - 1];
+      const input = { ...group, subagent_phase: "analysis", job_id: ready.job_id, evidence_key: ready.evidence_key,
+        upstream_run_ids: upstream, upstream_run_count: upstream.length };
+      const spans = [
+        ...(sources.length > 1 ? [["analysis.prerequisites_wait", first, last]] as const : []),
+        ["analysis.handoff_wait", last, ready],
+      ] as const;
+      for (const [name, origin, target] of spans) {
+        const start = Number(origin.end_ms);
+        const finish = Number(target === ready ? readyMs : target.end_ms);
+        const startMono = origin.end_monotonic_seconds;
+        const endMono = target === ready ? target.start_monotonic_seconds : target.end_monotonic_seconds;
+        const monotonic = typeof startMono === "number" && typeof endMono === "number" && endMono >= startMono;
+        const output = { outcome: "ready", duration_ms: monotonic ? Math.round((endMono - startMono) * 1000) : finish - start,
+          duration_clock: monotonic ? "monotonic" : "wall" };
+        startObservation(name, { input, output, metadata: reportMetadata({ ...input, ...output }) },
+          { asType: "span", parentSpanContext: report.otelSpan.spanContext(), startTime: new Date(start) }).end(new Date(finish));
+      }
+    }
+    const lastOutcome = (analysis ?? delivery)?.outcomes.at(-1);
+    const summary = {
+      report_type: phases[0].role === "checkpoint_summary" ? "checkpoint_only" : analysis ? "has_analysis" : "delivery_only",
+      outcome: isRecord(lastOutcome) ? lastOutcome.outcome : undefined,
+      error_code: isRecord(lastOutcome) ? lastOutcome.error_code : undefined,
+      sampled_job_count: phases.reduce((total, phase) => total + phase.outcomes.length, 0),
+      timing_dropped_count: droppedSpans,
+      handoff_expected_count: readyMarkers,
+      handoff_linked_count: linkedHandoffs,
+      attempt_expected_count: attemptsExpected,
+      attempt_capture_missing_count: attemptsMissingCapture,
+      attempt_export_unconfirmed_count: attemptsUnconfirmed,
+      attempt_background_flushed_count: attemptsFlushedInBackground,
+    };
+    report.update({ metadata: summary, output: { phase_observation_types: phases.map(phase => phase.name), ...summary } });
     report.end(new Date(Math.max(...phases.map(phase => phase.end))));
   } finally {
     await runtime.provider.shutdown();
   }
+  return true;
 }
 
 function tracePayload(value: unknown, secrets: readonly string[]): unknown {
@@ -236,29 +446,39 @@ export class StageObservation {
   private modelCalls = 0;
   private toolCalls = 0;
   private submitRejections = 0;
+  private bytesRead?: number;
+  private storageRequests?: number;
+  private cacheHits?: number;
 
   constructor(
     private readonly root: LangfuseSpan,
-    private readonly shutdown: (outcome: StageOutcome, errorCode?: string) => Promise<void>,
+    private readonly shutdown: (outcome: StageOutcome, errorCode: string | undefined, counts: {
+      model_call_count: number; tool_call_count: number;
+    }) => Promise<void>,
     private readonly secrets: readonly string[],
+    private readonly exportState: StageExportState,
   ) {}
 
-  wrapModel(runtime: ModelRuntime, deadlineMs?: number): void {
+  async drainExport(): Promise<JsonObject> {
+    return { status: (await this.exportState.completion) ?? "failed" };
+  }
+
+  wrapModel(runtime: ModelRuntime, deadlineMs?: number, deadline?: AbortSignal): void {
     const stream = runtime.streamSimple.bind(runtime);
     runtime.streamSimple = (model, context, options) => {
       if (this.closing) return stream(model, context, options);
       this.modelCalls++;
-      const observation = observe(() => this.root.startObservation("LLM Call", {
+      const observation = observe(() => startObservation("LLM Call", {
         input: tracePayload(traceModelInput(context), this.secrets),
         model: model.id, metadata: { provider: model.provider, deadline_ms: deadlineMs },
-      }, { asType: "generation" }));
+      }, { asType: "generation", parentSpanContext: this.root.otelSpan.spanContext(), startTime: new Date() }));
       if (!observation) return stream(model, context, options);
       this.open.add(observation);
       try {
         const started = performance.now();
         const response = stream(model, context, options);
         const forwarded = createAssistantMessageEventStream();
-        let firstResponse = false;
+        let firstResponseMs: number | undefined;
         let firstTextDeltaMs: number | undefined;
         // Pi's stream distributes each event to one consumer. Analysis uses result()
         // directly, so forward the source once for both Analysis and Delivery.
@@ -267,8 +487,8 @@ export class StageObservation {
             for await (const event of response) {
               if ((event.type === "text_delta" || event.type === "thinking_delta" ||
                    event.type === "toolcall_delta") && event.delta) {
-                if (!firstResponse) {
-                  firstResponse = true;
+                if (firstResponseMs === undefined) {
+                  firstResponseMs = Math.round(performance.now() - started);
                   observe(() => observation.update({ completionStartTime: new Date() }));
                 }
                 if (event.type === "text_delta" && firstTextDeltaMs === undefined) {
@@ -286,17 +506,21 @@ export class StageObservation {
         void result.then(message => {
           if (!this.open.delete(observation)) return;
           const failed = message.stopReason === "error" || message.stopReason === "aborted";
+          const provider_status = failed ? providerStatus(message) : undefined;
           const timeoutSource = failed
             ? options?.signal?.aborted
-              ? deadlineMs === undefined ? "cancelled" : "model_deadline"
+              ? deadline?.aborted ? "model_deadline" : "cancelled"
               : /^Model stream idle timeout: no generation progress for [0-9]+ms$/.test(message.errorMessage ?? "")
-                ? "model_idle" : "unknown"
+                ? "model_idle" : provider_status ? "provider" : "unknown"
             : undefined;
           observe(() => observation.update({
             model: message.model,
             metadata: {
               stop_reason: message.stopReason, first_text_delta_ms: firstTextDeltaMs,
+              first_response_ms: firstResponseMs,
               timeout_source: timeoutSource,
+              provider_status,
+              retry_after_ms: provider_status === undefined ? undefined : providerRetryAfterMs(message),
             },
             output: tracePayload({ ...traceMessage(message), stop_reason: message.stopReason,
               ...(failed && message.errorMessage ? { error: message.errorMessage } : {}),
@@ -305,7 +529,7 @@ export class StageObservation {
             costDetails: message.usage ? buildCostDetails(message.usage) : undefined,
             ...(failed ? { level: "ERROR", statusMessage: message.stopReason } : {}),
           }));
-          observe(() => observation.end());
+          observe(() => observation.end(new Date()));
         }, error => this.fail(observation, "Model stream failed", error));
         return forwarded;
       } catch (error) {
@@ -316,26 +540,34 @@ export class StageObservation {
   }
 
   async tool(name: string, args: JsonObject, execute: () => Promise<JsonValue>): Promise<JsonValue> {
-    if (this.closing) return execute();
+    if (this.closing) return stageToolPayload(await execute());
     this.toolCalls++;
-    const observation = observe(() => this.root.startObservation(`Tool: ${name}`, {
+    const observation = observe(() => startObservation(`Tool: ${name}`, {
       input: tracePayload(args, this.secrets),
       metadata: { tool_name: name },
-    }, { asType: "tool" }));
-    if (!observation) return execute();
+    }, { asType: "tool", parentSpanContext: this.root.otelSpan.spanContext(), startTime: new Date() }));
+    if (!observation) return stageToolPayload(await execute());
     this.open.add(observation);
     try {
-      const result = await execute();
+      const raw = await execute();
+      const result = stageToolPayload(raw);
+      const metrics = isRecord(raw) && isRecord(raw._stage_observation) ? raw._stage_observation : {};
+      const bytes_read = count(metrics.bytes_read);
+      const storage_request_count = count(metrics.storage_request_count);
+      const cache_hit = typeof metrics.cache_hit === "boolean" ? metrics.cache_hit : undefined;
+      if (bytes_read !== undefined) this.bytesRead = (this.bytesRead ?? 0) + bytes_read;
+      if (storage_request_count !== undefined) this.storageRequests = (this.storageRequests ?? 0) + storage_request_count;
+      if (cache_hit !== undefined) this.cacheHits = (this.cacheHits ?? 0) + Number(cache_hit);
       const failed = isRecord(result) && Boolean(result.error);
-      const code = failed ? stageToolErrorCode(result.error) : undefined;
+      const code = failed ? stageToolErrorCode(metrics.error_code ?? result.error) : undefined;
       if (failed && name === "submit_report") this.submitRejections++;
       if (this.open.delete(observation)) {
         observe(() => observation.update({
           output: tracePayload(result, this.secrets),
-          metadata: { error_code: code },
+          metadata: { error_code: code, bytes_read, storage_request_count, cache_hit },
           ...(failed ? { level: "ERROR" as const, statusMessage: "Stage tool rejected the request" } : {}),
         }));
-        observe(() => observation.end());
+        observe(() => observation.end(new Date()));
       }
       return result;
     } catch (error) {
@@ -350,11 +582,14 @@ export class StageObservation {
 
   private fail(observation: ChildObservation, statusMessage: string, error?: unknown): void {
     if (!this.open.delete(observation)) return;
+    const provider_status = statusMessage === "Model stream failed" ? providerStatus(error) : undefined;
     observe(() => observation.update({
       level: "ERROR", statusMessage,
+      ...(provider_status ? { metadata: { provider_status, timeout_source: "provider",
+        retry_after_ms: providerRetryAfterMs(error) } } : {}),
       output: tracePayload({ error: error instanceof Error ? error.message : statusMessage }, this.secrets),
     }));
-    observe(() => observation.end());
+    observe(() => observation.end(new Date()));
   }
 
   private async close(status: StageOutcome, result?: JsonObject, errorCode?: string): Promise<void> {
@@ -364,22 +599,30 @@ export class StageObservation {
       metadata: {
         outcome: status, error_code: errorCode,
         model_calls: this.modelCalls, tool_calls: this.toolCalls, submit_rejections: this.submitRejections,
+        bytes_read: this.bytesRead, storage_request_count: this.storageRequests, cache_hit_count: this.cacheHits,
       },
       ...(status === "completed" ? {} : {
         level: status === "error" ? "ERROR" : "WARNING", statusMessage: status,
       }),
     }));
-    observe(() => this.root.end());
-    let timer: NodeJS.Timeout | undefined;
+    observe(() => this.root.end(new Date()));
     try {
-      await Promise.race([
-        this.shutdown(status, errorCode),
-        new Promise<void>(resolve => { timer = setTimeout(resolve, 3000); }),
-      ]);
+      await this.shutdown(status, errorCode, {
+        model_call_count: this.modelCalls, tool_call_count: this.toolCalls,
+      });
     } catch {
       console.error("[pi-langfuse] Could not export stage observation");
-    } finally {
-      clearTimeout(timer);
     }
   }
+}
+
+function count(value: JsonValue | undefined): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+export function stageToolPayload(raw: JsonValue): JsonValue {
+  if (!isRecord(raw) || !Object.hasOwn(raw, "_stage_observation")) return raw;
+  const result = { ...raw };
+  delete result._stage_observation;
+  return result;
 }
