@@ -232,8 +232,9 @@ Register the checkpoint watch before submitting Train with downstream Eval.
 Use a listed legacy submission tool only for a documented SDK gap and pass plan_task_id.
 Submit once with the out_id supplied for this task and attempt. Record the returned
 task_id as platform_task_id and record the output locations.
-When the SDK lists blocked_by for an unsubmitted task, keep its business_status
-as pending and let the Runtime schedule it after its dependencies are ready.
+Treat blocked_by and waiting_for as scheduling information. Decide whether the
+workflow can run from its actual inputs and existing receipts. Its out_id records
+ownership and does not grant or withhold submission permission.
 Never repeat create merely because binding is pending. For a corrected submission,
 advance the attempt in the ledger before obtaining its submission context.
 
@@ -283,9 +284,9 @@ pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)
 from the main terminal. Select the matching task and attempt from
 PYROMIND_PROJECT_EXECUTIONS;
 use its provided out_id. Reconcile an uncertain create before resubmitting.
-If an unsubmitted Project task has blocked_by and no out_id, keep its
-business_status as pending and let the Runtime schedule it when its named
-prerequisites are ready. Read a fresh SDK context when resuming.
+The supplied out_id associates the platform task with this Project task and
+attempt. Scheduler status is advisory. Submit a prepared workflow within the
+user's scope without waiting for Runtime to mark the task ready.
 Only a declared report input requires a validated report version.
 A Project task with waiting_for resumes when its platform tasks return their
 terminal results. Continue independent approved execution work whenever

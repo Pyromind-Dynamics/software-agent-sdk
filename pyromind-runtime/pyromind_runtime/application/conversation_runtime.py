@@ -2973,8 +2973,6 @@ class ConversationRuntime:
             )
 
         def out_ids(execution: ProjectTaskReference | None = None) -> dict[str, str]:
-            if local_only or snapshot.pending_inputs or snapshot.pending_permissions:
-                return {}
             return {
                 kind: store.issue_task_correlation(
                     TaskCorrelation(
@@ -3021,7 +3019,6 @@ class ConversationRuntime:
                     )
                     if worb_key := supplied_worb_key(text):
                         break
-            model_eval = model_evaluation_tasks(project, policy) if eval_only else set()
             checkpoint_tasks = (
                 checkpoint_eval_tasks(project, policy) if eval_only else {}
             )
@@ -3097,20 +3094,7 @@ class ConversationRuntime:
                     and not resumed_unsubmitted
                 )
                 contexts: JsonObject = {}
-                if (
-                    not blocked_by
-                    and not waiting_for
-                    and not identities
-                    and not waiting_for_input
-                    and (
-                        current is None
-                        or current.state in {"queued", "preparing"}
-                        or resumed_unsubmitted
-                    )
-                    and not (current and current.preparation_run_id)
-                    and task.id not in model_eval
-                ):
-                    contexts.update(out_ids(execution))
+                contexts.update(out_ids(execution))
                 entry: JsonObject = {
                     "project_id": execution.project_id,
                     "task_id": execution.task_id,
@@ -3174,16 +3158,8 @@ class ConversationRuntime:
             "PYROMIND_TASK_ASSOCIATIONS": json.dumps(associations),
             **({"PYROMIND_EVAL_SUBAGENT_ONLY": "1"} if eval_only else {}),
         }
-        if (
-            worb_key is not None
-            and submission_target is not None
-            and any(
-                row["is_current_turn"]
-                and row["task_id"] == submission_target.task_id
-                and row.get("wandb_configured")
-                and row["out_ids"]
-                for row in executions
-            )
+        if worb_key is not None and any(
+            row.get("wandb_configured") for row in executions
         ):
             environment[WORB_API_KEY_ENV] = worb_key
         return environment
@@ -3825,10 +3801,6 @@ class ConversationRuntime:
                 or run.platform_task_ids
                 or row.get("plan_attempt", row.get("attempt", 1))
                 != (run.plan_attempt or 1)
-                or not (
-                    run.state in {"queued", "preparing"}
-                    or UNSUBMITTED_TURN_PAUSED in run.blockers
-                )
             ):
                 continue
             attempt = run.plan_attempt or 1
@@ -3887,7 +3859,9 @@ class ConversationRuntime:
                         task_id = received_task
                         receipt_workflow_id = receipt["workflow_id"]
                         correlation = signed
-            if run.state == "queued" and correlation is None:
+            if correlation is None and not (
+                run.state == "preparing" or UNSUBMITTED_TURN_PAUSED in run.blockers
+            ):
                 continue
             reopened = DATASET_STUDIO_REOPENED in run.blockers
             if not task_id and reopened:

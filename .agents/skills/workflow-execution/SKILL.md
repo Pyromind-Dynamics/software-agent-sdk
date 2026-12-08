@@ -35,10 +35,10 @@ supply the Judge values. Studio currently persists the resolved API key as
 plaintext. See [Reward assets](../generate-workflow-dsl/references/custom-python-assets.md).
 
 Before submission, follow [submission context and waiting](references/submission-context.md).
-For a Project, use its approved task and current attempt as shown below. If the
-task is blocked, inspect its prerequisites and complete available authorized
-work. Runtime resumes dependent work when those prerequisites are ready. For a standalone workflow,
-select `workflow_run` from `PYROMIND_TASK_CONTEXTS`.
+For a Project, use its task and attempt's out_id for callback attribution.
+Scheduler fields are advisory; submit a prepared workflow within the authorized
+scope when its actual inputs are ready. For a standalone workflow, select
+`workflow_run` from `PYROMIND_TASK_CONTEXTS`.
 
 ```python
 import json

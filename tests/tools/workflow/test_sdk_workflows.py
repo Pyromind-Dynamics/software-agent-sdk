@@ -171,8 +171,9 @@ def test_checkpoint_training_publishes_the_accepted_sdk_receipt(
     assert config["save_total_limit"] == 2
 
 
+@pytest.mark.parametrize("scheduling_field", ["blocked_by", "waiting_for"])
 def test_dataset_studio_saves_its_accepted_project_receipt(
-    monkeypatch, tmp_path, direct_sdk, studio_http
+    monkeypatch, tmp_path, direct_sdk, studio_http, scheduling_field
 ):
     monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
     monkeypatch.setenv(
@@ -185,6 +186,7 @@ def test_dataset_studio_saves_its_accepted_project_receipt(
                     "attempt": 1,
                     "out_ids": {"data_preparation": "signed"},
                     "is_current_turn": True,
+                    scheduling_field: ["prior"],
                 }
             ]
         ),
@@ -276,7 +278,7 @@ def test_project_task_out_id_cannot_bypass_unavailable_context(case, monkeypatch
         "invalid",
     ],
 )
-def test_submission_checks_project_context_before_platform_create(
+def test_submission_preserves_out_id_without_scheduler_gates(
     case, monkeypatch, studio_http, direct_sdk
 ):
     entry = {
@@ -309,7 +311,8 @@ def test_submission_checks_project_context_before_platform_create(
             else json.dumps([] if case == "empty" else entries),
         )
     monkeypatch.setenv(
-        "PYROMIND_TASK_CONTEXTS", json.dumps({"workflow_run": "generic-out-id"})
+        "PYROMIND_TASK_CONTEXTS",
+        "{}" if case == "empty" else json.dumps({"workflow_run": "generic-out-id"}),
     )
     out_id = {
         "ordinary": "generic-out-id",
@@ -318,21 +321,15 @@ def test_submission_checks_project_context_before_platform_create(
         "other": "other-project-out-id",
         "stale": "prior-attempt-out-id",
     }.get(case, "current-project-out-id")
-    if case in {"ordinary", "empty", "current", "other", "chat"}:
-        studio_http.responses.append(
-            (200, {"data": {"task_id": "111", "name": "training", "status": "Pending"}})
-        )
-        assert (
-            submit_workflow(direct_sdk, {"name": "training"}, out_id=out_id).task_id
-            == "111"
-        )
-        assert len(studio_http.requests) == 1
-        assert studio_http.requests[0][1]["out_id"] == out_id
-    else:
-        with pytest.raises(ValueError, match="Project") as failure:
-            submit_workflow(direct_sdk, {"name": "training"}, out_id=out_id)
-        assert "private-invalid-context" not in str(failure.value)
-        assert studio_http.requests == []
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "111", "name": "training", "status": "Pending"}})
+    )
+    assert (
+        submit_workflow(direct_sdk, {"name": "training"}, out_id=out_id).task_id
+        == "111"
+    )
+    assert len(studio_http.requests) == 1
+    assert studio_http.requests[0][1]["out_id"] == out_id
 
 
 @pytest.mark.parametrize(

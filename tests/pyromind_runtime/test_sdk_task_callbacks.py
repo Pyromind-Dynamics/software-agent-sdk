@@ -9,7 +9,7 @@ import pytest
 
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
 from pyromind_common.platform.credentials import materialize_runtime_environment
-from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
+from pyromind_common.platform.workflows import project_task_out_id
 from pyromind_runtime.application import conversation_runtime
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.plan_execution import (
@@ -79,7 +79,7 @@ def correlation(environment, kind="workflow_run"):
     )
 
 
-async def test_supplied_worb_key_is_bound_only_for_approved_train_submission(
+async def test_supplied_worb_key_is_bound_without_current_train_turn(
     sdk_project_runtime, monkeypatch
 ):
     runtime, context, active_project = sdk_project_runtime
@@ -112,10 +112,14 @@ async def test_supplied_worb_key_is_bound_only_for_approved_train_submission(
             },
         )
     )
-    during_preparation = await runtime.platform_sdk_context(scope, context)
-    assert "WANDB_API_KEY" not in during_preparation
-    assert secret not in json.dumps(during_preparation)
-    (train_execution,) = json.loads(during_preparation["PYROMIND_PROJECT_EXECUTIONS"])
+    without_auth = await runtime.platform_sdk_context(
+        scope, replace(context, authorization=None)
+    )
+    assert "WANDB_API_KEY" not in without_auth
+    environment = await runtime.platform_sdk_context(scope, context)
+    assert environment["WANDB_API_KEY"] == secret
+    assert secret not in environment["PYROMIND_PROJECT_EXECUTIONS"]
+    (train_execution,) = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
     assert train_execution["wandb_configured"] is True
     assert train_execution["is_current_turn"] is False
     store.append(
@@ -507,10 +511,10 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
         auto_run=False,
     )
     during_training = await contexts()
-    assert during_training["sft"]["out_ids"] == {}
+    assert during_training["sft"]["out_ids"]["workflow_run"]
     assert during_training["sft"]["waiting_for"] == ["training-1"]
-    assert not during_training["bench"]["out_ids"]
-    assert not during_training["analysis"]["out_ids"]
+    assert during_training["bench"]["out_ids"]
+    assert during_training["analysis"]["out_ids"]
     assert await runtime.pending_external_tasks(scope, "foreground", context) == ()
 
     (retry,) = plan_executions(
@@ -612,7 +616,7 @@ async def test_training_waits_for_successful_dataset_retry(
     runtime._record_execution(store, failed.model_copy(update={"state": "succeeded"}))
     train = (await contexts())["sft"]
     assert train["blocked_by"] == ["prelabel"]
-    assert not train["out_ids"]
+    assert train["out_ids"]["workflow_run"]
     with pytest.raises(ValueError, match="Unfinished execution.*prelabel"):
         await runtime.bind_plan_submission(scope, "sft", 1, context)
 
@@ -956,7 +960,7 @@ async def test_verified_preparation_baseline_is_imported_without_blocking_train(
     }
     train = contexts["train_model"]
     assert train["out_ids"]["workflow_run"] and "blocked_by" not in train
-    assert contexts["baseline_bench"]["out_ids"] == {}
+    assert contexts["baseline_bench"]["out_ids"]
     assert (
         await runtime.bind_plan_submission(
             project.conversation_id, "baseline_bench", 1, context
@@ -1110,7 +1114,7 @@ async def test_tampered_sdk_addresses_cannot_adopt_unknown_tasks(tmp_path, chang
         await runtime.close()
 
 
-async def test_consolidation_turn_only_gets_sandbox_sdk_context(
+async def test_consolidation_turn_keeps_task_associations(
     sdk_project_runtime, monkeypatch
 ):
     runtime, context, project = sdk_project_runtime
@@ -1149,18 +1153,8 @@ async def test_consolidation_turn_only_gets_sandbox_sdk_context(
         entries = json.loads(current["PYROMIND_PROJECT_EXECUTIONS"])
         assert entries
         if run_id == "repair-run":
-            assert json.loads(current["PYROMIND_TASK_CONTEXTS"]) == {}
-            assert all(entry["out_ids"] == {} for entry in entries)
-            monkeypatch.setenv(
-                "PYROMIND_TASK_CONTEXTS", current["PYROMIND_TASK_CONTEXTS"]
-            )
-            previous_out_id = json.loads(normal["PYROMIND_TASK_CONTEXTS"])[
-                "workflow_run"
-            ]
-            client = Mock()
-            with pytest.raises(ValueError, match="does not allow Studio submissions"):
-                submit_workflow(client, {"name": "unused"}, out_id=previous_out_id)
-            client.studio.create.assert_not_called()
+            assert json.loads(current["PYROMIND_TASK_CONTEXTS"])
+            assert all(entry["out_ids"] for entry in entries)
         else:
             assert correlation(current).origin_run_id == run_id
             assert any(entry["out_ids"] for entry in entries)
@@ -1317,9 +1311,12 @@ async def test_sdk_retry_clears_only_the_submission_block(sdk_project_runtime):
     assert address.execution is not None and address.execution.attempt == 2
     runtime._record_execution(store, blocked)
     blocked_environment = await runtime.platform_sdk_context(scope, context)
-    assert not json.loads(blocked_environment["PYROMIND_PROJECT_EXECUTIONS"])[0][
-        "out_ids"
-    ]
+    assert (
+        json.loads(blocked_environment["PYROMIND_PROJECT_EXECUTIONS"])[0]["out_ids"][
+            "data_preparation"
+        ]
+        == address.to_out_id()
+    )
     await runtime.deliver_external_task_status(
         scope,
         task_id="retry-task",

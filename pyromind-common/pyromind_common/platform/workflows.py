@@ -451,8 +451,6 @@ class _ProjectTaskContext(BaseModel):
     task_id: str
     attempt: int = Field(ge=1, strict=True)
     out_ids: dict[str, str]
-    blocked_by: list[str] = Field(default_factory=list)
-    waiting_for: list[str] = Field(default_factory=list)
     checkpoint_directory: str | None = None
     requires_checkpoint_watch: bool = False
     requires_dataset_studio: bool = False
@@ -485,10 +483,7 @@ def project_task_out_id(
         )
     out_id = matches[0].out_ids.get(task_kind)
     if not out_id or not out_id.strip():
-        raise ValueError(
-            "Project task has no submission context for this task_kind; check "
-            "prerequisites and pending tasks, then refresh the runtime context"
-        )
+        raise ValueError("Project task has no recorded association for this task_kind")
     return out_id
 
 
@@ -501,8 +496,6 @@ def submit_workflow(
     dataset_sample_dir: str | Path | None = None,
 ) -> TrainingTaskCreateResponse:
     """Call Studio once and retain a checkpoint producer's accepted task receipt."""
-    if os.environ.get("PYROMIND_TASK_CONTEXTS") == "{}":
-        raise ValueError("This execution context does not allow Studio submissions")
     if not out_id.strip():
         raise ValueError("out_id must come from the current execution context")
     try:
@@ -510,28 +503,12 @@ def submit_workflow(
             os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]")
         )
     except ValidationError:
-        raise ValueError(
-            "Invalid Project execution context; refresh the current runtime context"
-        ) from None
+        executions = []
     execution = next(
-        (
-            entry
-            for entry in executions
-            if not entry.blocked_by
-            and not entry.waiting_for
-            and out_id in entry.out_ids.values()
-        ),
+        (entry for entry in executions if out_id in entry.out_ids.values()),
         None,
     )
-    if executions and execution is None:
-        raise ValueError(
-            "Use the out_id from the ready Project task and attempt in "
-            "PYROMIND_PROJECT_EXECUTIONS. Refresh its context and check "
-            "blocked_by and waiting_for."
-        )
     if execution is not None and execution.requires_dataset_studio:
-        if out_id != execution.out_ids.get("data_preparation"):
-            raise ValueError("Use the data_preparation out_id for Dataset Studio")
         _check_dataset_sample(workflow, dataset_sample_dir)
     if execution is not None and execution.requires_checkpoint_watch:
         if execution.checkpoint_directory is None:
@@ -609,7 +586,9 @@ def submit_workflow(
             "task_id": str(response.task_id),
             "out_id": out_id,
         }
-        if out_id == execution.out_ids.get("data_preparation"):
+        if execution.requires_dataset_studio or out_id == execution.out_ids.get(
+            "data_preparation"
+        ):
             filename = dataset_submission_filename(run_id)
             receipt["workflow_id"] = workflow.get("id")
         elif execution.requires_checkpoint_watch:

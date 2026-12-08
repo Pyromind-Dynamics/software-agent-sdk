@@ -161,8 +161,8 @@ def test_approved_plan_explains_who_submits_the_current_dataset(
     for detail in (
         "same pipeline",
         "run_pipeline_locally",
-        'out_ids["data_preparation"]',
-        "submit it during this turn",
+        "data_preparation out_id",
+        "Submit the prepared workflow",
         "downstream blocked_by",
     ):
         assert (detail in instructions) is requires_studio
@@ -513,7 +513,7 @@ async def test_continue_after_model_error_reuses_the_unsubmitted_attempt(
 
 
 @pytest.mark.parametrize("signed", [True, False])
-@pytest.mark.parametrize("state", ["preparing", "queued"])
+@pytest.mark.parametrize("state", ["preparing", "queued", "needs_input"])
 async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
     stopped_project,
     monkeypatch,
@@ -528,6 +528,9 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         }
     )
     case.runtime.get_project.return_value = project
+    monkeypatch.setattr(
+        case.runtime._preparations.store, "project", Mock(return_value=project)
+    )
     command = UserMessageCommand(
         command_id="resume-without-ledger",
         immediate=True,
@@ -549,10 +552,21 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         run_id=command.command_id,
     )
     (run,) = snapshot.experiment_executions
+    case.runtime._record_execution(
+        case.store,
+        run.model_copy(
+            update={
+                "state": state,
+                "waiting_reason": "Missing submission context"
+                if state == "needs_input"
+                else None,
+            }
+        ),
+    )
+    snapshot = case.store.load_snapshot()
     snapshot = snapshot.model_copy(
         update={
             "timeline": (*snapshot.timeline, validation),
-            "experiment_executions": (run.model_copy(update={"state": state}),),
         }
     )
     reader = AsyncMock(return_value={"id": receipt["workflow_id"]})
@@ -587,6 +601,12 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
     assert case.adapter.read_workspace_text.await_args.args[1].endswith(
         dataset_submission_filename(case.execution.run_id)
     )
+    if signed:
+        (bound,) = case.store.load_snapshot().experiment_executions
+        assert bound.platform_task_id == "431"
+        assert bound.waiting_reason is None
+        if state == "needs_input":
+            assert bound.state == "waiting_platform"
 
 
 async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(
@@ -660,7 +680,7 @@ async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(
 
 
 @pytest.mark.parametrize("resumed_status", ["pending", "in_progress"])
-async def test_sample_confirmation_keeps_scope_until_agent_resumes_ledger(
+async def test_sample_confirmation_preserves_association_before_ledger_resumes(
     stopped_project, monkeypatch, resumed_status
 ):
     case = stopped_project
@@ -682,7 +702,7 @@ async def test_sample_confirmation_keeps_scope_until_agent_resumes_ledger(
     entries = await _start_user_turn(case, command)
     [entry] = [entry for entry in entries if entry["task_id"] == case.task.id]
     assert not entry["is_current_turn"]
-    assert not entry["out_ids"]
+    assert entry["out_ids"]["data_preparation"]
     snapshot = case.store.load_snapshot()
     scope = case.runtime._continuation_id(case.project, case.task.id, 2)
     assert snapshot.task_runs[command.command_id].task_id == scope
@@ -697,13 +717,15 @@ async def test_sample_confirmation_keeps_scope_until_agent_resumes_ledger(
     client = Mock()
     client.studio.session.get_adapter.return_value = HTTPAdapter(max_retries=0)
     client.studio.create.return_value.task_id = "confirmed-sample-submission"
-    with pytest.raises(ValueError, match="out_id"):
+    assert (
         submit_workflow(
             client,
             {"name": "confirmed-sample", "nodes": []},
-            out_id=entry["out_ids"].get("data_preparation", ""),
-        )
-    client.studio.create.assert_not_called()
+            out_id=entry["out_ids"]["data_preparation"],
+        ).task_id
+        == "confirmed-sample-submission"
+    )
+    client.studio.create.assert_called_once()
 
     case.row.update(business_status=resumed_status, decision="小样已确认，准备提交全量")
     (case.store.conversation_dir / PLAN_PATH).write_text(
@@ -725,14 +747,8 @@ async def test_sample_confirmation_keeps_scope_until_agent_resumes_ledger(
     for name, value in environment.items():
         monkeypatch.setenv(name, value)
     assert (
-        submit_workflow(
-            client,
-            {"name": "confirmed-sample", "nodes": []},
-            out_id=current["out_ids"]["data_preparation"],
-        ).task_id
-        == "confirmed-sample-submission"
+        current["out_ids"]["data_preparation"] == entry["out_ids"]["data_preparation"]
     )
-    client.studio.create.assert_called_once()
     assert not case.adapter.external_task_notifications
 
 
@@ -770,7 +786,7 @@ async def test_explicit_continue_can_retry_the_blocked_dataset_after_reopening_l
     )
     [entry] = await _start_user_turn(case, command)
     assert not entry["is_current_turn"]
-    assert not entry["out_ids"]
+    assert entry["out_ids"]["data_preparation"]
     if can_submit:
         case.row.update(business_status="in_progress")
         (case.store.conversation_dir / PLAN_PATH).write_text(
@@ -895,18 +911,13 @@ async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
     client.studio.create.return_value.task_id = "fixture-submission"
     workflow = {"name": "explicit-submission", "nodes": []}
     out_id = entry["out_ids"].get("data_preparation", "")
-    if case_name in {"business_blocked", "hard_blocked", "upstream"}:
-        with pytest.raises(ValueError, match="out_id"):
-            submit_workflow(client, workflow, out_id=out_id)
-        client.studio.create.assert_not_called()
-    else:
-        submit_workflow(client, workflow, out_id=out_id)
-        client.studio.create.assert_called_once()
-        assert client.studio.create.call_args.args[0].out_id == out_id
+    submit_workflow(client, workflow, out_id=out_id)
+    client.studio.create.assert_called_once()
+    assert client.studio.create.call_args.args[0].out_id == out_id
 
 
 @pytest.mark.parametrize("waiting", ["input", "permission", "terminal", "submitted"])
-async def test_sdk_context_withholds_addresses_for_waiting_or_submitted_attempts(
+async def test_sdk_context_keeps_associations_for_waiting_or_submitted_attempts(
     stopped_project, monkeypatch, waiting
 ):
     case = stopped_project
@@ -952,13 +963,11 @@ async def test_sdk_context_withholds_addresses_for_waiting_or_submitted_attempts
         case.project.conversation_id, case.context
     )
     [blocked] = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
-    assert not blocked["out_ids"]
-    for name, value in environment.items():
-        monkeypatch.setenv(name, value)
-    client = Mock()
-    with pytest.raises(ValueError, match="out_id|does not allow"):
-        submit_workflow(client, {"name": "must-wait", "nodes": []}, out_id=address)
-    client.studio.create.assert_not_called()
+    current = TaskCorrelation.model_validate_json(
+        blocked["out_ids"]["data_preparation"]
+    )
+    assert current == TaskCorrelation.model_validate_json(address)
+    assert case.store.verify_task_correlation(current)
 
 
 async def test_ordinary_message_or_unowned_project_cannot_inherit_scope(

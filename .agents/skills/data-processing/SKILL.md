@@ -18,8 +18,7 @@ license: MIT
 ## 已确认 Project 的 Dataset Studio
 
 当前任务有 `requires_dataset_studio=true` 时，先用 `run_pipeline_locally` 执行同一正式流水线的小样，再校验正式 DSL。
-以当前 Dataset 在 `PYROMIND_PROJECT_EXECUTIONS` 中的条目为准。有 `out_ids["data_preparation"]`，
-且无已有提交或前序阻塞时，在本轮提交 Dataset Studio，记录任务 ID 并等待成功回调。下游 Train 等待 Dataset 属于正常依赖。
+使用当前 Dataset task/attempt 的 `data_preparation out_id` 关联平台记录。实际输入和工作流准备好后提交 Dataset Studio，记录任务 ID 并等待成功回调。结合已有回执核对是否需要新任务；调度状态不构成提交门槛。
 独立转换和下面的只读复核可用于准备证据，正式 Studio 成功后才登记 Dataset 完成。
 
 ## 数据中的文件引用
@@ -191,7 +190,7 @@ structured 小样还会按已记录的响应 Schema，在独立目录检查可�
 [任务关联与等待约定](../workflow-execution/references/submission-context.md)。
 `project_id`、`plan_task_id`、`attempt` 来自当前授权的 Project 任务上下文；
 `plan_task_id` 是计划任务 ID，不是平台任务号，`attempt` 不默认填 1。
-缺少该次提交关联或仍被依赖阻塞时停止提交，保持 pending 等 Runtime 接续，不能用普通会话关联替代。
+关联值用于回调和记录归属；blocked_by 等调度状态仅供参考，由实际输入与工作流决定是否提交。
 用独立终端命令提交并获取任务 ID。账本由会话 edit/write 工具另行更新。
 如终端在执行前拦截混写命令，先确认是否已有回执，然后拆开两步，继续当前尝试。
 
