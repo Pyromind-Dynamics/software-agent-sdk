@@ -41,14 +41,15 @@ from .test_preparation import (
 from .test_workflow_execution import FakeSubmission
 
 
-def test_prepare_training_continuation_recovers_workspace_receipt():
+@pytest.mark.parametrize("custom_name", [None, "HellaSwag baseline Init"])
+def test_prepare_training_continuation_recovers_workspace_receipt(custom_name):
     run_id = str(uuid4())
     root = "/.pyromind-agent/conversation/public_data/init"
     output = f"{root}/runs/{run_id}"
     receipt = {
         "run_id": run_id,
         "task_id": "1914",
-        "name": f"agent-evaluation-{run_id[:8]}",
+        "name": custom_name or f"agent-evaluation-{run_id[:8]}",
         "output_dir": "/workspace" + output,
     }
     files = {
@@ -136,11 +137,13 @@ def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
     assert imported["prediction"] == "original reply"
 
 
+@pytest.mark.parametrize("custom_name", [False, True])
 @pytest.mark.parametrize("method", ["sft", "rule_rl", "rubric_rl"])
 async def test_project_inherits_verified_sdk_init_without_resubmitting(
     preparation_setup,
     ready_request,
     method,
+    custom_name,
     tmp_path,
 ):
     store, owner, policy = preparation_setup
@@ -173,9 +176,16 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
 
     run_id, score_id = str(uuid4()), str(uuid4())
 
+    def evaluation_name(run):
+        return (
+            f"Business evaluation {run[:8]}"
+            if custom_name
+            else f"agent-evaluation-{run[:8]}"
+        )
+
     validated: JsonObject = {
         "id": str(uuid4()),
-        "name": f"agent-evaluation-{run_id[:8]}",
+        "name": evaluation_name(run_id),
         "nodes": [{"id": "1", "data": {"nodeType": "VLLMInference", "config": {}}}],
         "edges": [],
     }
@@ -190,7 +200,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     class Platform(FakeSubmission):
         async def query(self, task_id: str, context: RequestContext) -> JsonObject:
             name = run_id if task_id == "task-123" else score_id
-            return {"status": platform_status, "name": f"agent-evaluation-{name[:8]}"}
+            return {"status": platform_status, "name": evaluation_name(name)}
 
     studio = Platform(training=False)
     storage = {}
@@ -511,7 +521,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                     replace(ctx, preparation_revision=current.revision),
                 )
             # A short-lived score can fail before the first monitor observation.
-            validated.update(name=f"agent-evaluation-{score_id[:8]}")
+            validated.update(name=evaluation_name(score_id))
             accepted.update(validated)
             for kind in ("operation.started", "operation.completed"):
                 runtime._store(scope).append(
@@ -651,3 +661,29 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         assert studio.submissions == []
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize("change", [None, "name", "id", "nodes", "edges"])
+def test_init_graph_matching_allows_custom_names_but_rejects_mismatch(change):
+    from copy import deepcopy
+
+    from pyromind_runtime.application.preparation_baseline import matches_validated_init
+
+    original = {
+        "id": "verified-id",
+        "name": "Business baseline",
+        "nodes": [{"id": "1", "data": {"nodeType": "VLLMInference", "config": {}}}],
+        "edges": [],
+    }
+    accepted = deepcopy(original)
+    if change == "name":
+        accepted["name"] = "Renamed after validation"
+    elif change == "id":
+        accepted["id"] = "foreign-id"
+    elif change == "nodes":
+        accepted["nodes"][0]["data"]["config"] = {"model_path": "/foreign-model"}
+    elif change == "edges":
+        accepted["edges"] = [{"id": "edge", "source": "1", "target": "1"}]
+    assert matches_validated_init(accepted, {original["id"]: original}) is (
+        change is None
+    )

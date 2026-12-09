@@ -1,6 +1,6 @@
 ---
 name: model-evaluation-preparation
-description: 确认计划前，核对数据、训练或评测需求，补齐影响执行的信息并提交可审阅 workflowPLAN；在 Prepare 运行训练前基模评测。
+description: 核对数据、训练或评测需求，依据首次 Init 或本轮 Eval 选择训练路线并准备可审阅 workflowPLAN；支持训练后的下一轮规划。
 ---
 
 # 实验准备
@@ -95,7 +95,7 @@ print(staged.replay_declaration_path)
 `mode/task_prompt/generation/model_source` 等只放在 `evaluation_config.json`。
 复用现有 `model_validate` 错误中的字段位置修正对应对象或文件，不混到另一层。
 
-用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，提交沿用已校验图的名称，不在提交时覆盖；`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
 记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
 先为实际校验图附加绑定再提交，不重新 staging。
 
@@ -108,7 +108,7 @@ from pyromind_common.platform.workflows import submit_workflow
 workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
 workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+    task = submit_workflow(client, workflow, out_id=out_id)
 print(task.task_id, task.status)
 ```
 
@@ -126,15 +126,35 @@ print(task.task_id, task.status)
 
 用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
 
-训练请求在路线确定后，用 set_preparation_plan 提交 baseline_run_id、training_method 和 route_evidence。规则 RL 复用已确认的完整确定性奖励；本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
+首次训练准备在路线确定后，用 set_preparation_plan 提交 baseline_run_id、training_method 和 route_evidence。规则 RL 复用已确认的完整确定性奖励；本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
+
+## 复评后的下一轮
+
+每轮 Eval 后，根据选定模型的逐项表现、可用监督或奖励、剩余预算和目标重新选择路线。
+SFT 冷启动后，模型已能产生有意义的候选且剩余质量差异可评分时，可转入 GRPO；
+仍缺基础能力时继续 SFT，达到目标或停止条件时结束。首轮 SFT 计划记录转 RL 的复评条件，
+后续依据真实结果决定。
+
+进入 RL 时读取 [rubric-elicitation](../rubric-elicitation/SKILL.md)。复用适用的已确认奖励，
+或使用本轮选定模型的真实预测完成定义、逐例复核和冻结。记录来源模型、checkpoint、
+评测 run、预测摘要和样本用途；已有合适的校准预测直接复用，缺失部分才补推理。
+独立测试集保持测试用途。
+
+奖励就绪后，在同一 Project 内准备下一轮 Dataset → Train → Eval 计划。
+Dataset 复用适用的数据源、清洗结果和划分，按本轮 reader 与 Reward 约定导出；
+Train 绑定选定的 SFT 产物，LoRA 同时保留对应基模；Eval 使用同版 Reward、同一评测集
+比较本轮起点和 RL 候选。奖励变化时可对起点的已有预测重评分。
+新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物；技术修复递增原任务 attempt。
+计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
 
 ## 可审阅计划
 
-信息足够后调用 set_preparation_plan(plan, entry_task_id)；无需保存 Checklist、
+首次准备信息足够后调用 set_preparation_plan(plan, entry_task_id)；无需保存 Checklist、
 证据 ID、ready 标记或版本号。只规划用户需要的后续业务阶段。
 
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
+Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`；Train 使用 `train_run`，Eval 结果汇总使用 `analysis`。任务类型校验失败时按目录能力说明修正后重提，类型名不匹配不代表能力缺失。
 训练后的 checkpoint 评测和汇总共用一个 `kind: "eval"` 阶段。每个候选评测任务和汇总任务都引用同一个 `stage_id`，用 `tasks[].inputs` 表达汇总对候选结果的依赖。各 checkpoint 的平台评测运行由 Runtime 独立跟踪。
 训练前 Init 已在 Prepare 完成并留存。Eval 用于训练后候选评测。未实现节点不启用。
 每个 `model_eval` 对应一次推理提交。按模型和评测集的组合分别建任务，用

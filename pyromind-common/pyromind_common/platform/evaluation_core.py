@@ -318,6 +318,20 @@ class ValidationCheckpoint(BaseModel):
         return self
 
 
+def evaluation_reward_binding(reward: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Translate a Project Reward lookup into the evaluation worker's binding."""
+    if reward is None:
+        return None
+    reference = reward.get("reward_bundle", reward)
+    if reference is None:
+        return None
+    binding = dict(reference)
+    if "snapshot" in binding:
+        binding.setdefault("directory", binding["snapshot"]["storage_ref"])
+        binding.setdefault("manifest_sha256", binding["manifest_digest"])
+    return binding
+
+
 class ValidationSelection(BaseModel):
     """Already-authorized Project evidence supplied by the execution caller."""
 
@@ -365,7 +379,9 @@ class ValidationSelection(BaseModel):
             raise ValueError("final test must use the validation-selected checkpoint")
         if config.generation.limit:
             raise ValueError("final test requires the complete test dataset")
-        if definition.get("frozen_reward") != self.frozen_reward:
+        if evaluation_reward_binding(
+            definition.get("frozen_reward")
+        ) != evaluation_reward_binding(self.frozen_reward):
             raise ValueError("final test must use the validation run's frozen Reward")
         scoring = (
             {}

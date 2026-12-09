@@ -628,6 +628,8 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "product_versions",
     }
     assert set(ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()) == {
+        "model-evaluation-preparation",
+        "rubric-elicitation",
         "data-processing",
         "inference-evaluation",
         "avi-baseline-evaluation",

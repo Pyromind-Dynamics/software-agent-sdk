@@ -3,7 +3,7 @@ import { Type } from "typebox";
 import { isRecord, type JsonObject } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import { stageModel } from "./stage-analysis.js";
-import { stageToolErrorCode, type StageObservation, type StageOutcome } from "./observability/stage-observation.js";
+import { stageToolErrorCode, stageToolPayload, type StageObservation, type StageOutcome } from "./observability/stage-observation.js";
 
 const MAX_REJECTED_SUBMISSIONS = 5;
 const MAX_REPEATED_REJECTIONS = 3;
@@ -16,7 +16,11 @@ interface DeliveryResult {
 
 export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer, observation?: StageObservation): Promise<DeliveryResult> {
   const { model, modelRuntime, instruction } = await stageModel(request);
-  observation?.wrapModel(modelRuntime);
+  const deadlineMs = typeof request.stage_deadline_ms === "number" &&
+    Number.isSafeInteger(request.stage_deadline_ms) && request.stage_deadline_ms > 0 &&
+    request.stage_deadline_ms <= 600_000 ? request.stage_deadline_ms : 600_000;
+  const deadline = AbortSignal.timeout(deadlineMs);
+  observation?.wrapModel(modelRuntime, deadlineMs, deadline);
   let terminal: DeliveryResult | undefined;
   let rejectedSubmissions = 0;
   let repeatedRejections = 0;
@@ -37,7 +41,8 @@ export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer, obse
   ].map(tool => ({ ...tool, execute: async (_id: string, args: unknown) => {
     if (!isRecord(args)) throw new Error("Invalid report tool arguments");
     const execute = () => peer.request(tool.name, args as JsonObject);
-    const result = await (observation ? observation.tool(tool.name, args as JsonObject, execute) : execute());
+    const result = observation ? await observation.tool(tool.name, args as JsonObject, execute)
+      : stageToolPayload(await execute());
     if (isRecord(result) && result.error === "delivery_superseded") {
       terminal = { accepted: false, outcome: "superseded", errorCode: "delivery_superseded" };
     } else if (tool.name === "submit_report") {
@@ -62,7 +67,10 @@ export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer, obse
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {} };
   }}));
   const agent = new Agent({
-    streamFn: (m, context, options) => modelRuntime.streamSimple(m, context, options),
+    streamFn: (m, context, options) => modelRuntime.streamSimple(m, context, {
+      ...options,
+      signal: options?.signal ? AbortSignal.any([deadline, options.signal]) : deadline,
+    }),
     toolExecution: "sequential",
     beforeToolCall: async () => terminal
       ? { block: true, terminate: true, reason: "Report delivery ended." }

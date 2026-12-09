@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -290,6 +291,9 @@ class ConversationSnapshot(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
     updated_at: AwareDatetime | None = None
+    last_message_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     status: ConversationStatus = "idle"
     active_run_id: str | None = None
     capabilities: HarnessCapabilities
@@ -365,6 +369,9 @@ class ConversationSummary(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
     updated_at: AwareDatetime | None = None
+    last_message_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     project_id: str | None = None
     cluster: str | None = None
 
@@ -398,3 +405,27 @@ class ConversationSummary(ContractModel):
             project_id=project.project_id if project else None,
             cluster=project.cluster if project else None,
         )
+
+
+def latest_conversation_message_at(snapshot: ConversationSnapshot) -> datetime | None:
+    """Find the timestamp shown with the latest saved, visible chat message."""
+    return max(
+        (
+            item.started_at
+            for item in snapshot.timeline
+            if isinstance(item, TimelineMessage)
+            and item.started_at is not None
+            and item.role in {"user", "assistant"}
+            and item.status == "completed"
+            and item.execution_notice is None
+            and (
+                (item.preparation_reply or "").strip()
+                or (item.project_reply or "").strip()
+                or any(
+                    not isinstance(block, TextContent) or block.text.strip()
+                    for block in item.content
+                )
+            )
+        ),
+        default=None,
+    )

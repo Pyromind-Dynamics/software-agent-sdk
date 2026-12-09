@@ -30,6 +30,7 @@ from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
     TimelineMessage,
     TimelineOperation,
+    latest_conversation_message_at,
 )
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.domain.versions import VersionToolRequest
@@ -126,19 +127,22 @@ class EchoMindChat:
             return None
         return await self._runtime.get_snapshot(chat_id, context)
 
-    async def saved_updated_at(self, manager_id: str, user_id: str) -> datetime | None:
+    async def saved_activity(
+        self, manager_id: str, user_id: str
+    ) -> tuple[datetime | None, datetime | None]:
         store = self._runtime._store(CHAT_PREFIX + manager_id)
         if not store.metadata_path.is_file():
-            return None
+            return None, None
 
-        def load_updated_at() -> datetime | None:
+        def load_activity() -> tuple[datetime | None, datetime | None]:
             try:
                 store.authorize(user_id, CHAT_PROFILE)
-                return store.load_snapshot().updated_at
+                snapshot = store.load_snapshot()
+                return snapshot.updated_at, latest_conversation_message_at(snapshot)
             except (OSError, ValueError, ProductStoreError):
-                return None
+                return None, None
 
-        return await asyncio.to_thread(load_updated_at)
+        return await asyncio.to_thread(load_activity)
 
     async def open(
         self, manager_id: str, model: JsonObject, context: RequestContext

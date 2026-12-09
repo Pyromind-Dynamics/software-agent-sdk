@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import PurePosixPath
 
 from pydantic import JsonValue
@@ -271,6 +271,7 @@ def validate_plan_report(
     require_schema_version: bool = False,
     freeze_attribution: bool = False,
     draft_report: dict | None = None,
+    list_directory: Callable[[str], set[str]] | None = None,
 ) -> JsonObject:
     stage = (run.stage_snapshot or {}).get("kind")
     report_output = task.report_output
@@ -328,7 +329,7 @@ def validate_plan_report(
     for path in sorted(check_paths):
         parent = str(PurePosixPath(path).parent)
         if parent not in directories:
-            directories[parent] = storage.list(parent)
+            directories[parent] = (list_directory or storage.list)(parent)
         if PurePosixPath(path).name not in directories[parent]:
             raise InvalidPlanDelivery("missing_output", path[:240])
     if stage == "dataset":

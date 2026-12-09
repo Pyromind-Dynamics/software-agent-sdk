@@ -1250,3 +1250,52 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
     bind_training_rewards(request["workflow"])
     refreshed = runpy.run_path(factory_file)[factory_name](**parameters)
     assert refreshed(["sample"], images=[[decoded]]) == [1.0]
+
+
+@pytest.mark.parametrize(
+    "supplied_name", [None, "Business baseline", "Renamed baseline"]
+)
+def test_replay_workflow_name_is_preserved_before_submission(
+    direct_sdk, studio_http, supplied_name
+):
+    from pyromind_common.platform.workflow_replay import attach_replay_declaration
+
+    workflow = attach_replay_declaration(
+        {
+            "name": "Business baseline",
+            "nodes": [
+                {
+                    "id": "1",
+                    "data": {
+                        "nodeType": "CustomCommandCPUNode",
+                        "config": {"output_path": "/workspace/run/result.json"},
+                    },
+                }
+            ],
+            "edges": [],
+        },
+        {
+            "original_inputs": {"output_uri": "/workspace/run/result.json"},
+            "output_uri": "/workspace/runs/{graph_run_id}/result.json",
+            "workflow_bindings": {"nodes[0].data.config.output_path": "output_uri"},
+        },
+    )
+    if supplied_name == "Renamed baseline":
+        with pytest.raises(ValueError, match="Do not override"):
+            submit_workflow(direct_sdk, workflow, out_id="ctx", name=supplied_name)
+        assert studio_http.requests == []
+    else:
+        studio_http.responses.append(
+            (
+                200,
+                {
+                    "data": {
+                        "task_id": "991",
+                        "name": "Business baseline",
+                        "status": "Pending",
+                    }
+                },
+            )
+        )
+        task = submit_workflow(direct_sdk, workflow, out_id="ctx", name=supplied_name)
+        assert str(task.task_id) == "991"

@@ -108,7 +108,6 @@ from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
     UNSUBMITTED_TURN_PAUSED,
     UNSUBMITTED_TURN_PAUSED_REASON,
-    accepts_pending_retry,
     completed_callback_task,
     completed_plan_write,
     dataset_output_within,
@@ -316,6 +315,7 @@ from pyromind_runtime.domain.snapshot import (
     TimelineNotice,
     TimelineOperation,
     WorkflowState,
+    latest_conversation_message_at,
 )
 from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisJob,
@@ -396,7 +396,15 @@ from pyromind_runtime.ports.lineage_storage import (
     LineageWorkspaceProvider,
     LineageWriter,
 )
-from pyromind_runtime.ports.observability import ExecutionObserver
+from pyromind_runtime.ports.observability import (
+    ExecutionObserver,
+    StageTimestamp,
+    active_stage_report,
+    record_stage_step,
+    stage_report_work,
+    stage_slot,
+    stage_step,
+)
 from pyromind_runtime.ports.preparation import PreparationStore, ResourceMediaReader
 from pyromind_runtime.ports.project_flywheel import ProjectFlywheel
 from pyromind_runtime.ports.storage import (
@@ -1708,13 +1716,14 @@ class ConversationRuntime:
                 not in (None, owner.conversation_id)
             ):
                 return state
-            name = f"agent-evaluation-{str(UUID(pending['run_id']))[:8]}"
             detail = await self._external_task_query.query(task_id, context)
             status = _normalize_external_status(str(detail.get("status")))
-            if detail.get("name") != name or status == "succeeded":
+            if status == "succeeded":
                 return state
             accepted = await self._accepted_workflow_reader(task_id, context)
-            if not matches_validated_init(accepted, graphs, name):
+            if not matches_validated_init(accepted, graphs) or detail.get(
+                "name"
+            ) != accepted.get("name"):
                 return state
             terminal = status in _TERMINAL_EXTERNAL_TASK_STATUSES
             known = next(
@@ -1788,7 +1797,7 @@ class ConversationRuntime:
         for job in jobs:
             if not job.task_id or not self._external_task_query:
                 raise ValueError("A Studio evaluation receipt is required")
-            name = f"agent-evaluation-{job.run_id[:8]}"
+            name = None
             if job.task_id not in tasks:
                 if (
                     not self._accepted_workflow_reader
@@ -1800,15 +1809,15 @@ class ConversationRuntime:
                 ):
                     raise ValueError("Init awaits its verified Studio receipt")
                 accepted = await self._accepted_workflow_reader(job.task_id, context)
-                if not matches_validated_init(accepted, graphs, name):
+                if not matches_validated_init(accepted, graphs):
                     raise ValueError(
                         "Studio graph differs from this session's validation"
                     )
+                name = accepted["name"]
             detail = await self._external_task_query.query(job.task_id, context)
-            if (
-                detail.get("name") != name
-                or str(detail.get("status")).lower() != "succeeded"
-            ):
+            if (name is not None and detail.get("name") != name) or str(
+                detail.get("status")
+            ).lower() != "succeeded":
                 raise ValueError("Studio has not completed this evaluation")
         assert self._preparations is not None
         saved = await self._plan_io(
@@ -2410,55 +2419,6 @@ class ConversationRuntime:
                 return False
         return True
 
-    async def _normalize_unclaimed_plan_rows(
-        self,
-        active: _ActiveConversation,
-        project: ProjectView,
-        snapshot: ConversationSnapshot,
-        rows: list,
-    ) -> list:
-        normalized = []
-        turn_references: dict[str, ProjectTaskReference | None] = {}
-        candidates = {
-            run.task_id: run
-            for run in plan_executions(
-                project,
-                [
-                    dict(row)
-                    for row in rows
-                    if isinstance(row, dict)
-                    and row.get("business_status") in {"pending", "in_progress"}
-                ],
-                registered=snapshot.experiment_executions or (),
-            )
-            if run.state in {"queued", "preparing"}
-        }
-        for row in rows:
-            task_id = row.get("id") if isinstance(row, dict) else None
-            run = candidates.get(task_id) if isinstance(task_id, str) else None
-            previous = (
-                self._plan_attempt(snapshot, project, run.task_id)
-                if run is not None
-                else None
-            )
-            if (
-                run is not None
-                and previous is not None
-                and previous.run_id == run.run_id
-                and not await self._unclaimed_plan_attempt(
-                    active, project, snapshot, previous, turn_references
-                )
-            ):
-                normalized.append(row)
-                continue
-            if run is not None and await self._unclaimed_plan_attempt(
-                active, project, snapshot, run, turn_references
-            ):
-                normalized.append({**row, "business_status": "pending"})
-            else:
-                normalized.append(row)
-        return normalized
-
     async def _bind_project_user_turn(
         self,
         active: _ActiveConversation,
@@ -2976,6 +2936,9 @@ class ConversationRuntime:
             raise PermissionError("platform SDK context requires a single Main agent")
         if store.harness_id() not in self.adapters:
             raise PermissionError("retired conversations cannot create platform tasks")
+        active = self._active.get(conversation_id)
+        if active is not None:
+            await self._capture_plan_progress(active, store)
         project = (
             await self.get_project(conversation_id, context)
             if self._preparations is not None and policy is not None
@@ -2990,7 +2953,6 @@ class ConversationRuntime:
         turn = (snapshot.task_runs or {}).get(snapshot.active_run_id or "")
         turn_task_id = turn.task_id if turn else None
         origin_run_id = snapshot.active_run_id
-        active = self._active.get(conversation_id)
         if turn_task_id is None and active is not None:
             pending = active.project_user_turns
             pending_run = snapshot.active_run_id or (
@@ -3687,6 +3649,31 @@ class ConversationRuntime:
             run = run.model_copy(
                 update={"report_evidence_key": previous.report_evidence_key}
             )
+        if (
+            previous
+            and run.report_evidence_key == previous.report_evidence_key
+            and run.report_delivery_attempt is None
+        ):
+            failed_at = previous.report_delivery_failed_at_ms
+            run = run.model_copy(
+                update={
+                    "report_delivery_attempt": previous.report_delivery_attempt,
+                    "report_delivery_attempt_evidence_key": (
+                        previous.report_delivery_attempt_evidence_key
+                    ),
+                    "report_delivery_failed_at_ms": failed_at,
+                }
+            )
+        if (
+            previous
+            and previous.report_ready_at_ms is not None
+            and previous.report_state == "ready"
+            and run.report_evidence_key == previous.report_evidence_key
+            and run.report_ready_at_ms is None
+        ):
+            run = run.model_copy(
+                update={"report_ready_at_ms": previous.report_ready_at_ms}
+            )
         if previous and previous.report_input_paths and not run.report_input_paths:
             run = run.model_copy(
                 update={"report_input_paths": previous.report_input_paths}
@@ -4075,13 +4062,16 @@ class ConversationRuntime:
         store: FileProductStore,
         *,
         retry_delivery_stage: str | None = None,
+        recheck_started: StageTimestamp | None = None,
     ) -> list | None:
         policy = store.preparation_policy()
         if policy is None or policy.allowed_roles:
             return []
         scope = active.handle.session_id
         try:
+            lock_started = StageTimestamp.now()
             async with active.plan_projection_lock:
+                lock_acquired = StageTimestamp.now()
                 project = await self.get_project(scope, active.context)
                 if project is None:
                     return []
@@ -4170,9 +4160,6 @@ class ConversationRuntime:
                     verified_retries=retries,
                     dataset_output_dirs=dataset_output_dirs,
                 )
-                rows = await self._normalize_unclaimed_plan_rows(
-                    active, project, snapshot, rows
-                )
                 if not text and not rows:
                     if self.versions and self._observation_storage_factory:
                         self._record_unrecoverable_delivery(store, snapshot, project)
@@ -4222,11 +4209,6 @@ class ConversationRuntime:
                 required = model_evaluation_tasks(project, policy)
                 verified_native = await self._verified_checkpoint_evaluations(
                     store, snapshot, project
-                )
-                checkpoint_training = (
-                    set(checkpoint_eval_tasks(project, policy).values())
-                    if self._uses_checkpoint_eval(store)
-                    else set()
                 )
                 pipelines = (
                     await asyncio.to_thread(store.load_pipeline_runs)
@@ -4321,56 +4303,7 @@ class ConversationRuntime:
                         and (run.plan_attempt or 1) > 1
                         and not previous
                     ):
-                        prior = self._plan_attempt(snapshot, project, run.task_id)
-                        replace_completed_dataset = (
-                            prior is not None
-                            and prior.state == "succeeded"
-                            and plan_tasks[run.task_id].requires_dataset_studio
-                            and self._dataset_studio_task(
-                                store, snapshot, project, prior
-                            )
-                            is not None
-                            and any(
-                                stage.kind == "train"
-                                and stage.id == consumer.stage_id
-                                and any(
-                                    i.task_id == run.task_id for i in consumer.inputs
-                                )
-                                and (
-                                    submitted := max(
-                                        (
-                                            attempt
-                                            for attempt in registered
-                                            if attempt.project_id == project.project_id
-                                            and attempt.plan_sequence
-                                            == project.plan_sequence
-                                            and attempt.role_id == "main"
-                                            and attempt.task_id == consumer.id
-                                            and attempt.platform_task_id
-                                        ),
-                                        key=lambda attempt: attempt.plan_attempt or 1,
-                                        default=None,
-                                    )
-                                )
-                                is not None
-                                and submitted.platform_task_id is not None
-                                and external.get(submitted.platform_task_id)
-                                in {"failed", "succeeded"}
-                                for stage in project.plan.stages
-                                for consumer in project.plan.tasks
-                            )
-                        )
-                        if prior and accepts_pending_retry(
-                            prior,
-                            run,
-                            external,
-                            replace_completed_dataset=replace_completed_dataset,
-                            replace_incomplete_checkpoint_training=(
-                                run.task_id in checkpoint_training
-                            ),
-                        ):
-                            self._record_execution(store, run)
-                        # A pending retry has no submitted outputs of its own.
+                        self._record_execution(store, run)
                         continue
                     task = plan_tasks[run.task_id]
                     if (
@@ -4686,7 +4619,14 @@ class ConversationRuntime:
                 ):
                     self._advance_independent_steps(active, store, project, rows)
                 await self._queue_stage_analyses(
-                    active, store, project, rows, artifacts
+                    active,
+                    store,
+                    project,
+                    rows,
+                    artifacts,
+                    recheck_started=recheck_started,
+                    lock_started=lock_started,
+                    lock_acquired=lock_acquired,
                 )
             await self._queue_report_handoffs(store, artifacts)
             # Restored tool receipts can register existing outputs only.
@@ -4918,13 +4858,55 @@ class ConversationRuntime:
         worker_running = worker is not None and not worker.done()
         if worker_running and previous and previous.report_state == "registering":
             if delegate and previous.report_evidence_key != run.report_evidence_key:
-                return run.model_copy(update={"report_state": "registering"})
+                return run.model_copy(
+                    update={
+                        "report_state": "registering",
+                        "report_delivery_attempt": previous.report_delivery_attempt,
+                        "report_delivery_attempt_evidence_key": (
+                            previous.report_delivery_attempt_evidence_key
+                            or previous.report_evidence_key
+                        ),
+                    }
+                )
             return previous
         if not has_storage_credentials:
             return self._delivery_failed(run, "credentials_required")
+        same_execution = bool(
+            previous
+            and previous.run_id == run.run_id
+            and previous.plan_sequence == run.plan_sequence
+        )
+        previous_evidence = (
+            previous.report_delivery_attempt_evidence_key
+            or previous.report_evidence_key
+            if previous and same_execution
+            else None
+        )
+        same_delivery = same_execution and previous_evidence == run.report_evidence_key
+        retry_reason = (
+            (previous.delivery_error or "delivery_retry")
+            if previous
+            and same_delivery
+            and previous.report_state == "registration_failed"
+            else "evidence_changed"
+            if previous_evidence is not None and not same_delivery
+            else "delivery_recovered"
+            if previous and same_delivery and previous.report_state == "registering"
+            else None
+        )
+        first_attempt = 1
+        if previous and same_delivery and retry_reason:
+            previous_attempt = previous.report_delivery_attempt
+            if previous_attempt is None and retry_reason != "credentials_required":
+                previous_attempt = 1
+            first_attempt = (previous_attempt or 0) + 1
         pending = run.model_copy(
             update={
                 "report_state": "registering",
+                "report_delivery_attempt": first_attempt,
+                "report_delivery_attempt_evidence_key": run.report_evidence_key,
+                "report_delivery_failed_at_ms": None,
+                "report_ready_at_ms": None,
                 "report_uri": None,
                 "artifacts": (),
                 "delivery_error": None,
@@ -4949,6 +4931,12 @@ class ConversationRuntime:
                     job_id,
                     failed_output_dirs,
                     approved_constraints=approved_constraints,
+                    enqueued=StageTimestamp.now(),
+                    first_attempt=first_attempt,
+                    retry_reason=retry_reason,
+                    previous_failure_ms=previous.report_delivery_failed_at_ms
+                    if previous and same_delivery
+                    else None,
                 )
             )
             self._stage_analysis_workers[job_id] = worker
@@ -4975,21 +4963,74 @@ class ConversationRuntime:
         failed_output_dirs: tuple[str, ...] = (),
         *,
         approved_constraints: tuple[str, ...] = (),
+        enqueued: StageTimestamp | None = None,
+        first_attempt: int = 1,
+        retry_reason: str | None = None,
+        previous_failure_ms: int | None = None,
     ) -> None:
         versions = self.versions
         factory = self._observation_storage_factory
         assert versions is not None and factory is not None
         scope = active.handle.session_id
-        async with self._stage_analysis_capacity:
+        queued_at = enqueued or StageTimestamp.now()
+        async with contextlib.AsyncExitStack() as stack:
+            work = None
+            if run.project_id is not None and run.plan_sequence is not None:
+                work = stack.enter_context(
+                    stage_report_work(
+                        active.adapter,
+                        scope,
+                        run.project_id,
+                        run.plan_sequence,
+                        run.stage_id or task.stage_id,
+                        "Delivery",
+                        ROLES.get(
+                            str((run.stage_snapshot or {}).get("kind")),
+                            "stage_delivery",
+                        ),
+                        queued_at,
+                        job_id=job_id,
+                        run_id=run.run_id,
+                        evidence_key=run.report_evidence_key,
+                    )
+                )
+            if work:
+                work.attempt_index = first_attempt
+                work.retry_reason = retry_reason
+                if (
+                    previous_failure_ms is not None
+                    and previous_failure_ms <= queued_at.wall_ms
+                ):
+                    record_stage_step(
+                        "delivery.retry_wait",
+                        StageTimestamp(
+                            previous_failure_ms, queued_at.monotonic_seconds
+                        ),
+                        queued_at,
+                        {"outcome": "requeued", "duration_clock": "wall"},
+                        wall_clock=True,
+                    )
+            await stack.enter_async_context(
+                stage_slot(
+                    self._stage_analysis_capacity, "delivery.queue_wait", queued_at
+                )
+            )
             with store.claim_stage_analysis(job_id) as claimed:
                 if not claimed:
+                    if work:
+                        work.outcome = "already_claimed"
                     return
                 error_code = "storage_unavailable"
                 error_field = None
                 prepared_outputs: dict[str, str] | None = None
-                for delay in (0, 1, 4):
+                attempt = first_attempt
+                for attempt, delay in enumerate((0, 1, 4), start=first_attempt):
+                    if work:
+                        work.attempt_index = attempt
+                        work.retry_reason = retry_reason
                     if delay:
-                        await asyncio.sleep(delay)
+                        with stage_step("delivery.retry_wait"):
+                            await asyncio.sleep(delay)
                     try:
                         storage = factory(context)
                         external_tasks = store.load_snapshot().external_tasks
@@ -5004,18 +5045,37 @@ class ConversationRuntime:
                             if not self._current_report_agent_attempt(
                                 store.load_snapshot(), run
                             ):
+                                if work:
+                                    work.outcome = "superseded"
                                 return
-                            artifacts = await asyncio.to_thread(
-                                self._artifact_versions, scope, context
-                            )
-                            report = await asyncio.to_thread(
-                                finish_reserved_plan_report,
-                                versions,
-                                run,
-                                artifacts,
-                                context,
-                            )
+                            with stage_step("delivery.load_artifact_index"):
+                                artifacts = await asyncio.to_thread(
+                                    self._artifact_versions, scope, context
+                                )
+                            with stage_step(
+                                "delivery.check_reserved_report"
+                            ) as reservation:
+                                report = await asyncio.to_thread(
+                                    finish_reserved_plan_report,
+                                    versions,
+                                    run,
+                                    artifacts,
+                                    context,
+                                )
+                                reservation["outcome"] = (
+                                    "found" if report is not None else "missing"
+                                )
                             if report is not None:
+                                reused_at = StageTimestamp.now()
+                                record_stage_step(
+                                    "delivery.register_artifacts",
+                                    reused_at,
+                                    reused_at,
+                                    {
+                                        "outcome": "reused",
+                                        "report_version_id": report.id,
+                                    },
+                                )
                                 row = {
                                     **row,
                                     "verified_outputs": registered_plan_report_outputs(
@@ -5057,27 +5117,34 @@ class ConversationRuntime:
                                         ),
                                     )
                                 if prepared_outputs is None:
+                                    if work:
+                                        work.outcome = "superseded"
                                     return
                                 row = {**row, "verified_outputs": prepared_outputs}
                         if prepared_outputs is not None:
                             current = store.load_snapshot()
                             if not self._current_report_agent_attempt(current, run):
+                                if work:
+                                    work.outcome = "superseded"
                                 return
                         if report is None:
-                            report = await asyncio.to_thread(
-                                register_plan_delivery,
-                                versions,
-                                storage,
-                                task,
-                                run,
-                                row,
-                                scope,
-                                context,
-                                platform_output_dirs=platform_output_directories(
-                                    run, store.load_snapshot().external_tasks
-                                ),
-                                failed_output_dirs=failed_output_dirs,
-                            )
+                            with stage_step("delivery.register_artifacts") as result:
+                                report = await asyncio.to_thread(
+                                    register_plan_delivery,
+                                    versions,
+                                    storage,
+                                    task,
+                                    run,
+                                    row,
+                                    scope,
+                                    context,
+                                    platform_output_dirs=platform_output_directories(
+                                        run, store.load_snapshot().external_tasks
+                                    ),
+                                    failed_output_dirs=failed_output_dirs,
+                                )
+                                if report is not None:
+                                    result["report_version_id"] = report.id
                     except InvalidPlanDelivery as exc:
                         error_code = exc.code
                         error_field = exc.field
@@ -5089,6 +5156,7 @@ class ConversationRuntime:
                         error_code = "credentials_required"
                         break
                     except EvaluationStorageUnavailableError as exc:
+                        error_code = retry_reason = "storage_unavailable"
                         cause = exc.__cause__
                         if exc.retryable is False or (
                             exc.retryable is None
@@ -5100,10 +5168,12 @@ class ConversationRuntime:
                         ):
                             break
                     except VersionSnapshotError as exc:
+                        error_code = retry_reason = "version_error"
                         if not exc.retryable:
-                            error_code = "version_error"
                             break
                     except OSError:
+                        error_code = "storage_unavailable"
+                        retry_reason = "storage_io_error"
                         continue
                     except Exception as exc:
                         logger.warning(
@@ -5114,6 +5184,8 @@ class ConversationRuntime:
                         error_code = "version_error"
                         break
                     else:
+                        publish_started = StageTimestamp.now()
+                        recorded = False
                         async with active.plan_projection_lock:
                             snapshot = store.load_snapshot()
                             latest = next(
@@ -5134,6 +5206,7 @@ class ConversationRuntime:
                                 and latest.delivery_command_id
                                 == run.delivery_command_id
                             ):
+                                ready_at = StageTimestamp.now().wall_ms
                                 self._record_execution(
                                     store,
                                     with_plan_report(
@@ -5152,13 +5225,28 @@ class ConversationRuntime:
                                                 "delivery_outputs": row.get(
                                                     "verified_outputs", {}
                                                 ),
+                                                "report_delivery_attempt": attempt,
+                                                "report_delivery_failed_at_ms": None,
+                                                "report_ready_at_ms": ready_at,
                                             }
                                         ),
                                         report,
                                     ),
                                 )
+                                recorded = True
                         try:
-                            await self._publish_artifacts(scope, context)
+                            with stage_step(
+                                "delivery.publish_artifacts", start=publish_started
+                            ) as published:
+                                await self._publish_artifacts(scope, context)
+                                if report is not None:
+                                    published["report_version_id"] = report.id
+                                if not recorded:
+                                    published["outcome"] = "superseded"
+                            if work:
+                                work.finished = StageTimestamp.now()
+                                if not recorded:
+                                    work.outcome = "superseded"
                         finally:
                             self._schedule_stage_analysis_recheck(scope, active, store)
                             self._plan_recovery_checks.pop(scope, None)
@@ -5166,6 +5254,8 @@ class ConversationRuntime:
                                 store, store.load_snapshot(), context
                             )
                         return
+                if work:
+                    work.outcome, work.error_code = "error", error_code
                 async with active.plan_projection_lock:
                     latest = next(
                         (
@@ -5187,9 +5277,19 @@ class ConversationRuntime:
                         and latest.plan_sequence == run.plan_sequence
                         and latest.delivery_command_id == run.delivery_command_id
                     ):
+                        failed_at = StageTimestamp.now().wall_ms
                         self._record_execution(
                             store,
-                            self._delivery_failed(latest, error_code, error_field),
+                            self._delivery_failed(
+                                latest.model_copy(
+                                    update={
+                                        "report_delivery_attempt": attempt,
+                                        "report_delivery_failed_at_ms": failed_at,
+                                    }
+                                ),
+                                error_code,
+                                error_field,
+                            ),
                         )
 
     @staticmethod
@@ -5239,6 +5339,10 @@ class ConversationRuntime:
         project: ProjectView,
         rows: list,
         artifacts: tuple[ArtifactVersion, ...],
+        *,
+        recheck_started: StageTimestamp | None = None,
+        lock_started: StageTimestamp | None = None,
+        lock_acquired: StageTimestamp | None = None,
     ) -> None:
         versions = self.versions
         if (
@@ -5256,6 +5360,11 @@ class ConversationRuntime:
             versions.store.list_runs, version_project.id
         )
         snapshot = store.load_snapshot()
+        upstream_ready = {
+            run.run_id: run.report_ready_at_ms
+            for run in snapshot.experiment_executions or ()
+            if run.report_state == "ready" and run.report_ready_at_ms is not None
+        }
         jobs = {item.job_id: item for item in snapshot.stage_analyses}
         for candidate in ready_stage_analyses(
             project,
@@ -5273,10 +5382,24 @@ class ConversationRuntime:
                 job.status == "queued"
                 and job.job_id not in self._stage_analysis_workers
             ):
+                enqueued = StageTimestamp.now()
                 active.inflight += 1
                 worker = asyncio.create_task(
                     self._run_stage_analysis(
-                        active, store, job, versions, version_project
+                        active,
+                        store,
+                        job,
+                        versions,
+                        version_project,
+                        enqueued=enqueued,
+                        recheck_started=recheck_started,
+                        lock_started=lock_started,
+                        lock_acquired=lock_acquired,
+                        upstream_ready_at_ms=tuple(
+                            upstream_ready[run_id]
+                            for run_id in job.run_ids
+                            if run_id in upstream_ready
+                        ),
                     )
                 )
                 self._stage_analysis_workers[job.job_id] = worker
@@ -5355,8 +5478,77 @@ class ConversationRuntime:
         job: StageAnalysisJob,
         versions: Versions,
         version_project: VersionProject,
+        *,
+        enqueued: StageTimestamp | None = None,
+        recheck_started: StageTimestamp | None = None,
+        lock_started: StageTimestamp | None = None,
+        lock_acquired: StageTimestamp | None = None,
+        upstream_ready_at_ms: tuple[int, ...] = (),
     ) -> None:
-        async with self._stage_analysis_capacity:
+        queued_at = enqueued or StageTimestamp.now()
+        async with contextlib.AsyncExitStack() as stack:
+            work = stack.enter_context(
+                stage_report_work(
+                    active.adapter,
+                    active.handle.session_id,
+                    job.project_id,
+                    job.plan_sequence,
+                    job.stage_id,
+                    "Analysis",
+                    job.role,
+                    recheck_started or queued_at,
+                    job_id=job.job_id,
+                    evidence_key=job.job_id,
+                )
+            )
+            projection_started = recheck_started or lock_started
+            if projection_started is not None:
+                record_stage_step(
+                    "analysis.recheck",
+                    projection_started,
+                    queued_at,
+                    {
+                        "outcome": "ready",
+                        "trigger": "scheduled_recheck"
+                        if recheck_started
+                        else "plan_projection",
+                    },
+                )
+                if lock_started is not None and lock_acquired is not None:
+                    record_stage_step(
+                        "analysis.plan_lock_wait",
+                        lock_started,
+                        lock_acquired,
+                        {"outcome": "acquired"},
+                        parent="analysis.recheck",
+                    )
+            last_upstream_ready = max(upstream_ready_at_ms, default=None)
+            linked_ready = (
+                last_upstream_ready is not None
+                and len(upstream_ready_at_ms) == len(job.run_ids)
+                and last_upstream_ready <= queued_at.wall_ms
+            )
+            record_stage_step(
+                "analysis.stage_ready",
+                queued_at,
+                queued_at,
+                {
+                    "outcome": "ready",
+                    "upstream_run_ids": list(job.run_ids),
+                    "readiness_source": "plan_projection",
+                    "upstream_ready_time_count": len(upstream_ready_at_ms),
+                    "upstream_ready_to_enqueue_ms": queued_at.wall_ms
+                    - last_upstream_ready
+                    if linked_ready and last_upstream_ready is not None
+                    else None,
+                    "upstream_ready_clock": "wall" if linked_ready else None,
+                },
+            )
+            await stack.enter_async_context(
+                stage_slot(
+                    self._stage_analysis_capacity, "analysis.queue_wait", queued_at
+                )
+            )
             with store.claim_stage_analysis(job.job_id) as claimed:
                 if claimed and any(
                     item.job_id == job.job_id and item.status == "queued"
@@ -5365,6 +5557,8 @@ class ConversationRuntime:
                     await self._complete_stage_analysis(
                         active, store, job, versions, version_project
                     )
+                elif work:
+                    work.outcome = "already_claimed" if not claimed else "superseded"
 
     async def _complete_stage_analysis(
         self,
@@ -5375,29 +5569,47 @@ class ConversationRuntime:
         version_project: VersionProject,
     ) -> None:
         step = "lookup"
-        for delay in (0, 1, 4):
+        work = active_stage_report()
+        for attempt, delay in enumerate((0, 1, 4), start=1):
+            if work:
+                work.attempt_index = attempt
+                work.retry_reason = step if delay else None
             if delay:
-                await asyncio.sleep(delay)
+                with stage_step("analysis.retry_wait"):
+                    await asyncio.sleep(delay)
             context = active.context
             step = "lookup"
             try:
-                report = await asyncio.to_thread(
-                    existing_stage_analysis, job, versions, version_project
-                )
+                with stage_step("analysis.lookup_reusable") as lookup:
+                    report = await asyncio.to_thread(
+                        existing_stage_analysis, job, versions, version_project
+                    )
+                    lookup["outcome"] = "found" if report else "missing"
                 if report:
-                    step = "validation"
-                    result = StageAnalysisResult.model_validate(report.manifest.summary)
-                    step = "registration"
-                    report = await asyncio.to_thread(versions.finish, report, context)
+                    with stage_step("analysis.persist_result") as persisted:
+                        step = "validation"
+                        result = StageAnalysisResult.model_validate(
+                            report.manifest.summary
+                        )
+                        step = "registration"
+                        report = await asyncio.to_thread(
+                            versions.finish, report, context
+                        )
+                        persisted.update(outcome="reused", report_version_id=report.id)
                 else:
                     step = "evidence"
-                    evidence = await asyncio.to_thread(
-                        stage_analysis_evidence,
-                        job,
-                        versions,
-                        version_project,
-                        context,
-                    )
+                    with stage_step("analysis.prepare_evidence") as prepared:
+                        evidence = await asyncio.to_thread(
+                            stage_analysis_evidence,
+                            job,
+                            versions,
+                            version_project,
+                            context,
+                        )
+                        prepared.update(
+                            report_count=len(job.report_ids),
+                            artifact_count=len(job.artifact_ids),
+                        )
                     step = "model"
                     adapter = active.adapter
                     assert isinstance(adapter, ProjectStageAnalyzer)
@@ -5411,17 +5623,19 @@ class ConversationRuntime:
                         response = await adapter.analyze_project_stage(
                             active.handle, job.role, evidence, context
                         )
-                    step = "validation"
-                    result = validate_stage_analysis(response, evidence)
-                    step = "registration"
-                    report = await asyncio.to_thread(
-                        save_stage_analysis,
-                        job,
-                        result,
-                        versions,
-                        version_project,
-                        context,
-                    )
+                    with stage_step("analysis.persist_result") as persisted:
+                        step = "validation"
+                        result = validate_stage_analysis(response, evidence)
+                        step = "registration"
+                        report = await asyncio.to_thread(
+                            save_stage_analysis,
+                            job,
+                            result,
+                            versions,
+                            version_project,
+                            context,
+                        )
+                        persisted["report_version_id"] = report.id
             except Exception as exc:
                 logger.warning(
                     "Stage analysis attempt failed: job=%s step=%s error=%s",
@@ -5441,11 +5655,17 @@ class ConversationRuntime:
                     }
                 ),
             )
-            await self._publish_artifacts(active.handle.session_id, context)
+            with stage_step("analysis.publish_result") as published:
+                await self._publish_artifacts(active.handle.session_id, context)
+                published["report_version_id"] = report.id
+            if work:
+                work.finished = StageTimestamp.now()
             return
         self._record_stage_analysis(
             store, job.model_copy(update={"status": "failed", "failure_step": step})
         )
+        if work:
+            work.outcome, work.error_code = "error", step
 
     def _schedule_stage_analysis_recheck(
         self,
@@ -5459,17 +5679,28 @@ class ConversationRuntime:
         if scope in self._stage_analysis_rechecks:
             return
         self._stage_analysis_rechecks[scope] = asyncio.create_task(
-            self._recheck_stage_analysis(scope, active, store)
+            self._recheck_stage_analysis(scope, active, store, StageTimestamp.now())
         )
 
     async def _recheck_stage_analysis(
-        self, scope: str, active: _ActiveConversation, store: FileProductStore
+        self,
+        scope: str,
+        active: _ActiveConversation,
+        store: FileProductStore,
+        started: StageTimestamp | None = None,
     ) -> None:
+        started = started or StageTimestamp.now()
         try:
             checked = False
             while scope in self._stage_analysis_dirty and not active.stopping:
                 self._stage_analysis_dirty.discard(scope)
-                checked = await self._capture_plan_progress(active, store) is not None
+                checked = (
+                    await self._capture_plan_progress(
+                        active, store, recheck_started=started
+                    )
+                    is not None
+                )
+                started = StageTimestamp.now()
             if checked:
                 self._stage_analysis_recovered.add(scope)
                 self._stage_analysis_retry_after.pop(scope, None)
@@ -5942,9 +6173,11 @@ class ConversationRuntime:
                 "For a failed combined Dataset platform workflow, use any local "
                 "export only to verify the repair. Prepare a replacement Dataset "
                 "attempt and wait for platform success before starting dependent work. "
-                "When its matching submission context is ready, validate and submit "
-                "the corrected attempt without another user approval. Otherwise "
-                "Runtime dispatches it after the prerequisite records are updated. "
+                "Validate and submit the corrected attempt in this turn without "
+                "another user approval. Record the attempt before the next "
+                "terminal call so its task association reflects the ledger. "
+                "Do not wait for a scheduled turn or treat stale association "
+                "metadata as a submission permission decision. "
                 "If the fix requires rerunning a previously successful upstream task, "
                 "keep its task receipt and record why the output cannot be reused. "
                 "Describe the corrected inputs and get any new scope or resource "
@@ -8771,11 +9004,16 @@ class ConversationRuntime:
                 }
             )
             result = "ok"
-            return (
-                visible_chat_snapshot(snapshot)
-                if conversation_id.startswith(CHAT_PREFIX)
-                else snapshot
-            )
+            is_chat = conversation_id.startswith(CHAT_PREFIX)
+            if is_chat:
+                snapshot = visible_chat_snapshot(snapshot)
+            if is_chat or context.profile_id == MANAGER_PROFILE:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "last_message_at": latest_conversation_message_at(snapshot),
+                    }
+                )
+            return snapshot
         finally:
             self._log_timing(
                 "snapshot_ms", started, profile_id=context.profile_id, result=result
@@ -11267,21 +11505,40 @@ class ConversationRuntime:
             for snapshot in snapshots:
                 summary = ConversationSummary.from_snapshot(snapshot)
                 if context.profile_id == MANAGER_PROFILE:
-                    chat_updated_at = await self.echomind_chat.saved_updated_at(
+                    (
+                        chat_updated_at,
+                        chat_message_at,
+                    ) = await self.echomind_chat.saved_activity(
                         snapshot.conversation_id, context.user_id
                     )
-                    if chat_updated_at is not None and (
-                        summary.updated_at is None
-                        or chat_updated_at > summary.updated_at
-                    ):
-                        summary = summary.model_copy(
-                            update={"updated_at": chat_updated_at}
-                        )
+                    summary = summary.model_copy(
+                        update={
+                            "updated_at": max(
+                                (
+                                    value
+                                    for value in (summary.updated_at, chat_updated_at)
+                                    if value is not None
+                                ),
+                                default=None,
+                            ),
+                            "last_message_at": max(
+                                (
+                                    value
+                                    for value in (
+                                        latest_conversation_message_at(snapshot),
+                                        chat_message_at,
+                                    )
+                                    if value is not None
+                                ),
+                                default=None,
+                            ),
+                        }
+                    )
                 summaries.append(summary)
             if context.profile_id == MANAGER_PROFILE:
                 unknown = datetime.min.replace(tzinfo=UTC)
                 summaries.sort(
-                    key=lambda item: item.updated_at or item.created_at or unknown,
+                    key=lambda item: item.last_message_at or item.created_at or unknown,
                     reverse=True,
                 )
             result = "ok"

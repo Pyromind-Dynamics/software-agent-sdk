@@ -35,6 +35,7 @@ from pyromind_common.platform.evaluation_core import (
     build_inference_dsl,
     build_prediction_evaluation_dsl,
     build_products_dsl,
+    evaluation_reward_binding,
     inference_command_template,
     model_reference,
     prepare_definition,
@@ -201,6 +202,7 @@ def stage_evaluation(
     Omitted resources reuse the initial frozen definition. To inherit a later
     allocation, the caller supplies its Project's latest CPU and memory values.
     """
+    frozen_reward = evaluation_reward_binding(frozen_reward)
     request = options.request()
     prior = None
     if options.operation == "resume":

@@ -32,7 +32,11 @@ from pyromind_runtime.application.consolidation_evidence import (
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
-from pyromind_runtime.application.versions import Versions
+from pyromind_runtime.application.versions import (
+    Versions,
+    VersionSnapshotError,
+    snapshot_result,
+)
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
@@ -1339,3 +1343,84 @@ async def test_resource_rejection_does_not_freeze_request_before_retry(
     runs = runtime.versions.store.list_runs(project.id)
     assert len(runs) == 1
     assert runs[0].spec.parameters["definition"] == checked[0]
+
+
+@pytest.mark.parametrize(
+    "operation", ["source_download", "local_snapshot", "upload", "verification"]
+)
+def test_snapshot_failure_reports_step_logs_redacted_detail_and_recovers(
+    tmp_path, monkeypatch, caplog, operation
+):
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path / "staging")
+    service = Versions(SQLiteVersionStore(tmp_path / "diagnostics.sqlite3"), snapshots)
+    context = RequestContext(
+        user_id="42",
+        cookie="private-snapshot-cookie",
+        authorization="Bearer private-snapshot-authentication",
+    )
+    assert context.cookie is not None and context.authorization is not None
+    project = service.project("diagnostic-conversation", context)
+    assert project is not None
+    objects = {"/script.py": b"original"}
+    failing = True
+    message = (
+        "upstream storage rejected request "
+        "https://user:private-url-password@storage.test/object"
+        "?Signature=private-signature " + context.cookie + " " + context.authorization
+    )
+
+    def fail_at(step):
+        if failing and step == operation:
+            raise ValueError(message)
+
+    def download(**kwargs):
+        fail_at("source_download")
+        return objects[kwargs["storage_path"]]
+
+    def upload(**kwargs):
+        fail_at("upload")
+        path = str(Path(kwargs["target_dir"]) / kwargs["local_path"].name)
+        objects[path] = kwargs["local_path"].read_bytes()
+        return path
+
+    local_save = snapshots.staging.save
+    remote_verify = snapshots.verify
+
+    def stage(*args, **kwargs):
+        fail_at("local_snapshot")
+        return local_save(*args, **kwargs)
+
+    def verify(*args, **kwargs):
+        fail_at("verification")
+        return remote_verify(*args, **kwargs)
+
+    monkeypatch.setattr(platform, "download_file_from_pyromind", download)
+    monkeypatch.setattr(platform, "upload_local_file_to_pyromind", upload)
+    monkeypatch.setattr(snapshots.staging, "save", stage)
+    monkeypatch.setattr(snapshots, "verify", verify)
+    request = SaveVersion(
+        kind="code",
+        logical_key="script",
+        source=SnapshotSource(storage_ref="/script.py"),
+    )
+    with caplog.at_level("ERROR", logger="pyromind_runtime.application.versions"):
+        with pytest.raises(VersionSnapshotError) as raised:
+            service.save(project, "same-save", request, context)
+    assert f"operation={operation}" in str(raised.value)
+    assert "upstream storage rejected request" in caplog.text
+    assert "version=v1" in caplog.text and "frames=" in caplog.text
+    for secret in (
+        context.cookie,
+        context.authorization,
+        "private-url-password",
+        "private-signature",
+    ):
+        assert secret not in caplog.text
+        assert secret not in str(raised.value)
+    assert "upstream storage rejected" not in str(raised.value)
+    failing = False
+    if operation in {"upload", "verification"}:
+        objects["/script.py"] = b"changed"
+    result = service.save(project, "same-save", request, context)
+    assert result.id == "v1" and result.state == "ready"
+    assert snapshots.read_text(snapshot_result(result), context) == "original"

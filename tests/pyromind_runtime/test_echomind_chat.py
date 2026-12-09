@@ -82,6 +82,7 @@ async def test_manager_summaries_rank_newer_saved_chat_activity(tmp_path):
         )
         main_time = datetime(2090, 1, 1, tzinfo=UTC)
         chat_time = datetime(2090, 1, 2, tzinfo=UTC)
+        recovery_time = datetime(2090, 1, 3, tzinfo=UTC)
         for conversation_id, at in (
             ("main-first", main_time),
             (chat_id, chat_time),
@@ -90,17 +91,48 @@ async def test_manager_summaries_rank_newer_saved_chat_activity(tmp_path):
                 ProductEvent(
                     conversation_id=conversation_id,
                     occurred_at=at,
-                    type="status.changed",
-                    payload={"status": "idle"},
+                    type="message.completed",
+                    payload={
+                        "message_id": "last-message",
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Latest chat message"}],
+                    },
                 )
             )
+        main_store = runtime._store("main-first")
+        main_store.append(
+            ProductEvent(
+                conversation_id="main-first",
+                occurred_at=recovery_time,
+                type="status.changed",
+                payload={"status": "idle"},
+            )
+        )
+        main_store.append(
+            ProductEvent(
+                conversation_id="main-first",
+                occurred_at=recovery_time,
+                type="message.completed",
+                payload={"message_id": "empty-tool-turn", "role": "assistant"},
+            )
+        )
+        assert (
+            await runtime.get_snapshot("main-first", context)
+        ).last_message_at == main_time
+        saved_chat = await runtime.get_snapshot(
+            chat_id, replace(context, profile_id=CHAT_PROFILE)
+        )
+        assert saved_chat.last_message_at == chat_time
+
         summaries = await runtime.list_summaries(context)
-        assert [(item.conversation_id, item.updated_at) for item in summaries] == [
+        assert [(item.conversation_id, item.last_message_at) for item in summaries] == [
             ("chat-first", chat_time),
             ("main-first", main_time),
         ]
-        assert (
-            await runtime.echomind_chat.saved_updated_at("chat-first", "other") is None
+        assert summaries[1].updated_at == recovery_time
+        assert await runtime.echomind_chat.saved_activity("chat-first", "other") == (
+            None,
+            None,
         )
     finally:
         await runtime.close()

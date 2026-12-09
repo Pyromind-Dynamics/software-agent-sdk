@@ -527,6 +527,20 @@ def submit_workflow(
         )
     ):
         raise PermissionError("Submit model evaluations through run_checkpoint_eval")
+    _, replay_declaration = detach_replay_declaration(workflow)
+    if (
+        name is not None
+        and name != workflow.get("name")
+        and (
+            replay_declaration is not None
+            or inference_runtime_paths(workflow.get("nodes"))
+        )
+    ):
+        raise ValueError(
+            "Do not override the validated evaluation or replay workflow name; "
+            "omit name to use workflow['name'], "
+            "or rename and revalidate before submission"
+        )
     workflow_name = name or workflow.get("name")
     if not isinstance(workflow_name, str) or not workflow_name.strip():
         raise ValueError("Workflow name must not be empty")

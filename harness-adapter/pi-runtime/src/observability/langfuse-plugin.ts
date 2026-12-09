@@ -416,6 +416,7 @@ export function createRuntime(
   recorder?: ObservationRecorder,
   installAsDefault = true,
   idGenerator?: IdGenerator,
+  transportTimeoutSeconds?: number,
 ): Runtime {
   const redactSecrets = createSecretRedactor(config.publicKey, config.secretKey);
   const processor = new LangfuseSpanProcessor({
@@ -424,6 +425,7 @@ export function createRuntime(
     baseUrl: config.baseUrl,
     environment: config.environment,
     release: config.release,
+    timeout: transportTimeoutSeconds,
     mask: ({ data }) => recorder ? recorder.safe(redactSecrets(data)) : redact(redactSecrets(data)),
     shouldExportSpan: ({ otelSpan }) => isLangfuseSpan(otelSpan),
   });

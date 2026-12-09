@@ -2,6 +2,7 @@ import { access, lstat, mkdir, readFile, writeFile, open } from "node:fs/promise
 import { constants, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import timers from "node:timers/promises";
 import {
   type AgentTool,
 } from "@earendil-works/pi-agent-core";
@@ -466,6 +467,8 @@ function bindPathTool(
   };
 }
 
+const GPU_POLL_INTERVAL_SECONDS = 5;
+
 export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, role?: string, toolContext?: () => JsonObject): AgentTool<TSchema, unknown> & { executeChild: (id: string, args: unknown, signal?: AbortSignal, origin?: JsonObject) => Promise<any> } {
   const executeChild = async (callId: string, params: unknown, signal?: AbortSignal, origin?: JsonObject) => {
       if (!isRecord(params)) throw new Error("tool arguments must be an object");
@@ -480,13 +483,13 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
       if (!isRecord(response) || typeof response.is_error !== "boolean" || !Array.isArray(response.content)) {
         throw new Error("invalid Python tool response");
       }
-      const content = normalizeBusinessToolContent(response.content);
+      const details: JsonObject = {
+        ...(isRecord(response.details) ? response.details : {}),
+        resultCategory: response.is_error ? "failure" : "success",
+      };
       return {
-        content,
-        details: {
-          ...(isRecord(response.details) ? response.details : {}),
-          resultCategory: response.is_error ? "failure" : "success",
-        },
+        content: normalizeBusinessToolContent(response.content),
+        details,
       };
   };
   return { name: config.name, label: config.name, description: config.description,
@@ -494,8 +497,36 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
     ...(config.name === "set_preparation_plan" && {
       prepareArguments: (args: unknown) => decodeObjectArgument(args, "plan"),
     }),
-    execute: (id, args, signal) => executeChild(id, args, signal),
+    async execute(id, args, signal, onUpdate) {
+      let result = await executeChild(id, args, signal);
+      if (config.name !== "get_available_gpu" ||
+          (isRecord(args) && args.wait_for_available === false) ||
+          !Array.isArray(result.details.gpu) || result.details.gpu.length > 0) {
+        return result;
+      }
+
+      onUpdate?.({
+        content: [{
+          type: "text",
+          text: `No GPU is currently available. Checking again every ${GPU_POLL_INTERVAL_SECONDS} seconds.`,
+        }],
+        details: { status: "waiting_for_gpu" },
+      });
+      do {
+        await timers.setTimeout(GPU_POLL_INTERVAL_SECONDS * 1_000, undefined, { signal });
+        result = await executeChild(id, args, signal);
+      } while (shouldRetryGpuProbe(result.details.gpu));
+      return result;
+    },
   };
+}
+
+function shouldRetryGpuProbe(gpu: unknown): boolean {
+  if (Array.isArray(gpu)) return gpu.length === 0;
+  if (!isRecord(gpu)) return false;
+  const status = gpu.http_status;
+  if (gpu.stage === "gpu" && status === null) return true;
+  return typeof status === "number" && (status === 408 || status === 429 || status >= 500);
 }
 
 export function normalizeBusinessToolContent(

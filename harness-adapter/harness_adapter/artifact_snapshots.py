@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -29,6 +31,15 @@ from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
     storage_path,
 )
+
+
+@contextmanager
+def _snapshot_step(operation: str) -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        error.add_note(f"artifact_snapshot_step={operation}")
+        raise
 
 
 class PlatformArtifactSnapshots:
@@ -70,9 +81,11 @@ class PlatformArtifactSnapshots:
         receipt = self.staging.path(target + "/manifest.json", context)
         if receipt.exists():
             result = SnapshotResult.model_validate_json(receipt.read_text())
-            self.staging.verify(result, context)
+            with _snapshot_step("local_snapshot"):
+                self.staging.verify(result, context)
         elif source.text is not None or source.files is not None:
-            result = self.staging.save(source, target, context)
+            with _snapshot_step("local_snapshot"):
+                result = self.staging.save(source, target, context)
         else:
             assert source.storage_ref is not None
             filename = PurePosixPath(storage_path(source.storage_ref)).name
@@ -80,10 +93,12 @@ class PlatformArtifactSnapshots:
             temporary = self.staging.path(temporary_ref, context)
             temporary.parent.mkdir(parents=True)
             try:
-                temporary.write_bytes(self._download(source.storage_ref, context))
-                result = self.staging.save(
-                    SnapshotSource(storage_ref=temporary_ref), target, context
-                )
+                with _snapshot_step("source_download"):
+                    temporary.write_bytes(self._download(source.storage_ref, context))
+                with _snapshot_step("local_snapshot"):
+                    result = self.staging.save(
+                        SnapshotSource(storage_ref=temporary_ref), target, context
+                    )
             finally:
                 temporary.unlink(missing_ok=True)
                 temporary.parent.rmdir()
@@ -95,16 +110,18 @@ class PlatformArtifactSnapshots:
             if not path.is_file():
                 continue
             relative = path.relative_to(root)
-            upload_local_file_to_pyromind(
-                local_path=path,
-                target_dir=to_storage_api_path(
-                    target + "/" + relative.parent.as_posix()
-                ),
-                storage_base_url=_default_storage_base_url(),
-                headers=self._headers(context),
-                timeout=60,
-            )
-        self.verify(result, context)
+            with _snapshot_step("upload"):
+                upload_local_file_to_pyromind(
+                    local_path=path,
+                    target_dir=to_storage_api_path(
+                        target + "/" + relative.parent.as_posix()
+                    ),
+                    storage_base_url=_default_storage_base_url(),
+                    headers=self._headers(context),
+                    timeout=60,
+                )
+        with _snapshot_step("verification"):
+            self.verify(result, context)
         return result
 
     @staticmethod
