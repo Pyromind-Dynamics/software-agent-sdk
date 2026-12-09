@@ -153,17 +153,27 @@ the task completed when these results are below the model acceptance target. Ask
 the user to choose the next action when their decision is needed. Reserve task
 failure for an execution error or an unavailable required execution deliverable."""
 
-_STAGE_DASHBOARD = """For RSI Overview display pages, use the stage-dashboard skill
-and product_versions inspect_dashboard/register_dashboard. A dashboard is a
-separate, optional display artifact; it does not replace the primary report or
-mark execution complete. Prepare a compact Train dashboard once its approved
-metric definitions are known, preferably before submission so it can show
-waiting/running states immediately. Reuse a compatible dashboard. After
-Dataset/Eval evidence or report structure becomes available, create or revise
-only the affected dashboard. Inspect the current SDK catalog and real response
-samples; use injected pyromind methods, never HTTP routes, credentials or fixed
-task IDs in generated HTML. A validation error only needs local display repair;
-preserve the prior page or standard details and continue approved execution."""
+_STAGE_DASHBOARD = """Automatically maintain RSI Overview dashboards as part of
+approved research; do not wait for a user click or ask whether to generate one.
+Use the stage-dashboard skill and product_versions
+inspect_dashboard/register_dashboard. At stage preparation, inspect the current
+SDK catalog and reuse a compatible dashboard or generate a waiting-state page
+from known data contracts. Prepare the Train dashboard before submitting its
+platform task once approved metric definitions are known. When Dataset/Eval
+reports become readable, automatically create or revise that stage's dashboard
+in the normal report handoff. After repair, retry or configuration changes,
+recheck the dashboard contract and revise it when needed even if an earlier
+report handoff already ran. Use only the current approved attempt; do not
+backfill or rewrite unrelated historical executions.
+A dashboard is an auxiliary display artifact; it does not replace the primary
+report or mark execution complete. Use injected pyromind methods and real
+response structures, never HTTP routes, credentials, fixed task IDs or copied
+data in generated HTML. Repair validation errors within the skill's retry
+budget; preserve the prior page or standard details if repair fails and continue
+approved execution. Never resubmit platform tasks or poll their status to create
+a dashboard. Manual regeneration and revision are recovery actions, not required
+steps in research. Publishing freezes the adopted dashboard version; flywheel
+runs reuse that version with the host's current execution context."""
 
 _GRAPH_DEBUG_REPAIR = """For Graph Debug repairs and follow-up requests, first use
 graph_repair_proposal(action="inspect") to recover the original failure handoff.

@@ -2,7 +2,7 @@
 name: stage-dashboard
 description: >-
   为 EchoMind RSI Overview 创建或修订 Dataset、Train、Eval 的动态 HTML 看板。
-  用于阶段准备、训练任务已绑定后的实时展示、结果结构变化或看板加载错误；
+  随研发阶段准备和报告交付自动生成，用于实时展示、结果结构变化或看板修订；
   看板是独立展示产物，不负责运行任务、业务报告交付或修改评分规则。
 ---
 
@@ -10,6 +10,20 @@ description: >-
 
 使用现有 `product_versions` 工具的 `inspect_dashboard` 和 `register_dashboard`。
 宿主绑定当前 Project 与执行身份，HTML 通过注入的 `pyromind` 方法读数据。
+
+## 随研发自动产出
+
+看板是研发阶段的自动展示产物，不等待用户点击，也不询问是否需要生成。
+阶段准备时先 inspect，已有兼容模板直接复用；已知契约足够时生成等待态页面。
+Train 在已确认指标定义后、提交平台任务前准备看板。Dataset/Eval 的报告可读后，
+在正常结果交接中自动生成或补齐看板，不另建实验任务。
+
+修复、重试或变更数据处理、训练与评测配置后，重新核对当前节点的数据结构和
+指标定义；契约变化时修订模板，不能假设此前报告交接会为同阶段再次触发。
+仅任务 ID、执行状态或新数据点变化时使用相同模板，由壳绑定当前执行，不重复生成。
+自动生成只处理当前已确认节点和执行，不补写无关历史，不覆盖已发布的模板。
+发布时由宿主固定当前采用的版本；飞轮轮次复用该版本并读取本轮数据。
+手动入口仅用于重新生成、修订和错误恢复，不是流程的必经步骤。
 
 ## 读取契约
 
@@ -52,6 +66,10 @@ const page = await pyromind.getMetrics({keys: ['实际指标 key']});
 不要固化研发 taskId、reportVersionId 或 Project ID。宿主使用当前加载上下文查询。
 `getReport()` 返回当前报告，使用其 `kind` 区分报告类型、`data` 读取正文；`getSamples()` 和 `pyromindAsset(mediaId)` 仅在
 capabilities 可用时使用，图片引用取自样本，不能猜 workspace 路径。
+
+Train 提交前的 `getContext()` 可能尚未提供 `getMetrics`。等待态持续调用
+`getTask()` 获取最新 `capabilities`、`report_ready` 和指标定义；能力具备后再开始
+增量读取。不能因初始上下文缺少指标能力而永久停止，也不为此重新生成模板。
 
 Train 按游标增量合并并去重；区分 `observation_status` 不可用、缺口 `gap` 和
 任务失败。`truncated=true` 表示当前页后还有数据，继续读；不存在 `complete`

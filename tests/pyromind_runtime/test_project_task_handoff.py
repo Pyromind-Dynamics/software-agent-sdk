@@ -210,6 +210,12 @@ async def test_unowned_preparing_step_is_dispatched_once_after_previous_turn(
             await asyncio.sleep(0.01)
     [(_, notification, _)] = case.adapter.external_task_notifications
     assert notification.task_id == case.target_scope
+    if case.target == "train":
+        assert "Automatically maintain" in notification.hidden_text
+        assert "Before Train submission" in notification.hidden_text
+        assert '"project_node_id": "train"' in notification.hidden_text
+    else:
+        assert "Automatically maintain" not in notification.hidden_text
     await _emit_status(case, "next-step-turn", case.target_scope, "running")
     await case.runtime._capture_plan_progress(case.active, case.store)
     await case.runtime._dispatch_queued_tasks(case.active, case.store)

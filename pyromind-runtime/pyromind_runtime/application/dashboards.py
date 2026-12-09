@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import cast
 
+from pyromind_runtime.application.project_observations import project_observations
 from pyromind_runtime.application.versions import Versions, snapshot_result
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -19,6 +20,80 @@ from pyromind_runtime.domain.dashboards import (
 from pyromind_runtime.domain.observations import ObservationOverview
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.versions import fingerprint
+
+
+def automatic_dashboard_instruction(
+    query: DashboardQuery, *, preparing_train: bool = False
+) -> str:
+    arguments = json.dumps(query.model_dump(exclude_none=True), ensure_ascii=False)
+    evidence = (
+        "Before Train submission prepare its waiting/running view from the "
+        "approved metric definitions. "
+        if preparing_train
+        else "The validated report is ready; use its actual fields. "
+    )
+    return (
+        "Automatically maintain this stage's RSI HTML dashboard in this Main Agent "
+        "turn; do not ask the user to click a generation button or approve display "
+        "creation. Read the stage-dashboard skill, then call product_versions "
+        "inspect_dashboard with a unique command_id and arguments="
+        + arguments
+        + ". Inspect the actual SDK catalog and available evidence. Reuse a "
+        "compatible template; otherwise generate or revise self-contained HTML "
+        "and register_dashboard for the same selection. Use only the injected "
+        "pyromind methods, never fixed task IDs, credentials or captured data. "
+        + evidence
+        + "Display registration is separate from business output registration. "
+        "Keep display repair bounded; on repeated failure retain standard details "
+        "and continue the approved workflow. Do not rerun tasks, query platform "
+        "status, change the plan or delay a callback handoff for this display."
+    )
+
+
+def report_dashboard_query(
+    snapshot: ConversationSnapshot, report_id: str
+) -> DashboardQuery | None:
+    project = snapshot.project
+    if project is None or snapshot.capabilities.read_only:
+        return None
+    query = None
+    for run in snapshot.experiment_executions or ():
+        if (
+            run.project_id == project.project_id
+            and run.plan_sequence == project.plan_sequence
+            and run.role_id == "main"
+            and run.stage_id
+            and report_id in run.registered_report_ids
+        ):
+            query = DashboardQuery(
+                project_node_id=run.stage_id,
+                run_id=run.run_id,
+                report_version_id=report_id,
+            )
+            break
+    if query is None:
+        for job in snapshot.stage_analyses:
+            if (
+                job.project_id == project.project_id
+                and job.plan_sequence == project.plan_sequence
+                and job.status == "ready"
+                and job.report_version_id == report_id
+            ):
+                query = DashboardQuery(
+                    project_node_id=job.stage_id, analysis_job_id=job.job_id
+                )
+                break
+    if query is None:
+        return None
+    try:
+        scope, current = research_dashboard_context(
+            snapshot, project_observations(snapshot, project.project_id), query
+        )
+    except ValueError:
+        return None
+    return (
+        query if current and scope.stage_type in {"dataset", "train", "eval"} else None
+    )
 
 
 class _HtmlCheck(HTMLParser):

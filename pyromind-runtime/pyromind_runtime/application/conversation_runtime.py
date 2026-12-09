@@ -39,8 +39,10 @@ from pyromind_runtime.application.consolidation_repairs import (
     consolidation_repair_active,
 )
 from pyromind_runtime.application.dashboards import (
+    automatic_dashboard_instruction,
     dashboard_catalog,
     dashboard_report_documents,
+    report_dashboard_query,
     research_dashboard_context,
     validated_template,
 )
@@ -2842,6 +2844,15 @@ class ConversationRuntime:
                         attempt=attempt.plan_attempt or 1,
                     ),
                 )
+                if (attempt.stage_snapshot or {}).get(
+                    "kind"
+                ) == "train" and attempt.stage_id:
+                    instruction += "\n\n" + automatic_dashboard_instruction(
+                        DashboardQuery(
+                            project_node_id=attempt.stage_id, run_id=attempt.run_id
+                        ),
+                        preparing_train=True,
+                    )
             result = await active.adapter.notify_external_task(
                 active.handle,
                 ExternalTaskNotification(
@@ -5798,7 +5809,18 @@ class ConversationRuntime:
             )
         except (OSError, LookupError, ValueError, RuntimeError):
             raw = ""
-        return report_handoff_instruction(title, report, raw, artifacts)
+        instruction = report_handoff_instruction(title, report, raw, artifacts)
+        try:
+            snapshot = await self._load_saved_snapshot(
+                scope, self._store(scope), context, recover_inputs=False
+            )
+        except ProductRuntimeError as exc:
+            logger.warning("Dashboard context unavailable: code=%s", exc.code)
+            return instruction
+        query = report_dashboard_query(snapshot, report.id)
+        if query is not None:
+            instruction = automatic_dashboard_instruction(query) + "\n\n" + instruction
+        return instruction
 
     async def _publish_artifacts(
         self,
