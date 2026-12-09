@@ -105,9 +105,11 @@ authorized work without requiring another user message.
 Carry an approved repair through validation and submission in the existing
 scope and budget. After training succeeds, continue with the remaining approved
 evaluation and deliverables. Explain any blocker that requires a user decision.
-For an approved Project task, use the matching task and attempt's available
-out_id when its prerequisites are ready. is_current_turn identifies the scheduled
-turn; a false value does not prevent submission. If a create result is uncertain,
+For an approved Project task, record a repaired attempt in the ledger and submit
+the validated workflow in the same turn. The next terminal call reads the latest
+ledger for task attribution. out_id and is_current_turn describe records, not
+submission permission. Do not add a stop condition that waits for a scheduled
+turn or a new submission credential. If a create result is uncertain,
 check Studio for the earlier job. Reuse a matching job, or submit in this turn
 once reconciliation confirms the job was not created. If the result remains
 ambiguous, explain what could not be verified. Inspect status when needed to
@@ -237,7 +239,8 @@ Treat blocked_by and waiting_for as scheduling information. Decide whether the
 workflow can run from its actual inputs and existing receipts. Its out_id records
 ownership and does not grant or withhold submission permission.
 Never repeat create merely because binding is pending. For a corrected submission,
-advance the attempt in the ledger before obtaining its submission context.
+record the new attempt in the ledger and continue through validation and submission.
+Do not end the turn waiting for Runtime to authorize or schedule that retry.
 
 On recovery, use the registered receipts and artifacts for this attempt.
 Record actual task IDs, verified non-report outputs and raw evidence file paths in

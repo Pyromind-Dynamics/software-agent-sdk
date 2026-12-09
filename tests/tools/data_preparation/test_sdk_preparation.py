@@ -934,7 +934,7 @@ def test_evaluation_freezes_inference_and_reuses_original_configs(
         )
 
 
-@pytest.mark.parametrize("with_reward", [False, True])
+@pytest.mark.parametrize("with_reward", [False, True, "bundle", "lookup"])
 def test_held_out_evaluation_freezes_selection_and_reuses_it_on_resume(
     sdk_files,
     sdk_staging,
@@ -949,6 +949,13 @@ def test_held_out_evaluation_freezes_selection_and_reuses_it_on_resume(
     reward = None
     if with_reward:
         reward = {"manifest_sha256": "d" * 64}
+        if with_reward in ("bundle", "lookup"):
+            reward = {
+                "snapshot": {"storage_ref": "/frozen-reward"},
+                "manifest_digest": "d" * 64,
+            }
+            if with_reward == "lookup":
+                reward = {"reward_bundle": reward, "studio_entry": "/frozen-reward"}
         selection = selection.model_copy(update={"frozen_reward": reward})
         config_path = sdk_files.root / "evaluation.json"
         config = json.loads(config_path.read_text())

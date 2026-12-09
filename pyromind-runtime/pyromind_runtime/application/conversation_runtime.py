@@ -100,7 +100,6 @@ from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
     UNSUBMITTED_TURN_PAUSED,
     UNSUBMITTED_TURN_PAUSED_REASON,
-    accepts_pending_retry,
     completed_callback_task,
     completed_plan_write,
     dataset_output_within,
@@ -2396,55 +2395,6 @@ class ConversationRuntime:
                 return False
         return True
 
-    async def _normalize_unclaimed_plan_rows(
-        self,
-        active: _ActiveConversation,
-        project: ProjectView,
-        snapshot: ConversationSnapshot,
-        rows: list,
-    ) -> list:
-        normalized = []
-        turn_references: dict[str, ProjectTaskReference | None] = {}
-        candidates = {
-            run.task_id: run
-            for run in plan_executions(
-                project,
-                [
-                    dict(row)
-                    for row in rows
-                    if isinstance(row, dict)
-                    and row.get("business_status") in {"pending", "in_progress"}
-                ],
-                registered=snapshot.experiment_executions or (),
-            )
-            if run.state in {"queued", "preparing"}
-        }
-        for row in rows:
-            task_id = row.get("id") if isinstance(row, dict) else None
-            run = candidates.get(task_id) if isinstance(task_id, str) else None
-            previous = (
-                self._plan_attempt(snapshot, project, run.task_id)
-                if run is not None
-                else None
-            )
-            if (
-                run is not None
-                and previous is not None
-                and previous.run_id == run.run_id
-                and not await self._unclaimed_plan_attempt(
-                    active, project, snapshot, previous, turn_references
-                )
-            ):
-                normalized.append(row)
-                continue
-            if run is not None and await self._unclaimed_plan_attempt(
-                active, project, snapshot, run, turn_references
-            ):
-                normalized.append({**row, "business_status": "pending"})
-            else:
-                normalized.append(row)
-        return normalized
-
     async def _bind_project_user_turn(
         self,
         active: _ActiveConversation,
@@ -2953,6 +2903,9 @@ class ConversationRuntime:
             raise PermissionError("platform SDK context requires a single Main agent")
         if store.harness_id() not in self.adapters:
             raise PermissionError("retired conversations cannot create platform tasks")
+        active = self._active.get(conversation_id)
+        if active is not None:
+            await self._capture_plan_progress(active, store)
         project = (
             await self.get_project(conversation_id, context)
             if self._preparations is not None and policy is not None
@@ -2967,7 +2920,6 @@ class ConversationRuntime:
         turn = (snapshot.task_runs or {}).get(snapshot.active_run_id or "")
         turn_task_id = turn.task_id if turn else None
         origin_run_id = snapshot.active_run_id
-        active = self._active.get(conversation_id)
         if turn_task_id is None and active is not None:
             pending = active.project_user_turns
             pending_run = snapshot.active_run_id or (
@@ -4175,9 +4127,6 @@ class ConversationRuntime:
                     verified_retries=retries,
                     dataset_output_dirs=dataset_output_dirs,
                 )
-                rows = await self._normalize_unclaimed_plan_rows(
-                    active, project, snapshot, rows
-                )
                 if not text and not rows:
                     if self.versions and self._observation_storage_factory:
                         self._record_unrecoverable_delivery(store, snapshot, project)
@@ -4227,11 +4176,6 @@ class ConversationRuntime:
                 required = model_evaluation_tasks(project, policy)
                 verified_native = await self._verified_checkpoint_evaluations(
                     store, snapshot, project
-                )
-                checkpoint_training = (
-                    set(checkpoint_eval_tasks(project, policy).values())
-                    if self._uses_checkpoint_eval(store)
-                    else set()
                 )
                 pipelines = (
                     await asyncio.to_thread(store.load_pipeline_runs)
@@ -4326,56 +4270,7 @@ class ConversationRuntime:
                         and (run.plan_attempt or 1) > 1
                         and not previous
                     ):
-                        prior = self._plan_attempt(snapshot, project, run.task_id)
-                        replace_completed_dataset = (
-                            prior is not None
-                            and prior.state == "succeeded"
-                            and plan_tasks[run.task_id].requires_dataset_studio
-                            and self._dataset_studio_task(
-                                store, snapshot, project, prior
-                            )
-                            is not None
-                            and any(
-                                stage.kind == "train"
-                                and stage.id == consumer.stage_id
-                                and any(
-                                    i.task_id == run.task_id for i in consumer.inputs
-                                )
-                                and (
-                                    submitted := max(
-                                        (
-                                            attempt
-                                            for attempt in registered
-                                            if attempt.project_id == project.project_id
-                                            and attempt.plan_sequence
-                                            == project.plan_sequence
-                                            and attempt.role_id == "main"
-                                            and attempt.task_id == consumer.id
-                                            and attempt.platform_task_id
-                                        ),
-                                        key=lambda attempt: attempt.plan_attempt or 1,
-                                        default=None,
-                                    )
-                                )
-                                is not None
-                                and submitted.platform_task_id is not None
-                                and external.get(submitted.platform_task_id)
-                                in {"failed", "succeeded"}
-                                for stage in project.plan.stages
-                                for consumer in project.plan.tasks
-                            )
-                        )
-                        if prior and accepts_pending_retry(
-                            prior,
-                            run,
-                            external,
-                            replace_completed_dataset=replace_completed_dataset,
-                            replace_incomplete_checkpoint_training=(
-                                run.task_id in checkpoint_training
-                            ),
-                        ):
-                            self._record_execution(store, run)
-                        # A pending retry has no submitted outputs of its own.
+                        self._record_execution(store, run)
                         continue
                     task = plan_tasks[run.task_id]
                     if (
@@ -6234,9 +6129,11 @@ class ConversationRuntime:
                 "For a failed combined Dataset platform workflow, use any local "
                 "export only to verify the repair. Prepare a replacement Dataset "
                 "attempt and wait for platform success before starting dependent work. "
-                "When its matching submission context is ready, validate and submit "
-                "the corrected attempt without another user approval. Otherwise "
-                "Runtime dispatches it after the prerequisite records are updated. "
+                "Validate and submit the corrected attempt in this turn without "
+                "another user approval. Record the attempt before the next "
+                "terminal call so its task association reflects the ledger. "
+                "Do not wait for a scheduled turn or treat stale association "
+                "metadata as a submission permission decision. "
                 "If the fix requires rerunning a previously successful upstream task, "
                 "keep its task receipt and record why the output cannot be reused. "
                 "Describe the corrected inputs and get any new scope or resource "

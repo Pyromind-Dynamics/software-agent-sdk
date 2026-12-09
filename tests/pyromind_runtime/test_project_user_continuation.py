@@ -148,6 +148,36 @@ async def _start_user_turn(case, command, *, context=None):
     )
 
 
+@pytest.mark.parametrize("business_status", ["pending", "in_progress"])
+async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
+    stopped_project, business_status
+):
+    case = stopped_project
+    case.runtime._record_execution(
+        case.store,
+        case.execution.model_copy(
+            update={"state": "needs_input", "waiting_reason": "Old submission error"}
+        ),
+    )
+    row = {**case.row, "attempt": 3, "business_status": business_status}
+    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+
+    environment = await case.runtime.platform_sdk_context(
+        case.project.conversation_id, case.context
+    )
+
+    (entry,) = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    assert entry["attempt"] == 3
+    assert not entry["is_current_turn"]
+    association = TaskCorrelation.model_validate_json(
+        entry["out_ids"]["data_preparation"]
+    )
+    assert association.execution is not None
+    assert association.execution.attempt == 3
+    assert case.store.verify_task_correlation(association)
+    assert not case.adapter.external_task_notifications
+
+
 @pytest.mark.parametrize("requires_studio", [True, False])
 def test_approved_plan_explains_who_submits_the_current_dataset(
     stopped_project, requires_studio
@@ -168,11 +198,7 @@ def test_approved_plan_explains_who_submits_the_current_dataset(
         assert (detail in instructions) is requires_studio
 
 
-@pytest.mark.parametrize("consumer_status", ["failed", "succeeded"])
-async def test_train_waits_for_verified_dataset_studio_outputs(
-    stopped_project,
-    consumer_status,
-):
+async def test_train_waits_for_verified_dataset_studio_outputs(stopped_project):
     case = stopped_project
     dataset = case.task.model_copy(
         update={
@@ -285,30 +311,11 @@ async def test_train_waits_for_verified_dataset_studio_outputs(
     (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [retry]}))
     await case.runtime._capture_plan_progress(case.active, case.store)
     snapshot = case.store.load_snapshot()
-    assert case.runtime._plan_attempt(snapshot, project, dataset.id).plan_attempt == 2
-
-    (train_attempt,) = plan_executions(
-        project,
-        [{"id": train.id, "stage_id": train.stage_id, "business_status": "failed"}],
-    )
-    case.runtime._record_execution(
-        case.store, train_attempt.model_copy(update={"platform_task_id": "124"})
-    )
-    case.runtime.register_external_task(
-        project.conversation_id,
-        {"task_id": "124", "kind": "workflow_run", "status": consumer_status},
-    )
-    queued_train = train_attempt.model_copy(
-        update={
-            "run_id": f"{project.project_id}:{train.id}:2",
-            "plan_attempt": 2,
-            "state": "queued",
-        }
-    )
-    case.runtime._record_execution(case.store, queued_train)
-    await case.runtime._capture_plan_progress(case.active, case.store)
-    snapshot = case.store.load_snapshot()
     assert case.runtime._plan_attempt(snapshot, project, dataset.id).plan_attempt == 3
+    assert any(
+        attempt.run_id == run.run_id and attempt.platform_task_id == "123"
+        for attempt in snapshot.experiment_executions
+    )
 
 
 async def test_preparing_execution_returns_to_pending_when_no_job_was_submitted(

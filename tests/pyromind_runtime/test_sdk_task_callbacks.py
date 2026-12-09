@@ -372,11 +372,6 @@ async def test_failed_baseline_retry_is_projected_signed_and_dispatched_once(
         environment = await runtime.platform_sdk_context(scope, context)
         return json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
 
-    write_attempt(2)
-    await runtime._capture_plan_progress(active, store)
-    assert (await execution_context())["attempt"] == 1
-    assert not store.load_snapshot().experiment_queue
-
     store.append(
         ProductEvent(
             conversation_id=scope,
@@ -386,10 +381,6 @@ async def test_failed_baseline_retry_is_projected_signed_and_dispatched_once(
             ),
         )
     )
-    write_attempt(3)
-    await runtime._capture_plan_progress(active, store)
-    assert (await execution_context())["attempt"] == 1
-
     write_attempt(2)
     assert isinstance(active.adapter, FakeAdapter)
     active.adapter.emit(

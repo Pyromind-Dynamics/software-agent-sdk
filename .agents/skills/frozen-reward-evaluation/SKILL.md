@@ -5,7 +5,11 @@ description: 已激活的 rubric-RL Project 使用冻结 Reward 执行 Init 基�
 
 通过 `get_project_reward` 核对冻结版本；Studio 评分使用该版本的唯一 Reward 条目，权重为 1。按 [inference-evaluation](../inference-evaluation/SKILL.md)
 保留预测、评分、报告与冻结版本的准备契约。
-已授权执行时，`options` 使用本次已校验的 `EvaluationOptions`，`frozen_reward` 使用已绑定的 Reward 快照。
+已授权执行时，`options` 使用本次已校验的 `EvaluationOptions`。
+`reward_lookup` 是 `get_project_reward` 返回内容解析后的 JSON，可直接传入 `frozen_reward`，
+也可传其中的 `reward_bundle`。SDK 统一转换冻结目录和 manifest 摘要；Agent 不需要手工拼接
+`directory`、`manifest_sha256`。已有平面绑定继续兼容，独立测试的 `selection.frozen_reward`
+使用同一份返回结果。
 `root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次运行目录和 UUID。独立测试用下文的 `selection`，
 其余场景取 `None`。
 
@@ -16,7 +20,7 @@ from pyromind_common.platform.preparation import LocalFiles
 staged = stage_evaluation(
     options, files=LocalFiles(root), staging=staging, run_id=run_id,
     runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
-    frozen_reward=frozen_reward, selection=selection,
+    frozen_reward=reward_lookup, selection=selection,
 )
 print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)
 print(staged.replay_declaration_path)

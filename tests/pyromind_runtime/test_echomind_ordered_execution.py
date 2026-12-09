@@ -1283,9 +1283,6 @@ async def test_pending_retry_survives_reprojection_and_dispatches_its_own_attemp
             pending = {**row, "attempt": attempt, "business_status": "pending"}
             plan.write_text(json.dumps({"tasks": [pending]}))
 
-        request_retry(2)
-        await runtime._capture_plan_progress(active, store)
-        assert runtime._plan_attempt(store.load_snapshot(), project, "data") == old
         store.append(
             ProductEvent(
                 conversation_id=cid,
@@ -1297,15 +1294,12 @@ async def test_pending_retry_survives_reprojection_and_dispatches_its_own_attemp
                 },
             )
         )
-        request_retry(3)
-        await runtime._capture_plan_progress(active, store)
-        assert runtime._plan_attempt(store.load_snapshot(), project, "data") == old
         if prepared_in_chat:
             preparing = {**row, "attempt": 2, "business_status": "in_progress"}
             plan.write_text(json.dumps({"tasks": [preparing]}))
             await runtime._capture_plan_progress(active, store)
             current = runtime._plan_attempt(store.load_snapshot(), project, "data")
-            assert current and current.state == "queued"
+            assert current and current.state == "preparing"
         request_retry(2)
         for _ in range(2):
             rows = await runtime._capture_plan_progress(active, store)

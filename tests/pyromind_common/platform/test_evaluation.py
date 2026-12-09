@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import runpy
 import shlex
 import subprocess
 import sys
@@ -255,3 +256,87 @@ def test_staged_evaluation_declares_replay_without_changing_the_validated_graph(
     worker["data"]["config"]["command"] += " && echo changed"
     with pytest.raises(ValueError, match="restore the archived workflow"):
         bind_evaluation_replay(graph, staged)
+
+
+@pytest.mark.parametrize("form", ["worker", "bundle", "lookup"])
+@pytest.mark.parametrize("operation", ["inference", "score"])
+def test_staged_project_reward_can_be_loaded_by_the_evaluation_worker(
+    tmp_path, evaluation_reward_bundle, form, operation
+):
+    bundle = evaluation_reward_bundle
+    reward = (
+        {
+            "directory": bundle["snapshot"]["storage_ref"],
+            "manifest_sha256": bundle["manifest_digest"],
+        }
+        if form == "worker"
+        else {"reward_bundle": bundle, "studio_entry": "/reward-bundle/studio_entry.py"}
+        if form == "lookup"
+        else bundle
+    )
+    original = deepcopy(reward)
+    (tmp_path / "dataset.json").write_text('{"user_prompt_field": "prompt"}')
+    (tmp_path / "evaluation.json").write_text('{"mode": "agent_rubric"}')
+    (tmp_path / "sources.json").write_text(
+        json.dumps(
+            {
+                "evaluations": [
+                    {
+                        "step": 1,
+                        "path": "/workspace/predictions/eval_step_1.jsonl",
+                        "sha256": "a" * 64,
+                    }
+                ]
+            }
+        )
+    )
+    options = EvaluationOptions.model_validate(
+        {
+            "operation": operation,
+            "input_path": "/workspace/input.jsonl",
+            **(
+                {"source_manifest_path": "sources.json"}
+                if operation == "score"
+                else {
+                    "model_path": "/workspace/models/candidate",
+                    "dataset_config_path": "dataset.json",
+                    "evaluation_config_path": "evaluation.json",
+                }
+            ),
+        }
+    )
+    runtime = (
+        Path(__file__).resolve().parents[3]
+        / ".agents/skills/inference-evaluation/scripts"
+    )
+    staging = StagingDirectory(tmp_path / "frozen", "/workspace/jobs/evaluation")
+    run_id = uuid4()
+    stage_evaluation(
+        options,
+        files=LocalFiles(tmp_path),
+        staging=staging,
+        runtime_dir=runtime,
+        run_id=run_id,
+        frozen_reward=reward,
+    )
+    binding_path = staging.local / "frozen_reward.json"
+    frozen = binding_path.read_bytes()
+    loader = runpy.run_path(str(staging.local / "frozen_reward.py"))["load_reward"]
+    adapter, spec, prompt = loader(json.loads(frozen), mount=tmp_path)
+    case = adapter.parse_record(
+        {"id": "case", "input": "question", "response": "ok"}, {}
+    )
+    assert adapter.score_case(case, spec)["overall_score"] == 0.75
+    assert prompt == "Use the frozen task prompt."
+    assert reward == original
+    stage_evaluation(
+        EvaluationOptions(
+            operation="resume", input_path=options.input_path, resume_run_id=run_id
+        ),
+        files=LocalFiles(tmp_path),
+        staging=staging,
+        runtime_dir=runtime,
+        run_id=run_id,
+        frozen_reward=reward,
+    )
+    assert binding_path.read_bytes() == frozen
