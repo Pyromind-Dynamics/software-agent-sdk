@@ -1693,13 +1693,14 @@ class ConversationRuntime:
                 not in (None, owner.conversation_id)
             ):
                 return state
-            name = f"agent-evaluation-{str(UUID(pending['run_id']))[:8]}"
             detail = await self._external_task_query.query(task_id, context)
             status = _normalize_external_status(str(detail.get("status")))
-            if detail.get("name") != name or status == "succeeded":
+            if status == "succeeded":
                 return state
             accepted = await self._accepted_workflow_reader(task_id, context)
-            if not matches_validated_init(accepted, graphs, name):
+            if not matches_validated_init(accepted, graphs) or detail.get(
+                "name"
+            ) != accepted.get("name"):
                 return state
             terminal = status in _TERMINAL_EXTERNAL_TASK_STATUSES
             known = next(
@@ -1773,7 +1774,7 @@ class ConversationRuntime:
         for job in jobs:
             if not job.task_id or not self._external_task_query:
                 raise ValueError("A Studio evaluation receipt is required")
-            name = f"agent-evaluation-{job.run_id[:8]}"
+            name = None
             if job.task_id not in tasks:
                 if (
                     not self._accepted_workflow_reader
@@ -1785,15 +1786,15 @@ class ConversationRuntime:
                 ):
                     raise ValueError("Init awaits its verified Studio receipt")
                 accepted = await self._accepted_workflow_reader(job.task_id, context)
-                if not matches_validated_init(accepted, graphs, name):
+                if not matches_validated_init(accepted, graphs):
                     raise ValueError(
                         "Studio graph differs from this session's validation"
                     )
+                name = accepted["name"]
             detail = await self._external_task_query.query(job.task_id, context)
-            if (
-                detail.get("name") != name
-                or str(detail.get("status")).lower() != "succeeded"
-            ):
+            if (name is not None and detail.get("name") != name) or str(
+                detail.get("status")
+            ).lower() != "succeeded":
                 raise ValueError("Studio has not completed this evaluation")
         assert self._preparations is not None
         saved = await self._plan_io(

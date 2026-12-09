@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import difflib
+import logging
+import re
+import traceback
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from pyromind_common.sdk.utils.redact import (
+    redact_text_secrets,
+    redact_url_credentials_in_text,
+)
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.storage_paths import StoragePathError, to_storage_api_path
@@ -25,6 +33,23 @@ from pyromind_runtime.domain.versions import (
     fingerprint,
 )
 from pyromind_runtime.ports.versions import ArtifactSnapshotPort, VersionStore
+
+
+logger = logging.getLogger(__name__)
+
+
+def _snapshot_failure_detail(error: Exception, context: RequestContext) -> str:
+    detail = str(error)
+    for secret in (context.cookie, context.authorization):
+        if secret:
+            detail = detail.replace(secret, "<redacted>")
+    detail = redact_text_secrets(redact_url_credentials_in_text(detail))
+    detail = re.sub(
+        r"https?://[^\s\"'<>]+",
+        lambda match: match[0].split("?", 1)[0].split("#", 1)[0],
+        detail,
+    )
+    return detail[:1800]
 
 
 def snapshot_result(version: ArtifactVersion) -> SnapshotResult:
@@ -180,6 +205,36 @@ class Versions:
             stage = "version_commit"
             return self.store.complete_version(version.project_id, version.id, result)
         except Exception as exc:
+            exc.add_note(f"version_snapshot_stage={stage}")
+            operations = {
+                "artifact_snapshot_step=source_download",
+                "artifact_snapshot_step=local_snapshot",
+                "artifact_snapshot_step=upload",
+                "artifact_snapshot_step=verification",
+            }
+            operation = next(
+                (
+                    note.partition("=")[2]
+                    for note in exc.__notes__
+                    if note in operations
+                ),
+                stage,
+            )
+            frames = " > ".join(
+                f"{Path(frame.filename).name}:{frame.name}:{frame.lineno}"
+                for frame in traceback.extract_tb(exc.__traceback__)[-12:]
+            )
+            logger.error(
+                "version_snapshot_failed project=%s version=%s stage=%s "
+                "operation=%s error=%s detail=%s frames=%s",
+                version.project_id,
+                version.id,
+                stage,
+                operation,
+                type(exc).__name__,
+                _snapshot_failure_detail(exc, context),
+                frames,
+            )
             self.store.fail_version(version.project_id, version.id, type(exc).__name__)
             retryable = isinstance(exc, OSError) or bool(
                 getattr(exc, "retryable", False)
@@ -193,7 +248,8 @@ class Versions:
             # stage and version id identify the failing operation for diagnosis.
             raise VersionSnapshotError(
                 f"snapshot not completed ({type(exc).__name__}, {stage}, "
-                f"version={version.id}); {guidance}",
+                f"version={version.id}); {guidance}"
+                + (f"; operation={operation}" if operation != stage else ""),
                 retryable=retryable,
             ) from None
 

@@ -965,3 +965,42 @@ async def test_project_identity_name_and_resource_lineage_precede_plan(
         )
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("stage_kind", "wrong_kind", "correct_kind"),
+    [
+        ("dataset", "dataset", "clean_label"),
+        ("train", "train", "train_run"),
+        ("eval", "report", "analysis"),
+    ],
+)
+def test_catalog_error_explains_supported_tasks_and_allows_correction(
+    ready_request, stage_kind, wrong_kind, correct_kind
+):
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    node = next(node for node in policy.workflow_nodes if node.id == stage_kind)
+    definition = next(task for task in node.tasks if task.id == correct_kind)
+    plan = ready_request.plan.model_copy(
+        update={
+            "stages": (
+                ready_request.plan.stages[0].model_copy(update={"kind": stage_kind}),
+            ),
+            "tasks": (
+                ready_request.plan.tasks[0].model_copy(update={"kind": wrong_kind}),
+            ),
+        }
+    )
+    with pytest.raises(ValueError) as error:
+        validate_workflow_catalog(policy, plan)
+    message = str(error.value)
+    assert f"Received {wrong_kind!r}" in message
+    assert f"{correct_kind}: {definition.description}" in message
+    assert "resubmit the plan" in message
+    corrected = plan.model_copy(
+        update={
+            "tasks": (plan.tasks[0].model_copy(update={"kind": correct_kind}),),
+        }
+    )
+    validate_workflow_catalog(policy, corrected)

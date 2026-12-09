@@ -110,9 +110,18 @@ def validate_workflow_catalog(
         node = nodes[stage.kind or ""]
         allowed = tuple(item.id for item in node.tasks)
         if task.kind not in allowed:
+            capabilities = "; ".join(
+                f"{item.id}: {item.description}"
+                for item in node.tasks
+                if item.description
+            )
             raise ValueError(
                 f"plan.tasks[{index}].kind for stage {task.stage_id!r}: "
-                f"allowed task kinds: {', '.join(allowed) or '(none)'}"
+                f"allowed task kinds: {', '.join(allowed) or '(none)'}. "
+                f"Received {task.kind!r}. "
+                + (f"Task capabilities: {capabilities}. " if capabilities else "")
+                + "Use the catalog task id for task.kind, separately from "
+                "stage.kind; correct the task kind and resubmit the plan."
             )
 
 

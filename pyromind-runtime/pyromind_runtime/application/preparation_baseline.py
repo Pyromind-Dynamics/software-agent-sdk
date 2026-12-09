@@ -436,11 +436,17 @@ def validated_init_graphs(snapshot: ConversationSnapshot) -> dict[str, JsonObjec
 
 
 def matches_validated_init(
-    accepted: JsonObject, validated: dict[str, JsonObject], name: str
+    accepted: JsonObject, validated: dict[str, JsonObject]
 ) -> bool:
     key = accepted.get("id")
     original = validated.get(key) if isinstance(key, str) else None
-    if not original or accepted.get("name") != name or original.get("name") != name:
+    name = original.get("name") if original else None
+    if (
+        not original
+        or not isinstance(name, str)
+        or not name.strip()
+        or accepted.get("name") != name
+    ):
         return False
     before, after = portable_sdk_workflow(original), portable_sdk_workflow(accepted)
     for expected, actual in zip(
@@ -497,7 +503,8 @@ def _read_workspace_init_receipt(
         task_id = str(receipt["task_id"])
         if (
             not re.fullmatch(r"[0-9]+", task_id)
-            or receipt.get("name") != f"agent-evaluation-{run_id[:8]}"
+            or not isinstance(receipt.get("name"), str)
+            or not receipt["name"].strip()
             or to_storage_api_path(receipt["output_dir"]) != output
         ):
             return None
@@ -547,7 +554,7 @@ def _submitted_workspace_init(snapshot: ConversationSnapshot | None) -> dict | N
                     isinstance(receipt, dict)
                     and receipt.get("task_id")
                     and isinstance(name := receipt.get("name"), str)
-                    and name.startswith("agent-evaluation-")
+                    and name.strip()
                 ):
                     return receipt
     return None

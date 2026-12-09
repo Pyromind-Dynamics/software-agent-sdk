@@ -95,7 +95,7 @@ print(staged.replay_declaration_path)
 `mode/task_prompt/generation/model_source` 等只放在 `evaluation_config.json`。
 复用现有 `model_validate` 错误中的字段位置修正对应对象或文件，不混到另一层。
 
-用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，提交沿用已校验图的名称，不在提交时覆盖；`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
 记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
 先为实际校验图附加绑定再提交，不重新 staging。
 
@@ -108,7 +108,7 @@ from pyromind_common.platform.workflows import submit_workflow
 workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
 workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+    task = submit_workflow(client, workflow, out_id=out_id)
 print(task.task_id, task.status)
 ```
 
@@ -135,6 +135,7 @@ print(task.task_id, task.status)
 
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
+Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`；Train 使用 `train_run`，Eval 结果汇总使用 `analysis`。任务类型校验失败时按目录能力说明修正后重提，类型名不匹配不代表能力缺失。
 训练后的 checkpoint 评测和汇总共用一个 `kind: "eval"` 阶段。每个候选评测任务和汇总任务都引用同一个 `stage_id`，用 `tasks[].inputs` 表达汇总对候选结果的依赖。各 checkpoint 的平台评测运行由 Runtime 独立跟踪。
 训练前 Init 已在 Prepare 完成并留存。Eval 用于训练后候选评测。未实现节点不启用。
 每个 `model_eval` 对应一次推理提交。按模型和评测集的组合分别建任务，用
