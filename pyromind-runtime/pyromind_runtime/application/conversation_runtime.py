@@ -299,6 +299,7 @@ from pyromind_runtime.domain.snapshot import (
     TimelineNotice,
     TimelineOperation,
     WorkflowState,
+    latest_conversation_message_at,
 )
 from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisJob,
@@ -8795,11 +8796,16 @@ class ConversationRuntime:
                 }
             )
             result = "ok"
-            return (
-                visible_chat_snapshot(snapshot)
-                if conversation_id.startswith(CHAT_PREFIX)
-                else snapshot
-            )
+            is_chat = conversation_id.startswith(CHAT_PREFIX)
+            if is_chat:
+                snapshot = visible_chat_snapshot(snapshot)
+            if is_chat or context.profile_id == MANAGER_PROFILE:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "last_message_at": latest_conversation_message_at(snapshot),
+                    }
+                )
+            return snapshot
         finally:
             self._log_timing(
                 "snapshot_ms", started, profile_id=context.profile_id, result=result
@@ -11291,21 +11297,40 @@ class ConversationRuntime:
             for snapshot in snapshots:
                 summary = ConversationSummary.from_snapshot(snapshot)
                 if context.profile_id == MANAGER_PROFILE:
-                    chat_updated_at = await self.echomind_chat.saved_updated_at(
+                    (
+                        chat_updated_at,
+                        chat_message_at,
+                    ) = await self.echomind_chat.saved_activity(
                         snapshot.conversation_id, context.user_id
                     )
-                    if chat_updated_at is not None and (
-                        summary.updated_at is None
-                        or chat_updated_at > summary.updated_at
-                    ):
-                        summary = summary.model_copy(
-                            update={"updated_at": chat_updated_at}
-                        )
+                    summary = summary.model_copy(
+                        update={
+                            "updated_at": max(
+                                (
+                                    value
+                                    for value in (summary.updated_at, chat_updated_at)
+                                    if value is not None
+                                ),
+                                default=None,
+                            ),
+                            "last_message_at": max(
+                                (
+                                    value
+                                    for value in (
+                                        latest_conversation_message_at(snapshot),
+                                        chat_message_at,
+                                    )
+                                    if value is not None
+                                ),
+                                default=None,
+                            ),
+                        }
+                    )
                 summaries.append(summary)
             if context.profile_id == MANAGER_PROFILE:
                 unknown = datetime.min.replace(tzinfo=UTC)
                 summaries.sort(
-                    key=lambda item: item.updated_at or item.created_at or unknown,
+                    key=lambda item: item.last_message_at or item.created_at or unknown,
                     reverse=True,
                 )
             result = "ok"
