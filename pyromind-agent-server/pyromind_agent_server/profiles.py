@@ -122,7 +122,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=73,
+    configuration_version=74,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",

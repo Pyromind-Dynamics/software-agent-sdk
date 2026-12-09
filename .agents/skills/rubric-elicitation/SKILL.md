@@ -1,11 +1,11 @@
 ---
 name: rubric-elicitation
-description: RL 训练的奖励标准入口，包含代码、LLM 和混合评分。核对已有奖励契约，或用真实预测定义、校准 rubric 并冻结 Reward 包。
+description: 首轮或后续轮次进入 RL 时的奖励标准入口，包含代码、LLM 和混合评分。核对已有奖励契约，或用当前选定模型的真实预测定义、校准 rubric 并冻结 Reward 包。
 ---
 
 # Rubric 沟通
 
-RL 训练准备时先读取本 Skill，确定奖励标准和评分实现。GT 提供参考答案；rubric 定义如何匹配、判定、加权和聚合。确认 GT 可靠，仍不等于已确认奖励标准。
+每轮进入 RL 时读取本 Skill，确定奖励标准和评分实现。SFT 后转 RL 使用选定 SFT checkpoint 的预测作为本轮校准依据。GT 提供参考答案；rubric 定义如何匹配、判定、加权和聚合。确认 GT 可靠，仍不等于已确认奖励标准。
 
 完整监督轨迹通常适合 SFT，尊重用户明确指定的范式。`rule_rl` 用于复用用户已明确指定或此前已确认的完整确定性奖励实现，连同阈值、权重和边界处理；核验其适用于本次任务后沿用。只有 GT，或仍需 Agent 设计奖励标准时，按下文用真实预测定义、校准并冻结 Reward，以 `rubric_rl` 提交。
 
@@ -14,7 +14,7 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 ## 定义和校准
 
 - 确认任务描述、输入输出、好坏示例、不可接受的错误、关键术语、基座和目标数据集。
-- 按用户预算选取典型、边界及失败 case，标明校准和独立测试用途。训练任务从本次 Prepare 基线导入真实预测，记录 run_id、task_id、predictions_sha256 及样本 ID。生成端只用任务描述和选定图片，case 说明只给评分端。
+- 按用户预算选取典型、边界及失败 case，标明校准和独立测试用途。使用本轮选定模型的真实预测，记录模型与 checkpoint、run_id、task_id、predictions_sha256 及样本 ID。首轮来自 Prepare Init，后续轮次优先复用该模型的校准或验证预测；仅有独立测试预测时，另取校准样本补推理。生成端只用任务描述和选定图片，case 说明只给评分端。
 - 用 checklist 把质量标准写成可独立判断的条目，确认默认等权、例外权重、硬约束和总分规则。规则能准确判断的条目用 code，需要语义判断的条目用 LLM。只调用有宿主授权的模型，记录固定模型版本和判分 schema。LLM 判分时，给每项列出有明确边界的等级，让模型选一个；由评分代码把等级映射到分数。
 - 实际运行候选 reward.py，记录每项机器选择、理由、聚合总分。预测能对应原样本且可评分时，直接提交逐例复核。保留空答、截断、重复和格式错误的原始输出，按规则判分；仅在缺少推理证据或用户要求比较生成配置时重新推理。业务口径使用互斥选项澄清。独立测试集保留到最终评测。
 
@@ -44,6 +44,10 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 - LLM 或混合判分需要 `calibration.json`，保存经确认的判分示例，特别是用户纠正过的边界例和理由。模型与密钥通过环境配置，按固定 schema 验证响应，失败应明确报错。
 
 候选随逐例复核卡一起提交。有纠正或待补证据时，读取本轮反馈并修订。全部认可后，用户可在卡片末尾查看规则、权重并确认冻结。
+
+已有适用的冻结 Reward 可直接复用；规则、权重或聚合需要改变时，保留旧版本并复核新版本。
+从 SFT 转入 RL 时，奖励就绪后接续同一 Project 的下一轮 Dataset → Train → Eval 规划，
+训练起点绑定本轮选定 checkpoint，起点与 RL 候选使用同版 Reward 和同一评测集比较。
 用户批准后即可提交计划，Train 和 Eval 共用这个冻结版本。若需要对照冻结前后的评分，`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
 
 ```python
@@ -76,4 +80,4 @@ print(task.task_id, task.status)
 ```
 
 将 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json，产物目录为 `staging.storage`。等待回调后核对版本和逐项分差，将对训练的影响记录到路线依据。规则实现有误时修订候选，用原预测验证。
-用 `set_preparation_plan` 提交 `training_method="rubric_rl"` 和路线依据；Runtime 会绑定本会话已批准的 Reward 包。
+首次准备用 `set_preparation_plan` 提交 `training_method="rubric_rl"` 和路线依据；Runtime 会绑定本会话已批准的 Reward 包。后续轮次在计划中保留来源模型、预测证据和对应奖励版本。

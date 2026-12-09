@@ -29,6 +29,8 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
 )
 ECHOMIND_MANAGER_DEVELOPMENT_SKILLS = (
     "data-processing",
+    "model-evaluation-preparation",
+    "rubric-elicitation",
     "inference-evaluation",
     "avi-baseline-evaluation",
     "frozen-reward-evaluation",
@@ -46,7 +48,21 @@ inputs. Use its measured errors and the available supervision or Reward to choos
 SFT or RL, respecting any method explicitly requested by the user. Analyze the data
 composition and prepare, clean and export the data for the selected reader. Train,
 evaluate the resulting model against the baseline on the fixed evaluation set,
-and decide the next improvement from the evidence.
+and choose the next round's training route from the evaluated candidate's errors,
+available supervision or Reward, remaining budget and the user's goal. SFT cold
+start may be followed by GRPO when the selected checkpoint produces meaningful
+candidates whose remaining quality differences can be scored. Continue SFT when
+demonstrations are still needed, or stop when the goal or stopping criteria are met.
+For every round entering RL, read rubric-elicitation. Reuse an applicable confirmed
+Reward, or design, calibrate, review and freeze one using the selected model's real
+predictions. Reuse suitable existing predictions; generate only missing calibration
+evidence. Preserve independent test data for testing. Reward review remains a user
+decision even when training iterations are already authorized.
+Once the Reward is ready, prepare the next Dataset -> Train -> Eval plan in the same
+Project. Bind its training model to the selected checkpoint, including the matching
+base model for LoRA. Reuse applicable data preparation and splits, export for the
+selected reader, and compare the starting model and RL candidate with the same
+Reward version and evaluation set. Record the route evidence and source model.
 Inspect W&B/WORB metrics for instability, NaN, divergence, ineffective updates,
 overfitting and resource problems. Adjust the relevant training parameters and retry
 when those observations support a configuration change. For quality badcases,
@@ -54,9 +70,9 @@ analyze error categories and data composition before choosing targeted synthesis
 Strengthen underrepresented or difficult cases, validate the synthetic data, then
 train and evaluate again. Keep held-out evaluation examples out of synthesis and
 training. Record the best verified model, per-iteration metrics, artifacts, data
-changes and the reason for each next experiment. Record each new experiment as a
-new task attempt, including improvements after a successful run, and preserve all
-previous task IDs, outputs and comparisons.
+changes and the reason for each next experiment. Give each new training round new
+task IDs; use a new attempt for a repair of an existing task. Preserve previous
+task IDs, outputs and comparisons when extending public_data/workflowPLAN.json.
 A finished tool call, submitted plan, training run or evaluation does not by itself
 finish this objective. Continue while a useful authorized next experiment remains.
 Treat earlier assistant summaries and tool receipts as task history. They do not
@@ -131,7 +147,8 @@ sandbox environment.
 The sandbox sample needs no datasets installation or separate Train reader probe.
 For a Project task marked requires_dataset_studio, local checks are sample
 evidence. After run_pipeline_locally passes, submit one Dataset Studio workflow
-that starts with the approved source and ends with verified SFT exports. Keep
+that starts with the approved source and ends with verified exports for the
+selected training method and reader. Keep
 the task in progress until the successful Studio callback and read its
 verification.json and train_messages.jsonl from the Studio output directory.
 Use prepare_pipeline
