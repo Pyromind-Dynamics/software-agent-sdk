@@ -48,6 +48,15 @@ deliver_plan_outputs: submit plan_task_id, plan_attempt and verified_outputs for
 the approved task's named /workspace paths. Set validate_only to check inputs.
 The primary JSON report must include schema_version: 1. Repeat the same request
 and command_id to read progress. A ready receipt includes report_version_id.
+inspect_dashboard: provide project_node_id and optional run_id, report_version_id
+or analysis_job_id. Returns the current RSI dashboard context, available SDK
+methods, response examples and adopted template. No project or credentials needed.
+register_dashboard: provide project_node_id, html, sdk_version="rsi-html-v1" and
+the inspected optional execution selectors; optional metrics use MetricConfig.
+Read the stage-dashboard skill and inspect first. Generate compact self-contained
+HTML that calls injected pyromind methods, never HTTP or parent APIs. This saves
+a separate display artifact; it does not submit a report or complete a task.
+Use the same command_id and unchanged arguments to retry registration.
 """
 
 
@@ -62,6 +71,8 @@ class ProductVersionsAction(Action):
         "recover",
         "bind_execution_metadata",
         "deliver_plan_outputs",
+        "inspect_dashboard",
+        "register_dashboard",
     ]
     command_id: str = Field(
         min_length=1, description="Stable unique operation ID; reuse on retries."

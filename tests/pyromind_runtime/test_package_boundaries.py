@@ -636,6 +636,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "training-resource-config",
         "workflow-execution",
         "training-analysis",
+        "stage-dashboard",
     }
     with pytest.raises(ValidationError):
         CreateConversationRequest.model_validate(

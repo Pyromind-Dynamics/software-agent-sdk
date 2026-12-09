@@ -8,19 +8,34 @@ import pytest
 from fastapi import HTTPException, Request
 
 from pyromind_agent_server.api import echomind_observations as api
-from pyromind_agent_server.echomind_graph_runs import GraphRunStore, TaskRun
-from pyromind_agent_server.echomind_projects import ProjectNode
+from pyromind_agent_server.echomind_dashboard_context import (
+    graph_dashboard_context,
+    graph_dashboard_report,
+)
+from pyromind_agent_server.echomind_graph_runs import (
+    ArtifactRef,
+    GraphRunStore,
+    TaskRun,
+)
+from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
+from pyromind_agent_server.echomind_projects import (
+    ProjectNode,
+    ProjectNodeInput,
+    ProjectNodeInputBinding,
+)
 from pyromind_agent_server.echomind_publication import (
     PromotionPolicy,
     PublicationStore,
     PublishedGraph,
     RuntimeRequirements,
 )
+from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.train_observer import ObservationCursor, TrainObserver
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.dashboards import DashboardQuery
 from pyromind_runtime.domain.observations import SourcePage
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
@@ -177,3 +192,158 @@ async def test_round_series_rejects_mismatched_evidence(train_round, mismatch):
         422 if mismatch == "release" else 403 if mismatch == "owner" else 404
     )
     source.read.assert_not_awaited()
+
+
+def test_dashboard_context_resolves_the_selected_published_attempt(train_round):
+    root, run, stage, _, _ = train_round
+    task = stage.task_runs[0]
+    query = DashboardQuery(
+        project_node_id=stage.node_id,
+        graph_run_id=run.run_id,
+        stage_run_id=stage.run_id,
+        run_id=task.task_run_id,
+    )
+    scope = graph_dashboard_context(root, "conversation", run.project_id, "test", query)
+    assert scope.phase == "flywheel" and scope.release_id == run.release_id
+    assert scope.stage_run_id == stage.run_id and scope.task_id == "872"
+    assert scope.run_id == task.task_run_id and "getMetrics" in scope.capabilities
+    assert scope.candidate_id is None and "getAsset" not in scope.capabilities
+    for invalid in (
+        query.model_copy(update={"stage_run_id": str(uuid4())}),
+        query.model_copy(update={"run_id": str(uuid4())}),
+        query.model_copy(update={"project_node_id": "foreign"}),
+    ):
+        with pytest.raises(FileNotFoundError):
+            graph_dashboard_context(
+                root, "conversation", run.project_id, "test", invalid
+            )
+
+
+@pytest.fixture
+def checkpoint_round(train_round):
+    root, run, template, _, _ = train_round
+    release = PublishedGraph.build(
+        project_id=run.project_id,
+        release_id=str(uuid4()),
+        source_graph_id=str(uuid4()),
+        source_graph_digest="sha256:" + "a" * 64,
+        runtime_requirements=RuntimeRequirements(),
+        promotion_policy=PromotionPolicy(metric="accuracy"),
+        nodes=[
+            ProjectNode(
+                id="eval",
+                title="Eval",
+                type="evaluator",
+                executor="evaluator_runtime",
+                inputs={
+                    "candidate_model": ProjectNodeInput(
+                        artifact_type="model.checkpoint",
+                        schema_ref="workspace-path",
+                        binding=ProjectNodeInputBinding(
+                            kind="literal", value="/workspace/model"
+                        ),
+                    )
+                },
+                config={
+                    "evaluator_runtime": {"provider": "pyromind.platform.evaluation"}
+                },
+            )
+        ],
+        edges=[],
+        published_by="owner",
+    )
+    PublicationStore(root).save(release)
+    run = run.model_copy(
+        update={
+            "release_id": release.release_id,
+            "release_digest": release.content_sha256,
+        }
+    )
+    GraphRunStore(root).save(run)
+    stages = ProjectRunStore(root)
+    attempts = []
+    for attempt, step, status in ((1, 5, "failed"), (2, 20, "succeeded")):
+        stage = template.model_copy(
+            update={
+                "run_id": str(uuid4()),
+                "node_id": "eval",
+                "node_type": "evaluator",
+                "executor": "evaluator_runtime",
+                "attempt": attempt,
+                "status": status,
+                "finished_at": datetime.now(UTC),
+                "error": "later checkpoint failed" if status == "failed" else None,
+                "task_runs": [],
+            }
+        )
+        artifact, _ = stages.write_artifact(
+            stage,
+            StageArtifactPayload(
+                kind="evaluation.report",
+                content={
+                    "checkpoint_reports": [
+                        {
+                            "step": step,
+                            "attempt": attempt,
+                            "status": "completed",
+                            "checkpoint_uri": f"/workspace/checkpoint-{step}",
+                            "model_uri": f"/workspace/merged-{step}",
+                            "report_uri": f"/workspace/eval-{step}/report.html",
+                            "metrics_uri": f"/workspace/eval-{step}/metrics.json",
+                        }
+                    ]
+                },
+            ),
+        )
+        stage = stage.model_copy(
+            update={
+                "output_refs": [
+                    ArtifactRef(
+                        artifact_type="evaluation.report",
+                        uri=artifact.uri,
+                        metadata={"artifact_id": artifact.artifact_id},
+                    )
+                ]
+            }
+        )
+        stages.save(stage)
+        attempts.append(stage)
+    return root, run, attempts
+
+
+def test_dashboard_checkpoint_report_is_bound_to_selected_attempt(checkpoint_round):
+    root, run, (old, latest) = checkpoint_round
+    query = DashboardQuery(
+        project_node_id="eval", graph_run_id=run.run_id, stage_run_id=old.run_id
+    )
+    scope = graph_dashboard_context(root, "conversation", run.project_id, "test", query)
+    assert (
+        scope.candidate_id and scope.report_ready and scope.execution_status == "failed"
+    )
+    store = GraphModelReportStore(root)
+    old_candidate = store.candidates_for_run(run, [old])[0]
+    store.save_report(old_candidate.model_copy(update={"report_status": "ready"}))
+    scope = graph_dashboard_context(root, "conversation", run.project_id, "test", query)
+    assert (
+        "getSamples" not in scope.capabilities and "getAsset" not in scope.capabilities
+    )
+    report = graph_dashboard_report(root, scope, RequestContext(user_id="owner"))
+    assert report.kind == "evaluation" and report.data["checkpoint_step"] == 5
+    assert report.data["report_artifact_id"] == old_candidate.report_artifact_id
+    assert report.data["report_uri"] != old.output_refs[0].uri
+    newest = graph_dashboard_context(
+        root,
+        "conversation",
+        run.project_id,
+        "test",
+        query.model_copy(update={"stage_run_id": latest.run_id}),
+    )
+    assert newest.candidate_id != scope.candidate_id
+    for invalid in (
+        query.model_copy(update={"candidate_id": newest.candidate_id}),
+        query.model_copy(update={"candidate_id": str(uuid4())}),
+    ):
+        with pytest.raises(FileNotFoundError, match="not bound"):
+            graph_dashboard_context(
+                root, "conversation", run.project_id, "test", invalid
+            )

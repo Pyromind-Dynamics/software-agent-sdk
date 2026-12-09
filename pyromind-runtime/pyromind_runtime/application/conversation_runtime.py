@@ -38,6 +38,12 @@ from pyromind_runtime.application.checkpoint_ready import contains_saved_checkpo
 from pyromind_runtime.application.consolidation_repairs import (
     consolidation_repair_active,
 )
+from pyromind_runtime.application.dashboards import (
+    dashboard_catalog,
+    dashboard_report_documents,
+    research_dashboard_context,
+    validated_template,
+)
 from pyromind_runtime.application.echomind_chat import EchoMindChat
 from pyromind_runtime.application.echomind_notices import (
     REPORT_HANDOFF_PREFIX,
@@ -220,6 +226,15 @@ from pyromind_runtime.domain.content import (
     TextContent,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.dashboards import (
+    DashboardContext,
+    DashboardQuery,
+    DashboardRegistration,
+    DashboardRegistrationResult,
+    DashboardReport,
+    DashboardValidation,
+    DashboardView,
+)
 from pyromind_runtime.domain.echomind_chat import (
     CHAT_PREFIX,
     CHAT_PROFILE,
@@ -341,11 +356,13 @@ from pyromind_runtime.domain.workflow_execution import (
     WorkflowExecutionRequest,
     workflow_contains_training_node,
 )
+from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
 from pyromind_runtime.infrastructure.file_product_store import (
     FileProductStore,
     ProductStoreError,
 )
 from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
+from pyromind_runtime.ports.dashboards import DashboardStore
 from pyromind_runtime.ports.development_lineage import DevelopmentLineage
 from pyromind_runtime.ports.experiment_index import ExperimentIndex
 from pyromind_runtime.ports.experiment_plans import (
@@ -517,6 +534,7 @@ class ConversationRuntime:
         versions: Versions | None = None,
         experiment_index: ExperimentIndex | None = None,
         train_observer: TrainObserver | None = None,
+        dashboard_store: DashboardStore | None = None,
         evaluation_storage_factory: Callable[[RequestContext], EvaluationStorage]
         | None = None,
         observation_storage_factory: Callable[[RequestContext], EvaluationStorage]
@@ -570,6 +588,9 @@ class ConversationRuntime:
             observation_storage_factory or evaluation_storage_factory
         )
         self._train_observer = train_observer
+        self._dashboard_store: DashboardStore = dashboard_store or FileDashboardStore(
+            self.conversation_root
+        )
         self._projector = ProductEventProjector()
         self._user_input = UserInputCoordinator(publish=self._publish)
         self._input_response_tasks: set[asyncio.Task[CommandReceipt]] = set()
@@ -5933,6 +5954,38 @@ class ConversationRuntime:
     ) -> dict[str, Any]:
         store = self._store(conversation_id)
         store.authorize(context.user_id, context.profile_id)
+        if request.action in {"inspect_dashboard", "register_dashboard"}:
+            snapshot = await self.get_snapshot(conversation_id, context)
+            if snapshot.project is None:
+                raise ValueError("Create a Project before generating its dashboard")
+            if request.action == "inspect_dashboard":
+                view = await self.get_project_dashboard(
+                    conversation_id,
+                    snapshot.project.project_id,
+                    DashboardQuery.model_validate(request.arguments),
+                    context,
+                )
+                result = view.model_dump(mode="json")
+                if view.context.report_ready:
+                    try:
+                        report = await self.get_project_dashboard_report(
+                            conversation_id,
+                            snapshot.project.project_id,
+                            DashboardQuery.model_validate(request.arguments),
+                            context,
+                        )
+                    except (FileNotFoundError, ValueError, OSError):
+                        pass
+                    else:
+                        result["report_sample"] = report.model_dump(mode="json")
+                return result
+            registered = await self.register_project_dashboard(
+                conversation_id,
+                snapshot.project.project_id,
+                DashboardRegistration.model_validate(request.arguments),
+                context,
+            )
+            return registered.model_dump(mode="json", exclude={"template": {"html"}})
         if self.versions is None:
             raise ValueError("version management is unavailable")
         if request.action == "deliver_plan_outputs":
@@ -6666,6 +6719,241 @@ class ConversationRuntime:
             else None,
             read_dataset_file=read_dataset_file,
         )
+
+    async def get_project_dashboard(
+        self,
+        conversation_id: str,
+        project_id: str,
+        query: DashboardQuery,
+        context: RequestContext,
+        *,
+        bound_scope: DashboardContext | None = None,
+    ) -> DashboardView:
+        snapshot = await self.get_snapshot(conversation_id, context)
+        if snapshot.project is None or snapshot.project.project_id != project_id:
+            raise FileNotFoundError("Project is not bound to this conversation")
+        if bound_scope is None:
+            scope, current = research_dashboard_context(
+                snapshot, project_observations(snapshot, project_id), query
+            )
+            if scope.stage_type in {"eval", "init"} and scope.task_id:
+                pipelines = [
+                    run
+                    for run in self._store(conversation_id)
+                    .load_pipeline_runs()
+                    .values()
+                    if run.task_id == scope.task_id
+                    and run.conversation_id == conversation_id
+                    and run.submission_status == "submitted"
+                ]
+                if len(pipelines) == 1:
+                    scope = scope.model_copy(
+                        update={
+                            "evaluation_run_id": str(pipelines[0].run_id),
+                            "capabilities": (
+                                *scope.capabilities,
+                                "getSamples",
+                                "getAsset",
+                            ),
+                        }
+                    )
+        else:
+            if (
+                bound_scope.project_id != project_id
+                or bound_scope.conversation_id != conversation_id
+                or bound_scope.project_node_id != query.project_node_id
+            ):
+                raise PermissionError("Dashboard execution scope mismatch")
+            scope, current = bound_scope, False
+        template = await asyncio.to_thread(
+            self._dashboard_store.select, conversation_id, scope, inherit=current
+        )
+        if template and template.metrics:
+            scope = scope.model_copy(update={"metrics": template.metrics})
+        return DashboardView(
+            context=scope,
+            template=template,
+            catalog=dashboard_catalog(scope),
+            unavailable_reason=None
+            if template
+            else "No dashboard template is registered",
+        )
+
+    async def get_project_dashboard_state(
+        self,
+        conversation_id: str,
+        project_id: str,
+        query: DashboardQuery,
+        context: RequestContext,
+        *,
+        bound_scope: DashboardContext | None = None,
+    ) -> DashboardContext:
+        view = await self.get_project_dashboard(
+            conversation_id, project_id, query, context, bound_scope=bound_scope
+        )
+        return view.context
+
+    async def register_project_dashboard(
+        self,
+        conversation_id: str,
+        project_id: str,
+        request: DashboardRegistration,
+        context: RequestContext,
+        *,
+        bound_scope: DashboardContext | None = None,
+    ) -> DashboardRegistrationResult:
+        snapshot = await self.get_snapshot(conversation_id, context)
+        if snapshot.capabilities.read_only:
+            raise PermissionError("This conversation is read-only")
+        if request.graph_run_id or request.stage_run_id or bound_scope is not None:
+            raise ValueError("Published dashboard bindings are read-only")
+        query = DashboardQuery.model_validate(
+            request.model_dump(exclude={"html", "sdk_version", "metrics"})
+        )
+        view = await self.get_project_dashboard(
+            conversation_id, project_id, query, context, bound_scope=bound_scope
+        )
+        if view.context.phase == "research":
+            _, current = research_dashboard_context(
+                snapshot, project_observations(snapshot, project_id), query
+            )
+            if not current:
+                raise ValueError("Historical dashboard bindings are read-only")
+        template = validated_template(view.context, request)
+        metric_status: Literal["not_requested", "declared", "observed"] = (
+            "declared" if request.metrics else "not_requested"
+        )
+        if request.metrics and view.context.stage_type != "train":
+            raise ValueError("Metric descriptors only apply to Train")
+        if request.metrics and view.context.run_id and self._train_observer:
+            scope = view.context
+            if scope.task_id and scope.run_id:
+                page = await self.get_bound_training_series(
+                    conversation_id=conversation_id,
+                    project_id=project_id,
+                    config_version=scope.config_version,
+                    binding=RunBinding(
+                        project_node_id=scope.project_node_id,
+                        run_id=scope.run_id,
+                        task_id=scope.task_id,
+                        business_status=scope.execution_status,
+                    ),
+                    panel=PanelConfig(
+                        project_node_id=scope.project_node_id, metrics=request.metrics
+                    ),
+                    keys=(),
+                    cursor=None,
+                    limit=1000,
+                    context=context,
+                )
+                observed = {point.key for point in page.points}
+                if {metric.key for metric in request.metrics} <= observed:
+                    metric_status = "observed"
+        stored = await asyncio.to_thread(
+            self._dashboard_store.register, conversation_id, view.context, template
+        )
+        return DashboardRegistrationResult(
+            template=stored, validation=DashboardValidation(metric_status=metric_status)
+        )
+
+    async def get_project_dashboard_series(
+        self,
+        conversation_id: str,
+        project_id: str,
+        query: DashboardQuery,
+        context: RequestContext,
+        *,
+        keys: tuple[str, ...] = (),
+        cursor: str | None = None,
+        limit: int = 1000,
+        bound_scope: DashboardContext | None = None,
+    ) -> SeriesPage:
+        view = await self.get_project_dashboard(
+            conversation_id, project_id, query, context, bound_scope=bound_scope
+        )
+        scope = view.context
+        if (
+            "getMetrics" not in scope.capabilities
+            or not scope.run_id
+            or not scope.task_id
+        ):
+            raise ValueError("Training metrics are not bound to this dashboard")
+        page = await self.get_bound_training_series(
+            conversation_id=conversation_id,
+            project_id=project_id,
+            config_version=scope.config_version,
+            binding=RunBinding(
+                project_node_id=scope.project_node_id,
+                run_id=scope.run_id,
+                task_id=scope.task_id,
+                business_status=scope.execution_status,
+            ),
+            panel=PanelConfig(
+                project_node_id=scope.project_node_id, metrics=scope.metrics
+            ),
+            keys=keys,
+            cursor=cursor,
+            limit=limit,
+            context=context,
+        )
+        return page.model_copy(update={"graph_run_id": scope.graph_run_id})
+
+    async def get_project_dashboard_report(
+        self,
+        conversation_id: str,
+        project_id: str,
+        query: DashboardQuery,
+        context: RequestContext,
+        *,
+        bound_scope: DashboardContext | None = None,
+        bound_report: DashboardReport | None = None,
+    ) -> DashboardReport:
+        view = await self.get_project_dashboard(
+            conversation_id, project_id, query, context, bound_scope=bound_scope
+        )
+        scope = view.context
+        if scope.phase == "flywheel":
+            if bound_report is None:
+                raise FileNotFoundError("This attempt has no registered report data")
+            return bound_report
+        report_id = scope.report_version_id
+        if report_id is None and scope.run_id:
+            snapshot = await self.get_snapshot(conversation_id, context)
+            selected = next(
+                (
+                    r
+                    for r in snapshot.experiment_executions or ()
+                    if r.run_id == scope.run_id
+                    and r.project_id == project_id
+                    and r.stage_id == scope.project_node_id
+                ),
+                None,
+            )
+            if selected and selected.registered_report_ids:
+                report_id = selected.registered_report_ids[-1]
+            elif selected:
+                raise FileNotFoundError("This attempt has no registered report")
+        details = await self.get_project_observation_report(
+            conversation_id,
+            project_id,
+            scope.project_node_id,
+            scope.analysis_job_id,
+            context,
+            report_version_id=report_id,
+        )
+        data = details.model_dump(mode="json")
+        if self.versions and details.report_version_ids:
+            documents, unavailable = await asyncio.to_thread(
+                dashboard_report_documents,
+                self.versions,
+                conversation_id,
+                details.report_version_ids,
+                context,
+            )
+            data["documents"] = documents
+            if unavailable:
+                data["documents_unavailable"] = unavailable
+        return DashboardReport(kind="observation", data=data)
 
     async def get_project_training_series(
         self,

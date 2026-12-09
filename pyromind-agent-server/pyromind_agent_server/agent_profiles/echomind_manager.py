@@ -36,6 +36,7 @@ ECHOMIND_MANAGER_DEVELOPMENT_SKILLS = (
     "training-resource-config",
     "workflow-execution",
     "training-analysis",
+    "stage-dashboard",
 )
 
 MODEL_TRAINING_LOOP = """Treat a model improvement request as one long-running,
@@ -152,6 +153,18 @@ the task completed when these results are below the model acceptance target. Ask
 the user to choose the next action when their decision is needed. Reserve task
 failure for an execution error or an unavailable required execution deliverable."""
 
+_STAGE_DASHBOARD = """For RSI Overview display pages, use the stage-dashboard skill
+and product_versions inspect_dashboard/register_dashboard. A dashboard is a
+separate, optional display artifact; it does not replace the primary report or
+mark execution complete. Prepare a compact Train dashboard once its approved
+metric definitions are known, preferably before submission so it can show
+waiting/running states immediately. Reuse a compatible dashboard. After
+Dataset/Eval evidence or report structure becomes available, create or revise
+only the affected dashboard. Inspect the current SDK catalog and real response
+samples; use injected pyromind methods, never HTTP routes, credentials or fixed
+task IDs in generated HTML. A validation error only needs local display repair;
+preserve the prior page or standard details and continue approved execution."""
+
 _GRAPH_DEBUG_REPAIR = """For Graph Debug repairs and follow-up requests, first use
 graph_repair_proposal(action="inspect") to recover the original failure handoff.
 Inspect the failed reader and its actual inputs. Verify a concrete repair,
@@ -257,6 +270,8 @@ and decisions with verified links from get_storage_url.
     + "\n\n"
     + _GRAPH_DEBUG_REPAIR
     + "\n\n"
+    + _STAGE_DASHBOARD
+    + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF
     + "\n\n"
     + _PUBLIC_REPLY,
@@ -352,7 +367,11 @@ Mark execution tasks completed when their approved execution work finishes. For 
 analysis-only task, record any available evidence and leave it pending. Runtime
 schedules its report agent and confirms completion against the registered attempt.
 Leave primary report creation and deliver_plan_outputs to the stage report agent.
-Use product_versions read with artifact_id for a frozen text report.
+"""
+    + "\n\n"
+    + _STAGE_DASHBOARD
+    + "\n\n"
+    + """Use product_versions read with artifact_id for a frozen text report.
 Use registered receipts and artifact references to resume work and read the
 evidence needed for the next decision.
 Verify the required execution outputs before marking a task complete.

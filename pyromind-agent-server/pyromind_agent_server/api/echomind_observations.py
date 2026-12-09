@@ -8,6 +8,10 @@ from pydantic import BaseModel, Field
 from pyromind_agent_server.api.echomind_projects import _load_project
 from pyromind_agent_server.api.router import get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
+from pyromind_agent_server.echomind_dashboard_context import (
+    graph_dashboard_context,
+    graph_dashboard_report,
+)
 from pyromind_agent_server.echomind_dataset_observations import flywheel_dataset_details
 from pyromind_agent_server.echomind_runtime_access import build_runtime_credential_store
 from pyromind_agent_server.echomind_tracer_observations import (
@@ -18,6 +22,14 @@ from pyromind_agent_server.echomind_training_observations import graph_training_
 from pyromind_agent_server.evaluation_storage import build_evaluation_storage
 from pyromind_common.tools.utils.platform_env import platform_eval_run_url
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
+from pyromind_runtime.domain.dashboards import (
+    DashboardContext,
+    DashboardQuery,
+    DashboardRegistration,
+    DashboardRegistrationResult,
+    DashboardReport,
+    DashboardView,
+)
 from pyromind_runtime.domain.observations import (
     ObservationOverview,
     ObservationReportDetails,
@@ -274,3 +286,137 @@ async def series(
         raise HTTPException(404, detail) from exc
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+async def _dashboard_scope(request: Request, project_id: str, query: DashboardQuery):
+    context, info, store = _load_project(request, project_id, require_cluster=True)
+    bound = None
+    if query.graph_run_id:
+        bound = await asyncio.to_thread(
+            graph_dashboard_context,
+            store.root,
+            info.project.conversation_id,
+            info.project.project_id,
+            info.project.cluster,
+            query,
+        )
+    return context, info, store, bound
+
+
+def _dashboard_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(403, "Dashboard authorization required")
+    if isinstance(exc, FileNotFoundError):
+        return HTTPException(404, str(exc))
+    return HTTPException(422, str(exc))
+
+
+@router.get("/dashboard")
+async def dashboard(
+    project_id: str,
+    request: Request,
+    query: Annotated[DashboardQuery, Depends()],
+) -> DashboardView:
+    try:
+        context, info, _, bound = await _dashboard_scope(request, project_id, query)
+        return await get_product_runtime(request).get_project_dashboard(
+            info.project.conversation_id,
+            info.project.project_id,
+            query,
+            context,
+            bound_scope=bound,
+        )
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        raise _dashboard_error(exc) from exc
+
+
+@router.get("/dashboard-state")
+async def dashboard_state(
+    project_id: str,
+    request: Request,
+    query: Annotated[DashboardQuery, Depends()],
+) -> dict[str, DashboardContext]:
+    try:
+        context, info, _, bound = await _dashboard_scope(request, project_id, query)
+        state = await get_product_runtime(request).get_project_dashboard_state(
+            info.project.conversation_id,
+            info.project.project_id,
+            query,
+            context,
+            bound_scope=bound,
+        )
+        return {"context": state}
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        raise _dashboard_error(exc) from exc
+
+
+@router.post("/dashboard-templates", status_code=201)
+async def register_dashboard(
+    project_id: str,
+    request: Request,
+    payload: DashboardRegistration,
+) -> DashboardRegistrationResult:
+    try:
+        query = DashboardQuery.model_validate(
+            payload.model_dump(exclude={"html", "sdk_version", "metrics"})
+        )
+        context, info, _, bound = await _dashboard_scope(request, project_id, query)
+        return await get_product_runtime(request).register_project_dashboard(
+            info.project.conversation_id,
+            info.project.project_id,
+            payload,
+            context,
+            bound_scope=bound,
+        )
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        raise _dashboard_error(exc) from exc
+
+
+@router.get("/dashboard-series")
+async def dashboard_series(
+    project_id: str,
+    request: Request,
+    query: Annotated[DashboardQuery, Depends()],
+    keys: Annotated[list[str] | None, Query(max_length=20)] = None,
+    cursor: Annotated[str | None, Query(max_length=2048)] = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 1000,
+) -> SeriesPage:
+    try:
+        context, info, _, bound = await _dashboard_scope(request, project_id, query)
+        return await get_product_runtime(request).get_project_dashboard_series(
+            info.project.conversation_id,
+            info.project.project_id,
+            query,
+            context,
+            keys=tuple(keys or ()),
+            cursor=cursor,
+            limit=limit,
+            bound_scope=bound,
+        )
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        raise _dashboard_error(exc) from exc
+
+
+@router.get("/dashboard-report")
+async def dashboard_report(
+    project_id: str,
+    request: Request,
+    query: Annotated[DashboardQuery, Depends()],
+) -> DashboardReport:
+    try:
+        context, info, store, bound = await _dashboard_scope(request, project_id, query)
+        report = (
+            await asyncio.to_thread(graph_dashboard_report, store.root, bound, context)
+            if bound
+            else None
+        )
+        return await get_product_runtime(request).get_project_dashboard_report(
+            info.project.conversation_id,
+            info.project.project_id,
+            query,
+            context,
+            bound_scope=bound,
+            bound_report=report,
+        )
+    except (PermissionError, FileNotFoundError, ValueError, OSError) as exc:
+        raise _dashboard_error(exc) from exc

@@ -4,13 +4,16 @@ import asyncio
 import json
 import re
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from fastapi import Request
 
 from harness_adapter.pi_adapter import PiAdapter
+from pyromind_agent_server.api import router as product_router
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.paths import from_storage_api_path
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
@@ -753,8 +756,13 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
     runtime = ConversationRuntime(root, adapter, preparation_store=preparation)
     policy = SessionPolicy(
         configuration_version=ECHOMIND_PRODUCT_PROFILE.configuration_version,
-        product_instructions="Review the plan.",
-        development_product_instructions="Execute the approved plan directly.",
+        product_instructions=ECHOMIND_PRODUCT_PROFILE.instructions,
+        development_product_instructions=(
+            ECHOMIND_PRODUCT_PROFILE.development_product_instructions
+        ),
+        development_skill_allowlist=(
+            ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist
+        ),
         preparation_policy=PreparationPolicy(
             workflow_nodes=tuple(
                 node.model_copy(update={"roles": ()})
@@ -781,7 +789,7 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
             context,
         )
         previous_policy = SessionPolicy(
-            configuration_version=28,
+            configuration_version=72,
             preparation_policy=old_policy,
             tool_allowlist=("read", "set_preparation_plan"),
             development_tool_allowlist=("read", "subagent"),
@@ -791,7 +799,7 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
         assert await runtime.apply_session_configuration(
             scope, previous_policy, context
         )
-        assert runtime._store(scope).configuration_version() == 28
+        assert runtime._store(scope).configuration_version() == 72
         await runtime.preparation_call(
             scope,
             "set_preparation_plan",
@@ -824,11 +832,31 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
                 payload={"operation_id": "legacy-run", "name": "eval"},
             )
         )
-        assert await runtime.apply_session_configuration(scope, policy, context)
+        profile = replace(
+            ECHOMIND_PRODUCT_PROFILE,
+            profile_id=owner.profile_id,
+            preparation_policy=policy.preparation_policy,
+            create_project_on_open=False,
+            model_prompts=None,
+        )
+        monkeypatch.setattr(product_router, "get_product_runtime", lambda _: runtime)
+        monkeypatch.setattr(product_router, "request_context", lambda _: context)
+        monkeypatch.setattr(
+            product_router,
+            "get_conversation_service",
+            lambda _: SimpleNamespace(conversations_dir=root),
+        )
+        await product_router.configure_session(
+            Request({"type": "http"}), scope, profile
+        )
         assert adapter.session_policies[-1][1].product_instructions == (
             policy.development_product_instructions
         )
         assert store.configuration_version() == policy.configuration_version
+        assert "stage-dashboard" in store.access_policy()["skill_allowlist"]
+        assert "inspect_dashboard" in (
+            adapter.session_policies[-1][1].product_instructions or ""
+        )
         assert store.access_policy()["delegated_roles"] == ()
         snapshot = await runtime.get_snapshot(scope, context)
         assert snapshot.project is not None

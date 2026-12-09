@@ -231,6 +231,8 @@ class VersionToolRequest(ContractModel):
         "recover",
         "bind_execution_metadata",
         "deliver_plan_outputs",
+        "inspect_dashboard",
+        "register_dashboard",
     ]
     arguments: JsonObject = Field(default_factory=dict)
 

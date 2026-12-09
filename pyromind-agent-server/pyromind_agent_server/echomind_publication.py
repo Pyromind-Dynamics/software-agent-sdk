@@ -57,6 +57,7 @@ from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     normalize_workspace_path,
 )
+from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
 
 
 ExecutionProfile = Literal["echomind.flywheel/v1"]
@@ -845,6 +846,12 @@ class ProjectPublicationService:
                         "先完成当前执行方案的 Inference 和 Tracer 搭建及健康检查。"
                     )
             published = self._get_or_build_snapshot(draft, published_by=published_by)
+            FileDashboardStore(self.project_store.conversations_dir).freeze_release(
+                project.project.conversation_id,
+                project_id,
+                published.release_id,
+                tuple(node.id for node in published.nodes),
+            )
             self.publication_store.activate(published)
             self.project_store.save(
                 _with_lifecycle(
