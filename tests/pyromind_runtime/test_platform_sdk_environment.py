@@ -1110,7 +1110,8 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     tools = {spec["name"]: spec for spec in adapter._tool_specs(session)}
     assert "run_checkpoint_eval" not in tools
     assert set(tools["get_available_gpu"]["input_schema"]["properties"]) == {
-        "expected_cluster"
+        "expected_cluster",
+        "wait_for_available",
     }
     result = await adapter._runner_request(
         session,

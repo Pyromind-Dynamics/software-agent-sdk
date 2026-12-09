@@ -65,6 +65,7 @@ _EVAL_HOST_HELPERS = (*_EVAL_ANSWER_HELPERS, echomind_split_generation)
 class ClusterPreflightRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_cluster: str | None = None
+    wait_for_available: bool = True
 
 
 class CheckpointEvalInspection(BaseModel):
@@ -98,8 +99,12 @@ def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> 
     return detail
 
 
-def _available_gpu_products(client: PyroMindAPIClient) -> list[str | None]:
-    return [card.display_name for card in client.get_gpu_info(available_only=True)]
+def _available_gpu_products(client: PyroMindAPIClient) -> list[str]:
+    return [
+        card.display_name
+        for card in client.get_gpu_info(available_only=True)
+        if card.display_name
+    ]
 
 
 def check_evaluation_routes(client: PyroMindAPIClient) -> dict:

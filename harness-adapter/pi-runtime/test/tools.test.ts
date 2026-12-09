@@ -42,6 +42,74 @@ test("business tools carry trusted context separately from model arguments", asy
   });
 });
 
+test("GPU preflight keeps the same tool call open until capacity returns", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const responses = [
+    [],
+    { stage: "gpu", error: "PyroMindAPIError", http_status: null },
+    { stage: "gpu", http_status: 503 },
+    [],
+    ["NVIDIA-H20"],
+  ];
+  const request = t.mock.fn(async () => ({
+    content: [], details: { gpu: responses.shift() }, is_error: false,
+  }));
+  const update = t.mock.fn();
+  const tool = businessTool({ request } as unknown as JsonlRpcPeer, {
+    name: "get_available_gpu", description: "", inputSchema: {},
+  });
+  const args = { expected_cluster: "cn-east-1#pre2" };
+  const result = tool.execute("preflight", args, undefined, update);
+  for (let probes = 1; probes <= 4; probes++) {
+    await new Promise(setImmediate);
+    t.mock.timers.tick(4_999);
+    await new Promise(setImmediate);
+    assert.equal(request.mock.callCount(), probes);
+    t.mock.timers.tick(1);
+  }
+  assert.deepEqual((await result).details, {
+    gpu: ["NVIDIA-H20"], resultCategory: "success",
+  });
+  assert.equal(update.mock.callCount(), 1);
+  assert.deepEqual(request.mock.calls.map(call => call.arguments), Array(5).fill([
+    "tool.execute", { tool_call_id: "preflight", tool_name: "get_available_gpu", arguments: args },
+    undefined,
+  ]));
+});
+
+test("GPU preflight returns authorization failures encountered while polling", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const forbidden = { stage: "gpu", http_status: 403 };
+  const responses = [[], forbidden];
+  const request = t.mock.fn(async () => ({
+    content: [], details: { gpu: responses.shift() }, is_error: false,
+  }));
+  const tool = businessTool({ request } as unknown as JsonlRpcPeer, {
+    name: "get_available_gpu", description: "", inputSchema: {},
+  });
+  const result = tool.execute("preflight", {});
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5_000);
+  assert.deepEqual((await result).details, { gpu: forbidden, resultCategory: "success" });
+  assert.equal(request.mock.callCount(), 2);
+});
+
+test("GPU preflight supports snapshots and stops polling on cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const request = t.mock.fn(async () => ({ content: [], details: { gpu: [] }, is_error: false }));
+  const tool = businessTool({ request } as unknown as JsonlRpcPeer, {
+    name: "get_available_gpu", description: "", inputSchema: {},
+  });
+  assert.deepEqual((await tool.execute("snapshot", { wait_for_available: false })).details, {
+    gpu: [], resultCategory: "success",
+  });
+  const controller = new AbortController();
+  const update = t.mock.fn(() => controller.abort());
+  await assert.rejects(tool.execute("cancelled", {}, controller.signal, update), { name: "AbortError" });
+  t.mock.timers.tick(5_000);
+  assert.equal(request.mock.callCount(), 2);
+});
+
 test("encoded preparation plans still require a single object matching the tool schema", () => {
   const tool = businessTool({} as JsonlRpcPeer, {
     name: "set_preparation_plan", description: "",

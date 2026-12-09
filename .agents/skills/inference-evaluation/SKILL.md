@@ -70,7 +70,7 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 `dataset_config_path`、`evaluation_config_path`，参见
 [执行契约](references/command-node-pipeline.md)。
 
-EchoMind 需要核对当前集群的可用 GPU 时，调用 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。从后端返回的 `gpu` 列表选取 `gpu_product`，并复用本轮查询结果。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
+EchoMind 提交前调用 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。无可用 GPU 时工具会持续重查，资源恢复后从返回的 `gpu` 列表选择 `gpu_product` 并继续当前任务。仅查询即时状态时传 `wait_for_available=false`。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
 独立 SDK 客户端可用 `client.get_gpu_info(available_only=True)` 查询当前集群，返回项的 `display_name` 对应 `gpu_product`。
 
 GPU 按任务实际需求选择：结合模型规模与精度、上下文长度、媒体分辨率和并发估算显存，

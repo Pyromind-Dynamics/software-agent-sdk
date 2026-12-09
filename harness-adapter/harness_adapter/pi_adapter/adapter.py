@@ -1727,7 +1727,8 @@ class PiAdapter:
             request = ClusterPreflightRequest.model_validate(arguments)
         except ValidationError:
             raise ValueError(
-                "Cluster preflight accepts only an optional expected_cluster"
+                "Cluster preflight accepts optional expected_cluster "
+                "and wait_for_available"
             ) from None
         route = self._require_bound_cluster(session, request.expected_cluster)
         try:
@@ -2126,9 +2127,11 @@ class PiAdapter:
                     "name": "get_available_gpu",
                     "description": (
                         "Check available GPU products and Eval Jobs access on the "
-                        "bound EchoMind cluster without submitting work. Use the gpu "
-                        "list to choose gpu_product. Include the full expected_cluster "
-                        "if known."
+                        "bound EchoMind cluster without submitting work. Before "
+                        "submission, wait for available GPUs (the default) and use "
+                        "the returned gpu list to choose gpu_product. Pass "
+                        "wait_for_available=false for a snapshot only. Include the "
+                        "full expected_cluster if known."
                     ),
                     "input_schema": ClusterPreflightRequest.model_json_schema(),
                 }

@@ -89,11 +89,12 @@ and any actual blocker. Continue automatically on the corresponding callback."""
 _PUBLIC_REPLY = """Start final user-facing Markdown with [[echomind:reply]]. Answer in
 the user's language. Keep reasoning, credentials and tool transcripts private."""
 
-PREPARE_GPU_LOOKUP = """When Prepare needs current GPU availability, call
-get_available_gpu and use the returned gpu list. Include
-the current session's expected_cluster if known. Diagnose a failed query and
-correct recoverable request or connection errors. Report an unresolved resource
-blocker with its evidence. Use workspace tools for data and model inspection."""
+PREPARE_GPU_LOOKUP = """Use workspace tools for data and model inspection. Before
+submitting a GPU workflow with its other inputs ready, call get_available_gpu with
+the current session's expected_cluster if known. The tool waits and rechecks when
+the cluster has no available GPUs. Once it returns an available GPU, use the result
+to continue the current authorized work. Use wait_for_available=false only for an
+informational snapshot. Diagnose and correct recoverable access or query errors."""
 
 PLATFORM_SUBMISSION_HANDOFF = """When a platform submission returns a task ID,
 record its ID and submitted status and update its workflow task record.
