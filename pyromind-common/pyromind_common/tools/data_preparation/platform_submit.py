@@ -1,7 +1,7 @@
 """Submit DataFlow-compatible Python pipelines for async Pyromind execution.
 
 Mirrors the data-cleaning platform submission pattern: upload script →
-build CustomCommandNode workflow → submit → Kafka callback on completion.
+build Builder-to-CPU workflow → submit → Kafka callback on completion.
 Adds LLM call logging (df_logging.py) and report generation as runtime
 files staged alongside the pipeline script.
 """
@@ -19,6 +19,12 @@ from typing import TYPE_CHECKING, Any, Literal, Self, cast
 from pydantic import Field
 from rich.text import Text
 
+from pyromind_common.platform.credentials import (
+    dataset_key_parameter,
+    materialize_runtime_environment,
+)
+from pyromind_common.platform.llm_config import LLMConfigOptions, llm_config_profile
+from pyromind_common.platform.recipe import dataset_public_profile
 from pyromind_common.platform.scene_core import (
     _build_dataflow_command as _build_dataflow_command,
     _build_dataflow_workflow as _build_dataflow_workflow,
@@ -126,8 +132,13 @@ Set model_profile and output_schema explicitly
 for new standard runs. When the user supplies their own labeling gateway, pass
 it as labeling_gateway with model_profile='vision'; it replaces the managed
 vision model for this run.
+Delegated Custom gateways use the current conversation's SDK prepare_pipeline
+and submit_workflow path, which can bind the authorized model profile.
 
-The tool creates a one-node CustomCommandNode workflow that:
+The tool connects LLMConfigBuilderNode to CustomCommandCPUNode for model access,
+using TokenPlan + Auto-fill by default. A user-supplied labeling gateway uses
+Custom and its authorized key. model_profile='none' uses only the CPU node.
+The CPU command:
 1. Creates a venv with the server-locked data-processing dependencies
 2. Runs pipeline.py <input_path> <processed.jsonl>
 3. Validates the selected canonical JSONL schema when output_schema is set
@@ -468,6 +479,9 @@ class PipelineSubmissionRunner:
             should_stage_support_file = False
             local_script_path: str | None = None
             local_support_file_path: str | None = None
+            llm_options = action.llm_config or LLMConfigOptions()
+            if action.labeling_gateway is not None:
+                llm_options = llm_options.model_copy(update={"source": "Custom"})
 
             if resumed:
                 if action.resume_run_id is None:
@@ -551,7 +565,12 @@ class PipelineSubmissionRunner:
                     )
                     should_stage_support_file = True
                 llm_env = (
-                    _build_llm_env(conversation, model_profile, action.labeling_gateway)
+                    llm_config_profile(
+                        _build_llm_env(
+                            conversation, model_profile, action.labeling_gateway
+                        ),
+                        llm_options,
+                    )
                     if model_profile != "none"
                     else {}
                 )
@@ -607,7 +626,12 @@ class PipelineSubmissionRunner:
                 frozen_script_name = "pipeline.py"
                 pipeline_fingerprint = _file_sha256(Path(local_script_path))
                 llm_env = (
-                    _build_llm_env(conversation, model_profile, action.labeling_gateway)
+                    llm_config_profile(
+                        _build_llm_env(
+                            conversation, model_profile, action.labeling_gateway
+                        ),
+                        llm_options,
+                    )
                     if model_profile != "none"
                     else {}
                 )
@@ -670,10 +694,31 @@ class PipelineSubmissionRunner:
                         (recipe_asset("prepare", prepare, asset_root), prepare)
                     )
 
+            llm_config = None
+            if model_profile != "none":
+                if (
+                    llm_options.source == "Custom"
+                    and self.submission_handler is not None
+                ):
+                    raise ValueError(
+                        "Delegated df_submit_pipeline cannot bind Custom LLM "
+                        "credentials. Use prepare_pipeline and submit_workflow "
+                        "in the current conversation's SDK terminal."
+                    )
+                if llm_options.source == "Custom" and not llm_env.get("DF_API_KEY"):
+                    raise ValueError("Required Custom LLM credential is unavailable")
+                llm_config = {
+                    "source": llm_options.source,
+                    "endpoint": llm_env["DF_API_BASE_URL"],
+                    "model": llm_env["DF_MODEL_NAME"],
+                    "api_key": "Auto-fill"
+                    if llm_options.source == "TokenPlan"
+                    else dataset_key_parameter(model_profile, llm_env),
+                }
             command = _build_dataflow_command(
                 input_path=RECIPE_INPUT if staged_assets else input_path,
                 output_dir=RECIPE_OUTPUT if staged_assets else output_dir,
-                llm_env={} if staged_assets else llm_env,
+                llm_env={} if staged_assets else dataset_public_profile(llm_env),
                 convert_format=action.convert_format,
                 frozen_script_name=frozen_script_name,
                 resumed=resumed,
@@ -690,6 +735,7 @@ class PipelineSubmissionRunner:
                     else None
                 ),
                 support_file_name=support_file_name,
+                llm_config_binding=llm_config is not None,
             )
             if staged_assets:
                 recipe, command = compose_recipe(
@@ -697,7 +743,7 @@ class PipelineSubmissionRunner:
                     output_dir=output_dir,
                     assets=tuple(asset for asset, _ in staged_assets),
                     dataflow_command=command,
-                    llm_env=llm_env,
+                    llm_env=dataset_public_profile(llm_env),
                     fixed_validation_path=to_agent_storage_path(
                         _normalize_storage_path(
                             action.fixed_validation_path, "fixed_validation_path"
@@ -707,8 +753,12 @@ class PipelineSubmissionRunner:
                     else None,
                     replay_of_task_id=action.replay_of_task_id,
                     batch_label_source=action.batch_label_source,
+                    prepared_gateway=llm_config is not None,
+                    llm_config_binding=llm_config is not None,
                 )
-            workflow = _build_dataflow_workflow(action, run_id, command)
+            workflow = _build_dataflow_workflow(
+                action, run_id, command, llm_config=llm_config
+            )
             validate_pipeline_topology(workflow)
         except PipelineResolutionError as exc:
             return DfSubmitPipelineObservation.from_text(
@@ -731,12 +781,14 @@ class PipelineSubmissionRunner:
         submit_started = False
         try:
             client = submission_client(self._submission_config, conversation)
-            node_available = self._node_capability_available(client)
+            required_nodes = {node["data"]["nodeType"] for node in workflow["nodes"]}
+            node_available = self._node_capability_available(client, required_nodes)
             if node_available is False:
                 return DfSubmitPipelineObservation.from_text(
                     text=(
                         f"Pyromind Studio does not expose required node "
-                        f"{DATAFLOW_NODE_TYPE}; no runtime or pipeline files "
+                        f"{', '.join(sorted(required_nodes))}; "
+                        "no runtime or pipeline files "
                         "were uploaded. Retry after the platform capability "
                         "is available."
                     ),
@@ -780,9 +832,19 @@ class PipelineSubmissionRunner:
             if self._submission_guard is not None:
                 self._submission_guard()
             submit_started = True
+            submission_workflow = workflow
+            if self.submission_handler is None and llm_options.source == "Custom":
+                submission_workflow = materialize_runtime_environment(
+                    workflow,
+                    {
+                        "PYROMIND_DATAFLOW_PROFILES": json.dumps(
+                            {model_profile: llm_env}
+                        )
+                    },
+                )
             response = submit_workflow_task(
                 client=client,
-                workflow=workflow,
+                workflow=submission_workflow,
                 name=str(workflow["name"]),
                 conversation_id=str(conversation.id),
                 task_kind="data_preparation",
@@ -945,15 +1007,17 @@ class PipelineSubmissionRunner:
         )
 
     @staticmethod
-    def _node_capability_available(client: Any) -> bool | None:
+    def _node_capability_available(
+        client: Any, required_nodes: set[str]
+    ) -> bool | None:
         """Return None when the query itself is unavailable, preserving fallback."""
         try:
-            nodes = client.studio.get_node_info(names=DATAFLOW_NODE_TYPE)
+            nodes = client.studio.get_node_info(names=",".join(sorted(required_nodes)))
         except Exception:
             return None
         if not isinstance(nodes, dict):
             return None
-        return DATAFLOW_NODE_TYPE in nodes
+        return required_nodes.issubset(nodes)
 
     def _runtime_fingerprint(self) -> str:
         if self._runtime_dir is None:

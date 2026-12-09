@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 
 from pyromind_common.platform.credentials import materialize_runtime_environment
+from pyromind_common.platform.llm_config import dataflow_llm_config
 from pyromind_common.platform.preparation import (
     LocalFiles,
     StagingDirectory,
@@ -367,7 +368,8 @@ async def test_sdk_recipe_binding_preserves_versions_and_consolidation_without_s
     assert receipt.dataset_recipe is not None
     assert receipt.input_versions == {"source_batch": review.id}
     assert receipt.dataset_recipe.uses_labeling_gateway is True
-    assert 'export DF_API_KEY="$param"' in receipt.dataset_recipe.command_template
+    assert dataflow_llm_config(receipt.workflow) is not None
+    assert 'export DF_API_KEY="$param"' not in receipt.dataset_recipe.command_template
     stage = ConsolidationStageEvidence(
         task_id="123",
         source="workflow_execution_request",
@@ -829,9 +831,8 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
         second_receipt.dataset_recipe
         and second_receipt.dataset_recipe.replay_of_task_id == "120"
     )
-    assert (
-        second_receipt.workflow["nodes"][0]["data"]["config"]["param"] == "DF_API_KEY"
-    )
+    builder = dataflow_llm_config(second_receipt.workflow)
+    assert builder is not None and builder["api_key"] == "Auto-fill"
     snapshot = store.load_snapshot()
     assert (
         next(t.output_dir for t in snapshot.external_tasks if t.task_id == "121")

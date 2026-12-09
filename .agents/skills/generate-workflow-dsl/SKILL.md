@@ -36,9 +36,10 @@ description: >-
 - 顶层赋值只用于声明节点实例；节点参数使用字面量或上游节点输出。禁止模块级字面量常量，如 `TRAIN_DATA = "..."`；需复用时也将值直接写入各节点参数。
 - 数据处理、训练和推理由 Pyromind 平台节点执行；上游数据、模型及训练产物通过输出端口绑定，不写死下游产物路径，不用 Agent 本地运行替代平台节点。
 - 节点写入用户 Storage 的持久化输出路径统一使用 `/workspace/...`；不要把 `/models/...`、`/tmp/...` 或其他容器目录当作持久化产物目录。
+- 自定义命令需要 LLM 网关时，连接 `LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，再由 `AnythingToString.string` → `CustomCommandCPUNode.param` 满足平台严格类型校验，不在命令中明文注入 Key。默认显式 `source="TokenPlan", api_key="Auto-fill"`，端点和模型取 `DF_API_BASE_URL`、`DF_MODEL_NAME` 的实际公开值；用户指定时按该端点的授权配置覆盖。转换后仍是 YAML 文本，消费方式和最小 DSL 见 `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
 - SFT 的 `wandb_config` 必填；DPO/GRPO 的该输入可选，保留用户已有有效配置，需记录训练曲线时连接。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
-- Studio 的 `wandb_api_key` 接收实际 API Key。用户在会话中明确授权当前任务使用时，获批的 Train 终端可使用 `WANDB_API_KEY`。经项目 SDK 提交的 DSL 可以在 `PyroMindWandbConfigBuilderNode.wandb_api_key` 中使用 `"WANDB_API_KEY"`，由 SDK 在提交前填入实际值。直接调用普通 Builder 时需要实际值。回复、日志、报告和固化快照不回显真实 Key。
-- 在 Train 回合开始前，通过 `PYROMIND_PROJECT_EXECUTIONS` 中对应 Train 任务的 `wandb_configured` 查看用户已提供的配置。该字段为 `true` 时，可完成当前阶段的交接，由获批的 Train 回合读取密钥并提交工作流。
+- 新建 `PyroMindWandbConfigBuilderNode` 默认显式 `wandb_api_key="Auto-fill"`，平台在提交 Argo 前按当前执行用户填入账号的 WORB Key，无需询问 Key 或检查终端 `WANDB_API_KEY`。填写 `wandb_project`，将 `wandb_config` 输出连接到训练节点；固化图保留 `Auto-fill`。
+- 用户明确指定其他 W&B/WORB Key 时，按授权保留该选择；项目 SDK 仍支持 `"WANDB_API_KEY"` 绑定并在提交前填入获批的终端值。普通 Builder 不解析环境变量名。回复、日志、报告和固化快照不回显真实 Key。
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败时根据错误修复并重试，不伪造路径；确实无法上传时说明具体阻塞。
 - 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接落图。
 

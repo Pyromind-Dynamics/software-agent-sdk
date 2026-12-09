@@ -485,6 +485,14 @@ _SUBSCRIBER_QUEUE_MAX = 2000
 _DELTA_EVENT_TYPES = frozenset({"message.delta"})
 
 
+class _ProjectStartBlocked(ValueError):
+    def __init__(self, blockers: list[JsonObject]) -> None:
+        self.blockers: list[JsonValue] = list(blockers)
+        super().__init__(
+            "wait for queued requirements, preparation and pending questions to finish"
+        )
+
+
 @dataclass(slots=True)
 class _ActiveConversation:
     handle: SessionHandle
@@ -1981,23 +1989,53 @@ class ConversationRuntime:
                 if state.baseline is None and state.project_id is None:
                     self._queue_preparation_init(self._store(conversation_id))
             raise
+        self._discard_stale_preparation_evidence(self._store(conversation_id), updated)
         self._notify_preparation(conversation_id, "preparation.changed")
         if plan.start_execution:
-            receipt = await self._create_project(
-                conversation_id,
-                CreateProjectCommand(
-                    command_id=f"start-preparation:{updated.revision}",
-                    expected_preparation_revision=updated.revision,
-                ),
-                context,
-                from_preparation_tool=True,
-            )
+            try:
+                receipt = await self._create_project(
+                    conversation_id,
+                    CreateProjectCommand(
+                        command_id=f"start-preparation:{updated.revision}",
+                        expected_preparation_revision=updated.revision,
+                    ),
+                    context,
+                    from_preparation_tool=True,
+                )
+            except _ProjectStartBlocked as exc:
+                return {
+                    "phase": updated.phase,
+                    "revision": updated.revision,
+                    "execution_status": "blocked",
+                    "blockers": exc.blockers,
+                    "message": (
+                        "Plan saved. Resolve the listed blockers before starting "
+                        "the Project; do not resubmit an unchanged plan while blocked."
+                    ),
+                }
             return {
                 "phase": "executing",
                 "revision": updated.revision,
                 **receipt.response,
             }
         return {"phase": updated.phase, "revision": updated.revision}
+
+    def _discard_stale_preparation_evidence(
+        self, store: FileProductStore, state: PreparationState
+    ) -> None:
+        evidence = state.planning_evidence()
+        current_task = f"preparation-evidence:{evidence.run_id}" if evidence else None
+        snapshot = store.load_snapshot()
+        for item in snapshot.experiment_queue or ():
+            if (
+                item.get("kind") == "preparation_evidence"
+                and item["task_id"] != current_task
+            ):
+                self._mark_task_dispatched(
+                    store,
+                    snapshot.conversation_id,
+                    str(item["task_id"]),
+                )
 
     def _queue_preparation_init(self, store: FileProductStore) -> None:
         snapshot = store.load_snapshot()
@@ -2043,16 +2081,24 @@ class ConversationRuntime:
             )
             project = await self._plan_io(self._preparations.store.project, owner)
             snapshot = store.load_snapshot()
-            if project is None and (
-                (snapshot.status == "running" and not from_preparation_tool)
-                or snapshot.pending_inputs
-                or snapshot.pending_permissions
-                or snapshot.experiment_queue
-            ):
-                raise ValueError(
-                    "wait for queued requirements, preparation and pending questions "
-                    "to finish"
+            if project is None:
+                blockers: list[JsonObject] = []
+                if snapshot.status == "running" and not from_preparation_tool:
+                    blockers.append({"kind": "running"})
+                blockers.extend(
+                    {"kind": "input", "request_id": item.request_id}
+                    for item in snapshot.pending_inputs
                 )
+                blockers.extend(
+                    {"kind": "permission", "permission_id": item.permission_id}
+                    for item in snapshot.pending_permissions
+                )
+                blockers.extend(
+                    {"kind": item.get("kind"), "task_id": item["task_id"]}
+                    for item in snapshot.experiment_queue or ()
+                )
+                if blockers:
+                    raise _ProjectStartBlocked(blockers)
             if project is None:
                 draft = await self._plan_io(
                     self._preparations.refresh_draft, owner, approving=True
@@ -7198,12 +7244,16 @@ class ConversationRuntime:
         )
         data = details.model_dump(mode="json")
         if self.versions and details.report_version_ids:
+            snapshot = await self.get_snapshot(conversation_id, context)
             documents, unavailable = await asyncio.to_thread(
                 dashboard_report_documents,
                 self.versions,
                 conversation_id,
                 details.report_version_ids,
                 context,
+                snapshot=snapshot,
+                project_node_id=scope.project_node_id,
+                storage_factory=self._observation_storage_factory,
             )
             data["documents"] = documents
             if unavailable:

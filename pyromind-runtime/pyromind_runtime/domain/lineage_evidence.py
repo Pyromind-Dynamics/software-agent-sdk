@@ -6,6 +6,8 @@ import json
 import re
 from urllib.parse import parse_qsl, urlsplit
 
+from pyromind_runtime.domain.persisted_payload import without_platform_key_references
+
 
 _SENSITIVE_NAME = re.compile(
     r"(?:password|passwd|secret(?:access)?key|privatekey|apikey|accesskey|"
@@ -62,6 +64,7 @@ def _recipe_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def validate_archive_document(value: object) -> None:
     """Reject credentials without echoing the offending value or command."""
     if isinstance(value, dict):
+        value = without_platform_key_references(value)
         for name, child in value.items():
             key = re.sub(r"[^a-z0-9]", "", str(name).lower())
             if _SENSITIVE_NAME.search(key) and child not in (None, ""):

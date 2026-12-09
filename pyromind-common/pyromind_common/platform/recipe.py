@@ -13,6 +13,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from pyromind_common.platform.llm_config import LLM_CONFIG_RUNNER
 from pyromind_common.platform.paths import to_agent_storage_path
 from pyromind_common.platform.scene_options import BatchLabelSource
 
@@ -146,8 +147,9 @@ def read_prepared_dataset_recipe(command: str) -> RecipeReceipt | None:
     if not newline or metadata != receipt.model_dump_json() or body != rendered:
         raise ValueError("Dataset command does not match its declared recipe")
     allowed = _GATEWAY_EXPORT + "\n"
+    builder_binding = shlex.quote(LLM_CONFIG_RUNNER) in rendered
     if rendered.count(allowed) != int(
-        receipt.uses_labeling_gateway
+        receipt.uses_labeling_gateway and not builder_binding
     ) or _CREDENTIAL_ASSIGNMENT.search(rendered.replace(allowed, "")):
         raise ValueError("Dataset recipes can only refer to the worker credential")
     return receipt
@@ -186,6 +188,7 @@ def compose_recipe(
     train_uses_validation: bool = True,
     runtime_setup: str | None = None,
     verify_prepared_manifest: bool = True,
+    llm_config_binding: bool = False,
 ) -> tuple[RecipeReceipt, str]:
     if fixed_validation_path and not train_uses_validation:
         raise ValueError("A Train run without validation cannot bind fixed validation")
@@ -211,7 +214,7 @@ def compose_recipe(
     ]
     if prepared_gateway is not None and public_profile:
         prefix = dataset_gateway_exports(public_profile)
-    if gateway:
+    if gateway and not llm_config_binding:
         prefix += [_GATEWAY_EXPORT, "unset param"]
 
     paths = {}

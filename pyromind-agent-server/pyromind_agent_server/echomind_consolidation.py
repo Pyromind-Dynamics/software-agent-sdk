@@ -67,7 +67,10 @@ from pyromind_runtime.application.model_evaluation_plan import (
 )
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
-from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
+from pyromind_runtime.domain.persisted_payload import (
+    validate_persisted_payload,
+    without_platform_key_references,
+)
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import sft_reader
 from pyromind_runtime.domain.storage_paths import (
@@ -269,6 +272,7 @@ def _validate_credentials(
             )
             return
     if isinstance(value, dict):
+        value = without_platform_key_references(value)
         for key, item in value.items():
             field = (*path, key)
             if _SECRET_FIELD.search(re.sub(r"[^a-z0-9]", "", key.casefold())):

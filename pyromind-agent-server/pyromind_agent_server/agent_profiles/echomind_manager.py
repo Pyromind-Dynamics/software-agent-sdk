@@ -188,7 +188,11 @@ backfill or rewrite unrelated historical executions.
 A dashboard is an auxiliary display artifact; it does not replace the primary
 report or mark execution complete. Use injected pyromind methods and real
 response structures, never HTTP routes, credentials, fixed task IDs or copied
-data in generated HTML. Repair validation errors within the skill's retry
+data in generated HTML. Render the Agent-defined JSON in getReport().data.documents
+by its report role; summary records are not report bodies. Preserve the same HTML
+data-reading logic in research and flywheel phases. Show unavailable when the
+host has no bound source, rather than inventing report fields.
+Repair validation errors within the skill's retry
 budget; preserve the prior page or standard details if repair fails and continue
 approved execution. Never resubmit platform tasks or poll their status to create
 a dashboard. Manual regeneration and revision are recovery actions, not required

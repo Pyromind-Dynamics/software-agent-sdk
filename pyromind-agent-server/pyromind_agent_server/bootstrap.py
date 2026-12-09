@@ -480,6 +480,7 @@ def install_product_api(app: FastAPI) -> FastAPI:
     )
     from pyromind_agent_server.api.project_flywheel import router as flywheel_router
     from pyromind_agent_server.api.router import create_product_router
+    from pyromind_agent_server.api.tracer_collections import router as tracer_router
 
     app.state.product_runtime = None
     app.state.echomind_tracer_observations = TracerObservationReader()
@@ -512,6 +513,7 @@ def install_product_api(app: FastAPI) -> FastAPI:
     app.include_router(echomind_projects_router)
     app.include_router(lineage_router)
     app.include_router(batch_sample_router)
+    app.include_router(tracer_router)
     app.include_router(demo_collection_router)
     app.include_router(flywheel_router)
     app.include_router(echomind_chat_router)

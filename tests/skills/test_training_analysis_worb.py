@@ -40,7 +40,7 @@ def mixed_workflow(worker, monkeypatch):
                 "id": "worb",
                 "data": {
                     "nodeType": WANDB_BUILDER_NODE_TYPE,
-                    "config": {"wandb_api_key": "secret-name"},
+                    "config": {"wandb_api_key": "Auto-fill"},
                 },
             },
             {"id": "train", "data": {"nodeType": "ModelTrainSFTNode"}},
@@ -67,10 +67,10 @@ def mixed_workflow(worker, monkeypatch):
         assert node == "worb"
         return {
             "data": {
-                "wandb_config": {
-                    "WANDB_API_KEY": "private-fixture",
-                    "WANDB_BASE_URL": "https://untrusted.invalid",
-                }
+                "wandb_config": (
+                    "WANDB_API_KEY: private-fixture\n"
+                    "WANDB_BASE_URL: https://untrusted.invalid\n"
+                )
             }
         }
 

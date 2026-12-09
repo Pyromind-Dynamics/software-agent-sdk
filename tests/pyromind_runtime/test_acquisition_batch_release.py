@@ -50,6 +50,16 @@ def completed_batch(tmp_path, platform_batch, monkeypatch):
     monkeypatch.setattr(
         project_flywheel, "load_tracer_admin_key", lambda **_: runtime.admin_key
     )
+    control = Mock()
+
+    def archive_only(receipt, verify):
+        verify()
+        return False
+
+    control.release_archived.side_effect = archive_only
+    monkeypatch.setattr(
+        project_flywheel, "PlatformTracerBatchControl", lambda **_: control
+    )
     archive = Mock(spec=project_flywheel.archive_tracer_batch)
     monkeypatch.setattr(project_flywheel, "archive_tracer_batch", archive)
 
@@ -152,7 +162,7 @@ def test_archive_and_recheck_before_release_after_authorization(completed_batch)
     with pytest.raises(ValueError, match="validated published report"):
         service._candidate(run.project_id, run.run_id)
     service.poll()
-    assert archive.call_count == 1 and not calls
+    assert archive.call_count == 2 and not calls
 
     runtime.admin_key = "private-admin"
     archive.side_effect = OSError("invalid archive")
@@ -168,7 +178,7 @@ def test_archive_and_recheck_before_release_after_authorization(completed_batch)
         ("POST", "/admin/batches/0/release")
     ]
     service.poll()
-    assert len(calls) == 3 and archive.call_count == 3
+    assert len(calls) == 3 and archive.call_count == 4
 
 
 @pytest.mark.parametrize(
@@ -196,3 +206,25 @@ def test_unmatched_or_incomplete_batch_is_preserved(completed_batch, tmp_path, r
     service.poll()
     assert not path.exists() and not calls
     archive.assert_not_called()
+
+
+def test_bound_storage_releases_without_an_admin_key(completed_batch, monkeypatch):
+    service, _, _, archive, calls, _, path = completed_batch
+    control = Mock()
+
+    def archive_and_release(receipt, verify):
+        verify()
+        return True
+
+    control.release_archived.side_effect = archive_and_release
+    monkeypatch.setattr(
+        project_flywheel, "PlatformTracerBatchControl", lambda **_: control
+    )
+    service.poll()
+    saved = read_model(path, BatchReceipt)
+    assert saved.status == "released" and saved.released_at is not None
+    assert not calls
+    archive.assert_called_once()
+    control.release_archived.assert_called_once()
+    service.poll()
+    control.release_archived.assert_called_once()

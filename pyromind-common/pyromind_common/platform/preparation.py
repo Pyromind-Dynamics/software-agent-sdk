@@ -21,12 +21,17 @@ from pathlib import Path, PurePosixPath
 from typing import IO, Any, Literal, TypedDict
 from uuid import UUID
 
+import yaml
 from pydantic import BaseModel, Field
 
 from pyromind_common.platform.credentials import (
     dataflow_environment,
     dataset_key_parameter,
-    runtime_environment_prefix,
+)
+from pyromind_common.platform.llm_config import (
+    LLMConfigOptions,
+    dataflow_llm_config,
+    llm_config_profile,
 )
 from pyromind_common.platform.paths import (
     WORKSPACE_ROOT,
@@ -218,6 +223,7 @@ class _PipelineInputs(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     model_profile: Literal["none", "text", "vision"]
+    llm_config: LLMConfigOptions | None = None
     model_sha256: str
     output_schema: OutputSchema | None
     prompt_fingerprint: str | None
@@ -264,6 +270,7 @@ def _pipeline_command(
         runtime_prepared=bool(
             inputs.pillow_requirement and options.prepare_script_path
         ),
+        llm_config_binding=inputs.model_profile != "none",
     )
 
 
@@ -324,10 +331,20 @@ def prepare_pipeline(
         prior.model_profile if prior is not None else "text"
     )
     has_recipe = options.sft_export_script_path is not None
-    llm_env = dataflow_environment(model_profile) if model_profile != "none" else {}
-    uses_gateway = bool(llm_env.get("DF_API_KEY"))
-    if has_recipe:
-        llm_env = dataset_public_profile(llm_env)
+    settings = (
+        options.llm_config
+        or (prior.llm_config if prior is not None else None)
+        or LLMConfigOptions()
+    )
+    base_profile = (
+        dataflow_environment(model_profile) if model_profile != "none" else {}
+    )
+    llm_env = (
+        dataset_public_profile(llm_config_profile(base_profile, settings))
+        if model_profile != "none"
+        else {}
+    )
+    uses_gateway = model_profile != "none"
     output_schema = options.output_schema or (
         prior.output_schema if prior is not None else None
     )
@@ -419,12 +436,16 @@ def prepare_pipeline(
         script_file=script_file,
         script_sha256=script_hash,
         model_profile=model_profile,
+        llm_config=settings if uses_gateway else None,
         model_sha256=hashlib.sha256(
             json.dumps(
                 {
-                    name: value
-                    for name, value in llm_env.items()
-                    if name != "DF_API_KEY"
+                    "source": settings.source,
+                    **{
+                        name: value
+                        for name, value in llm_env.items()
+                        if name != "DF_API_KEY"
+                    },
                 },
                 sort_keys=True,
             ).encode()
@@ -477,6 +498,7 @@ def prepare_pipeline(
             replay_of_task_id=options.replay_of_task_id,
             batch_label_source=options.batch_label_source,
             prepared_gateway=uses_gateway,
+            llm_config_binding=uses_gateway,
             train_fields=train_fields,
             train_uses_validation=train_uses_validation,
             runtime_setup=(
@@ -491,16 +513,17 @@ def prepare_pipeline(
                 recipe.model_dump(), ensure_ascii=False, sort_keys=True
             ).encode(),
         )
-    elif model_profile != "none":
-        environment = runtime_environment_prefix(
-            [name for name, value in llm_env.items() if value], profile=model_profile
-        )
-        command = environment + "\n" + command
-    workflow = _build_dataflow_workflow(options, run_id, command)
-    if has_recipe and model_profile != "none" and uses_gateway:
-        workflow["nodes"][0]["data"]["config"]["param"] = dataset_key_parameter(
-            model_profile, llm_env
-        )
+    builder = None
+    if model_profile != "none":
+        builder = {
+            "source": settings.source,
+            "endpoint": llm_env["DF_API_BASE_URL"],
+            "model": llm_env["DF_MODEL_NAME"],
+            "api_key": "Auto-fill"
+            if settings.source == "TokenPlan"
+            else dataset_key_parameter(model_profile, base_profile),
+        }
+    workflow = _build_dataflow_workflow(options, run_id, command, llm_config=builder)
     validate_pipeline_topology(workflow)
     staging.write(
         f"pipeline-revisions/{revision:08d}.json"
@@ -873,12 +896,24 @@ def run_pipeline_locally(
         directory=staging.local,
     )
     profile = (
-        dataflow_environment(inputs.model_profile)
+        llm_config_profile(
+            dataflow_environment(inputs.model_profile),
+            inputs.llm_config or LLMConfigOptions(),
+        )
         if inputs.model_profile != "none"
         else {}
     )
     if recipe.uses_labeling_gateway:
-        environment["param"] = profile["DF_API_KEY"]
+        if not profile.get("DF_API_KEY"):
+            raise ValueError("Local Dataset execution requires its model profile key")
+        environment["param"] = yaml.safe_dump(
+            {
+                "source": (inputs.llm_config or LLMConfigOptions()).source,
+                "endpoint": profile["DF_API_BASE_URL"],
+                "model": profile["DF_MODEL_NAME"],
+                "api_key": profile["DF_API_KEY"],
+            }
+        )
     _, command = compose_recipe(
         input_path=inputs.input_path,
         output_dir=staging.storage_path(),
@@ -891,6 +926,7 @@ def run_pipeline_locally(
         replay_of_task_id=recipe.replay_of_task_id,
         batch_label_source=recipe.batch_label_source,
         prepared_gateway=recipe.uses_labeling_gateway,
+        llm_config_binding=inputs.model_profile != "none",
         local_python=python,
         require_batch_split=(
             train_uses_validation and recipe.fixed_validation_path is None
@@ -984,8 +1020,9 @@ def verify_pipeline_locally(
         train_fields=train_fields,
     )
     recipe, graph = result["recipe"], result["workflow"]
-    if recipe["uses_labeling_gateway"]:
-        graph["nodes"][0]["data"]["config"]["param"] = "DF_API_KEY"
+    builder = dataflow_llm_config(graph)
+    if builder is not None and builder.get("source") == "Custom":
+        builder.pop("api_key", None)
     temporary = staging.write(
         ".local-replay.json.tmp",
         json.dumps(

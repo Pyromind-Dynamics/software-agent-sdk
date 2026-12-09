@@ -69,12 +69,14 @@ def platform_graph():
 
 
 @pytest.mark.parametrize(
-    "mode", ["callback", "restore", "renew", "notify_retry", "numeric"]
+    "mode", ["callback", "restore", "renew", "notify_retry", "numeric", "auto_fill"]
 )
 async def test_scoped_sdk_submission_archives_platform_graph_without_agent_binding(
     sdk_project_runtime, version_runtime, platform_graph, mode
 ):
     runtime, context, project = sdk_project_runtime
+    if mode == "auto_fill":
+        platform_graph["nodes"][0]["data"]["config"]["wandb_api_key"] = "Auto-fill"
     if mode == "numeric":
         platform_graph["nodes"][0]["id"] = 1
         platform_graph["nodes"][1]["id"] = "2"
@@ -152,9 +154,8 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     assert receipt.summary["metadata_source"] == "studio_task"
     assert "injected-private-output" not in json.dumps(receipt.workflow)
     assert "A" * 40 not in json.dumps(receipt.workflow)
-    assert (
-        receipt.workflow["nodes"][0]["data"]["config"]["wandb_api_key"]
-        == "WANDB_API_KEY"
+    assert receipt.workflow["nodes"][0]["data"]["config"]["wandb_api_key"] == (
+        "Auto-fill" if mode == "auto_fill" else "WANDB_API_KEY"
     )
     assert receipt.workflow["nodes"][1]["data"]["config"] == {}
     if mode == "numeric":

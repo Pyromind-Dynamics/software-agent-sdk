@@ -12,6 +12,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
 
+from pyromind_common.platform.llm_config import dataflow_llm_config
 from pyromind_common.platform.recipe import (
     RecipeReceipt,
     dataset_gateway_exports,
@@ -47,6 +48,10 @@ _WORB_ASSIGNMENT = re.compile(
     rf"\b{WORB_API_KEY_ENV}[ \t]*(?:[=:：]|[,，][ \t]*(?:直接)?填写)"
     rf"[ \t]*[\"']?({_WORB_API_KEY})(?![A-Za-z0-9_-])"
 )
+
+
+def is_dataset_key_parameter(value: str) -> bool:
+    return _DATASET_KEY.fullmatch(value) is not None
 
 
 def supplied_worb_key(text: str) -> str | None:
@@ -250,6 +255,23 @@ def materialize_runtime_environment(
     for node in prepared.get("nodes", []):
         data = node.get("data", {})
         config = data.get("config", {})
+        if data.get("nodeType") == "LLMConfigBuilderNode":
+            reference = config.get("api_key")
+            match = (
+                _DATASET_KEY.fullmatch(reference)
+                if isinstance(reference, str)
+                else None
+            )
+            if config.get("source") == "Custom" and match:
+                profile = "vision" if match[1] == "vision" else "text"
+                values = dataflow_environment(profile, environment)
+                if dataset_key_parameter(profile, values) != reference:
+                    raise ValueError(
+                        "Model configuration changed after workflow preparation"
+                    )
+                if not values.get("DF_API_KEY"):
+                    raise ValueError("Required Custom LLM credential is unavailable")
+                config["api_key"] = values["DF_API_KEY"]
         if data.get("nodeType") == "PyroMindWandbConfigBuilderNode":
             key = config.get("wandb_api_key")
             if isinstance(key, str) and key in _WORB_KEY_REFERENCES:
@@ -265,13 +287,11 @@ def materialize_runtime_environment(
         param = config.get("param")
         recipe = read_prepared_dataset_recipe(command)
         if recipe is not None:
-            if (
-                len(prepared["nodes"]) != 1
-                or prepared.get("edges")
-                or node["data"].get("nodeType") != "CustomCommandCPUNode"
-            ):
-                raise ValueError("Dataset recipe requires a single CPU node")
-            if recipe.uses_labeling_gateway:
+            builder = dataflow_llm_config(prepared)
+            if builder is not None:
+                if param not in ("", None):
+                    raise ValueError("LLM Config Builder must supply CPU.param")
+            elif recipe.uses_labeling_gateway:
                 if not isinstance(param, str):
                     raise ValueError("Missing Dataset gateway credential binding")
                 config["param"] = _bind_dataset_key(param, recipe, environment)

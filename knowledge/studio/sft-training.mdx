@@ -31,12 +31,17 @@ SFT 工作流通过多个 Config Builder 节点组装训练配置，最终汇入
 | Lora Config Builder | LoRA rank、dropout、目标模块等 |
 | Training Config Builder | 学习率、batch size、epoch、保存步数等超参数 |
 | Accelerate Config Builder | 分布式训练与 ZeRO 配置 |
-| Wandb Config Builder | 训练日志与实验追踪（可选） |
+| PyroMind Wandb Config Builder | 生成 SFT 必填的 `wandb_config`，记录训练日志与实验追踪 |
 | SFT Training | 执行监督微调训练 |
 | Merge LoRA | 将 LoRA 适配器合并到基座权重，输出独立模型目录 |
 | Inference (VLLM) | 启动 vLLM 推理服务 |
 | LLM Test | 向推理端点发送测试 prompt，返回生成结果 |
 | Content Preview | 预览 **LLM Test** 的输出内容 |
+
+新建工作流使用 `PyroMindWandbConfigBuilderNode`，`wandb_api_key` 保持默认 `Auto-fill`，
+填写 `wandb_project` 后连接训练节点。平台执行前使用当前账号的 WORB Key，无需手动注入。
+用户明确指定其他 Key 时可覆盖；节点参数和示例见
+[PyroMind Wandb Config Builder](../nodes/PyroMindWandbConfigBuilderNode/PyroMindWandbConfigBuilderNode.md)。
 
 <Note>
 **Clone Model** 的 `model_path` 输出直接连接到 **Model Config Builder** 的 `model_path`，自动填入本地模型路径。LoRA 相关参数已独立到 **Lora Config Builder** 节点。

@@ -10,12 +10,18 @@ from filelock import FileLock, Timeout
 from pydantic import BaseModel, TypeAdapter
 
 from pyromind_agent_server.echomind_acquisition import AcquisitionSimulationStore
+from pyromind_agent_server.echomind_acquisition_runtime import (
+    HttpTracerAcquisitionTransport,
+)
 from pyromind_agent_server.echomind_batch_archive import archive_tracer_batch
 from pyromind_agent_server.echomind_batch_schedule import PlatformBatchScheduleRuntime
 from pyromind_agent_server.echomind_deployments import build_manual_deployment_service
 from pyromind_agent_server.echomind_graph_runs import GraphRunStore
 from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
 from pyromind_agent_server.echomind_platform_tracer import is_platform_tracer_script
+from pyromind_agent_server.echomind_platform_tracer_batches import (
+    PlatformTracerBatchControl,
+)
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_publication import PublicationStore
 from pyromind_agent_server.echomind_run_lineage import (
@@ -405,12 +411,6 @@ class ProjectFlywheelServices:
         }
         if not acquisitions:
             return
-        admin_key = load_tracer_admin_key(
-            projects_root=self.root,
-            project_id=project_id,
-            resource_id=tracer.resource_id,
-            cipher=self.cipher,
-        )
         runtime = None
         for run in reversed(GraphRunStore(self.root).list(project_id)):
             if (
@@ -445,7 +445,7 @@ class ProjectFlywheelServices:
                 saved = read_model(path, BatchReceipt)
             except FileNotFoundError:
                 saved = None
-            if saved is not None and (saved.status == "released" or not admin_key):
+            if saved is not None and saved.status == "released":
                 continue
             candidate = next(
                 (
@@ -527,8 +527,25 @@ class ProjectFlywheelServices:
                 )
 
         if not runtime.admin_key:
-            verify_archive()
-        elif runtime.release_archived(receipt, verify_archive):
+            tracer = runtime.slot.tracer
+            assert tracer is not None and tracer.endpoint
+            owner = runtime.project.project.owner_user_id
+            assert owner is not None
+            transport = HttpTracerAcquisitionTransport(timeout_seconds=15)
+            control = PlatformTracerBatchControl(
+                storage=storage,
+                project_id=runtime.project.project.project_id,
+                owner_user_id=owner,
+                conversation_id=runtime.project.project.conversation_id,
+                tracer_resource_id=receipt.tracer_resource_id,
+                status=lambda: transport.status(
+                    endpoint=tracer.endpoint or "", access_key=""
+                ),
+            )
+            released = control.release_archived(receipt, verify_archive)
+        else:
+            released = runtime.release_archived(receipt, verify_archive)
+        if released:
             write_model(
                 path,
                 receipt.model_copy(

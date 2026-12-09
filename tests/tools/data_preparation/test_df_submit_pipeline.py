@@ -3,12 +3,13 @@
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
 from pydantic import SecretStr
 
+from pyromind_common.platform.llm_config import LLMConfigOptions
 from pyromind_common.sdk.workspace.workspace import LocalWorkspace
 from pyromind_common.tools.data_preparation.platform_submit import (
     RUNTIME_FILENAMES,
@@ -831,11 +832,39 @@ def test_compatible_resume_accepts_agent_assessment(
 
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("direct_runner", [False, True])
+@pytest.mark.parametrize(
+    "profile,config,gateway",
+    [
+        ("text", None, None),
+        (
+            "text",
+            LLMConfigOptions(
+                source="Custom",
+                endpoint="https://custom.example/v1",
+                model="custom-model",
+            ),
+            None,
+        ),
+        (
+            "vision",
+            None,
+            LabelingModelGateway(
+                base_url="https://label.example/v1",
+                model="label-model",
+                api_key="label-test-key",
+            ),
+        ),
+        ("none", None, None),
+    ],
+)
 def test_new_full_run_uses_conversation_scoped_output_root(
     monkeypatch,
     tmp_path: Path,
     managed: bool,
     direct_runner: bool,
+    profile: Literal["none", "text", "vision"],
+    config: LLMConfigOptions | None,
+    gateway: LabelingModelGateway | None,
 ) -> None:
     guarded = []
     params = (
@@ -878,6 +907,65 @@ def test_new_full_run_uses_conversation_scoped_output_root(
     def submit(**kwargs):
         assert kwargs["retry_create"] is False
         assert guarded == ([True] if managed else [])
+        workflow = kwargs["workflow"]
+        kinds = {node["data"]["nodeType"]: node for node in workflow["nodes"]}
+        command = kinds["CustomCommandCPUNode"]["data"]["config"]["command"]
+        assert "sk-123" not in command and "label-test-key" not in command
+        if profile == "none":
+            assert set(kinds) == {"CustomCommandCPUNode"}
+            assert workflow["edges"] == []
+        else:
+            assert set(kinds) == {
+                "CustomCommandCPUNode",
+                "LLMConfigBuilderNode",
+                "AnythingToString",
+            }
+            assert len(workflow["edges"]) == 2
+            assert {
+                (
+                    edge["source"],
+                    edge["sourceHandle"],
+                    edge["target"],
+                    edge["targetHandle"],
+                )
+                for edge in workflow["edges"]
+            } == {
+                (
+                    kinds["LLMConfigBuilderNode"]["id"],
+                    "llm_config",
+                    kinds["AnythingToString"]["id"],
+                    "anything",
+                ),
+                (
+                    kinds["AnythingToString"]["id"],
+                    "string",
+                    kinds["CustomCommandCPUNode"]["id"],
+                    "param",
+                ),
+            }
+            builder = kinds["LLMConfigBuilderNode"]["data"]["config"]
+            assert "yaml.safe_load" in command and "runpy.run_path" in command
+            if gateway is not None:
+                assert builder == {
+                    "source": "Custom",
+                    "endpoint": "https://label.example/v1",
+                    "model": "label-model",
+                    "api_key": "label-test-key",
+                }
+            elif config is not None:
+                assert builder == {
+                    "source": "Custom",
+                    "endpoint": "https://custom.example/v1",
+                    "model": "custom-model",
+                    "api_key": "sk-123",
+                }
+            else:
+                assert builder == {
+                    "source": "TokenPlan",
+                    "endpoint": "http://my-llm/v1",
+                    "model": "gpt-4o",
+                    "api_key": "Auto-fill",
+                }
         return response
 
     monkeypatch.setattr(
@@ -890,6 +978,9 @@ def test_new_full_run_uses_conversation_scoped_output_root(
             script_path="public_data/data-preparation/pipeline.py",
             input_path="/data/in.jsonl",
             output_schema="text",
+            model_profile=profile,
+            llm_config=config,
+            labeling_gateway=gateway,
         ),
         conversation=conversation,
     )
@@ -978,12 +1069,20 @@ def test_reusable_submission_freezes_real_steps_and_redacts_the_template(
     assert receipt.fixed_validation_path == "/workspace/fixed.jsonl"
     assert receipt.replay_of_task_id == "10"
     assert receipt.batch_label_source == label_source
+    assert receipt.uses_labeling_gateway
     assert ("batch_label_source" in receipt.model_dump()) == (label_source is not None)
     assert "private-test-value" not in receipt.model_dump_json()
     command = submit.call_args.kwargs["workflow"]["nodes"][0]["data"]["config"][
         "command"
     ]
-    assert "private-test-value" in command and "'/workspace/source 2'" in command
+    assert "private-test-value" not in command and "'/workspace/source 2'" in command
+    assert "yaml.safe_load" in command
+    [builder] = [
+        node
+        for node in submit.call_args.kwargs["workflow"]["nodes"]
+        if node["data"]["nodeType"] == "LLMConfigBuilderNode"
+    ]
+    assert builder["data"]["config"]["api_key"] == "Auto-fill"
     assert "Replay requires 1-5 manifest rows" in command
     rerender = receipt.command_template.format(
         source_batch="/workspace/next", output_uri="/workspace/results"
@@ -992,6 +1091,37 @@ def test_reusable_submission_freezes_real_steps_and_redacts_the_template(
     assert "Replay requires 1-5 manifest rows" not in rerender
     for script in (command, rerender):
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_delegated_custom_llm_requires_the_sdk_submission_path(tmp_path, monkeypatch):
+    executor = _make_executor(tmp_path)
+    (tmp_path / "pipeline.py").write_text("print('pipeline')")
+    conversation = _make_conversation_with_llm(workspace_dir=tmp_path)
+    conversation.id = "conv-1"
+    handler, stage, client = MagicMock(), MagicMock(), MagicMock()
+    executor.submission_handler = handler
+    monkeypatch.setattr(executor, "_stage_runtime_files", stage)
+    monkeypatch.setattr(executor, "_stage_script", stage)
+    monkeypatch.setattr(
+        "pyromind_common.tools.data_preparation.submission.create_workflow_api_client",
+        client,
+    )
+
+    result = executor(
+        DfSubmitPipelineAction(
+            input_path="/workspace/source.jsonl",
+            script_path="pipeline.py",
+            llm_config=LLMConfigOptions(source="Custom"),
+        ),
+        conversation=conversation,
+    )
+
+    assert result.is_error and result.status == "Failed"
+    assert "prepare_pipeline and submit_workflow" in result.text
+    handler.assert_not_called()
+    stage.assert_not_called()
+    client.assert_not_called()
+    assert not list((tmp_path / "tasks").glob("*.json"))
 
 
 def test_remote_workspace_submission_stages_pipeline_script(

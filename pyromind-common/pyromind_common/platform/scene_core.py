@@ -16,6 +16,10 @@ from typing import Any
 
 from pyromind_sdk.client.base import ENV_CLUSTER
 
+from pyromind_common.platform.llm_config import (
+    dataflow_command_node,
+    llm_config_runner_command,
+)
 from pyromind_common.platform.paths import to_tool_storage_path
 from pyromind_common.platform.scene_options import CleaningOptions, PipelineOptions
 
@@ -302,6 +306,7 @@ def _build_dataflow_command(
     local_python: str | None = None,
     pillow_requirement: str | None = None,
     runtime_prepared: bool = False,
+    llm_config_binding: bool = False,
 ) -> str:
     """Assemble the DataFlow command for Studio or the existing sandbox runtime."""
     storage_mount = "/workspace" if local_python is not None else "/target-workspace"
@@ -441,10 +446,18 @@ def _build_dataflow_command(
         'source_integrity_rc="$resume_source_guard_rc"; else '
         f"source_integrity_rc=0; {compare_source_integrity_step}; fi"
     )
+    pipeline_execution = (
+        llm_config_runner_command(
+            python,
+            frozen_script,
+            [pod_input, output_file]
+            + ([f"{pod_output_dir}/{support_file_name}"] if support_file_name else []),
+        )
+        if llm_config_binding
+        else f"{venv_python} {shlex.quote(frozen_script)} {' '.join(pipeline_args)}"
+    )
     pipeline_step = (
-        f"{env_prefix} {venv_python} {shlex.quote(frozen_script)}"
-        f" {' '.join(pipeline_args)}"
-        f" > {shlex.quote(pipeline_log)} 2>&1"
+        f"{env_prefix} {pipeline_execution} > {shlex.quote(pipeline_log)} 2>&1"
     )
     validation_step = "validation_rc=0"
     if output_schema is not None and output_schema != "structured":
@@ -548,8 +561,10 @@ def _build_dataflow_workflow(
     action: PipelineOptions,
     run_id: uuid.UUID,
     command: str,
+    *,
+    llm_config: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    return {
+    workflow = {
         "id": str(run_id),
         "name": f"agent-data-prep-{str(run_id)[:8]}",
         "nodes": [
@@ -572,6 +587,70 @@ def _build_dataflow_workflow(
         "viewport": {"x": 0, "y": 0, "zoom": 1},
         "timestamp": datetime.now(UTC).isoformat(),
     }
+    if llm_config is not None:
+        workflow["nodes"][0]["data"]["nodeDefinition"] = {
+            "input": {
+                "required": {
+                    "command": ["STRING", {}],
+                    "cpu": ["INT", {}],
+                    "memory": ["INT", {}],
+                },
+                "optional": {"param": ["STRING", {}]},
+            },
+            "output_name": ["result"],
+        }
+        workflow["nodes"].append(
+            {
+                "id": "llm-config",
+                "type": "default",
+                "position": {"x": -500, "y": 0},
+                "data": {
+                    "display_name": "LLM Config",
+                    "nodeType": "LLMConfigBuilderNode",
+                    "config": llm_config,
+                    "nodeDefinition": {
+                        "output_name": ["llm_config"],
+                        "output": ["STRING|LLM_CONFIG"],
+                    },
+                },
+            }
+        )
+        workflow["nodes"].append(
+            {
+                "id": "llm-config-text",
+                "type": "default",
+                "position": {"x": -250, "y": 0},
+                "data": {
+                    "display_name": "LLM Config Text",
+                    "nodeType": "AnythingToString",
+                    "config": {},
+                    "nodeDefinition": {
+                        "input": {"required": {"anything": ["*", {}]}},
+                        "output_name": ["string"],
+                        "output": ["STRING"],
+                    },
+                },
+            }
+        )
+        workflow["edges"].append(
+            {
+                "id": "llm-config-to-text",
+                "source": "llm-config",
+                "target": "llm-config-text",
+                "sourceHandle": "llm_config",
+                "targetHandle": "anything",
+            }
+        )
+        workflow["edges"].append(
+            {
+                "id": "llm-config-text-to-pipeline",
+                "source": "llm-config-text",
+                "target": "1",
+                "sourceHandle": "string",
+                "targetHandle": "param",
+            }
+        )
+    return workflow
 
 
 MODEL_PREPARATION_NODES = frozenset(
@@ -584,8 +663,14 @@ def validate_pipeline_topology(
 ) -> None:
     nodes, edges = workflow.get("nodes", []), workflow.get("edges", [])
     kinds = [node["data"]["nodeType"] for node in nodes]
-    if not require_inference and kinds == ["CustomCommandCPUNode"] and not edges:
-        return
+    if not require_inference:
+        try:
+            dataflow_command_node(workflow)
+        except ValueError:
+            if "LLMConfigBuilderNode" in kinds:
+                raise
+        else:
+            return
     preparation = [
         node for node in nodes if node["data"]["nodeType"] in MODEL_PREPARATION_NODES
     ]

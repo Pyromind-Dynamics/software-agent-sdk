@@ -388,7 +388,7 @@ async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
 
 
 @pytest.mark.parametrize("full_url", [True, False])
-async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
+async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
     monkeypatch,
     full_url,
 ):
@@ -409,6 +409,7 @@ async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
     lookup = []
     rows = [(0, 15, 3.0), (2, 23, 1.5)]
     viewer_calls = []
+    output_calls = []
     available = True
 
     def route(request):
@@ -458,7 +459,7 @@ async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
                                 "data": {
                                     "nodeType": "PyroMindWandbConfigBuilderNode",
                                     "config": {
-                                        "wandb_api_key": "secret-reference",
+                                        "wandb_api_key": "Auto-fill",
                                         "wandb_project": "proj",
                                         "wandb_base_url": "https://evil.example",
                                     },
@@ -478,7 +479,11 @@ async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
             )
         if path.endswith("/internal/output/node/raw"):
             assert request.url.params["node_code"] == "new"
-            return httpx.Response(200, json={"data": {"wandb_api_key": "team"}})
+            output_calls.append(1)
+            return httpx.Response(
+                200,
+                json={"data": {"wandb_config": "WANDB_API_KEY: team\n"}},
+            )
         assert path.endswith("/internal/logs/scroll")
         reference = (
             f"{base}/entity/proj/runs/run1"
@@ -515,6 +520,7 @@ async def test_managed_wandb_reads_bound_run_with_sparse_steps_and_late_points(
     assert [p.value for p in third.points] == [1.2]
     assert third.points[0].source_point_id == second.points[0].source_point_id
     assert lookup == [1]
+    assert output_calls
     assert len(viewer_calls) == int(not full_url)
     available = False
     with pytest.raises(ObservationUnavailableError):

@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from pyromind_agent_server.echomind_dashboard_documents import graph_report_documents
 from pyromind_agent_server.echomind_dataset_observations import flywheel_dataset_details
 from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
 from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
@@ -133,17 +134,26 @@ def graph_dashboard_report(
         project_id=scope.project_id, graph_run_id=scope.graph_run_id or ""
     )
     selected = next((s for s in stages if s.run_id == scope.stage_run_id), None)
-    if selected is None:
+    if selected is None or selected.node_id != scope.project_node_id:
         raise FileNotFoundError("This attempt has no completed report")
+    run = GraphRunStore(root).load(
+        project_id=scope.project_id, run_id=scope.graph_run_id or ""
+    )
+    record = None
     if scope.candidate_id:
-        run = GraphRunStore(root).load(
-            project_id=scope.project_id, run_id=scope.graph_run_id or ""
-        )
         record = _stage_candidate(root, run, stages, selected, scope.candidate_id)
         assert record is not None
-        return DashboardReport(kind="evaluation", data=record.model_dump(mode="json"))
-    if selected.status != "succeeded":
+    elif selected.status != "succeeded":
         raise FileNotFoundError("This attempt has no completed report")
+    documents, unavailable = graph_report_documents(
+        root, run, selected, context, candidate=record
+    )
+    if record is not None:
+        data = record.model_dump(mode="json")
+        data["documents"] = documents
+        if unavailable:
+            data["documents_unavailable"] = unavailable
+        return DashboardReport(kind="evaluation", data=data)
     siblings = [s for s in stages if s.node_id == scope.project_node_id]
     if scope.stage_type == "dataset" and selected == max(
         siblings, key=lambda s: s.attempt
@@ -156,7 +166,11 @@ def graph_dashboard_report(
             scope.graph_run_id or "",
             context,
         )
-        return DashboardReport(kind="observation", data=details.model_dump(mode="json"))
+        data = details.model_dump(mode="json")
+        data["documents"] = documents
+        if unavailable:
+            data["documents_unavailable"] = unavailable
+        return DashboardReport(kind="observation", data=data)
     return DashboardReport(
         kind="observation",
         data={
@@ -168,5 +182,11 @@ def graph_dashboard_report(
             "summaries": [selected.message],
             "outputs": [ref.model_dump(mode="json") for ref in selected.output_refs],
             "files": [],
+            "documents": [document for document in documents],
+            **(
+                {"documents_unavailable": [entry for entry in unavailable]}
+                if unavailable
+                else {}
+            ),
         },
     )

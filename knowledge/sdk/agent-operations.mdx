@@ -71,6 +71,13 @@ print(json.dumps({"task_id": task.task_id, "status": task.status}))
 `{{pyromind.runtime:...}}` 环境声明的图必须使用上述 helper：它复制图，在 POST 前绑定
 当前环境值；原生 `create` 不解析这些声明。不要输出或保存绑定了凭据的请求图。
 
+新建 DataFlow 网关工作流使用
+[LLMConfigBuilderNode](../nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md)
+输出先接 `AnythingToString.anything`，再由其 `string` 输出接到
+`CustomCommandCPUNode.param`，满足平台严格类型校验。默认 `TokenPlan` + `Auto-fill` 由平台按
+执行用户取 Key，消费端解析 YAML，不在命令中展开实际 Key；`prepare_pipeline`
+负责生成该拓扑，提交仍走已校验图和上述 helper。
+
 helper 要求 `max_retries=0`，并核对训练答案字段与内置推理文件。明确的参数、鉴权拒绝
 可按错误修正；`WorkflowSubmissionUncertain` 表示创建结果未确认，须核对平台或回调，
 不能直接重投。取得真实 `task_id` 后保留它，后续查询复用该 ID。

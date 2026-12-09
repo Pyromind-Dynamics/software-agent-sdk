@@ -39,6 +39,7 @@ from pyromind_agent_server.echomind_tracer_batch_admin import (
 )
 from pyromind_common.platform.pcb_collection import PCB_REPORT_IMAGES
 from pyromind_common.platform.workflow_replay import get_json_path
+from pyromind_runtime.domain.batch_schedule import BatchReceipt
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
     to_storage_api_path,
@@ -78,6 +79,7 @@ class AcquisitionSample(BaseModel):
     images: list[str] = Field(default_factory=list)
     ground_truth: str | None = Field(min_length=1)
     image_sha256: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    record: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda v: not v)
 
 
 class TracerCollectionStatus(BaseModel):
@@ -91,6 +93,10 @@ class TracerCollectionStatus(BaseModel):
     ready_count: int = Field(default=0, ge=0)
     inflight_count: int = Field(default=0, ge=0)
     batch_mode: bool = False
+
+
+class TracerBatchClaim(Protocol):
+    def claim(self, receipt: BatchReceipt) -> None: ...
 
 
 class TracerAcquisitionTransport(Protocol):
@@ -277,7 +283,7 @@ class HttpTracerAcquisitionTransport:
         body: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         request_headers = {
-            "Authorization": f"Bearer {access_key}",
+            **({"Authorization": f"Bearer {access_key}"} if access_key else {}),
             **(headers or {}),
         }
         client = self._client or httpx.Client(
@@ -455,6 +461,7 @@ class TracerBatchMaterializer:
         samples: Sequence[AcquisitionSample],
         completed_sample_ids: set[str] | None = None,
         fixed_validation: bool = False,
+        provided_labels: bool = False,
     ) -> dict[AcquisitionSplit, list[dict[str, Any]]]:
         expected = {
             (
@@ -475,6 +482,7 @@ class TracerBatchMaterializer:
             for name in self.storage.list(prefix)
             if re.fullmatch(r"spans_[A-Za-z0-9_-]+\.parquet", name)
         )
+        compare = _supervision_value if provided_labels else _extract_json_result
         traces: dict[str, str | None] = {}
         if not shards:
             raise AcquisitionPaused(f"Tracer batch {batch.index} has no Parquet shards")
@@ -534,14 +542,11 @@ class TracerBatchMaterializer:
                 ):
                     raise AcquisitionPaused("Tracer span has no finalized ground truth")
                 ground_truth = ground_truths[0]
-                if any(
-                    _extract_json_result(gt) != _extract_json_result(ground_truth)
-                    for gt in ground_truths
-                ):
+                if any(compare(gt) != compare(ground_truth) for gt in ground_truths):
                     raise AcquisitionPaused("Tracer spans disagree on ground truth")
-                if task_id in traces and _extract_json_result(
-                    traces[task_id] or ""
-                ) != _extract_json_result(ground_truth):
+                if task_id in traces and compare(traces[task_id] or "") != compare(
+                    ground_truth
+                ):
                     raise AcquisitionPaused("Tracer spans disagree on ground truth")
                 traces[task_id] = ground_truth
         if traces.keys() != expected.keys():
@@ -557,6 +562,13 @@ class TracerBatchMaterializer:
                 "system_prompt": sample.system_prompt,
                 "user_prompt": sample.user_prompt,
             }
+            if provided_labels:
+                if sample.ground_truth is None or compare(
+                    traces[task_id] or ""
+                ) != compare(sample.ground_truth):
+                    raise AcquisitionPaused("Collected GT differs from its snapshot")
+                rows[sample.split].append({**sample.record, **row})
+                continue
             if sample.ground_truth is None:
                 if sample.image_sha256:
                     row["image_sha256"] = sample.image_sha256
@@ -684,6 +696,7 @@ class AcquisitionSimulationRunner:
         batch_materializer: TracerBatchMaterializer | None = None,
         tracer_admin_secret: str | None = None,
         platform_batch_trigger: bool = False,
+        batch_control: TracerBatchClaim | None = None,
         sleep: Callable[[float], None] = time.sleep,
         poll_seconds: float = 3,
         backpressure_timeout_seconds: float = 300,
@@ -704,6 +717,7 @@ class AcquisitionSimulationRunner:
         self.scheduler = scheduler or RuntimeGraphScheduler(projects_root=projects_root)
         self.batch_materializer = batch_materializer
         self.tracer_admin_secret = tracer_admin_secret or tracer_secret
+        self.batch_control = batch_control
         self.platform_batch_trigger = platform_batch_trigger
         self.sleep = sleep
         self.poll_seconds = poll_seconds
@@ -787,8 +801,9 @@ class AcquisitionSimulationRunner:
         materialize = (
             current.auto_start_graph_run and self.batch_materializer is not None
         )
-        fixed_validation = self.platform_batch_trigger and fixed_batch_validation(
-            self.published
+        provided_labels = current.source.input_format == "labeled_jsonl"
+        fixed_validation = provided_labels or (
+            self.platform_batch_trigger and fixed_batch_validation(self.published)
         )
         required_splits = {"train"} if fixed_validation else {"train", "val"}
         if materialize and (
@@ -820,7 +835,8 @@ class AcquisitionSimulationRunner:
             limit=current.requested_samples,
             balance_splits=materialize,
             dataset_labels=self.platform_batch_trigger
-            and dataset_labels_batch(self.published),
+            and dataset_labels_batch(self.published)
+            and not provided_labels,
         )
         attempted = set(current.attempted_sample_ids)
         completed = set(current.completed_sample_ids)
@@ -1045,7 +1061,7 @@ class AcquisitionSimulationRunner:
             )
             assistant_text = _assistant_text(response)
             reward = None
-            if sample.ground_truth is not None:
+            if sample.ground_truth is not None and not sample.record:
                 expected = _extract_json_result(sample.ground_truth)
                 reward = _score_prediction(
                     expected, _extract_json_result(assistant_text)
@@ -1282,10 +1298,24 @@ class AcquisitionSimulationRunner:
             batch=batch,
             samples=samples,
             completed_sample_ids=completed_sample_ids,
-            fixed_validation=self.platform_batch_trigger
+            fixed_validation=simulation.source.input_format == "labeled_jsonl"
+            or self.platform_batch_trigger
             and fixed_batch_validation(self.published),
+            provided_labels=simulation.source.input_format == "labeled_jsonl",
         )
         if not batch.claimed:
+            if self.batch_control is not None:
+                self.batch_control.claim(
+                    BatchReceipt(
+                        batch_id=batch_id,
+                        batch_index=batch.index,
+                        tracer_resource_id=tracer.resource_id,
+                        release_id=self.published.release_id,
+                        created_at=simulation.created_at,
+                    )
+                )
+            elif simulation.source.input_format == "labeled_jsonl":
+                raise AcquisitionPaused("Tracer batch ownership is unavailable")
             if not self.platform_batch_trigger and not self.transport.claim_batch(
                 endpoint=tracer.endpoint or "",
                 admin_key=self.tracer_admin_secret,
@@ -1469,9 +1499,12 @@ def _sample_from_row(
 ) -> AcquisitionSample:
     sample_id = str(row.get("id") or "").strip()
     user_prompt = str(row.get("user_prompt") or row.get("prompt") or "").strip()
-    system_prompt = str(
-        row.get("system_prompt") or "You are a careful visual inspection assistant."
-    ).strip()
+    default_system = (
+        "You are a helpful assistant."
+        if source.input_format == "labeled_jsonl"
+        else "You are a careful visual inspection assistant."
+    )
+    system_prompt = str(row.get("system_prompt") or default_system).strip()
     raw_gt = row.get("gt", row.get("ground_truth"))
     if not sample_id:
         raise AcquisitionRuntimeError(f"Acquisition sample has no id at {location}")
@@ -1493,7 +1526,7 @@ def _sample_from_row(
         for value in image_values
         if str(value).strip()
     ]
-    if not images:
+    if not images and source.input_format != "labeled_jsonl":
         raise AcquisitionRuntimeError(f"Acquisition sample has no images at {location}")
     ground_truth = None
     if not dataset_labels:
@@ -1521,6 +1554,7 @@ def _sample_from_row(
         images=images,
         ground_truth=ground_truth,
         image_sha256=hashes,
+        record=dict(row) if source.input_format == "labeled_jsonl" else {},
     )
 
 
@@ -1669,6 +1703,13 @@ def _assistant_text(response: Mapping[str, Any]) -> str:
             if isinstance(item, dict) and item.get("type") == "text"
         )
     return ""
+
+
+def _supervision_value(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text.strip()
 
 
 def _extract_json_result(text: str) -> dict[str, Any] | None:

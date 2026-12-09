@@ -32,16 +32,45 @@
 - 新链路优先复用 DataFlow Storage 和 Operator 编排；生成、打分、过滤、去重等已有
   算子能覆盖的环节，尽量不要手写重复实现。
 - 使用 LLM 的 DataFlow 算子必须由 `LoggingLLMServing` 包装。
-- 用户提供打标模型网关时，CLI 使用 `gateway`（密钥只引用 `api_key_env`）；
-  平台准备和提交脚本在当前 Python 进程内存中，将 `PYROMIND_DATAFLOW_PROFILES` 的
-  `vision` 项整体替换为同一网关的端点、模型与已授权环境中的密钥。
-  本地试跑和全量使用同一网关；用户未指定时沿用执行环境的 profile。
-  不把网关地址与原平台 key 混用。
-  经校验 Tool 后的新 Python 进程必须重建相同配置；公开配置指纹不一致会拒绝提交。
+- 平台网关配置先连接 `LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，
+  再由 `AnythingToString.string` → `CustomCommandCPUNode.param` 传递，以满足平台严格类型校验。
+  转换后仍是 YAML。`prepare_pipeline` 默认显式选择 `TokenPlan` + `Auto-fill`，端点、模型分别取
+  当前 profile 的 `DF_API_BASE_URL`、`DF_MODEL_NAME` 实际值。下游解析 YAML 后设置
+  DataFlow 环境，Key 不写进命令。节点契约见
+  `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
+- 用户指定打标网关时，本地 CLI 使用 `gateway`（密钥只引用 `api_key_env`），平台图
+  使用同一端点、模型和授权来源。外部网关使用 `source="Custom"` 和该网关的授权 Key，
+  不将新端点与 Token Plan Key 混用。沙箱小样继续使用当前进程的完整 profile；
+  不把实际 Key 写进小样记录、脚本和报告。
 - LLM 批处理必须分批调用（`BATCH_SIZE`，可用 `DF_BATCH_SIZE` 调整）、增量写入
   （append 模式，每批 flush 落盘）、每批更新 `progress.json`（供
   [挂载进度读取](../../storage-progress.md) 观测），并内置断点续跑（启动时统计已处理行数并跳过）；
   否则全量运行无法观测进度、中断后只能从头重跑。
+
+## 指定 LLM 来源、端点和模型
+
+不传 `llm_config` 时默认使用 Token Plan 和当前 DF profile 的端点、模型。
+用户在对话中指定公开配置时，通过 `LLMConfigOptions` 覆盖，示例如下：
+
+```python
+from pyromind_common.platform.llm_config import LLMConfigOptions
+from pyromind_common.platform.scene_options import PipelineOptions
+
+options = PipelineOptions(
+    input_path="/workspace/datasets/source.jsonl",
+    script_path="public_data/data-preparation/pipeline.py",
+    llm_config=LLMConfigOptions(
+        source="TokenPlan",
+        endpoint="https://gateway.example/v1",
+        model="approved-model",
+    ),
+)
+```
+
+示例端点、模型须替换为用户确认值。外部网关将 `source` 设为 `Custom`，
+其 Key 从同一 profile 已授权的 `DF_API_KEY` 在提交时绑定，不传给
+`LLMConfigOptions`，也不写进准备图。沙箱小样使用该 profile 的实际 Key，
+在进程内构造相同 YAML；Agent 不主动查询或落盘 Token Plan Key。
 
 ## 平台全量输入
 

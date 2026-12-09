@@ -1,0 +1,249 @@
+from dataclasses import replace
+
+import pytest
+
+from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.domain.commands import CreateProjectCommand
+from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
+from pyromind_runtime.ports.harness import DelegatedRole, SessionSpec
+
+from .fake_adapter import FakeAdapter
+from .test_preparation import (
+    preparation_setup as preparation_setup,
+    ready_request as ready_request,
+)
+
+
+@pytest.fixture
+async def queued_preparation(preparation_setup, ready_request, tmp_path):
+    preparation, owner, policy = preparation_setup
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(root, FakeAdapter(), preparation_store=preparation)
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=owner.conversation_id,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(root),
+                preparation_policy=policy,
+                tool_allowlist=("set_preparation_plan",),
+                development_tool_allowlist=("read", "ask_user"),
+                command_allowlist=("create_project",),
+                delegated_roles=(DelegatedRole(name="eval"),),
+            ),
+            context,
+        )
+        before = preparation.get(owner)
+        baseline = PreparationBaseline(
+            run_id="baseline-1",
+            task_id="2297",
+            output_dir="/workspace/init/baseline-1",
+            status="completed",
+            purpose="training_plan",
+            cluster="test",
+            request=BaselineInputs(
+                source_path="/workspace/eval.jsonl",
+                dataset_path="/workspace/eval.jsonl",
+                dataset_sha256="a" * 64,
+                model_path="/workspace/models/base",
+                task_prompt="Evaluate the confirmed sample",
+                dataset_mapping={"user_prompt_field": "prompt"},
+            ),
+        )
+        state = preparation.save(
+            owner, before.model_copy(update={"baseline": baseline}), before.revision
+        )
+        store = runtime._store(owner.conversation_id)
+        store.append(
+            ProductEvent(
+                conversation_id=owner.conversation_id,
+                type="status.changed",
+                run_id="baseline-callback",
+                payload={"status": "running"},
+            )
+        )
+        runtime._queue_task(
+            store,
+            owner.conversation_id,
+            "preparation-evidence:baseline-1",
+            "preparation_evidence",
+            "The verified baseline is available.",
+        )
+        request = ready_request.model_copy(
+            update={
+                "baseline_run_id": baseline.run_id,
+                "training_method": "sft",
+                "route_evidence": "Use the completed baseline to prepare the Dataset.",
+            }
+        )
+        yield (
+            runtime,
+            preparation,
+            owner,
+            replace(context, preparation_revision=state.revision),
+            request,
+        )
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("start_execution", [True, False])
+async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
+    queued_preparation, start_execution
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    result = await runtime.preparation_call(
+        owner.conversation_id,
+        "set_preparation_plan",
+        request.model_copy(update={"start_execution": start_execution}).model_dump(
+            mode="json"
+        ),
+        context,
+    )
+    store = runtime._store(owner.conversation_id)
+    events = store.replay()
+    assert (
+        len(
+            [
+                event
+                for event in events
+                if event.type == "task.dispatched"
+                and event.payload.get("task_id") == "preparation-evidence:baseline-1"
+            ]
+        )
+        == 1
+    )
+    assert not any(
+        item.get("kind") == "preparation_evidence"
+        for item in store.load_snapshot().experiment_queue or ()
+    )
+    project = preparation.project(owner)
+    if start_execution:
+        assert result["phase"] == "executing" and project is not None
+        assert (
+            len(
+                [
+                    event
+                    for event in events
+                    if event.type == "task.queued"
+                    and event.payload.get("task_id")
+                    == f"project-start:{project.project_id}"
+                ]
+            )
+            == 1
+        )
+    else:
+        assert result == {
+            "phase": "ready",
+            "revision": context.preparation_revision + 1,
+        }
+        assert preparation.get(owner).plan is not None and project is None
+
+
+@pytest.mark.parametrize("kind", ["requirement", "chat_message", "unknown_internal"])
+async def test_pending_work_preserves_saved_plan_and_blocks_execution(
+    queued_preparation, kind
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    store = runtime._store(owner.conversation_id)
+    runtime._queue_task(
+        store, owner.conversation_id, "pending-user-work", kind, "Review"
+    )
+    result = await runtime.preparation_call(
+        owner.conversation_id,
+        "set_preparation_plan",
+        request.model_copy(update={"start_execution": True}).model_dump(mode="json"),
+        context,
+    )
+    assert result["phase"] == "ready" and result["execution_status"] == "blocked"
+    assert {"kind": kind, "task_id": "pending-user-work"} in result["blockers"]
+    assert "Plan saved" in result["message"]
+    assert preparation.get(owner).plan is not None
+    assert preparation.project(owner) is None
+    assert [
+        (item.get("task_id"), item.get("kind"))
+        for item in (store.load_snapshot().experiment_queue or ())
+    ] == [("pending-user-work", kind)]
+    with pytest.raises(ValueError, match="wait for queued requirements"):
+        await runtime.submit_command(
+            owner.conversation_id,
+            CreateProjectCommand(
+                command_id="create", expected_preparation_revision=result["revision"]
+            ),
+            context,
+        )
+
+
+@pytest.mark.parametrize("kind", ["input", "permission"])
+async def test_questions_and_permissions_still_block_project_start(
+    queued_preparation, kind
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    store = runtime._store(owner.conversation_id)
+    payload: JsonObject = (
+        {"request_id": "question", "questions": [{"id": "q", "prompt": "Confirm?"}]}
+        if kind == "input"
+        else {"permission_id": "authorization", "description": "Approve execution"}
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=owner.conversation_id,
+            type="input.requested" if kind == "input" else "permission.requested",
+            run_id="baseline-callback",
+            payload=payload,
+        )
+    )
+    result = await runtime.preparation_call(
+        owner.conversation_id,
+        "set_preparation_plan",
+        request.model_copy(update={"start_execution": True}).model_dump(mode="json"),
+        context,
+    )
+    assert result["phase"] == "ready" and result["execution_status"] == "blocked"
+    expected = (
+        {"kind": "input", "request_id": "question"}
+        if kind == "input"
+        else {"kind": "permission", "permission_id": "authorization"}
+    )
+    assert expected in result["blockers"]
+    saved = store.load_snapshot()
+    assert (len(saved.pending_inputs), len(saved.pending_permissions)) == (
+        (1, 0) if kind == "input" else (0, 1)
+    )
+    assert (
+        preparation.get(owner).plan is not None and preparation.project(owner) is None
+    )
+
+
+@pytest.mark.parametrize("invalid", ["entry", "revision"])
+async def test_failed_plan_submission_does_not_consume_baseline_notification(
+    queued_preparation, invalid
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
+    if invalid == "entry":
+        request = request.model_copy(update={"entry_task_id": "missing"})
+    else:
+        context = replace(
+            context, preparation_revision=context.preparation_revision - 1
+        )
+    with pytest.raises(ValueError):
+        await runtime.preparation_call(
+            owner.conversation_id,
+            "set_preparation_plan",
+            request.model_dump(mode="json"),
+            context,
+        )
+    assert preparation.get(owner) == before
+    store = runtime._store(owner.conversation_id)
+    assert [
+        item.get("task_id") for item in store.load_snapshot().experiment_queue or ()
+    ] == ["preparation-evidence:baseline-1"]
+    assert not any(event.type == "task.dispatched" for event in store.replay())

@@ -12,6 +12,7 @@ from pydantic import Field, JsonValue, model_validator
 
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.persisted_payload import without_platform_key_references
 
 
 def new_id() -> str:
@@ -33,6 +34,7 @@ def fingerprint(value: object) -> str:
 def check_persistable(value: JsonValue) -> None:
     """Reject credential containers and temporary URLs, including nested configs."""
     if isinstance(value, dict):
+        value = without_platform_key_references(value)
         for key, item in value.items():
             normalized = key.lower().replace("-", "_")
             if normalized in {

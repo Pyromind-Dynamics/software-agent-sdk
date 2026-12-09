@@ -108,6 +108,7 @@ original pages before answering.
 | [EarlyFusionConfigBuilderNode](nodes/EarlyFusionConfigBuilderNode/EarlyFusionConfigBuilderNode.md) | 为 YOLO 多视图训练生成 Early Fusion 通道配置 | nodes, earlyfusionconfigbuildernode, yolo, 多视图 |
 | [GRPOTrainingExtraConfigBuilderNode](nodes/GRPOTrainingExtraConfigBuilderNode/GRPOTrainingExtraConfigBuilderNode.md) | GRPOTrainingExtraConfigBuilderNode 节点的功能、输入输出、参数与运行说明 | nodes, grpotrainingextraconfigbuildernode |
 | [Inference](nodes/Inference/Inference.md) | Inference 节点的功能、输入输出、参数与运行说明 | nodes, inference |
+| [LLMConfigBuilderNode](nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md) | 生成 LLM 配置 YAML；TokenPlan 自动填 Key，经 AnythingToString 连线到自定义命令 | nodes, llmconfigbuildernode, tokenplan, dataflow |
 | [LoadAnythingFromFileNode](nodes/LoadAnythingFromFileNode/LoadAnythingFromFileNode.md) | LoadAnythingFromFileNode 节点的功能、输入输出、参数与运行说明 | nodes, loadanythingfromfilenode |
 | [LoadDataset](nodes/LoadDataset/LoadDataset.md) | LoadDataset 节点的功能、输入输出、参数与运行说明 | nodes, loaddataset |
 | [LoadImage](nodes/LoadImage/LoadImage.md) | LoadImage 节点的功能、输入输出、参数与运行说明 | nodes, loadimage |

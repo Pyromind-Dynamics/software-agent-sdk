@@ -364,6 +364,42 @@ def test_submission_requires_platform_wandb_builder(builder, studio_http, direct
         assert graph["nodes"][0]["data"]["config"]["wandb_api_key"] == api_key
 
 
+@pytest.mark.parametrize("api_key", [None, "Auto-fill"])
+def test_sft_submission_uses_platform_wandb_autofill_without_local_key(
+    monkeypatch, studio_http, direct_sdk, api_key
+):
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+    config = {} if api_key is None else {"wandb_api_key": api_key}
+    graph = {
+        "name": "training",
+        "nodes": [
+            {
+                "id": "tracking",
+                "data": {
+                    "nodeType": "PyroMindWandbConfigBuilderNode",
+                    "config": config,
+                },
+            },
+            {"id": "sft", "data": {"nodeType": "ModelTrainSFTNode", "config": {}}},
+        ],
+        "edges": [
+            {
+                "source": "tracking",
+                "sourceHandle": "wandb_config",
+                "target": "sft",
+                "targetHandle": "wandb_config",
+            }
+        ],
+    }
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "111", "name": "training", "status": "Pending"}})
+    )
+
+    assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+    assert studio_http.requests[0][1]["workflow"] == graph
+    assert graph["nodes"][0]["data"]["config"] == config
+
+
 def _inference_graph():
     output = "/workspace/datasets/eval/run with spaces"
     paths = (

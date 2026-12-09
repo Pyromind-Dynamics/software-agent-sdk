@@ -36,6 +36,7 @@ from pyromind_common.platform.checkpoint_graph import (
     train_submission_filename,
 )
 from pyromind_common.platform.credentials import materialize_runtime_environment
+from pyromind_common.platform.llm_config import dataflow_command_node
 from pyromind_common.platform.paths import WORKSPACE_ROOT, to_storage_api_path
 from pyromind_common.platform.recipe import (
     VERIFIED_DATASET_SAMPLE,
@@ -225,7 +226,7 @@ def prepare_workflow(
 
 
 def validate_sft_tracking(workflow: dict[str, Any]) -> None:
-    """Reject a connected SFT tracking config with an empty WORB API key."""
+    """Allow platform auto-fill while rejecting explicitly empty tracking keys."""
     nodes = {
         str(node["id"]): node["data"]
         for node in workflow.get("nodes", [])
@@ -244,11 +245,15 @@ def validate_sft_tracking(workflow: dict[str, Any]) -> None:
         ):
             continue
         config = tracking.get("config")
-        key = config.get("wandb_api_key") if isinstance(config, dict) else None
+        key = (
+            config.get("wandb_api_key", "Auto-fill")
+            if isinstance(config, dict)
+            else None
+        )
         if not isinstance(key, str) or not key.strip():
             raise ValueError(
-                "SFT requires a platform WORB API key. Configure "
-                "PyroMindWandbConfigBuilderNode.wandb_api_key. The deployed SFT "
+                "SFT requires a platform WORB API key. Use the default Auto-fill "
+                "for PyroMindWandbConfigBuilderNode.wandb_api_key. The deployed SFT "
                 "node cannot disable W&B by leaving this field empty."
             )
 
@@ -624,14 +629,12 @@ def submit_workflow(
 def _check_dataset_sample(
     workflow: dict[str, Any], sample_dir: str | Path | None
 ) -> None:
-    nodes = workflow.get("nodes", [])
-    data = nodes[0].get("data", {}) if len(nodes) == 1 else {}
-    command = data.get("config", {}).get("command")
-    recipe = (
-        read_prepared_dataset_recipe(command)
-        if data.get("nodeType") == "CustomCommandCPUNode" and isinstance(command, str)
-        else None
-    )
+    try:
+        _, config = dataflow_command_node(workflow)
+    except ValueError as exc:
+        raise ValueError(f"Dataset workflow topology is invalid: {exc}") from exc
+    command = config.get("command")
+    recipe = read_prepared_dataset_recipe(command) if isinstance(command, str) else None
     if recipe is None or recipe.replay_of_task_id:
         raise ValueError(
             "Prepare the formal Dataset Studio graph with prepare_pipeline"

@@ -14,6 +14,7 @@ from pyromind_common.platform.workflow_replay import (
     get_json_path,
     prepare_replay_binding,
     replay_runtime_config,
+    workflow_sha256,
 )
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
@@ -143,6 +144,35 @@ def archived_graphs(monkeypatch):
         refs, "select_consolidation_evidence", lambda *a, **kw: evidence()
     )
     return store, receipts, evidence, auxiliary
+
+
+def test_wandb_autofill_freezes_without_a_historical_credential_task(archived_graphs):
+    store, receipts, evidence, _ = archived_graphs
+    receipt = receipts["sdk:2"]
+    workflow = deepcopy(receipt.workflow)
+    workflow["nodes"].append(
+        {
+            "id": "wandb",
+            "data": {
+                "nodeType": "PyroMindWandbConfigBuilderNode",
+                "config": {"wandb_api_key": "Auto-fill", "wandb_project": "project"},
+            },
+        }
+    )
+    binding = receipt.replay_binding.model_copy(
+        update={"workflow_sha256": workflow_sha256(workflow)}
+    )
+    receipts["sdk:2"] = receipt.model_copy(
+        update={"workflow": workflow, "replay_binding": binding}
+    )
+
+    train = refs.consolidation_references(store, evidence())["train"]
+    assert isinstance(train, dict)
+    assert train["wandb_credential_task_id"] is None
+    candidate = train["runtime_candidate"]
+    assert isinstance(candidate, dict)
+    assert "wandb_credential_task_id" not in candidate
+    assert candidate["workflow"] == workflow
 
 
 @pytest.mark.parametrize("python", ["python3", "python3 -u"])

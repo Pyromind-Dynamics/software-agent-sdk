@@ -49,7 +49,11 @@ RSI 的模块导航、状态、任务尝试和历史选择由宿主维护。Data
 
 方法绑定加载时所选的任务、报告和尝试，不允许 HTML 覆盖 Project、taskId、reportId 或任意请求 URL。当前能力无法唯一定位时明确返回 unavailable。
 
-getReport 的 observation data 保留原 metrics/files/summaries，并通过 documents 返回当前已验证报告版本的原始结构化JSON，支持项目特有字段。最多4份、每份48KiB，缺失或超限通过 documents_unavailable 明确说明，不静默截断成完整报告。
+getReport 的外层 data 保留原 metrics/files/summaries 或模型版本摘要，供旧看板兼容。业务正文从 `data.documents` 读取，每项的 `data` 原样保留 Agent 定义的 JSON 字段。稳定的是查询方法、报告角色和来源绑定，不要求不同 Project 使用同一套报告字段。
+
+研发侧根据已验证交付回执关联的主报告输出读取正文，避免把宿主提取后的回执当原报告；飞轮侧根据发布节点、所选轮次、执行尝试与 checkpoint 的已登记报告引用读取当轮正文。页面按 `role` / `source_role` 选择报告，不固定数组位置、研发版本 ID 或文件路径。发布固定 HTML，执行层产出当轮报告，壳负责授权查询。
+
+正文最多4份、每份48KiB。缺少绑定、鉴权失败、读取失败或超限通过 documents_unavailable 明确说明，不扫描目录猜文件、不返回其他轮次报告，也不把版本汇总当成正文。旧 Dataset/Train 轮次若只登记了 JSONL 或模型、没有报告来源，就保留标准产物详情并说明正文未登记。
 
 ## 训练指标
 

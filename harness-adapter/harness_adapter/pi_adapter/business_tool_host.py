@@ -48,7 +48,10 @@ from harness_adapter.version_tools import (
 )
 from harness_adapter.workflow_validation import check_workflow_resources
 from pyromind_common.platform.auth import parse_auth_token_from_cookie_header
-from pyromind_common.platform.credentials import WORB_API_KEY_ENV
+from pyromind_common.platform.credentials import (
+    WORB_API_KEY_ENV,
+    is_dataset_key_parameter,
+)
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
 from pyromind_common.sdk.tool import ToolDefinition
@@ -572,7 +575,19 @@ def _validate_persisted_execution(
     metadata: dict[str, Any],
 ) -> None:
     for node in workflow["nodes"]:
-        validate_persisted_payload(node["data"].get("config", {}))
+        data = node["data"]
+        config = data.get("config", {})
+        if (
+            data.get("nodeType") == "LLMConfigBuilderNode"
+            and isinstance(config, dict)
+            and config.get("source") == "Custom"
+            and isinstance(key := config.get("api_key"), str)
+            and is_dataset_key_parameter(key)
+        ):
+            config = {
+                name: value for name, value in config.items() if name != "api_key"
+            }
+        validate_persisted_payload({"nodeType": data.get("nodeType"), "config": config})
     validate_persisted_payload(workflow.get("execution_argos", []))
     validate_persisted_payload(metadata)
     registry = _ToolConversationFacade(context).state.secret_registry

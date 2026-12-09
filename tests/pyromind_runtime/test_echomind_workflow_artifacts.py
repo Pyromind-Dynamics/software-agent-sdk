@@ -88,6 +88,45 @@ def archived_wandb_workflow(tmp_path: Path) -> tuple[Path, TrainWorkflowSpec, st
     return tmp_path, spec, key
 
 
+def test_train_autofill_submits_without_a_wandb_credential_source(monkeypatch):
+    spec = TrainWorkflowSpec(
+        task_name="train",
+        conversation_id=uuid4().hex,
+        cluster="cn-east-1",
+        workflow_prepared=True,
+        workflow={
+            "nodes": [
+                {
+                    "id": "wandb",
+                    "data": {
+                        "nodeType": "PyroMindWandbConfigBuilderNode",
+                        "config": {"wandb_api_key": "Auto-fill"},
+                    },
+                }
+            ],
+            "edges": [],
+        },
+    )
+    client = Mock()
+    client.studio.create.return_value.task_id = 42
+    monkeypatch.setattr(echomind_train_backend, "_client", lambda **_: client)
+    lookup = Mock(side_effect=AssertionError("Auto-fill must use platform credentials"))
+    monkeypatch.setattr(
+        PlatformTrainWorkflowBackend, "_archived_credential_receipt", lookup
+    )
+    monkeypatch.delenv("WANDB_API_KEY", raising=False)
+
+    assert (
+        PlatformTrainWorkflowBackend().submit_workflow(spec=spec, request_context=None)
+        == "42"
+    )
+    lookup.assert_not_called()
+    submitted = client.studio.create.call_args.args[0].workflow
+    assert submitted["nodes"][0]["data"]["config"]["wandb_api_key"] == "Auto-fill"
+    assert spec.workflow is not None
+    assert spec.workflow["nodes"][0]["data"]["config"]["wandb_api_key"] == "Auto-fill"
+
+
 def test_train_resolves_archived_wandb_key_only_in_submission(
     monkeypatch, caplog, archived_wandb_workflow
 ):

@@ -28,6 +28,7 @@ HELPER_SOURCE_FILES = (
     "platform/__init__.py",
     "platform/paths.py",
     "platform/credentials.py",
+    "platform/llm_config.py",
     "platform/reward_worker.py",
     "platform/inspection.py",
     "platform/progress.py",
@@ -50,6 +51,7 @@ _REQUIREMENTS = (
     "pydantic>=2.0.0",
     "requests>=2.28.0",
     "filelock>=3.20.1",
+    "PyYAML>=6.0",
 )
 
 

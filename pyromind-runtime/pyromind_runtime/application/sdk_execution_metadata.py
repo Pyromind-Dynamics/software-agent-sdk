@@ -15,7 +15,14 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from pyromind_common.platform.credentials import matches_bound_profile_command
+from pyromind_common.platform.credentials import (
+    is_dataset_key_parameter,
+    matches_bound_profile_command,
+)
+from pyromind_common.platform.llm_config import (
+    dataflow_command_node,
+    dataflow_llm_config,
+)
 from pyromind_common.platform.recipe import (
     RecipeAsset,
     compose_recipe,
@@ -149,10 +156,21 @@ def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
             key = config.get("wandb_api_key")
             if key is not None and not isinstance(key, str):
                 raise ValueError("Invalid W&B credential reference")
-            if key:
+            if key and not (
+                data["nodeType"] == "PyroMindWandbConfigBuilderNode"
+                and key == "Auto-fill"
+            ):
                 config["wandb_api_key"] = "WANDB_API_KEY"
         if data["nodeType"] == "RewardItemBuilderCustomNode":
             portable_reward_config(config)
+        if data["nodeType"] == "LLMConfigBuilderNode":
+            key = config.get("api_key")
+            if key is not None and not isinstance(key, str):
+                raise ValueError("Invalid LLM credential reference")
+            if config.get("source") == "TokenPlan" and key:
+                config["api_key"] = "Auto-fill"
+            elif config.get("source") == "Custom":
+                config.pop("api_key", None)
     for edge in edges:
         if not isinstance(edge, dict):
             raise ValueError("Invalid Studio edge")
@@ -174,15 +192,11 @@ def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
 
 
 def _dataset_worker_config(workflow: JsonObject) -> JsonObject | None:
-    nodes = workflow.get("nodes")
-    if not isinstance(nodes, list) or len(nodes) != 1 or workflow.get("edges") != []:
+    try:
+        _, config = dataflow_command_node(workflow)
+    except ValueError:
         return None
-    node = nodes[0]
-    data = node.get("data") if isinstance(node, dict) else None
-    if not isinstance(data, dict) or data.get("nodeType") != "CustomCommandCPUNode":
-        return None
-    config = data.get("config")
-    return config if isinstance(config, dict) else None
+    return config
 
 
 def matches_legacy_dataset_workflow(
@@ -220,7 +234,7 @@ def _validate_metadata(request: _ExecutionMetadata, context: RequestContext) -> 
         if not isinstance(data, dict):
             raise ValueError("Invalid workflow node data")
         config = data.get("config", {})
-        validate_persisted_payload(config)
+        validate_persisted_payload({"nodeType": data.get("nodeType"), "config": config})
         if isinstance(config, dict):
             command = config.get("command")
             if isinstance(command, str):
@@ -268,7 +282,11 @@ def submitted_sdk_dataset_recipe(workflow: JsonObject) -> DatasetRecipeReceipt |
     prepared = read_prepared_dataset_recipe(command)
     if prepared is None:
         return None
-    if prepared.uses_labeling_gateway:
+    builder = dataflow_llm_config(workflow)
+    if builder is not None:
+        if not prepared.uses_labeling_gateway:
+            raise ValueError("Unexpected Dataset LLM configuration binding")
+    elif prepared.uses_labeling_gateway:
         if not isinstance(config.get("param"), str) or not config["param"]:
             raise ValueError("Missing Dataset labeling credential binding")
         config["param"] = "DF_API_KEY"
@@ -303,21 +321,13 @@ class IndependentReplayNeedsStudio(ValueError):
 
 
 def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -> None:
-    nodes = workflow.get("nodes")
-    node = nodes[0] if isinstance(nodes, list) and len(nodes) == 1 else None
-    data = node.get("data") if isinstance(node, dict) else None
-    config = data.get("config") if isinstance(data, dict) else None
+    config = _dataset_worker_config(workflow)
     command = config.get("command") if isinstance(config, dict) else None
     invalid = ValueError(
         "平台任务未执行这份完整配方的导出、校验和小样条数检查。"
         "请用完整 Dataset 配方提交换批小样。"
     )
-    if not (
-        isinstance(command, str)
-        and isinstance(data, dict)
-        and data.get("nodeType") == "CustomCommandCPUNode"
-        and workflow.get("edges") == []
-    ):
+    if not isinstance(command, str):
         raise invalid
     before, begin, rest = recipe.command_template.partition("\n(\n")
     processing, end, verification = rest.rpartition("\n)\n")
@@ -335,7 +345,8 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
         embedded = submitted_sdk_dataset_recipe(workflow)
         if embedded is not None and embedded != recipe:
             raise invalid
-        if recipe.uses_labeling_gateway:
+        builder = dataflow_llm_config(workflow)
+        if recipe.uses_labeling_gateway and builder is None:
             env["DF_API_KEY"] = "$param"
         expected, expected_command = compose_recipe(
             input_path=recipe.source_path,
@@ -356,6 +367,7 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             train_fields=recipe.train_fields,
             train_uses_validation=recipe.train_uses_validation,
             runtime_setup=recipe.runtime_setup,
+            llm_config_binding=builder is not None,
             verify_prepared_manifest=' --prepared-manifest "$recipe_input"'
             in verification,
         )
@@ -537,6 +549,14 @@ def _bind_sdk_metadata(
         if request.dataset_recipe is not None and request.dataset_recipe != embedded:
             raise ValueError("Dataset recipe differs from the submitted command")
         request.dataset_recipe = embedded
+        builder = dataflow_llm_config(request.workflow)
+        if (
+            builder is not None
+            and builder.get("source") == "Custom"
+            and isinstance(key := builder.get("api_key"), str)
+            and is_dataset_key_parameter(key)
+        ):
+            builder.pop("api_key")
     if platform_archive:
         request.workflow = portable_sdk_workflow(request.workflow)
         validate_persisted_payload(request.workflow)

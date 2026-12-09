@@ -3,11 +3,13 @@
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import cast
 
 from pyromind_runtime.application.project_observations import project_observations
+from pyromind_runtime.application.stage_analysis import artifact_belongs_to_execution
 from pyromind_runtime.application.versions import Versions, snapshot_result
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -19,7 +21,13 @@ from pyromind_runtime.domain.dashboards import (
 )
 from pyromind_runtime.domain.observations import ObservationOverview
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
-from pyromind_runtime.domain.versions import fingerprint
+from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.versions import ArtifactVersion, fingerprint
+from pyromind_runtime.ports.storage import (
+    BoundedStorageReader,
+    EvaluationStorage,
+    EvaluationStorageUnavailableError,
+)
 
 
 def automatic_dashboard_instruction(
@@ -321,9 +329,13 @@ def dashboard_catalog(scope: DashboardContext) -> JsonObject:
             "getReport": {
                 "kind": "observation or evaluation",
                 "data": (
-                    "metrics/files/summaries/checks/issues; optional documents "
-                    "contains bounded original JSON for verified report versions. "
-                    "Use actual inspect report_sample fields."
+                    "Host metadata and legacy summaries are separate from documents. "
+                    "documents contains original report JSON unchanged in each data "
+                    "field. Select by role (primary_report, analysis_report or report) "
+                    "and source_role/logical_key shown by inspect, never array index "
+                    "or a fixed version ID. Business fields are Project-specific. "
+                    "documents_unavailable explains missing bindings or reads; do not "
+                    "treat a registration receipt as the original report."
                 ),
             },
             "getSamples": {
@@ -392,11 +404,80 @@ def dashboard_catalog(scope: DashboardContext) -> JsonObject:
     }
 
 
+def _dashboard_report_source(
+    versions: Versions,
+    project_id: str,
+    artifact: ArtifactVersion,
+    snapshot: ConversationSnapshot | None,
+    project_node_id: str | None,
+) -> tuple[ArtifactVersion, str, str | None] | None:
+    if snapshot is not None and snapshot.project is not None:
+        project = snapshot.project
+        runs = [
+            run
+            for run in snapshot.experiment_executions or ()
+            if run.project_id == project.project_id
+            and run.stage_id == project_node_id
+            and run.role_id == "main"
+            and artifact.id in run.registered_report_ids
+        ]
+        if len(runs) == 1 and runs[0].plan_sequence == project.plan_sequence:
+            run = runs[0]
+            task = next(
+                (task for task in project.plan.tasks if task.id == run.task_id), None
+            )
+            if task is not None and task.report_output is not None:
+                producers = {
+                    producer.id: producer.source.task_id
+                    for producer in versions.store.list_runs(project_id)
+                }
+                if not artifact_belongs_to_execution(artifact, run, producers):
+                    return None
+                role = task.report_output.name
+                if (
+                    artifact.manifest.output_role == role
+                    and not artifact.logical_key.endswith("/delivery-report")
+                ):
+                    return artifact, "primary_report", role
+                parents = [
+                    parent
+                    for parent in artifact.manifest.parents
+                    if parent.relation == role
+                ]
+                if len(parents) != 1:
+                    return None
+                source = versions.store.get_version(project_id, parents[0].version_id)
+                if (
+                    source.project_id != project_id
+                    or source.kind not in {"report", "evaluation"}
+                    or source.state not in {"ready", "reference_only"}
+                    or not artifact_belongs_to_execution(source, run, producers)
+                    or source.manifest.output_role not in {None, role}
+                ):
+                    return None
+                return source, "primary_report", role
+        if any(
+            job.project_id == project.project_id
+            and job.stage_id == project_node_id
+            and job.status == "ready"
+            and job.report_version_id == artifact.id
+            for job in snapshot.stage_analyses
+        ):
+            return artifact, "analysis_report", artifact.manifest.output_role
+    if artifact.logical_key.endswith("/delivery-report"):
+        return None
+    return artifact, "report", artifact.manifest.output_role
+
+
 def dashboard_report_documents(
     versions: Versions,
     conversation_id: str,
     report_ids: tuple[str, ...],
     context: RequestContext,
+    *,
+    snapshot: ConversationSnapshot | None = None,
+    project_node_id: str | None = None,
+    storage_factory: Callable[[RequestContext], EvaluationStorage] | None = None,
 ) -> tuple[list[JsonObject], list[JsonObject]]:
     project = versions.project(conversation_id, context, create=False)
     if project is None:
@@ -406,16 +487,52 @@ def dashboard_report_documents(
         ]
     documents: list[JsonObject] = []
     unavailable: list[JsonObject] = []
+    storage = None
     for identity in report_ids[:4]:
         try:
             artifact = versions.store.get_version(project.id, identity)
-            text = versions.snapshots.read_text(
-                snapshot_result(artifact), context, max_bytes=48 * 1024
+            if artifact.project_id != project.id or artifact.kind not in {
+                "report",
+                "evaluation",
+            }:
+                raise ValueError("Invalid report version")
+            source_binding = _dashboard_report_source(
+                versions, project.id, artifact, snapshot, project_node_id
             )
+            if source_binding is None:
+                unavailable.append(
+                    {
+                        "report_version_id": identity,
+                        "code": "raw_report_binding_unavailable",
+                    }
+                )
+                continue
+            source, role, source_role = source_binding
+            reference_only = source.state == "reference_only"
+            if reference_only:
+                if storage is None and storage_factory is not None:
+                    storage = storage_factory(context)
+                if not isinstance(storage, BoundedStorageReader):
+                    unavailable.append(
+                        {
+                            "report_version_id": identity,
+                            "code": "bounded_storage_unavailable",
+                        }
+                    )
+                    continue
+                payload = storage.read_bounded(
+                    to_storage_api_path(snapshot_result(source).storage_ref), 48 * 1024
+                )
+                text = payload.decode("utf-8")
+            else:
+                text = versions.snapshots.read_text(
+                    snapshot_result(source), context, max_bytes=48 * 1024
+                )
             body = json.loads(text)
             if not isinstance(body, dict) or len(text.encode()) > 48 * 1024:
                 raise ValueError("Dashboard report must be a bounded JSON object")
-        except (OSError, ValueError):
+            json.dumps(body, allow_nan=False)
+        except (OSError, ValueError, LookupError, EvaluationStorageUnavailableError):
             unavailable.append(
                 {
                     "report_version_id": identity,
@@ -424,7 +541,16 @@ def dashboard_report_documents(
             )
         else:
             documents.append(
-                {"report_version_id": identity, "data": cast(JsonObject, body)}
+                {
+                    "report_version_id": identity,
+                    "source_version_id": source.id,
+                    "role": role,
+                    "source_role": source_role,
+                    "logical_key": source.logical_key,
+                    "sha256": "sha256:" + hashlib.sha256(text.encode()).hexdigest(),
+                    "reference_only": reference_only,
+                    "data": cast(JsonObject, body),
+                }
             )
     unavailable.extend(
         {"report_version_id": identity, "code": "document_count_limit"}

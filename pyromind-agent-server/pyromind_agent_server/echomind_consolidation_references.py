@@ -22,6 +22,7 @@ from pyromind_agent_server.echomind_train_backend import (
 from pyromind_agent_server.echomind_train_runtime import (
     TrainRuntimeError,
 )
+from pyromind_common.platform.llm_config import dataflow_llm_config
 from pyromind_common.platform.workflow_replay import replay_runtime_config
 from pyromind_common.tools.utils.training_source import (
     WANDB_BUILDER_NODE_TYPES,
@@ -218,6 +219,12 @@ def _declared_runtime(
         return _binding_required()
     try:
         runtime = replay_runtime_config(receipt.workflow, binding)
+        llm_config = (
+            dataflow_llm_config(receipt.workflow)
+            if receipt.dataset_recipe is not None
+            and receipt.dataset_recipe.uses_labeling_gateway
+            else None
+        )
         for path in binding.assets:
             if normalize_workspace_path(path) != path:
                 raise ValueError("Frozen asset paths must be canonical Storage paths.")
@@ -239,7 +246,8 @@ def _declared_runtime(
         receipt.dataset_recipe is not None
         and receipt.dataset_recipe.uses_labeling_gateway
     ):
-        runtime["dataflow_credential_task_id"] = receipt.task_id
+        if llm_config is None or llm_config.get("source") != "TokenPlan":
+            runtime["dataflow_credential_task_id"] = receipt.task_id
     assets: JsonObject = {}
     for path, digest in binding.assets.items():
         assets[path] = {"path": path, "sha256": digest}

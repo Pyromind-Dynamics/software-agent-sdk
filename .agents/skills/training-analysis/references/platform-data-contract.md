@@ -6,16 +6,17 @@
 
 ## 定位策略(优先级从高到低)
 
-1. **节点 config 直接取凭证**: `task_workflow_result` 响应自带全部节点 config——
-   训练节点的 `data.config.wandb_config` 文本块(含 `WANDB_API_KEY`/`WANDB_PROJECT`),
-   或 `PyroMindWandbConfigBuilderNode` 的 `data.config` 结构化字段
-   (`wandb_api_key`/`wandb_project`/`wandb_name`)。无需额外接口。
+1. **节点 config 定位配置**: `task_workflow_result` 响应自带节点 config。
+   训练节点的 `data.config.wandb_config` 可能包含已解析的 `WANDB_*` YAML；
+   `PyroMindWandbConfigBuilderNode` 的 `wandb_project`/`wandb_name` 可用于定位 run。
+   Builder 的 `wandb_api_key` 默认是 `Auto-fill`，不把该输入当作查询凭据。
 2. **训练节点日志提取 run id**: 训练节点(节点类型含 `Train`,如
    `ModelTrainSFTNode`)→ `internal/logs/node/raw?nodeId={node_id}&taskId={task_id}`
    → stdout 中 `wandb: setting up run <run_id>`(或 `View run at` 行中的 url)。
-3. **PyroMindWandbConfigBuilderNode 输出接口(回退)**: config 未含凭证时查
+3. **PyroMindWandbConfigBuilderNode 输出接口**: config 未含已解析凭证时查
    `internal/output/node/raw?node_code={node_id}&task_id={task_id}`,输出文本含
-   `wandb_config:` 块。
+   `wandb_config:` 块。平台执行时已按执行账号填充真实 Key，查询使用此输出，
+   不要求用户重新提供 Key；解析出的真实 Key 不回显或写入报告与固化图。
 4. **用户 run URL**：从 `/{entity}/{project}/runs/{run_id}` 提取 run 标识。新节点对应 [上海 WORB](https://worb-cn-east-1.pyromind-asia.cn/)，历史公有云链接使用 `wandb.ai`。
 5. **DSL 匹配**: `wandb_project`(project 名)+ `wandb_name`(display_name)过滤。
 6. **时间窗口**: 按任务执行时间匹配最近 finished runs。

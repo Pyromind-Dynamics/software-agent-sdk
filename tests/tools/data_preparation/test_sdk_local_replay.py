@@ -12,6 +12,7 @@ import httpx
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import yaml
 from PIL import Image
 from pyromind_sdk.client.studio import StudioClient
 
@@ -19,6 +20,7 @@ from pyromind_common.platform import (
     preparation as platform_preparation,
     workflows as platform_workflows,
 )
+from pyromind_common.platform.llm_config import LLMConfigOptions, dataflow_llm_config
 from pyromind_common.platform.preparation import (
     LocalDatasetExecutionError,
     LocalFiles,
@@ -134,7 +136,9 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         )
     (root / "prepare.py").write_text(prepare_script)
     (root / "pipeline.py").write_text(
-        "import os\nassert os.environ.get('DF_API_KEY')\n" + copy_script
+        "import os, sys\nassert os.environ.get('DF_API_KEY')\n"
+        "print(os.environ['DF_API_KEY'])\n"
+        "print(os.environ['DF_API_KEY'], file=sys.stderr)\n" + copy_script
     )
     if optional_export:
         metadata = {
@@ -179,8 +183,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     (root / "export.py").write_text(
         "import json, os, sys\n"
         "from pathlib import Path\n"
-        "print(os.environ['DF_API_KEY'])\n"
-        "print(os.environ['DF_API_KEY'], file=sys.stderr)\n"
+        "assert 'DF_API_KEY' not in os.environ\n"
         "source, output = map(Path, sys.argv[1:])\n"
         "rows = []\n"
         "for line in source.read_text().splitlines():\n"
@@ -206,7 +209,8 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             )
         assert command[:2] == ["sh", "-c"]
         key = sdk_model_profiles["text"]["DF_API_KEY"]
-        assert kwargs["env"]["param"] == key and key not in command[2]
+        assert yaml.safe_load(kwargs["env"]["param"])["api_key"] == key
+        assert key not in command[2]
         assert "PYROMIND_DATAFLOW_PROFILES" not in kwargs["env"]
         assert " -m venv " not in command[2]
         return real_process(
@@ -226,6 +230,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         sft_export_script_path="export.py",
         input_path=f"/workspace/{source.name}",
         model_profile="text",
+        llm_config=LLMConfigOptions(
+            source="Custom"
+            if original_task and field == "messages" and sample_count == 2
+            else "TokenPlan"
+        ),
         batch_label_source="dataset",
         replay_of_task_id=original_task,
     )
@@ -369,12 +378,19 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     assert sdk_model_profiles["text"]["DF_API_KEY"] not in persisted
     result = json.loads(persisted)
     config = result["workflow"]["nodes"][0]["data"]["config"]
+    builder = dataflow_llm_config(result["workflow"])
+    assert builder is not None
     if original_task:
         assert result["schema_version"] == 1
         assert result["run_id"] == str(sdk_run_id)
-        assert config["param"] == "DF_API_KEY"
+        assert "param" not in config
+        if builder["source"] == "Custom":
+            assert "api_key" not in builder
+        else:
+            assert builder["api_key"] == "Auto-fill"
     else:
-        assert config["param"].startswith("{{pyromind.dataset-key:")
+        assert "param" not in config
+        assert builder["api_key"] == "Auto-fill"
         assert "Replay requires 1-5 manifest rows" not in config["command"]
     assert "/target-workspace" in config["command"]
     assert ("--train-only" in config["command"]) is not uses_validation

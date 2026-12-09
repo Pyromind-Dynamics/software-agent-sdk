@@ -83,6 +83,16 @@ python3 .agents/skills/data-processing/scripts/preparation/verify_training_split
 `pyromind_common.platform.workflows.submit_workflow`；
 多片任务使用 `pyromind_common.platform.workflows.submit_workflow_batch`。
 
+使用网关 LLM 的平台数据处理图由 `prepare_pipeline` 连接
+`LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，再由
+`AnythingToString.string` → `CustomCommandCPUNode.param`。平台严格校验要求该显式
+字符串转换；转换后的配置仍是 YAML 文本。
+默认 `source="TokenPlan", api_key="Auto-fill"`，`endpoint`、`model` 采用当前
+profile 的 `DF_API_BASE_URL`、`DF_MODEL_NAME` 实际值；用户可指定其他端点、模型和来源。
+命令从 `param` 的 YAML 中读取 `api_key`，不把实际 Key 写进命令、配方或报告。
+沙箱小样仍使用当前获授权的 profile，不调用平台 Builder。
+节点契约与最小 DSL 见 `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
+
 ## SDK 最小示例
 
 从当前会话目录运行，先初始化路径；再按当前阶段只选一个入口。

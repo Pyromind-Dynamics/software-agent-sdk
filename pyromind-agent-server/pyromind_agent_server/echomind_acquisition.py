@@ -38,6 +38,9 @@ class AcquisitionSource(BaseModel):
     train_uri: str = Field(min_length=1, max_length=4000)
     val_uri: str = Field(min_length=1, max_length=4000)
     image_root: str = Field(min_length=1, max_length=4000)
+    input_format: Literal["split_jsonl", "labeled_jsonl"] = "split_jsonl"
+    origin_uri: str | None = Field(default=None, max_length=4000)
+    offset: int = Field(default=0, ge=0)
     image_layout: Literal["pcb_report_directory"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -67,6 +70,7 @@ class AcquisitionSimulation(BaseModel):
     simulation_id: str
     project_id: str
     request_id: str = Field(min_length=1, max_length=256)
+    release_id: str | None = None
     status: AcquisitionStatus = "pending"
     source: AcquisitionSource
     requested_samples: int = Field(gt=0)

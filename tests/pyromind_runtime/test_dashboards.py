@@ -27,6 +27,11 @@ from pyromind_runtime.domain.observations import MetricConfig, MetricPoint, Sour
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
+from pyromind_runtime.domain.versions import (
+    ArtifactVersion,
+    SnapshotSource,
+    VersionManifest,
+)
 from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
@@ -376,14 +381,28 @@ async def test_selected_unreported_attempt_never_reads_other_attempt_report(
 def test_custom_report_documents_are_bounded_and_keep_project_fields():
     versions = Mock(spec=Versions)
     versions.project.return_value = SimpleNamespace(id="version-project")
-    artifact = Mock()
-    artifact.state = "ready"
-    artifact.manifest.storage_ref = "/workspace/frozen/report.json"
-    artifact.manifest.manifest_ref = None
-    artifact.manifest.digest = "digest"
+    artifact = ArtifactVersion(
+        id="one",
+        project_id="version-project",
+        kind="report",
+        logical_key="custom/report",
+        version_no=1,
+        registration_key="report",
+        state="ready",
+        manifest=VersionManifest(
+            source=SnapshotSource(text="{}"),
+            target="/workspace/frozen/report.json",
+            request_digest="digest",
+            storage_ref="/workspace/frozen/report.json",
+            digest="digest",
+        ),
+    )
     versions.store = Mock()
     versions.snapshots = Mock()
-    versions.store.get_version.return_value = artifact
+    versions.store.get_version.side_effect = [
+        artifact,
+        artifact.model_copy(update={"id": "two"}),
+    ]
     versions.snapshots.read_text.side_effect = [
         '{"pcb_custom_distribution":{"bridges":3}}',
         "not json",
@@ -392,12 +411,9 @@ def test_custom_report_documents_are_bounded_and_keep_project_fields():
     documents, unavailable = dashboard_report_documents(
         versions, "c", ("one", "two"), caller
     )
-    assert documents == [
-        {
-            "report_version_id": "one",
-            "data": {"pcb_custom_distribution": {"bridges": 3}},
-        }
-    ]
+    assert len(documents) == 1
+    assert documents[0]["report_version_id"] == "one"
+    assert documents[0]["data"] == {"pcb_custom_distribution": {"bridges": 3}}
     assert unavailable == [
         {"report_version_id": "two", "code": "unreadable_invalid_or_oversized_document"}
     ]

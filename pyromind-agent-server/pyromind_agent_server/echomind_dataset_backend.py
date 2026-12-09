@@ -34,7 +34,9 @@ from pyromind_agent_server.echomind_train_runtime import (
 )
 from pyromind_agent_server.echomind_workflow_storage import build_runtime_storage
 from pyromind_common.platform.credentials import materialize_runtime_environment
+from pyromind_common.platform.llm_config import dataflow_llm_config
 from pyromind_common.platform.recipe import dataset_public_profile
+from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.ports.observation_source import ObservationForbiddenError
@@ -75,6 +77,29 @@ class PlatformDatasetWorkflowBackend(PlatformTrainWorkflowBackend):
             task_id=spec.dataflow_credential_task_id,
             task_kind="data_preparation",
         )
+        llm_config = dataflow_llm_config(workflow)
+        if llm_config is not None:
+            source_config = dataflow_llm_config(source.workflow)
+            if (
+                source_config is None
+                or llm_config.get("source") != "Custom"
+                or any(
+                    llm_config.get(name) != source_config.get(name)
+                    for name in ("source", "endpoint", "model")
+                )
+                or llm_config.get("api_key") not in (None, "")
+            ):
+                raise DatasetRuntimeError(
+                    "DataFlow LLM configuration differs from source"
+                )
+            key = _sdk_llm_builder_key(
+                source.workflow,
+                spec.dataflow_credential_task_id,
+                request_context,
+                spec.cluster,
+            )
+            llm_config["api_key"] = key
+            return (key,)
         target = _cpu_command_config(workflow)
         if target.get("param") != "DF_API_KEY":
             raise DatasetRuntimeError("Missing DataFlow credential reference")
@@ -214,15 +239,15 @@ def _legacy_profile(command: str) -> dict[str, str]:
     return profile
 
 
-def _sdk_dataflow_profile(
-    source: dict[str, Any], task_id: str, context: RequestContext | None, cluster: str
-) -> tuple[str, dict[str, str]]:
+def _accepted_dataflow_workflow(
+    task_id: str, context: RequestContext | None, cluster: str
+) -> dict[str, Any]:
     if context is None or not (context.cookie or context.authorization):
         raise RuntimeCredentialUnavailableError(
             "Reading the Dataset task requires its owner's Studio session."
         )
     try:
-        accepted = asyncio.run(
+        return asyncio.run(
             read_accepted_workflow(task_id, replace(context, x_cluster=cluster))
         )
     except ObservationForbiddenError:
@@ -233,6 +258,33 @@ def _sdk_dataflow_profile(
         raise DatasetRuntimeError(
             "The accepted Dataset workflow could not be read."
         ) from None
+
+
+def _sdk_llm_builder_key(
+    source: dict[str, Any], task_id: str, context: RequestContext | None, cluster: str
+) -> str:
+    accepted = _accepted_dataflow_workflow(task_id, context, cluster)
+    config = dataflow_llm_config(accepted)
+    if (
+        config is None
+        or config.get("source") != "Custom"
+        or portable_sdk_workflow(accepted) != portable_sdk_workflow(source)
+    ):
+        raise DatasetRuntimeError("The accepted LLM workflow differs from its archive.")
+    key = config.get("api_key")
+    if (
+        not isinstance(key, str)
+        or key in {"Auto-fill", "DF_API_KEY"}
+        or not re.fullmatch(r"[A-Za-z0-9./_+=-]{8,512}", key)
+    ):
+        raise DatasetRuntimeError("Missing archived DataFlow LLM credential")
+    return key
+
+
+def _sdk_dataflow_profile(
+    source: dict[str, Any], task_id: str, context: RequestContext | None, cluster: str
+) -> tuple[str, dict[str, str]]:
+    accepted = _accepted_dataflow_workflow(task_id, context, cluster)
     remote_id, remote = _cpu_node(accepted)
     source_id, config = _cpu_node(source, historical=True)
     if source_id is not None and source_id != remote_id:

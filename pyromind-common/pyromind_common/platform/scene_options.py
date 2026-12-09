@@ -7,6 +7,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from pyromind_common.platform.llm_config import LLMConfigOptions
+
 
 BatchLabelSource = Literal["dataset", "collection"]
 
@@ -118,6 +120,14 @@ class PipelineOptions(BaseModel):
             "Use none for pure Python/AVI work without model credentials, text "
             "for the conversation model, or vision for managed image work. "
             "Resume inherits the prior profile when omitted."
+        ),
+    )
+    llm_config: LLMConfigOptions | None = Field(
+        default=None,
+        description=(
+            "Platform LLM Config Builder settings. Defaults to TokenPlan/Auto-fill "
+            "with the selected profile endpoint and model. Custom uses the "
+            "selected profile's authorized DF_API_KEY at submission."
         ),
     )
     python_only: bool = Field(

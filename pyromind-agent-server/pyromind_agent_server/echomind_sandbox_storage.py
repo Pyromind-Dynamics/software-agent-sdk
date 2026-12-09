@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import UTC, datetime
@@ -20,6 +21,11 @@ from pyromind_agent_server.echomind_runtime_access import (
     refresh_runtime_access,
 )
 from pyromind_agent_server.echomind_runtime_credentials import RuntimeCredentialStore
+from pyromind_agent_server.echomind_snapshot_media import (
+    MAX_SNAPSHOT_MEDIA_BYTES,
+    SNAPSHOT_MEDIA_WORKER,
+    SnapshotMediaFile,
+)
 from pyromind_agent_server.evaluation_storage import (
     REPORT_MAX_BYTES,
     build_evaluation_storage,
@@ -39,7 +45,10 @@ from pyromind_runtime.domain.project_storage import (
     ProjectStorageBinding,
     StorageProxyConfig,
 )
-from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.storage_paths import (
+    from_storage_api_path,
+    to_storage_api_path,
+)
 from pyromind_runtime.infrastructure.file_project_storage import (
     FileProjectStorageBindingStore,
 )
@@ -348,6 +357,180 @@ class SandboxEvaluationStorage:
             except Exception:
                 continue
         return {original for original, source, _ in entries if source in copied}
+
+    def _snapshot_path(self, path: str) -> str:
+        try:
+            storage_path = to_storage_api_path(path)
+        except (TypeError, ValueError):
+            raise EvaluationStorageUnavailableError(
+                "Invalid snapshot media path"
+            ) from None
+        parts = PurePosixPath(storage_path).parts
+        if (
+            len(parts) < 6
+            or parts[1] != ".pyromind-agent"
+            or parts[3] != "tracer-batches"
+        ):
+            raise EvaluationStorageUnavailableError(
+                "Snapshot media must stay in authorized tracer-batches"
+            )
+        return self._write_path(storage_path)
+
+    def _snapshot_media(
+        self, operation: str, files: list[Any], *, directory: str | None = None
+    ) -> Iterator[dict[str, Any]]:
+        def execute(batch: list[Any]) -> dict[str, Any]:
+            request: dict[str, Any] = {"operation": operation, "files": batch}
+            if directory is not None:
+                request["directory"] = directory
+            encoded = json.dumps(request, ensure_ascii=False)
+            if len(encoded.encode()) > 96 * 1024:
+                raise EvaluationStorageUnavailableError(
+                    "Snapshot media argument exceeds the limit"
+                )
+            try:
+                _require_sandbox(
+                    self.client,
+                    self.binding.config,
+                    require_writable=operation == "copy",
+                )
+                response = self.client.exec_command(
+                    self.binding.config.sandbox_id,
+                    [
+                        "python3",
+                        "-c",
+                        SNAPSHOT_MEDIA_WORKER,
+                        self.binding.config.mount_root,
+                        encoded,
+                        str(MAX_SNAPSHOT_MEDIA_BYTES),
+                    ],
+                    timeout=120,
+                )
+                if response.returncode != 0 or len(response.output) > 2 * 1024 * 1024:
+                    raise ValueError
+                result = json.loads(response.output)
+                if (
+                    not isinstance(result, dict)
+                    or result.get("ok") is not True
+                    or not isinstance(result.get("files"), dict)
+                ):
+                    raise ValueError
+                return result["files"]
+            except Exception:
+                raise EvaluationStorageUnavailableError(
+                    "Snapshot media copy or checksum verification failed"
+                ) from None
+
+        batch: list[Any] = []
+        for item in files:
+            candidate = [*batch, item]
+            size = len(
+                json.dumps(
+                    {
+                        "operation": operation,
+                        "directory": directory,
+                        "files": candidate,
+                    },
+                    ensure_ascii=False,
+                ).encode()
+            )
+            if batch and (len(candidate) > 100 or size > 96 * 1024):
+                yield execute(batch)
+                batch = [item]
+            else:
+                batch = candidate
+        if batch:
+            yield execute(batch)
+
+    def copy_snapshot_media(
+        self, sources: list[str], directory: str
+    ) -> dict[str, SnapshotMediaFile]:
+        if not self.require_writable_mount:
+            raise EvaluationStorageUnavailableError(
+                "Read-only Storage cannot create media snapshots"
+            )
+        try:
+            target = to_storage_api_path(directory).rstrip("/")
+        except (TypeError, ValueError):
+            raise EvaluationStorageUnavailableError(
+                "Invalid snapshot media directory"
+            ) from None
+        self._snapshot_path(target + "/.snapshot-media")
+        if not any(
+            PurePosixPath(target).is_relative_to(prefix)
+            for prefix in self.write_prefixes
+        ):
+            raise EvaluationStorageUnavailableError(
+                "Snapshot media requires an authorized destination directory"
+            )
+        try:
+            entries = {source: to_storage_api_path(source) for source in sources}
+        except (TypeError, ValueError):
+            raise EvaluationStorageUnavailableError(
+                "Invalid snapshot media source"
+            ) from None
+        copied: dict[str, Any] = {}
+        for result in self._snapshot_media(
+            "copy", list(dict.fromkeys(entries.values())), directory=target
+        ):
+            copied.update(result)
+        if set(copied) != set(entries.values()):
+            raise EvaluationStorageUnavailableError(
+                "Snapshot media response omitted a source"
+            )
+        files: dict[str, SnapshotMediaFile] = {}
+        for original, source in entries.items():
+            record = copied[source]
+            checksum = record.get("sha256") if isinstance(record, dict) else None
+            size = record.get("size") if isinstance(record, dict) else None
+            if (
+                not isinstance(checksum, str)
+                or re.fullmatch(r"[0-9a-f]{64}", checksum) is None
+                or type(size) is not int
+                or not 0 < size <= MAX_SNAPSHOT_MEDIA_BYTES
+            ):
+                raise EvaluationStorageUnavailableError(
+                    "Invalid snapshot media checksum response"
+                )
+            path = f"{target}/{checksum}{PurePosixPath(source).suffix.lower()}"
+            if record.get("path") != path:
+                raise EvaluationStorageUnavailableError(
+                    "Snapshot media response changed the destination"
+                )
+            self._snapshot_path(path)
+            files[original] = {
+                "path": from_storage_api_path(path),
+                "sha256": checksum,
+                "size": size,
+            }
+        return files
+
+    def verify_snapshot_media(self, files: list[dict]) -> None:
+        records = []
+        for item in files:
+            checksum, size = item.get("sha256"), item.get("size")
+            if (
+                not isinstance(item.get("path"), str)
+                or not isinstance(checksum, str)
+                or re.fullmatch(r"[0-9a-f]{64}", checksum) is None
+                or type(size) is not int
+                or not 0 < size <= MAX_SNAPSHOT_MEDIA_BYTES
+            ):
+                raise EvaluationStorageUnavailableError(
+                    "Invalid snapshot media manifest"
+                )
+            records.append(
+                {
+                    "path": self._snapshot_path(item["path"]),
+                    "sha256": checksum,
+                    "size": size,
+                }
+            )
+        for result in self._snapshot_media("verify", records):
+            if result:
+                raise EvaluationStorageUnavailableError(
+                    "Invalid snapshot media verification response"
+                )
 
     def write(self, path: str, payload: bytes) -> None:
         self._write_path(path)

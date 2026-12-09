@@ -64,7 +64,14 @@ const page = await pyromind.getMetrics({keys: ['实际指标 key']});
 
 不要自行注入 SDK、写 fetch/HTTP 地址、访问 parent、Cookie 或认证头。
 不要固化研发 taskId、reportVersionId 或 Project ID。宿主使用当前加载上下文查询。
-`getReport()` 返回当前报告，使用其 `kind` 区分报告类型、`data` 读取正文；`getSamples()` 和 `pyromindAsset(mediaId)` 仅在
+`getReport()` 的业务正文位于 `data.documents`，每项的 `data` 是 Agent 定义的原始
+JSON。根据 inspect 的真实样例和 `role`、`source_role` 选择报告，不固定数组位置、
+版本 ID 或 Storage 路径。`primary_report` 表示已绑定的主报告；报告字段、嵌套结构
+和图表由当前 Project 决定，壳不将业务正文改造成通用指标格式。
+外层 `kind` 和 `data` 中的指标摘要、版本记录、产物列表只提供兼容信息，不能当作
+原报告。`documents_unavailable` 或没有对应正文时显示未就绪/来源未登记，不拿
+汇总记录冒充报告。研发和飞轮沿用同一正文读取逻辑，只由壳切换到当轮来源。
+`getSamples()` 和 `pyromindAsset(mediaId)` 仅在
 capabilities 可用时使用，图片引用取自样本，不能猜 workspace 路径。
 
 Train 提交前的 `getContext()` 可能尚未提供 `getMetrics`。等待态持续调用

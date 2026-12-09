@@ -39,6 +39,8 @@ def compose_recipe(
     fixed_validation_path: str | None,
     replay_of_task_id: str | None,
     batch_label_source: BatchLabelSource | None = None,
+    prepared_gateway: bool | None = None,
+    llm_config_binding: bool = False,
 ) -> tuple[DatasetRecipeReceipt, str]:
     receipt, command = _compose_recipe(
         input_path=input_path,
@@ -51,5 +53,7 @@ def compose_recipe(
         fixed_validation_path=fixed_validation_path,
         replay_of_task_id=replay_of_task_id,
         batch_label_source=batch_label_source,
+        prepared_gateway=prepared_gateway,
+        llm_config_binding=llm_config_binding,
     )
     return DatasetRecipeReceipt.model_validate(receipt.model_dump()), command

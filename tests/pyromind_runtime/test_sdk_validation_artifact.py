@@ -129,6 +129,44 @@ async def test_dataset_replay_persists_shared_model_routing(
 
 
 @pytest.mark.parametrize(
+    ("source", "api_key", "allowed"),
+    [
+        ("Custom", "{{pyromind.dataset-key:text:" + "a" * 64 + "}}", True),
+        ("Custom", "private-key-must-not-persist", False),
+        ("TokenPlan", "private-key-must-not-persist", False),
+    ],
+)
+async def test_validation_only_persists_public_llm_builder_key_references(
+    validation_context, sdk_recipe_factory, source, api_key, allowed
+):
+    host = PiAdapter(
+        validation_context.workspace_root, terminal_backend="os-sandbox"
+    )._business_tools
+    graph = sdk_recipe_factory()["workflow"]
+    builder = next(
+        node["data"]["config"]
+        for node in graph["nodes"]
+        if node["data"]["nodeType"] == "LLMConfigBuilderNode"
+    )
+    builder.update(source=source, api_key=api_key)
+    details = {"raw_response": {"data": {"workflow": graph}}}
+    result = await host._publish_validated_workflow(details, validation_context)
+    if allowed:
+        path = validation_context.workspace_root / result["validated_workflow_path"]
+        assert json.loads(path.read_text()) == graph
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == result["sha256"]
+    else:
+        assert "artifact_unavailable" in result
+        assert "raw_response" not in details
+        assert not list(
+            (
+                validation_context.workspace_root / "public_data/workflow-validation"
+            ).glob("*.json")
+        )
+        assert "private-key-must-not-persist" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
     ("model_config", "protected_value"),
     [
         (

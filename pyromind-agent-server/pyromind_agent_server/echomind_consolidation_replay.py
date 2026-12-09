@@ -37,6 +37,10 @@ from pyromind_common.platform.dataset_replay import (
     MAX_IMAGE_BYTES as _MAX_IMAGE_BYTES,
     DatasetReplayPaths,
 )
+from pyromind_common.platform.llm_config import (
+    dataflow_command_node,
+    dataflow_llm_config,
+)
 from pyromind_common.platform.scene_core import DATAFLOW_RUNTIME_FILENAMES
 from pyromind_runtime.application.sdk_execution_metadata import _verify_replay_command
 from pyromind_runtime.domain.content import JsonObject
@@ -120,17 +124,7 @@ def _blocked(code: str, message: str) -> DatasetReplayResult:
 
 
 def _cpu_config(workflow: JsonObject) -> JsonObject:
-    nodes = workflow.get("nodes")
-    if not isinstance(nodes, list) or len(nodes) != 1 or workflow.get("edges") != []:
-        raise ValueError("Unsupported Dataset workflow")
-    node = nodes[0]
-    data = node.get("data") if isinstance(node, dict) else None
-    if not isinstance(data, dict) or data.get("nodeType") != "CustomCommandCPUNode":
-        raise ValueError("Dataset requires a CPU command node")
-    config = data.get("config")
-    if not isinstance(config, dict):
-        raise ValueError("Invalid CPU node")
-    return config
+    return dataflow_command_node(workflow)[1]
 
 
 def dataset_recipe_runtime(
@@ -141,18 +135,21 @@ def dataset_recipe_runtime(
     credential_task_id: str,
 ) -> JsonObject:
     frozen = deepcopy(workflow)
-    command_config = _cpu_config(frozen)
+    command_index, command_config = dataflow_command_node(frozen)
+    llm_config = dataflow_llm_config(frozen)
     command_config["command"] = recipe.command_template
-    if recipe.uses_labeling_gateway:
+    if recipe.uses_labeling_gateway and llm_config is None:
         command_config["param"] = "DF_API_KEY"
     runtime: JsonObject = {
         "workflow": frozen,
-        "command_binding_path": "nodes[0].data.config.command",
+        "command_binding_path": f"nodes[{command_index}].data.config.command",
         "command_template": recipe.command_template,
         "output_uri": f"/workspace/.pyromind-agent/{context.evidence.conversation_id}"
         "/echomind-runs/{graph_run_id}/{stage_run_id}/dataset",
     }
-    if recipe.uses_labeling_gateway:
+    if recipe.uses_labeling_gateway and (
+        llm_config is None or llm_config.get("source") != "TokenPlan"
+    ):
         runtime["dataflow_credential_task_id"] = credential_task_id
     return _validated_runtime(runtime, context.source_batch)
 
@@ -479,9 +476,11 @@ def _read_local_replay(
         raise ValueError("Local Dataset proof does not match the run and source task.")
     validate_persisted_payload(proof.model_dump(mode="json"))
     config = _cpu_config(proof.workflow)
+    llm_config = dataflow_llm_config(proof.workflow)
     param = config.get("param")
     if (
         recipe.uses_labeling_gateway
+        and llm_config is None
         and param != "DF_API_KEY"
         or not recipe.uses_labeling_gateway
         and param not in (None, "")

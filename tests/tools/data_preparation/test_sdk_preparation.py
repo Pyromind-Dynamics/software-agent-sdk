@@ -21,6 +21,7 @@ from pyromind_common.platform.evaluation_core import (
     EvaluationOptions,
     ValidationSelection,
 )
+from pyromind_common.platform.llm_config import LLMConfigOptions, dataflow_command_node
 from pyromind_common.platform.paths import StoragePathError, to_storage_api_path
 from pyromind_common.platform.preparation import (
     LocalFiles,
@@ -298,9 +299,27 @@ def test_pipeline_requires_model_configuration_before_freezing(
 
 
 @pytest.mark.parametrize("profile", ["text", "vision"])
-def test_pipeline_binds_model_credentials_only_to_the_transport_graph(
-    sdk_files, sdk_staging, sdk_run_id, processing_scripts, sdk_model_profiles, profile
+@pytest.mark.parametrize("source", ["TokenPlan", "Custom"])
+def test_pipeline_llm_builder_keeps_credentials_out_of_commands(
+    sdk_files,
+    sdk_staging,
+    sdk_run_id,
+    processing_scripts,
+    sdk_model_profiles,
+    profile,
+    source,
+    monkeypatch,
 ):
+    if source == "TokenPlan":
+        monkeypatch.setenv(
+            "PYROMIND_DATAFLOW_PROFILES",
+            json.dumps(
+                {
+                    name: {k: v for k, v in values.items() if k != "DF_API_KEY"}
+                    for name, values in sdk_model_profiles.items()
+                }
+            ),
+        )
     (sdk_files.root / "pipeline.py").write_text(
         MANAGED_IMAGE_PIPELINE if profile == "vision" else "print('model pipeline')\n"
     )
@@ -309,6 +328,7 @@ def test_pipeline_binds_model_credentials_only_to_the_transport_graph(
             script_path="pipeline.py",
             input_path="/workspace/input.jsonl",
             model_profile=profile,
+            llm_config=LLMConfigOptions(source=source),
         ),
         files=sdk_files,
         staging=sdk_staging,
@@ -324,8 +344,17 @@ def test_pipeline_binds_model_credentials_only_to_the_transport_graph(
     )
     transported = materialize_runtime_environment(graph)
     command = transported["nodes"][0]["data"]["config"]["command"]
-    assert f"export DF_API_KEY={key}" in command
-    assert sdk_model_profiles[profile]["DF_MODEL_NAME"] in command
+    builder = transported["nodes"][1]["data"]["config"]
+    assert builder["source"] == source
+    assert builder["api_key"] == ("Auto-fill" if source == "TokenPlan" else key)
+    assert builder["model"] == sdk_model_profiles[profile]["DF_MODEL_NAME"]
+    assert builder["endpoint"] == sdk_model_profiles[profile]["DF_API_BASE_URL"]
+    assert key not in command
+    assert graph["edges"][0]["sourceHandle"] == "llm_config"
+    assert graph["edges"][0]["targetHandle"] == "anything"
+    assert graph["nodes"][2]["data"]["nodeType"] == "AnythingToString"
+    assert graph["edges"][1]["sourceHandle"] == "string"
+    assert graph["edges"][1]["targetHandle"] == "param"
     assert key not in graph["nodes"][0]["data"]["config"]["command"]
 
 
@@ -628,9 +657,7 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
     validated = prepare_workflow(sdk_validator, dsl=dsl, name=graph["name"])
     parsed = read_prepared_dataset_recipe(command)
     assert parsed and parsed.model_dump(mode="json") == recipe
-    assert (
-        validated["nodes"][0]["data"]["config"] == graph["nodes"][0]["data"]["config"]
-    )
+    assert dataflow_command_node(validated)[1] == dataflow_command_node(graph)[1]
     with pytest.raises(ValueError, match="does not match"):
         read_prepared_dataset_recipe(command + "\necho changed")
     assert read_prepared_dataset_recipe("echo legacy") is None
@@ -666,19 +693,26 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
         key = sdk_model_profiles[profile]["DF_API_KEY"]
         assert key not in json.dumps(recipe)
         assert key not in command
-        assert 'export DF_API_KEY="$param"' in recipe["command_template"]
+        assert 'export DF_API_KEY="$param"' not in recipe["command_template"]
         transported = materialize_runtime_environment(validated)
-        config = transported["nodes"][0]["data"]["config"]
+        config = dataflow_command_node(transported)[1]
         assert config["command"] == command
-        assert config["param"] == key
+        assert "param" not in config
+        assert (
+            next(
+                node["data"]["config"]["api_key"]
+                for node in transported["nodes"]
+                if node["data"]["nodeType"] == "LLMConfigBuilderNode"
+            )
+            == "Auto-fill"
+        )
         sdk_model_profiles[profile]["DF_API_KEY"] = "renewed-credential"
         monkeypatch.setenv("PYROMIND_DATAFLOW_PROFILES", json.dumps(sdk_model_profiles))
         renewed = materialize_runtime_environment(validated)
-        assert renewed["nodes"][0]["data"]["config"]["param"] == "renewed-credential"
+        assert renewed == transported
         sdk_model_profiles[profile]["DF_MODEL_NAME"] = "another-model"
         monkeypatch.setenv("PYROMIND_DATAFLOW_PROFILES", json.dumps(sdk_model_profiles))
-        with pytest.raises(ValueError, match="changed"):
-            materialize_runtime_environment(validated)
+        assert materialize_runtime_environment(validated) == transported
 
 
 def test_saved_prediction_scoring_runs_examples_before_freezing(

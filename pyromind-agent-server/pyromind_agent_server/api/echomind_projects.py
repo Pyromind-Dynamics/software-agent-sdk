@@ -9,7 +9,7 @@ from functools import cache
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from filelock import AsyncFileLock, Timeout as FileLockTimeout
@@ -40,6 +40,7 @@ from pyromind_agent_server.echomind_acquisition import (
 )
 from pyromind_agent_server.echomind_acquisition_runtime import (
     AcquisitionSimulationRunner,
+    HttpTracerAcquisitionTransport,
     JsonlAcquisitionSampleSource,
     TracerBatchMaterializer,
 )
@@ -75,9 +76,13 @@ from pyromind_agent_server.echomind_inference_models import (
     ModelPreparationError,
     build_inference_model_preparer,
 )
+from pyromind_agent_server.echomind_jsonl_collection import prepare_jsonl_collection
 from pyromind_agent_server.echomind_platform_tracer import (
     is_platform_tracer_script,
     prepare_platform_tracer_setup,
+)
+from pyromind_agent_server.echomind_platform_tracer_batches import (
+    PlatformTracerBatchControl,
 )
 from pyromind_agent_server.echomind_projects import (
     ProjectClusterMismatchError,
@@ -149,6 +154,7 @@ from pyromind_agent_server.echomind_sample_batch import (
     read_run_sample_batch,
 )
 from pyromind_agent_server.echomind_sandbox_storage import (
+    SandboxEvaluationStorage,
     build_acquisition_storage,
     build_bound_evaluation_storage,
 )
@@ -3123,6 +3129,11 @@ async def _launch_collection_simulation(
             detail="Project runtime resources are not ready.",
         ) from exc
     if (
+        simulation.source.input_format == "labeled_jsonl"
+        and simulation.release_id != published.release_id
+    ):
+        raise HTTPException(409, "采集绑定的发布版本已变更，请重新发起采集。")
+    if (
         published.publication_mode != "production"
         or slot.status != "ready"
         or slot.active_release_id != published.release_id
@@ -3189,6 +3200,46 @@ async def _launch_collection_simulation(
         )
     except EvaluationStorageUnavailableError as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    batch_control = None
+    if platform_batch_trigger and isinstance(storage, SandboxEvaluationStorage):
+        transport = HttpTracerAcquisitionTransport()
+        tracer = slot.tracer
+        assert tracer is not None and tracer.resource_id and tracer.endpoint
+        batch_control = PlatformTracerBatchControl(
+            storage=storage,
+            project_id=project.project.project_id,
+            owner_user_id=context.user_id,
+            conversation_id=project.project.conversation_id,
+            tracer_resource_id=tracer.resource_id,
+            status=lambda: transport.status(
+                endpoint=tracer.endpoint or "", access_key=tracer_secret
+            ),
+        )
+    if simulation.source.input_format == "labeled_jsonl":
+        if batch_control is None:
+            raise HTTPException(409, "请先绑定本账号的后台 Storage Sandbox。")
+        source = simulation.source
+        directory = (
+            f"/workspace/.pyromind-agent/{UUID(project.project.conversation_id).hex}"
+            f"/tracer-batches/{simulation.simulation_id}"
+        )
+        prepared_source = await asyncio.to_thread(
+            prepare_jsonl_collection,
+            storage=storage,
+            source_path=source.origin_uri or source.train_uri,
+            offset=source.offset,
+            limit=simulation.requested_samples,
+            directory=directory,
+        )
+        prepared_source = prepared_source.model_copy(
+            update={
+                "origin_uri": source.origin_uri or source.train_uri,
+                "offset": source.offset,
+            }
+        )
+        simulation = AcquisitionSimulationStore(projects_root).save(
+            simulation.model_copy(update={"source": prepared_source})
+        )
     runner = AcquisitionSimulationRunner(
         projects_root=str(projects_root),
         project=project,
@@ -3197,6 +3248,7 @@ async def _launch_collection_simulation(
         tracer_secret=tracer_secret,
         tracer_admin_secret=tracer_admin_secret,
         platform_batch_trigger=platform_batch_trigger,
+        batch_control=batch_control,
         sample_source=JsonlAcquisitionSampleSource(_EvaluationStorageReader(storage)),
         batch_materializer=TracerBatchMaterializer(storage),
         scheduler=_runtime_scheduler(
