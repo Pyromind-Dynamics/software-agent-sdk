@@ -25,14 +25,13 @@ def comparison_evidence(
     for row in attempts:
         if (
             row["training_run"] != watch["training_run"]
-            or row["node"] != watch["config"]["node_id"]
+            or not checkpoint_attempt_matches(watch, row)
             or row["kind"] != "checkpoint"
             or row["step"] not in steps
         ):
             continue
-        prior = latest.get(row["step"])
-        if prior is None or prior["attempt"] < row["attempt"]:
-            latest[row["step"]] = row
+        # The ledger returns registration order; alias nodes have separate counters.
+        latest[row["step"]] = row
     if (
         not steps
         or set(latest) != steps
@@ -66,6 +65,19 @@ def comparison_evidence(
         }
         for step, row in sorted(latest.items())
     ]
+
+
+def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
+    """Keep legacy stage-scoped and task-scoped retries in one frozen dataset."""
+    config = watch["config"]
+    nodes = {config["node_id"], *config.get("node_aliases", [])}
+    if row["node"] not in nodes:
+        return False
+    return all(
+        row["config"].get(key) == config.get(key)
+        for key in ("sample_data", "recipe", "layout")
+        if key in config
+    )
 
 
 def load_checkpoint_baseline(

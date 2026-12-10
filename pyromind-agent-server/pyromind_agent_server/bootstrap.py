@@ -285,6 +285,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
     pi_adapter.set_plan_submission_handler(runtime.bind_plan_submission)
     pi_adapter.set_graph_repair_handler(runtime.graph_repair_proposal)
     pi_adapter.set_external_wait_provider(runtime.pending_external_tasks)
+    pi_adapter.set_turn_settlement_provider(runtime.can_settle_turn)
     checkpoint_evaluations = CheckpointEvaluations(
         service.conversations_dir, on_event=pi_adapter.wake_checkpoint_evaluations
     )

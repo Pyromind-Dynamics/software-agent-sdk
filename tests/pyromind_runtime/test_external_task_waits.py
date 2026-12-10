@@ -68,6 +68,8 @@ async def test_wait_uses_registered_work_for_the_current_main_run(waiting_runtim
         "running",
     )
     assert await runtime.pending_external_tasks("waiting", "new-user", context) == ()
+    assert await runtime.can_settle_turn("waiting", "origin", context)
+    assert not await runtime.can_settle_turn("waiting", "new-user", context)
     with pytest.raises(PermissionError):
         await runtime.pending_external_tasks(
             "waiting", "origin", RequestContext(user_id="other")
@@ -96,6 +98,7 @@ async def test_terminal_callback_releases_wait_without_suspending_resume(
         "waiting", task_id="platform-1", status="Succeeded"
     )
     assert await runtime.pending_external_tasks("waiting", "origin", context) == ()
+    assert not await runtime.can_settle_turn("waiting", "origin", context)
     assert len(adapter.external_task_notifications) == 1
     assert adapter.external_task_notifications[0][1].trigger_turn is True
     snapshot = FileProductStore(tmp_path / "waiting").load_snapshot()
@@ -119,3 +122,24 @@ async def test_adapter_wait_query_uses_its_own_session_context(tmp_path):
     assert calls == [("waiting", "origin", context)]
     with pytest.raises(ValueError, match="run_id"):
         await adapter._runner_request(session, "external_task.waiting", {})
+
+
+async def test_adapter_turn_settlement_uses_runtime_facts_and_session_context(tmp_path):
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    context = RequestContext(user_id="42")
+    session = _PiSession("waiting", tmp_path, PiSessionFiles(tmp_path), {}, context)
+    calls = []
+
+    async def can_settle(conversation_id, run_id, request_context, task_id):
+        calls.append((conversation_id, run_id, request_context, task_id))
+        return True
+
+    adapter.set_turn_settlement_provider(can_settle)
+    assert await adapter._runner_request(
+        session,
+        "execution.can_settle_turn",
+        {"run_id": "recovered", "task_id": "project-start:project"},
+    ) == {"can_settle": True}
+    assert calls == [("waiting", "recovered", context, "project-start:project")]
+    with pytest.raises(ValueError, match="run_id"):
+        await adapter._runner_request(session, "execution.can_settle_turn", {})

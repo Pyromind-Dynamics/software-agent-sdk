@@ -35,6 +35,10 @@ from pyromind_common.platform.evaluation_jobs import (
 )
 from pyromind_common.platform.recipe import dataset_submission_filename
 from pyromind_runtime.application.checkpoint_ready import contains_saved_checkpoints
+from pyromind_runtime.application.checkpoint_summary import (
+    checkpoint_attempt_matches,
+    comparison_evidence,
+)
 from pyromind_runtime.application.consolidation_repairs import (
     consolidation_repair_active,
 )
@@ -82,11 +86,14 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_comparison_task,
     checkpoint_eval_stage_id,
     checkpoint_eval_tasks,
-    checkpoint_evaluation_task,
+    checkpoint_watch_task,
     inference_paths,
     model_evaluation_tasks,
     submission_paths,
     validate_evaluation_inputs,
+)
+from pyromind_runtime.application.native_evaluation_delivery import (
+    completed_model_evaluations,
 )
 from pyromind_runtime.application.plan_artifact_delivery import (
     DATASET_REPORT_FORMAT_VERSION,
@@ -202,7 +209,11 @@ from pyromind_runtime.application.stage_analysis import (
 from pyromind_runtime.application.task_monitor import TaskMonitor
 from pyromind_runtime.application.train_observer import TrainObserver
 from pyromind_runtime.application.user_input_coordinator import UserInputCoordinator
-from pyromind_runtime.application.versions import Versions, VersionSnapshotError
+from pyromind_runtime.application.versions import (
+    Versions,
+    VersionSnapshotError,
+    snapshot_result,
+)
 from pyromind_runtime.application.workflow_completion import WorkflowCompletionHook
 from pyromind_runtime.domain.batch_schedule import (
     BatchScheduleConfig,
@@ -323,6 +334,7 @@ from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisResult,
 )
 from pyromind_runtime.domain.storage_paths import (
+    from_storage_api_path,
     normalize_workspace_path,
     resolve_conversation_storage_path,
     to_storage_api_path,
@@ -649,6 +661,8 @@ class ConversationRuntime:
         self._observation_replays: set[asyncio.Task[None]] = set()
         self._notification_retries: dict[str, asyncio.Task[None]] = {}
         self._read_recoveries: dict[str, asyncio.Task[None]] = {}
+        self._checkpoint_rechecks: dict[str, asyncio.Task[None]] = {}
+        self._checkpoint_dirty: set[str] = set()
         self._version_recovery_completed: set[str] = set()
         self._plan_recovery_checks: dict[str, tuple[int, float]] = {}
         self._active_subagents: dict[str, dict[str, SubagentActivity]] = {}
@@ -3308,20 +3322,22 @@ class ConversationRuntime:
         ):
             return None
         bindings = checkpoint_eval_tasks(project, store.preparation_policy())
-        task = checkpoint_comparison_task(
-            project,
-            bindings,
-            watch["config"]["node_id"],
-            watch["training_node"],
-        )
+        task = checkpoint_watch_task(project, store.preparation_policy(), watch)
         if task is None:
             return None
-        reference_ids = {item.task_id for item in task.inputs} & bindings.keys()
+        selection = (
+            checkpoint_comparison_task(
+                project, bindings, task.stage_id, watch["training_node"]
+            )
+            or task
+        )
+        reference_ids = {item.task_id for item in selection.inputs} & bindings.keys()
         criteria: JsonObject = {
-            "selection": task.description,
+            "evaluation_task_id": task.id,
+            "selection": selection.description,
             "ranking_direction": "Use '-' for lower-is-better metrics.",
             "completion_conditions": [
-                item.description for item in task.completion_conditions
+                item.description for item in selection.completion_conditions
             ],
             "evaluation_tasks": [
                 upstream.description
@@ -3505,14 +3521,32 @@ class ConversationRuntime:
         self, conversation_id: str, context: RequestContext | None
     ) -> None:
         self._notify_preparation(conversation_id, "project.changed")
-        if context is not None:
-            self._version_recovery_completed.discard(conversation_id)
-            self._schedule_read_recovery(
-                conversation_id,
-                self._store(conversation_id),
-                context,
-                recover_execution=False,
-            )
+        active = self._active.get(conversation_id)
+        context = context or (active.context if active else None)
+        if context is None or self._closing:
+            return
+        self._version_recovery_completed.discard(conversation_id)
+        self._checkpoint_dirty.add(conversation_id)
+        if conversation_id in self._checkpoint_rechecks:
+            return
+
+        async def reconcile() -> None:
+            try:
+                while conversation_id in self._checkpoint_dirty and not self._closing:
+                    self._checkpoint_dirty.discard(conversation_id)
+                    store = await self._authorized_store(conversation_id, context)
+                    await self.reconcile_versions(conversation_id, context)
+                    await self._recover_saved_project_step(
+                        store, await asyncio.to_thread(store.load_snapshot), context
+                    )
+            except Exception:
+                logger.exception(
+                    "Native evaluation reconciliation failed: %s", conversation_id
+                )
+            finally:
+                self._checkpoint_rechecks.pop(conversation_id, None)
+
+        self._checkpoint_rechecks[conversation_id] = asyncio.create_task(reconcile())
 
     async def _bind_sdk_project_task(
         self, store: FileProductStore, task_id: str, correlation: TaskCorrelation
@@ -3673,6 +3707,7 @@ class ConversationRuntime:
         *,
         binding_only: bool = False,
         failed_output_dirs: tuple[str, ...] = (),
+        invalidate_report: bool = False,
     ) -> None:
         snapshot = store.load_snapshot()
         previous = next(
@@ -3687,11 +3722,21 @@ class ConversationRuntime:
             run = run.model_copy(
                 update={"platform_task_ids": previous.platform_task_ids}
             )
-        if previous and previous.execution_outputs and not run.execution_outputs:
+        if (
+            previous
+            and previous.execution_outputs
+            and not run.execution_outputs
+            and not invalidate_report
+        ):
             run = run.model_copy(
                 update={"execution_outputs": previous.execution_outputs}
             )
-        if previous and previous.report_evidence_key and not run.report_evidence_key:
+        if (
+            previous
+            and previous.report_evidence_key
+            and not run.report_evidence_key
+            and not invalidate_report
+        ):
             run = run.model_copy(
                 update={"report_evidence_key": previous.report_evidence_key}
             )
@@ -3716,11 +3761,17 @@ class ConversationRuntime:
             and previous.report_state == "ready"
             and run.report_evidence_key == previous.report_evidence_key
             and run.report_ready_at_ms is None
+            and not invalidate_report
         ):
             run = run.model_copy(
                 update={"report_ready_at_ms": previous.report_ready_at_ms}
             )
-        if previous and previous.report_input_paths and not run.report_input_paths:
+        if (
+            previous
+            and previous.report_input_paths
+            and not run.report_input_paths
+            and not invalidate_report
+        ):
             run = run.model_copy(
                 update={"report_input_paths": previous.report_input_paths}
             )
@@ -3733,7 +3784,12 @@ class ConversationRuntime:
                     }
                 }
             )
-        if previous and not run.delivery_outputs and previous.delivery_outputs:
+        if (
+            previous
+            and not run.delivery_outputs
+            and previous.delivery_outputs
+            and not invalidate_report
+        ):
             run = run.model_copy(
                 update={
                     "delivery_command_id": previous.delivery_command_id,
@@ -3745,6 +3801,7 @@ class ConversationRuntime:
             and previous.report_state == "ready"
             and run.report_state != "ready"
             and run.state in {"queued", "preparing", "waiting_analysis", "succeeded"}
+            and not invalidate_report
         ):
             run = run.model_copy(
                 update={
@@ -4283,6 +4340,13 @@ class ConversationRuntime:
                     is not None,
                 ):
                     previous = previous_runs.get(run.run_id)
+                    if (
+                        run.run_id in verified_native
+                        and previous is not None
+                        and previous.state == "succeeded"
+                        and previous.report_state == "ready"
+                    ):
+                        continue
                     if previous and previous.preparation_run_id:
                         continue
                     if (
@@ -6765,11 +6829,14 @@ class ConversationRuntime:
                 snapshot.project.cluster,
             )
             if rows:
+                task_stages = {
+                    task.id: task.stage_id for task in snapshot.project.plan.tasks
+                }
                 nodes = []
                 for node in overview.nodes:
                     attempts = []
                     for row in rows:
-                        if row["node"] != node.id:
+                        if task_stages.get(row["node"], row["node"]) != node.id:
                             continue
                         receipt = row["receipt"]
                         attempts.append(
@@ -7922,16 +7989,24 @@ class ConversationRuntime:
         snapshot: ConversationSnapshot,
         project: ProjectView,
     ) -> set[str]:
+        verified, _ = await self._checkpoint_evaluation_evidence(
+            store, snapshot, project
+        )
+        return verified
+
+    async def _checkpoint_evaluation_evidence(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+    ) -> tuple[set[str], dict[str, set[tuple[str, str, int | None]]]]:
         ledger = self.checkpoint_evaluations
         if (
             ledger is None
             or not project.cluster
             or not self._uses_checkpoint_eval(store)
         ):
-            return set()
-        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
-        if not bindings:
-            return set()
+            return set(), {}
         owner = store.owner_id()
         watches = await asyncio.to_thread(
             ledger.watches, owner, project.cluster, conversation=project.conversation_id
@@ -7943,7 +8018,9 @@ class ConversationRuntime:
             project.project_id,
             project.cluster,
         )
-        verified = set()
+        verified: set[str] = set()
+        selected_models: dict[str, set[tuple[str, str, int | None]]] = {}
+        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
         for watch in watches:
             if watch["project"] != project.project_id or not watch["config"].get(
                 "managed"
@@ -7952,15 +8029,28 @@ class ConversationRuntime:
             training = self._plan_attempt(snapshot, project, watch["training_node"])
             if training is None or training.run_id != watch["training_run"]:
                 continue
-            stage_id = watch["config"]["node_id"]
+            target = checkpoint_watch_task(project, store.preparation_policy(), watch)
+            if target is None:
+                continue
+            watch = {
+                **watch,
+                "config": {**watch["config"], "node_aliases": [target.id]},
+            }
             summary = await asyncio.to_thread(ledger.summary, watch)
             if not summary or not isinstance(summary.get("path"), str):
                 continue
+            steps = await asyncio.to_thread(ledger.remember_watch_steps, watch, set())
+            if steps:
+                current = comparison_evidence(watch, attempts, steps)
+                if current is None or [
+                    row["attempt_id"] for row in current
+                ] != summary.get("attempt_ids"):
+                    continue
             selected = [
                 row
                 for row in attempts
                 if row["training_run"] == training.run_id
-                and row["node"] == stage_id
+                and checkpoint_attempt_matches(watch, row)
                 and row["kind"] == "checkpoint"
                 and row["step"] == summary.get("selected_step")
                 and row["id"] in summary.get("attempt_ids", [])
@@ -7974,7 +8064,7 @@ class ConversationRuntime:
                 receipt.get("phase") != "report_ready"
                 or not receipt.get("run_id")
                 or config.get("training_run") != training.run_id
-                or config.get("node_id") != stage_id
+                or config.get("node_id") != selected[0]["node"]
                 or config.get("step") != selected[0]["step"]
                 or config.get("checkpoint") != selected[0]["checkpoint"]
                 or not isinstance(config.get("model_path"), str)
@@ -7994,15 +8084,121 @@ class ConversationRuntime:
                 )
             ):
                 continue
+            selected_models.setdefault(training.run_id, set()).add(
+                (selected[0]["checkpoint"], config["model_path"], selected[0]["step"])
+            )
             verified.update(
                 run.run_id
                 for task in project.plan.tasks
-                if task.stage_id == stage_id
+                if task.id == target.id
                 and bindings.get(task.id) == training.task_id
                 and (run := self._plan_attempt(snapshot, project, task.id)) is not None
                 and not (run.platform_task_id or run.platform_task_ids)
             )
-        return verified
+        verified.update(
+            run.run_id
+            for task_id in completed_model_evaluations(
+                project,
+                store.preparation_policy(),
+                snapshot,
+                attempts,
+                selected_models=selected_models,
+            )
+            if (run := self._plan_attempt(snapshot, project, task_id)) is not None
+        )
+        return verified, selected_models
+
+    async def _register_native_evaluation_reports(
+        self, store: FileProductStore, context: RequestContext
+    ) -> None:
+        if self.checkpoint_evaluations is None or self.versions is None:
+            return
+        scope = store.conversation_dir.name
+        project = await self.get_project(scope, context)
+        if (
+            project is None
+            or not project.cluster
+            or not self._uses_checkpoint_eval(store)
+        ):
+            return
+        attempts = await asyncio.to_thread(
+            self.checkpoint_evaluations.attempts,
+            store.owner_id(),
+            scope,
+            project.project_id,
+            project.cluster,
+        )
+        snapshot = store.load_snapshot()
+        _, selected_models = await self._checkpoint_evaluation_evidence(
+            store, snapshot, project
+        )
+        completed = completed_model_evaluations(
+            project,
+            store.preparation_policy(),
+            snapshot,
+            attempts,
+            selected_models=selected_models,
+        )
+        for task_id, row in completed.items():
+            task = next(task for task in project.plan.tasks if task.id == task_id)
+            if any(
+                output.kind not in {"report", "evaluation"} for output in task.outputs
+            ):
+                continue
+            run = self._ensure_plan_attempt(store, project, task.id)
+            if run is None:
+                continue
+            receipt = row["receipt"]
+            evidence_key = fingerprint([row["id"], receipt])
+            if run.report_state == "ready" and run.report_evidence_key == evidence_key:
+                continue
+            version_project = await asyncio.to_thread(
+                self.versions.project, scope, context
+            )
+            if version_project is None:
+                continue
+            report_key = (
+                task.report_output.name
+                if task.report_output
+                else f"{task.id}-evaluation-report"
+            )
+            report = await asyncio.to_thread(
+                self.versions.save,
+                version_project,
+                f"native-evaluation:{run.run_id}:{evidence_key}",
+                SaveVersion(
+                    kind="report",
+                    logical_key=report_key,
+                    output_role=report_key,
+                    source=SnapshotSource(
+                        storage_ref=receipt["report_path"], filename="report.html"
+                    ),
+                    summary={"plan_execution": [run.plan_sequence, run.run_id]},
+                ),
+                context,
+            )
+            if report.state != "ready":
+                continue
+            outputs = {
+                output.name: from_storage_api_path(
+                    to_storage_api_path(
+                        receipt["report_path"]
+                        if output.kind == "report"
+                        else receipt["predictions_path"]
+                    )
+                )
+                for output in task.outputs
+            }
+            completed_run = run.model_copy(
+                update={
+                    "state": "succeeded",
+                    "waiting_reason": None,
+                    "blockers": (),
+                    "delivery_outputs": outputs,
+                    "report_evidence_key": evidence_key,
+                }
+            )
+            self._record_execution(store, with_plan_report(completed_run, report))
 
     async def _register_checkpoint_comparisons(
         self, store: FileProductStore, context: RequestContext
@@ -8021,37 +8217,100 @@ class ConversationRuntime:
         watches = await asyncio.to_thread(
             ledger.watches, context.user_id, project.cluster, conversation=scope
         )
+        artifacts = {
+            item.id: item
+            for item in await asyncio.to_thread(self._artifact_versions, scope, context)
+        }
         for watch in watches:
             if watch["project"] != project.project_id or not watch["config"].get(
                 "managed"
             ):
                 continue
-            stage_id = watch["config"]["node_id"]
             snapshot = await asyncio.to_thread(store.load_snapshot)
             train = self._plan_attempt(snapshot, project, watch["training_node"])
             if train is None or train.run_id != watch["training_run"]:
                 continue
-            task = checkpoint_evaluation_task(
-                project, bindings, stage_id, train.task_id, node_id=stage_id
-            )
-            if task is None or task.report_output is None:
+            task = checkpoint_watch_task(project, policy, watch)
+            if task is None:
                 continue
             comparison = await asyncio.to_thread(ledger.summary, watch)
             if not comparison or not isinstance(path := comparison.get("path"), str):
                 continue
+            consumers = {
+                item.id
+                for item in project.plan.tasks
+                if item.kind == "analysis"
+                and item.stage_id == task.stage_id
+                and any(source.task_id == task.id for source in item.inputs)
+            }
+            for previous in snapshot.experiment_executions or ():
+                if (
+                    previous.project_id != project.project_id
+                    or previous.plan_sequence != project.plan_sequence
+                    or previous.task_id not in consumers
+                    or previous.report_state != "ready"
+                    or len(previous.registered_report_ids) != 1
+                ):
+                    continue
+                artifact = artifacts.get(previous.registered_report_ids[0])
+                if (
+                    artifact is None
+                    or artifact.state != "ready"
+                    or not artifact.registration_key.startswith(
+                        f"checkpoint-comparison:{previous.run_id}:"
+                    )
+                    or artifact.manifest.summary.get("plan_execution")
+                    != [previous.plan_sequence, previous.run_id]
+                ):
+                    continue
+                try:
+                    body = json.loads(
+                        await asyncio.to_thread(
+                            versions.snapshots.read_text,
+                            snapshot_result(artifact),
+                            context,
+                        )
+                    )
+                except (OSError, LookupError, ValueError):
+                    logger.warning(
+                        "Cannot verify checkpoint report source: %s", artifact.id
+                    )
+                    continue
+                if (
+                    isinstance(body, dict)
+                    and body.get("training_run") == train.run_id
+                    and isinstance(body.get("attempt_ids"), list)
+                    and body["attempt_ids"]
+                    and type(body.get("selected_step")) is int
+                ):
+                    self._record_execution(
+                        store,
+                        previous.model_copy(
+                            update={
+                                "state": "queued",
+                                "report_state": "not_started",
+                                "report_uri": None,
+                                "artifacts": (),
+                                "delivery_outputs": {},
+                                "report_evidence_key": None,
+                                "execution_outputs": {},
+                                "report_input_paths": (),
+                                "report_ready_at_ms": None,
+                            }
+                        ),
+                        invalidate_report=True,
+                    )
             run = self._plan_attempt(snapshot, project, task.id)
             if run is None:
-                [run] = plan_executions(
-                    project,
-                    [
-                        {
-                            "id": task.id,
-                            "stage_id": stage_id,
-                            "attempt": 1,
-                            "business_status": "completed",
-                        }
-                    ],
+                run = self._ensure_plan_attempt(store, project, task.id)
+            if (
+                run is None
+                or run.run_id
+                not in await self._verified_checkpoint_evaluations(
+                    store, store.load_snapshot(), project
                 )
+            ):
+                continue
             evidence = comparison["attempt_ids"]
             if ranking_order := comparison.get("ranking_order"):
                 evidence = [evidence, ranking_order, comparison["selected_step"]]
@@ -8063,16 +8322,21 @@ class ConversationRuntime:
             if run.report_state == "ready" and run.report_evidence_key == evidence_key:
                 continue
             version_project = await asyncio.to_thread(versions.project, scope, context)
-            assert version_project is not None and task.report_output is not None
+            assert version_project is not None
+            report_key = (
+                task.report_output.name
+                if task.report_output
+                else f"{task.id}-checkpoint-comparison"
+            )
             report = await asyncio.to_thread(
                 versions.save,
                 version_project,
                 f"checkpoint-comparison:{run.run_id}:{evidence_key}",
                 SaveVersion(
                     kind="report",
-                    logical_key=task.report_output.name,
+                    logical_key=report_key,
                     source=SnapshotSource(storage_ref=path, filename="comparison.json"),
-                    output_role=task.report_output.name,
+                    output_role=report_key,
                     summary={
                         "plan_execution": [run.plan_sequence, run.run_id],
                         "selected_step": comparison["selected_step"],
@@ -8080,7 +8344,11 @@ class ConversationRuntime:
                 ),
                 context,
             )
-            outputs = {task.report_output.name: f"/workspace{path}"}
+            outputs = (
+                {task.report_output.name: f"/workspace{path}"}
+                if task.report_output
+                else {}
+            )
             evaluation_outputs = [
                 output.name for output in task.outputs if output.kind == "evaluation"
             ]
@@ -8106,8 +8374,21 @@ class ConversationRuntime:
                 update={
                     "state": "succeeded",
                     "waiting_reason": None,
+                    "blockers": (),
                     "report_evidence_key": evidence_key,
                     "delivery_outputs": outputs,
+                    "metrics": {
+                        **(run.metrics or {}),
+                        "checkpoint_comparison": {
+                            key: comparison[key]
+                            for key in (
+                                "selected_step",
+                                "selected_checkpoint",
+                                "selected_model",
+                            )
+                            if key in comparison
+                        },
+                    },
                 }
             )
             self._record_execution(store, with_plan_report(completed, report))
@@ -8255,6 +8536,7 @@ class ConversationRuntime:
         if context is not None:
             try:
                 await self._register_checkpoint_comparisons(store, context)
+                await self._register_native_evaluation_reports(store, context)
             except (EvaluationStorageUnavailableError, OSError, ValueError) as exc:
                 complete = False
                 logger.warning(
@@ -9130,9 +9412,19 @@ class ConversationRuntime:
             conversation=project.conversation_id,
         )
         watches = {
-            (watch["training_run"], watch["config"]["node_id"]): watch
+            (watch["training_run"], task.id): {
+                **watch,
+                "config": {**watch["config"], "node_aliases": [task.id]},
+            }
             for watch in watches
-            if watch["project"] == project.project_id and watch["config"].get("managed")
+            if watch["project"] == project.project_id
+            and watch["config"].get("managed")
+            and (
+                task := checkpoint_watch_task(
+                    project, store.preparation_policy(), watch
+                )
+            )
+            is not None
         }
         if not watches:
             return snapshot
@@ -9149,7 +9441,7 @@ class ConversationRuntime:
             training = self._plan_attempt(snapshot, project, source) if source else None
             if training is None or not training.platform_task_id:
                 continue
-            watch = watches.get((training.run_id, task.stage_id))
+            watch = watches.get((training.run_id, task.id))
             if watch is None:
                 continue
             run = self._plan_attempt(snapshot, project, task.id)
@@ -9172,7 +9464,7 @@ class ConversationRuntime:
                 row
                 for row in attempts
                 if row["training_run"] == training.run_id
-                and row["node"] == task.stage_id
+                and checkpoint_attempt_matches(watch, row)
                 and row["kind"] == "checkpoint"
             ]
             comparison = await asyncio.to_thread(ledger.summary, watch)
@@ -11292,6 +11584,64 @@ class ConversationRuntime:
             registration.set()
         return persisted
 
+    async def can_settle_turn(
+        self,
+        conversation_id: str,
+        run_id: str,
+        context: RequestContext,
+        task_id: str | None = None,
+    ) -> bool:
+        """Recognize a platform handoff without another model decision.
+
+        Project jobs leave tools available for independent work, but a completed
+        reply need not be reviewed by the model while its submitted job runs.
+        A recovered project-start notice is also satisfied when its entry task
+        has already been handed off by a later user turn.
+        """
+        store = await self._authorized_store(conversation_id, context)
+        snapshot = await asyncio.to_thread(store.load_snapshot)
+        pending = [
+            task
+            for task in snapshot.external_tasks
+            if task.status in {"pending", "running"}
+            and task.kind != "historical_experience"
+            and task.graph_run_id is None
+            and (task.correlation is None or task.correlation.type == "main")
+        ]
+        if task_id is None:
+            return any(task.run_id == run_id for task in pending)
+        if self._preparations is None:
+            return False
+        project = await self.get_project(conversation_id, context)
+        if project is None:
+            return False
+        state = await self._plan_io(
+            self._preparations.store.get,
+            self._preparation_owner(conversation_id, context),
+        )
+        if (
+            state.baseline
+            and state.baseline.status == "completed"
+            and task_id
+            in {
+                state.baseline.task_id,
+                f"preparation-evidence:{state.baseline.run_id}",
+            }
+        ):
+            return True
+        if task_id != f"project-start:{project.project_id}":
+            return False
+        if state.entry_task is None:
+            return False
+        return any(
+            task.correlation
+            and task.correlation.execution
+            and task.correlation.execution.project_id == project.project_id
+            and task.correlation.execution.plan_sequence == project.plan_sequence
+            and task.correlation.execution.task_id == state.entry_task.request_id
+            for task in pending
+        )
+
     async def pending_external_tasks(
         self, conversation_id: str, run_id: str, context: RequestContext
     ) -> tuple[str, ...]:
@@ -11380,6 +11730,12 @@ class ConversationRuntime:
             task.cancel()
         await asyncio.gather(*recoveries, return_exceptions=True)
         self._read_recoveries.clear()
+        rechecks = tuple(self._checkpoint_rechecks.values())
+        for task in rechecks:
+            task.cancel()
+        await asyncio.gather(*rechecks, return_exceptions=True)
+        self._checkpoint_rechecks.clear()
+        self._checkpoint_dirty.clear()
         if self._execution_event_task is not None:
             self._execution_event_task.cancel()
             await asyncio.gather(self._execution_event_task, return_exceptions=True)

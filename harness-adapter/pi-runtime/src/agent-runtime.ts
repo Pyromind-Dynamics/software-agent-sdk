@@ -47,6 +47,7 @@ export class PiAgentRuntime {
   private terminalBackend: string | undefined;
   private hasDelegatedRoles = false;
   private queueUserMessages = false;
+  private turnSettlementEnabled = false;
   private externalTaskWaitBypassed = false;
   private normalizer: PiEventNormalizer | undefined;
   private readonly storageUrls = new Map<string, string>();
@@ -148,6 +149,7 @@ export class PiAgentRuntime {
         onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
         automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
         completionReviewAllowed: async () => !this.stageRunning() &&
+          !await this.canSettleTurn(this.latestUserCommandId ?? this.activeRunId) &&
           (params.await_external_tasks !== true || !await this.waitingForExternalTask()),
         onSubagentWake: (text) => this.subagentWakeTexts.add(text),
         currentUserCommandId: () => this.latestUserCommandId,
@@ -223,6 +225,7 @@ export class PiAgentRuntime {
     this.session = session;
     this.composeExecutionNotice = composeExecutionNotice;
     this.sessionId = sessionId;
+    this.turnSettlementEnabled = params.turn_settlement_enabled === true;
     this.workspaceRoot = requiredString(params, "workspace_root");
     this.terminalBackend = requiredString(params, "terminal_backend");
     this.hasDelegatedRoles = !!subagents && Array.isArray(params.delegated_roles) && params.delegated_roles.length > 0;
@@ -273,6 +276,17 @@ export class PiAgentRuntime {
         reason: "A submitted platform task is pending. Its terminal callback will resume this task.",
       };
     };
+  }
+
+  private async canSettleTurn(runId: string | undefined, taskId?: string): Promise<boolean> {
+    if (!this.turnSettlementEnabled || !runId) return false;
+    const result = await this.peer.request("execution.can_settle_turn", {
+      run_id: runId, ...(taskId === undefined ? {} : { task_id: taskId }),
+    });
+    if (!isObject(result) || typeof result.can_settle !== "boolean") {
+      throw new Error("invalid turn settlement response");
+    }
+    return result.can_settle;
   }
 
   private async waitingForExternalTask(signal?: AbortSignal): Promise<boolean> {
@@ -620,6 +634,7 @@ export class PiAgentRuntime {
     this.normalizer = new PiEventNormalizer(this.sessionId!, executionRunId, this.pendingCommandIds, this.storageUrls,
       typeof message.details.task_id === "string" ? message.details.task_id : undefined);
     this.activeRunId = executionRunId;
+    this.latestUserCommandId = undefined;
     this.externalTaskWaitBypassed = false;
     this.outcome.reset();
     setImmediate(() => void this.runNotification(executionRunId, message, runId));
@@ -639,6 +654,12 @@ export class PiAgentRuntime {
     let outcome: RunOutcome = {status: "failed", error_code: "interrupted"};
     try {
       const session = this.requireSession();
+      if (message.customType === "pyromind.recovery" &&
+          await this.canSettleTurn(runId, typeof message.details.task_id === "string" ? message.details.task_id : undefined)) {
+        outcome = { status: "completed" };
+        this.finishRun(runId, outcome);
+        return;
+      }
       await session.sendCustomMessage(message, {
         triggerTurn: true,
       });

@@ -1,0 +1,554 @@
+import asyncio
+import json
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_runtime.application.checkpoint_summary import comparison_evidence
+from pyromind_runtime.application.model_evaluation_plan import (
+    checkpoint_eval_tasks,
+    checkpoint_watch_task,
+)
+from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
+
+from .test_preparation import (
+    preparation_setup as preparation_setup,
+    ready_request as ready_request,
+)
+from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
+from .test_version_integration import version_runtime as version_runtime
+
+
+def _project(document):
+    for group in ("resources", "stages", "tasks"):
+        for item in document["plan"].get(group, []):
+            item.setdefault("name", item["id"])
+    return ProjectView.model_validate(document)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "valid",
+        "wrong_model",
+        "wrong_data",
+        "wrong_identity",
+        "unverified_ids",
+        "waiting_report",
+        "retry_pending",
+    ],
+)
+async def test_native_report_clears_old_blocker_and_releases_only_verified_inputs(
+    sdk_project_runtime, version_runtime, tmp_path, monkeypatch, evidence
+):
+    runtime, context, original = sdk_project_runtime
+    project = _project(
+        {
+            **original.model_dump(),
+            "plan": {
+                "resources": [
+                    {"id": "model", "storage_path": "/workspace/base"},
+                    {"id": "data", "storage_path": "/workspace/test.jsonl"},
+                ],
+                "stages": [{"id": "eval", "kind": "eval"}],
+                "tasks": [
+                    {
+                        "id": "baseline",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "inputs": [
+                            {"name": "model", "resource_id": "model"},
+                            {"name": "dataset", "resource_id": "data"},
+                        ],
+                        "outputs": [
+                            {"name": "predictions", "kind": "evaluation"},
+                            {"name": "report", "kind": "report"},
+                        ],
+                    },
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "inputs": [
+                            {
+                                "name": "baseline",
+                                "task_id": "baseline",
+                                "output_name": "report",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    store = runtime._store(project.conversation_id)
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
+    )
+    runtime.versions = version_runtime[0].versions
+    assert runtime.versions is not None
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+    run = runtime._ensure_plan_attempt(store, project, "baseline")
+    assert run is not None
+    runtime._record_execution(
+        store,
+        run.model_copy(
+            update={"state": "needs_input", "waiting_reason": "Playwright unavailable"}
+        ),
+    )
+    scope: dict = dict(
+        owner=context.user_id,
+        conversation=project.conversation_id,
+        project=project.project_id,
+        route=project.cluster,
+        training_run=run.run_id,
+        node="baseline",
+        checkpoint="/workspace/base",
+        step=None,
+        kind="test",
+    )
+    config = {
+        "training_run": run.run_id,
+        "node_id": "baseline",
+        "model_path": "/workspace/base",
+        "sample_data": "/workspace/test.jsonl",
+        "checkpoint": "/workspace/base",
+        "step": None,
+    }
+    if evidence == "wrong_model":
+        config["model_path"] = "/workspace/another-model"
+    if evidence == "wrong_data":
+        config["sample_data"] = "/workspace/train.jsonl"
+    key, _ = ledger.register(**scope, attempt=1, config=config)
+    receipt = {
+        "phase": "report_ready",
+        "run_id": 10,
+        "task_id": "123",
+        "task_status": "Succeeded",
+        "verified_sample_ids_sha256": "a" * 64,
+        "report_path": "/native/report.html",
+        "metrics_path": "/native/metrics.json",
+        "predictions_path": "/workspace/native/predictions.jsonl",
+        "verified_execution": {
+            "run_id": 10,
+            "training_run": run.run_id,
+            "stage": "baseline",
+            "step": None,
+            "checkpoint": "/workspace/base",
+            "model_path": config["model_path"],
+        },
+    }
+    if evidence == "wrong_identity":
+        receipt["verified_execution"] = {}
+    if evidence == "unverified_ids":
+        receipt.pop("verified_sample_ids_sha256")
+    if evidence == "waiting_report":
+        receipt["phase"] = "waiting_report"
+    ledger.record(key, receipt)
+    if evidence == "retry_pending":
+        ledger.register(**scope, attempt=2, config=config)
+    source = runtime.versions.snapshots.path(receipt["report_path"], context)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("<html>Verified evaluation report</html>")
+    await runtime._register_native_evaluation_reports(store, context)
+    saved = runtime._plan_attempt(store.load_snapshot(), project, "baseline")
+    assert saved is not None
+    if evidence != "valid":
+        assert saved.state == "needs_input" and saved.report_state == "not_started"
+        assert runtime._submission_prerequisites(
+            store, store.load_snapshot(), project, project.plan.tasks[1]
+        ) == ["baseline"]
+        return
+    assert saved.state == "succeeded" and saved.report_state == "ready"
+    assert saved.waiting_reason is None and saved.registered_report_ids
+    assert (
+        saved.delivery_outputs["predictions"] == "/workspace/native/predictions.jsonl"
+    )
+    assert (
+        runtime._submission_prerequisites(
+            store, store.load_snapshot(), project, project.plan.tasks[1]
+        )
+        == []
+    )
+    await runtime._register_native_evaluation_reports(store, context)
+    assert runtime._plan_attempt(store.load_snapshot(), project, "baseline") == saved
+    # A stale workspace record must not overwrite the verified delivery.
+    path = store.conversation_dir / "public_data/workflowPLAN.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {"runtime": {"tasks": {"baseline": {"business_status": "in_progress"}}}}
+        )
+    )
+    active = runtime._active[project.conversation_id]
+    await runtime._capture_plan_progress(active, store)
+    assert runtime._plan_attempt(store.load_snapshot(), project, "baseline") == saved
+
+
+async def test_result_changes_reconcile_even_without_a_new_user_request(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, project = sdk_project_runtime
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reconcile(*_args):
+        entered.set()
+        await release.wait()
+        return True
+
+    versions = AsyncMock(side_effect=reconcile)
+    continuation = AsyncMock()
+    monkeypatch.setattr(runtime, "reconcile_versions", versions)
+    monkeypatch.setattr(runtime, "_recover_saved_project_step", continuation)
+    runtime.checkpoint_evaluation_changed(project.conversation_id, None)
+    await entered.wait()
+    runtime.checkpoint_evaluation_changed(project.conversation_id, None)
+    release.set()
+    await runtime._checkpoint_rechecks[project.conversation_id]
+    assert versions.await_count == continuation.await_count == 2
+    assert versions.await_args is not None
+    assert versions.await_args.args == (project.conversation_id, context)
+
+
+@pytest.mark.parametrize("old_attempt", [1, 3])
+def test_manual_task_retry_replaces_legacy_stage_failure_without_crossing_datasets(
+    old_attempt,
+):
+    watch = {
+        "training_run": "train:1",
+        "config": {
+            "node_id": "eval",
+            "node_aliases": ["validation"],
+            "sample_data": "/workspace/val.jsonl",
+            "recipe": "frozen",
+            "layout": "single-turn",
+        },
+    }
+
+    def row(node, status, data):
+        return {
+            "id": node,
+            "training_run": "train:1",
+            "node": node,
+            "step": 1,
+            "kind": "checkpoint",
+            "attempt": 1,
+            "checkpoint": "/checkpoint-1",
+            "status": status,
+            "config": {
+                "sample_data": data,
+                "recipe": "frozen",
+                "layout": "single-turn",
+            },
+            "receipt": {"phase": "report_ready" if status == "completed" else "failed"},
+        }
+
+    old = row("eval", "failed", "/workspace/val.jsonl")
+    old["attempt"] = old_attempt
+    repaired = row("validation", "completed", "/workspace/val.jsonl")
+    wrong = row("validation", "completed", "/workspace/test.jsonl")
+    repaired_evidence = comparison_evidence(watch, [old, repaired, wrong], {1})
+    assert repaired_evidence is not None
+    assert repaired_evidence[0]["attempt_id"] == "validation"
+    failed_evidence = comparison_evidence(watch, [old, wrong], {1})
+    assert failed_evidence is not None
+    assert failed_evidence[0]["status"] == "failed"
+
+
+def test_watch_binds_its_dataset_task_instead_of_stage_final_analysis():
+    project = _project(
+        {
+            "project_id": "project",
+            "conversation_id": "chat",
+            "plan_sequence": 1,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": "train", "kind": "train"},
+                    {"id": "eval", "kind": "eval"},
+                ],
+                "resources": [
+                    {"id": "val", "storage_path": "/workspace/val.jsonl"},
+                    {"id": "test", "storage_path": "/workspace/test.jsonl"},
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "kind": "train_run",
+                        "inputs": [{"name": "validation", "resource_id": "val"}],
+                        "outputs": [{"name": "model", "kind": "model"}],
+                    },
+                    *[
+                        {
+                            "id": name,
+                            "stage_id": "eval",
+                            "kind": "model_eval",
+                            "outputs": [{"name": "scores", "kind": "report"}],
+                            "inputs": [
+                                {
+                                    "name": "model",
+                                    "task_id": "train",
+                                    "output_name": "model",
+                                },
+                                {"name": "dataset", "resource_id": data},
+                            ],
+                        }
+                        for name, data in [("validation", "val"), ("heldout", "test")]
+                    ],
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "outputs": [{"name": "report", "kind": "report"}],
+                        "inputs": [
+                            {
+                                "name": "scores",
+                                "task_id": "validation",
+                                "output_name": "scores",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert checkpoint_eval_tasks(project, policy) == {"validation": "train"}
+    watch = {
+        "training_node": "train",
+        "config": {"node_id": "eval", "sample_data": "/workspace/val.jsonl"},
+    }
+    selected = checkpoint_watch_task(project, policy, watch)
+    assert selected is not None and selected.id == "validation"
+    watch["config"]["sample_data"] = json.dumps(
+        {"dataset_path": "/workspace/val.jsonl"}
+    )
+    selected = checkpoint_watch_task(project, policy, watch)
+    assert selected is not None and selected.id == "validation"
+    watch["config"]["node_id"] = "heldout"
+    assert checkpoint_watch_task(project, policy, watch) is None
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "valid",
+        "other_model",
+        "other_training",
+        "other_dataset",
+        "unverified_selection",
+        "selection_retry",
+        "older_final_retry",
+    ],
+)
+async def test_selected_checkpoint_heldout_report_uses_verified_selection(
+    sdk_project_runtime, version_runtime, monkeypatch, evidence
+):
+    runtime, context, original = sdk_project_runtime
+    project = _project(
+        {
+            **original.model_dump(),
+            "plan": {
+                "resources": [
+                    {"id": "val", "storage_path": "/workspace/val.jsonl"},
+                    {"id": "test", "storage_path": "/workspace/test.jsonl"},
+                ],
+                "stages": [
+                    {"id": "train", "kind": "train"},
+                    {"id": "eval", "kind": "eval"},
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "kind": "train_run",
+                        "inputs": [{"name": "validation", "resource_id": "val"}],
+                        "outputs": [{"name": "final_model", "kind": "model"}],
+                    },
+                    *[
+                        {
+                            "id": task,
+                            "stage_id": "eval",
+                            "kind": "model_eval",
+                            "inputs": [
+                                {
+                                    "name": "model",
+                                    "task_id": "train",
+                                    "output_name": "final_model",
+                                },
+                                {"name": "dataset", "resource_id": data},
+                            ],
+                            "outputs": [{"name": "scores", "kind": "evaluation"}],
+                        }
+                        for task, data in [("validation", "val"), ("heldout", "test")]
+                    ],
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "inputs": [
+                            {
+                                "name": "scores",
+                                "task_id": "heldout",
+                                "output_name": "scores",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    store = runtime._store(project.conversation_id)
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
+    )
+    runtime.versions = version_runtime[0].versions
+    assert runtime.versions is not None
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    heldout = runtime._ensure_plan_attempt(store, project, "heldout")
+    assert train is not None and heldout is not None
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={
+                "state": "succeeded",
+                "report_state": "ready",
+                "delivery_outputs": {"final_model": "/workspace/train/final_model"},
+            }
+        ),
+    )
+    model, checkpoint = (
+        "/workspace/train/checkpoint-8/merged",
+        "/workspace/train/checkpoint-8",
+    )
+
+    def evaluation(node, kind, data):
+        config = {
+            "training_run": train.run_id,
+            "node_id": node,
+            "checkpoint": checkpoint,
+            "step": 8,
+            "model_path": model,
+            "sample_data": data,
+        }
+        return {
+            "id": node,
+            "node": node,
+            "training_run": train.run_id,
+            "checkpoint": checkpoint,
+            "step": 8,
+            "kind": kind,
+            "attempt": 1,
+            "status": "completed",
+            "config": config,
+            "receipt": {
+                "phase": "report_ready",
+                "run_id": 12,
+                "verified_sample_ids_sha256": "a" * 64,
+                "report_path": "/native/heldout.html",
+                "metrics_path": "/native/metrics.json",
+                "predictions_path": "/workspace/native/heldout.jsonl",
+                "verified_execution": {
+                    "run_id": 12,
+                    "training_run": train.run_id,
+                    "stage": node,
+                    "checkpoint": checkpoint,
+                    "step": 8,
+                    "model_path": model,
+                },
+            },
+        }
+
+    selection = evaluation("validation", "checkpoint", "/workspace/val.jsonl")
+    test = evaluation("heldout", "test", "/workspace/test.jsonl")
+    if evidence == "other_model":
+        test["config"]["model_path"] = test["receipt"]["verified_execution"][
+            "model_path"
+        ] = "/workspace/train/checkpoint-9/merged"
+    if evidence == "other_training":
+        test["config"]["training_run"] = test["receipt"]["verified_execution"][
+            "training_run"
+        ] = "other-training:1"
+    if evidence == "other_dataset":
+        test["config"]["sample_data"] = "/workspace/val.jsonl"
+    if evidence == "unverified_selection":
+        selection["receipt"]["verified_execution"] = {}
+    ledger = Mock()
+    ledger.watches.return_value = [
+        {
+            "project": project.project_id,
+            "training_node": "train",
+            "training_run": train.run_id,
+            "config": {
+                "node_id": "validation",
+                "managed": True,
+                "sample_data": "/workspace/val.jsonl",
+            },
+        }
+    ]
+    ledger.attempts.return_value = [selection, test]
+    if evidence == "older_final_retry":
+        older = json.loads(json.dumps(test))
+        older.update(id="older-final", attempt=3)
+        for identity in [older["config"], older["receipt"]["verified_execution"]]:
+            identity.update(
+                model_path="/workspace/train/final_model",
+                checkpoint="/workspace/train/final_model",
+                step=None,
+            )
+        older.update(checkpoint="/workspace/train/final_model", step=None)
+        ledger.attempts.return_value = [older, selection, test]
+    ledger.remember_watch_steps.return_value = {8}
+    ledger.summary.return_value = {
+        "path": "/native/comparison.json",
+        "selected_step": 8,
+        "selected_model": model,
+        "attempt_ids": ["validation"],
+    }
+    if evidence == "selection_retry":
+        retry = {
+            **selection,
+            "id": "selection-retry",
+            "attempt": 2,
+            "status": "running",
+            "receipt": {},
+        }
+        ledger.attempts.return_value = [selection, test, retry]
+    runtime.checkpoint_evaluations = ledger
+    source = runtime.versions.snapshots.path("/native/heldout.html", context)
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("<html>Held-out evaluation</html>")
+    await runtime._register_native_evaluation_reports(store, context)
+    snapshot = store.load_snapshot()
+    saved = runtime._plan_attempt(snapshot, project, "heldout")
+    assert saved is not None
+    verified = await runtime._verified_checkpoint_evaluations(store, snapshot, project)
+    if evidence not in {"valid", "older_final_retry"}:
+        assert saved.report_state == "not_started" and saved.run_id not in verified
+        return
+    assert saved.state == "succeeded" and saved.report_state == "ready"
+    assert saved.run_id in verified
+    assert saved.delivery_outputs["scores"] == "/workspace/native/heldout.jsonl"
+    assert (
+        runtime._submission_prerequisites(
+            store, snapshot, project, project.plan.tasks[-1]
+        )
+        == []
+    )
+    await runtime._register_native_evaluation_reports(store, context)
+    assert runtime._plan_attempt(store.load_snapshot(), project, "heldout") == saved

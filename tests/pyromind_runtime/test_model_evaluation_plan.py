@@ -141,7 +141,7 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
         checkpoint_evaluation_task(
             with_comparison, bindings, "eval", "train", node_id=second.id
         )
-        == comparison
+        == second
     )
     assert has_checkpoint_eval_stage(
         two_candidates, ECHOMIND_PRODUCT_PROFILE.preparation_policy, "train", "eval"
@@ -163,9 +163,18 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
             different_datasets,
             ECHOMIND_PRODUCT_PROFILE.preparation_policy,
             "train",
-            "evaluate",
+            "eval",
         )
         is None
+    )
+    assert (
+        checkpoint_eval_stage_id(
+            different_datasets,
+            ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            "train",
+            "evaluate",
+        )
+        == "eval"
     )
     rows = [
         {"id": t["id"], "stage_id": t["stage_id"], "business_status": "completed"}

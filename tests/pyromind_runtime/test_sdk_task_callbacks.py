@@ -84,6 +84,101 @@ def correlation(environment, kind="workflow_run"):
     )
 
 
+async def test_project_handoff_settles_review_and_obsolete_start_notice(
+    sdk_project_runtime,
+):
+    runtime, context, project = sdk_project_runtime
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    notice = f"project-start:{project.project_id}"
+    assert not await runtime.can_settle_turn(scope, "recovered", context, notice)
+    address = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="workflow_run",
+            origin_run_id="later-user-turn",
+            execution=ProjectTaskReference(
+                project_id=project.project_id,
+                plan_sequence=project.plan_sequence,
+                task_id="first",
+                attempt=1,
+            ),
+        )
+    )
+    runtime.register_external_task(
+        scope,
+        {
+            "task_id": "platform-entry",
+            "kind": "workflow_run",
+            "status": "running",
+            "run_id": "later-user-turn",
+            "correlation": address.model_dump(mode="json"),
+        },
+    )
+    # Independent tools remain usable; only the redundant model review is skipped.
+    assert await runtime.pending_external_tasks(scope, "later-user-turn", context) == ()
+    assert await runtime.can_settle_turn(scope, "later-user-turn", context)
+    assert await runtime.can_settle_turn(scope, "recovered", context, notice)
+    assert not await runtime.can_settle_turn(
+        scope, "recovered", context, "project-start:another-project"
+    )
+    assert not await runtime.can_settle_turn(scope, "recovered", context, "other-task")
+    with pytest.raises(PermissionError):
+        await runtime.can_settle_turn(
+            scope, "recovered", replace(context, user_id="other")
+        )
+
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="platform-entry",
+        status="Succeeded",
+        auto_run=False,
+        trusted_platform=True,
+    )
+    assert not await runtime.can_settle_turn(scope, "later-user-turn", context)
+    assert not await runtime.can_settle_turn(scope, "recovered", context, notice)
+
+
+@pytest.mark.parametrize(
+    "reference_change",
+    [{"task_id": "independent"}, {"plan_sequence": 99}, {"project_id": "another"}],
+)
+async def test_unrelated_project_submission_does_not_settle_entry_recovery(
+    sdk_project_runtime, reference_change
+):
+    runtime, context, project = sdk_project_runtime
+    scope = project.conversation_id
+    address = runtime._store(scope).issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="workflow_run",
+            origin_run_id="later-user-turn",
+            execution=ProjectTaskReference.model_validate(
+                {
+                    "project_id": project.project_id,
+                    "plan_sequence": project.plan_sequence,
+                    "task_id": "first",
+                    "attempt": 1,
+                    **reference_change,
+                }
+            ),
+        )
+    )
+    runtime.register_external_task(
+        scope,
+        {
+            "task_id": "unrelated",
+            "kind": "workflow_run",
+            "status": "running",
+            "run_id": "later-user-turn",
+            "correlation": address.model_dump(mode="json"),
+        },
+    )
+    assert not await runtime.can_settle_turn(
+        scope, "recovered", context, f"project-start:{project.project_id}"
+    )
+
+
 async def test_supplied_worb_key_is_bound_without_current_train_turn(
     sdk_project_runtime, monkeypatch
 ):
@@ -788,7 +883,14 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
 
 @pytest.mark.parametrize(
     ("owner", "verified_predictions"),
-    [("compare", True), ("evaluate", True), ("evaluate", False), ("no_report", True)],
+    [
+        ("compare", True),
+        ("shared_path", True),
+        ("other_training", True),
+        ("evaluate", True),
+        ("evaluate", False),
+        ("no_report", True),
+    ],
 )
 async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
     sdk_project_runtime, version_runtime, monkeypatch, owner, verified_predictions
@@ -803,12 +905,24 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
                     {"id": "eval", "kind": "eval", "name": "Eval"},
                 ],
                 "tasks": [
-                    {"id": "train", "stage_id": "train", "name": "SFT"},
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "SFT",
+                        "outputs": [{"name": "model", "kind": "model"}],
+                    },
                     {
                         "id": "evaluate",
                         "stage_id": "eval",
                         "kind": "model_eval",
                         "name": "Evaluate checkpoints",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "train",
+                                "output_name": "model",
+                            }
+                        ],
                         "outputs": [
                             {"name": "scores", "kind": "report"},
                             {"name": "case_predictions", "kind": "evaluation"},
@@ -819,6 +933,18 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
                         "stage_id": "eval",
                         "kind": "analysis",
                         "name": "Compare",
+                        "description": (
+                            "Maximize accuracy; choose the earliest "
+                            "checkpoint on a tie."
+                        ),
+                        "completion_conditions": [
+                            {
+                                "kind": "selection",
+                                "description": (
+                                    "Use only validation scores for selection."
+                                ),
+                            }
+                        ],
                         "inputs": [
                             {
                                 "name": "scores",
@@ -833,7 +959,7 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
         }
     )
     consumer = None
-    if owner != "compare":
+    if owner not in {"compare", "shared_path", "other_training"}:
         tasks = tuple(task for task in project.plan.tasks if task.id != "compare")
         if owner == "no_report":
             tasks = tuple(
@@ -876,8 +1002,13 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
         )
     store = runtime._store(project.conversation_id)
     monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
-    monkeypatch.setattr(
-        conversation_runtime, "checkpoint_eval_tasks", lambda *_: {"evaluate": "train"}
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
     )
     runtime.versions = version_runtime[0].versions
     train = runtime._ensure_plan_attempt(store, project, "train")
@@ -888,8 +1019,19 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
         "training_node": "train",
         "config": {"node_id": "eval", "managed": True},
     }
+    if owner == "compare":
+        criteria = await runtime.checkpoint_comparison_criteria(
+            project.conversation_id, replace(context, x_cluster=project.cluster), watch
+        )
+        assert criteria is not None
+        assert criteria["evaluation_task_id"] == "evaluate"
+        assert criteria["selection"] == project.plan.tasks[-1].description
+        assert criteria["completion_conditions"] == [
+            "Use only validation scores for selection."
+        ]
     ledger = Mock()
     ledger.watches.return_value = [watch]
+    ledger.remember_watch_steps.return_value = set()
     runtime.checkpoint_evaluations = ledger
     if owner == "evaluate":
         assert consumer is not None
@@ -918,17 +1060,113 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
         source.parent.mkdir(parents=True, exist_ok=True)
         source.write_text(json.dumps(body))
         ledger.summary.return_value = {**body, "path": path}
+        model = f"/workspace/models/merged-{step}"
+        config = {
+            "training_run": train.run_id,
+            "node_id": "eval",
+            "step": step,
+            "checkpoint": f"/workspace/models/checkpoint-{step}",
+            "model_path": model,
+        }
+        ledger.attempts.return_value = [
+            {
+                "id": f"eval-{attempt}",
+                "node": "eval",
+                "kind": "checkpoint",
+                "attempt": attempt,
+                "training_run": train.run_id,
+                "step": step,
+                "checkpoint": config["checkpoint"],
+                "status": "completed",
+                "config": config,
+                "receipt": {
+                    "phase": "report_ready",
+                    "run_id": attempt,
+                    "verified_execution": {
+                        "run_id": attempt,
+                        "training_run": train.run_id,
+                        "stage": "eval",
+                        "step": step,
+                        "checkpoint": config["checkpoint"],
+                        "model_path": model,
+                    },
+                },
+            }
+        ]
+        ledger.summary.return_value["selected_model"] = model
+        if owner in {"compare", "shared_path", "other_training"} and attempt == 1:
+            from pyromind_runtime.domain.versions import SaveVersion, SnapshotSource
+
+            old = runtime._ensure_plan_attempt(store, project, "compare")
+            assert old is not None
+            old_path = (
+                path if owner == "shared_path" else "/evaluations/comparison-older.json"
+            )
+            old_source = runtime.versions.snapshots.path(old_path, context)
+            old_source.parent.mkdir(parents=True, exist_ok=True)
+            old_source.write_text(
+                json.dumps(
+                    {
+                        "training_run": "other:train:1"
+                        if owner == "other_training"
+                        else train.run_id,
+                        "attempt_ids": ["old-evaluation"],
+                        "selected_step": 1,
+                    }
+                )
+            )
+            version_project = runtime.versions.project(project.conversation_id, context)
+            assert version_project is not None
+            old_version = runtime.versions.save(
+                version_project,
+                "manual:shared-report"
+                if owner == "shared_path"
+                else f"checkpoint-comparison:{old.run_id}:old-evidence",
+                SaveVersion(
+                    kind="report",
+                    logical_key="comparison",
+                    source=SnapshotSource(
+                        storage_ref=old_path, filename="comparison.json"
+                    ),
+                    summary={"plan_execution": [old.plan_sequence, old.run_id]},
+                ),
+                context,
+            )
+            runtime._record_execution(
+                store,
+                old.model_copy(
+                    update={
+                        "state": "succeeded",
+                        "report_state": "ready",
+                        "delivery_outputs": {"comparison": f"/workspace{old_path}"},
+                        "artifacts": ({"artifact_id": old_version.id},),
+                    }
+                ),
+            )
 
         await runtime._register_checkpoint_comparisons(store, context)
 
         snapshot = store.load_snapshot()
-        if owner == "no_report":
-            assert runtime._plan_attempt(snapshot, project, "evaluate") is None
-            continue
-        comparison = runtime._plan_attempt(snapshot, project, owner)
+        comparison = runtime._plan_attempt(snapshot, project, "evaluate")
         assert comparison is not None and comparison.report_state == "ready"
-        report_name = "comparison" if owner == "compare" else "scores"
-        assert comparison.delivery_outputs[report_name] == f"/workspace{path}"
+        if owner in {"compare", "shared_path", "other_training"}:
+            analysis = runtime._plan_attempt(snapshot, project, "compare")
+            assert analysis is not None
+            if owner == "compare":
+                assert (
+                    analysis.state == "queued"
+                    and analysis.report_state == "not_started"
+                )
+                assert (
+                    not analysis.delivery_outputs and not analysis.registered_report_ids
+                )
+            else:
+                assert (
+                    analysis.state == "succeeded" and analysis.report_state == "ready"
+                )
+                assert analysis.registered_report_ids
+        if owner != "no_report":
+            assert comparison.delivery_outputs["scores"] == f"/workspace{path}"
         version_ids.append(comparison.registered_report_ids[0])
         if owner == "evaluate":
             assert consumer is not None
@@ -952,9 +1190,6 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
                 snapshot, project.project_id, "eval", None, runtime.versions, context
             )
             assert details.report_version_ids == comparison.registered_report_ids
-    if owner == "no_report":
-        assert not version_ids
-        return
     assert version_ids[0] != version_ids[1] == version_ids[2]
 
 

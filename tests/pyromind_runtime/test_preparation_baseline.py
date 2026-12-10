@@ -633,6 +633,14 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             and project.baseline.predictions_sha256 == digest
         )
         assert store.project(owner) == project
+        assert await runtime.can_settle_turn(scope, "old-init", ctx, "task-123")
+        assert await runtime.can_settle_turn(
+            scope,
+            "old-evidence",
+            ctx,
+            f"preparation-evidence:{project.baseline.run_id}",
+        )
+        assert not await runtime.can_settle_turn(scope, "other", ctx, "another-init")
         assert product.load_snapshot().project is None
         assert runtime._uses_checkpoint_eval(product) == (method != "rubric_rl")
         sdk_context = await runtime.platform_sdk_context(scope, ctx)

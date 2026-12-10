@@ -6,7 +6,10 @@ import shlex
 from collections.abc import Mapping
 from pathlib import PurePosixPath
 from typing import NamedTuple
+from urllib.parse import unquote, urlsplit
 
+from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
+from pyromind_common.platform.evaluation_jobs import sample_envelope
 from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
@@ -90,6 +93,21 @@ def checkpoint_eval_tasks(
         }
         if len(upstream) == 1:
             [training_task] = upstream
+            train = next(
+                task for task in project.plan.tasks if task.id == training_task
+            )
+            train_inputs = {
+                (item.resource_id, item.task_id, item.output_name)
+                for item in train.inputs
+            }
+            datasets = {
+                (item.resource_id, item.task_id, item.output_name)
+                for item in task.inputs
+                if evaluation_role(item) == "dataset"
+            }
+            # Held-out tests must not become per-checkpoint validation Watches.
+            if train_inputs and datasets and not datasets.issubset(train_inputs):
+                continue
             bindings[task.id] = training_task
     return bindings
 
@@ -126,7 +144,9 @@ def checkpoint_eval_stage_id(
     if bindings.get(node_id) != training_task:
         return None
     task = next(task for task in project.plan.tasks if task.id == node_id)
-    if has_checkpoint_eval_stage(project, policy, training_task, task.stage_id):
+    if any(
+        stage.id == task.stage_id and stage.enabled for stage in project.plan.stages
+    ):
         return task.stage_id
     return None
 
@@ -165,10 +185,8 @@ def checkpoint_evaluation_task(
     training_task: str,
     *,
     node_id: str | None = None,
+    sample_data: str | None = None,
 ) -> ExperimentTask | None:
-    comparison = checkpoint_comparison_task(project, bindings, stage_id, training_task)
-    if comparison is not None:
-        return comparison
     candidates = [
         task
         for task in project.plan.tasks
@@ -177,8 +195,37 @@ def checkpoint_evaluation_task(
     if node_id is not None:
         selected = next((task for task in candidates if task.id == node_id), None)
         if selected is not None:
-            return selected
+            candidates = [selected]
+        elif any(task.id == node_id for task in project.plan.tasks):
+            return None
+    if sample_data is not None:
+        sample_data = evaluation_dataset_path(sample_data)
+        if sample_data is None:
+            return None
+        resources = {
+            resource.id: resource.reference for resource in project.plan.resources
+        }
+        candidates = [
+            task
+            for task in candidates
+            if any(
+                evaluation_role(item) == "dataset"
+                and (path := resources.get(item.resource_id or ""))
+                and path.startswith("/")
+                and to_storage_api_path(path) == to_storage_api_path(sample_data)
+                for item in task.inputs
+            )
+        ]
     return candidates[0] if len(candidates) == 1 else None
+
+
+def evaluation_dataset_path(sample_data: str) -> str | None:
+    source = evaluation_sample_source(sample_envelope(sample_data))
+    if not isinstance(source, str):
+        return None
+    if source.startswith("file:///"):
+        source = unquote(urlsplit(source).path)
+    return source if source.startswith("/") else None
 
 
 def inference_paths(pipeline: PipelineRun | None) -> tuple[str, str] | None:
@@ -190,6 +237,21 @@ def inference_paths(pipeline: PipelineRun | None) -> tuple[str, str] | None:
     if isinstance(model, str) and isinstance(dataset, str):
         return model, dataset
     return None
+
+
+def checkpoint_watch_task(
+    project: ProjectView, policy: PreparationPolicy | None, watch: dict
+) -> ExperimentTask | None:
+    node = watch["config"]["node_id"]
+    named = next((task for task in project.plan.tasks if task.id == node), None)
+    return checkpoint_evaluation_task(
+        project,
+        checkpoint_eval_tasks(project, policy),
+        named.stage_id if named else node,
+        watch["training_node"],
+        node_id=node,
+        sample_data=watch["config"].get("sample_data"),
+    )
 
 
 def verified_input_path(item: PlanInput, outputs: dict) -> str | None:

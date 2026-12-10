@@ -455,6 +455,9 @@ class PiAdapter:
         self._external_wait_provider: (
             Callable[[str, str, RequestContext], Awaitable[tuple[str, ...]]] | None
         ) = None
+        self._turn_settlement_provider: (
+            Callable[[str, str, RequestContext, str | None], Awaitable[bool]] | None
+        ) = None
         self._eval_slots = asyncio.Semaphore(2)
         self._checkpoint_store: CheckpointEvaluationStore | None = None
         self._eval_storage: Callable[[RequestContext], EvaluationStorage] | None = None
@@ -646,6 +649,12 @@ class PiAdapter:
         callback: Callable[[str, str, RequestContext], Awaitable[tuple[str, ...]]],
     ) -> None:
         self._external_wait_provider = callback
+
+    def set_turn_settlement_provider(
+        self,
+        callback: Callable[[str, str, RequestContext, str | None], Awaitable[bool]],
+    ) -> None:
+        self._turn_settlement_provider = callback
 
     @staticmethod
     def _queues_messages(session: _PiSession) -> bool:
@@ -1395,10 +1404,6 @@ class PiAdapter:
             watch["project"],
             watch["route"],
         )
-        reports = comparison_evidence(watch, rows, steps) if steps else []
-        if reports is None:
-            return
-        attempt_ids = [row["attempt_id"] for row in reports]
         criteria = (
             await self._checkpoint_comparison_criteria(
                 session.session_id, session.context, watch
@@ -1406,6 +1411,15 @@ class PiAdapter:
             if watch["config"].get("managed") and self._checkpoint_comparison_criteria
             else None
         )
+        if criteria and (task_id := criteria.get("evaluation_task_id")):
+            watch = {
+                **watch,
+                "config": {**watch["config"], "node_aliases": [task_id]},
+            }
+        reports = comparison_evidence(watch, rows, steps) if steps else []
+        if reports is None:
+            return
+        attempt_ids = [row["attempt_id"] for row in reports]
         criteria_spec = json.dumps(criteria, sort_keys=True) if criteria else None
         criteria_hash = digest(criteria_spec) if criteria_spec else None
         lookup_key = digest(
@@ -3720,6 +3734,8 @@ class PiAdapter:
                 "queue_user_messages": self._queues_messages(session),
                 "await_external_tasks": self._external_wait_provider is not None
                 and self._queues_messages(session),
+                "turn_settlement_enabled": self._turn_settlement_provider is not None
+                and self._queues_messages(session),
                 "execution_policy": {
                     "automatic_turns_suspended": bool(
                         recovery and recovery.automatic_turns_suspended
@@ -3845,6 +3861,20 @@ class PiAdapter:
                 raise ValueError("workflow plan write requires text")
             validate_plan_write(content)
             return {}
+        if method == "execution.can_settle_turn":
+            run_id = params.get("run_id")
+            task_id = params.get("task_id")
+            if not isinstance(run_id, str) or not run_id:
+                raise ValueError("turn settlement requires a run_id")
+            if task_id is not None and not isinstance(task_id, str):
+                raise ValueError("turn settlement task_id must be text")
+            if self._turn_settlement_provider is None:
+                return {"can_settle": False}
+            return {
+                "can_settle": await self._turn_settlement_provider(
+                    session.session_id, run_id, session.context, task_id
+                )
+            }
         if method == "external_task.waiting":
             run_id = params.get("run_id")
             if not isinstance(run_id, str) or not run_id:
