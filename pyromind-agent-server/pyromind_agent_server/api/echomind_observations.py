@@ -22,6 +22,10 @@ from pyromind_agent_server.echomind_training_observations import graph_training_
 from pyromind_agent_server.evaluation_storage import build_evaluation_storage
 from pyromind_common.tools.utils.platform_env import platform_eval_run_url
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
+from pyromind_runtime.domain.dashboard_authoring import (
+    DashboardAuthoringJob,
+    DashboardAuthoringStatus,
+)
 from pyromind_runtime.domain.dashboards import (
     DashboardContext,
     DashboardQuery,
@@ -419,4 +423,65 @@ async def dashboard_report(
             bound_report=report,
         )
     except (PermissionError, FileNotFoundError, ValueError, OSError) as exc:
+        raise _dashboard_error(exc) from exc
+
+
+class DashboardAuthoringJobView(BaseModel):
+    job_id: str
+    status: DashboardAuthoringStatus
+    template_id: str | None
+    error_code: str | None
+
+    @classmethod
+    def from_job(cls, job: DashboardAuthoringJob) -> "DashboardAuthoringJobView":
+        return cls(
+            job_id=job.job_id,
+            status=job.status,
+            template_id=job.template_id,
+            error_code=job.error_code,
+        )
+
+
+class DashboardAuthoringRequest(DashboardQuery):
+    direction: str = Field(min_length=1, max_length=4000)
+    request_id: str = Field(min_length=1, max_length=128)
+
+
+@router.post("/dashboard-authoring", status_code=202)
+async def request_dashboard_authoring(
+    project_id: str, request: Request, payload: DashboardAuthoringRequest
+) -> DashboardAuthoringJobView:
+    try:
+        query = DashboardQuery.model_validate(
+            payload.model_dump(exclude={"direction", "request_id"})
+        )
+        context, info, _, bound = await _dashboard_scope(request, project_id, query)
+        if bound is not None:
+            raise ValueError("Published dashboard bindings are read-only")
+        job = await get_product_runtime(request).request_dashboard_authoring(
+            info.project.conversation_id,
+            info.project.project_id,
+            query,
+            payload.direction,
+            payload.request_id,
+            context,
+        )
+        return DashboardAuthoringJobView.from_job(job)
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
+        raise _dashboard_error(exc) from exc
+    except RuntimeError as exc:
+        raise HTTPException(503, "Presentation worker is unavailable") from exc
+
+
+@router.get("/dashboard-authoring/{job_id}")
+async def dashboard_authoring_job(
+    project_id: str, job_id: UUID, request: Request
+) -> DashboardAuthoringJobView:
+    try:
+        context, info, _ = _load_project(request, project_id, require_cluster=True)
+        job = await get_product_runtime(request).get_dashboard_authoring_job(
+            info.project.conversation_id, info.project.project_id, str(job_id), context
+        )
+        return DashboardAuthoringJobView.from_job(job)
+    except (PermissionError, FileNotFoundError, ValueError) as exc:
         raise _dashboard_error(exc) from exc

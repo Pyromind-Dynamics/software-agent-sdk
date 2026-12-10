@@ -27,7 +27,7 @@ def test_dashboard_generation_available_in_each_execution_profile(model):
     assert "product_versions" in profile.development_tool_allowlist
     assert profile.development_skill_allowlist
     assert "stage-dashboard" in profile.development_skill_allowlist
-    assert "inspect_dashboard/register_dashboard" in (
+    assert "Stage Report Agent owns RSI HTML dashboards" in (
         profile.development_product_instructions or ""
     )
 

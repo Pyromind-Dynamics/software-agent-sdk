@@ -1,4 +1,6 @@
+import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -11,8 +13,15 @@ from pyromind_agent_server.training_metric_source import (
     task_log_history,
 )
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.observations import MetricConfig, RunBinding
+from pyromind_runtime.domain.observations import (
+    MetricConfig,
+    MetricPoint,
+    RunBinding,
+    SourcePage,
+    TrainingProgress,
+)
 from pyromind_runtime.ports.observation_source import ObservationUnavailableError
+from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 
 
 async def test_wandb_polling_revisits_last_step_for_late_metrics():
@@ -95,6 +104,8 @@ def test_task_log_history_recovers_epoch_without_inventing_training_steps():
     )
     first = task_log_history(logs, binding, "11", metrics, 0, 1)
     assert first is not None and first.has_more
+    assert first.progress is None
+    assert "progress" not in first.model_dump()
     assert [(p.key, p.value, p.epoch, p.training_step) for p in first.points] == [
         ("loss", 0.81, 0.5, None),
         ("eval_loss", 0.76, 0.5, None),
@@ -119,6 +130,34 @@ def test_task_log_history_recovers_epoch_without_inventing_training_steps():
     assert explicit is not None
     assert explicit.source_run_id != first.source_run_id
     assert [(p.training_step, p.epoch) for p in explicit.points] == [(10, None)]
+    assert explicit.progress == TrainingProgress(current_step=10, source="task_log")
+
+
+@pytest.mark.parametrize(
+    ("current", "total", "expected_current", "expected_total"),
+    [(15, 30, 15, 30), (15, 0, 15, None), (True, 30, 10, None)],
+)
+def test_structured_log_progress_is_independent_of_metric_rows(
+    current, total, expected_current, expected_total
+):
+    binding = RunBinding(
+        project_node_id="train", run_id="run", task_id="1274", business_status="running"
+    )
+    page = task_log_history(
+        '{"step":10,"loss":0.8}\n'
+        + json.dumps({"current_steps": current, "total_steps": total})
+        + "\nvalidation 999/1000",
+        binding,
+        "11",
+        (MetricConfig(key="loss", title="Loss"),),
+        0,
+        1,
+    )
+    assert page is not None
+    assert [point.log_step for point in page.points] == [10]
+    assert page.progress == TrainingProgress(
+        current_step=expected_current, total_steps=expected_total, source="task_log"
+    )
 
 
 @pytest.mark.parametrize(
@@ -290,9 +329,8 @@ async def test_empty_initial_scroll_bootstraps_training_logs_from_raw(monkeypatc
     assert cursors == ["", "2026-12-05T14:10:37Z"]
 
 
-async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
-    monkeypatch,
-):
+@pytest.fixture
+def checkpoint_training_source(monkeypatch):
     binding = RunBinding(
         project_node_id="training",
         run_id="project:train:1",
@@ -306,6 +344,13 @@ async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
     context = RequestContext(user_id="owner", cookie="fixture")
     native_client = httpx.AsyncClient
     requests = []
+    storage_reads = []
+    checkpoint = {
+        "global_step": 1000,
+        "max_steps": 2000,
+        "log_history": [{"step": 10, "loss": 0.8}, {"step": 20, "loss": 0.6}],
+    }
+    logs = {"entries": [{"m": "Training started"}]}
 
     def route(request):
         requests.append(request.url.path)
@@ -337,24 +382,22 @@ async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
                     }
                 },
             )
-        return httpx.Response(200, json={"entries": [{"m": "Training started"}]})
+        return httpx.Response(200, json=logs)
 
     class CheckpointStorage:
         def list(self, path):
             assert path == "/training/2113"
+            storage_reads.append(path)
+            if checkpoint.get("unavailable"):
+                raise EvaluationStorageUnavailableError("Fixture unavailable")
             return {"checkpoint-500", "checkpoint-1000"}
 
         def read_bounded(self, path, limit):
-            assert path == "/training/2113/checkpoint-1000/trainer_state.json"
-            return json.dumps(
-                {
-                    "global_step": 1000,
-                    "log_history": [
-                        {"step": 10, "loss": 0.8},
-                        {"step": 20, "loss": 0.6},
-                    ],
-                }
-            ).encode()
+            assert path in {
+                "/training/2113/checkpoint-1000/trainer_state.json",
+                "/training/2113/checkpoint-500/trainer_state.json",
+            }
+            return json.dumps(checkpoint).encode()
 
     monkeypatch.setattr(
         training_metric_source.httpx,
@@ -367,6 +410,20 @@ async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
         lambda *args, **kwargs: CheckpointStorage(),
     )
     source = PlatformTrainingMetricSource()
+    return source, binding, metrics, context, checkpoint, logs, requests, storage_reads
+
+
+@pytest.mark.parametrize("total", [2000, None, 0, True, "2000", 500])
+async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
+    checkpoint_training_source, total
+):
+    source, binding, metrics, context, checkpoint, _, requests, reads = (
+        checkpoint_training_source
+    )
+    if total is None:
+        checkpoint.pop("max_steps")
+    else:
+        checkpoint["max_steps"] = total
     first = await source.read(binding, metrics, 0, 1, context)
     second = await source.read(
         binding,
@@ -384,7 +441,124 @@ async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
     assert [(p.training_step, p.value) for p in first.points] == [(10, 0.8)]
     assert [(p.training_step, p.value) for p in second.points] == [(20, 0.6)]
     assert first.has_more and not second.has_more
+    assert (
+        first.progress
+        == second.progress
+        == TrainingProgress(
+            current_step=1000,
+            total_steps=2000 if total == 2000 else None,
+            source="trainer_state",
+        )
+    )
     assert len(requests) == 2
+    assert reads == ["/training/2113"]
+
+
+@pytest.mark.parametrize("metric_source", ["logs", "worb"])
+async def test_checkpoint_progress_also_enriches_primary_metric_source(
+    checkpoint_training_source, monkeypatch, metric_source
+):
+    source, binding, metrics, context, _, logs, _, reads = checkpoint_training_source
+    logs["entries"] = [{"m": '{"step":20,"loss":0.6,"eval_loss":0.7}'}]
+    expected_source = "task-log:project:train:1:2113:9"
+    if metric_source == "worb":
+        logs["entries"].append({"m": "https://wandb.ai/entity/proj/runs/run"})
+        expected_source = "entity/proj/run"
+        monkeypatch.setattr(
+            source,
+            "_wandb_page",
+            AsyncMock(
+                return_value=SourcePage(
+                    points=(
+                        MetricPoint(
+                            key="loss",
+                            value=0.6,
+                            unit="number",
+                            source_point_id="worb:2:loss",
+                            source_run_id=expected_source,
+                            log_step=2,
+                            training_step=20,
+                        ),
+                    ),
+                    source_run_id=expected_source,
+                    next_step=2,
+                )
+            ),
+        )
+    first = await source.read(binding, metrics, 0, 10, context)
+    second = await source.read(
+        binding,
+        metrics,
+        first.next_step,
+        10,
+        context,
+        previous_source=first.source_run_id,
+    )
+    assert first.source_run_id == second.source_run_id == expected_source
+    assert first.points == second.points
+    assert [point.training_step for point in first.points] == [20]
+    assert (
+        first.progress
+        == second.progress
+        == TrainingProgress(current_step=1000, total_steps=2000, source="trainer_state")
+    )
+    if metric_source == "logs":
+        other_metric = await source.read(
+            binding, (MetricConfig(key="eval_loss", title="Eval loss"),), 0, 10, context
+        )
+        assert other_metric.progress == first.progress
+    assert reads == ["/training/2113"]
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+async def test_missing_checkpoint_progress_preserves_metrics_and_binding_isolation(
+    checkpoint_training_source, unavailable
+):
+    source, binding, metrics, context, checkpoint, logs, _, reads = (
+        checkpoint_training_source
+    )
+    checkpoint["unavailable"] = unavailable
+    logs["entries"] = [{"m": '{"step":20,"loss":0.6}'}]
+    first = await source.read(binding, metrics, 0, 10, context)
+    assert [point.value for point in first.points] == [0.6]
+    assert first.progress is not None
+    assert first.progress.current_step == (20 if unavailable else 1000)
+    other = await source.read(
+        binding.model_copy(update={"task_id": "2114"}), metrics, 0, 10, context
+    )
+    assert [point.value for point in other.points] == [0.6]
+    assert other.progress == TrainingProgress(current_step=20, source="task_log")
+    assert reads == ["/training/2113"]
+
+
+@pytest.mark.parametrize("saved_step", [999, True])
+async def test_checkpoint_progress_rejects_mismatched_global_step(
+    checkpoint_training_source, saved_step
+):
+    source, binding, metrics, context, checkpoint, logs, _, _ = (
+        checkpoint_training_source
+    )
+    checkpoint["global_step"] = saved_step
+    logs["entries"] = [{"m": '{"step":20,"loss":0.6}'}]
+    page = await source.read(binding, metrics, 0, 10, context)
+    assert [point.value for point in page.points] == [0.6]
+    assert page.progress == TrainingProgress(current_step=20, source="task_log")
+
+
+async def test_slow_progress_read_does_not_hide_primary_metrics(
+    checkpoint_training_source, monkeypatch
+):
+    source, binding, metrics, context, _, logs, _, _ = checkpoint_training_source
+    logs["entries"] = [{"m": '{"step":20,"loss":0.6}'}]
+    monkeypatch.setattr(training_metric_source, "PROGRESS_READ_SECONDS", 0.001)
+
+    async def slow_checkpoint(*args):
+        await asyncio.sleep(1)
+
+    monkeypatch.setattr(training_metric_source.asyncio, "to_thread", slow_checkpoint)
+    page = await source.read(binding, metrics, 0, 10, context)
+    assert [point.value for point in page.points] == [0.6]
+    assert page.progress == TrainingProgress(current_step=20, source="task_log")
 
 
 @pytest.mark.parametrize("full_url", [True, False])

@@ -1,6 +1,6 @@
 import { PiAgentRuntime } from "./agent-runtime.js";
 import { evaluateCheckpoint } from "./checkpoint-evaluation.js";
-import { deliverStage } from "./stage-delivery.js";
+import { deliverPresentation, deliverStage } from "./stage-delivery.js";
 import { analyzeStage } from "./stage-analysis.js";
 import { JsonlRpcPeer } from "./rpc-peer.js";
 import { exportStageReport, startStageObservation, type StageObservation, type StageOutcome } from "./observability/stage-observation.js";
@@ -33,6 +33,11 @@ peer.listen(async (method, params) => {
     stageStarted = true;
     return { flushed: await exportStageReport(params) };
   }
+  if (method === "start" && params.mode === "stage_presentation") {
+    stageStarted = true;
+    const result = await deliverPresentation(params, peer);
+    return { accepted: result.accepted, ...(result.errorCode ? { errorCode: result.errorCode } : {}) };
+  }
   if (method === "start" && (params.mode === "stage_analysis" || params.mode === "stage_delivery")) {
     stageStarted = true;
     observation = await startStageObservation(params.mode, params, peer);
@@ -44,7 +49,8 @@ peer.listen(async (method, params) => {
         const delivery = await deliverStage(params, peer, observation);
         status = delivery.outcome;
         errorCode = delivery.errorCode;
-        result = { accepted: delivery.accepted };
+        result = { accepted: delivery.accepted, outcome: delivery.outcome };
+        if (delivery.errorCode) result.errorCode = delivery.errorCode;
       } else {
         result = await analyzeStage(params, observation);
         status = "completed";

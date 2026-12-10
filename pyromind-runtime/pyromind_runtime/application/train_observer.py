@@ -158,6 +158,7 @@ class TrainObserver:
                 ),
                 "truncated": page.has_more,
                 "gap": page.gap,
+                "progress": page.progress,
                 "observation_status": "available",
             }
         )

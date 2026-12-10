@@ -223,12 +223,21 @@ class MetricPoint(ContractModel):
     time: float | None = Field(default=None, allow_inf_nan=False)
 
 
+class TrainingProgress(ContractModel):
+    current_step: int = Field(ge=0, strict=True)
+    total_steps: int | None = Field(default=None, gt=0, strict=True)
+    source: Literal["trainer_state", "task_log"]
+
+
 class SourcePage(ContractModel):
     points: tuple[MetricPoint, ...]
     source_run_id: str
     next_step: int
     has_more: bool = False
     gap: bool = False
+    progress: TrainingProgress | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class SeriesPage(ContractModel):
@@ -241,6 +250,9 @@ class SeriesPage(ContractModel):
     next_cursor: str | None = None
     truncated: bool = False
     gap: bool = False
+    progress: TrainingProgress | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     observation_status: Literal["available", "unavailable", "not_configured"]
     analysis_status: Literal["not_requested"] = "not_requested"
     observed_at: str

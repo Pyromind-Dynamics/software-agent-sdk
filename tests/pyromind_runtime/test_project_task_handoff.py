@@ -166,6 +166,10 @@ async def test_unowned_preparing_step_is_dispatched_once_after_previous_turn(
     handoff_project, restore_pending, monkeypatch
 ):
     case = handoff_project
+    schedule_dashboard = Mock()
+    monkeypatch.setattr(
+        case.runtime, "_schedule_dashboard_authoring", schedule_dashboard
+    )
     case.rows[1]["business_status"] = "in_progress"
     _write_ledger(case)
     await case.runtime._capture_plan_progress(case.active, case.store)
@@ -210,12 +214,13 @@ async def test_unowned_preparing_step_is_dispatched_once_after_previous_turn(
             await asyncio.sleep(0.01)
     [(_, notification, _)] = case.adapter.external_task_notifications
     assert notification.task_id == case.target_scope
+    assert "Automatically maintain" not in notification.hidden_text
+    assert "register_dashboard" not in notification.hidden_text
     if case.target == "train":
-        assert "Automatically maintain" in notification.hidden_text
-        assert "Before Train submission" in notification.hidden_text
-        assert '"project_node_id": "train"' in notification.hidden_text
-    else:
-        assert "Automatically maintain" not in notification.hidden_text
+        assert any(
+            call.args[1].project_node_id == "train"
+            for call in schedule_dashboard.call_args_list
+        )
     await _emit_status(case, "next-step-turn", case.target_scope, "running")
     await case.runtime._capture_plan_progress(case.active, case.store)
     await case.runtime._dispatch_queued_tasks(case.active, case.store)

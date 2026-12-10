@@ -325,6 +325,12 @@ class ProjectStageAnalyzer(Protocol):
     ) -> JsonObject: ...
 
 
+class ProjectReportError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
 @runtime_checkable
 class ProjectReportAgent(Protocol):
     async def prepare_project_report(
@@ -336,4 +342,23 @@ class ProjectReportAgent(Protocol):
         tool: Callable[[str, JsonObject], Awaitable[JsonObject]],
     ) -> None:
         """Run the isolated report agent with attempt-scoped tools."""
+        ...
+
+
+class ProjectPresentationError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+@runtime_checkable
+class ProjectPresentationAgent(Protocol):
+    async def prepare_project_presentation(
+        self,
+        handle: SessionHandle,
+        evidence: JsonObject,
+        context: RequestContext,
+        tool: Callable[[str, JsonObject], Awaitable[JsonObject]],
+    ) -> None:
+        """Prepare stage HTML using only host-bound presentation tools."""
         ...

@@ -266,6 +266,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
     ]
     requests = []
     analysis_requests = []
+    presentation_requests = []
     reviewed = asyncio.Event()
     review_started = asyncio.Event()
     finish_review = asyncio.Event()
@@ -277,8 +278,12 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
         # Report handoffs are separate Main Agent turns in this same session.
         handoff = "A stage report was validated" in str(body["messages"][-1]["content"])
         analyzing = "Summarize the candidate evaluation" in system
+        names = {tool["function"]["name"] for tool in body.get("tools", [])}
         content = None
-        if handoff:
+        if names == {"inspect_dashboard", "register_dashboard"}:
+            presentation_requests.append(body)
+            content = "展示暂未登记，不影响业务执行。"
+        elif handoff:
             content = "[[echomind:reply]]阶段报告已完成。"
         elif analyzing:
             assert reviewed.is_set()
@@ -693,6 +698,11 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             assert replay["id"] == legacy["id"]
             assert len(studio.submissions) == 1 and len(jobs) == 2
             assert not (root / scope / "pi" / "subagents").exists()
+            for presentation in presentation_requests:
+                assert {tool["function"]["name"] for tool in presentation["tools"]} == {
+                    "inspect_dashboard",
+                    "register_dashboard",
+                }
             for model_request in requests:
                 names = {tool["function"]["name"] for tool in model_request["tools"]}
                 assert {"find", "grep", "terminal"} <= names
@@ -854,7 +864,7 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
         )
         assert store.configuration_version() == policy.configuration_version
         assert "stage-dashboard" in store.access_policy()["skill_allowlist"]
-        assert "inspect_dashboard" in (
+        assert "Stage Report Agent owns RSI HTML dashboards" in (
             adapter.session_policies[-1][1].product_instructions or ""
         )
         assert store.access_policy()["delegated_roles"] == ()

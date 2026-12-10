@@ -1,0 +1,129 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import type { ServerResponse } from "node:http";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { deliverPresentation } from "../src/stage-delivery.js";
+import { fixture, frame, repeat, text } from "./fixtures/no-spin.js";
+
+function tools(response: ServerResponse, ...names: string[]) {
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  frame(response, { role: "assistant", tool_calls: names.map((name, index) => ({
+    index, id: `${name}-${index}`, type: "function",
+    function: { name, arguments: JSON.stringify(name === "inspect_dashboard" ? {}
+      : { html: "<html><body>Stage content</body></html>" }) },
+  })) });
+  frame(response, {}, "tool_calls");
+  response.end("data: [DONE]\n\n");
+}
+
+test("presentation child exposes only scope-free display tools and stops after acceptance", async t => {
+  const calls: string[] = [];
+  const { config, peer, requests } = await fixture(t, (body, response) => {
+    assert.deepEqual(body.tools.map((tool: any) => tool.function.name).sort(),
+      ["inspect_dashboard", "register_dashboard"]);
+    const inspection = body.tools.find((tool: any) => tool.function.name === "inspect_dashboard").function;
+    assert.deepEqual(inspection.parameters.properties, {});
+    assert.equal(inspection.parameters.additionalProperties, false);
+    const registration = body.tools.find((tool: any) => tool.function.name === "register_dashboard").function;
+    assert.deepEqual(Object.keys(registration.parameters.properties).sort(), ["html", "metrics"]);
+    assert.equal(registration.parameters.additionalProperties, false);
+    if (calls.length === 0) return tools(response, "inspect_dashboard");
+    return tools(response, "register_dashboard", "inspect_dashboard");
+  });
+  peer.request = async (name, args) => {
+    calls.push(name);
+    assert.equal(args.project_node_id, undefined);
+    return name === "register_dashboard" ? { accepted: true }
+      : { context: { stage_type: "train" }, catalog: {}, current_template: null };
+  };
+
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+    { accepted: true });
+  assert.deepEqual(calls, ["inspect_dashboard", "register_dashboard"]);
+  assert.equal(requests.length, 2);
+});
+
+for (const scenario of [
+  { name: "repairs rejected HTML before acceptance", limit: 2, accepted: true },
+  { name: "stops after three failed registrations", limit: 3, accepted: false },
+]) {
+  test(`presentation child ${scenario.name}`, async t => {
+    let inspected = false;
+    let registrations = 0;
+    const { config, peer, requests } = await fixture(t, (_body, response) =>
+      tools(response, inspected ? "register_dashboard" : "inspect_dashboard"));
+    peer.request = async name => {
+      if (name === "inspect_dashboard") { inspected = true; return { catalog: {} }; }
+      registrations++;
+      assert.ok(registrations <= scenario.limit);
+      return scenario.accepted && registrations === scenario.limit ? { accepted: true }
+        : { error: "invalid_html", field: "html", expected: "Use only the injected SDK." };
+    };
+
+    assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+      scenario.accepted ? { accepted: true } : { accepted: false, errorCode: "invalid_html" });
+    assert.equal(registrations, scenario.limit);
+    assert.equal(requests.length, scenario.limit + 1);
+    assert.ok(requests[2].messages.some((message: { role: string, content: string }) =>
+      message.role === "tool" && message.content.includes("Use only the injected SDK.")));
+  });
+}
+
+test("presentation child requires inspection and cannot register a different execution", async t => {
+  const calls: string[] = [];
+  const { config, peer, requests } = await fixture(t, (_body, response) => {
+    if (requests.length === 1) return tools(response, "register_dashboard");
+    if (requests.length === 2) return tools(response, "inspect_dashboard");
+    return tools(response, "register_dashboard");
+  });
+  peer.request = async name => {
+    calls.push(name);
+    return name === "register_dashboard" ? { accepted: true } : { catalog: {} };
+  };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+    { accepted: true });
+  assert.deepEqual(calls, ["inspect_dashboard", "register_dashboard"]);
+  assert.equal(requests.length, 3);
+});
+
+test("presentation child stops when the selected execution becomes stale", async t => {
+  const calls: string[] = [];
+  const { config, peer } = await fixture(t, (_body, response) =>
+    tools(response, "inspect_dashboard", "register_dashboard"));
+  peer.request = async name => { calls.push(name); return { error: "presentation_superseded" }; };
+
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+    { accepted: false, errorCode: "presentation_superseded" });
+  assert.deepEqual(calls, ["inspect_dashboard"]);
+});
+
+test("presentation mode returns an explicit failure after one unfinished-turn reminder", async t => {
+  const { config, requests } = await fixture(t, (_body, response) => text(response, "Display pending."));
+  const runner = spawn(process.execPath, ["dist/index.js"], {
+    env: { ...process.env, LANGFUSE_TRACING_ENABLED: "false" },
+  });
+  t.after(() => runner.kill());
+  const lines = createInterface({ input: runner.stdout })[Symbol.asyncIterator]();
+  runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "presentation",
+    params: { mode: "stage_presentation", role: "stage_presentation", model: config.model, evidence: {} },
+  }) + "\n");
+  const line = await lines.next();
+  assert.equal(line.done, false);
+  assert.deepEqual(JSON.parse(line.value), {
+    protocolVersion: 2, type: "response", requestId: "presentation",
+    result: { accepted: false, errorCode: "presentation_incomplete" },
+  });
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].messages.at(-1).content[0].text, /call register_dashboard/);
+  runner.stdin.end();
+  await lines.return?.();
+});
+
+test("presentation child enforces its deadline during an unfinished model stream", async t => {
+  const { config, peer } = await fixture(t, (_body, response) => repeat(response, "content", () => {}));
+  peer.request = async () => assert.fail("No business tool was requested");
+
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {},
+    stage_deadline_ms: 100 }, peer), { accepted: false, errorCode: "presentation_deadline" });
+});

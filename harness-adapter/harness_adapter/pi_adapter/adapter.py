@@ -154,6 +154,7 @@ from pyromind_runtime.domain.commands import (
 )
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.dashboards import DashboardContext
 from pyromind_runtime.domain.echomind_chat import (
     CHAT_TOOLS,
 )
@@ -188,6 +189,8 @@ from pyromind_runtime.ports.harness import (
     ForkSpec,
     InterruptedInputRecord,
     ProductCheckpoint,
+    ProjectPresentationError,
+    ProjectReportError,
     ResourceReporter,
     RestoreWorkflowResult,
     RestoreWorkflowSpec,
@@ -804,9 +807,71 @@ class PiAdapter:
         context: RequestContext,
         tool: Callable[[str, JsonObject], Awaitable[JsonObject]],
     ) -> None:
-        await self._stage_runner(
+        presentation = evidence.get("presentation")
+        if isinstance(presentation, dict):
+            evidence = dict(evidence)
+            try:
+                evidence["presentation"] = await self._with_presentation_references(
+                    presentation
+                )
+            except (ValueError, ProjectPresentationError):
+                evidence.pop("presentation")
+                logger.info("Stage Report presentation guidance unavailable")
+        result = await self._stage_runner(
             handle.session_id, role, evidence, context, tool, "stage_delivery"
         )
+        if result.get("accepted") is not True:
+            code = result.get("errorCode")
+            if not isinstance(code, str) or re.fullmatch(r"[a-z_]{1,60}", code) is None:
+                code = "delivery_incomplete"
+            raise ProjectReportError(code)
+
+    async def _with_presentation_references(self, evidence: JsonObject) -> JsonObject:
+        scope = DashboardContext.model_validate(evidence.get("context"))
+        if scope.stage_type not in {"dataset", "train", "eval"}:
+            raise ProjectPresentationError("presentation_stage_unsupported")
+        reference = "train.html" if scope.stage_type == "train" else "report.html"
+        skill_directory = self._skills_directory / "stage-dashboard"
+        try:
+            guidance, html = await asyncio.gather(
+                asyncio.to_thread(
+                    (skill_directory / "SKILL.md").read_text, encoding="utf-8"
+                ),
+                asyncio.to_thread(
+                    (skill_directory / "references" / reference).read_text,
+                    encoding="utf-8",
+                ),
+            )
+        except (OSError, UnicodeError):
+            raise ProjectPresentationError(
+                "presentation_reference_unavailable"
+            ) from None
+        return {
+            **evidence,
+            "references": {"skill": guidance, "html": html},
+        }
+
+    async def prepare_project_presentation(
+        self,
+        handle: SessionHandle,
+        evidence: JsonObject,
+        context: RequestContext,
+        tool: Callable[[str, JsonObject], Awaitable[JsonObject]],
+    ) -> None:
+        presentation_evidence = await self._with_presentation_references(evidence)
+        result = await self._stage_runner(
+            handle.session_id,
+            "stage_presentation",
+            presentation_evidence,
+            context,
+            tool,
+            "stage_presentation",
+        )
+        if result.get("accepted") is not True:
+            code = result.get("errorCode")
+            if not isinstance(code, str) or re.fullmatch(r"[a-z_]{1,60}", code) is None:
+                code = "presentation_incomplete"
+            raise ProjectPresentationError(code)
 
     async def _stage_runner(
         self,
@@ -836,7 +901,11 @@ class PiAdapter:
         plan_sequence = evidence.get("plan_sequence")
         stage_id = evidence.get("stage_id")
         attempt_id = uuid4().hex
-        work = active_stage_report()
+        work = (
+            active_stage_report()
+            if mode in {"stage_analysis", "stage_delivery"}
+            else None
+        )
         group: GroupKey | None = None
         if mode in {"stage_analysis", "stage_delivery"}:
             if role == "checkpoint_summary" and checkpoint_scope is not None:
@@ -927,6 +996,8 @@ class PiAdapter:
             request_handler=request, event_handler=ignore, exit_handler=ignore
         )
         timeout = 55 if mode == "stage_analysis" else 600
+        if mode == "stage_presentation":
+            timeout = 200
         if role == "checkpoint_summary":
             # Allow the comparison model's deadline plus runner cleanup.
             timeout = 200

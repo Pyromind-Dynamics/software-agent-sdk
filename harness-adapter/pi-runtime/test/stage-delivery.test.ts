@@ -47,6 +47,114 @@ test("stage child reads evidence and submits with its own tool set", async t => 
 });
 
 for (const scenario of [
+  { name: "submits HTML together with its report", presentation: { html: "<html>Project view</html>", sdk_version: "rsi-html-v1", metrics: [] } },
+  { name: "finishes its report when the HTML draft is invalid", presentation: { html: 17 } },
+  { name: "finishes its report when no HTML draft is submitted", presentation: undefined },
+]) {
+  test(`stage child ${scenario.name}`, async t => {
+    const calls: string[] = [];
+    const { config, peer, requests } = await fixture(t, (body, response) => {
+      assert.deepEqual(body.tools.map((tool: any) => tool.function.name).sort(),
+        ["list_evidence", "read_evidence", "submit_report"]);
+      assert.match(body.messages[0].content, /same Stage Report turn/);
+      const submission = body.tools.find((tool: any) => tool.function.name === "submit_report").function;
+      assert.ok(!submission.parameters.required.includes("presentation"));
+      if (calls.length === 0) return toolBatch(response, "read_evidence");
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      const args = { report: { schema_version: 1 }, ...(scenario.presentation !== undefined
+        ? { presentation: scenario.presentation } : {}) };
+      frame(response, { role: "assistant", tool_calls: [{ index: 0, id: "joint-report", type: "function",
+        function: { name: "submit_report", arguments: JSON.stringify(args) },
+      }] });
+      frame(response, {}, "tool_calls");
+      response.end("data: [DONE]\n\n");
+    });
+    peer.request = async (name, args) => {
+      calls.push(name);
+      if (name === "read_evidence") return { text: "verified evidence" };
+      assert.deepEqual(args.report, { schema_version: 1 });
+      assert.deepEqual(args.presentation, scenario.presentation);
+      return { accepted: true, presentation_error: scenario.presentation?.html === 17 ? "invalid_html" : null };
+    };
+
+    assert.deepEqual(await deliverStage({ model: config.model, role: "dataset_analysis", evidence: {
+      presentation: { context: { stage_type: "dataset" }, catalog: {}, references: { html: "trusted reference" } },
+    } }, peer), { accepted: true, outcome: "completed" });
+    assert.deepEqual(calls, ["read_evidence", "submit_report"]);
+    assert.equal(requests.length, 2);
+  });
+}
+
+test("stage child reminds an unfinished report once using the existing evidence", async t => {
+  const calls: string[] = [];
+  const { config, peer, requests } = await fixture(t, (body, response) => {
+    if (requests.length === 1) return toolBatch(response, "read_evidence");
+    if (requests.length === 2) return text(response, "The evidence is ready.");
+    assert.equal(requests.length, 3);
+    assert.match(body.messages.at(-1).content[0].text, /call submit_report now/);
+    assert.ok(body.messages.some((message: { role: string, content: string }) =>
+      message.role === "tool" && message.content.includes("score=0.5")));
+    return toolBatch(response, "submit_report");
+  });
+  peer.request = async name => {
+    calls.push(name);
+    return name === "submit_report" ? { accepted: true } : { text: "score=0.5" };
+  };
+
+  assert.deepEqual(await deliverStage({ model: config.model, role: "train_analysis", evidence: {} }, peer),
+    { accepted: true, outcome: "completed" });
+  assert.deepEqual(calls, ["read_evidence", "submit_report"]);
+  assert.equal(requests.length, 3);
+});
+
+test("stage child stops when its one submission reminder remains unfinished", async t => {
+  const { config, peer, requests } = await fixture(t, (_body, response) => text(response, "Report pending."));
+  peer.request = async () => assert.fail("No report tool was called");
+
+  assert.deepEqual(await deliverStage({ model: config.model, role: "train_analysis", evidence: {} }, peer),
+    { accepted: false, outcome: "error", errorCode: "delivery_incomplete" });
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].messages.at(-1).content[0].text, /call submit_report now/);
+});
+
+for (const scenario of [
+  { stop: "stop", errorCode: "delivery_incomplete", requests: 2 },
+  { stop: "error", errorCode: "model_error", requests: 1 },
+  { stop: "length", errorCode: "model_output_limit", requests: 1 },
+]) {
+  test(`delivery RPC preserves ${scenario.errorCode}`, async t => {
+    const { config, requests } = await fixture(t, (_body, response) => {
+      if (scenario.stop === "error") {
+        response.writeHead(400, { "content-type": "application/json" });
+        return response.end(JSON.stringify({ error: { message: "fixture provider failure", type: "invalid_request_error" } }));
+      }
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      frame(response, { role: "assistant", content: "Report unfinished." });
+      frame(response, {}, scenario.stop);
+      response.end("data: [DONE]\n\n");
+    });
+    const runner = spawn(process.execPath, ["dist/index.js"], {
+      env: { ...process.env, LANGFUSE_TRACING_ENABLED: "false" },
+    });
+    t.after(() => runner.kill());
+    const lines = createInterface({ input: runner.stdout })[Symbol.asyncIterator]();
+    runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "delivery",
+      params: { mode: "stage_delivery", role: "dataset_analysis", conversation_id: "delivery-rpc-test",
+        model: config.model, evidence: {} },
+    }) + "\n");
+    const line = await lines.next();
+    assert.equal(line.done, false);
+    assert.deepEqual(JSON.parse(line.value), {
+      protocolVersion: 2, type: "response", requestId: "delivery",
+      result: { accepted: false, outcome: "error", errorCode: scenario.errorCode },
+    });
+    assert.equal(requests.length, scenario.requests);
+    runner.stdin.end();
+    await lines.return?.();
+  });
+}
+
+for (const scenario of [
   { name: "allows a corrected report", limit: 2, accepted: true, errors: ["metrics", null] },
   { name: "stops after three identical rejections", limit: 3, accepted: false, errors: ["metrics"] },
   { name: "stops after five different rejections", limit: 5, accepted: false,
@@ -210,7 +318,7 @@ test("stage runners share one report and keep retries inside their phase", async
           assert.equal(analysisCollectorResponded, true);
           break;
         }
-        assert.deepEqual(frame.result, mode === "stage_delivery" ? { accepted: true } : { summary: "Ready", findings: [] });
+        assert.deepEqual(frame.result, mode === "stage_delivery" ? { accepted: true, outcome: "completed" } : { summary: "Ready", findings: [] });
         if (analysis) {
           assert.equal(analysisCollectorResponded, false);
           runner.stdin.write(JSON.stringify({ protocolVersion: 2, type: "request", method: "stage.observation.drain",

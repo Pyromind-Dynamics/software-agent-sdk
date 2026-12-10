@@ -58,6 +58,7 @@ class DashboardValidation(ContractModel):
     checks: tuple[str, ...] = ("self_contained_html", "sdk_reference")
     metric_status: Literal["not_requested", "declared", "observed"] = "not_requested"
     message: str = "Browser rendering must be verified in the host."
+    presentation_issues: tuple[str, ...] = ()
 
 
 class DashboardRegistrationResult(ContractModel):

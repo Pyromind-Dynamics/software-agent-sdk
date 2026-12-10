@@ -40,6 +40,7 @@ from pyromind_runtime.domain.observations import (
     MetricPoint,
     RunBinding,
     SourcePage,
+    TrainingProgress,
 )
 from pyromind_runtime.ports.observation_source import (
     ObservationForbiddenError,
@@ -54,6 +55,7 @@ from pyromind_runtime.ports.storage import (
 MAX_BYTES = 1024 * 1024
 CHECKPOINT_LOG_BYTES = 2 * MAX_BYTES
 CHECKPOINT_REFRESH_SECONDS = 15
+PROGRESS_READ_SECONDS = 2
 HISTORY_QUERY = """
 query ProjectTrainingHistory($entity: String!, $project: String!, $run: String!,
                              $specs: [JSONString!]!) {
@@ -183,6 +185,7 @@ class TaskLogRows:
     steps: dict[int, dict[str, float]] = field(default_factory=dict)
     epochs: dict[int, dict[str, float]] = field(default_factory=dict)
     gap: bool = False
+    progress: TrainingProgress | None = None
 
     def add(self, logs: str, metrics: tuple[MetricConfig, ...]) -> None:
         keys = (
@@ -192,7 +195,7 @@ class TaskLogRows:
         )
         for match in LOG_RECORD.finditer(logs):
             text = match.group()
-            if not re.search(r"""["'](?:step|epoch)["']\s*:""", text):
+            if not re.search(r"""["'](?:step|epoch|current_steps)["']\s*:""", text):
                 continue
             try:
                 try:
@@ -203,6 +206,15 @@ class TaskLogRows:
                 continue
             if not isinstance(row, dict):
                 continue
+            progress = log_training_progress(row)
+            if progress is not None and (
+                self.progress is None
+                or (
+                    self.progress.source == "task_log"
+                    and progress.current_step >= self.progress.current_step
+                )
+            ):
+                self.progress = progress
             values = {
                 key: value
                 for key in keys
@@ -322,6 +334,7 @@ def task_log_history(
         next_step=next_step,
         has_more=has_more,
         gap=retained.gap and start < min(rows),
+        progress=retained.progress,
     )
 
 
@@ -332,6 +345,32 @@ def log_number(value: object) -> float | None:
         except ValueError:
             return None
     return finite_number(value)
+
+
+def log_training_progress(row: dict[str, Any]) -> TrainingProgress | None:
+    explicit = "current_steps" in row and "total_steps" in row
+    current = row.get("current_steps") if explicit else row.get("step")
+    if not explicit and not any(
+        log_number(row.get(key)) is not None
+        for key in ("loss", "eval_loss", "learning_rate", "grad_norm")
+    ):
+        return None
+    if type(current) is not int or not 0 <= current < 2**53:
+        return None
+    total = row.get("total_steps")
+    return TrainingProgress(
+        current_step=current,
+        total_steps=total
+        if type(total) is int and total > 0 and total >= current
+        else None,
+        source="task_log",
+    )
+
+
+@dataclass
+class TrainingProgressState:
+    progress: TrainingProgress | None = None
+    checked_at: float = float("-inf")
 
 
 @dataclass
@@ -366,8 +405,21 @@ def checkpoint_history(
             ValueError,
         ):
             continue
-        if not isinstance(state, dict) or state.get("global_step") != step:
+        if (
+            not isinstance(state, dict)
+            or type(state.get("global_step")) is not int
+            or state["global_step"] != step
+        ):
             continue
+        if rows.progress is None:
+            total = state.get("max_steps")
+            rows.progress = TrainingProgress(
+                current_step=step,
+                total_steps=total
+                if type(total) is int and total > 0 and total >= step
+                else None,
+                source="trainer_state",
+            )
         history = state.get("log_history")
         if isinstance(history, list):
             rows.add("\n".join(json.dumps(item) for item in history), metrics)
@@ -403,6 +455,7 @@ def scroll_timestamp(payload: dict[str, Any]) -> str:
 class PlatformTrainingMetricSource:
     def __init__(self) -> None:
         self._logs: OrderedDict[tuple, TrainingLogState] = OrderedDict()
+        self._progress: OrderedDict[tuple, TrainingProgressState] = OrderedDict()
 
     async def read(
         self,
@@ -414,6 +467,7 @@ class PlatformTrainingMetricSource:
         *,
         previous_source: str = "",
     ) -> SourcePage:
+        progress_deadline = time.monotonic() + 11
         if not binding.task_id.isdigit():
             raise ObservationUnavailableError("Binding has no numeric platform task ID")
         if not context.cookie and not context.authorization:
@@ -439,6 +493,13 @@ class PlatformTrainingMetricSource:
             tuple((m.key, m.axis, m.axis_key) for m in metrics),
         )
         state = self._logs.get(identity)
+        progress_identity = identity[:-1]
+        progress_state = self._progress.setdefault(
+            progress_identity, TrainingProgressState()
+        )
+        self._progress.move_to_end(progress_identity)
+        if len(self._progress) > 64:
+            self._progress.popitem(last=False)
         try:
             async with httpx.AsyncClient(timeout=4, follow_redirects=False) as client:
                 payload: dict[str, Any] = {}
@@ -478,23 +539,31 @@ class PlatformTrainingMetricSource:
                         )
                     state = TrainingLogState(candidates[0])
 
-                async def checkpoint_page() -> SourcePage | None:
+                async def refresh_checkpoint(*, for_progress: bool = False) -> None:
                     now = time.monotonic()
-                    if now - state.checkpoint_checked_at >= CHECKPOINT_REFRESH_SECONDS:
+                    if (
+                        now - state.checkpoint_checked_at >= CHECKPOINT_REFRESH_SECONDS
+                        and (
+                            not for_progress
+                            or now - progress_state.checked_at
+                            >= CHECKPOINT_REFRESH_SECONDS
+                        )
+                    ):
                         state.checkpoint_checked_at = now
+                        progress_state.checked_at = now
                         try:
                             if state.checkpoint_directory is None:
                                 await workflow_nodes()
                                 graph = payload.get("workflow")
                                 if not isinstance(graph, dict):
-                                    return None
+                                    return
                                 extra = graph.get("extra")
                                 if (
                                     isinstance(extra, dict)
                                     and str(extra.get("taskId", binding.task_id))
                                     != binding.task_id
                                 ):
-                                    return None
+                                    return
                                 state.checkpoint_directory = checkpoint_producer(
                                     graph, node_id=state.node
                                 ).directory
@@ -504,16 +573,24 @@ class PlatformTrainingMetricSource:
                                 metrics,
                                 context,
                             )
-                            if saved.steps:
+                            if saved.steps or saved.progress is not None:
                                 state.checkpoint_rows = saved
+                            if saved.progress is not None:
+                                progress_state.progress = saved.progress
                         except (
                             EvaluationStorageUnavailableError,
+                            EvaluationStorageMissingError,
+                            ObservationUnavailableError,
+                            ObservationForbiddenError,
                             ValueError,
                             KeyError,
                             TypeError,
                             httpx.HTTPError,
                         ):
                             pass
+
+                async def checkpoint_page() -> SourcePage | None:
+                    await refresh_checkpoint()
                     return task_log_history(
                         "",
                         binding,
@@ -526,13 +603,36 @@ class PlatformTrainingMetricSource:
                         source="trainer-checkpoint",
                     )
 
+                async def with_progress(page: SourcePage) -> SourcePage:
+                    logged = state.rows.progress
+                    cached = progress_state.progress
+                    if logged is not None and (
+                        cached is None
+                        or (
+                            cached.source == "task_log"
+                            and logged.current_step >= cached.current_step
+                        )
+                    ):
+                        progress_state.progress = logged
+                    timeout = min(
+                        PROGRESS_READ_SECONDS, progress_deadline - time.monotonic()
+                    )
+                    if timeout > 0:
+                        try:
+                            await asyncio.wait_for(
+                                refresh_checkpoint(for_progress=True), timeout=timeout
+                            )
+                        except TimeoutError:
+                            pass
+                    return page.model_copy(update={"progress": progress_state.progress})
+
                 self._logs[identity] = state
                 self._logs.move_to_end(identity)
                 if len(self._logs) > 64:
                     self._logs.popitem(last=False)
                 if previous_source.startswith("trainer-checkpoint:"):
                     if page := await checkpoint_page():
-                        return page
+                        return await with_progress(page)
                     raise ObservationUnavailableError(
                         "Trainer checkpoint history temporarily unavailable"
                     )
@@ -574,7 +674,7 @@ class PlatformTrainingMetricSource:
                         or page.has_more
                         or page.source_run_id == previous_source
                     ):
-                        return page
+                        return await with_progress(page)
 
                 try:
                     log_page = await self._log_page(
@@ -582,7 +682,7 @@ class PlatformTrainingMetricSource:
                     )
                 except (ObservationUnavailableError, httpx.HTTPError):
                     if page := await checkpoint_page():
-                        return page
+                        return await with_progress(page)
                     raise
                 logs = log_text(log_page)
                 state.timestamp = max(state.timestamp, scroll_timestamp(log_page))
@@ -610,19 +710,23 @@ class PlatformTrainingMetricSource:
                         or page.has_more
                         or page.source_run_id == previous_source
                     ):
-                        return page
+                        return await with_progress(page)
                 if continuing_wandb:
                     raise ObservationUnavailableError(
                         "W&B history temporarily unavailable"
                     )
                 if studio is not None:
-                    return studio
+                    return await with_progress(studio)
                 if page := await checkpoint_page():
-                    return page
-                return SourcePage(
-                    points=(),
-                    next_step=0,
-                    source_run_id=f"task-log:{binding.run_id}:{binding.task_id}:{state.node}",
+                    return await with_progress(page)
+                return await with_progress(
+                    SourcePage(
+                        points=(),
+                        next_step=0,
+                        source_run_id=(
+                            f"task-log:{binding.run_id}:{binding.task_id}:{state.node}"
+                        ),
+                    )
                 )
         except ObservationForbiddenError:
             self._logs.pop(identity, None)

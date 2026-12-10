@@ -1,5 +1,4 @@
-import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -103,21 +102,24 @@ async def dashboard_handoff(tmp_path, request, monkeypatch):
 )
 async def test_report_delivery_automatically_requests_current_stage_dashboard(
     dashboard_handoff,
+    monkeypatch,
 ):
     runtime, context, snapshot, report = dashboard_handoff
+    schedule = Mock()
+    monkeypatch.setattr(runtime, "_schedule_dashboard_authoring", schedule)
     instruction = await runtime._report_handoff_instruction(
         "conversation", report.id, "Stage complete", context
     )
     assert instruction is not None
-    assert "Automatically maintain" in instruction
-    assert "do not ask the user to click" in instruction
+    assert "Automatically maintain" not in instruction
+    assert "inspect_dashboard" not in instruction
+    assert "register_dashboard" not in instruction
     query = report_dashboard_query(snapshot, report.id)
     assert query is not None
-    assert json.dumps(query.model_dump(exclude_none=True)) in instruction
+    schedule.assert_called_once_with("conversation", query, context)
     assert query.project_node_id == "stage"
     assert query.run_id == snapshot.experiment_executions[0].run_id
     assert query.report_version_id == report.id
-    assert "register_dashboard" in instruction
     assert "Verified result" in instruction
     assert "register business outputs" in instruction
     store = runtime._store("conversation")

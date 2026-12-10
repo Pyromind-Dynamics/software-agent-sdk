@@ -42,9 +42,13 @@ from pyromind_runtime.application.checkpoint_summary import (
 from pyromind_runtime.application.consolidation_repairs import (
     consolidation_repair_active,
 )
+from pyromind_runtime.application.dashboard_authoring import (
+    DashboardAuthoringService,
+    DashboardAuthoringTool,
+)
 from pyromind_runtime.application.dashboards import (
-    automatic_dashboard_instruction,
     dashboard_catalog,
+    dashboard_presentation_issues,
     dashboard_report_documents,
     report_dashboard_query,
     research_dashboard_context,
@@ -238,6 +242,10 @@ from pyromind_runtime.domain.content import (
     TextContent,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.dashboard_authoring import (
+    DashboardAuthoringJob,
+    DashboardPresentationOrigin,
+)
 from pyromind_runtime.domain.dashboards import (
     DashboardContext,
     DashboardQuery,
@@ -370,6 +378,9 @@ from pyromind_runtime.domain.workflow_execution import (
     WorkflowExecutionRequest,
     workflow_contains_training_node,
 )
+from pyromind_runtime.infrastructure.file_dashboard_authoring_store import (
+    FileDashboardAuthoringStore,
+)
 from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
 from pyromind_runtime.infrastructure.file_product_store import (
     FileProductStore,
@@ -394,6 +405,7 @@ from pyromind_runtime.ports.harness import (
     OperationActivityReader,
     PersistedWorkspaceReader,
     ProductCheckpoint,
+    ProjectPresentationAgent,
     ProjectReportAgent,
     ProjectStageAnalyzer,
     RestoreWorkflowSpec,
@@ -621,6 +633,15 @@ class ConversationRuntime:
         self._dashboard_store: DashboardStore = dashboard_store or FileDashboardStore(
             self.conversation_root
         )
+        self._dashboard_authoring = DashboardAuthoringService(
+            FileDashboardAuthoringStore(self.conversation_root),
+            inspect_dashboard=self._inspect_dashboard_authoring,
+            get_report=self._dashboard_authoring_report,
+            register_dashboard=self._register_authored_dashboard,
+            execute=self._execute_dashboard_authoring,
+        )
+        self._dashboard_schedule_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._dashboard_automatic_evidence: dict[tuple[str, str], str] = {}
         self._projector = ProductEventProjector()
         self._user_input = UserInputCoordinator(publish=self._publish)
         self._input_response_tasks: set[asyncio.Task[CommandReceipt]] = set()
@@ -2867,11 +2888,12 @@ class ConversationRuntime:
                 if (attempt.stage_snapshot or {}).get(
                     "kind"
                 ) == "train" and attempt.stage_id:
-                    instruction += "\n\n" + automatic_dashboard_instruction(
+                    self._schedule_dashboard_authoring(
+                        snapshot.conversation_id,
                         DashboardQuery(
                             project_node_id=attempt.stage_id, run_id=attempt.run_id
                         ),
-                        preparing_train=True,
+                        active.context,
                     )
             result = await active.adapter.notify_external_task(
                 active.handle,
@@ -5133,6 +5155,8 @@ class ConversationRuntime:
                 error_code = "storage_unavailable"
                 error_field = None
                 prepared_outputs: dict[str, str] | None = None
+                presentations: list[JsonObject] = []
+                display_origin: DashboardPresentationOrigin | None = None
                 attempt = first_attempt
                 for attempt, delay in enumerate((0, 1, 4), start=first_attempt):
                     if work:
@@ -5204,6 +5228,24 @@ class ConversationRuntime:
                                 with self._subagent_activity(
                                     store, activity
                                 ) as on_tool:
+                                    presentation = (
+                                        await self._report_presentation_evidence(
+                                            scope, run, context
+                                        )
+                                    )
+                                    if presentation is not None:
+                                        presentation["report_role"] = (
+                                            task.report_output.name
+                                        )
+                                        template = presentation["current_template"]
+                                        display_origin = DashboardPresentationOrigin(
+                                            config_version=DashboardContext.model_validate(
+                                                presentation["context"]
+                                            ).config_version,
+                                            template_id=str(template["id"])
+                                            if isinstance(template, dict)
+                                            else None,
+                                        )
                                     prepared_outputs = await prepare_report_outputs(
                                         active.adapter,
                                         active.handle,
@@ -5220,6 +5262,8 @@ class ConversationRuntime:
                                         },
                                         failed_output_dirs=failed_output_dirs,
                                         approved_constraints=approved_constraints,
+                                        presentation=presentation,
+                                        on_presentation=presentations.append,
                                         is_current=lambda: (
                                             self._current_report_agent_attempt(
                                                 store.load_snapshot(), run
@@ -5344,6 +5388,16 @@ class ConversationRuntime:
                                     ),
                                 )
                                 recorded = True
+                        if recorded and presentations and run.stage_id:
+                            self._schedule_dashboard_authoring(
+                                scope,
+                                DashboardQuery(
+                                    project_node_id=run.stage_id, run_id=run.run_id
+                                ),
+                                context,
+                                candidate=presentations[-1],
+                                candidate_origin=display_origin,
+                            )
                         try:
                             with stage_step(
                                 "delivery.publish_artifacts", start=publish_started
@@ -6160,7 +6214,7 @@ class ConversationRuntime:
             return instruction
         query = report_dashboard_query(snapshot, report.id)
         if query is not None:
-            instruction = automatic_dashboard_instruction(query) + "\n\n" + instruction
+            self._schedule_dashboard_authoring(scope, query, context)
         return instruction
 
     async def _publish_artifacts(
@@ -6783,6 +6837,27 @@ class ConversationRuntime:
     ) -> ObservationOverview:
         snapshot = await self.get_snapshot(conversation_id, context)
         overview = project_observations(snapshot, project_id)
+        if not snapshot.capabilities.read_only:
+            for node in overview.nodes:
+                if node.type == "train" or (
+                    node.type in {"dataset", "eval"} and node.report_version_ids
+                ):
+                    key = (conversation_id, node.id)
+                    evidence = fingerprint(
+                        [
+                            overview.config_version,
+                            node.current_run_ids,
+                            node.report_version_ids,
+                            node.analysis_report_version_ids,
+                        ]
+                    )
+                    if self._dashboard_automatic_evidence.get(key) != evidence:
+                        self._dashboard_automatic_evidence[key] = evidence
+                        self._schedule_dashboard_authoring(
+                            conversation_id,
+                            DashboardQuery(project_node_id=node.id),
+                            context,
+                        )
         policy = snapshot.preparation.policy if snapshot.preparation else None
         if (
             not self._closing
@@ -7088,6 +7163,189 @@ class ConversationRuntime:
             read_dataset_file=read_dataset_file,
         )
 
+    async def _report_presentation_evidence(
+        self,
+        conversation_id: str,
+        run: ExperimentExecutionView,
+        context: RequestContext,
+    ) -> JsonObject | None:
+        if (run.stage_snapshot or {}).get("kind") not in {"dataset", "train", "eval"}:
+            return None
+        if (
+            not isinstance(
+                self.adapters.get(self._store(conversation_id).harness_id()),
+                ProjectPresentationAgent,
+            )
+            or not run.stage_id
+        ):
+            return None
+        try:
+            view = await self._inspect_dashboard_authoring(
+                conversation_id,
+                DashboardQuery(project_node_id=run.stage_id, run_id=run.run_id),
+                context,
+            )
+            return {
+                "context": view.context.model_dump(mode="json"),
+                "catalog": view.catalog,
+                "current_template": view.template.model_dump(mode="json")
+                if view.template
+                else None,
+            }
+        except Exception as exc:
+            logger.warning(
+                "Report presentation context unavailable: error=%s", type(exc).__name__
+            )
+            return None
+
+    async def _inspect_dashboard_authoring(
+        self, conversation_id: str, query: DashboardQuery, context: RequestContext
+    ) -> DashboardView:
+        snapshot = await self.get_snapshot(conversation_id, context)
+        if snapshot.capabilities.read_only or snapshot.project is None:
+            raise PermissionError("Dashboard authoring requires a writable Project")
+        project_id = snapshot.project.project_id
+        _, current = research_dashboard_context(
+            snapshot, project_observations(snapshot, project_id), query
+        )
+        if not current:
+            raise ValueError("Historical dashboard bindings are read-only")
+        return await self.get_project_dashboard(
+            conversation_id, project_id, query, context
+        )
+
+    async def _dashboard_authoring_report(
+        self, conversation_id: str, query: DashboardQuery, context: RequestContext
+    ) -> DashboardReport:
+        view = await self._inspect_dashboard_authoring(conversation_id, query, context)
+        return await self.get_project_dashboard_report(
+            conversation_id, view.context.project_id, query, context
+        )
+
+    async def _register_authored_dashboard(
+        self,
+        conversation_id: str,
+        request: DashboardRegistration,
+        context: RequestContext,
+    ) -> DashboardRegistrationResult:
+        query = DashboardQuery.model_validate(
+            request.model_dump(exclude={"html", "sdk_version", "metrics"})
+        )
+        view = await self._inspect_dashboard_authoring(conversation_id, query, context)
+        return await self.register_project_dashboard(
+            conversation_id, view.context.project_id, request, context
+        )
+
+    async def _execute_dashboard_authoring(
+        self,
+        conversation_id: str,
+        evidence: JsonObject,
+        context: RequestContext,
+        tool: DashboardAuthoringTool,
+    ) -> None:
+        await self._ensure_active(conversation_id, context)
+        active = self._active[conversation_id]
+        adapter = active.adapter
+        if not isinstance(adapter, ProjectPresentationAgent):
+            raise RuntimeError("Presentation worker is unavailable")
+        active.inflight += 1
+        try:
+            await adapter.prepare_project_presentation(
+                active.handle, evidence, context, tool
+            )
+        finally:
+            active.inflight -= 1
+
+    def _schedule_dashboard_authoring(
+        self,
+        conversation_id: str,
+        query: DashboardQuery,
+        context: RequestContext,
+        *,
+        candidate: JsonObject | None = None,
+        candidate_origin: DashboardPresentationOrigin | None = None,
+    ) -> None:
+        if self._closing:
+            return
+        store = self._store(conversation_id)
+        if not isinstance(
+            self.adapters.get(store.harness_id()), ProjectPresentationAgent
+        ):
+            return
+        suffix = fingerprint(candidate) if candidate is not None else "automatic"
+        key = (conversation_id, f"{query.project_node_id}:{suffix}")
+        if key in self._dashboard_schedule_tasks:
+            return
+
+        async def schedule() -> None:
+            try:
+                await self._dashboard_authoring.resume(conversation_id, context)
+                await self._dashboard_authoring.request(
+                    conversation_id,
+                    query,
+                    context=context,
+                    automatic=True,
+                    candidate=candidate,
+                    candidate_origin=candidate_origin,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Dashboard preparation unavailable: error=%s", type(exc).__name__
+                )
+
+        task = asyncio.create_task(schedule())
+        self._dashboard_schedule_tasks[key] = task
+        task.add_done_callback(lambda _: self._dashboard_schedule_tasks.pop(key, None))
+
+    async def request_dashboard_authoring(
+        self,
+        conversation_id: str,
+        project_id: str,
+        query: DashboardQuery,
+        direction: str,
+        request_id: str,
+        context: RequestContext,
+    ) -> DashboardAuthoringJob:
+        if not direction.strip():
+            raise ValueError("Describe the requested presentation changes")
+        snapshot = await self.get_snapshot(conversation_id, context)
+        if snapshot.project is None or snapshot.project.project_id != project_id:
+            raise FileNotFoundError("Project is not bound to this conversation")
+        if snapshot.capabilities.read_only:
+            raise PermissionError("Dashboard authoring requires a writable Project")
+        if not isinstance(
+            self.adapters.get(self._store(conversation_id).harness_id()),
+            ProjectPresentationAgent,
+        ):
+            raise RuntimeError("Presentation worker is unavailable")
+        result = await self._dashboard_authoring.request(
+            conversation_id,
+            query,
+            context=context,
+            direction=direction,
+            request_id=request_id,
+        )
+        assert result is not None
+        return result
+
+    async def get_dashboard_authoring_job(
+        self,
+        conversation_id: str,
+        project_id: str,
+        job_id: str,
+        context: RequestContext,
+    ) -> DashboardAuthoringJob:
+        snapshot = await self.get_snapshot(conversation_id, context)
+        if snapshot.project is None or snapshot.project.project_id != project_id:
+            raise FileNotFoundError("Project is not bound to this conversation")
+        jobs = await self._dashboard_authoring.list_jobs(conversation_id)
+        job = next((job for job in jobs if job.job_id == job_id), None)
+        if job is None or job.project_id != project_id:
+            raise FileNotFoundError("Presentation job does not belong to this Project")
+        if not snapshot.capabilities.read_only and not self._closing:
+            await self._dashboard_authoring.resume(conversation_id, context)
+        return job
+
     async def get_project_dashboard(
         self,
         conversation_id: str,
@@ -7141,7 +7399,7 @@ class ConversationRuntime:
         return DashboardView(
             context=scope,
             template=template,
-            catalog=dashboard_catalog(scope),
+            catalog=dashboard_catalog(scope, template),
             unavailable_reason=None
             if template
             else "No dashboard template is registered",
@@ -7221,7 +7479,13 @@ class ConversationRuntime:
             self._dashboard_store.register, conversation_id, view.context, template
         )
         return DashboardRegistrationResult(
-            template=stored, validation=DashboardValidation(metric_status=metric_status)
+            template=stored,
+            validation=DashboardValidation(
+                metric_status=metric_status,
+                presentation_issues=dashboard_presentation_issues(
+                    view.context, stored.html
+                ),
+            ),
         )
 
     async def get_project_dashboard_series(
@@ -11716,6 +11980,11 @@ class ConversationRuntime:
         # Release admission waiters first so shutdown can fail them immediately
         # instead of blocking on a suspended graph.
         self._closing = True
+        scheduling = tuple(self._dashboard_schedule_tasks.values())
+        for task in scheduling:
+            task.cancel()
+        await asyncio.gather(*scheduling, return_exceptions=True)
+        await self._dashboard_authoring.stop()
         if self._sdk_workflow_archive:
             await self._sdk_workflow_archive.close()
         analysis_tasks = (

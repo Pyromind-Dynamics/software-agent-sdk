@@ -113,12 +113,17 @@ the cluster has no available GPUs. Once it returns an available GPU, use the res
 to continue the current authorized work. Use wait_for_available=false only for an
 informational snapshot. Diagnose and correct recoverable access or query errors."""
 
-PLATFORM_SUBMISSION_HANDOFF = """When a platform submission returns a task ID,
-record its ID and submitted status and update its workflow task record.
+PLATFORM_SUBMISSION_HANDOFF = """Use the conversation write/edit tools with relative
+path public_data/workflowPLAN.json for all ledger updates, including recording
+new or repaired attempts before submission. Execute the task or submit the platform
+workflow in a separate terminal call; its command and scripts must not write the ledger.
+When a platform submission returns a task ID, use write/edit to record its ID and
+submitted status in the current attempt's workflow task record. If that update
+fails, retry the ledger update without resubmitting the platform job.
 Give a short progress update. Runtime suspends execution while that job is
 pending and resumes it on the terminal callback. Submission is an intermediate
-step of the user's task. On callback, inspect the result and continue the remaining
-authorized work without requiring another user message.
+step of the user's task. On callback, inspect the result, update the ledger with
+write/edit, and continue the remaining authorized work without another user message.
 Carry an approved repair through validation and submission in the existing
 scope and budget. After training succeeds, continue with the remaining approved
 evaluation and deliverables. Explain any blocker that requires a user decision.
@@ -173,31 +178,18 @@ the task completed when these results are below the model acceptance target. Ask
 the user to choose the next action when their decision is needed. Reserve task
 failure for an execution error or an unavailable required execution deliverable."""
 
-_STAGE_DASHBOARD = """Automatically maintain RSI Overview dashboards as part of
-approved research; do not wait for a user click or ask whether to generate one.
-Use the stage-dashboard skill and product_versions
-inspect_dashboard/register_dashboard. At stage preparation, inspect the current
-SDK catalog and reuse a compatible dashboard or generate a waiting-state page
-from known data contracts. Prepare the Train dashboard before submitting its
-platform task once approved metric definitions are known. When Dataset/Eval
-reports become readable, automatically create or revise that stage's dashboard
-in the normal report handoff. After repair, retry or configuration changes,
-recheck the dashboard contract and revise it when needed even if an earlier
-report handoff already ran. Use only the current approved attempt; do not
-backfill or rewrite unrelated historical executions.
-A dashboard is an auxiliary display artifact; it does not replace the primary
-report or mark execution complete. Use injected pyromind methods and real
-response structures, never HTTP routes, credentials, fixed task IDs or copied
-data in generated HTML. Render the Agent-defined JSON in getReport().data.documents
-by its report role; summary records are not report bodies. Preserve the same HTML
-data-reading logic in research and flywheel phases. Show unavailable when the
-host has no bound source, rather than inventing report fields.
-Repair validation errors within the skill's retry
-budget; preserve the prior page or standard details if repair fails and continue
-approved execution. Never resubmit platform tasks or poll their status to create
-a dashboard. Manual regeneration and revision are recovery actions, not required
-steps in research. Publishing freezes the adopted dashboard version; flywheel
-runs reuse that version with the host's current execution context."""
+_STAGE_DASHBOARD = """The runtime's Stage Report Agent owns RSI HTML dashboards.
+It can submit HTML together with the business report. Train waiting-state pages
+and user-requested display revisions use the same agent in presentation-only
+mode. These display tasks are separate from the Main conversation and approved
+experiment queue. Main must continue the research workflow rather than generate,
+inspect or register HTML, steer itself for display work, or wait for its result.
+The Overview adjustment form sends the user's requested changes directly to
+that background agent. Do not turn a presentation request into a training task.
+Business report delivery remains independent of display validation: a missing
+or invalid dashboard never changes a successful report or task to failed.
+Publishing freezes the adopted HTML; flywheel runs bind it to each round's data.
+"""
 
 _GRAPH_DEBUG_REPAIR = """For Graph Debug repairs and follow-up requests, first use
 graph_repair_proposal(action="inspect") to recover the original failure handoff.

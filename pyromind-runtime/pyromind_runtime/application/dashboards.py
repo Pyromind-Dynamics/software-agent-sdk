@@ -46,13 +46,21 @@ def automatic_dashboard_instruction(
         "creation. Read the stage-dashboard skill, then call product_versions "
         "inspect_dashboard with a unique command_id and arguments="
         + arguments
-        + ". Inspect the actual SDK catalog and available evidence. Reuse a "
-        "compatible template; otherwise generate or revise self-contained HTML "
+        + ". Inspect the actual SDK catalog, presentation_issues and available "
+        "evidence. Reuse a compatible template; otherwise revise self-contained HTML "
         "and register_dashboard for the same selection. Use only the injected "
         "pyromind methods, never fixed task IDs, credentials or captured data. "
         + evidence
-        + "Display registration is separate from business output registration. "
-        "Keep display repair bounded; on repeated failure retain standard details "
+        + 'Use two sections: charts and tables (data-rsi-section="data") and '
+        'existing report details (data-rsi-section="report"). Read the catalog\'s '
+        "stage reference. For Train include getMetrics reads when the capability "
+        "becomes available; while unavailable show a waiting state without calling "
+        "it. Raw JSON belongs only in collapsed debug details. Do not generate an "
+        "additional AI summary. Display registration is separate from business "
+        "output registration. Address advisory presentation_issues within the "
+        "existing budget of at most 3 registration attempts in this turn. Static "
+        "signals do not verify browser rendering. On repeated failure retain "
+        "standard details "
         "and continue the approved workflow. Do not rerun tasks, query platform "
         "status, change the plan or delay a callback handoff for this display."
     )
@@ -120,6 +128,74 @@ class _HtmlCheck(HTMLParser):
                 and not value.startswith(("data:", "blob:", "#"))
             ):
                 raise ValueError("Dashboard HTML must be self-contained")
+
+
+class _PresentationCheck(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.sections: set[str] = set()
+        self.scripts: list[str] = []
+        self.unfolded_pre = False
+        self._in_script = False
+        self._details: list[bool] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        section = attributes.get("data-rsi-section")
+        if section in {"data", "report"}:
+            self.sections.add(section)
+        if tag == "script":
+            self._in_script = True
+        if tag == "details":
+            self._details.append("open" in attributes)
+        if tag == "pre" and all(self._details):
+            self.unfolded_pre = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+        if tag == "details" and self._details:
+            self._details.pop()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self.scripts.append(data)
+
+
+def dashboard_presentation_issues(
+    scope: DashboardContext, html: str
+) -> tuple[str, ...]:
+    parser = _PresentationCheck()
+    parser.feed(html)
+    issues: list[str] = []
+    if "data" not in parser.sections:
+        issues.append(
+            'data_section_not_detected: Add data-rsi-section="data" for charts '
+            "and tables from the actual available stage data, with explicit "
+            "waiting, empty and error states."
+        )
+    if "report" not in parser.sections:
+        issues.append(
+            'report_section_not_detected: Add data-rsi-section="report" for '
+            "existing report details read through getReport; explain unavailable "
+            "reports without generating an additional AI summary."
+        )
+    if scope.stage_type == "train" and not re.search(
+        r"\bpyromind\s*\.\s*getMetrics\s*\(", "\n".join(parser.scripts)
+    ):
+        issues.append(
+            "train_metrics_reader_not_detected: No pyromind.getMetrics(...) call "
+            "was detected. Include capability-aware metric reads and charts or "
+            "tables when getMetrics becomes available. Until then show a waiting "
+            "state without calling it; this signal does not mean data is missing."
+        )
+    if "data" not in parser.sections and parser.unfolded_pre:
+        issues.append(
+            "raw_json_primary_suspected: A visible pre block without a data "
+            "section may leave raw JSON as the primary view. Render charts or "
+            "tables and keep raw JSON only in collapsed debug details."
+        )
+    return tuple(issues)
 
 
 def validated_template(
@@ -270,10 +346,58 @@ def research_dashboard_context(
     ), (run_id in node.current_run_ids if run_id else not explicit_evidence)
 
 
-def dashboard_catalog(scope: DashboardContext) -> JsonObject:
+def dashboard_catalog(
+    scope: DashboardContext, template: DashboardTemplate | None = None
+) -> JsonObject:
     return {
         "sdk_version": "rsi-html-v1",
         "namespace": "pyromind",
+        "presentation": {
+            "version": 2,
+            "sections": {
+                "data": 'data-rsi-section="data": charts and tables',
+                "report": 'data-rsi-section="report": existing report details',
+            },
+            "examples": {
+                "train": ".agents/skills/stage-dashboard/references/train.html",
+                "report": ".agents/skills/stage-dashboard/references/report.html",
+            },
+            "stage_reference": (
+                ".agents/skills/stage-dashboard/references/train.html"
+                if scope.stage_type == "train"
+                else ".agents/skills/stage-dashboard/references/report.html"
+            ),
+            "instructions": (
+                "Use actual SDK fields for charts/tables and existing report "
+                "details. Include capability-aware getMetrics reads for Train; "
+                "wait without calling unavailable methods. Raw JSON may appear "
+                "only in collapsed debug details. Do not generate an additional "
+                "AI summary. Keep report details collapsed by default in a "
+                "details element; charts and key metrics remain visible. For "
+                "multiple Eval checkpoints show all-candidate "
+                "comparison and a display-only detail selector, keeping the "
+                "report's selected model distinct from the viewed model. For "
+                "Train read optional progress; use its current_step/total_steps "
+                "for a step progress bar only when the total is known. Do not "
+                "infer a total from log points or elapsed time. Address "
+                "presentation_issues within the existing "
+                "3-attempt display repair budget; retain standard details and "
+                "continue the approved workflow if repair fails."
+            ),
+            "evidence": (
+                "Advisory static signals only: markers and source references "
+                "cannot prove a call executes or useful data is rendered. Browser "
+                "rendering must be verified in the host; these issues never block "
+                "business output registration or workflow progress."
+            ),
+            "current_template": {
+                "presentation_issues": list(
+                    dashboard_presentation_issues(scope, template.html)
+                )
+            }
+            if template
+            else None,
+        },
         "methods": [
             {"name": name, "available": name in scope.capabilities}
             for name in (
@@ -315,13 +439,20 @@ def dashboard_catalog(scope: DashboardContext) -> JsonObject:
                             "training_step": 1,
                         }
                     ],
+                    "progress": {
+                        "current_step": "nonnegative integer training step",
+                        "total_steps": "positive integer or null if unknown",
+                        "source": "trainer_state (last saved snapshot) or task_log",
+                    },
                     "next_cursor": "opaque",
                     "truncated": False,
                     "gap": False,
                     "observation_status": "available",
                 },
                 "note": (
-                    "No final-completeness flag. After terminal state allow bounded "
+                    "progress is optional; its step ratio is not overall workflow "
+                    "completion. observed_at is response-read time. No "
+                    "final-completeness flag. After terminal state allow bounded "
                     "tail reads, keep manual refresh and last-read time. Never treat "
                     "an empty page as proof of final archival."
                 ),

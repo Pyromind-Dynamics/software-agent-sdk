@@ -23,7 +23,12 @@ from pyromind_runtime.domain.dashboards import (
     DashboardQuery,
     DashboardRegistration,
 )
-from pyromind_runtime.domain.observations import MetricConfig, MetricPoint, SourcePage
+from pyromind_runtime.domain.observations import (
+    MetricConfig,
+    MetricPoint,
+    SourcePage,
+    TrainingProgress,
+)
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
@@ -115,10 +120,21 @@ def dashboard_runtime(tmp_path, monkeypatch):
     return runtime, context, source, snapshot
 
 
+@pytest.mark.parametrize(
+    "progress",
+    [
+        None,
+        TrainingProgress(current_step=1000, total_steps=2000, source="trainer_state"),
+    ],
+)
 async def test_registration_is_separate_from_reports_and_custom_metrics_use_real_source(
     dashboard_runtime,
+    progress,
 ):
     runtime, context, source, snapshot = dashboard_runtime
+    source.read.return_value = source.read.return_value.model_copy(
+        update={"progress": progress}
+    )
     query = DashboardQuery(project_node_id="train")
     initial = await runtime.get_project_dashboard("c", "p", query, context)
     assert initial.template is None and "getMetrics" in initial.context.capabilities
@@ -135,6 +151,16 @@ async def test_registration_is_separate_from_reports_and_custom_metrics_use_real
     assert view.template and view.context.metrics[0].key == "accuracy"
     page = await runtime.get_project_dashboard_series("c", "p", query, context)
     assert page.points[0].value == 0.8
+    assert page.progress == progress
+    assert ("progress" in page.model_dump()) == (progress is not None)
+    source.read.return_value = source.read.return_value.model_copy(
+        update={"progress": None}
+    )
+    following = await runtime.get_project_dashboard_series(
+        "c", "p", query, context, cursor=page.next_cursor
+    )
+    assert following.next_cursor == page.next_cursor
+    assert following.points == page.points and following.progress is None
     assert source.read.call_args.args[1][0].key == "accuracy"
     assert (
         await runtime.get_snapshot("c", context)

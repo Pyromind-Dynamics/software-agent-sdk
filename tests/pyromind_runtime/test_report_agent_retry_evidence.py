@@ -133,7 +133,10 @@ async def test_report_tools_only_read_and_deliver_current_retry_evidence(superse
     }
 
 
-async def test_report_submission_reuses_the_verified_dataset_output():
+@pytest.mark.parametrize(
+    "presentation_case", ["none", "valid", "invalid", "sink_error"]
+)
+async def test_report_submission_reuses_the_verified_dataset_output(presentation_case):
     path = "/workspace/current/train.jsonl"
     task = ExperimentTask.model_validate(
         {
@@ -163,8 +166,16 @@ async def test_report_submission_reuses_the_verified_dataset_output():
     storage = Mock(spec=EvaluationStorage)
     storage.read.return_value = b'{"label":"pass"}'
     storage.list.return_value = {"train.jsonl"}
+    candidate = {"html": 17 if presentation_case == "invalid" else "<html></html>"}
+    received = []
+
+    def receive_presentation(value):
+        if presentation_case == "sink_error":
+            raise ValueError("Optional display failure")
+        received.append(value)
 
     async def prepare(handle, role, evidence, context, tool):
+        assert evidence["presentation"] == {"context": {"project_node_id": "dataset"}}
         assert evidence["known_outputs"] == {"sft_train_messages": path}
         assert evidence["unresolved_output_names"] == []
         assert evidence["output_directories"] == []
@@ -202,6 +213,7 @@ async def test_report_submission_reuses_the_verified_dataset_output():
         assert await tool(
             "submit_report",
             {
+                **({"presentation": candidate} if presentation_case != "none" else {}),
                 "report": {
                     "schema_version": 1,
                     "checks": {"counts_match_plan": True},
@@ -229,6 +241,11 @@ async def test_report_submission_reuses_the_verified_dataset_output():
         {},
         (),
         lambda _: None,
+        presentation={"context": {"project_node_id": "dataset"}},
+        on_presentation=receive_presentation,
+    )
+    assert received == (
+        [candidate] if presentation_case in {"valid", "invalid"} else []
     )
     assert outputs is not None
     assert outputs["sft_train_messages"] == path

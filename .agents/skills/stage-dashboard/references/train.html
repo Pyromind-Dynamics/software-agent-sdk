@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>训练看板</title>
+<style>
+:root{font:13px/1.5 system-ui,sans-serif;color:#243047;background:transparent}
+*{box-sizing:border-box}body{margin:0;padding:0;overflow-wrap:anywhere}
+header{display:flex;align-items:start;justify-content:space-between;gap:12px}
+h1{font-size:20px;margin:0 0 6px}h2{font-size:16px;margin:0 0 10px}
+h3{font-size:14px;margin:0}p{margin:6px 0;white-space:pre-wrap}
+button{font:inherit;border:1px solid #ccd2df;background:white;border-radius:7px;padding:6px 12px;white-space:nowrap}
+button:disabled{opacity:.5}section{margin-top:18px}.muted{color:#536178;font-size:12px}
+.card{padding:10px 0;margin:10px 0;border-bottom:1px solid #e3e7ef}
+.value{font-size:24px;font-variant-numeric:tabular-nums}svg{display:block;width:100%;height:auto}progress{display:block;width:100%;height:10px;accent-color:#7050c8}progress[hidden]{display:none}
+table{width:100%;border-collapse:collapse;table-layout:fixed;font-size:12px}
+th,td{text-align:left;vertical-align:top;border-bottom:1px solid #e3e7ef;padding:6px;overflow-wrap:anywhere}
+th{width:34%;font-weight:600}ul{padding-left:18px;margin:5px 0}li+li{margin-top:6px}
+details{margin-top:10px}pre{white-space:pre-wrap;font-size:11px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<p id="status">等待训练状态</p>
+<p id="poll-note" class="muted" role="status"></p>
+<section data-rsi-section="data" aria-labelledby="data-title">
+  <h2 id="data-title">实时指标</h2>
+  <p id="progress-label">等待上报训练步数</p>
+  <progress id="training-progress" aria-label="训练步数进度" hidden></progress>
+  <p id="progress-source" class="muted"></p>
+  <p id="metric-note">等待指标能力</p>
+  <p id="read-at" class="muted">尚未读取指标</p><div id="metrics"></div>
+</section>
+<details data-rsi-section="report" aria-labelledby="report-title">
+  <summary id="report-title">报告详情</summary><p id="report-note">等待主报告正文登记</p><div id="report"></div>
+</details>
+<button id="refresh" type="button" hidden>重新读取数据</button>
+<script>
+// 按 inspect 的真实指标和报告字段调整业务布局；保留上下文绑定与读取生命周期。
+(() => {
+  const pyromind = window.pyromind;
+  const $ = id => document.getElementById(id);
+  const el = (tag, text) => { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; return n; };
+  const number = value => Number(value).toLocaleString(undefined, {maximumSignificantDigits: 6});
+  const terminalStates = new Set(['succeeded', 'failed', 'canceled', 'cancelled', 'completed', 'skipped']);
+  const series = new Map();
+  let context, cursor, timer, busy = false, closed = false, denied = false, hostVisible = true;
+  let generation = 0, terminal = false, tailReads = 0, failures = 0, gap = false, signature;
+  const visible = () => !closed && !document.hidden && hostVisible;
+  const current = token => visible() && token === generation;
+  function svgNode(tag, attrs) {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attrs)) n.setAttribute(key, String(value));
+    return n;
+  }
+  function plot(metric, values) {
+    const axis = metric.axis || 'log_step';
+    const points = values.filter(p => Number.isFinite(p[axis])).sort((a, b) => a[axis] - b[axis]);
+    if (!points.length) return el('p', '该横轴暂无有效数据点');
+    const xs = points.map(p => p[axis]), ys = points.map(p => p.value);
+    const xmin = Math.min(...xs), xmax = Math.max(...xs), ymin = Math.min(...ys), ymax = Math.max(...ys);
+    const x = p => 50 + (p[axis] - xmin) / (xmax - xmin || 1) * 270;
+    const y = p => 105 - (p.value - ymin) / (ymax - ymin || 1) * 86;
+    const svg = svgNode('svg', {viewBox: '0 0 340 143', role: 'img', 'aria-label': `${metric.title}，横轴 ${axis}，单位 ${metric.unit}`});
+    svg.append(svgNode('path', {d: 'M50 15V105H325', fill: 'none', stroke: '#ccd2df'}));
+    svg.append(svgNode('polyline', {points: points.map(p => `${x(p)},${y(p)}`).join(' '), fill: 'none', stroke: '#7050c8', 'stroke-width': 2}));
+    const last = points[points.length - 1];
+    svg.append(svgNode('circle', {cx: x(last), cy: y(last), r: 3, fill: '#7050c8'}));
+    for (const [text, tx, ty, anchor] of [[number(ymax), 45, 20, 'end'], [number(ymin), 45, 105, 'end'], [number(xmin), 50, 122, 'start'], [number(xmax), 320, 122, 'end'], [axis, 185, 140, 'middle']]) {
+      const label = svgNode('text', {x: tx, y: ty, 'text-anchor': anchor, fill: '#536178', 'font-size': 10});
+      label.textContent = text; svg.append(label);
+    }
+    return svg;
+  }
+  function renderMetrics() {
+    const cards = context.metrics.map(metric => {
+      const values = [...(series.get(metric.key)?.values() || [])].sort((a, b) => a.log_step - b.log_step);
+      const card = el('article'); card.className = 'card';
+      card.append(el('h3', `${metric.title} · ${metric.unit}`));
+      if (!values.length) { card.append(el('p', '等待真实指标数据')); return card; }
+      const latest = values[values.length - 1], value = el('div', number(latest.value)); value.className = 'value';
+      card.append(value, el('p', `最新 log_step：${latest.log_step} · 保留最近 ${values.length} 点`), plot(metric, values));
+      return card;
+    });
+    $('metrics').replaceChildren(...cards);
+  }
+  // 原报告字段保留名称和层级；业务已知后可替换为当前 Project 的表格、列表和段落。
+  function fields(value) {
+    if (value === null || typeof value !== 'object') return el('p', value === null ? 'null' : String(value));
+    if (Array.isArray(value)) {
+      if (!value.length) return el('p', '空列表');
+      const list = el('ul');
+      for (const item of value) { const li = el('li'); li.append(fields(item)); list.append(li); }
+      return list;
+    }
+    if (!Object.keys(value).length) return el('p', '空对象');
+    const table = el('table');
+    for (const [key, item] of Object.entries(value)) {
+      const row = el('tr'), heading = el('th', key), cell = el('td'); heading.scope = 'row';
+      cell.append(fields(item)); row.append(heading, cell); table.append(row);
+    }
+    return table;
+  }
+  async function readReport(token) {
+    const report = await pyromind.getReport(); if (!current(token)) return;
+    const documents = (report.data.documents || []).filter(doc => doc.role === 'primary_report');
+    $('report-note').textContent = documents.length ? '已登记主报告的原始字段' : '主报告正文未就绪或来源未登记';
+    const cards = documents.map(doc => {
+      const card = el('article'); card.className = 'card';
+      card.append(el('h3', doc.source_role || doc.logical_key || '主报告'), fields(doc.data));
+      card.append(el('p', `来源：${doc.logical_key} · 版本：${doc.source_version_id}`));
+      if (doc.sha256) card.append(el('p', doc.sha256));
+      const debug = el('details'); debug.append(el('summary', '原始 JSON（调试）'), el('pre', JSON.stringify(doc.data, null, 2)));
+      card.append(debug); return card;
+    });
+    for (const missing of report.data.documents_unavailable || []) cards.push(el('p', `正文不可用：${missing.code}`));
+    $('report').replaceChildren(...cards);
+  }
+  function renderProgress(progress) {
+    if (!progress || !Number.isSafeInteger(progress.current_step) || progress.current_step < 0) return;
+    const bar = $('training-progress'), current = progress.current_step, total = progress.total_steps;
+    bar.hidden = false;
+    if (Number.isSafeInteger(total) && total > 0 && current <= total) {
+      bar.max = total; bar.value = current;
+      $('progress-label').textContent = `训练步数：${current} / ${total} · ${(current / total * 100).toFixed(1)}%`;
+    } else {
+      bar.removeAttribute('value');
+      $('progress-label').textContent = `已完成 ${current} 步 · 总步数尚未上报`;
+    }
+    $('progress-source').textContent = (progress.source === 'trainer_state' ? '来源：最近保存的训练快照。' : '来源：训练日志。') + '步数进度不代表整个工作流已完成。';
+  }
+  async function readMetrics(token) {
+    if (!context.capabilities.includes('getMetrics')) { $('metric-note').textContent = '等待训练指标能力'; return; }
+    if (!context.metrics.length) { $('metric-note').textContent = '当前执行未配置训练指标'; return; }
+    for (let pageCount = 0; pageCount < 4 && current(token); pageCount++) {
+      const args = {keys: context.metrics.map(m => m.key), limit: 1000};
+      if (cursor) args.cursor = cursor;
+      const page = await pyromind.getMetrics(args); if (!current(token)) return;
+      renderProgress(page.progress);
+      $('read-at').textContent = `指标最后读取：${new Date().toLocaleString()} · 数据观测：${page.observed_at}`;
+      if (page.observation_status !== 'available') {
+        $('metric-note').textContent = `${page.observation_status}：${page.message || '指标暂不可读，保留已读取数据'}`; return;
+      }
+      gap ||= page.gap;
+      for (const point of page.points) {
+        if (!Number.isFinite(point.value)) continue;
+        if (!series.has(point.key)) series.set(point.key, new Map());
+        const points = series.get(point.key); points.set(point.source_point_id, point);
+        if (points.size > 1000) points.delete(points.keys().next().value);
+      }
+      const previous = cursor; cursor = page.next_cursor || undefined;
+      const count = [...series.values()].reduce((sum, points) => sum + points.size, 0);
+      $('metric-note').textContent = [count ? '已读取真实指标' : '尚无数据点，等待采集', gap ? '存在采集缺口，曲线不代表连续记录' : '', page.truncated ? '仍有分页数据，按预算继续读取' : ''].filter(Boolean).join(' · ');
+      renderMetrics();
+      if (!page.truncated) return;
+      if (!cursor || cursor === previous) { $('metric-note').append(' · 游标未推进，等待下次刷新'); return; }
+    }
+  }
+  function errorAt(error, id) {
+    failures++;
+    denied = error.status === 401 || error.status === 403;
+    $(id).textContent = `读取失败：${error.message || String(error)}`;
+    if (denied) $('poll-note').textContent = `访问被拒绝（${error.status}），已停止刷新；请重新打开看板。`;
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (visible() && !denied && (!terminal || tailReads > 0)) timer = setTimeout(tick, Math.min(60000, 5000 * 2 ** Math.min(failures, 3)));
+  }
+  async function tick() {
+    if (busy || denied || !visible()) return;
+    clearTimeout(timer); busy = true; $('refresh').disabled = true;
+    const token = generation, beforeFailures = failures;
+    try {
+      const task = await pyromind.getTask(); if (!current(token)) return;
+      const ending = terminalStates.has(task.execution_status);
+      if (ending && !terminal) tailReads = 3;
+      terminal = ending; context = task;
+      const nextSignature = `${context.config_version}:${context.metrics.map(m => m.key).join(',')}`;
+      if (signature !== nextSignature) { series.clear(); cursor = undefined; gap = false; signature = nextSignature; }
+      $('status').textContent = `执行状态：${task.execution_status}${task.delivery_status ? ' · 报告交付：' + task.delivery_status : ''}`;
+      renderMetrics();
+      await readMetrics(token).catch(error => { if (current(token)) errorAt(error, 'metric-note'); });
+      if (!current(token) || denied) return;
+      if (task.report_ready && task.capabilities.includes('getReport')) await readReport(token).catch(error => { if (current(token)) errorAt(error, 'report-note'); });
+      else $('report-note').textContent = '等待主报告正文登记';
+      if (failures === beforeFailures) failures = 0;
+    } catch (error) { if (current(token)) errorAt(error, 'status'); }
+    finally {
+      busy = false; $('refresh').disabled = denied || closed; $('refresh').hidden = !terminal;
+      if (current(token) && terminal) tailReads = Math.max(0, tailReads - 1);
+      if (current(token) && !denied) $('poll-note').textContent = terminal && !tailReads ? '终态自动补读已暂停；指标或报告可能延迟到达，可手动刷新。' : '自动刷新中；任务状态与指标可用性分别展示。';
+      schedule();
+    }
+  }
+  function visibilityChanged() { generation++; clearTimeout(timer); if (visible()) tick(); }
+  function platformVisibility(event) { hostVisible = event.detail.visible; visibilityChanged(); }
+  function dispose() {
+    closed = true; generation++; clearTimeout(timer);
+    document.removeEventListener('visibilitychange', visibilityChanged);
+    window.removeEventListener('platform-visibility', platformVisibility);
+    $('refresh').removeEventListener('click', tick); series.clear();
+  }
+  $('refresh').addEventListener('click', tick);
+  document.addEventListener('visibilitychange', visibilityChanged);
+  window.addEventListener('platform-visibility', platformVisibility);
+  window.addEventListener('pagehide', dispose, {once: true});
+  tick();
+})();
+</script>
+</body>
+</html>

@@ -23,7 +23,11 @@ from pyromind_runtime.domain.storage_paths import (
     to_storage_api_path,
 )
 from pyromind_runtime.domain.versions import canonical, check_persistable, fingerprint
-from pyromind_runtime.ports.harness import ProjectReportAgent, SessionHandle
+from pyromind_runtime.ports.harness import (
+    ProjectReportAgent,
+    ProjectReportError,
+    SessionHandle,
+)
 from pyromind_runtime.ports.observability import (
     StageTimestamp,
     active_stage_report,
@@ -56,6 +60,8 @@ async def prepare_report_outputs(
     failed_output_dirs: tuple[str, ...] = (),
     approved_constraints: tuple[str, ...] = (),
     is_current: Callable[[], bool] | None = None,
+    presentation: JsonObject | None = None,
+    on_presentation: Callable[[JsonObject], None] | None = None,
 ) -> dict[str, str] | None:
     preparation_started = StageTimestamp.now()
     primary = task.report_output
@@ -108,7 +114,7 @@ async def prepare_report_outputs(
     ]
     accepted: dict[str, str] = {}
     inspected_paths: set[str] = set()
-    last_error = InvalidPlanDelivery("missing_output", "evidence_paths")
+    last_error: InvalidPlanDelivery | None = None
     superseded = False
 
     def scope_path(value: object) -> str:
@@ -275,7 +281,21 @@ async def prepare_report_outputs(
             return measured({"error": "delivery_superseded"})
         on_tool(method)
         try:
-            return measured(await asyncio.to_thread(execute, method, args, metrics))
+            result = await asyncio.to_thread(execute, method, args, metrics)
+            candidate = args.get("presentation")
+            if (
+                method == "submit_report"
+                and result.get("accepted") is True
+                and on_presentation is not None
+                and isinstance(candidate, dict)
+            ):
+                try:
+                    check_persistable(candidate)
+                    if len(canonical(candidate).encode()) <= 256 * 1024:
+                        on_presentation(candidate)
+                except Exception:
+                    logger.warning("Optional report presentation was not retained")
+            return measured(result)
         except InvalidPlanDelivery as exc:
             last_error = exc
             if method == "submit_report":
@@ -345,6 +365,8 @@ async def prepare_report_outputs(
         "unresolved_output_names": unresolved_outputs,
         "language": context.accept_language or "zh-CN",
     }
+    if presentation is not None:
+        evidence["presentation"] = presentation
     record_stage_step(
         "delivery.prepare_evidence",
         preparation_started,
@@ -355,9 +377,18 @@ async def prepare_report_outputs(
             "unresolved_output_count": len(unresolved_outputs),
         },
     )
-    await agent.prepare_project_report(handle, role, evidence, context, tool)
+    try:
+        await agent.prepare_project_report(handle, role, evidence, context, tool)
+    except ProjectReportError as exc:
+        if not superseded and not accepted:
+            if last_error is not None and exc.code in {
+                last_error.code,
+                "delivery_incomplete",
+            }:
+                raise last_error from None
+            raise InvalidPlanDelivery(exc.code) from None
     if superseded:
         return None
     if not accepted:
-        raise last_error
+        raise last_error or InvalidPlanDelivery("delivery_incomplete")
     return accepted

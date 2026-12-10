@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>阶段看板</title>
+<style>
+:root{font:13px/1.55 system-ui,sans-serif;color:#273449;background:transparent}
+*{box-sizing:border-box}body{margin:0;padding:0;overflow-wrap:anywhere}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+h1{font-size:18px;margin:0}h2{font-size:15px;margin:0 0 12px}h3{font-size:13px;margin:12px 0 6px}
+button{font:inherit;cursor:pointer;background:white;border:1px solid #ccd6e3;border-radius:8px;padding:6px 12px}
+select{font:inherit;max-width:100%;padding:6px}button[aria-pressed="true"]{background:#e3edf9;font-weight:600}.comparison{max-height:320px;overflow:auto}
+section{padding:8px 0;margin:14px 0;border-bottom:1px solid #e0e6ef}
+p{margin:6px 0;white-space:pre-wrap}.muted,small{color:#65748a}.notice{color:#845523}
+.cards{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-bottom:12px}
+.card{background:#f3f6fb;border-radius:8px;padding:10px}.card strong{display:block;font-size:20px}
+.scroll{overflow-x:auto;max-width:100%}table{border-collapse:collapse;width:100%;font-size:12px}
+caption{text-align:left;color:#65748a;padding-bottom:6px}th,td{text-align:left;vertical-align:top;border-bottom:1px solid #e6ebf2;padding:7px}
+th{background:#f6f8fb}dl{margin:6px 0}dt{font-weight:600}dd{margin:3px 0 10px;padding-left:10px;border-left:2px solid #e6ebf2}
+ul{margin:6px 0;padding-left:20px}article+article{border-top:1px solid #e0e6ef;margin-top:16px;padding-top:8px}
+details{margin-top:12px}summary{cursor:pointer;color:#65748a}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:11px}
+</style>
+</head>
+<body>
+
+<p id="status" class="muted">正在读取当前执行…</p>
+<p id="notice" class="notice" role="status" aria-live="polite"></p>
+<small id="updated">尚未读取</small>
+<section data-rsi-section="data"><h2>数据与指标</h2><div id="metrics">等待报告中的真实指标。</div></section>
+<details data-rsi-section="report"><summary>报告详情</summary><div id="reports">等待已登记的报告正文。</div></details>
+<details><summary>调试：原始响应</summary><pre id="debug">尚未读取</pre></details>
+<button id="refresh" type="button" hidden>重新读取数据</button>
+<script>
+const $ = id => document.getElementById(id);
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const number = value => typeof value === 'number' && Number.isFinite(value);
+const el = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = String(text);
+  if (className) node.className = className;
+  return node;
+};
+// Adapt report/candidate mappings after inspect; execution selection stays with the host.
+function selectReports(envelope) {
+  const sourceRole = ''; // Set to the inspected source_role only when selecting a specific report.
+  const docs = (envelope.data?.documents ?? []).filter(doc => object(doc.data) &&
+    ['primary_report', 'report', 'analysis_report'].includes(doc.role) && (!sourceRole || doc.source_role === sourceRole));
+  const primary = docs.filter(doc => doc.role === 'primary_report');
+  return primary.length ? primary : docs;
+}
+function mapReport(doc) {
+  const report = doc.data;
+  const candidates = mapCandidates(report);
+  const fields = Object.fromEntries(Object.entries(report).filter(([key]) => !candidates.length || !['reports', 'checkpoint_reports'].includes(key)));
+  return {metrics: metricRows(report.metrics), fields, candidates};
+}
+function mapCandidates(report) {
+  const rows = Array.isArray(report.reports) ? report.reports : Array.isArray(report.checkpoint_reports) ? report.checkpoint_reports : [];
+  return rows.filter(object).map(row => {
+    const metrics = object(row.metrics) ? row.metrics : {}, identity = metrics.identity ?? {};
+    const step = row.step ?? identity.step, attempt = row.attempt_id ?? row.attempt ?? identity.run_id ?? null;
+    const checkpoint = row.checkpoint ?? row.checkpoint_uri ?? row.model_path ?? null;
+    const values = Object.fromEntries(Object.entries(metrics).filter(([key]) => !['identity', 'provenance', 'evaluation_policy'].includes(key)));
+    return {key: JSON.stringify([step ?? null, attempt, checkpoint]), step, checkpoint, fields: row,
+      label: `step ${step ?? '未声明'}${attempt !== null ? ` · ${attempt}` : ''}`,
+      status: row.status ?? '未提供状态', metrics: scopedMetrics(values)};
+  });
+}
+function scopedMetrics(metrics, prefix = '') {
+  return Object.entries(metrics).flatMap(([key, item]) => {
+    const label = prefix ? `${prefix}.${key}` : key;
+    if (object(item) && !number(item.value)) return scopedMetrics(item, label);
+    return metricRows({[label]: item});
+  });
+}
+function metricRows(metrics) {
+  const entries = Array.isArray(metrics) ? metrics.map(item => [item?.label ?? item?.key, item]) : Object.entries(metrics ?? {});
+  return entries.flatMap(([label, item]) => {
+    const value = object(item) ? item.value : item;
+    if (typeof label !== 'string' || !number(value)) return [];
+    return [{label, value, unit: object(item) && typeof item.unit === 'string' ? item.unit : ''}];
+  });
+}
+function valueView(value) {
+  if (Array.isArray(value)) {
+    if (!value.length) return el('p', '空列表', 'muted');
+    if (value.every(object)) {
+      const columns = [...new Set(value.flatMap(row => Object.keys(row)))];
+      return table(columns, value.map(row => columns.map(key => row[key])));
+    }
+    const list = el('ul');
+    for (const item of value) {const li = el('li'); li.append(valueView(item)); list.append(li);}
+    return list;
+  }
+  if (object(value)) {
+    const list = el('dl');
+    for (const [key, item] of Object.entries(value)) {
+      const detail = el('dd'); detail.append(valueView(item)); list.append(el('dt', key), detail);
+    }
+    if (!list.childNodes.length) list.append(el('p', '空对象', 'muted'));
+    return list;
+  }
+  return el('p', value === undefined ? '—' : value === null ? 'null' : value);
+}
+function table(columns, rows, caption) {
+  const wrap = el('div', undefined, 'scroll'), grid = el('table');
+  if (caption) grid.append(el('caption', caption));
+  const head = el('thead'), header = el('tr'), body = el('tbody');
+  for (const column of columns) {const cell = el('th', column); cell.scope = 'col'; header.append(cell);}
+  head.append(header);
+  for (const row of rows) {
+    const tr = el('tr');
+    for (const item of row) {const cell = el('td'); cell.append(valueView(item)); tr.append(cell);}
+    body.append(tr);
+  }
+  grid.append(head, body); wrap.append(grid); return wrap;
+}
+const viewedCandidates = new Map();
+let executionKey;
+function bindExecution(context, task) {
+  const keys = ['project_id', 'project_node_id', 'phase', 'run_id', 'graph_run_id', 'stage_run_id', 'candidate_id', 'evaluation_run_id', 'release_id'];
+  const next = JSON.stringify(keys.map(key => task[key] ?? context[key] ?? null));
+  if (next === executionKey) return;
+  executionKey = next; viewedCandidates.clear();
+  $('metrics').textContent = '正在读取当前执行的指标。'; $('reports').textContent = '正在读取当前执行的报告。';
+}
+function showCandidates(doc, candidates, article) {
+  const report = doc.data, key = doc.logical_key || doc.source_role || doc.role;
+  const matches = candidates.filter(row => report.selected_checkpoint ? row.checkpoint === report.selected_checkpoint :
+    report.selected_step !== undefined && row.step === report.selected_step);
+  const official = matches.length === 1 ? matches[0] : null;
+  let viewed = candidates.find(row => row.key === viewedCandidates.get(key)) ?? official ?? candidates[0];
+  const block = el('div'), selector = el('select'), label = el('label', '当前查看 checkpoint：'), detail = el('div');
+  label.append(selector); block.append(el('h3', '全部 checkpoint 对比'),
+    el('p', `报告官方选择：step ${report.selected_step ?? '未声明'} · ${report.selected_checkpoint ?? '未声明路径'}`, 'muted'), label);
+  for (const row of candidates) {const option = el('option', row.label); option.value = row.key; selector.append(option);}
+  const overview = table(['Checkpoint', '状态', '查看'], candidates.map(row => [row.label, row.status, '']));
+  const buttons = candidates.map((row, index) => {
+    const button = el('button', '查看'); button.type = 'button'; button.setAttribute('aria-label', `查看 ${row.label}`);
+    overview.querySelectorAll('tbody tr')[index].lastElementChild.replaceChildren(button);
+    button.addEventListener('click', () => choose(row.key)); return button;
+  });
+  const metrics = new Map(candidates.flatMap(row => row.metrics.map(metric => [JSON.stringify([metric.label, metric.unit]), metric])));
+  const comparison = table(['指标 · 原始口径', '单位', ...candidates.map(row => row.label)], [...metrics].map(([id, metric]) =>
+    [metric.label, metric.unit || '未声明', ...candidates.map(row => row.metrics.find(item => JSON.stringify([item.label, item.unit]) === id)?.value ?? '—')]),
+    '各列保留各自原值与口径；样本范围或分母不同不能直接判断优劣。未提供的指标显示 —。');
+  comparison.classList.add('comparison');
+  block.append(overview, comparison, el('p', '切换仅改变查看内容；不改报告选择、评分或工作流。', 'muted'));
+  const selectedMetrics = el('div'); block.append(selectedMetrics); article.append(detail); $('metrics').append(block);
+  function choose(candidateKey) {
+    viewed = candidates.find(row => row.key === candidateKey); viewedCandidates.set(key, candidateKey); selector.value = candidateKey;
+    detail.replaceChildren(); selectedMetrics.replaceChildren();
+    buttons.forEach((button, index) => button.setAttribute('aria-pressed', String(candidates[index] === viewed)));
+    if (!viewed) {detail.append(el('p', '当前查看的 checkpoint 不可用。')); return;}
+    selectedMetrics.append(el('h3', `当前查看：${viewed.label}`), el('p', `状态：${viewed.status}`),
+      viewed.metrics.length ? table(['指标 · 原始口径', '原值', '单位'], viewed.metrics.map(metric => [metric.label, metric.value, metric.unit || '未声明'])) : el('p', '该 checkpoint 未提供可展示指标。', 'muted'));
+    detail.append(el('h3', `当前查看 checkpoint 详情：${viewed.label}`), valueView(viewed.fields));
+  }
+  selector.addEventListener('change', () => choose(selector.value)); choose(viewed.key);
+}
+function showReport(envelope) {
+  $('metrics').replaceChildren(); $('reports').replaceChildren();
+  const docs = selectReports(envelope), rows = [];
+  for (const doc of docs) {
+    const mapped = mapReport(doc), source = doc.source_role || doc.role;
+    rows.push(...mapped.metrics.map(metric => ({...metric, source})));
+    const article = el('article'); article.append(el('h3', `${source} · 报告级正文`), valueView(mapped.fields));
+    if (mapped.candidates.length) showCandidates(doc, mapped.candidates, article);
+    const metadata = el('details'); metadata.append(el('summary', '来源与核验信息'));
+    metadata.append(valueView(Object.fromEntries(Object.entries(doc).filter(([key]) => key !== 'data'))));
+    article.append(metadata); $('reports').append(article);
+  }
+  if (rows.length) {
+    const cards = el('div', undefined, 'cards');
+    for (const row of rows.slice(0, 4)) {
+      const card = el('div', undefined, 'card');
+      card.append(el('small', row.label), el('strong', row.value), el('small', row.unit || '未声明单位'));
+      cards.append(card);
+    }
+    $('metrics').append(cards, table(['指标', '原始值', '单位', '报告'], rows.map(row =>
+      [row.label, row.value, row.unit || '未声明', row.source]), '保留报告原值；不同单位使用表格展示。'));
+  } else if (!docs.some(doc => mapCandidates(doc.data).length)) $('metrics').append(el('p', '报告中暂无可展示的数值指标。', 'muted'));
+  if (!docs.length) $('reports').append(el('p', '报告正文未就绪或来源未登记。', 'muted'));
+  for (const issue of envelope.data?.documents_unavailable ?? []) {
+    $('reports').append(el('p', `报告来源不可用：${issue.code}（${issue.role || issue.report_version_id || '当前报告'}）`, 'notice'));
+  }
+  $('debug').textContent = JSON.stringify(envelope, null, 2);
+}
+const terminal = new Set(['succeeded', 'completed', 'failed', 'canceled', 'cancelled', 'stopped', 'aborted', 'timed_out']);
+let timer, busy = false, disposed = false, hostVisible = true, authStopped = false, tailReads = 0;
+const visible = () => !document.hidden && hostVisible;
+async function refresh(manual = false) {
+  clearTimeout(timer);
+  if (disposed || busy || !visible()) return;
+  if (manual) {authStopped = false; tailReads = 0;}
+  if (authStopped || tailReads >= 3) return;
+  busy = true; $('refresh').disabled = true; $('notice').textContent = '';
+  try {
+    const context = await pyromind.getContext(), task = await pyromind.getTask();
+    if (disposed || !visible()) return;
+    bindExecution(context, task);
+    const ended = terminal.has(task.execution_status);
+    tailReads = ended ? tailReads + 1 : 0;
+    $('status').textContent = `执行：${task.execution_status} · 报告：${task.delivery_status ?? (task.report_ready ? '已就绪' : '待交付')}`;
+    if (task.report_ready) {
+      const envelope = await pyromind.getReport();
+      if (disposed || !visible()) return;
+      showReport(envelope);
+    } else {
+      $('metrics').textContent = '等待报告中的真实指标。';
+      $('reports').textContent = '报告尚未就绪，任务状态与报告交付分别更新。';
+      $('debug').textContent = JSON.stringify(task, null, 2);
+    }
+    $('updated').textContent = `上次读取：${new Date().toLocaleTimeString()}`;
+  } catch (error) {
+    if (disposed || !visible() || error.name === 'AbortError') return;
+    authStopped = [401, 403].includes(Number(error.status));
+    $('notice').textContent = authStopped ? '鉴权失败，已停止自动刷新；恢复访问后可手动刷新。' :
+      error.status === 404 ? '报告或执行尚不可读取，可稍后刷新。' : `读取失败：${error.message}。已读取的内容保留。`;
+  } finally {
+    busy = false; $('refresh').disabled = false; $('refresh').hidden = tailReads < 3 && !authStopped;
+    if (!disposed && visible() && !authStopped && tailReads < 3) timer = setTimeout(refresh, 10000);
+    else if (!disposed && tailReads >= 3) $('notice').textContent ||= '执行已结束，自动补读已完成；可手动刷新查看后续交付。';
+  }
+}
+$('refresh').addEventListener('click', () => refresh(true));
+function visibilityChanged() {clearTimeout(timer); if (visible()) refresh();}
+document.addEventListener('visibilitychange', visibilityChanged);
+window.addEventListener('platform-visibility', event => {hostVisible = event.detail.visible; visibilityChanged();});
+window.addEventListener('pagehide', () => {disposed = true; clearTimeout(timer);});
+refresh();
+</script>
+</body>
+</html>
