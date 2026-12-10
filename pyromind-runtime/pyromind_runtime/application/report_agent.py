@@ -2,7 +2,9 @@
 
 import asyncio
 import codecs
+import json
 import logging
+import re
 from collections.abc import Callable
 from pathlib import PurePosixPath
 
@@ -33,16 +35,114 @@ from pyromind_runtime.ports.observability import (
     active_stage_report,
     record_stage_step,
 )
-from pyromind_runtime.ports.storage import EvaluationStorage, EvidenceRangeReader
+from pyromind_runtime.ports.storage import (
+    EvaluationStorage,
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+    EvidenceRangeReader,
+)
 
 
 logger = logging.getLogger(__name__)
+
+_EVIDENCE_PAGE_BYTES = 16 * 1024
+_PREFETCH_LIMIT_BYTES = 32 * 1024
+_MAX_PREFETCH_FILES = 3
+_MAX_PREFETCH_DIRECTORIES = 2
+_MAX_CACHED_PAGES = 8
+_DATASET_MANIFEST = re.compile(
+    r"(?:^|[_.-])(?:audit|manifest|metadata|stats|statistics|metrics|summary|report"
+    r"|verification|integrity)(?:[_.-]|$)",
+    re.IGNORECASE,
+)
+_DATASET_EVIDENCE_FIELDS = frozenset(
+    {
+        "dataset",
+        "dataset_name",
+        "files",
+        "splits",
+        "counts",
+        "split_counts",
+        "sample_count",
+        "total_count",
+        "train_count",
+        "validation_count",
+        "train_rows",
+        "val_rows",
+        "n_train_records",
+        "n_val_records",
+        "n_test_records",
+        "metrics",
+        "label_distribution",
+        "label_distributions",
+        "label_counts",
+        "cross_split_leakage",
+        "group_overlap",
+        "unchanged",
+        "test_count",
+        "statistics",
+        "checks",
+    }
+)
+
+
+def count_storage_request(metrics: JsonObject) -> None:
+    previous = metrics.get("storage_request_count")
+    metrics["storage_request_count"] = (
+        previous if isinstance(previous, int) else 0
+    ) + 1
 
 
 class EvidenceRequestError(ValueError):
     def __init__(self, code: str, message: str) -> None:
         self.code = code
         super().__init__(message)
+
+
+def _dataset_manifest_priority(path: str) -> int:
+    file = PurePosixPath(path)
+    if file.suffix.lower() != ".json":
+        return 3
+    name = file.stem.lower()
+    if name in {"audit", "dataset_audit", "export_audit"}:
+        return 0
+    if not _DATASET_MANIFEST.search(name):
+        return 3
+    return 2 if name.startswith("report") or name == "near_duplicate_audit" else 1
+
+
+def _missing_training_classes(fields: JsonObject, task: ExperimentTask) -> bool | None:
+    checks = fields.get("checks")
+    if isinstance(checks, dict) and isinstance(
+        verdict := checks.get("train_class_coverage"), bool
+    ):
+        return not verdict
+    # Only interpret split histograms as a gate when the approved task
+    # explicitly requires training coverage for the validation labels.
+    if not any(
+        condition.kind == "train_class_coverage"
+        for condition in task.completion_conditions
+    ):
+        return None
+    counts = fields.get("label_counts")
+    if not isinstance(counts, dict):
+        return None
+    train, validation = counts.get("train"), counts.get("val", counts.get("validation"))
+    if not isinstance(train, dict) or not isinstance(validation, dict):
+        return None
+    if (
+        not train
+        or not validation
+        or any(
+            type(count) is not int or count < 0
+            for count in [*train.values(), *validation.values()]
+        )
+    ):
+        return None
+    return any(
+        type(count) is int and count > 0 and train.get(label, 0) == 0
+        for label, count in validation.items()
+    )
 
 
 async def prepare_report_outputs(
@@ -115,7 +215,28 @@ async def prepare_report_outputs(
     accepted: dict[str, str] = {}
     inspected_paths: set[str] = set()
     last_error: InvalidPlanDelivery | None = None
+    evidence_storage_failure: EvaluationStorageUnavailableError | None = None
     superseded = False
+    dataset = (run.stage_snapshot or {}).get("kind") == "dataset"
+    cache_enabled = dataset and bool(run.report_evidence_key) and is_current is not None
+    pages: dict[tuple[str, int], bytes] = {}
+    pages_to_verify: set[tuple[str, int]] = set()
+    changed_pages: set[tuple[str, int]] = set()
+
+    def read_page(path: str, offset: int, metrics: JsonObject) -> bytes:
+        count_storage_request(metrics)
+        if isinstance(storage, EvidenceRangeReader):
+            data = storage.read_evidence_range(path, offset, _EVIDENCE_PAGE_BYTES)
+            physical_bytes = len(data)
+        else:
+            full = storage.read(path)
+            data = full[offset : offset + _EVIDENCE_PAGE_BYTES]
+            physical_bytes = len(full)
+        previous = metrics.get("bytes_read")
+        metrics["bytes_read"] = (
+            previous if isinstance(previous, int) else 0
+        ) + physical_bytes
+        return data
 
     def scope_path(value: object) -> str:
         if not isinstance(value, str):
@@ -159,23 +280,23 @@ async def prepare_report_outputs(
             offset = args.get("offset", 0)
             if type(offset) is not int or offset < 0:
                 raise EvidenceRequestError("invalid_evidence_offset", "Invalid offset")
-            size = 16 * 1024
-            metrics.update(storage_request_count=1, cache_hit=False)
-            if isinstance(storage, EvidenceRangeReader):
-                chunk = storage.read_evidence_range(path, offset, size)
-                metrics["bytes_read"] = len(chunk)
-            else:
-                data = storage.read(path)
-                metrics["bytes_read"] = len(data)
-                chunk = data[offset : offset + size]
+            key = (workspace_path, offset)
+            cached = pages.get(key)
+            chunk = cached if cached is not None else read_page(path, offset, metrics)
             decoder = codecs.getincrementaldecoder("utf-8")()
-            text = decoder.decode(chunk, final=len(chunk) < size)
+            text = decoder.decode(chunk, final=len(chunk) < _EVIDENCE_PAGE_BYTES)
             if text.strip():
                 inspected_paths.add(workspace_path)
+                changed_pages.discard(key)
+                if cached is not None:
+                    metrics["cache_hit"] = True
+                    pages_to_verify.add(key)
+                elif cache_enabled and len(pages) < _MAX_CACHED_PAGES:
+                    pages[key] = chunk
             return {
                 "text": text,
                 "next_offset": offset + len(chunk) - len(decoder.getstate()[0])
-                if len(chunk) == size
+                if len(chunk) == _EVIDENCE_PAGE_BYTES
                 else None,
             }
         if method != "submit_report":
@@ -184,6 +305,8 @@ async def prepare_report_outputs(
             metrics.update(storage_request_count=0, cache_hit=True)
             return {"accepted": True}
         body, other = args.get("report"), args.get("outputs")
+        if changed_pages:
+            raise InvalidPlanDelivery("evidence_changed", "evidence_paths")
         if not inspected_paths:
             raise InvalidPlanDelivery("missing_output", "evidence_paths")
         if not isinstance(body, dict):
@@ -226,12 +349,9 @@ async def prepare_report_outputs(
             f"reports/{attempt_dir}/{fingerprint(body)}.json",
         )
         mapped[primary.name] = report_path
-        storage_calls = 0
 
         def list_for_validation(path: str) -> set[str]:
-            nonlocal storage_calls
-            storage_calls += 1
-            metrics["storage_request_count"] = storage_calls
+            count_storage_request(metrics)
             return storage.list(path)
 
         validate_plan_report(
@@ -256,13 +376,31 @@ async def prepare_report_outputs(
                 )
             ):
                 raise InvalidPlanDelivery("invalid_report", "evidence_paths")
-        metrics["storage_request_count"] = storage_calls + 1
+        for workspace_path, offset in sorted(pages_to_verify):
+            key = (workspace_path, offset)
+            try:
+                current = read_page(
+                    to_storage_api_path(workspace_path), offset, metrics
+                )
+            except (EvaluationStorageMissingError, FileNotFoundError):
+                current = b""
+            if pages[key] != current:
+                changed_pages.add(key)
+        if changed_pages:
+            inspected_paths.difference_update(path for path, _ in changed_pages)
+            for key in changed_pages:
+                del pages[key]
+                pages_to_verify.discard(key)
+            raise InvalidPlanDelivery("evidence_changed", "evidence_paths")
+        if is_current is not None and not is_current():
+            return {"error": "delivery_superseded"}
+        count_storage_request(metrics)
         storage.write(to_storage_api_path(report_path), payload)
         accepted.update(mapped)
         return {"accepted": True}
 
     async def tool(method: str, args: JsonObject) -> JsonObject:
-        nonlocal last_error, superseded
+        nonlocal last_error, evidence_storage_failure, superseded
         if method not in {"list_evidence", "read_evidence", "submit_report"}:
             return {"error": "Unknown report tool"}
         metrics: JsonObject = {"storage_request_count": 0, "cache_hit": False}
@@ -295,6 +433,8 @@ async def prepare_report_outputs(
                         on_presentation(candidate)
                 except Exception:
                     logger.warning("Optional report presentation was not retained")
+            if result.get("error") == "delivery_superseded":
+                superseded = True
             return measured(result)
         except InvalidPlanDelivery as exc:
             last_error = exc
@@ -315,6 +455,14 @@ async def prepare_report_outputs(
                 feedback["expected"] = (
                     "Call submit_report again with outputs mapping these names "
                     "to verified evidence file paths. Keep the report in report."
+                )
+            if exc.code == "evidence_changed":
+                feedback["evidence_to_refresh"] = [
+                    {"path": path, "offset": offset}
+                    for path, offset in sorted(changed_pages)
+                ]
+                feedback["expected"] = (
+                    "Read these changed evidence pages again before submitting."
                 )
             if exc.code == "invalid_report" and exc.field == "checks":
                 feedback["expected"] = (
@@ -337,6 +485,10 @@ async def prepare_report_outputs(
             return measured({"error": str(exc)[:240]})
         except (ValueError, LookupError) as exc:
             return measured({"error": str(exc)[:240]})
+        except EvaluationStorageUnavailableError as exc:
+            if method in {"list_evidence", "read_evidence"}:
+                evidence_storage_failure = exc
+            return measured({"error": "storage_unavailable"})
         except Exception:
             # Transport exceptions can carry a signed download URL.
             return measured({"error": "storage_unavailable"})
@@ -367,28 +519,173 @@ async def prepare_report_outputs(
     }
     if presentation is not None:
         evidence["presentation"] = presentation
+    prefetch_metrics: JsonObject = {"storage_request_count": 0, "bytes_read": 0}
+    coverage: set[bool] = set()
+    if dataset:
+        miss_reason = "range_read_unsupported"
+        prefetch_metrics["prefetch_candidate_count"] = 0
+        candidates = {path for path in paths if _dataset_manifest_priority(path) < 3}
+        trusted_roots = roots - {PurePosixPath("/")}
+
+        def bound_to_successful_output(path: str) -> bool:
+            return any(
+                PurePosixPath(path).is_relative_to(root) for root in trusted_roots
+            )
+
+        if isinstance(storage, EvidenceRangeReader):
+            directory_error = False
+            if not any(
+                _dataset_manifest_priority(path) == 0
+                and bound_to_successful_output(path)
+                for path in candidates
+            ):
+                for root in sorted(trusted_roots)[:_MAX_PREFETCH_DIRECTORIES]:
+                    if is_current is not None and not await asyncio.to_thread(
+                        is_current
+                    ):
+                        return None
+                    try:
+                        count_storage_request(prefetch_metrics)
+                        entries = await asyncio.to_thread(
+                            storage.list, to_storage_api_path(str(root))
+                        )
+                    except (
+                        EvaluationStorageMissingError,
+                        EvaluationStorageUnavailableError,
+                        OSError,
+                    ):
+                        directory_error = True
+                        continue
+                    for entry in entries:
+                        if PurePosixPath(entry).name != entry or entry in {
+                            "",
+                            ".",
+                            "..",
+                        }:
+                            continue
+                        path = str(root / entry)
+                        if _dataset_manifest_priority(
+                            path
+                        ) < 3 and not is_superseded_output(path, failed_output_dirs):
+                            candidates.add(path)
+            miss_reason = "directory_unavailable" if directory_error else "no_candidate"
+        prefetch_metrics["prefetch_candidate_count"] = len(candidates)
+        prefetched: list[JsonObject] = []
+        ranked = sorted(
+            candidates,
+            key=lambda path: (
+                not bound_to_successful_output(path),
+                _dataset_manifest_priority(path),
+                path not in bound_outputs.values(),
+                path,
+            ),
+        )
+        for path in (
+            ranked[:_MAX_PREFETCH_FILES]
+            if isinstance(storage, EvidenceRangeReader)
+            else ()
+        ):
+            if is_current is not None and not await asyncio.to_thread(is_current):
+                return None
+            try:
+                chunk = await asyncio.to_thread(
+                    read_page, to_storage_api_path(path), 0, prefetch_metrics
+                )
+                body = (
+                    json.loads(chunk) if 0 < len(chunk) < _EVIDENCE_PAGE_BYTES else None
+                )
+            except (
+                EvaluationStorageMissingError,
+                EvaluationStorageUnavailableError,
+                OSError,
+            ):
+                miss_reason = "read_unavailable"
+                continue
+            except (UnicodeError, ValueError, RecursionError):
+                miss_reason = "invalid_json"
+                continue
+            if not isinstance(body, dict):
+                miss_reason = "not_bounded_json_object"
+                continue
+            fields = {
+                key: body[key] for key in sorted(_DATASET_EVIDENCE_FIELDS & body.keys())
+            }
+            if not fields:
+                miss_reason = "no_supported_fields"
+                continue
+            item: JsonObject = {"path": path, "fields": fields}
+            try:
+                packet_size = len(canonical([*prefetched, item]).encode())
+            except (ValueError, RecursionError):
+                miss_reason = "invalid_json"
+                continue
+            if packet_size > _PREFETCH_LIMIT_BYTES:
+                miss_reason = "packet_limit"
+                continue
+            prefetched.append(item)
+            paths.add(path)
+            inspected_paths.add(path)
+            pages[(path, 0)] = chunk
+            pages_to_verify.add((path, 0))
+            if bound_to_successful_output(path):
+                verdict = _missing_training_classes(fields, task)
+                if verdict is not None:
+                    coverage.add(verdict)
+        if prefetched:
+            evidence["prefetched_evidence"] = prefetched
+            evidence["evidence_paths"] = sorted(paths)
+        else:
+            prefetch_metrics["prefetch_miss_reason"] = miss_reason
+        prefetch_metrics["training_coverage"] = (
+            "missing"
+            if coverage == {True}
+            else "covered"
+            if coverage == {False}
+            else "conflicting"
+            if coverage
+            else "unknown"
+        )
     record_stage_step(
         "delivery.prepare_evidence",
         preparation_started,
         StageTimestamp.now(),
         {
-            "outcome": "completed",
+            "outcome": "blocked" if coverage == {True} else "completed",
             "evidence_path_count": len(paths),
             "unresolved_output_count": len(unresolved_outputs),
+            "prefetched_path_count": len(pages),
+            **prefetch_metrics,
         },
     )
+    if coverage == {True}:
+        if is_current is not None and not await asyncio.to_thread(is_current):
+            return None
+        raise InvalidPlanDelivery(
+            "dataset_training_coverage_missing", "train_class_coverage"
+        )
+    runner_failure: ProjectReportError | None = None
     try:
         await agent.prepare_project_report(handle, role, evidence, context, tool)
     except ProjectReportError as exc:
-        if not superseded and not accepted:
-            if last_error is not None and exc.code in {
-                last_error.code,
-                "delivery_incomplete",
-            }:
-                raise last_error from None
-            raise InvalidPlanDelivery(exc.code) from None
+        runner_failure = exc
     if superseded:
         return None
     if not accepted:
+        if (
+            evidence_storage_failure is not None
+            and not inspected_paths
+            and (last_error is None or last_error.field == "evidence_paths")
+            and (
+                runner_failure is None
+                or runner_failure.code
+                in {"delivery_incomplete", "missing_output", "storage_unavailable"}
+            )
+        ):
+            raise evidence_storage_failure
+        if runner_failure is not None and (
+            last_error is None
+            or runner_failure.code not in {last_error.code, "delivery_incomplete"}
+        ):
+            raise InvalidPlanDelivery(runner_failure.code) from None
         raise last_error or InvalidPlanDelivery("delivery_incomplete")
     return accepted

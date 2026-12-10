@@ -7,6 +7,7 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing
 from pathlib import Path
+from time import time
 from uuid import uuid4
 
 from pyromind_common.platform.evaluation_jobs import (
@@ -14,6 +15,7 @@ from pyromind_common.platform.evaluation_jobs import (
     rank_checkpoint_reports,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointSummaryClaim
 
 
 class CheckpointEvaluations:
@@ -64,6 +66,17 @@ class CheckpointEvaluations:
                     result TEXT NOT NULL,
                     PRIMARY KEY(owner,conversation,project,route,training_run,stage)
                 );
+                CREATE TABLE IF NOT EXISTS eval_summary_execution (
+                    scope TEXT NOT NULL, input_key TEXT NOT NULL,
+                    generation TEXT NOT NULL,
+                    observed_at_ns INTEGER NOT NULL, lease_until REAL NOT NULL,
+                    budget_until REAL NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                    next_retry_at REAL NOT NULL DEFAULT 0,
+                    is_current INTEGER NOT NULL, terminal INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(scope,input_key)
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS eval_summary_current
+                    ON eval_summary_execution(scope) WHERE is_current=1;
                 CREATE TABLE IF NOT EXISTS eval_watch_step (
                     owner TEXT NOT NULL, conversation TEXT NOT NULL,
                     project TEXT NOT NULL, route TEXT NOT NULL,
@@ -429,11 +442,144 @@ class CheckpointEvaluations:
                 )
             }
 
+    @staticmethod
+    def _write_summary(db: sqlite3.Connection, scope: tuple, result: dict) -> None:
+        db.execute(
+            "INSERT INTO eval_summary VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(owner,conversation,project,route,training_run,stage) "
+            "DO UPDATE SET result=excluded.result",
+            (*scope, json.dumps(result, ensure_ascii=False)),
+        )
+
     def record_summary(self, watch: dict, result: dict) -> None:
         with closing(self.connect()) as db, db:
+            self._write_summary(db, self._summary_scope(watch), result)
+
+    def claim_summary(
+        self, watch: dict, input_key: str, observed_at_ns: int
+    ) -> CheckpointSummaryClaim | None:
+        scope = json.dumps(self._summary_scope(watch))
+        generation = uuid4().hex
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time()
+            current = db.execute(
+                "SELECT * FROM eval_summary_execution WHERE scope=? AND is_current=1",
+                (scope,),
+            ).fetchone()
+            if current is not None and current["observed_at_ns"] > observed_at_ns:
+                return None
+            previous = db.execute(
+                "SELECT * FROM eval_summary_execution WHERE scope=? AND input_key=?",
+                (scope, input_key),
+            ).fetchone()
+            if previous:
+                if (
+                    previous["terminal"]
+                    or max(previous["lease_until"], previous["next_retry_at"]) > now
+                ):
+                    return None
+                if previous["attempts"] >= 2 or previous["budget_until"] <= now:
+                    db.execute(
+                        "UPDATE eval_summary_execution SET terminal=1 "
+                        "WHERE scope=? AND input_key=?",
+                        (scope, input_key),
+                    )
+                    if previous["is_current"]:
+                        self._write_summary(
+                            db,
+                            self._summary_scope(watch),
+                            {
+                                "error": "checkpoint_summary_budget_exhausted",
+                                "summary_input_key": input_key,
+                            },
+                        )
+                    return None
+            budget = previous["budget_until"] if previous else now + 240
             db.execute(
-                "INSERT INTO eval_summary VALUES(?,?,?,?,?,?,?) "
-                "ON CONFLICT(owner,conversation,project,route,training_run,stage) "
-                "DO UPDATE SET result=excluded.result",
-                (*self._summary_scope(watch), json.dumps(result, ensure_ascii=False)),
+                "UPDATE eval_summary_execution SET is_current=0 "
+                "WHERE scope=? AND is_current=1",
+                (scope,),
             )
+            db.execute(
+                "INSERT INTO eval_summary_execution "
+                "(scope,input_key,generation,observed_at_ns,"
+                "lease_until,budget_until,is_current) "
+                "VALUES(?,?,?,?,?,?,1) ON CONFLICT(scope,input_key) DO UPDATE SET "
+                "generation=excluded.generation,"
+                "observed_at_ns=excluded.observed_at_ns, "
+                "lease_until=excluded.lease_until, is_current=1",
+                (
+                    scope,
+                    input_key,
+                    generation,
+                    observed_at_ns,
+                    min(now + 30, budget),
+                    budget,
+                ),
+            )
+        return CheckpointSummaryClaim(input_key, generation, budget)
+
+    def reserve_summary_attempt(
+        self, watch: dict, claim: CheckpointSummaryClaim, model_deadline_ms: int
+    ) -> int | None:
+        scope = json.dumps(self._summary_scope(watch))
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time()
+            row = db.execute(
+                "UPDATE eval_summary_execution SET attempts=attempts+1, "
+                "lease_until=?, next_retry_at=0 "
+                "WHERE scope=? AND input_key=? AND generation=? AND is_current=1 "
+                "AND terminal=0 AND attempts<2 AND lease_until>? AND budget_until>? "
+                "AND next_retry_at<=? "
+                "RETURNING attempts",
+                (
+                    min(claim.budget_until + 20, now + model_deadline_ms / 1000 + 25),
+                    scope,
+                    claim.input_key,
+                    claim.generation,
+                    now,
+                    now + model_deadline_ms / 1000,
+                    now,
+                ),
+            ).fetchone()
+        return int(row["attempts"]) if row else None
+
+    def defer_summary_retry(
+        self, watch: dict, claim: CheckpointSummaryClaim, not_before: float
+    ) -> bool:
+        scope = json.dumps(self._summary_scope(watch))
+        with closing(self.connect()) as db, db:
+            updated = db.execute(
+                "UPDATE eval_summary_execution SET next_retry_at=?, "
+                "lease_until=max(lease_until,?) WHERE scope=? AND input_key=? "
+                "AND generation=? AND is_current=1 AND terminal=0 AND attempts<2 "
+                "AND lease_until>? AND budget_until>?",
+                (
+                    not_before,
+                    min(not_before + 30, claim.budget_until + 20),
+                    scope,
+                    claim.input_key,
+                    claim.generation,
+                    time(),
+                    not_before,
+                ),
+            ).rowcount
+        return bool(updated)
+
+    def finish_summary(
+        self, watch: dict, claim: CheckpointSummaryClaim, result: dict
+    ) -> bool:
+        watch_scope = self._summary_scope(watch)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            updated = db.execute(
+                "UPDATE eval_summary_execution SET terminal=1 WHERE scope=? "
+                "AND input_key=? AND generation=? AND is_current=1 AND terminal=0 "
+                "AND lease_until>?",
+                (json.dumps(watch_scope), claim.input_key, claim.generation, time()),
+            ).rowcount
+            if updated:
+                self._write_summary(db, watch_scope, result)
+        return bool(updated)

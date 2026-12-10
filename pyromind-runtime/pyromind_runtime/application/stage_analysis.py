@@ -214,6 +214,8 @@ def stage_analysis_evidence(
     versions: Versions,
     project: VersionProject,
     context: RequestContext,
+    *,
+    observation: JsonObject | None = None,
 ) -> JsonObject:
     artifacts = []
     reports = []
@@ -221,7 +223,15 @@ def stage_analysis_evidence(
         artifact = versions.store.get_version(project.id, identity)
         snapshot = snapshot_result(artifact)
         if identity in job.report_ids:
-            text = versions.snapshots.read_text(snapshot, context)
+            text, reused = versions.read_stage_report(artifact, context)
+            if observation is not None:
+                key = (
+                    "report_snapshot_reuse_count"
+                    if reused
+                    else "report_snapshot_read_count"
+                )
+                prior = observation.get(key)
+                observation[key] = (prior if isinstance(prior, int) else 0) + 1
             if not text.strip() or len(text.encode()) > 48 * 1024:
                 raise ValueError(
                     "Analysis evidence must be nonempty and at most 48 KiB"

@@ -70,6 +70,7 @@ class FixedActorExecutionManager:
         *,
         resource_roots: Sequence[tuple[str, os.PathLike[str]]] = (),
         sdk_ca_bundle: str | None = None,
+        legacy_targets: Sequence[str] = (),
     ) -> None:
         if sdk_ca_bundle is not None and (
             not PurePosixPath(sdk_ca_bundle).is_absolute() or "\0" in sdk_ca_bundle
@@ -78,6 +79,16 @@ class FixedActorExecutionManager:
                 "PYROMIND_SANDBOX_ACTOR_CA_BUNDLE must be an absolute Actor file path"
             )
         self._transport = transport
+        owner = transport.actor_target.partition("/")[0]
+        if any(
+            not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target)
+            or target.partition("/")[0] != owner
+            for target in legacy_targets
+        ):
+            raise ValueError(
+                "Legacy Actor targets must belong to the configured account"
+            )
+        self._legacy_targets = frozenset(legacy_targets)
         self._resource_roots = tuple(resource_roots)
         self._sdk_ca_bundle = sdk_ca_bundle
         self._locks: dict[str, asyncio.Lock] = {}
@@ -116,6 +127,13 @@ class FixedActorExecutionManager:
             resource_roots=resource_roots,
             sdk_ca_bundle=os.environ.get("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE", "").strip()
             or None,
+            legacy_targets=tuple(
+                target.strip()
+                for target in os.environ.get(
+                    "PYROMIND_SANDBOX_ACTOR_LEGACY_TARGETS", ""
+                ).split(",")
+                if target.strip()
+            ),
         )
 
     def sdk_trust_environment(self) -> dict[str, str]:
@@ -139,17 +157,24 @@ class FixedActorExecutionManager:
             return None
         return python if result.exit_code == 0 else None
 
-    def _workspace(self, conversation_id: str) -> ActorWorkspace:
+    def _workspace(
+        self, conversation_id: str, actor_target: str | None = None
+    ) -> ActorWorkspace:
         if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", conversation_id):
             raise ValueError("Invalid Actor workspace conversation id")
         path = f"{DEFAULT_MOUNT_PATH}{PYROMIND_AGENT_STORAGE_ROOT}/{conversation_id}"
-        return ActorWorkspace(working_dir=path, transport=self._transport)
+        transport = (
+            ActorTransport(self._transport.base_url, actor_target)
+            if actor_target
+            else self._transport
+        )
+        return ActorWorkspace(working_dir=path, transport=transport)
 
     def _endpoint(self, workspace: ActorWorkspace) -> dict[str, Any]:
         return {
-            "base_url": self._transport.base_url,
-            "actor_target": self._transport.actor_target,
-            "sandbox_id": self._transport.actor_target,
+            "base_url": workspace.transport.base_url,
+            "actor_target": workspace.transport.actor_target,
+            "sandbox_id": workspace.transport.actor_target,
             "workspace_path": workspace.working_dir,
             "storage_path": workspace.storage_path,
         }
@@ -164,8 +189,24 @@ class FixedActorExecutionManager:
     def recorded_workspace(
         self, conversation_id: str, files: PiSessionFiles
     ) -> ActorWorkspace | None:
-        workspace = self._workspace(conversation_id)
-        return workspace if self._record(files) == self._endpoint(workspace) else None
+        record = self._record(files)
+        return (
+            self._bound_workspace(conversation_id, record)
+            if record is not None
+            else None
+        )
+
+    def _bound_workspace(
+        self, conversation_id: str, record: dict[str, Any]
+    ) -> ActorWorkspace | None:
+        target = record.get("actor_target")
+        if not isinstance(target, str) or (
+            target != self._transport.actor_target
+            and target not in self._legacy_targets
+        ):
+            return None
+        workspace = self._workspace(conversation_id, target)
+        return workspace if record == self._endpoint(workspace) else None
 
     def execution_workspace_path(self, conversation_id: str) -> str | None:
         workspace = self._prepared.get(conversation_id)
@@ -217,12 +258,16 @@ class FixedActorExecutionManager:
             workspace, resource_files(self._resource_roots, workspace.working_dir)
         )
 
-    def _attach(self, workspace: ActorWorkspace, files: PiSessionFiles) -> None:
-        endpoint = self._endpoint(workspace)
+    def _attach(self, conversation_id: str, files: PiSessionFiles) -> ActorWorkspace:
         files.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with FileLock(files.directory / "actor-workspace.lock"):
             record = self._record(files)
-            if record is not None and record != endpoint:
+            workspace = (
+                self._bound_workspace(conversation_id, record)
+                if record is not None
+                else self._workspace(conversation_id)
+            )
+            if workspace is None:
                 raise RuntimeError(
                     "Conversation is already bound to another Actor or router URL. "
                     "Restore its original route or start a new conversation."
@@ -230,9 +275,12 @@ class FixedActorExecutionManager:
             pending = files.load_pending_sandbox_staging()
             self._prepare(workspace, pending or {})
             if record is None:
-                _atomic_json(files.directory / "actor-workspace.json", endpoint)
+                _atomic_json(
+                    files.directory / "actor-workspace.json", self._endpoint(workspace)
+                )
             if pending is not None and files.load_pending_sandbox_staging() == pending:
                 files.clear_pending_sandbox_staging()
+            return workspace
 
     async def workspace(
         self,
@@ -248,9 +296,8 @@ class FixedActorExecutionManager:
                 self._prepared.pop(key, None)
                 self._interpreters.pop(key, None)
                 self._debug_paths.pop(key, None)
-                workspace = self._workspace(key)
-                await asyncio.to_thread(self._attach, workspace, files)
-                await context.record_resource("actor", self._transport.actor_target)
+                workspace = await asyncio.to_thread(self._attach, key, files)
+                await context.record_resource("actor", workspace.transport.actor_target)
                 self._prepared[key] = workspace
             return self._prepared[key]
 

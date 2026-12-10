@@ -9,7 +9,10 @@ from pyromind_runtime.application.model_evaluation_plan import (
     MISSING_INFERENCE_RECEIPT,
     checkpoint_eval_tasks,
 )
-from pyromind_runtime.application.plan_execution import PLAN_PATH
+from pyromind_runtime.application.plan_execution import (
+    PLAN_PATH,
+    independent_plan_steps,
+)
 from pyromind_runtime.application.project_observations import (
     observation_report_details,
     project_observations,
@@ -213,3 +216,235 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
             snapshot, project.project_id, "eval", None, runtime.versions, context
         )
         assert details.report_version_ids == run.registered_report_ids
+
+
+@pytest.mark.parametrize(
+    "result", ["submitted", "verified", "wrong_dataset", "wrong_ids"]
+)
+async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
+    sdk_project_runtime, tmp_path, monkeypatch, result
+):
+    runtime, context, original = sdk_project_runtime
+    subset_path = "/workspace/eval/subset.jsonl"
+    model_path = "/workspace/train/selected-model"
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "stages": [
+                    {"id": "train", "kind": "train", "name": "Train"},
+                    {"id": "eval", "kind": "eval", "name": "Eval"},
+                ],
+                "resources": [
+                    {"id": "subset", "name": "Subset", "storage_path": subset_path},
+                    {
+                        "id": "validation",
+                        "name": "Validation",
+                        "storage_path": "/workspace/eval/validation.jsonl",
+                    },
+                    {
+                        "id": "full",
+                        "name": "Full",
+                        "storage_path": "/workspace/eval/full.jsonl",
+                    },
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "inputs": [
+                            {"name": "training_validation", "resource_id": "validation"}
+                        ],
+                        "outputs": [{"name": "checkpoints", "kind": "model"}],
+                    },
+                    {
+                        "id": "select",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "name": "Select checkpoint",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "train",
+                                "output_name": "checkpoints",
+                            },
+                            {"name": "dataset", "resource_id": "validation"},
+                        ],
+                        "outputs": [
+                            {"name": "selected_model", "kind": "model"},
+                            {"name": "selection_report", "kind": "report"},
+                        ],
+                    },
+                    *[
+                        {
+                            "id": task,
+                            "stage_id": "eval",
+                            "kind": "model_eval",
+                            "name": task,
+                            "inputs": [
+                                {
+                                    "name": "model",
+                                    "task_id": "select",
+                                    "output_name": "selected_model",
+                                },
+                                {"name": "dataset", "resource_id": task},
+                            ],
+                            "outputs": [{"name": "scores", "kind": "evaluation"}],
+                        }
+                        for task in ("subset", "full")
+                    ],
+                    {
+                        "id": "final",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "name": "Deliver the model",
+                        "inputs": [
+                            {"name": task, "task_id": task, "output_name": "scores"}
+                            for task in ("subset", "full")
+                        ],
+                        "outputs": [{"name": "report", "kind": "report"}],
+                    },
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    assert runtime._preparations is not None
+    monkeypatch.setattr(runtime._preparations.store, "project", lambda _: project)
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
+    )
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    selection = runtime._ensure_plan_attempt(store, project, "select")
+    subset = runtime._ensure_plan_attempt(store, project, "subset")
+    cluster = project.cluster
+    assert train and selection and subset and cluster
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={
+                "state": "succeeded",
+                "execution_outputs": {"checkpoints": "/workspace/train"},
+            }
+        ),
+    )
+    runtime._record_execution(
+        store,
+        selection.model_copy(
+            update={
+                "state": "succeeded",
+                "report_state": "ready",
+                "execution_outputs": {"selected_model": model_path},
+                "artifacts": ({"artifact_id": "selection-report"},),
+            }
+        ),
+    )
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+    checkpoint = "/workspace/train/checkpoint-98"
+
+    def record_test(node: str, run_id: int, studio_id: int, dataset: str, case: str):
+        attempt_id, _ = ledger.register(
+            owner=context.user_id,
+            conversation=scope,
+            project=project.project_id,
+            route=cluster,
+            training_run=train.run_id,
+            node=node,
+            checkpoint=checkpoint,
+            step=98,
+            kind="test",
+            attempt=1,
+            config={"model_path": model_path, "sample_data": dataset},
+        )
+        report_root = f"/evaluations/reports/run-{run_id}"
+        digest = "a" * 64
+        metrics = f"{report_root}/metrics.json"
+        ledger.record(
+            attempt_id,
+            {
+                "phase": "submitted" if case == "submitted" else "report_ready",
+                "run_id": run_id,
+                "task_id": studio_id,
+                "expected_sample_ids_sha256": digest,
+                "verified_sample_ids_sha256": "b" * 64
+                if case == "wrong_ids"
+                else digest,
+                "predictions_path": (
+                    f"/workspace/evaluations/output/runs/{run_id}/predictions.jsonl"
+                ),
+                "report_path": f"{report_root}/report.html",
+                "metrics_path": metrics,
+                "report_browser_validation": {"engine": "chromium"},
+                "verified_execution": {
+                    "run_id": run_id,
+                    "training_run": train.run_id,
+                    "stage": node,
+                    "step": 98,
+                    "checkpoint": checkpoint,
+                    "model_path": model_path,
+                },
+            },
+        )
+        return f"/workspace{metrics}"
+
+    full_path = "/workspace/eval/full.jsonl"
+    subset_metrics = record_test(
+        "subset",
+        258,
+        2430,
+        full_path if result == "wrong_dataset" else subset_path,
+        result,
+    )
+    snapshot = await runtime.get_snapshot(scope, context)
+    before = store.load_snapshot()
+    active = runtime._active[scope]
+    rows = await runtime._capture_plan_progress(active, store)
+    assert rows is not None
+    saved = store.load_snapshot()
+    for current in (snapshot, saved):
+        run = runtime._plan_attempt(current, project, "subset")
+        assert run is not None
+        assert (
+            run.state
+            == {
+                "submitted": "waiting_platform",
+                "verified": "succeeded",
+                "wrong_dataset": "queued",
+                "wrong_ids": "waiting_analysis",
+            }[result]
+        )
+        if result == "verified":
+            assert run.platform_task_id == "2430"
+            assert run.report_state == "ready"
+            assert run.execution_outputs == {"scores": subset_metrics}
+    if result == "verified":
+        assert [
+            task.id
+            for task, _, _ in independent_plan_steps(
+                project, saved, rows, completed_native_evaluations={subset.run_id}
+            )
+        ] == ["full"]
+        await runtime._capture_plan_progress(active, store)
+        assert (
+            store.load_snapshot().through_seq == saved.through_seq > before.through_seq
+        )
+        full = runtime._ensure_plan_attempt(store, project, "full")
+        assert full is not None
+        full_metrics = record_test("full", 260, 2433, full_path, "verified")
+        rows = await runtime._capture_plan_progress(active, store)
+        assert rows is not None
+        [(task, inputs, analysis)] = independent_plan_steps(
+            project,
+            store.load_snapshot(),
+            rows,
+            completed_native_evaluations={subset.run_id, full.run_id},
+        )
+        assert task.id == "final" and analysis is not None
+        assert inputs == {"subset": subset_metrics, "full": full_metrics}

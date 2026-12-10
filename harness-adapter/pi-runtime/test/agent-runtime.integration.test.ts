@@ -627,6 +627,47 @@ test("completion review carries unfinished work through tools in the same run", 
   assert.equal(events.filter(event => event.kind === "message.started" && event.payload.role === "user").length, 1);
 });
 
+test("a platform callback in project preparation publishes its marked reply", { timeout: 15000 }, async (context) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-project-callback-")));
+  await Promise.all([mkdir(join(root, "public_data")), mkdir(join(root, "skills")),
+    mkdir(join(root, "pi", "terminal-output"), { recursive: true })]);
+  context.after(() => rm(root, { recursive: true, force: true }));
+  const answer = "评测失败，已修正输入并提交新任务 2352。";
+  const server = createServer(async (request, response) => {
+    await readJson(request);
+    sendText(response, `[[echomind:reply]]${answer}`);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address() as AddressInfo;
+  const events: RunnerEvent[] = [];
+  let finish!: () => void;
+  const finished = new Promise<void>(resolve => { finish = resolve; });
+  const runtime = new PiAgentRuntime({
+    emit(event: RunnerEvent) {
+      events.push(event);
+      if (event.kind === "run.finished") finish();
+    },
+    request: async () => ({}),
+  } as unknown as JsonlRpcPeer);
+  context.after(() => runtime.handle("close", {}));
+  await runtime.handle("start", {
+    session_id: "project-preparation", workspace_root: root,
+    terminal_backend: "os-sandbox", session_path: join(root, "session.jsonl"),
+    preparation_dialogue: true, project_dialogue: false, system_prompt: "Report the result.",
+    skill_root: join(root, "skills"), tool_allowlist: [], tools: [],
+    model: { provider: "openai", id: "custom-chat-model", api_key: "test-key",
+      base_url: `http://127.0.0.1:${address.port}/v1` },
+  });
+  await runtime.handle("notify", {
+    run_id: "callback:2351:failed", content: "The evaluation failed.",
+    details: { task_id: "2351", public_project_reply: true },
+  });
+  await finished;
+  const published = events.filter(event => event.kind === "message.completed" && event.payload.project_reply);
+  assert.deepEqual(published.map(event => [event.taskId, event.payload.project_reply]), [["2351", answer]]);
+});
+
 async function readJson(request: IncomingMessage): Promise<JsonObject> {
   let body = "";
   for await (const chunk of request) body += String(chunk);

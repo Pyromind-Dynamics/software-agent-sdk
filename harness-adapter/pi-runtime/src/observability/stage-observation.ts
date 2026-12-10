@@ -20,14 +20,23 @@ const STAGE_EXPORT_TRANSPORT_SECONDS = 15;
 const TOOL_ERROR_CODES = new Set([
   "delivery_superseded", "missing_output", "invalid_output", "invalid_report",
   "invalid_report_metrics", "storage_unavailable", "credentials_required",
-  "invalid_evidence_path", "evidence_path_out_of_scope", "invalid_evidence_offset",
+  "invalid_evidence_path", "evidence_path_out_of_scope", "invalid_evidence_offset", "evidence_changed",
 ]);
 const BUSINESS_STEP_NAMES = new Set([
   "delivery.queue_wait", "delivery.prepare_evidence", "delivery.register_artifacts", "delivery.publish_artifacts",
   "delivery.retry_wait", "delivery.load_artifact_index", "delivery.check_reserved_report",
   "analysis.recheck", "analysis.plan_lock_wait", "analysis.stage_ready", "analysis.queue_wait",
   "analysis.prepare_evidence", "analysis.persist_result", "analysis.lookup_reusable", "analysis.retry_wait",
-  "analysis.publish_result", "checkpoint.claim", "checkpoint.retry_wait", "checkpoint.publish",
+  "analysis.publish_result", "checkpoint.claim", "checkpoint.retry_wait", "checkpoint.publish", "checkpoint.materialize",
+  "delivery.registration_index", "delivery.registration_validation", "delivery.registration_references",
+  "delivery.registration_report", "artifact_publish_query", "artifact_publish_replay", "artifact_publish_events",
+  "artifact_publish_handoffs", "analysis.recheck_plan_read", "analysis.recheck_artifact_index",
+  "analysis.recheck_reconcile", "analysis.recheck_ready_projection",
+  "version.snapshot_local_snapshot", "version.snapshot_source_download",
+  "version.snapshot_upload", "version.snapshot_verification", "version.snapshot_commit",
+  "delivery.wait_for_input_prompt", "delivery.wait_for_user",
+  "delivery.wait_for_resubmission", "delivery.wait_for_callback",
+  "delivery.wait_for_requeue",
 ]);
 
 function buildSha(config: LangfuseConfig): string | undefined {
@@ -39,14 +48,14 @@ function buildDirty(): boolean | undefined {
   return value === "true" ? true : value === "false" ? false : undefined;
 }
 
-function providerStatus(value: unknown): number | undefined {
+export function providerStatus(value: unknown): number | undefined {
   if (!isRecord(value)) return undefined;
   const status = value.status ?? value.statusCode ?? value.status_code;
   return typeof status === "number" && Number.isInteger(status) && status >= 400 && status <= 599
     ? status : undefined;
 }
 
-function providerRetryAfterMs(value: unknown): number | undefined {
+export function providerRetryAfterMs(value: unknown): number | undefined {
   if (!isRecord(value)) return undefined;
   const headers = value.headers;
   const header = headers instanceof Headers ? headers.get("retry-after")
@@ -312,6 +321,8 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
           background_cleanup_ms: runner.background_cleanup_ms,
           attempt_span_id: runner.attempt_span_id,
           model_call_count: runner.model_call_count, tool_call_count: runner.tool_call_count,
+          first_response_received: runner.first_response_received, model_deadline_ms: runner.model_deadline_ms,
+          provider_status: runner.provider_status, retry_after_ms: runner.retry_after_ms,
           runner_ready_ms: runner.ready_ms, runner_observation_done_ms: runner.observation_done_ms,
           runner_response_ms: runner.response_ms,
         };
@@ -370,8 +381,13 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
       const upstream = [...new Set(ready.output.upstream_run_ids)];
       if (!upstream.length) continue;
       readyMarkers++;
+      const boundVersions = isRecord(ready.output.upstream_report_versions)
+        ? ready.output.upstream_report_versions : undefined;
       const sources = upstream.flatMap(runId => {
+        const expected = typeof runId === "string" ? boundVersions?.[runId] : undefined;
         const source = published.filter(step => step.run_id === runId &&
+          (!boundVersions || Array.isArray(expected) && isRecord(step.output) &&
+            expected.includes(step.output.report_version_id)) &&
           typeof step.end_ms === "number" && step.end_ms <= readyMs)
           .sort((left, right) => Number(right.end_ms) - Number(left.end_ms))[0];
         return source ? [source] : [];
@@ -476,7 +492,30 @@ export class StageObservation {
       this.open.add(observation);
       try {
         const started = performance.now();
-        const response = stream(model, context, options);
+        let providerRequestIds: string[] = [];
+        let providerClientRequestId: string | undefined;
+        let responseHeadersMs: number | undefined;
+        const requestMetadata = () => ({
+          provider_request_id: providerRequestIds[0],
+          provider_request_ids: providerRequestIds.length > 1 ? providerRequestIds : undefined,
+          provider_client_request_id: providerClientRequestId,
+          response_headers_ms: responseHeadersMs,
+        });
+        const response = stream(model, context, {
+          ...options,
+          onResponse: (reply, responseModel) => {
+            const headers = new Headers(reply.headers);
+            const requestIds = ["x-request-id", "request-id", "x-gateway-request-id"]
+              .flatMap(name => (headers.get(name) ?? "").split(",").map(value => value.trim()))
+              .filter(value => /^[A-Za-z0-9_.:-]{1,128}$/.test(value));
+            if (requestIds.length) providerRequestIds = [...new Set(requestIds)].slice(0, 4);
+            const clientId = headers.get("x-client-request-id");
+            if (clientId && /^[A-Za-z0-9_.:-]{1,128}$/.test(clientId)) providerClientRequestId = clientId;
+            responseHeadersMs = Math.round(performance.now() - started);
+            observe(() => observation.update({ metadata: requestMetadata() }));
+            return options?.onResponse?.(reply, responseModel);
+          },
+        });
         const forwarded = createAssistantMessageEventStream();
         let firstResponseMs: number | undefined;
         let firstTextDeltaMs: number | undefined;
@@ -518,6 +557,7 @@ export class StageObservation {
             metadata: {
               stop_reason: message.stopReason, first_text_delta_ms: firstTextDeltaMs,
               first_response_ms: firstResponseMs,
+              ...requestMetadata(),
               timeout_source: timeoutSource,
               provider_status,
               retry_after_ms: provider_status === undefined ? undefined : providerRetryAfterMs(message),

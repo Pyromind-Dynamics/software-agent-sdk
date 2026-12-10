@@ -18,6 +18,28 @@ from pyromind_runtime.ports.storage import (
 )
 
 
+def checkpoint_submission_blocker(receipt: dict) -> str | None:
+    if receipt.get("phase") != "waiting_submission":
+        return None
+    reason = receipt.get("reason")
+    if reason == "The bound evaluation dataset is unavailable":
+        return "暂时无法读取绑定的评测数据。"
+    if reason == "Platform HTML validation failed":
+        error = str(receipt.get("error") or "")
+        if error.endswith("Playwright is unavailable in the Eval sandbox"):
+            return "Eval 沙箱缺少 Playwright，无法验收评测报告。"
+        if error.endswith("Chromium is unavailable in the Eval sandbox"):
+            return "Eval 沙箱缺少 Chromium，无法验收评测报告。"
+        if error.endswith(
+            "Chromium could not initialize its writable configuration directory"
+        ):
+            return "Eval 沙箱的 Chromium 无法初始化配置目录，暂时无法验收评测报告。"
+        if error.endswith("Chromium could not load the Eval sandbox fonts"):
+            return "Eval 沙箱的 Chromium 无法加载字体，暂时无法验收评测报告。"
+        return "评测报告未通过浏览器验收。"
+    return None
+
+
 def comparison_evidence(
     watch: dict, attempts: list[dict], steps: set[int]
 ) -> list[dict] | None:

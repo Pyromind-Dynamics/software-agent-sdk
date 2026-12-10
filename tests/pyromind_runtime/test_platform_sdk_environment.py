@@ -1150,6 +1150,40 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     schedule.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("status", "select"),
+    [("running", False), ("failed", False), ("stopped", False), ("succeeded", True)],
+)
+async def test_checkpoint_selection_waits_for_successful_training(
+    monkeypatch, sdk_session, status, select
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, _ = sdk_session
+    directory = "/workspace/checkpoints"
+    watch = {"directory": directory, "config": {"managed": True}}
+    ledger, storage = Mock(), Mock()
+    ledger.remember_watch_steps.return_value = {10}
+    adapter._checkpoint_training_task = AsyncMock(return_value=("studio", status))
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=directory, kind="full")
+    )
+    summarize = AsyncMock()
+    monkeypatch.setattr(adapter, "_summarize_checkpoint_watch", summarize)
+    monkeypatch.setattr(pi, "checkpoint_steps", Mock(return_value={10}))
+    refresh = Mock(return_value=[])
+    monkeypatch.setattr(pi, "refresh_watch", refresh)
+    monkeypatch.setattr(pi, "record_missing_checkpoints", Mock())
+
+    await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+
+    refresh.assert_called_once()
+    if select:
+        summarize.assert_awaited_once_with(session, ledger, watch, storage, {10})
+    else:
+        summarize.assert_not_awaited()
+
+
 async def test_eval_watch_registers_before_exchanging_platform_credentials(
     tmp_path, monkeypatch, sdk_session
 ):

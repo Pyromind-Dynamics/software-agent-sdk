@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import hashlib
 import importlib
 import importlib.util
@@ -61,6 +62,16 @@ def evaluation_module() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_studio_worker_uses_python_310_apis(monkeypatch, tmp_path):
+    monkeypatch.delattr(datetime, "UTC", raising=False)
+    monkeypatch.delattr(hashlib, "file_digest", raising=False)
+    module = runpy.run_path(str(MODULE_PATH))
+    path = tmp_path / "sample.jsonl"
+    payload = b'{"id":"case-1"}\n' * 100_000
+    path.write_bytes(payload)
+    assert module["_file_digest"](path) == hashlib.sha256(payload).hexdigest()
 
 
 @pytest.fixture

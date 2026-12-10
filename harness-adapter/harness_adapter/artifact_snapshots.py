@@ -31,12 +31,14 @@ from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
     storage_path,
 )
+from pyromind_runtime.ports.observability import stage_step
 
 
 @contextmanager
 def _snapshot_step(operation: str) -> Iterator[None]:
     try:
-        yield
+        with stage_step(f"version.snapshot_{operation}"):
+            yield
     except Exception as error:
         error.add_note(f"artifact_snapshot_step={operation}")
         raise
@@ -106,11 +108,11 @@ class PlatformArtifactSnapshots:
         # Content precedes the receipt. The persistent staging tree is immutable,
         # so retries (including after a process crash) never upload new content.
         files = [*sorted((root / "content").rglob("*")), root / "files.json", receipt]
-        for path in files:
-            if not path.is_file():
-                continue
-            relative = path.relative_to(root)
-            with _snapshot_step("upload"):
+        with _snapshot_step("upload"):
+            for path in files:
+                if not path.is_file():
+                    continue
+                relative = path.relative_to(root)
                 upload_local_file_to_pyromind(
                     local_path=path,
                     target_dir=to_storage_api_path(

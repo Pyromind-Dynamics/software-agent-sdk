@@ -5,6 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { deliverStage } from "../src/stage-delivery.js";
+import { analyzeStage, StageAnalysisStreamError } from "../src/stage-analysis.js";
 import { fixture, frame, text } from "./fixtures/no-spin.js";
 
 function toolBatch(response: ServerResponse, ...names: string[]) {
@@ -241,6 +242,8 @@ test("stage runners share one report and keep retries inside their phase", async
   const address = collector.address() as { port: number };
   const modelSecret = "CREDENTIAL_stage_report_test";
   const { config } = await fixture(t, (body, response) => {
+    response.setHeader("x-request-id", "stage-test-request, upstream-test-request");
+    response.setHeader("x-client-request-id", "stage-test-client");
     if (!body.tools?.length) return text(response, '{"summary":"Ready","findings":[]}');
     const priorTools = body.messages.filter((message: { role: string }) => message.role === "tool").length;
     const call = priorTools === 0
@@ -457,6 +460,11 @@ test("stage runners share one report and keep retries inside their phase", async
         assert.ok(attribute(generation, "langfuse.observation.completion_start_time"), phase.name);
         assert.ok(attribute(generation, "langfuse.observation.metadata.first_response_ms"));
         assert.ok(attribute(generation, "langfuse.observation.metadata.deadline_ms"));
+        assert.equal(attribute(generation, "langfuse.observation.metadata.provider_request_id")?.stringValue,
+          "stage-test-request");
+        assert.equal(attribute(generation, "langfuse.observation.metadata.provider_client_request_id")?.stringValue,
+          "stage-test-client");
+        assert.ok(attribute(generation, "langfuse.observation.metadata.response_headers_ms"));
         if (phase.name === "Analysis") {
           assert.ok(attribute(generation, "langfuse.observation.metadata.first_text_delta_ms"));
         }
@@ -515,4 +523,23 @@ test("stage runners share one report and keep retries inside their phase", async
   assert.match(exported, /bound stage evidence/);
   assert.ok(!exported.includes(modelSecret));
   assert.ok(!exported.includes("separate-test-authorization"));
+});
+
+test("stage analysis reports a retryable gateway response without an SDK retry", async t => {
+  const { config, requests } = await fixture(t, (_body, response) => {
+    response.writeHead(503, { "content-type": "application/json", "retry-after": "2" });
+    response.end(JSON.stringify({ error: { message: "Synthetic unavailable" } }));
+  });
+  await assert.rejects(
+    analyzeStage({ model: config.model, role: "dataset_analysis", evidence: {} }),
+    (error: unknown) => {
+      assert.ok(error instanceof StageAnalysisStreamError);
+      assert.deepEqual(error.failure, {
+        reason: "provider", first_response_received: false, deadline_ms: 45000,
+        provider_status: 503, retry_after_ms: 2000,
+      });
+      return true;
+    },
+  );
+  assert.equal(requests.length, 1);
 });

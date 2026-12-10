@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
@@ -177,9 +177,10 @@ from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
     ExternalTaskState,
     OperationActivity,
+    SubagentActivity,
     WorkflowState,
 )
-from pyromind_runtime.domain.task_correlation import TaskOrigin
+from pyromind_runtime.domain.task_correlation import PLATFORM_TASK_KINDS, TaskOrigin
 from pyromind_runtime.domain.user_input import PreparedUserInput, UserInputRequest
 from pyromind_runtime.infrastructure.mounted_lineage import MountedLineageWriter
 from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
@@ -196,6 +197,7 @@ from pyromind_runtime.ports.harness import (
     RestoreWorkflowSpec,
     SessionHandle,
     SessionSpec,
+    StageAnalysisModelError,
 )
 from pyromind_runtime.ports.observability import (
     StageReportWork,
@@ -479,6 +481,13 @@ class PiAdapter:
         self._checkpoint_eval_changed: (
             Callable[[str, RequestContext | None], None] | None
         ) = None
+        self._checkpoint_activity: (
+            Callable[
+                [str, SubagentActivity],
+                AbstractContextManager[Callable[[str | None], None]],
+            ]
+            | None
+        ) = None
         self._sdk_context_provider: (
             Callable[[str, RequestContext], Awaitable[dict[str, str]]] | None
         ) = None
@@ -634,12 +643,18 @@ class PiAdapter:
         changed: Callable[[str, RequestContext | None], None],
         *,
         criteria: Callable[..., Awaitable[JsonObject | None]] | None = None,
+        activity: Callable[
+            [str, SubagentActivity],
+            AbstractContextManager[Callable[[str | None], None]],
+        ]
+        | None = None,
     ) -> None:
         self._configure_checkpoint_watch = configure
         self._checkpoint_training_task = task
         self._checkpoint_training_graph = graph
         self._checkpoint_eval_changed = changed
         self._checkpoint_comparison_criteria = criteria
+        self._checkpoint_activity = activity
 
     def set_sdk_context_provider(
         self,
@@ -884,6 +899,7 @@ class PiAdapter:
         *,
         observation_key: str | None = None,
         checkpoint_scope: tuple[str, str] | None = None,
+        checkpoint_model_deadline_ms: int | None = None,
     ) -> JsonObject:
         session = self._session(session_id)
         if (session.context.user_id, session.context.profile_id) != (
@@ -901,6 +917,30 @@ class PiAdapter:
         plan_sequence = evidence.get("plan_sequence")
         stage_id = evidence.get("stage_id")
         attempt_id = uuid4().hex
+        checkpoint_task = {
+            "checkpoint_evaluation": "准备评测脚本",
+            "checkpoint_report_validation": "校验评测报告",
+            "checkpoint_summary": "比较 checkpoint 评测结果",
+        }.get(role)
+        step = evidence.get("step")
+        activity = (
+            self._checkpoint_activity(
+                session_id,
+                SubagentActivity(
+                    job_id=attempt_id,
+                    role=role,
+                    task_name=f"Checkpoint step {step}"
+                    if type(step) is int
+                    else checkpoint_task,
+                    phase="delivery"
+                    if role == "checkpoint_report_validation"
+                    else "analysis",
+                ),
+            )
+            if checkpoint_task and self._checkpoint_activity
+            else nullcontext(None)
+        )
+        on_tool: Callable[[str | None], None] | None = None
         work = (
             active_stage_report()
             if mode in {"stage_analysis", "stage_delivery"}
@@ -990,6 +1030,12 @@ class PiAdapter:
                 raise PermissionError(
                     "The Stage Report runner has finished business work"
                 )
+            if on_tool and method in {"submit_checkpoint", "validate_report"}:
+                on_tool(method)
+                try:
+                    return await tool(method, params)
+                finally:
+                    on_tool(None)
             return await tool(method, params)
 
         runner = PiRunnerProcess(
@@ -1000,36 +1046,79 @@ class PiAdapter:
             timeout = 200
         if role == "checkpoint_summary":
             # Allow the comparison model's deadline plus runner cleanup.
-            timeout = 200
+            timeout = (
+                checkpoint_model_deadline_ms / 1000 + 20
+                if checkpoint_model_deadline_ms is not None
+                else 200
+            )
         outcome = "error"
         timeout_source = None
         deadline = asyncio.timeout(timeout)
         try:
             async with deadline:
-                result = await runner.start(
-                    {
-                        "mode": mode,
-                        "role": role,
-                        "conversation_id": session_id,
-                        "stage_observation_grouped": group is not None,
-                        "runner_attempt_id": attempt_id,
-                        "observation_attempt_index": work.attempt_index if work else 1,
-                        "observation_retry_reason": work.retry_reason if work else None,
-                        "observation_job_id": work.job_id if work else None,
-                        "observation_run_id": work.run_id if work else None,
-                        "stage_deadline_ms": timeout * 1000,
-                        "report_evidence_key": evidence_key,
-                        "observation_project_id": project_id if group else None,
-                        "observation_stage_id": stage_id if group else None,
-                        "model": {
-                            **session.config["model"],
-                            "api_key": _api_key(session.model_configuration),
-                        },
-                        "evidence": trace_evidence,
-                    }
-                )
+                start_params = {
+                    "mode": mode,
+                    "role": role,
+                    "conversation_id": session_id,
+                    "stage_observation_grouped": group is not None,
+                    "runner_attempt_id": attempt_id,
+                    "observation_attempt_index": work.attempt_index if work else 1,
+                    "observation_retry_reason": work.retry_reason if work else None,
+                    "observation_job_id": work.job_id if work else None,
+                    "observation_run_id": work.run_id if work else None,
+                    "stage_deadline_ms": timeout * 1000,
+                    **(
+                        {"checkpoint_model_deadline_ms": (checkpoint_model_deadline_ms)}
+                        if checkpoint_model_deadline_ms is not None
+                        else {}
+                    ),
+                    "report_evidence_key": evidence_key,
+                    "observation_project_id": project_id if group else None,
+                    "observation_stage_id": stage_id if group else None,
+                    "model": {
+                        **session.config["model"],
+                        "api_key": _api_key(session.model_configuration),
+                    },
+                    "evidence": trace_evidence,
+                }
+                with activity as on_tool:
+                    result = await runner.start(start_params)
             if not isinstance(result, dict):
                 raise ValueError("Invalid stage analysis response")
+            if mode == "stage_analysis" and isinstance(
+                failure := result.get("stage_analysis_failure"), dict
+            ):
+                reason = failure.get("reason")
+                first_response = failure.get("first_response_received")
+                model_deadline = failure.get("deadline_ms")
+                if (
+                    reason
+                    not in (
+                        "model_deadline",
+                        "model_idle",
+                        "provider",
+                        "invalid_response",
+                        "unknown",
+                    )
+                    or not isinstance(first_response, bool)
+                    or type(model_deadline) is not int
+                    or not 0 < model_deadline <= timeout * 1000
+                ):
+                    raise ValueError("Invalid stage analysis failure")
+                provider_status = failure.get("provider_status")
+                retry_after = failure.get("retry_after_ms")
+                timeout_source = reason if reason != "invalid_response" else None
+                raise StageAnalysisModelError(
+                    reason,
+                    first_response_received=first_response,
+                    deadline_ms=model_deadline,
+                    provider_status=provider_status
+                    if type(provider_status) is int and 400 <= provider_status <= 599
+                    else None,
+                    retry_after_ms=retry_after
+                    if type(retry_after) is int and 0 <= retry_after <= 2**53 - 1
+                    else None,
+                )
             outcome = reported_outcome or (
                 "error" if result.get("accepted") is False else "completed"
             )
@@ -1042,6 +1131,15 @@ class PiAdapter:
         except asyncio.CancelledError:
             outcome = "cancelled"
             timeout_source = "cancelled"
+            raise
+        except StageAnalysisModelError as exc:
+            host_error = exc.reason
+            attempt_observation.update(
+                first_response_received=exc.first_response_received,
+                model_deadline_ms=exc.deadline_ms,
+                provider_status=exc.provider_status,
+                retry_after_ms=exc.retry_after_ms,
+            )
             raise
         except Exception as exc:
             host_error = (
@@ -1369,7 +1467,10 @@ class PiAdapter:
                         result.get(key) != row["receipt"].get(key)
                         for key in ("phase", "task_status", "reason", "run_id", "error")
                     ):
-                        self._checkpoint_eval_changed(session.session_id, None)
+                        self._checkpoint_eval_changed(
+                            session.session_id,
+                            session.context if row["kind"] == "test" else None,
+                        )
                 except Exception as error:
                     logger.warning(
                         "Checkpoint reconciliation pending attempt=%s reason=%s",
@@ -1453,6 +1554,7 @@ class PiAdapter:
             await asyncio.to_thread(
                 record_missing_checkpoints, ledger, watch, observed_steps - steps
             )
+        if status == "succeeded":
             await self._summarize_checkpoint_watch(
                 session, ledger, watch, storage, observed_steps
             )
@@ -1466,6 +1568,7 @@ class PiAdapter:
         storage: EvaluationStorage,
         steps: set[int],
     ) -> None:
+        observed_at_ns = time.time_ns()
         claim_started = StageTimestamp.now()
         previous = await asyncio.to_thread(ledger.summary, watch)
         rows = await asyncio.to_thread(
@@ -1521,6 +1624,7 @@ class PiAdapter:
         has_current_comparison = (
             previous is not None
             and not previous.get("error")
+            and previous.get("reports") == reports
             and previous.get("attempt_ids") == attempt_ids
             and previous.get("selection_criteria_sha256") == criteria_hash
             and (
@@ -1529,13 +1633,6 @@ class PiAdapter:
             )
         )
         reference = criteria.get("baseline") if criteria else None
-        if (
-            previous is not None
-            and has_current_comparison
-            and (not isinstance(reference, dict) or previous.get("baseline"))
-        ):
-            record_reuse()
-            return
         completed = [row for row in reports if row["status"] == "completed"]
         versions = {row["script_sha256"] for row in completed}
         error = None
@@ -1553,7 +1650,18 @@ class PiAdapter:
             ):
                 record_reuse()
                 return
-            failure = {"error": error, "reports": reports, "attempt_ids": attempt_ids}
+            claim = await asyncio.to_thread(
+                ledger.claim_summary, watch, lookup_key, observed_at_ns
+            )
+            if claim is None:
+                record_reuse()
+                return
+            failure = {
+                "error": error,
+                "reports": reports,
+                "attempt_ids": attempt_ids,
+                "summary_input_key": lookup_key,
+            }
             if criteria_hash is not None:
                 failure["selection_criteria_sha256"] = criteria_hash
             with self.stage_report_work(
@@ -1574,20 +1682,25 @@ class PiAdapter:
                     StageTimestamp.now(),
                     {
                         "outcome": "ineligible",
-                        "claim_mode": "existing_summary_lookup",
+                        "claim_mode": "sqlite_generation",
                         "lookup_key": lookup_key,
                         "reuse_count": 0,
                     },
                 )
                 with stage_step("checkpoint.publish") as published:
-                    await asyncio.to_thread(ledger.record_summary, watch, failure)
-                    published["outcome"] = "failure_recorded"
+                    committed = await asyncio.to_thread(
+                        ledger.finish_summary, watch, claim, failure
+                    )
+                    published["outcome"] = (
+                        "failure_recorded" if committed else "superseded"
+                    )
                 if work:
                     work.outcome, work.error_code = (
-                        "error",
-                        "ineligible_checkpoint_reports",
+                        ("error", "ineligible_checkpoint_reports")
+                        if committed
+                        else ("superseded", None)
                     )
-            if self._checkpoint_eval_changed:
+            if committed and self._checkpoint_eval_changed:
                 self._checkpoint_eval_changed(session.session_id, None)
             return
 
@@ -1614,7 +1727,27 @@ class PiAdapter:
                 )
                 if baseline is not None:
                     evidence["baseline"] = baseline
-        if has_current_comparison and baseline is None:
+        observation_key = digest(
+            json.dumps(evidence, sort_keys=True, ensure_ascii=False)
+        )
+        lookup_key = observation_key
+        if (
+            previous
+            and has_current_comparison
+            and (
+                previous.get("summary_input_key") == observation_key
+                or (
+                    "summary_input_key" not in previous
+                    and previous.get("baseline") == baseline
+                )
+            )
+        ):
+            record_reuse()
+            return
+        claim = await asyncio.to_thread(
+            ledger.claim_summary, watch, observation_key, observed_at_ns
+        )
+        if claim is None:
             record_reuse()
             return
         if (
@@ -1624,9 +1757,6 @@ class PiAdapter:
             and previous.get("selected_step") not in fallback_ranking["eligible_steps"]
         ):
             evidence["supersedes_selection"] = previous.get("selected_step")
-        observation_key = digest(
-            json.dumps(evidence, sort_keys=True, ensure_ascii=False)
-        )
         job_id = digest(
             json.dumps([watch["route"], watch["training_run"], observation_key])
         )
@@ -1648,87 +1778,155 @@ class PiAdapter:
                 StageTimestamp.now(),
                 {
                     "outcome": "scheduled",
-                    "claim_mode": "existing_summary_lookup",
+                    "claim_mode": "sqlite_generation",
                     "lookup_key": lookup_key,
                     "reuse_count": 0,
                 },
             )
-            retry_started = None
             retry_reason = None
-            for attempt in range(1, 3):
+            failure_code = "checkpoint_summary_budget_exhausted"
+            receipt: dict | None = None
+            while True:
+                remaining = claim.budget_until - time.time()
+                model_deadline_ms = min(180_000, int((remaining - 20) * 1000))
+                if model_deadline_ms <= 0:
+                    break
+                attempt = await asyncio.to_thread(
+                    ledger.reserve_summary_attempt, watch, claim, model_deadline_ms
+                )
+                if attempt is None:
+                    break
                 if work:
                     work.attempt_index = attempt
                     work.retry_reason = retry_reason
-                if retry_started is not None:
-                    record_stage_step(
-                        "checkpoint.retry_wait",
-                        retry_started,
-                        StageTimestamp.now(),
-                        {"outcome": "retry_started"},
+                try:
+                    result = await self._stage_runner(
+                        session.session_id,
+                        "checkpoint_summary",
+                        evidence,
+                        session.context,
+                        deny,
+                        "stage_analysis",
+                        observation_key=observation_key,
+                        checkpoint_scope=(watch["project"], watch["config"]["node_id"]),
+                        checkpoint_model_deadline_ms=model_deadline_ms,
                     )
-                result = await self._stage_runner(
-                    session.session_id,
-                    "checkpoint_summary",
-                    evidence,
-                    session.context,
-                    deny,
-                    "stage_analysis",
-                    observation_key=observation_key,
-                    checkpoint_scope=(watch["project"], watch["config"]["node_id"]),
-                )
+                except StageAnalysisModelError as exc:
+                    failure_code = exc.reason
+                    if exc.reason == "invalid_response" and attempt < 2:
+                        retry_reason = exc.reason
+                        evidence["ranking_error"] = (
+                            "Return the complete JSON summary with valid findings, "
+                            "one eligible selected step and any required ranking order."
+                        )
+                        if work:
+                            work.retry_reason = retry_reason
+                        with stage_step("checkpoint.retry_wait") as waited:
+                            waited["outcome"] = "correction_requested"
+                        continue
+                    delay = max(30.0, (exc.retry_after_ms or 0) / 1000)
+                    if (
+                        attempt >= 2
+                        or not exc.retryable
+                        or time.time() + delay + 20 >= claim.budget_until
+                    ):
+                        break
+                    if not await asyncio.to_thread(
+                        ledger.defer_summary_retry,
+                        watch,
+                        claim,
+                        time.time() + delay,
+                    ):
+                        break
+                    retry_reason = exc.reason
+                    if work:
+                        work.retry_reason = retry_reason
+                    with stage_step("checkpoint.retry_wait"):
+                        await asyncio.sleep(delay)
+                    continue
+                except (PiRunnerError, TimeoutError, ValueError):
+                    failure_code = "checkpoint_summary_model_error"
+                    break
+
                 validation_started = StageTimestamp.now()
-                requested_order = result.get("ranking_order") if criteria else []
-                if not isinstance(requested_order, list) or any(
-                    not isinstance(path, str) or not path for path in requested_order
+                requested = result.get("ranking_order") if criteria else []
+                if not isinstance(requested, list) or any(
+                    not isinstance(path, str) or not path for path in requested
                 ):
+                    retry_reason = "invalid_ranking_order"
                     evidence["ranking_error"] = (
                         "Return the ordered list of approved metric paths."
                     )
-                    retry_started, retry_reason = (
-                        StageTimestamp.now(),
-                        "invalid_ranking_order",
+                else:
+                    order = cast(list[str], requested)
+                    ranking = rank_checkpoint_reports(
+                        reports, approved_order=order or None
                     )
-                    continue
-                order = cast(list[str], requested_order)
-                ranking = rank_checkpoint_reports(reports, approved_order=order or None)
-                if order and ranking is None:
-                    evidence["ranking_error"] = (
-                        "Each approved metric needs a numeric path in every report."
-                    )
-                    retry_started, retry_reason = (
-                        StageTimestamp.now(),
-                        "missing_rank_metric",
-                    )
-                    continue
-                if (
-                    ranking is None
-                    or result.get("selected_step") in ranking["eligible_steps"]
-                ):
+                    if order and ranking is None:
+                        retry_reason = "missing_rank_metric"
+                        evidence["ranking_error"] = (
+                            "Each approved metric needs a numeric path in every report."
+                        )
+                    elif (
+                        ranking is not None
+                        and result.get("selected_step") not in ranking["eligible_steps"]
+                    ):
+                        retry_reason = "ineligible_checkpoint"
+                        evidence["rejected_selection"] = result.get("selected_step")
+                        evidence["verified_ranking"] = ranking
+                    else:
+                        try:
+                            with stage_step(
+                                "checkpoint.materialize", start=validation_started
+                            ):
+                                receipt = await asyncio.to_thread(
+                                    deliver_checkpoint_comparison,
+                                    storage,
+                                    watch,
+                                    reports,
+                                    result,
+                                    approved_order=order or None,
+                                    selection_criteria=criteria_spec,
+                                    baseline=baseline,
+                                )
+                        except (ValueError, TypeError):
+                            retry_reason = "invalid_checkpoint_summary"
+                        else:
+                            break
+                failure_code = retry_reason
+                if attempt >= 2:
                     break
-                evidence["rejected_selection"] = result.get("selected_step")
-                evidence["verified_ranking"] = ranking
-                retry_started, retry_reason = (
-                    StageTimestamp.now(),
-                    "ineligible_checkpoint",
+                if work:
+                    work.retry_reason = retry_reason
+                with stage_step("checkpoint.retry_wait") as waited:
+                    waited["outcome"] = "correction_requested"
+            failed = receipt is None
+            if receipt is None:
+                receipt = {
+                    "error": failure_code,
+                    "reports": reports,
+                    "attempt_ids": attempt_ids,
+                }
+                if criteria_hash is not None:
+                    receipt["selection_criteria_sha256"] = criteria_hash
+            receipt["summary_input_key"] = observation_key
+            with stage_step("checkpoint.publish") as published:
+                committed = await asyncio.to_thread(
+                    ledger.finish_summary, watch, claim, receipt
                 )
-            else:
-                raise ValueError(
-                    "Eval child did not return a valid approved checkpoint ranking"
+                published["outcome"] = (
+                    ("failure_recorded" if failed else "completed")
+                    if committed
+                    else "superseded"
                 )
-            with stage_step("checkpoint.publish", start=validation_started):
-                receipt = await asyncio.to_thread(
-                    deliver_checkpoint_comparison,
-                    storage,
-                    watch,
-                    reports,
-                    result,
-                    approved_order=order or None,
-                    selection_criteria=criteria_spec,
-                    baseline=baseline,
+            if work and (failed or not committed):
+                work.outcome, work.error_code = (
+                    ("error", failure_code) if committed else ("superseded", None)
                 )
-                await asyncio.to_thread(ledger.record_summary, watch, receipt)
-        if self._checkpoint_eval_changed:
-            self._checkpoint_eval_changed(session.session_id, session.context)
+        if committed and self._checkpoint_eval_changed:
+            self._checkpoint_eval_changed(
+                session.session_id, None if failed else session.context
+            )
 
     def _checkpoint_evaluation_work(
         self,
@@ -1747,7 +1945,12 @@ class PiAdapter:
         )
 
     async def _checkpoint_report_validation(
-        self, session: _PiSession, worker: str, candidate: EvaluationHtml
+        self,
+        session: _PiSession,
+        worker: str,
+        candidate: EvaluationHtml,
+        *,
+        step: int | None,
     ) -> JsonObject:
         async def browser_tool(method: str, params: JsonObject) -> JsonObject:
             if method != "validate_report" or params:
@@ -1766,7 +1969,7 @@ class PiAdapter:
         return await self._stage_runner(
             session.session_id,
             "checkpoint_report_validation",
-            {"worker_session_id": worker},
+            {"worker_session_id": worker, "step": step},
             session.context,
             browser_tool,
             "checkpoint_report_validation",
@@ -2007,7 +2210,9 @@ class PiAdapter:
 
             def validate_html(candidate: EvaluationHtml) -> dict:
                 future = asyncio.run_coroutine_threadsafe(
-                    self._checkpoint_report_validation(session, worker, candidate),
+                    self._checkpoint_report_validation(
+                        session, worker, candidate, step=request.step
+                    ),
                     event_loop,
                 )
                 try:
@@ -2058,7 +2263,7 @@ class PiAdapter:
                     ledger.record(attempt_id, result)
                 if (
                     self._checkpoint_eval_changed
-                    and request.kind == "baseline"
+                    and request.kind in {"baseline", "test"}
                     and result.get("phase") in {"report_ready", "failed"}
                 ):
                     self._checkpoint_eval_changed(session.session_id, session.context)
@@ -3552,6 +3757,18 @@ class PiAdapter:
                 await self._sandbox.push_debug_budget(
                     self._control_tool_context(session), session.files
                 )
+        details = notification.model_dump(mode="json")
+        if (
+            notification.trigger_turn
+            and session.config.get("profile_id") == "echomind"
+            and "enqueue_task" in (session.config.get("command_allowlist") or ())
+            and notification.kind in PLATFORM_TASK_KINDS
+            and (
+                notification.correlation is None
+                or notification.correlation.type == "main"
+            )
+        ):
+            details["public_project_reply"] = True
         result = await session.runner.request(
             "recipient.notify"
             if notification.correlation is not None
@@ -3562,7 +3779,7 @@ class PiAdapter:
             {
                 "run_id": f"callback:{task_id}:{status}",
                 "content": notification.hidden_text,
-                "details": notification.model_dump(mode="json"),
+                "details": details,
                 "trigger_turn": notification.trigger_turn,
                 "resume_interrupted": notification.resume_interrupted,
             },
@@ -4153,6 +4370,14 @@ class PiAdapter:
                 else:
                     async with session.eval_lock, self._eval_slots:
                         result = await self._checkpoint_eval(session, arguments)
+                    if (
+                        self._checkpoint_eval_changed
+                        and arguments.get("kind") == "test"
+                        and result.get("phase") == "submitted"
+                    ):
+                        self._checkpoint_eval_changed(
+                            session.session_id, session.context
+                        )
                     self._schedule_evaluations(session)
                 return {
                     "content": [{"type": "text", "text": json.dumps(result)}],

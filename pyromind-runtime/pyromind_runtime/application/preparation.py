@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pyromind_runtime.application.model_evaluation_plan import with_checkpoint_selection
 from pyromind_runtime.domain.experiment_execution import (
     DelegatedTask,
     DelegateExperimentTask,
@@ -225,6 +226,8 @@ class Preparations:
         )
         plan = plan.model_copy(update={"tasks": tasks})
         plan = group_eval_tasks(plan)
+        if not policy.allowed_roles and training_method != "rubric_rl":
+            plan = with_checkpoint_selection(plan)
         task = next(
             (task for task in plan.tasks if task.id == request.entry_task_id),
             None,

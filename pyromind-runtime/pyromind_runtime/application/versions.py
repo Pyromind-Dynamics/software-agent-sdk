@@ -6,7 +6,10 @@ import difflib
 import logging
 import re
 import traceback
+from hashlib import sha256
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from typing import Any
 from uuid import uuid4
 
@@ -32,6 +35,7 @@ from pyromind_runtime.domain.versions import (
     check_persistable,
     fingerprint,
 )
+from pyromind_runtime.ports.observability import stage_step
 from pyromind_runtime.ports.versions import ArtifactSnapshotPort, VersionStore
 
 
@@ -107,6 +111,35 @@ class Versions:
         self.store = store
         self.snapshots = snapshots
         self.archive_runs = archive_runs
+        self._fresh_reports: dict[tuple[str, ...], tuple[float, str]] = {}
+        self._fresh_reports_lock = Lock()
+
+    @staticmethod
+    def _report_cache_key(
+        version: ArtifactVersion, digest: str, context: RequestContext
+    ) -> tuple[str, ...]:
+        authority = fingerprint(
+            [
+                context.user_id,
+                context.profile_id,
+                context.x_cluster,
+                context.cookie,
+                context.authorization,
+            ]
+        )
+        return version.project_id, version.id, digest, authority
+
+    def read_stage_report(
+        self, version: ArtifactVersion, context: RequestContext
+    ) -> tuple[str, bool]:
+        result = snapshot_result(version)
+        if result.digest:
+            key = self._report_cache_key(version, result.digest, context)
+            with self._fresh_reports_lock:
+                recent = self._fresh_reports.pop(key, None)
+            if recent is not None and monotonic() - recent[0] <= 60:
+                return recent[1], True
+        return self.snapshots.read_text(result, context), False
 
     def archive_run(
         self,
@@ -203,7 +236,28 @@ class Versions:
                 version.manifest.source, version.manifest.target, context
             )
             stage = "version_commit"
-            return self.store.complete_version(version.project_id, version.id, result)
+            with stage_step("version.snapshot_commit"):
+                completed = self.store.complete_version(
+                    version.project_id, version.id, result
+                )
+            source = version.manifest.source
+            if (
+                completed.kind == "report"
+                and version.registration_key.startswith("plan-delivery:")
+                and source.text is not None
+                and source.filename == "report.json"
+                and (payload := source.text.encode())
+                and len(payload) <= 48 * 1024
+                and (digest := result.digest) is not None
+                and digest
+                == fingerprint({source.filename: sha256(payload).hexdigest()})
+            ):
+                key = self._report_cache_key(completed, digest, context)
+                with self._fresh_reports_lock:
+                    if len(self._fresh_reports) >= 32:
+                        del self._fresh_reports[next(iter(self._fresh_reports))]
+                    self._fresh_reports[key] = (monotonic(), source.text)
+            return completed
         except Exception as exc:
             exc.add_note(f"version_snapshot_stage={stage}")
             operations = {

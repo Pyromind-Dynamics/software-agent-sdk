@@ -300,6 +300,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.checkpoint_training_graph,
         runtime.checkpoint_evaluation_changed,
         criteria=runtime.checkpoint_comparison_criteria,
+        activity=runtime.checkpoint_subagent_activity,
     )
     pi_adapter.set_sdk_context_provider(runtime.platform_sdk_context)
     pi_adapter.set_echo_chat_handler(

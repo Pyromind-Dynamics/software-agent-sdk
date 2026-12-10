@@ -1,4 +1,12 @@
+from dataclasses import dataclass
 from typing import Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointSummaryClaim:
+    input_key: str
+    generation: str
+    budget_until: float
 
 
 class CheckpointEvaluationStore(Protocol):
@@ -47,3 +55,19 @@ class CheckpointEvaluationStore(Protocol):
     def remember_watch_steps(self, watch: dict, steps: set[int]) -> set[int]: ...
     def summary(self, watch: dict) -> dict | None: ...
     def record_summary(self, watch: dict, result: dict) -> None: ...
+
+    def claim_summary(
+        self, watch: dict, input_key: str, observed_at_ns: int
+    ) -> CheckpointSummaryClaim | None: ...
+
+    def reserve_summary_attempt(
+        self, watch: dict, claim: CheckpointSummaryClaim, model_deadline_ms: int
+    ) -> int | None: ...
+
+    def defer_summary_retry(
+        self, watch: dict, claim: CheckpointSummaryClaim, not_before: float
+    ) -> bool: ...
+
+    def finish_summary(
+        self, watch: dict, claim: CheckpointSummaryClaim, result: dict
+    ) -> bool: ...

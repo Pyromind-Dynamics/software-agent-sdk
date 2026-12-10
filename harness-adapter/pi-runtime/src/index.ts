@@ -1,7 +1,7 @@
 import { PiAgentRuntime } from "./agent-runtime.js";
 import { evaluateCheckpoint } from "./checkpoint-evaluation.js";
 import { deliverPresentation, deliverStage } from "./stage-delivery.js";
-import { analyzeStage } from "./stage-analysis.js";
+import { analyzeStage, StageAnalysisStreamError } from "./stage-analysis.js";
 import { JsonlRpcPeer } from "./rpc-peer.js";
 import { exportStageReport, startStageObservation, type StageObservation, type StageOutcome } from "./observability/stage-observation.js";
 import type { JsonObject } from "./protocol.js";
@@ -57,6 +57,11 @@ peer.listen(async (method, params) => {
       }
       return result;
     } catch (error) {
+      if (error instanceof StageAnalysisStreamError) {
+        errorCode = String(error.failure.reason);
+        result = { stage_analysis_failure: error.failure };
+        return result;
+      }
       errorCode = params.mode === "stage_analysis" ? "analysis_error" : "runner_error";
       result = { error: error instanceof Error ? error.message : "Stage runner failed" };
       if (params.role === "checkpoint_summary") {

@@ -88,6 +88,7 @@ extend-select = ["B006", "B008", "B039", "RUF012"]
 ".agents/skills/data-processing/scripts/edp/*.py" = ["UP017"]
 
 [tool.ruff.per-file-target-version]
+".agents/skills/inference-evaluation/scripts/evaluate_inference.py" = "py310"
 "pyromind-embodied-runtime/**/*.py" = "py310"
 
 

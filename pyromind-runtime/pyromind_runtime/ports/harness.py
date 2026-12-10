@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Protocol, runtime_checkable
+from typing import Literal, Protocol, runtime_checkable
 
 from pydantic import Field
 
@@ -312,6 +312,32 @@ class SubmissionReceiptReader(Protocol):
         operation_id: str,
         context: RequestContext,
     ) -> JsonObject | None: ...
+
+
+class StageAnalysisModelError(RuntimeError):
+    def __init__(
+        self,
+        reason: Literal[
+            "model_deadline", "model_idle", "provider", "invalid_response", "unknown"
+        ],
+        *,
+        first_response_received: bool,
+        deadline_ms: int,
+        provider_status: int | None = None,
+        retry_after_ms: int | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.first_response_received = first_response_received
+        self.deadline_ms = deadline_ms
+        self.provider_status = provider_status
+        self.retry_after_ms = retry_after_ms
+
+    @property
+    def retryable(self) -> bool:
+        return self.provider_status in {408, 429, 500, 502, 503, 504} or (
+            self.reason == "model_idle" and not self.first_response_received
+        )
 
 
 @runtime_checkable

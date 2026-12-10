@@ -241,7 +241,7 @@ export class PiAgentRuntime {
         details: isObject(message.details) ? message.details : {},
       } });
       else if (isObject(message.details) && message.details.resume_interrupted === true && !notificationSettled(session.sessionManager.getBranch(), runId)) {
-        this.pendingNotifications.push({ runId, message: recoveryMessage(runId, message.details.task_id) });
+        this.pendingNotifications.push({ runId, message: recoveryMessage(runId, message.details) });
       }
     }
     try { await subagents?.attach(session); }
@@ -573,7 +573,7 @@ export class PiAgentRuntime {
       const settled = notificationSettled(session.sessionManager.getBranch(), runId);
       if (settled) return { accepted: true, duplicate: true, completed: true, settled_status: settled };
       if (this.executionSuspended || session.isStreaming || this.normalizer || this.pendingNotifications.some(item => item.runId === runId)) return {accepted: true, duplicate: true, queued: true};
-      this.startNotification(runId, recoveryMessage(runId, isObject(params.details) ? params.details.task_id : undefined));
+      this.startNotification(runId, recoveryMessage(runId, isObject(params.details) ? params.details : {}));
       return {accepted: true, resumed: true};
     }
     const details = { ...(isObject(params.details) ? params.details : {}), notification_run_id: runId };
@@ -632,7 +632,7 @@ export class PiAgentRuntime {
   ): void {
     const executionRunId = `${runId}:${randomUUID()}`;
     this.normalizer = new PiEventNormalizer(this.sessionId!, executionRunId, this.pendingCommandIds, this.storageUrls,
-      typeof message.details.task_id === "string" ? message.details.task_id : undefined);
+      typeof message.details.task_id === "string" ? message.details.task_id : undefined, message.details.public_project_reply === true);
     this.activeRunId = executionRunId;
     this.latestUserCommandId = undefined;
     this.externalTaskWaitBypassed = false;
@@ -798,6 +798,6 @@ export function notificationSettled(entries: SessionEntry[], runId: string): str
   return status === "completed" || status === "failed" ? status : undefined;
 }
 
-function recoveryMessage(runId: string, taskId: JsonValue | undefined) {
-  return {customType: "pyromind.recovery", content: "Continue handling the interrupted notification already in this conversation. Read current task facts first; reuse existing executions and do not repeat platform submission.", display: false, details: {notification_run_id: runId, ...(typeof taskId === "string" ? {task_id: taskId} : {})}};
+function recoveryMessage(runId: string, details: JsonObject) {
+  return {customType: "pyromind.recovery", content: "Continue handling the interrupted notification already in this conversation. Read current task facts first; reuse existing executions and do not repeat platform submission.", display: false, details: {notification_run_id: runId, ...(typeof details.task_id === "string" ? {task_id: details.task_id} : {}), ...(details.public_project_reply === true ? {public_project_reply: true} : {})}};
 }

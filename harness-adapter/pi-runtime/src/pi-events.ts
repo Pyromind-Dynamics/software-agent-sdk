@@ -17,7 +17,7 @@ export class PiEventNormalizer {
   private messageRole: "user" | "assistant" | undefined;
   private readonly toolArguments = new Map<string, { args: JsonValue; turnId?: string }>();
 
-  constructor(private readonly sessionId: string, readonly runId: string, private readonly pendingCommandIds: string[] = [], private readonly storageUrls = new Map<string, string>(), readonly taskId?: string) {}
+  constructor(private readonly sessionId: string, readonly runId: string, private readonly pendingCommandIds: string[] = [], private readonly storageUrls = new Map<string, string>(), readonly taskId?: string, private readonly projectCallback = false) {}
 
   private publicHeader: string | null = "";
   private pendingTag = "";
@@ -26,6 +26,7 @@ export class PiEventNormalizer {
 
   translate(event: AgentSessionEvent, publicUpdates = false, preparation = false, projectDialogue = false): RunnerEvent[] {
     const directReply = preparation && !!this.turnId && !this.taskId;
+    const projectReply = projectDialogue || this.projectCallback;
     switch (event.type) {
       case "agent_start": return [this.make("agent.started", {})];
       case "agent_end": return [];
@@ -58,11 +59,11 @@ export class PiEventNormalizer {
         }
         if (update.type !== "text_delta" || !this.messageId || this.messageRole !== "assistant") return [];
         const text = update.delta;
-        const visible = publicUpdates || directReply || projectDialogue ? this.publicReplyDelta(text) : "";
+        const visible = publicUpdates || directReply || projectReply ? this.publicReplyDelta(text) : "";
         const payload: JsonObject = { message_id: this.messageId, text };
         if (visible) {
           if (directReply) payload.preparation_reply_delta = visible;
-          else if (projectDialogue) {
+          else if (projectReply) {
             payload.project_reply_delta = visible;
             this.streamedProjectReply = true;
           } else payload.public_delta = visible;
@@ -72,7 +73,7 @@ export class PiEventNormalizer {
       case "message_end": {
         // A preparation callback can finish the user's request without a new user turn.
         const callbackReply = preparation && !!this.taskId && /^(?:preparation-evidence|preparation-review):/.test(this.taskId);
-        return this.endMessage(event.message, directReply, projectDialogue, callbackReply);
+        return this.endMessage(event.message, directReply, projectReply, callbackReply);
       }
       case "tool_execution_start":
         this.toolArguments.set(event.toolCallId, { args: sanitizeJson(event.args), turnId: this.turnId });
@@ -162,7 +163,7 @@ export class PiEventNormalizer {
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
       // Code spans can be identified safely once the complete reply is available.
       const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
-      if ((!callbackReply || marked) && !REASONING_TAG.test(prose)) reply = body.trim();
+      if ((marked || (!callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,

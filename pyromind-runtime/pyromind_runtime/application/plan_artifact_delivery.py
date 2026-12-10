@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 
 from pydantic import JsonValue
@@ -42,6 +43,7 @@ from pyromind_runtime.domain.versions import (
     check_persistable,
     fingerprint,
 )
+from pyromind_runtime.ports.observability import stage_step
 from pyromind_runtime.ports.storage import (
     BoundedStorageReader,
     EvaluationStorage,
@@ -80,9 +82,11 @@ def delivery_key(run: ExperimentExecutionView, name: str) -> str:
 
 
 def delivery_version_key(run: ExperimentExecutionView, name: str) -> str:
-    if run.delivery_command_id is None:
-        return delivery_key(run, name)
-    return delivery_key(run, fingerprint([run.delivery_command_id, name]))
+    if run.delivery_command_id is not None:
+        return delivery_key(run, fingerprint([run.delivery_command_id, name]))
+    if (run.stage_snapshot or {}).get("kind") == "dataset" and run.report_evidence_key:
+        return delivery_key(run, fingerprint([run.report_evidence_key, name]))
+    return delivery_key(run, name)
 
 
 def delivery_report(
@@ -92,6 +96,7 @@ def delivery_report(
     producers: Mapping[str, str | None],
     *,
     declared_report: bool = False,
+    published_only: bool = False,
 ) -> ArtifactVersion | None:
     selected = row.get("report_version_id")
     eligible = [
@@ -102,9 +107,26 @@ def delivery_report(
         and artifact_belongs_to_execution(item, run, producers)
     ]
     by_key = {item.registration_key: item for item in eligible}
+    pinned = next(
+        (item for item in eligible if item.id in run.registered_report_ids), None
+    )
+    if published_only:
+        return pinned
     registered = by_key.get(delivery_version_key(run, "report"))
     legacy = by_key.get(delivery_key(run, "report"))
-    if registered is None and legacy is not None:
+    evidence_scoped = (
+        run.delivery_command_id is None
+        and (run.stage_snapshot or {}).get("kind") == "dataset"
+        and run.report_evidence_key is not None
+    )
+    if (
+        registered is None
+        and evidence_scoped
+        and pinned is not None
+        and legacy == pinned
+    ):
+        registered = pinned
+    if registered is None and not evidence_scoped and legacy is not None:
         if not run.delivery_requests or any(
             item.get("artifact_id") == legacy.id for item in run.artifacts
         ):
@@ -155,12 +177,16 @@ def register_plan_delivery(
     platform_output_dirs: tuple[str, ...] = (),
     failed_output_dirs: tuple[str, ...] = (),
 ) -> ArtifactVersion:
-    project = versions.project(scope, context)
-    assert project is not None
-    artifacts = tuple(versions.store.list_versions(project.id))
-    producers = {
-        item.id: item.source.task_id for item in versions.store.list_runs(project.id)
-    }
+    with stage_step(
+        "delivery.registration_index", parent="delivery.register_artifacts"
+    ):
+        project = versions.project(scope, context)
+        assert project is not None
+        artifacts = tuple(versions.store.list_versions(project.id))
+        producers = {
+            item.id: item.source.task_id
+            for item in versions.store.list_runs(project.id)
+        }
     report_output = task.report_output
     if report := delivery_report(
         run, row, artifacts, producers, declared_report=report_output is not None
@@ -208,55 +234,70 @@ def register_plan_delivery(
     kinds: dict[str, ArtifactKind] = {
         output.name: output.kind for output in task.outputs if output.kind is not None
     }
-    document = validate_plan_report(
-        storage,
-        task,
-        run,
-        paths,
-        referenced_outputs=frozenset(replacements),
-        platform_output_dirs=platform_output_dirs,
-        failed_output_dirs=failed_output_dirs,
-        require_schema_version=report_output is not None,
-        freeze_attribution=True,
-    )
+    with stage_step(
+        "delivery.registration_validation", parent="delivery.register_artifacts"
+    ):
+        document = validate_plan_report(
+            storage,
+            task,
+            run,
+            paths,
+            referenced_outputs=frozenset(replacements),
+            platform_output_dirs=platform_output_dirs,
+            failed_output_dirs=failed_output_dirs,
+            require_schema_version=report_output is not None,
+            freeze_attribution=True,
+        )
 
     binding: JsonObject = {"plan_execution": [run.plan_sequence, run.run_id]}
+    if (
+        run.delivery_command_id is None
+        and (run.stage_snapshot or {}).get("kind") == "dataset"
+        and run.report_evidence_key
+    ):
+        binding["report_evidence_key"] = run.report_evidence_key
     parents = []
-    for name, path in paths.items():
-        prior = replacements.get(name) or next(
-            (
-                item
-                for item in owned.values()
-                if item.manifest.source.storage_ref in (path, f"/workspace{path}")
-            ),
-            None,
-        )
-        if prior is None:
-            prior = versions.save(
-                project,
-                delivery_version_key(run, f"output:{name}"),
-                SaveVersion(
-                    kind=kinds.get(name) or _output_kind(stage, name),
-                    logical_key=f"{task.id}/{name}",
-                    source=SnapshotSource(storage_ref=path, reference_only=True),
-                    summary=binding,
-                    output_role=name,
+    with stage_step(
+        "delivery.registration_references", parent="delivery.register_artifacts"
+    ):
+        for name, path in paths.items():
+            prior = replacements.get(name) or next(
+                (
+                    item
+                    for item in owned.values()
+                    if item.manifest.source.storage_ref in (path, f"/workspace{path}")
                 ),
-                context,
+                None,
             )
-        parents.append(VersionParent(version_id=prior.id, relation=name))
-    return versions.save(
-        project,
-        delivery_version_key(run, "report"),
-        SaveVersion(
-            kind="report",
-            logical_key=f"{task.id}/delivery-report",
-            source=SnapshotSource(text=canonical(document), filename="report.json"),
-            parents=parents,
-            summary=binding,
-        ),
-        context,
-    )
+            if prior is None:
+                prior = versions.save(
+                    project,
+                    delivery_version_key(run, f"output:{name}"),
+                    SaveVersion(
+                        kind=kinds.get(name) or _output_kind(stage, name),
+                        logical_key=f"{task.id}/{name}",
+                        source=SnapshotSource(storage_ref=path, reference_only=True),
+                        summary=binding,
+                        output_role=name,
+                    ),
+                    context,
+                )
+            parents.append(VersionParent(version_id=prior.id, relation=name))
+    with stage_step(
+        "delivery.registration_report", parent="delivery.register_artifacts"
+    ):
+        return versions.save(
+            project,
+            delivery_version_key(run, "report"),
+            SaveVersion(
+                kind="report",
+                logical_key=f"{task.id}/delivery-report",
+                source=SnapshotSource(text=canonical(document), filename="report.json"),
+                parents=parents,
+                summary=binding,
+            ),
+            context,
+        )
 
 
 def validate_plan_report(
@@ -310,7 +351,6 @@ def validate_plan_report(
         require_schema_version=require_schema_version
         or run.delivery_command_id is not None,
     )
-    directories: dict[str, set[str]] = {}
     check_paths = {
         path
         for name, path in paths.items()
@@ -326,12 +366,27 @@ def validate_plan_report(
         for path in check_paths.union(paths.values())
     ):
         raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
+    directories: dict[str, list[PurePosixPath]] = {}
     for path in sorted(check_paths):
-        parent = str(PurePosixPath(path).parent)
-        if parent not in directories:
-            directories[parent] = (list_directory or storage.list)(parent)
-        if PurePosixPath(path).name not in directories[parent]:
-            raise InvalidPlanDelivery("missing_output", path[:240])
+        candidate = PurePosixPath(path)
+        directories.setdefault(str(candidate.parent), []).append(candidate)
+
+    def check_directory(entry: tuple[str, list[PurePosixPath]]) -> None:
+        parent, paths_in_directory = entry
+        names = (list_directory or storage.list)(parent)
+        for candidate in paths_in_directory:
+            if candidate.name not in names:
+                raise InvalidPlanDelivery("missing_output", str(candidate)[:240])
+
+    # Tool submission supplies its own request accounting callback. Official
+    # registration can verify independent directories together.
+    if list_directory is None and len(directories) > 1:
+        with ThreadPoolExecutor(max_workers=min(len(directories), 4)) as pool:
+            for _ in pool.map(check_directory, directories.items()):
+                pass
+    else:
+        for entry in directories.items():
+            check_directory(entry)
     if stage == "dataset":
         dataset_outputs = {
             name: path for name, path in paths.items() if kinds.get(name) == "dataset"

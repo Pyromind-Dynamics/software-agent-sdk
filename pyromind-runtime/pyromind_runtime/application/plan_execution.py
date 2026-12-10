@@ -12,6 +12,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
     inference_paths,
     verified_input_path,
+    with_checkpoint_selection,
 )
 from pyromind_runtime.application.stage_analysis import artifact_belongs_to_execution
 from pyromind_runtime.domain.events import ProductEvent
@@ -663,6 +664,89 @@ def platform_output_directories(
     )
 
 
+def dataset_delivery_waits(
+    events: tuple[ProductEvent, ...], run: ExperimentExecutionView, enqueue_ms: int
+) -> list[tuple[str, int, int]]:
+    """Read observed milestones only when the retry and callback are unambiguous."""
+    if (run.plan_attempt or 1) < 2 or len(identities := _platform_task_ids(run)) != 1:
+        return []
+    task_id = next(iter(identities))
+    submitted = next(
+        (
+            event
+            for event in reversed(events)
+            if event.type == "external_task.submitted"
+            and event.payload.get("task_id") == task_id
+        ),
+        None,
+    )
+    completed = next(
+        (
+            event
+            for event in reversed(events)
+            if event.type == "external_task.completed"
+            and event.payload.get("task_id") == task_id
+            and event.payload.get("status") == "succeeded"
+        ),
+        None,
+    )
+    if submitted is None or completed is None:
+        return []
+    submit_ms = int(submitted.occurred_at.timestamp() * 1000)
+    callback_ms = int(completed.occurred_at.timestamp() * 1000)
+    if not submit_ms <= callback_ms <= enqueue_ms:
+        return []
+    waits = [
+        ("delivery.wait_for_callback", submit_ms, callback_ms),
+        ("delivery.wait_for_requeue", callback_ms, enqueue_ms),
+    ]
+    blocked = next(
+        (
+            event
+            for event in reversed(events)
+            if event.seq < submitted.seq
+            and event.type == "experiment_execution.changed"
+            and isinstance(previous := event.payload.get("execution"), dict)
+            and previous.get("role_id") == run.role_id
+            and previous.get("project_id") == run.project_id
+            and previous.get("plan_sequence") == run.plan_sequence
+            and previous.get("task_id") == run.task_id
+            and previous.get("plan_attempt", 1) == (run.plan_attempt or 1) - 1
+            and previous.get("state") == "needs_input"
+        ),
+        None,
+    )
+    if blocked is None:
+        return waits
+    window = [event for event in events if blocked.seq < event.seq < submitted.seq]
+    requests = [event for event in window if event.type == "input.requested"]
+    if len(requests) != 1:
+        return waits
+    request = requests[0]
+    request_id = request.payload.get("request_id")
+    if not isinstance(request_id, str):
+        return waits
+    resolved = [
+        event
+        for event in window
+        if event.type == "input.resolved"
+        and event.payload.get("request_id") == request_id
+    ]
+    if len(resolved) == 1:
+        blocked_ms = int(blocked.occurred_at.timestamp() * 1000)
+        asked_ms = int(request.occurred_at.timestamp() * 1000)
+        answered_ms = int(resolved[0].occurred_at.timestamp() * 1000)
+        if blocked_ms <= asked_ms <= answered_ms <= submit_ms:
+            waits.extend(
+                [
+                    ("delivery.wait_for_input_prompt", blocked_ms, asked_ms),
+                    ("delivery.wait_for_user", asked_ms, answered_ms),
+                    ("delivery.wait_for_resubmission", answered_ms, submit_ms),
+                ]
+            )
+    return waits
+
+
 def dataset_output_within(value: object, directory: str) -> bool:
     if not isinstance(value, str):
         return False
@@ -805,9 +889,12 @@ def shared_plan_tasks(text: bytes, project: ProjectView) -> list:
             ):
                 return []
             identified |= key in {"project_id", "conversation_id"}
+    if not identified:
+        return []
+    definition = type(project.plan).model_validate(document["plan"])
     if (
-        not identified
-        or type(project.plan).model_validate(document["plan"]) != project.plan
+        definition != project.plan
+        and with_checkpoint_selection(definition) != project.plan
     ):
         return []
     if (
@@ -1272,7 +1359,11 @@ def accepts_pending_retry(
 
 
 def independent_plan_steps(
-    project: ProjectView, snapshot: ConversationSnapshot, rows: list
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    rows: list,
+    *,
+    completed_native_evaluations: set[str] | None = None,
 ) -> Iterator[tuple[ExperimentTask, dict[str, str], ExperimentExecutionView | None]]:
     """Run ordered execution work and ready analysis work on separate tracks."""
     current: dict[str, ExperimentExecutionView] = {}
@@ -1326,6 +1417,7 @@ def independent_plan_steps(
             if (
                 run.preparation_run_id
                 or not run.platform_task_id
+                or run.run_id in (completed_native_evaluations or ())
                 or (
                     receipt
                     and receipt.status == "succeeded"

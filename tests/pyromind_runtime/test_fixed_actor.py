@@ -366,6 +366,13 @@ async def test_fixed_actor_stages_once_and_preserves_its_external_lifetime(
     assert restored.recorded_workspace("conv-a", files)
     assert files.load_sandbox() == {"sandbox_id": "old-platform-instance"}
     assert len(commands) == count
+    upgraded = FixedActorExecutionManager(
+        ActorTransport("http://router.test", "dev/b"), legacy_targets=("dev/a",)
+    )
+    assert await upgraded.ensure(context, files) == endpoint
+    assert upgraded.recorded_workspace("conv-a", files) is not None
+    with pytest.raises(ValueError, match="configured account"):
+        FixedActorExecutionManager(transport, legacy_targets=("other/a",))
 
 
 def test_retrying_an_actor_fork_reuses_only_the_recorded_target(tmp_path):

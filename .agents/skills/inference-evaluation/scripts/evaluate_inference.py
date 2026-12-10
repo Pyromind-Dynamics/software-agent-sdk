@@ -18,7 +18,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -1630,7 +1630,7 @@ def _write_initial_annotation_products(
         "run_id": run_id,
         "evaluation_config_sha256": evaluation_config_sha256,
         "revision": 0,
-        "exported_at": datetime.now(UTC).isoformat(),
+        "exported_at": datetime.now(timezone.utc).isoformat(),
         "review_scope": REVIEW_SCOPE,
         "total": len(annotation_records),
         "reviewed": 0,
@@ -1648,8 +1648,11 @@ def _write_initial_annotation_products(
 
 
 def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _config_digest(value: dict[str, Any]) -> str:

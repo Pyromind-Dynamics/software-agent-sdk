@@ -90,8 +90,11 @@ def validate_report_in_sandbox(
             f"chromium={shlex.quote(chromium)}; "
             'if [ -x "$chromium" ]; then '
             'export PYROMIND_REPORT_CHROMIUM="$chromium"; fi; '
-            f"PLAYWRIGHT_BROWSERS_PATH={shlex.quote(browser_cache)} "
-            f' "$browser_python" {shlex.quote(str(root / script.name))} {path}'
+            f"browser_cache={shlex.quote(browser_cache)}; "
+            'if [ -d "$browser_cache" ]; then '
+            'export PLAYWRIGHT_BROWSERS_PATH="$browser_cache"; fi; '
+            f'DEBUG=pw:browser "$browser_python" '
+            f"{shlex.quote(str(root / script.name))} {path}"
         )
         result = workspace.execute_command(command, timeout=150)
         if result.timeout_occurred:
@@ -108,6 +111,17 @@ def validate_report_in_sandbox(
             ):
                 raise InvalidEvaluationHtml(
                     "Chromium is unavailable in the Eval sandbox"
+                )
+            if "chrome_crashpad_handler: --database is required" in detail:
+                raise InvalidEvaluationHtml(
+                    "Chromium could not initialize its writable configuration directory"
+                )
+            if (
+                "SkFontMgr_FontConfigInterface" in detail
+                or "Fontconfig error" in detail
+            ):
+                raise InvalidEvaluationHtml(
+                    "Chromium could not load the Eval sandbox fonts"
                 )
             if result.stdout.strip().startswith("BROWSER_VALIDATION: "):
                 raise InvalidEvaluationHtml(

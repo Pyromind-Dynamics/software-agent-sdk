@@ -12,12 +12,16 @@ from harness_adapter.pi_adapter.business_tool_host import (
     ToolExecutionContext,
 )
 from pyromind_agent_server.api.execution_view import execution_event, execution_snapshot
+from pyromind_runtime.application.checkpoint_summary import (
+    checkpoint_submission_blocker,
+)
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.commands import (
     UserMessageCommand,
 )
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import HarnessEvent, ProductEvent
 from pyromind_runtime.domain.storage_paths import resolve_conversation_storage_path
 from pyromind_runtime.domain.task_correlation import TaskCorrelation, TaskOrigin
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
@@ -569,6 +573,134 @@ async def test_default_workflow_callback_reports_without_starting_a_turn(
                 item.kind == "message" and item.content == (TextContent(text=expected),)
                 for item in execution_snapshot(history).timeline
             )
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("status", "label"), [("Failed", "失败"), ("Succeeded", "已完成")]
+)
+async def test_project_evaluation_callback_updates_one_public_continuation_message(
+    tmp_path, status, label
+):
+    conversation_id = "evaluation-project"
+    adapter = FakeAdapter("pi")
+    runtime = ConversationRuntime(tmp_path, {"pi": adapter}, default_harness_id="pi")
+    context = RequestContext(user_id="42", profile_id="echomind")
+    await runtime.create_conversation(
+        SessionSpec(
+            conversation_id=conversation_id,
+            user_id=context.user_id,
+            profile_id=context.profile_id,
+            command_allowlist=("enqueue_task",),
+            workspace_root=str(tmp_path / conversation_id),
+        ),
+        context,
+    )
+    store = FileProductStore(tmp_path / conversation_id)
+    correlation = store.issue_task_correlation(
+        TaskCorrelation(conversation_id=conversation_id, task_kind="evaluation")
+    )
+    task_id = "eval-123"
+    message_id = f"external-task:{task_id}:continuation"
+
+    def notices():
+        return [
+            event
+            for event in store.replay()
+            if event.type == "message.completed"
+            and event.payload["message_id"] == message_id
+        ]
+
+    runtime.register_external_task(
+        conversation_id,
+        {
+            "task_id": task_id,
+            "kind": "data_preparation",
+            "correlation": correlation.model_dump(mode="json"),
+        },
+    )
+
+    async def deliver():
+        await runtime.deliver_external_task_status(
+            conversation_id,
+            task_id=task_id,
+            status=status,
+            correlation=correlation,
+            trusted_platform=True,
+        )
+
+    try:
+        await deliver()
+        (waiting,) = notices()
+        prefix = f"评测任务 {task_id} {label}。"
+        assert execution_event(waiting).payload["project_reply"] == (
+            prefix + "已收到平台结果，等待 Main Agent 继续处理。"
+        )
+        assert adapter.external_task_notifications[-1][1].trigger_turn
+        adapter.queues[conversation_id].put_nowait(
+            HarnessEvent(
+                event_id="continuation-started",
+                session_id=conversation_id,
+                task_id=task_id,
+                run_id="continuation-run",
+                type="status.changed",
+                payload={"status": "running"},
+            )
+        )
+        async with asyncio.timeout(2):
+            while len(notices()) == 1:
+                await asyncio.sleep(0.01)
+        await deliver()
+        _, started = notices()
+        expected = prefix + "Main Agent 已开始处理平台结果。"
+        assert execution_event(started).payload["project_reply"] == expected
+        (message,) = [
+            item
+            for item in execution_snapshot(store.load_snapshot()).timeline
+            if item.kind == "message" and item.item_id == message_id
+        ]
+        assert message.content == (TextContent(text=expected),)
+        assert len(adapter.external_task_notifications) == 1
+    finally:
+        await runtime.close()
+
+
+async def test_checkpoint_submission_blocker_stays_available_without_legacy_chat_notice(
+    tmp_path,
+):
+    runtime, _, _, _ = await _runtime(tmp_path)
+    conversation_id = "workflow-conversation"
+    receipt = {
+        "phase": "waiting_submission",
+        "reason": "Platform HTML validation failed",
+        "error": "request_failed: Playwright is unavailable in the Eval sandbox",
+    }
+    blocker = checkpoint_submission_blocker(receipt)
+    assert blocker == "Eval 沙箱缺少 Playwright，无法验收评测报告。"
+    assert checkpoint_submission_blocker({**receipt, "phase": "submitted"}) is None
+    try:
+        store = FileProductStore(tmp_path / conversation_id)
+        message_id = "execution-notice:checkpoint-submission:legacy"
+        notice, _ = store.append(
+            ProductEvent(
+                event_id=message_id,
+                conversation_id=conversation_id,
+                type="message.completed",
+                payload={
+                    "message_id": message_id,
+                    "role": "assistant",
+                    "project_reply": blocker,
+                },
+            )
+        )
+        assert execution_event(notice).payload == {}
+        assert execution_event(notice).seq == notice.seq
+        assert all(
+            item.item_id != message_id
+            for item in execution_snapshot(store.load_snapshot()).timeline
+        )
+        assert notice in store.replay()
     finally:
         await runtime.close()
 

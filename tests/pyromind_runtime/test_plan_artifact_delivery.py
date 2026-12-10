@@ -3,6 +3,7 @@ import json
 import subprocess
 import sys
 from dataclasses import replace
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -18,11 +19,13 @@ from pyromind_runtime.application.plan_artifact_delivery import (
     delivery_key,
     delivery_report,
     delivery_version_key,
+    finish_reserved_plan_report,
     rebuild_legacy_report,
     register_plan_delivery,
 )
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
+    dataset_delivery_waits,
     plan_delivery_source,
     plan_executions,
     platform_results_ready,
@@ -1068,6 +1071,292 @@ async def test_attribution_submission_requires_findings_and_read_evidence():
     assert json.loads(storage.write.call_args.args[1])["evidence_paths"] == [source]
 
 
+async def test_dataset_prefetch_reuses_pages_but_revalidates_before_submission():
+    from pyromind_runtime.application.report_agent import prepare_report_outputs
+    from pyromind_runtime.ports.observability import (
+        StageReportWork,
+        current_stage_report,
+    )
+
+    manifest = "/workspace/run/dataset_audit.json"
+    original = b'{"sample_count":10,"unneeded":"private appendix"}'
+    updated = b'{"sample_count":11}'
+    read_page = Mock(side_effect=[original, updated, updated])
+    storage = Mock(read_evidence_range=read_page)
+    storage.list.return_value = {
+        "train.jsonl",
+        "dataset_audit.json",
+        "../export_audit.json",
+    }
+    task = ExperimentTask.model_validate(
+        {
+            "id": "prepare",
+            "stage_id": "dataset",
+            "name": "Prepare",
+            "outputs": [
+                {"kind": "report", "name": "dataset_report"},
+                {"kind": "dataset", "name": "train_dataset"},
+            ],
+        }
+    )
+    run = ExperimentExecutionView(
+        project_id="p",
+        plan_sequence=1,
+        stage_id="dataset",
+        stage_snapshot={"kind": "dataset"},
+        run_id="run",
+        task_id=task.id,
+        task_name=task.name,
+        role_id="main",
+        state="succeeded",
+        report_state="registering",
+        report_evidence_key="current",
+    )
+
+    async def prepare(handle, role, evidence, context, tool):
+        assert evidence["prefetched_evidence"] == [
+            {"path": manifest, "fields": {"sample_count": 10}}
+        ]
+        first = await tool("read_evidence", {"path": manifest})
+        assert first["_stage_observation"]["cache_hit"]
+        assert first["_stage_observation"]["storage_request_count"] == 0
+        args = {
+            "report": {
+                "schema_version": 1,
+                "summary": "Prepared training samples",
+                "metrics": [{"label": "sample_count", "value": 10}],
+            },
+            "outputs": {},
+        }
+        stale = await tool("submit_report", args)
+        assert stale["error"] == "evidence_changed"
+        assert stale["evidence_to_refresh"] == [{"path": manifest, "offset": 0}]
+        assert (await tool("submit_report", args))["error"] == "evidence_changed"
+        storage.write.assert_not_called()
+        fresh = await tool("read_evidence", {"path": manifest})
+        assert json.loads(fresh["text"]) == {"sample_count": 11}
+        args["report"]["metrics"][0]["value"] = 11
+        assert (await tool("submit_report", args))["accepted"]
+
+    token = current_stage_report.set(
+        StageReportWork(record=lambda _: None, job_id="job")
+    )
+    try:
+        outputs = await prepare_report_outputs(
+            Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
+            SessionHandle(
+                session_id="session",
+                adapter_session_ref="session",
+                capabilities=HarnessCapabilities(),
+            ),
+            RequestContext(user_id="42"),
+            storage,
+            task,
+            run,
+            {
+                "verified_outputs": {"train_dataset": "/workspace/run/train.jsonl"},
+            },
+            ("/workspace/run",),
+            lambda _: None,
+            is_current=lambda: True,
+        )
+    finally:
+        current_stage_report.reset(token)
+    assert outputs and "dataset_report" in outputs
+    assert read_page.call_count == 3
+    assert json.loads(storage.write.call_args.args[1])["metrics"][0]["value"] == 11
+
+
+async def test_dataset_blocks_before_model_on_a_bound_failed_coverage_check():
+    from pyromind_runtime.application.report_agent import prepare_report_outputs
+
+    storage = Mock(
+        read_evidence_range=Mock(
+            return_value=b'{"checks":{"train_class_coverage":false}}'
+        )
+    )
+    storage.list.return_value = {"export_audit.json"}
+    agent = Mock(spec=ProjectReportAgent)
+    task = ExperimentTask.model_validate(
+        {
+            "id": "prepare",
+            "stage_id": "dataset",
+            "name": "Prepare",
+            "outputs": [{"kind": "report", "name": "dataset_report"}],
+        }
+    )
+    run = ExperimentExecutionView(
+        project_id="p",
+        plan_sequence=1,
+        stage_id="dataset",
+        stage_snapshot={"kind": "dataset"},
+        run_id="run",
+        task_id=task.id,
+        task_name=task.name,
+        role_id="main",
+        state="preparing",
+        report_state="registering",
+    )
+    with pytest.raises(InvalidPlanDelivery, match="dataset_training_coverage_missing"):
+        await prepare_report_outputs(
+            agent,
+            SessionHandle(
+                session_id="session",
+                adapter_session_ref="session",
+                capabilities=HarnessCapabilities(),
+            ),
+            RequestContext(user_id="42"),
+            storage,
+            task,
+            run,
+            {},
+            ("/workspace/current",),
+            lambda _: None,
+        )
+    agent.prepare_project_report.assert_not_called()
+    storage.write.assert_not_called()
+
+
+def test_dataset_retry_waits_require_the_current_task_and_single_input_request():
+    from datetime import datetime
+
+    run = ExperimentExecutionView(
+        project_id="p",
+        plan_sequence=1,
+        plan_attempt=2,
+        run_id="run:2",
+        task_id="prepare",
+        task_name="Prepare",
+        role_id="main",
+        state="preparing",
+        report_state="registering",
+        platform_task_id="42",
+    )
+    previous = run.model_copy(
+        update={"run_id": "run:1", "plan_attempt": 1, "state": "needs_input"}
+    )
+    events = [
+        (
+            "experiment_execution.changed",
+            {"execution": previous.model_dump(mode="json")},
+        ),
+        ("input.requested", {"request_id": "q"}),
+        ("input.resolved", {"request_id": "q"}),
+        ("external_task.submitted", {"task_id": "42"}),
+        ("external_task.completed", {"task_id": "42", "status": "succeeded"}),
+        ("external_task.completed", {"task_id": "previous", "status": "succeeded"}),
+    ]
+    timeline = tuple(
+        ProductEvent.model_validate(
+            {
+                "type": kind,
+                "payload": payload,
+                "conversation_id": "session",
+                "seq": seq,
+                "occurred_at": datetime.fromtimestamp(seq, tz=UTC),
+            }
+        )
+        for seq, (kind, payload) in enumerate(events, start=1)
+    )
+    assert dict(
+        (name, (start, end))
+        for name, start, end in dataset_delivery_waits(timeline, run, 8000)
+    ) == {
+        "delivery.wait_for_input_prompt": (1000, 2000),
+        "delivery.wait_for_user": (2000, 3000),
+        "delivery.wait_for_resubmission": (3000, 4000),
+        "delivery.wait_for_callback": (4000, 5000),
+        "delivery.wait_for_requeue": (5000, 8000),
+    }
+
+
+def test_analysis_reuses_recent_verified_delivery_report_only_for_its_authority(
+    tmp_path,
+):
+    snapshots = FileArtifactSnapshots(tmp_path / "snapshots")
+    versions = Versions(SQLiteVersionStore(tmp_path / "versions.db"), snapshots)
+    context = RequestContext(user_id="42", authorization="original")
+    project = versions.project("session", context)
+    assert project is not None
+    report = versions.save(
+        project,
+        "plan-delivery:report",
+        SaveVersion(
+            kind="report",
+            logical_key="prepare/delivery-report",
+            source=SnapshotSource(text="frozen", filename="report.json"),
+        ),
+        context,
+    )
+    assert versions.read_stage_report(
+        report, replace(context, authorization="rotated")
+    ) == ("frozen", False)
+    assert versions.read_stage_report(report, context) == ("frozen", True)
+    assert versions.read_stage_report(report, context) == ("frozen", False)
+
+
+def test_automatic_dataset_delivery_keeps_report_bound_to_its_evidence(tmp_path):
+    context = RequestContext(user_id="42")
+    versions = Versions(
+        SQLiteVersionStore(tmp_path / "versions.db"),
+        FileArtifactSnapshots(tmp_path / "storage"),
+    )
+    project = versions.project("session", context)
+    assert project is not None
+    old = ExperimentExecutionView(
+        project_id="project",
+        plan_sequence=1,
+        run_id="project:dataset:1",
+        task_id="dataset",
+        task_name="Dataset",
+        role_id="main",
+        state="succeeded",
+        stage_snapshot={"kind": "dataset"},
+        report_state="not_started",
+        report_evidence_key="old",
+    )
+    current = old.model_copy(update={"report_evidence_key": "new"})
+    spec = SaveVersion(
+        kind="report",
+        logical_key="dataset/delivery-report",
+        source=SnapshotSource(text='{"schema_version":1}', filename="report.json"),
+        summary={"plan_execution": [old.plan_sequence, old.run_id]},
+    )
+    stale_report = versions.save(
+        project, delivery_version_key(old, "report"), spec, context
+    )
+    assert (
+        finish_reserved_plan_report(versions, current, (stale_report,), context) is None
+    )
+    assert (
+        delivery_report(
+            current,
+            {"report_version_id": stale_report.id},
+            (stale_report,),
+            {},
+            declared_report=True,
+            published_only=True,
+        )
+        is None
+    )
+    reserved = versions.store.reserve_version(
+        project, delivery_version_key(current, "report"), spec
+    )
+    assert reserved.id != stale_report.id
+    report = finish_reserved_plan_report(
+        versions, current, (stale_report, reserved), context
+    )
+    assert report is not None and report.id == reserved.id
+    artifacts = (stale_report, report)
+    assert delivery_report(current, {}, artifacts, {}, published_only=True) is None
+    assert (
+        delivery_report(
+            with_plan_report(current, report), {}, artifacts, {}, published_only=True
+        )
+        == report
+    )
+
+
 def test_baseline_and_attribution_complete_together_but_have_separate_reports(tmp_path):
     context = RequestContext(user_id="42")
     snapshots = FileArtifactSnapshots(tmp_path / "storage")
@@ -1394,6 +1683,18 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
             "outputs": [{"name": "dataset_report"}],
         }
     )
+    version_project = versions.project("session", context)
+    assert version_project is not None
+    report = versions.save(
+        version_project,
+        delivery_version_key(run, "report"),
+        SaveVersion(
+            kind="report",
+            logical_key="task/delivery-report",
+            source=SnapshotSource(text='{"schema_version":1}', filename="report.json"),
+        ),
+        context,
+    )
     register = Mock(
         side_effect=VersionSnapshotError(
             "version temporarily unavailable", retryable=True
@@ -1401,7 +1702,7 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
         if version_failure
         else [
             EvaluationStorageUnavailableError("temporary gateway", retryable=True),
-            None,
+            report,
         ]
     )
     publish = AsyncMock(side_effect=OSError("temporary notification failure"))
@@ -1441,8 +1742,8 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
             )
             == pending
         )
+        runtime._record_execution(store, pending)
         if version_failure:
-            runtime._record_execution(store, pending)
             await worker
             executions = store.load_snapshot().experiment_executions
             assert executions is not None
@@ -1458,6 +1759,10 @@ async def test_delivery_recovers_after_sign_in_and_a_storage_gateway_error(
             assert register.call_count == 2
             publish.assert_awaited_once()
             recheck.assert_called_once_with("session", active, store)
+            executions = store.load_snapshot().experiment_executions
+            assert executions is not None
+            (recorded,) = executions
+            assert recorded.registered_report_ids == (report.id,)
     finally:
         await runtime.close()
 
@@ -2142,22 +2447,37 @@ async def test_stage_agent_delivers_from_raw_evidence(
         active, store = runtime._active[scope], runtime._store(scope)
         reserved = None
         if source == "reserved":
-            bound = runtime._ensure_plan_attempt(store, project, "work")
             version_project = versions.project(scope, context)
-            assert bound is not None and version_project is not None
-            reserved = versions.store.reserve_version(
-                version_project,
-                delivery_version_key(bound, "report"),
-                SaveVersion(
-                    kind="report",
-                    logical_key="work/delivery-report",
-                    source=SnapshotSource(
-                        text='{"schema_version":1}', filename="report.json"
-                    ),
-                    summary={"plan_execution": [bound.plan_sequence, bound.run_id]},
-                ),
+            assert version_project is not None
+            schedule = runtime._schedule_plan_delivery
+
+            def reserve_for_scheduled_evidence(*args, **kwargs):
+                nonlocal reserved
+                scheduled = schedule(*args, **kwargs)
+                if reserved is None and scheduled.report_state == "registering":
+                    reserved = versions.store.reserve_version(
+                        version_project,
+                        delivery_version_key(scheduled, "report"),
+                        SaveVersion(
+                            kind="report",
+                            logical_key="work/delivery-report",
+                            source=SnapshotSource(
+                                text='{"schema_version":1}', filename="report.json"
+                            ),
+                            summary={
+                                "plan_execution": [
+                                    scheduled.plan_sequence,
+                                    scheduled.run_id,
+                                ],
+                            },
+                        ),
+                    )
+                    assert reserved.state == "pending"
+                return scheduled
+
+            monkeypatch.setattr(
+                runtime, "_schedule_plan_delivery", reserve_for_scheduled_evidence
             )
-            assert reserved.state == "pending"
         if source == "shared":
             path.unlink()
             mirror = {

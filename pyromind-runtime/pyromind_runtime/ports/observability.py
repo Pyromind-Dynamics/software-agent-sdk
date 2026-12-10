@@ -151,7 +151,7 @@ def record_stage_step(
 
 @contextmanager
 def stage_step(
-    name: str, *, start: StageTimestamp | None = None
+    name: str, *, start: StageTimestamp | None = None, parent: str | None = None
 ) -> Iterator[JsonObject]:
     output: JsonObject = {"outcome": "completed"}
     if active_stage_report() is None:
@@ -167,7 +167,7 @@ def stage_step(
         output.update(outcome="error", error_code=type(exc).__name__)
         raise
     finally:
-        record_stage_step(name, started, StageTimestamp.now(), output)
+        record_stage_step(name, started, StageTimestamp.now(), output, parent=parent)
 
 
 @asynccontextmanager

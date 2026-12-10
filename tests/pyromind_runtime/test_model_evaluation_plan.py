@@ -4,12 +4,16 @@ import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.model_evaluation_plan import (
+    checkpoint_comparison_task,
     checkpoint_eval_stage_id,
+    checkpoint_eval_tasks,
     checkpoint_evaluation_task,
+    checkpoint_selection_id,
     has_checkpoint_eval_stage,
     model_evaluation_tasks,
     submission_paths,
     validate_evaluation_inputs,
+    with_checkpoint_selection,
 )
 from pyromind_runtime.application.plan_execution import (
     plan_executions,
@@ -17,10 +21,207 @@ from pyromind_runtime.application.plan_execution import (
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.content import JsonObject
-from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
+from pyromind_runtime.domain.experiment_plans import (
+    ExperimentTask,
+    PlanInput,
+    PlanOutput,
+)
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
+
+
+@pytest.mark.parametrize("model_output", ["best_model", "final_model"])
+def test_eval_selects_before_distinct_post_training_tests(model_output):
+    train = ExperimentTask(
+        id="train",
+        stage_id="train",
+        kind="train_run",
+        name="Train",
+        inputs=(PlanInput(name="training_validation", resource_id="validation"),),
+        outputs=(PlanOutput(name="final_model", kind="model"),)
+        + (
+            (PlanOutput(name="best_model", kind="model"),)
+            if model_output == "best_model"
+            else ()
+        ),
+    )
+    tests = tuple(
+        ExperimentTask(
+            id=source,
+            stage_id="eval",
+            kind="model_eval",
+            name=source,
+            inputs=(
+                PlanInput(name="model", task_id=train.id, output_name=model_output),
+                PlanInput(name="dataset", resource_id=source),
+            ),
+        )
+        for source in ("subset", "holdout")
+    )
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "chat",
+            "plan_sequence": 3,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": stage, "kind": stage, "name": stage}
+                    for stage in ("train", "eval")
+                ],
+                "resources": [
+                    {
+                        "id": source,
+                        "name": source,
+                        "storage_path": f"/workspace/{source}.jsonl",
+                    }
+                    for source in ("validation", "subset", "holdout")
+                ],
+                "tasks": (train, *tests),
+            },
+        }
+    )
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert not has_checkpoint_eval_stage(project, policy, "train", "eval")
+    plan = with_checkpoint_selection(project.plan)
+    assert with_checkpoint_selection(plan) is plan
+    assert (
+        with_checkpoint_selection(project.plan, preserved_tasks=frozenset({"subset"}))
+        is project.plan
+    )
+    selection_id = checkpoint_selection_id(train.id)
+    assert (
+        with_checkpoint_selection(
+            project.plan,
+            preserved_tasks=frozenset({"subset"}),
+            ready_selections=frozenset({selection_id}),
+        )
+        == plan
+    )
+    project = project.model_copy(update={"plan": plan})
+    assert checkpoint_eval_stage_id(project, policy, "train", "eval") == "eval"
+    bindings = checkpoint_eval_tasks(project, policy)
+    assert bindings == {selection_id: train.id}
+    selection = checkpoint_comparison_task(project, bindings, "eval", "train")
+    assert selection is not None
+    assert selection.inputs[1].resource_id == "validation"
+    assert plan.tasks[0].outputs == (PlanOutput(name="final_model", kind="model"),)
+    for before, after in zip(tests, plan.tasks[1:3]):
+        assert after.inputs[0].task_id == selection_id
+        assert after.inputs[0].output_name == "selected_model"
+        assert after.inputs[1] == before.inputs[1]
+
+
+@pytest.mark.parametrize(
+    "checkpoint, same_validation",
+    [
+        ("checkpoints", True),
+        ("checkpoints", False),
+        ("final_model", True),
+    ],
+)
+def test_checkpoint_watch_for_combined_selection_without_separate_scorer(
+    checkpoint,
+    same_validation,
+):
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "chat",
+            "plan_sequence": 3,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": stage, "kind": stage, "name": stage}
+                    for stage in ("dataset", "train", "eval")
+                ],
+                "tasks": [
+                    {
+                        "id": "data",
+                        "stage_id": "dataset",
+                        "name": "Prepare data",
+                        "outputs": [
+                            {"name": "training_validation", "kind": "dataset"},
+                            {"name": "holdout", "kind": "dataset"},
+                        ],
+                    },
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "kind": "train_run",
+                        "inputs": [
+                            {
+                                "name": "training_validation",
+                                "task_id": "data",
+                                "output_name": "training_validation",
+                            },
+                        ],
+                        "outputs": [
+                            {"name": "checkpoints", "kind": "model"},
+                            {"name": "final_model", "kind": "model"},
+                        ],
+                    },
+                    {
+                        "id": "select",
+                        "stage_id": "eval",
+                        "name": "Score and select",
+                        "kind": "analysis",
+                        "inputs": [
+                            {
+                                "name": "candidate_checkpoints",
+                                "task_id": "train",
+                                "output_name": checkpoint,
+                            },
+                            {
+                                "name": "training_validation",
+                                "task_id": "data",
+                                "output_name": "training_validation"
+                                if same_validation
+                                else "holdout",
+                            },
+                        ],
+                        "outputs": [
+                            {"name": "selected_model", "kind": "model"},
+                            {"name": "selection_report", "kind": "report"},
+                        ],
+                    },
+                    {
+                        "id": "test",
+                        "stage_id": "eval",
+                        "name": "Independent test",
+                        "kind": "model_eval",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "select",
+                                "output_name": "selected_model",
+                            },
+                            {
+                                "name": "dataset",
+                                "task_id": "data",
+                                "output_name": "holdout",
+                            },
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert model_evaluation_tasks(project, policy) == {"test"}
+    bindings = checkpoint_eval_tasks(project, policy)
+    matches = checkpoint == "checkpoints" and same_validation
+    assert bindings == ({"select": "train"} if matches else {})
+    for node in ("eval", "select"):
+        assert checkpoint_eval_stage_id(project, policy, "train", node) == (
+            "eval" if matches else None
+        )
+    assert checkpoint_eval_stage_id(project, policy, "train", "test") is None
+    comparison = project.plan.tasks[2] if matches else None
+    assert checkpoint_comparison_task(project, bindings, "eval", "train") == comparison
+    assert checkpoint_evaluation_task(project, bindings, "eval", "train") == comparison
 
 
 def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence():
@@ -176,6 +377,50 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
         )
         == "eval"
     )
+    for train, holdout in (
+        (
+            project.plan.tasks[0],
+            second.model_copy(
+                update={
+                    "inputs": (
+                        *second.inputs,
+                        PlanInput(
+                            name="selection", task_id=candidate.id, output_name="scores"
+                        ),
+                    )
+                }
+            ),
+        ),
+        (
+            project.plan.tasks[0].model_copy(
+                update={
+                    "inputs": (
+                        PlanInput(name="training_validation", resource_id="val"),
+                    )
+                }
+            ),
+            second,
+        ),
+    ):
+        select_then_test = project.model_copy(
+            update={
+                "plan": project.plan.model_copy(
+                    update={"tasks": (train, candidate, holdout)},
+                )
+            }
+        )
+        policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+        assert checkpoint_eval_tasks(select_then_test, policy) == {
+            candidate.id: "train"
+        }
+        assert (
+            checkpoint_eval_stage_id(select_then_test, policy, "train", "eval")
+            == "eval"
+        )
+        assert (
+            checkpoint_eval_stage_id(select_then_test, policy, "train", holdout.id)
+            is None
+        )
     rows = [
         {"id": t["id"], "stage_id": t["stage_id"], "business_status": "completed"}
         for t in tasks

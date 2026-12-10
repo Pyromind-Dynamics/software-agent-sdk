@@ -10,6 +10,9 @@ from pyromind_runtime.domain.snapshot import (
 )
 
 
+_WITHDRAWN_CHECKPOINT_NOTICE_PREFIX = "execution-notice:checkpoint-submission:"
+
+
 def _visible_activity(activity: OperationActivity) -> OperationActivity:
     return activity.model_copy(
         update={
@@ -49,7 +52,9 @@ def execution_snapshot(snapshot: ConversationSnapshot) -> ConversationSnapshot:
                 }
             )
         elif isinstance(item, TimelineMessage) and item.role != "user":
-            if item.role != "assistant":
+            if item.role != "assistant" or item.item_id.startswith(
+                _WITHDRAWN_CHECKPOINT_NOTICE_PREFIX
+            ):
                 continue
             callback = (
                 _preparation_callback(item.task_id) and item.status == "completed"
@@ -88,6 +93,11 @@ def execution_event(event: ProductEvent) -> ProductEvent:
         event.type in {"message.started", "message.completed"}
         and payload.get("role") != "user"
     ):
+        message_id = payload.get("message_id")
+        if isinstance(message_id, str) and message_id.startswith(
+            _WITHDRAWN_CHECKPOINT_NOTICE_PREFIX
+        ):
+            return event.model_copy(update={"payload": {}})
         if (
             event.type == "message.delta"
             and isinstance(project_delta := payload.get("project_reply_delta"), str)

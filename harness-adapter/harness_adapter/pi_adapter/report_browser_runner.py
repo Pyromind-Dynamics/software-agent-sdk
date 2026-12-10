@@ -9,7 +9,9 @@ import os
 import re
 import shutil
 import sys
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
@@ -39,6 +41,40 @@ frame.srcdoc = DOCUMENT;
 
 def javascript(value):
     return json.dumps(value, ensure_ascii=False).replace("<", r"\u003c")
+
+
+@contextmanager
+def report_browser():
+    with (
+        TemporaryDirectory(prefix="echomind-chromium-") as temporary,
+        sync_playwright() as p,
+    ):
+        root = Path(temporary)
+        environment = dict(os.environ)
+        for key, directory in (
+            ("XDG_CONFIG_HOME", "config"),
+            ("XDG_CACHE_HOME", "cache"),
+        ):
+            path = root / directory
+            path.mkdir()
+            environment[key] = str(path)
+        fallback_fonts = Path("/opt/pyromind/eval-report-fonts/fonts.conf")
+        if (
+            "FONTCONFIG_FILE" not in environment
+            and not Path("/etc/fonts/fonts.conf").is_file()
+            and fallback_fonts.is_file()
+        ):
+            environment["FONTCONFIG_FILE"] = str(fallback_fonts)
+        chromium = environment.get("PYROMIND_REPORT_CHROMIUM") or shutil.which(
+            "chromium"
+        )
+        with p.chromium.launch(
+            headless=True,
+            executable_path=chromium,
+            env=environment,
+            timeout=15000,
+        ) as browser:
+            yield browser
 
 
 def validate(directory: Path) -> dict:
@@ -176,15 +212,7 @@ def validate(directory: Path) -> dict:
                     f"A visible image could not be opened for sample {index + 1}"
                 )
 
-    chromium = os.environ.get("PYROMIND_REPORT_CHROMIUM") or shutil.which("chromium")
-    with (
-        sync_playwright() as p,
-        p.chromium.launch(
-            headless=True,
-            executable_path=chromium,
-            timeout=15000,
-        ) as browser,
-    ):
+    with report_browser() as browser:
         page = browser.new_page(viewport={"width": 1280, "height": 900})
         page.set_default_timeout(7000)
         errors = []
@@ -216,4 +244,7 @@ if __name__ == "__main__":
         print(json.dumps(validate(Path(sys.argv[1]))))
     except ValueError as error:
         print(f"BROWSER_VALIDATION: {error}")
+        raise SystemExit(1) from None
+    except AssertionError:
+        print("BROWSER_VALIDATION: Chromium did not render the expected report content")
         raise SystemExit(1) from None

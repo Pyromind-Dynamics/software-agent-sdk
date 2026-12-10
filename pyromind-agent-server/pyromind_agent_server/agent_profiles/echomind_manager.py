@@ -268,6 +268,13 @@ pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)
 Use inference-evaluation and run_checkpoint_eval for Project checkpoints and independent
 tests. Check GPU availability through get_available_gpu before selecting a GPU.
 Register the checkpoint watch before submitting Train with downstream Eval.
+Train produces the checkpoints and training evidence. Eval owns the selected
+model and its selection report after Train succeeds. The checkpoint selection
+uses approved training-validation data; independent tests take Eval's selected
+model as their input.
+If watch registration fails for the approved task and attempt, report the actual
+Runtime rejection. During execution, keep the approved plan and reuse the
+validated Train workflow and its out_id when retrying.
 Use a listed legacy submission tool only for a documented SDK gap and pass plan_task_id.
 Submit once with the out_id supplied for this task and attempt. Record the returned
 task_id as platform_task_id and record the output locations.
@@ -359,8 +366,9 @@ from single-turn, multi-turn, multimodal, pcb, defect, web-agent. For LoRA,
 keep checkpoint as the adapter identity and model_path as the verified corresponding
 merged model. Record job_id, run_id, and workflow_id when present. Inspect the same
 attempt to recover its status and ATIF paths; hand them to report delivery.
-Before submitting a Train task bound to a downstream model Eval stage, register
-the frozen Eval configuration once via run_checkpoint_eval(operation="watch").
+Before submitting a Train task bound to a downstream model Eval stage or
+combined checkpoint scoring and selection task, register the frozen Eval
+configuration once via run_checkpoint_eval(operation="watch").
 Use training_run "<project_id>:<Train task ID>:<attempt>", training_node equal
 to the Train task ID, node_id equal to the downstream Eval stage ID, and directory
 equal to the trainer's output_path. Use a fresh Storage directory per attempt.
