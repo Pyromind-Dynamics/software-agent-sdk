@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import shlex
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -13,7 +14,11 @@ from pyromind_sdk.terminal import (
     build_terminal_websocket_url,
 )
 
+from harness_adapter.actor_workspace import ActorWorkspace
+from harness_adapter.codex_adapter.actor_manager import ActorExecutionManager
+from harness_adapter.codex_adapter.actor_process import ActorProcess
 from harness_adapter.codex_adapter.rpc import CodexRpcError
+from harness_adapter.codex_adapter.terminal_channel import RpcProcess, TerminalProcess
 from harness_adapter.sandbox_runtime import SandboxExecutionManager
 from harness_adapter.sandbox_workspace import SandboxWorkspace
 from harness_adapter.session_files import SessionFiles
@@ -58,16 +63,16 @@ class SandboxEndpoint(BaseModel):
 
 @dataclass(slots=True)
 class PlatformExecutor:
-    manager: SandboxExecutionManager
+    manager: SandboxExecutionManager | ActorExecutionManager
     files: SessionFiles
-    workspace: SandboxWorkspace
+    workspace: SandboxWorkspace | ActorWorkspace
     endpoint: SandboxEndpoint = field(repr=False)
     identity: ExecutorIdentity
 
     @classmethod
     async def prepare(
         cls,
-        manager: SandboxExecutionManager,
+        manager: SandboxExecutionManager | ActorExecutionManager,
         files: SessionFiles,
         context: ToolExecutionContext,
     ) -> PlatformExecutor:
@@ -75,7 +80,10 @@ class PlatformExecutor:
         workspace = await manager.workspace(context, files)
         bootstrap = Path(__file__).with_name("remote_bootstrap.py")
         digest = hashlib.sha256(bootstrap.read_bytes()).hexdigest()[:20]
-        remote = f"/tmp/pyromind-codex-bootstrap-{digest}.py"
+        directory = (
+            workspace.working_dir if isinstance(workspace, ActorWorkspace) else "/tmp"
+        )
+        remote = f"{directory}/pyromind-codex-bootstrap-{digest}.py"
         await asyncio.to_thread(workspace.checked_file_upload, bootstrap, remote)
         result = await asyncio.to_thread(
             workspace.execute_command,
@@ -105,6 +113,15 @@ class PlatformExecutor:
         return cls(manager, files, workspace, endpoint, identity)
 
     def command_prefix(self) -> tuple[str, ...]:
+        identity = (
+            ()
+            if isinstance(self.workspace, ActorWorkspace)
+            else (
+                "--reuid=" + str(self.identity.uid),
+                "--regid=" + str(self.identity.gid),
+                "--clear-groups",
+            )
+        )
         return (
             "env",
             "-i",
@@ -113,14 +130,27 @@ class PlatformExecutor:
             "HOME=" + self.identity.home,
             "LANG=C.UTF-8",
             "setpriv",
-            "--reuid=" + str(self.identity.uid),
-            "--regid=" + str(self.identity.gid),
-            "--clear-groups",
+            *identity,
             "--bounding-set=-all",
             "--inh-caps=-all",
             "--ambient-caps=-all",
             "--no-new-privs",
             "--",
+        )
+
+    def process(self, command: Sequence[str]) -> RpcProcess:
+        if isinstance(self.workspace, ActorWorkspace):
+            return ActorProcess(
+                self.workspace.transport, self.workspace.working_dir, command
+            )
+        return TerminalProcess(self.endpoint.terminal_connection, command)
+
+    @property
+    def control_python(self) -> str:
+        return (
+            "python3"
+            if isinstance(self.workspace, ActorWorkspace)
+            else "/usr/bin/python3"
         )
 
     async def write_private_text(

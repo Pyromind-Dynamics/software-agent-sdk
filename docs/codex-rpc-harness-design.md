@@ -254,16 +254,56 @@ export PYROMIND_HARNESS_BACKEND=pi
 export PYROMIND_ECHOMIND_HARNESS_BACKEND=codex
 export PYROMIND_CODEX_BINARY=/opt/codex/bin/codex
 export PYROMIND_CODEX_BASE_URL=https://your-model-gateway.example/v1
-export PYROMIND_CODEX_RPC_TIMEOUT=60
+export PYROMIND_CODEX_RPC_TIMEOUT=120
 export PYROMIND_CODEX_STARTUP_TIMEOUT=600
 # PYROMIND_CODEX_API_KEY 从服务端 Secret 注入，不写入镜像或会话文件。
 ```
 
 未设置专用网关和 Key 时，分别复用现有 `LLM_BASE_URL`、`OPENAI_API_KEY`。
-用户已配置的 `start_inference.sh` 和 `.env.test.local` 保持原样；测试驱动读取其实际值，
-不会将凭据复制到本 worktree。请求可使用 `llm: {}`，或明确指定 `gpt-6.1-sol`。
+2026-12-10 起，本分支的 `start_inference.sh` 默认设置全局后端为 Pi、新 EchoMind
+后端为 Codex，并在启动摘要分别显示两者。已有导出环境变量和 `.env.test.local` 可以覆盖
+默认值。请求可使用 `llm: {}`，或明确指定 `gpt-6.1-sol`。
 明确指定其他模型或其他网关会被拒绝；不静默改模型或转发请求携带的 Key。
 原有 `APP_ENV`、Pi terminal、平台签名 Secret、集群路由及实验数据库迁移仍按现有部署配置。
+
+本地启动 Codex 使用 `./start_inference.sh`，前端仍为 `http://localhost:5173`、
+服务为 `http://localhost:8000`。脚本仍安装 Pi runner，以支持已注册的 PiAdapter 和历史
+会话；这不代表新 EchoMind 会话使用 Pi。必须新建会话，历史会话按原有 harness 归属恢复。
+`start_actor_dev.sh` 准备固定 Actor 转发。设置 `PYROMIND_SANDBOX_ACTOR_URL` 和
+`PYROMIND_SANDBOX_ACTOR_TARGET` 后，Codex 的执行服务使用该 Actor；当前开发目标为
+`custom-user-1000063388/appv15`。未配置 Actor 时仍使用会话专属动态 sandbox。
+已有原生 thread 的动态 sandbox 会话保持原资源归属；尚未启动原生 thread 的排队消息
+可在明确切换配置后接入 Actor。Actor 绑定单独持久化，重启不会受旧 sandbox 记录影响。
+
+Actor 使用镜像中的 SDK 依赖与经过版本校验的宿主 SDK/平台 helper 包，不进行在线 pip
+安装；资源通过共享缓存按内容摘要同步。原生 exec-server 和 SDK listener 的双向帧
+通过每进程私有的临时序号文件及带偏移的 HTTP 输出转发，只有 loopback 认证桥交给
+Codex app-server。平台凭据留在可信主机，远端仍只获得本会话的短期代理票据。
+Actor 保留现有身份和空补充组，清除 capability 并启用 no-new-privs；不调用其不支持的
+setgroups。控制程序使用镜像 PATH 中的 python3。Actor 模式 RPC 默认等待 120 秒，
+动态模式保持 30 秒；均可通过 `PYROMIND_CODEX_RPC_TIMEOUT` 覆盖。
+冷启动期间先持久化消息、立即返回命令回执，并发布 running 状态；初始化和重连不再阻塞发送。
+
+### appv15 原生连接探针（2026-12-10）
+
+固定版本 `0.171.0-alpha.13` 已在 `custom-user-1000063388/appv15` 安装并真实运行。
+本机 Codex app-server 经临时 loopback 认证桥与 Actor 内的原生 exec-server 完成
+`environment/add`、`environment/info` 和 ready 握手，模型 `gpt-6.1-sol` 在该环境执行
+命令、写入中文文件并读回；另通过 Actor 文件 API 独立读回核对。原生 thread 为
+`01a25efe-2897-7d91-92d9-d9dc5eb2fef2`。没有 Pi 调用、平台 SDK 权限或训练提交。
+
+当前已接入的 Actor 协议使用 HTTP `/exec`、`/files`，文件接口拒绝 FIFO（HTTP 400），
+没有直接可用的 stdin WebSocket 入口。
+最初探针通过临时序号文件输入与带偏移的 Actor 输出观察转发原生 JSON 帧，保留原生工具循环。
+探针位于 `.pr/codex_appv15_probe.py`；产品接入实现位于 Codex Adapter 的
+`actor_manager.py` 和 `actor_process.py`，复用既有 exec-server 与 SDK 网关。
+已确认并终止探针自己的远端执行，Actor 本身及原数据保留。
+
+本 Actor 的 mount/user namespace 探测返回 EPERM，Landlock 系统调用返回 ENOSYS；
+原动态 sandbox 的 `setpriv --clear-groups` 启动方式也被 Actor 拒绝。
+因此连接成功不能证明共享 Actor 的会话隔离、SDK 票据隔离或完整恢复语义。
+当前接入用于显式配置的单账户开发 Actor；不同 cwd 不构成多租户文件系统隔离。
+多租户生产支持、独立身份/挂载隔离及长时间断线恢复仍需单独验收。
 
 平台 sandbox 只获得限时的本会话代理票据。代理目前开放节点契约、当前授权任务的查询
 和 Studio 创建，创建使用持久提交账本。任意代理 URL、跨集群、其他会话 out_id、凭据端点

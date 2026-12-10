@@ -5,7 +5,9 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from harness_adapter.actor_workspace import ActorTransport, ActorWorkspace
 from harness_adapter.business_tool_host import PlatformBusinessToolHost
+from harness_adapter.codex_adapter.actor_manager import ActorExecutionManager
 from harness_adapter.codex_adapter.platform_executor import (
     ExecutorIdentity,
     PlatformExecutor,
@@ -14,6 +16,7 @@ from harness_adapter.codex_adapter.platform_executor import (
 from harness_adapter.codex_adapter.platform_services import PlatformExecutionServices
 from harness_adapter.codex_adapter.product_tools import ProductHooks
 from harness_adapter.codex_adapter.sdk_tunnel import SDKRequest
+from harness_adapter.codex_adapter.state import CodexSessionStore, SessionRecord
 from harness_adapter.codex_adapter.terminal_bridge import TerminalExecServerBridge
 from harness_adapter.sandbox_runtime import SandboxExecutionManager
 from harness_adapter.sandbox_workspace import SandboxWorkspace
@@ -113,6 +116,43 @@ async def test_native_tools_do_not_export_harness_keys_to_workers(platform_execu
     output = await services.execute_tool(spec, context, "business_tool", {}, "call")
     assert "server-platform-key" not in json.dumps(output)
     assert "server-platform-key" not in json.dumps(prepared.environment_variables)
+
+
+async def test_actor_route_preserves_established_sandbox_sessions(
+    platform_execution, monkeypatch
+):
+    services, spec, context, _, _ = platform_execution
+    monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_URL", "http://localhost:8081")
+    monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_TARGET", "owner/appv15")
+    assert isinstance(services._manager(spec), ActorExecutionManager)
+    files = SessionFiles(services._root / spec.conversation_id, namespace="codex-tools")
+    files.directory.mkdir(parents=True, exist_ok=True)
+    files.sandbox_path.write_text("{}")
+    state = CodexSessionStore(services._root, spec.conversation_id)
+    state.save(SessionRecord(spec=spec, cluster=context.x_cluster or "cn-east-1"))
+    assert isinstance(services._manager(spec), ActorExecutionManager)
+    record = state.load(context)
+    record.thread_id = "existing-native-thread"
+    state.save(record)
+    assert isinstance(services._manager(spec), SandboxExecutionManager)
+    (files.directory / "actor-workspace.json").write_text("{}")
+    assert isinstance(services._manager(spec), ActorExecutionManager)
+
+
+async def test_actor_launcher_uses_image_python_and_preserves_empty_groups(
+    platform_execution,
+):
+    services, spec, _, _, _ = platform_execution
+    executor = services._leases[spec.conversation_id].executor
+    executor.workspace = ActorWorkspace(
+        working_dir="/workspace/session",
+        transport=ActorTransport("http://localhost:8081", "owner/appv15"),
+    )
+    assert executor.control_python == "python3"
+    prefix = executor.command_prefix()
+    assert "--clear-groups" not in prefix
+    assert "--bounding-set=-all" in prefix
+    assert "--no-new-privs" in prefix
 
 
 async def test_a_new_turn_cannot_submit_an_existing_project_attempt_again(

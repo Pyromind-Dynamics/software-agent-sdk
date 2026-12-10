@@ -1,9 +1,9 @@
 import subprocess
 from pathlib import Path
 
-from harness_adapter.pi_adapter import fixed_actor_resources
+from harness_adapter import fixed_actor_resources
+from harness_adapter.fixed_actor_resources import prepare_actor_resources
 from harness_adapter.pi_adapter.actor_workspace import ActorTransport, ActorWorkspace
-from harness_adapter.pi_adapter.fixed_actor_resources import prepare_actor_resources
 from harness_adapter.pi_adapter.sandbox_runtime import resource_files
 
 

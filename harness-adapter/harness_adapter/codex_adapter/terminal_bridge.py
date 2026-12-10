@@ -11,6 +11,8 @@ from pydantic import SecretStr
 
 from harness_adapter.codex_adapter.rpc import MAX_FRAME_BYTES, CodexRpcError
 from harness_adapter.codex_adapter.terminal_channel import (
+    ProcessFactory,
+    RpcProcess,
     TerminalProcess,
     TerminalTarget,
 )
@@ -25,14 +27,16 @@ class TerminalExecServerBridge:
         *,
         command: Sequence[str],
         startup_timeout: float = 30,
+        process_factory: ProcessFactory | None = None,
     ) -> None:
         self._terminal_url = terminal_url
         self._command = tuple(command)
         self._timeout = startup_timeout
+        self._process_factory = process_factory
         self.token = SecretStr(secrets.token_urlsafe(32))
         self.url: str | None = None
         self._runner: web.AppRunner | None = None
-        self._channel: TerminalProcess | None = None
+        self._channel: RpcProcess | None = None
 
     async def start(self) -> None:
         if self._runner is not None:
@@ -65,8 +69,12 @@ class TerminalExecServerBridge:
             raise web.HTTPUnauthorized()
         if self._channel is not None or self._runner is None:
             raise web.HTTPConflict()
-        channel = TerminalProcess(
-            self._terminal_url, self._command, timeout=self._timeout
+        channel = (
+            self._process_factory(self._command)
+            if self._process_factory is not None
+            else TerminalProcess(
+                self._terminal_url, self._command, timeout=self._timeout
+            )
         )
         self._channel = channel
         local: web.WebSocketResponse | None = None
@@ -100,9 +108,7 @@ class TerminalExecServerBridge:
                 await local.close()
 
     @staticmethod
-    async def _to_remote(
-        local: web.WebSocketResponse, channel: TerminalProcess
-    ) -> None:
+    async def _to_remote(local: web.WebSocketResponse, channel: RpcProcess) -> None:
         async for message in local:
             if message.type != aiohttp.WSMsgType.TEXT:
                 return
@@ -112,6 +118,6 @@ class TerminalExecServerBridge:
             await channel.send(payload)
 
     @staticmethod
-    async def _to_local(channel: TerminalProcess, local: web.WebSocketResponse) -> None:
+    async def _to_local(channel: RpcProcess, local: web.WebSocketResponse) -> None:
         while True:
             await local.send_json(await channel.read())

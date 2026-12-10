@@ -22,6 +22,17 @@ async def _ignore(*args) -> None:
     pass
 
 
+@pytest.mark.parametrize("actor,expected", [(False, 30), (True, 120)])
+def test_actor_rpc_budget_allows_remote_skill_discovery(monkeypatch, actor, expected):
+    monkeypatch.delenv("PYROMIND_CODEX_RPC_TIMEOUT", raising=False)
+    monkeypatch.delenv("PYROMIND_SANDBOX_ACTOR_TARGET", raising=False)
+    if actor:
+        monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_TARGET", "owner/appv15")
+    assert CodexSettings.from_environment().request_timeout == expected
+    monkeypatch.setenv("PYROMIND_CODEX_RPC_TIMEOUT", "45")
+    assert CodexSettings.from_environment().request_timeout == 45
+
+
 @pytest.mark.parametrize(
     "configuration",
     [

@@ -59,6 +59,7 @@ class CodexSettings:
 
     @classmethod
     def from_environment(cls) -> CodexSettings:
+        default_timeout = "120" if os.getenv("PYROMIND_SANDBOX_ACTOR_TARGET") else "30"
         return cls(
             binary=os.getenv("PYROMIND_CODEX_BINARY", "codex"),
             base_url=(
@@ -69,7 +70,9 @@ class CodexSettings:
             api_key=SecretStr(
                 os.getenv("PYROMIND_CODEX_API_KEY") or os.getenv("OPENAI_API_KEY", "")
             ),
-            request_timeout=float(os.getenv("PYROMIND_CODEX_RPC_TIMEOUT", "30")),
+            request_timeout=float(
+                os.getenv("PYROMIND_CODEX_RPC_TIMEOUT", default_timeout)
+            ),
             startup_timeout=float(os.getenv("PYROMIND_CODEX_STARTUP_TIMEOUT", "600")),
         )
 

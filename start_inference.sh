@@ -62,7 +62,10 @@ esac
 
 export OPENAI_API_KEY
 export OPENROUTER_API_KEY
-export PYROMIND_HARNESS_BACKEND="pi"
+export PYROMIND_HARNESS_BACKEND="${PYROMIND_HARNESS_BACKEND:-pi}"
+export PYROMIND_ECHOMIND_HARNESS_BACKEND="${PYROMIND_ECHOMIND_HARNESS_BACKEND:-codex}"
+echo "Product default harness: ${PYROMIND_HARNESS_BACKEND}"
+echo "New EchoMind conversation harness: ${PYROMIND_ECHOMIND_HARNESS_BACKEND}"
 export PYROMIND_RUN_ARCHIVES_ENABLED=1
 # Studio, Storage and Sandbox route by this environment and the request region.
 export APP_ENV="${APP_ENV:-prod}"
@@ -327,10 +330,10 @@ if [[ ! -f "${PI_RUNTIME_DIR}/package.json" || ! -f "${PI_RUNTIME_DIR}/package-l
   exit 1
 fi
 
-echo "Installing Pi runtime dependencies..."
+echo "Installing Pi runtime dependencies for the registered Pi adapter and legacy sessions..."
 npm --prefix "${PI_RUNTIME_DIR}" ci --engine-strict
 
-echo "Building Pi runtime..."
+echo "Building the registered Pi adapter runtime (new EchoMind harness: ${PYROMIND_ECHOMIND_HARNESS_BACKEND})..."
 npm --prefix "${PI_RUNTIME_DIR}" run build
 
 node --input-type=module - "${PI_RUNTIME_DIR}" <<'JS'
@@ -357,6 +360,9 @@ cd "${SOFTWARE_AGENT_SDK_DIR}"
 echo "============================================"
 echo " Pyromind Agent Server"
 echo "============================================"
+echo " Default harness:   ${PYROMIND_HARNESS_BACKEND}"
+echo " New EchoMind:      ${PYROMIND_ECHOMIND_HARNESS_BACKEND}"
+echo " Codex binary:      ${PYROMIND_CODEX_BINARY:-codex}"
 echo " LLM Base URL:      ${LLM_BASE_URL}"
 echo " Node CA bundle:    ${NODE_EXTRA_CA_CERTS}"
 echo " Server root:       ${SOFTWARE_AGENT_SDK_DIR}"
@@ -376,7 +382,7 @@ echo " Kafka brokers:     ${KAFKA_URL:-cluster-internal default}"
 echo " Kafka group:       ${POD_NAME}"
 echo " Session API key:   $([[ -n "${SESSION_API_KEY}" ]] && echo configured || echo disabled)"
 echo " Host:              127.0.0.1"
-echo " Port:              8001"
+echo " Port:              8000"
 echo " Auto-reload:       enabled"
 echo "============================================"
 echo ""

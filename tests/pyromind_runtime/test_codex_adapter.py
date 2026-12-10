@@ -198,6 +198,94 @@ async def test_runtime_and_native_adapter_share_the_existing_creation_contract(
         await runtime.close()
 
 
+@pytest.mark.parametrize("restart_at", [None, "before_send", "after_accept"])
+async def test_first_message_is_durable_before_remote_startup(
+    adapter_setup, restart_at
+):
+    adapter, spec, context, services, clients = adapter_setup
+    release = asyncio.Event()
+
+    async def prepare(*args):
+        await release.wait()
+        return services.prepare.return_value
+
+    services.prepare.side_effect = prepare
+    runtime = ConversationRuntime(
+        adapter._root, {"codex": adapter}, default_harness_id="codex"
+    )
+    command = UserMessageCommand(
+        command_id="first-cold-message", content=(TextContent(text="首次消息"),)
+    )
+    try:
+        snapshot = await runtime.create_conversation(spec, context)
+        clients[0][0].running = False
+        if restart_at == "before_send":
+            await runtime.close()
+            runtime = ConversationRuntime(
+                adapter._root, {"codex": adapter}, default_harness_id="codex"
+            )
+        receipt = await asyncio.wait_for(
+            runtime.submit_command(spec.conversation_id, command, context), 0.5
+        )
+        assert receipt.status == "completed"
+        assert receipt.response == {"accepted": True, "queued": True}
+        if restart_at == "after_accept":
+            initialization = adapter._sessions[spec.conversation_id].initialization
+            assert initialization is not None
+            initialization.cancel()
+            await asyncio.gather(initialization, return_exceptions=True)
+            await runtime.close()
+            runtime = ConversationRuntime(
+                adapter._root, {"codex": adapter}, default_harness_id="codex"
+            )
+            restored = await asyncio.wait_for(
+                runtime.submit_command(spec.conversation_id, command, context), 0.5
+            )
+            assert restored == receipt
+        session = adapter._sessions[spec.conversation_id]
+        assert session.store.load(context).queued_user_inputs == {
+            command.command_id: command.content
+        }
+        assert (
+            await runtime.submit_command(spec.conversation_id, command, context)
+            == receipt
+        )
+        messages = []
+        for _ in range(20):
+            snapshot = await runtime.get_snapshot(spec.conversation_id, context)
+            messages = [
+                item
+                for item in snapshot.timeline
+                if item.kind == "message" and item.role == "user"
+            ]
+            if messages:
+                break
+            await asyncio.sleep(0.01)
+        assert len(messages) == 1
+        assert snapshot.status == "running"
+        assert not any(
+            call.args[0] == "turn/start"
+            for call in clients[-1][0].request.call_args_list
+        )
+        release.set()
+        await session.wait_started()
+        for _ in range(20):
+            if not session.record.queued_user_inputs:
+                break
+            await asyncio.sleep(0.01)
+        assert not session.record.queued_user_inputs
+        assert (
+            sum(
+                call.args[0] == "turn/start"
+                for call in clients[-1][0].request.call_args_list
+            )
+            == 1
+        )
+    finally:
+        release.set()
+        await runtime.close()
+
+
 async def test_disconnected_session_reconnects_without_repeating_a_turn(adapter_setup):
     adapter, spec, context, services, clients = adapter_setup
     handle = await _ready_session(adapter, spec, context)

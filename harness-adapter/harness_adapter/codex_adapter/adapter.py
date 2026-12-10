@@ -137,7 +137,16 @@ class CodexAdapter:
     ) -> SessionHandle:
         async with self._lock:
             current = self._sessions.get(conversation_id)
-            if current is not None and current.rpc.running:
+            if (
+                current is not None
+                and not current._closing
+                and not current.startup_failed
+                and (
+                    current.rpc.running
+                    or current.initialization is None
+                    or not current.initialization.done()
+                )
+            ):
                 current.record.authorize(context)
                 self.refresh_execution_context(self._handle(current), context)
                 return self._handle(current)
@@ -151,7 +160,12 @@ class CodexAdapter:
             session = self._thread(record, store, context)
             if current is not None:
                 session.events = current.events
-            await session.wait_started()
+            if record.thread_id or record.active_run or record.pending_completion:
+                await session.wait_started()
+            elif record.queued_inputs or record.queued_user_inputs:
+                for run_id, content in record.queued_user_inputs.items():
+                    session._user_message(run_id, content)
+                session.begin_start()
             self._sessions[conversation_id] = session
             return self._handle(session)
 
@@ -217,6 +231,13 @@ class CodexAdapter:
                 session.record.automatic_turns_suspended = False
                 session.context = context
                 session.store.save(session.record)
+                if not session.ready:
+                    session.events.put_nowait(
+                        session.translator.event(
+                            "status.changed", {"status": "running"}
+                        )
+                    )
+                session._user_message(command.command_id, command.content)
                 session.begin_start()
                 return {"accepted": True, "queued": True}
             return await session.run(command.command_id, command.content, context)

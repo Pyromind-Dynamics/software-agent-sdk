@@ -14,7 +14,9 @@ import httpx
 from pydantic import SecretStr, TypeAdapter, ValidationError
 from pyromind_sdk.token import async_fetch_token
 
+from harness_adapter.actor_workspace import ActorWorkspace
 from harness_adapter.business_tool_host import PlatformBusinessToolHost
+from harness_adapter.codex_adapter.actor_manager import ActorExecutionManager
 from harness_adapter.codex_adapter.environment import CodexEnvironment
 from harness_adapter.codex_adapter.execution import PreparedExecution
 from harness_adapter.codex_adapter.platform_executor import (
@@ -38,8 +40,10 @@ from harness_adapter.codex_adapter.sdk_tunnel import (
     SDKReply,
     SDKRequest,
 )
+from harness_adapter.codex_adapter.state import SessionRecord
 from harness_adapter.codex_adapter.terminal_bridge import TerminalExecServerBridge
 from harness_adapter.sandbox_runtime import SandboxExecutionManager
+from harness_adapter.sandbox_workspace import SandboxWorkspace
 from harness_adapter.sdk_environment import PLATFORM_SDK_INSTRUCTIONS
 from harness_adapter.session_files import SessionFiles
 from harness_adapter.submission_ledger import (
@@ -96,7 +100,10 @@ class PlatformExecutionServices:
         knowledge_directory: Path | None = None,
         platform_sdk_enabled: bool = True,
         resource_reporter: ResourceReporter | None = None,
-        manager_factory: Callable[[SessionSpec], SandboxExecutionManager] | None = None,
+        manager_factory: Callable[
+            [SessionSpec], SandboxExecutionManager | ActorExecutionManager
+        ]
+        | None = None,
     ) -> None:
         self._root = conversation_root.resolve()
         self.business_tools = business_tools
@@ -108,7 +115,9 @@ class PlatformExecutionServices:
         self._manager_factory = manager_factory or self._manager
         self._leases: dict[str, _Lease] = {}
 
-    def _manager(self, spec: SessionSpec) -> SandboxExecutionManager:
+    def _manager(
+        self, spec: SessionSpec
+    ) -> SandboxExecutionManager | ActorExecutionManager:
         names = spec.skill_allowlist
         if names is None:
             names = tuple(p.name for p in self._skills.iterdir() if p.is_dir())
@@ -124,6 +133,18 @@ class PlatformExecutionServices:
             resources.append((f".agents/skills/{name}", path))
         if self._knowledge is not None:
             resources.append(("knowledge", self._knowledge))
+        actor = ActorExecutionManager.from_environment(resources)
+        if actor is not None:
+            directory = self._root / spec.conversation_id
+            state = directory / "codex/session.json"
+            established_sandbox = (
+                (directory / "codex-tools/sandbox.json").exists()
+                and not (directory / "codex-tools/actor-workspace.json").exists()
+                and state.exists()
+                and SessionRecord.model_validate_json(state.read_text()).thread_id
+            )
+            if not established_sandbox:
+                return actor
         return SandboxExecutionManager(
             resource_roots=resources, terminal_readiness_timeout=180
         )
@@ -185,6 +206,7 @@ class PlatformExecutionServices:
             raise
         bridge = TerminalExecServerBridge(
             executor.endpoint.terminal_connection,
+            process_factory=executor.process,
             command=[
                 *executor.command_prefix(),
                 executor.identity.executable,
@@ -334,7 +356,8 @@ class PlatformExecutionServices:
             lease.executor.endpoint.terminal_connection,
             gateway.handle,
             command_prefix=lease.executor.command_prefix(),
-            python="/usr/bin/python3",
+            python=lease.executor.control_python,
+            process_factory=lease.executor.process,
         )
         lease.sdk = tunnel
         await tunnel.start()
@@ -350,9 +373,7 @@ class PlatformExecutionServices:
         executor = lease.executor
         home = executor.identity.home
         source = Path(__file__).with_name("sdk_python.py")
-        await asyncio.to_thread(
-            executor.workspace.checked_file_upload, source, home + "/sdk-entry.py"
-        )
+        await executor.write_private_text(home + "/sdk-entry.py", source.read_text())
         config = {
             "python": lease.sdk_python,
             "environment": {
@@ -365,7 +386,7 @@ class PlatformExecutionServices:
             },
         }
         await executor.write_private_text(home + "/sdk-config.json", json.dumps(config))
-        command = shlex.join(["/usr/bin/python3", home + "/sdk-entry.py"])
+        command = shlex.join([executor.control_python, home + "/sdk-entry.py"])
         config_path = shlex.quote(home + "/sdk-config.json")
         await executor.write_private_text(
             home + "/sdk-python",
@@ -388,7 +409,15 @@ class PlatformExecutionServices:
         workspace = await lease.executor.manager.workspace(
             control, lease.executor.files
         )
-        lease.executor.workspace.refresh_binding(workspace)
+        if isinstance(lease.executor.workspace, SandboxWorkspace):
+            if not isinstance(workspace, SandboxWorkspace):
+                raise CodexRpcError("Execution transport changed; reattach")
+            lease.executor.workspace.refresh_binding(workspace)
+        elif not isinstance(workspace, ActorWorkspace) or (
+            workspace.transport != lease.executor.workspace.transport
+            or workspace.working_dir != lease.executor.workspace.working_dir
+        ):
+            raise CodexRpcError("Actor execution binding changed; reattach")
         lease.executor.endpoint = endpoint
         self._remember_secret(lease, endpoint.api_key)
         if lease.sdk is not None and not lease.sdk.active:

@@ -5,6 +5,7 @@ import json
 import secrets
 import shlex
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Protocol
 
 import aiohttp
 from pydantic import SecretStr
@@ -14,6 +15,16 @@ from harness_adapter.codex_adapter.rpc import MAX_FRAME_BYTES, CodexRpcError, Rp
 
 
 type TerminalTarget = SecretStr | Callable[[], Awaitable[tuple[SecretStr, SecretStr]]]
+
+
+class RpcProcess(Protocol):
+    async def start(self) -> None: ...
+    async def close(self) -> None: ...
+    async def read(self) -> RpcObject: ...
+    async def send(self, payload: RpcObject) -> None: ...
+
+
+type ProcessFactory = Callable[[Sequence[str]], RpcProcess]
 
 
 class TerminalProcess:

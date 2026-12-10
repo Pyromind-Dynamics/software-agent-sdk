@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr
 
 from harness_adapter.codex_adapter.rpc import CodexRpcError, RpcObject
 from harness_adapter.codex_adapter.terminal_channel import (
+    ProcessFactory,
     TerminalProcess,
     TerminalTarget,
 )
@@ -49,21 +50,24 @@ class SandboxSDKTunnel:
         command_prefix: Sequence[str] = (),
         python: str = "python3",
         lifetime: float = 3600,
+        process_factory: ProcessFactory | None = None,
     ) -> None:
         if lifetime <= 0:
             raise ValueError("SDK ticket lifetime must be positive")
         self.ticket = SecretStr(secrets.token_urlsafe(32))
         source = Path(__file__).with_name("sdk_proxy_process.py").read_text()
-        self._process = TerminalProcess(
-            terminal_url,
-            [
-                *command_prefix,
-                python,
-                "-u",
-                "-c",
-                source,
-                self.ticket.get_secret_value(),
-            ],
+        command = [
+            *command_prefix,
+            python,
+            "-u",
+            "-c",
+            source,
+            self.ticket.get_secret_value(),
+        ]
+        self._process = (
+            process_factory(command)
+            if process_factory is not None
+            else TerminalProcess(terminal_url, command)
         )
         self._handler = handler
         self._expires = time.monotonic() + lifetime

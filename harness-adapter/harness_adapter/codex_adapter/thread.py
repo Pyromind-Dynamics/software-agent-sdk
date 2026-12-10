@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import traceback
 from collections.abc import Callable
 from typing import Any
 
@@ -24,6 +26,8 @@ from pyromind_runtime.domain.events import HarnessEvent
 
 
 type RpcFactory = Callable[..., CodexRpcClient]
+
+logger = logging.getLogger(__name__)
 
 
 class CodexThread:
@@ -103,7 +107,16 @@ class CodexThread:
         try:
             async with asyncio.timeout(self.settings.startup_timeout):
                 await self.start()
-        except Exception:
+        except Exception as error:
+            logger.warning(
+                "Codex initialization failed conversation_id=%s error=%s frames=%s",
+                self.record.spec.conversation_id,
+                type(error).__name__,
+                [
+                    (frame.name, frame.lineno)
+                    for frame in traceback.extract_tb(error.__traceback__)
+                ],
+            )
             self.startup_failed = True
             self.events.put_nowait(
                 self.translator.event(

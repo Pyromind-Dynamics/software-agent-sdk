@@ -111,7 +111,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         return None
     raw_backend = os.getenv("PYROMIND_HARNESS_BACKEND")
     backend = (raw_backend or "pi").strip().lower()
-    if backend != "pi":
+    if backend not in {"pi", "codex"}:
         raise RuntimeError(f"Unsupported PYROMIND_HARNESS_BACKEND: {backend}")
     version_path = Path(
         os.getenv("PYROMIND_VERSION_DB_PATH")
