@@ -6,7 +6,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from harness_adapter.pi_adapter import persistence
+
+from harness_adapter import session_files as persistence
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.tool_output import (
     MIN_POLICY_INLINE_BYTES,

@@ -15,6 +15,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     planned_lora_bases,
     requires_lora_merge,
     sdk_inference_paths,
+    sdk_submission_paths,
     validate_evaluation_inputs,
 )
 from pyromind_runtime.application.plan_execution import (
@@ -330,6 +331,8 @@ def test_evaluation_binds_the_verified_train_retry(ledger_model, inference_graph
     assert bases == frozenset({"/models/base"})
     assert requires_lora_merge(adapter_eval)
     assert sdk_inference_paths(inference_graph, require_lora_merge=True) is None
+    with pytest.raises(ValueError, match="planned model inference"):
+        sdk_submission_paths(inference_graph, project, adapter_eval)
     _serve_lora(inference_graph)
     inference_graph["nodes"][-1]["data"]["config"]["lora_path"] = adapter
     inference_graph["nodes"][1]["data"]["config"]["command"] = (
@@ -340,6 +343,10 @@ def test_evaluation_binds_the_verified_train_retry(ledger_model, inference_graph
         inference_graph, require_lora_merge=True, expected_lora_bases=bases
     )
     assert paths
+    assert sdk_submission_paths(inference_graph, project, adapter_eval) == paths
+    inference_graph["nodes"][-1]["data"]["config"]["model_path"] = "/models/other"
+    with pytest.raises(ValueError, match="planned model inference"):
+        sdk_submission_paths(inference_graph, project, adapter_eval)
     validate_evaluation_inputs(
         project, adapter_eval, bound, *paths, require_bindings=True
     )
@@ -371,6 +378,80 @@ def test_evaluation_binds_the_verified_train_retry(ledger_model, inference_graph
             )[0]["business_status"]
             == "failed"
         )
+
+
+@pytest.mark.parametrize(
+    "change", [None, "model", "dataset", "extra_node", "score_only", "unbound"]
+)
+async def test_sdk_submission_checks_the_approved_graph_before_recording_an_attempt(
+    sdk_project_runtime, version_runtime, inference_graph, change, monkeypatch
+):
+    runtime, context, project = sdk_project_runtime
+    runtime.versions = version_runtime[0].versions
+    scope, task = project.conversation_id, project.plan.tasks[0]
+    graph = inference_graph
+    model = "/models/other" if change == "model" else "/models/merged"
+    dataset = (
+        "/workspace/train.jsonl" if change == "dataset" else "/workspace/eval.jsonl"
+    )
+    graph["nodes"][0]["data"]["config"]["model_path"] = model
+    graph["nodes"][1]["data"]["config"]["command"] = (
+        "python3 /workspace/eval/evaluate_inference.py --endpoint '$param' "
+        f"--model-reference {model} --dataset-path {dataset}"
+    )
+    if change == "extra_node":
+        graph["nodes"].append(
+            {"id": "extra", "data": {"nodeType": "ModelTrainSFTNode", "config": {}}}
+        )
+    elif change == "score_only":
+        graph["nodes"] = graph["nodes"][1:]
+        graph["edges"] = []
+    elif change == "unbound":
+        unbound = task.model_copy(
+            update={
+                "inputs": tuple(item for item in task.inputs if item.name != "model")
+            }
+        )
+        project = project.model_copy(
+            update={"plan": project.plan.model_copy(update={"tasks": (unbound,)})}
+        )
+        monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    if change is not None:
+        with pytest.raises(ValueError):
+            await runtime.bind_plan_submission(
+                scope, task.id, 1, context, workflow=graph
+            )
+        assert not runtime._store(scope).load_snapshot().external_tasks
+        return
+    assert (
+        await runtime.bind_plan_submission(scope, task.id, 1, context, workflow=graph)
+        is None
+    )
+    environment = await runtime.platform_sdk_context(scope, context)
+    entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
+    address = TaskCorrelation.model_validate_json(entry["out_ids"]["evaluation"])
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="sdk-evaluation-once",
+        status="Succeeded",
+        correlation=address,
+        trusted_platform=True,
+        auto_run=False,
+    )
+    await runtime.version_call(
+        scope,
+        VersionToolRequest(
+            action="bind_execution_metadata",
+            arguments={"task_id": "sdk-evaluation-once", "workflow": graph},
+        ),
+        "metadata",
+        context,
+    )
+    assert (
+        await runtime.bind_plan_submission(scope, task.id, 1, context, workflow=graph)
+        == "sdk-evaluation-once"
+    )
+    assert runtime._store(scope).load_pipeline_runs() == {}
 
 
 async def test_sdk_frozen_inference_is_accepted_without_a_legacy_pipeline(

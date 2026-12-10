@@ -3,23 +3,15 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from harness_adapter.execution_errors import (
+    FixedActorUnavailable as FixedActorUnavailable,
+    SandboxAuthorizationRequired as SandboxAuthorizationRequired,
+    SandboxEndpointError as SandboxEndpointError,
+)
+
 
 PROTOCOL_VERSION = 2
 MAX_FRAME_BYTES = 1024 * 1024
-
-
-class SandboxEndpointError(ValueError):
-    code: str
-
-
-class SandboxAuthorizationRequired(SandboxEndpointError):
-    """Sandbox access requires a new authenticated request."""
-
-    code = "sandbox_authorization_required"
-
-
-class FixedActorUnavailable(SandboxEndpointError):
-    code = "fixed_actor_unavailable"
 
 
 class PiProtocolError(RuntimeError):

@@ -95,7 +95,7 @@ async def test_publish_recovers_the_same_graph_without_revalidating(
         }
     )
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.business_tool_host.execute_validation_tool",
+        "harness_adapter.business_tool_host.execute_validation_tool",
         validate,
     )
     host = PiAdapter(
@@ -124,7 +124,7 @@ async def test_large_graph_publication_retains_status_and_artifact_within_frame_
 
     monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle)
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.business_tool_host.execute_validation_tool",
+        "harness_adapter.business_tool_host.execute_validation_tool",
         AsyncMock(
             return_value={
                 "is_error": False,
@@ -189,7 +189,7 @@ async def test_publication_retains_safe_failure_details_without_unconditional_mk
     diagnostic_logs = "\n".join(
         record.getMessage()
         for record in caplog.records
-        if record.name == "harness_adapter.pi_adapter.business_tool_host"
+        if record.name == "harness_adapter.business_tool_host"
     )
     assert "?path=" not in json.dumps(result) + diagnostic_logs
     assert "http://" not in json.dumps(result) + diagnostic_logs

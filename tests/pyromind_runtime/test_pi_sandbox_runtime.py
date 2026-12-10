@@ -60,6 +60,7 @@ class _FakeSandboxClient:
         files: dict[str, bytes] | None = None,
     ) -> None:
         self.base_url = "https://pre-api.pyromind.ai/api/v1"
+        self.exchange_base_url = self.base_url
         self.api_key = api_key
         self.cluster = "us-west-1"
         self.calls: list[str] = []
@@ -185,9 +186,7 @@ async def test_platform_sdk_is_prepared_in_the_execution_sandbox(
             return "", exit_code, False
         return _run_sandbox_command(client, kwargs["command"])
 
-    monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command", run
-    )
+    monkeypatch.setattr("harness_adapter.sandbox_runtime.run_terminal_command", run)
     if exit_code:
         with pytest.raises(RuntimeError, match="PI_PLATFORM_SDK_SETUP_FAILED"):
             await manager.sdk_python(_context(tmp_path), files)
@@ -240,9 +239,7 @@ async def test_remote_debug_budget_is_shared_and_resettable(
         )
         return result.stdout + result.stderr, result.returncode, False
 
-    monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command", run
-    )
+    monkeypatch.setattr("harness_adapter.sandbox_runtime.run_terminal_command", run)
     remote = Path(await manager.debug_state_path(context, files))
     assert remote == remote_root / DEBUG_STATE_RELATIVE_PATH
     assert json.loads(remote.read_text()) == {key: 2}
@@ -411,9 +408,7 @@ def _terminal_file_writes(monkeypatch: pytest.MonkeyPatch) -> None:
         client.files[path] = content
         client.calls.append(f"write:{path}")
 
-    monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.write_sandbox_file", write
-    )
+    monkeypatch.setattr("harness_adapter.sandbox_runtime.write_sandbox_file", write)
 
 
 def test_sandbox_settings_read_session_config_then_environment(monkeypatch) -> None:
@@ -502,7 +497,7 @@ def test_ensure_creates_and_prepares_a_sandbox(
         monkeypatch.delenv("PYROMIND_SANDBOX_IMAGE", raising=False)
     commands: list[str] = []
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: (commands.append(kwargs["command"]) or "", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -564,7 +559,7 @@ def test_ensure_requests_default_resources_without_session_overrides(
         monkeypatch.delenv(name, raising=False)
     client = _FakeSandboxClient()
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -597,7 +592,7 @@ def test_ensure_reuses_a_running_sandbox_without_repairing(
         return "", 0, False
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command", terminal
+        "harness_adapter.sandbox_runtime.run_terminal_command", terminal
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
 
@@ -625,7 +620,7 @@ def test_ensure_recreates_a_sandbox_using_the_former_pi_mount(
     )
     client = _FakeSandboxClient(status="running")
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -660,7 +655,7 @@ def test_ensure_rebuilds_a_running_sandbox_whose_terminal_is_dead(
         return "", 0, False
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command", terminal
+        "harness_adapter.sandbox_runtime.run_terminal_command", terminal
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
 
@@ -668,6 +663,53 @@ def test_ensure_rebuilds_a_running_sandbox_whose_terminal_is_dead(
 
     assert "delete:sbx-1" in client.calls
     assert "create:running" in client.calls
+
+
+async def test_new_sandbox_waits_for_terminal_without_recreating(
+    tmp_path: Path, files: PiSessionFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _FakeSandboxClient()
+    manager = SandboxExecutionManager(
+        client_factory=lambda context: client, terminal_readiness_timeout=10
+    )
+    probe = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(manager, "_reachable", probe)
+    monkeypatch.setattr("harness_adapter.sandbox_runtime.asyncio.sleep", AsyncMock())
+    monkeypatch.setattr(
+        "harness_adapter.sandbox_runtime.run_terminal_command",
+        lambda **kwargs: ("", 0, False),
+    )
+    await manager.ensure(_context(tmp_path), files)
+    assert probe.await_count == 2
+    assert client.calls.count("create:running") == 1
+    assert "delete:sbx-1" not in client.calls
+
+
+async def test_cleanup_failure_retains_resource_and_does_not_pause_twice(
+    tmp_path: Path, files: PiSessionFiles, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _FakeSandboxClient(status="paused")
+    files.save_sandbox({"sandbox_id": "sbx-1"})
+
+    def fail_delete(sandbox_id: str) -> None:
+        raise RuntimeError("Control plane unavailable")
+
+    monkeypatch.setattr(client, "delete", fail_delete)
+    manager = SandboxExecutionManager(client_factory=lambda context: client)
+    with pytest.raises(RuntimeError, match="Control plane unavailable"):
+        await manager.delete(_context(tmp_path), files)
+    assert files.load_sandbox() == {"sandbox_id": "sbx-1"}
+    assert "pause:sbx-1" not in client.calls
+
+
+async def test_pause_waits_for_the_control_plane(
+    tmp_path: Path, files: PiSessionFiles
+) -> None:
+    client = _FakeSandboxClient(status="running")
+    files.save_sandbox({"sandbox_id": "sbx-1"})
+    manager = SandboxExecutionManager(client_factory=lambda context: client)
+    await manager.pause(_context(tmp_path), files)
+    assert client.calls == ["get:sbx-1", "pause:sbx-1", "wait:sbx-1:paused"]
 
 
 async def test_business_tool_workspace_follows_sandbox_replacement(
@@ -680,7 +722,7 @@ async def test_business_tool_workspace_follows_sandbox_replacement(
         client, "create_and_wait", lambda *args, **kwargs: next(sandboxes)
     )
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     report = AsyncMock()
@@ -757,7 +799,7 @@ def test_ensure_refreshes_a_cached_endpoint_bundle(
         return client
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=factory)
@@ -795,7 +837,7 @@ def test_ensure_clears_the_legacy_storage_alias_from_a_running_sandbox(
     client = _FakeSandboxClient(status="running")
     commands: list[str] = []
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: (commands.append(kwargs["command"]) or "", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -824,7 +866,7 @@ def test_ensure_resumes_a_paused_sandbox(
     )
     client = _FakeSandboxClient(status="paused")
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -855,7 +897,7 @@ def test_ensure_waits_for_a_sandbox_that_is_still_starting(
 
     client = _FakeSandboxClient(status="Pending")
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -883,7 +925,7 @@ def test_ensure_recreates_a_sandbox_that_failed(
     )
     client = _FakeSandboxClient(status="error")
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -907,7 +949,7 @@ def test_ensure_recreates_a_sandbox_recorded_without_the_storage_mount(
     )
     client = _FakeSandboxClient(status="running")
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -957,7 +999,7 @@ def test_v6_sandbox_reuse_checks_the_actual_prepared_mount(
     )
     client = _FakeSandboxClient(existing=sandbox)
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -974,7 +1016,7 @@ def test_ensure_fails_fast_when_storage_is_not_mounted(
 ) -> None:
     client = _FakeSandboxClient(lookup_error=RuntimeError("not found"))
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 3, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -988,7 +1030,7 @@ def test_ensure_keeps_the_container_when_prepare_fails(
 ) -> None:
     client = _FakeSandboxClient()
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 3, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1019,7 +1061,7 @@ def test_ensure_adopts_the_container_left_behind_by_a_failed_create(
         create_error=RuntimeError("INSTANCE_EXIST: instance pi-conv-1 already exists"),
     )
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1057,7 +1099,7 @@ def test_ensure_unpacks_resources_from_one_archive(
         return _run_sandbox_command(client, command)
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         run_terminal_command,
     )
     manager = SandboxExecutionManager(
@@ -1114,7 +1156,7 @@ def test_ensure_reuses_the_cached_resource_archive(
         return _run_sandbox_command(client, str(kwargs["command"]))
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         run_terminal_command,
     )
     manager = SandboxExecutionManager(
@@ -1149,7 +1191,7 @@ def test_prewarm_starts_the_sandbox_before_the_first_touch(
     # first message, so the first tool call reuses them instead of waiting.
     client = _FakeSandboxClient()
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: _run_sandbox_command(client, str(kwargs["command"])),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1210,7 +1252,7 @@ def test_ensure_warms_the_dataflow_runtime_after_resources(
         return _run_sandbox_command(client, command)
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         run_terminal_command,
     )
     skills = _dataflow_skills(tmp_path)
@@ -1254,7 +1296,7 @@ def test_ensure_skips_the_dataflow_warmup_when_disabled(
     client = _FakeSandboxClient()
     commands: list[str] = []
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: (commands.append(kwargs["command"]) or "", 0, False),
     )
     manager = SandboxExecutionManager(
@@ -1280,7 +1322,7 @@ def test_ensure_survives_a_failed_dataflow_warmup(
         return ("", 0, False)
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         run_terminal_command,
     )
     manager = SandboxExecutionManager(
@@ -1306,7 +1348,7 @@ def test_ensure_reports_prepare_failures_that_are_not_a_missing_mount(
 ) -> None:
     client = _FakeSandboxClient()
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("mkdir: permission denied", 1, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1333,7 +1375,7 @@ def test_ensure_applies_pending_fork_from_materialized_source(
         return ("", 0, False)
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         run_terminal_command,
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1367,7 +1409,7 @@ def test_ensure_skips_copy_when_fork_source_never_materialized(
         return ("", 0, False)
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         run_terminal_command,
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1405,7 +1447,7 @@ def test_ensure_flushes_staged_workflow_into_a_running_sandbox(
         source_conversation_id=None, workflow_dsl="nodes: []\n"
     )
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        "harness_adapter.sandbox_runtime.run_terminal_command",
         lambda **kwargs: ("", 0, False),
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
@@ -1438,11 +1480,11 @@ def test_sandbox_workspace_maps_paths_for_upload_download_and_execute(
     assert workspace.storage_path == DEFAULT_MOUNT_PATH
     commands: list[str] = []
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_workspace.run_terminal_command",
+        "harness_adapter.sandbox_workspace.run_terminal_command",
         lambda **kwargs: (commands.append(kwargs["command"]) or "ok", 0, False),
     )
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.sandbox_workspace.write_sandbox_file",
+        "harness_adapter.sandbox_workspace.write_sandbox_file",
         lambda client, **kwargs: client.files.__setitem__(
             kwargs["path"], Path(kwargs["source"]).read_bytes()
         ),

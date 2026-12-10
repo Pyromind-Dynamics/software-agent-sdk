@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
+import select
 import shlex
 from importlib.metadata import version
 
 import pytest
-from aiohttp import ClientSession, ClientTimeout, web
+from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 from aiohttp.test_utils import TestServer
 
 from harness_adapter.pi_adapter import PiAdapter
@@ -22,6 +24,87 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.ports.harness import SessionSpec
 
 from .test_native_preparation import stream
+
+
+@pytest.fixture
+async def platform_terminal_pty(tmp_path):
+    workspace = tmp_path / "terminal-workspace"
+    workspace.mkdir()
+    processes = set()
+
+    async def stop(process: asyncio.subprocess.Process) -> None:
+        try:
+            await asyncio.wait_for(process.wait(), 0.1)
+            return
+        except TimeoutError:
+            pass
+        if process.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                process.terminate()
+        try:
+            await asyncio.wait_for(process.wait(), 3)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+
+    async def terminal(request):
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        master, slave = os.openpty()
+        process = await asyncio.create_subprocess_exec(
+            "/bin/sh",
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=workspace,
+            env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)},
+            start_new_session=True,
+        )
+        processes.add(process)
+        os.close(slave)
+        reader = asyncio.StreamReader()
+        protocol = asyncio.StreamReaderProtocol(reader)
+        pipe = os.fdopen(os.dup(master), "rb", buffering=0)
+        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+            lambda: protocol, pipe
+        )
+
+        async def output():
+            while data := await reader.read(65536):
+                await socket.send_bytes(data)
+
+        task = asyncio.create_task(output())
+
+        def write(data: bytes) -> None:
+            view = memoryview(data)
+            while view:
+                try:
+                    view = view[os.write(master, view) :]
+                except BlockingIOError:
+                    select.select([], [master], [], 5)
+
+        try:
+            await socket.send_json({"type": "ready"})
+            async for message in socket:
+                if message.type == WSMsgType.BINARY:
+                    await asyncio.to_thread(write, message.data)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            transport.close()
+            os.close(master)
+            await stop(process)
+            processes.discard(process)
+        return socket
+
+    app = web.Application()
+    app.router.add_get("/", terminal)
+    async with TestServer(app) as server:
+        try:
+            yield str(server.make_url("/")).replace("http:", "ws:"), workspace
+        finally:
+            await asyncio.gather(*(stop(process) for process in tuple(processes)))
 
 
 @pytest.fixture

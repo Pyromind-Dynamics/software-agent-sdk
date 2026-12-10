@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from harness_adapter.pi_adapter import sandbox_runtime
+from harness_adapter import sandbox_runtime
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.sandbox_runtime import (
     SandboxExecutionManager,

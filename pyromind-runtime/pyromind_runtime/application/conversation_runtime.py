@@ -89,6 +89,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_watch_task,
     inference_paths,
     model_evaluation_tasks,
+    sdk_submission_paths,
     submission_paths,
     validate_evaluation_inputs,
 )
@@ -3614,6 +3615,7 @@ class ConversationRuntime:
         *,
         tool_name: str | None = None,
         arguments: JsonObject | None = None,
+        workflow: JsonObject | None = None,
         platform_task_id: str | None = None,
         failed: bool = False,
     ) -> str | None:
@@ -3654,7 +3656,11 @@ class ConversationRuntime:
             rows = []
             if model_eval:
                 pipelines = await asyncio.to_thread(store.load_pipeline_runs)
-                paths = submission_paths(tool_name, arguments or {}, pipelines)
+                paths = (
+                    sdk_submission_paths(workflow, project, task)
+                    if workflow is not None
+                    else submission_paths(tool_name, arguments or {}, pipelines)
+                )
                 if any(item.task_id for item in task.inputs):
                     active = self._active.get(scope)
                     if active is None:
@@ -3668,7 +3674,9 @@ class ConversationRuntime:
                     rows = await self._plan_rows_for_execution(
                         project, store, rows, context
                     )
-                validate_evaluation_inputs(project, task, rows, *paths)
+                validate_evaluation_inputs(
+                    project, task, rows, *paths, require_bindings=workflow is not None
+                )
             snapshot = store.load_snapshot()
             for previous in snapshot.experiment_executions or ():
                 if previous.run_id == run.run_id and previous.platform_task_id:
@@ -3682,6 +3690,10 @@ class ConversationRuntime:
                             None,
                         )
                         saved_paths = inference_paths(prior)
+                        if saved_paths is None:
+                            saved_paths = verified_sdk_inference_paths(
+                                store, project, {task.id}, plan_rows=rows
+                            ).get(previous.platform_task_id)
                         if saved_paths is None:
                             raise ValueError(
                                 f"Attempt {attempt} has no model inference receipt; "

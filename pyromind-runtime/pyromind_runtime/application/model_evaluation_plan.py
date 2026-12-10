@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
 from pyromind_common.platform.evaluation_jobs import sample_envelope
+from pyromind_common.platform.scene_core import validate_pipeline_topology
 from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
@@ -453,6 +454,23 @@ def sdk_inference_paths(
     )
     paths = {(match.model, match.dataset) for match in matches}
     return next(iter(paths)) if len(paths) == 1 else None
+
+
+def sdk_submission_paths(
+    workflow: JsonObject, project: ProjectView, task: ExperimentTask
+) -> tuple[str, str]:
+    paths = sdk_inference_paths(
+        workflow,
+        require_lora_merge=requires_lora_merge(task),
+        expected_lora_bases=planned_lora_bases(project, task),
+    )
+    if paths is None:
+        raise ValueError("SDK submission requires the planned model inference graph")
+    try:
+        validate_pipeline_topology(workflow, require_inference=True)
+    except (KeyError, TypeError):
+        raise ValueError("SDK submission has an invalid inference topology") from None
+    return paths
 
 
 class SDKInferenceNode(NamedTuple):

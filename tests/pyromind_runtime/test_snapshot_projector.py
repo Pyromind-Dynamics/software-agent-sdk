@@ -290,6 +290,38 @@ def external_wait_snapshot():
     )
 
 
+@pytest.mark.parametrize("terminal_status", ["succeeded", "failed"])
+def test_late_platform_terminal_preserves_a_resumed_main_turn(
+    external_wait_snapshot, terminal_status
+):
+    projector = SnapshotProjector()
+    running = projector.reduce(
+        external_wait_snapshot,
+        _event(1, "status.changed", {"status": "running"}).model_copy(
+            update={"run_id": "resumed-run"}
+        ),
+    )
+    completed = projector.reduce(
+        running,
+        _event(
+            2,
+            "external_task.completed",
+            {"task_id": "task-1", "status": terminal_status},
+        ),
+    )
+    assert completed.external_tasks[0].status == terminal_status
+    assert completed.status == "running"
+    assert completed.active_run_id == "resumed-run"
+    settled = projector.reduce(
+        completed,
+        _event(3, "status.changed", {"status": "idle"}).model_copy(
+            update={"run_id": "resumed-run"}
+        ),
+    )
+    assert settled.status == "idle"
+    assert settled.active_run_id is None
+
+
 @pytest.mark.parametrize("status", ["idle", "finished"])
 @pytest.mark.parametrize("task_status", ["pending", "running"])
 def test_main_completion_yields_until_external_task_callback(

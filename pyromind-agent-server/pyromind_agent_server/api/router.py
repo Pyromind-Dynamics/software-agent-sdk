@@ -258,19 +258,35 @@ def create_product_router(
                 raise HTTPException(422, detail="Workflow execution is not enabled")
         conversation_id = uuid4().hex
         conversations_dir = get_conversation_service(request).conversations_dir
-        selected = profile.for_model(body.llm.model or os.getenv("LLM_MODEL"))
+        try:
+            selected = profile.for_creation(
+                body.llm.model or os.getenv("LLM_MODEL"),
+                explicit_model="model" in body.llm.model_fields_set,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, detail=str(exc)) from exc
+        model_configuration = body.llm.model_dump(mode="json")
+        if selected.server_managed_model:
+            model_configuration = {
+                name: value
+                for name, value in model_configuration.items()
+                if name == "model"
+                or (name == "base_url" and name in body.llm.model_fields_set)
+            }
+        if selected.default_model_id:
+            model_configuration["model"] = selected.default_model_id
         spec = SessionSpec(
             conversation_id=conversation_id,
             user_id=context.user_id,
             workspace_root=str(conversations_dir / conversation_id),
             initial_message=((TextContent(text=body.message),) if body.message else ()),
             workflow_xyflow=body.workflow_xyflow,
-            model_configuration=body.llm.model_dump(mode="json"),
+            model_configuration=model_configuration,
             user_input_enabled=body.user_input_enabled
             or profile.preparation_policy is not None,
             extra=body.extra,
             profile_id=profile.profile_id,
-            harness_id=profile.harness_id,
+            harness_id=selected.harness_id,
             product_instructions=selected.instructions,
             tool_allowlist=profile.tool_allowlist,
             skill_allowlist=profile.skill_allowlist,

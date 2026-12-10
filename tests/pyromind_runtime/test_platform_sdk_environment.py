@@ -11,7 +11,7 @@ import httpx
 import pytest
 from pyromind_sdk import PyroMindAPIClient
 
-import harness_adapter.pi_adapter.business_tool_host as host_module
+import harness_adapter.business_tool_host as host_module
 from harness_adapter.pi_adapter.actor_workspace import (
     ActorStartupUnconfirmed,
     ActorTransport,

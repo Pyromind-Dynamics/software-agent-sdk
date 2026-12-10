@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 
+from harness_adapter.codex_adapter import CodexAdapter
+from harness_adapter.codex_adapter.platform_services import PlatformExecutionServices
 from harness_adapter.pi_adapter import PiAdapter
 from pyromind_agent_server import bootstrap
 from pyromind_agent_server.app import create_app
@@ -18,11 +20,12 @@ def test_removed_openhands_adapter_cannot_be_imported():
 
 @pytest.mark.parametrize("configured", [None, "pi"])
 @pytest.mark.parametrize("sdk_enabled", [True, False])
-async def test_product_runtime_registers_only_pi(
+async def test_product_runtime_preserves_pi_and_registers_lazy_codex(
     tmp_path, monkeypatch, configured, sdk_enabled
 ):
     monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.setenv("PYROMIND_PI_TERMINAL_BACKEND", "os-sandbox")
+    monkeypatch.setenv("PYROMIND_CODEX_BASE_URL", "unused-invalid-provider")
     if configured is None:
         monkeypatch.delenv("PYROMIND_HARNESS_BACKEND", raising=False)
     else:
@@ -39,11 +42,16 @@ async def test_product_runtime_registers_only_pi(
     assert runtime is not None
     try:
         assert runtime.default_harness_id == "pi"
-        assert set(runtime.adapters) == {"pi"}
+        assert set(runtime.adapters) == {"pi", "codex"}
         assert runtime._workflows is None
         adapter = runtime.adapters["pi"]
         assert isinstance(adapter, PiAdapter)
         assert adapter._platform_sdk_configured is sdk_enabled
+        native = runtime.adapters["codex"]
+        assert isinstance(native, CodexAdapter)
+        assert native._settings_value is None
+        assert isinstance(native._services, PlatformExecutionServices)
+        assert native._services._sdk_enabled is sdk_enabled
         hook = adapter._business_tools.training_artifact_hook
         assert hook is not None
         record = AsyncMock(return_value=1)

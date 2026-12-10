@@ -96,7 +96,7 @@ def test_actor_command_recovers_without_replaying_or_duplicating_output(
         clock[0] += seconds
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.actor_workspace.time",
+        "harness_adapter.actor_workspace.time",
         SimpleNamespace(monotonic=lambda: clock[0], sleep=advance),
     )
     failures = 5
@@ -179,7 +179,7 @@ def test_actor_initial_receipt_recovery_waits_only_for_unconfirmed_registration(
         clock[0] += seconds
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.actor_workspace.time",
+        "harness_adapter.actor_workspace.time",
         SimpleNamespace(monotonic=lambda: clock[0], sleep=advance),
     )
     launches = []
@@ -255,9 +255,7 @@ def test_uncertain_sdk_activation_does_not_reinstall_or_repeat_the_command():
 def test_actor_readiness_stops_on_rejection_or_exhausted_reconnect_budget(
     monkeypatch, status
 ):
-    monkeypatch.setattr(
-        "harness_adapter.pi_adapter.actor_workspace._RECONNECT_TIMEOUT", 0.01
-    )
+    monkeypatch.setattr("harness_adapter.actor_workspace._RECONNECT_TIMEOUT", 0.01)
     requests = []
 
     def handle_request(_transport, req: httpx.Request) -> httpx.Response:

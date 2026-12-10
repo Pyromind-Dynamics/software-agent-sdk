@@ -11,7 +11,7 @@ from zipfile import ZipFile
 
 from packaging.requirements import Requirement
 
-from harness_adapter.pi_adapter import platform_helper_bundle as bundle
+from harness_adapter import platform_helper_bundle as bundle
 
 
 def test_helper_wheel_installs_and_imports_without_host_packages(tmp_path):

@@ -243,7 +243,7 @@ async def test_artifact_failure_is_an_sdk_error_without_discarding_validation(
         }
 
     monkeypatch.setattr(
-        "harness_adapter.pi_adapter.business_tool_host.execute_validation_tool",
+        "harness_adapter.business_tool_host.execute_validation_tool",
         validate,
     )
     publish = AsyncMock(

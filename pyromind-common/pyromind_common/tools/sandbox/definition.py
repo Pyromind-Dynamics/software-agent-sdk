@@ -23,7 +23,8 @@ import secrets
 import shlex
 import ssl
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, Self, cast
 
@@ -38,7 +39,8 @@ from pyromind_sdk.client.models import (
     SandboxType,
     VolumeMount,
 )
-from websockets.sync.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+from websockets.sync.client import ClientConnection, connect
 
 from pyromind_common.sdk.tool import (
     Action,
@@ -732,6 +734,26 @@ def _terminal_exit_code(text: str, marker: str) -> int | None:
     return int(matches[-1])
 
 
+@contextmanager
+def _terminal_connection(
+    url: str, ssl_context: ssl.SSLContext
+) -> Iterator[ClientConnection]:
+    for attempt in range(3):
+        try:
+            terminal = connect(url, ssl=ssl_context, open_timeout=30, close_timeout=5)
+        except InvalidStatus as error:
+            if error.response.status_code not in {429, 502, 503, 504} or attempt == 2:
+                raise
+        except (OSError, ConnectionClosed, InvalidHandshake):
+            if attempt == 2:
+                raise
+        else:
+            with terminal:
+                yield terminal
+            return
+        time.sleep(0.25 * (2**attempt))
+
+
 def run_terminal_command(
     *,
     base_url: str,
@@ -761,7 +783,7 @@ def run_terminal_command(
     marker = f"{_EXIT_MARKER}{secrets.token_hex(4)}"
     buffer = bytearray()
     timed_out = False
-    with connect(url, ssl=ssl_context, open_timeout=30, close_timeout=5) as terminal:
+    with _terminal_connection(url, ssl_context) as terminal:
         terminal.send((command + "\r\n").encode("utf-8", "replace"))
         terminal.send(f"echo {marker}:$?\r\n".encode("ascii"))
         deadline = time.monotonic() + timeout_seconds
@@ -955,7 +977,7 @@ def write_sandbox_file(
     token = secrets.token_hex(4)
     buffer = bytearray()
     timed_out = False
-    with connect(url, ssl=ssl_context, open_timeout=30, close_timeout=5) as terminal:
+    with _terminal_connection(url, ssl_context) as terminal:
         staged = True
         # The staging file has to exist before the first burst is written, so
         # an empty payload decodes from an empty file instead of failing.

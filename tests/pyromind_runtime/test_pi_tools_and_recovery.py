@@ -11,9 +11,9 @@ import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
 
+import harness_adapter.business_tool_host as business_tool_host_module
 import harness_adapter.pi_adapter.adapter as pi_adapter_module
-import harness_adapter.pi_adapter.business_tool_host as business_tool_host_module
-import harness_adapter.pi_adapter.sandbox_workspace as sandbox_workspace_module
+import harness_adapter.sandbox_workspace as sandbox_workspace_module
 from harness_adapter.pi_adapter import PiAdapter, resolve_pi_terminal_backend
 from harness_adapter.pi_adapter.adapter import (
     _copy_business_tool_outputs_for_fork,

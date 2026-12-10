@@ -940,7 +940,9 @@ class SnapshotProjector:
         updated = self._update_external_task(snapshot, event)
         if event.payload.get("kind") == "historical_experience":
             return updated
-        if self._background_status_locked(updated):
+        if self._background_status_locked(updated) or (
+            updated.status == "running" and updated.active_run_id is not None
+        ):
             return updated
         running = any(
             task.status in {"pending", "running"} for task in updated.external_tasks

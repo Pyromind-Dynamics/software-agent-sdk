@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from pyromind_agent_server.agent_profiles.echomind_manager import (
@@ -36,6 +37,31 @@ class ConversationProfile:
     preparation_policy: PreparationPolicy | None = None
     execution_only: bool = False
     model_prompts: ModelPrompts | None = None
+    backend_environment: str | None = None
+    backend_models: Mapping[str, str] = field(default_factory=dict)
+    default_model_id: str | None = None
+    server_managed_model: bool = False
+
+    def for_creation(
+        self, model_id: str | None, *, explicit_model: bool
+    ) -> ConversationProfile:
+        backend = self.harness_id
+        if self.backend_environment:
+            backend = (
+                os.getenv(self.backend_environment, backend or "pi").strip().lower()
+            )
+            if backend not in {self.harness_id, *self.backend_models}:
+                raise ValueError("Unsupported conversation backend configuration")
+        required = self.backend_models.get(backend or "")
+        if required and explicit_model and model_id != required:
+            raise ValueError(f"This profile requires model {required}")
+        actual = required or model_id
+        return replace(
+            self,
+            harness_id=backend,
+            default_model_id=actual,
+            server_managed_model=required is not None,
+        ).for_model(actual)
 
     def for_model(self, model_id: str | None) -> ConversationProfile:
         prompts = self.model_prompts
@@ -129,6 +155,8 @@ ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,
     harness_id="pi",
+    backend_environment="PYROMIND_ECHOMIND_HARNESS_BACKEND",
+    backend_models={"codex": "gpt-6.1-sol"},
     instructions=MODEL_TRAINING_LOOP
     + "\n\n"
     + """Prepare the requested execution with the skills in the current

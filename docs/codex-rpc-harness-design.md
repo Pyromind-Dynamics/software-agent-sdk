@@ -1,12 +1,12 @@
 # GPT-6.1 Sol 与 Codex RPC Harness 接入方案
 
-2026-12-03 · 实施前设计 · 适用于 software-agent-sdk 与现有测试前端
+2026-12-03 设计，2026-12-04 验证更新 · 适用于 software-agent-sdk 与现有测试前端
 
 ## 1. 技术决策与交付范围
 
 新会话的目标组合为开源 Codex CLI 的 app-server 和模型 ID `gpt-6.1-sol`。由现有 `ConversationRuntime` 调用新增的 `CodexAdapter`。Adapter 在受信服务侧按活跃 conversation 启动 app-server，通过 stdio 双向 JSON-RPC 驱动；模型可操作的工作区位于外部 sandbox。服务侧保管模型凭据，平台继续负责工作区、Storage 和 Studio 任务。现有工作流文件、计划确认、会话 API、SSE 和前端交互是验收基准。
 
-首轮验证以 EchoMind 的真实执行路径为准。Pi 同期注册，承担旧会话和未切换的 Profile。切换粒度为**新会话**。Pyromind 与 EchoMind 分别灰度。开通下一批的前提是该 Profile 的必需能力全部通过。本文描述拟实现的行为，尚未接入生产模型网关或集群。
+首轮验证以 EchoMind 的真实执行路径为准。Pi 同期注册，承担旧会话和未切换的 Profile。切换粒度为**新会话**。Pyromind 与 EchoMind 分别灰度。开通下一批的前提是该 Profile 的必需能力全部通过。实现和实际验证范围见文末记录；原生执行探测成功不等于产品全链路通过。
 
 ## 2. 现有代码决定的边界
 
@@ -93,7 +93,7 @@ RPC 工具回调以可信连接绑定的会话构造 ToolExecutionContext，忽�
 
 ## 8. EchoMind 产品验收路径
 
-1. 从现有 EchoMind 路由建立会话，创建/绑定 owner 的 Project，加载 preparation 的能力集。支持匹配任务中的 Init 基线和用户问答，set_preparation_plan 保存待审计划。按现有 UI 的 review_preparation 确认后切换到 development policy；保存已授权数据、预算和版本。平台 SDK 和动态工具都执行同一权限检查，防止终端或 Code Mode 绕过计划确认。
+1. 从现有 EchoMind 路由建立会话，创建/绑定 owner 的 Project，加载 preparation 的能力集。支持匹配任务中的 Init 基线和用户问答，set_preparation_plan 保存待审计划。按现有 UI 的 create_project（创建并启动）命令确认后切换到 development policy；保存已授权数据、预算和版本。review_preparation 用于重新审阅待更新的计划，不代替启动确认。平台 SDK 和动态工具都执行同一权限检查，防止终端或 Code Mode 绕过计划确认。
 2. development 阶段读取同一份 public_data/workflowPLAN.json。对 Dataset、Train、Eval 的每次授权尝试沿用 runtime 分配的 out_id 和依赖关系；真实提交取得 task_id 后记录回执并结束当前轮。Studio/Kafka 通知经现有注册表、任务关联、去重和调度处理；未知/冲突回调对账，不按用户提供的 ID 绑定。恢复后重新获取该 attempt 的 SDK 上下文。
 3. Runtime 继续负责分析、报告、产物和版本。独立角色使用独立 thread 和最小只读证据/报告写权限；不把主会话凭据和完整轨迹传给角色。EchoMind 公开回复遵循 Profile 标记及既有前端可见性，通用转换器接收展示策略或调用既有投影，避免写死产品名或标记。Pyromind 走其自身 Profile，不能复用 EchoMind 的 thread、Project 上下文或工具授权。
 4. 能力白名单须涵盖实际暴露面。将 read/find/grep/write/edit/terminal 的契约映射到实际工具，必要时加兼容工具；若原生 exec 可执行任意读写，不可只隐藏工具名来模拟只读。用文件系统/进程权限实施边界，关闭未授权的发现、MCP、全局 Skills、子 Agent 与插件入口，并验证嵌套 Code Mode 调用。阶段切换、取消和回调并发时重新检查 policy generation。
@@ -112,6 +112,177 @@ RPC 工具回调以可信连接绑定的会话构造 ToolExecutionContext，忽�
 **仓库合并门槛。** 增加边界测试防止 runtime 导入 Adapter、共享工具含 Profile 条件和新路由直连 Codex。运行 `uv run pytest tests/pyromind_runtime`，并运行现有 server 鉴权、Profile 路由、前端 EchoMind/Pyromind 事件隔离回归。覆盖 fork/回滚的 workspace 与会话历史一致性，旧数据、旧 Agent、Profile 白名单和跨 Profile 拒绝。真实平台测试用专属测试资源并记录资源回收。API 和持久化仅做兼容扩展；任何必须破坏兼容的字段变更单独版本化、写迁移测试。
 
 **运维与回退。** 日志关联 conversation、operation、turn、policy 版本、平台 task/out_id 与 sandbox 实例；监控进程常驻内存、并发、工具失败、401/403、断线重连、回执待核对数和重复提交。发生跨租户可见、重复训练提交或模型静默回退，立即停止新增 Codex 会话。回退开关只影响新会话；存量凭持久化 harness_id 路由，保持对应二进制/适配器可恢复，撤回危险能力时挂起执行并保留只读状态和已提交任务的回调。历史缺省归属沿用原读取逻辑，禁止重标 Pi checkpoint。待保留期、历史读取和在途任务全部处理完毕，再讨论退役 Pi。
+
+## 实施验证记录（2026-12-04）
+
+- 新网关已通过 `gpt-6.1-sol` Responses 请求和真实 CLI 会话验证；原生 Code Mode
+  执行、中文回复及动态业务工具回传可用。Server 现在同时注册 Pi 和 Codex，
+  Profile 只为新建 EchoMind 会话选择后端。公开模型和前端协议未修改。
+  真实 Eval 暴露出通用提交守卫只接受旧工具路径的缺口；经说明后，为
+  `ConversationRuntime.bind_plan_submission` 增加向后兼容的可选 `workflow` 参数，
+  复用已有 SDK 推理图、计划模型/数据及 LoRA 基模校验。旧工具调用仍走原守卫，
+  没有 Harness 条件或新的产品协议字段。
+- 动态 sandbox 的 authenticated terminal 支持运行 `exec-server --listen stdio`。
+  服务端可通过带短期认证的 loopback WebSocket 桥绑定原生远端环境，无需公开容器端口。
+  PTY 启动必须先关闭交互提示、bracketed paste 和行规程，再发送长命令和 JSON 帧。
+- 固定制品为 `0.171.0-alpha.13`。Linux npm 制品中的可执行路径为
+  `package/vendor/<target>/bin/codex`；安装器校验固定 SHA-512 摘要并拒绝越界路径及链接。
+  sandbox 默认镜像无需 Node 即可安装此制品。
+- 现场 Storage 根挂载为 `root:root 0700`，独立随机 UID 无法进入权威工作区。
+  动态 sandbox 继续使用平台镜像的执行身份（当前镜像为 UID 0），启动时清除
+  capabilities 并启用 `no_new_privs`。实测执行进程 `CapEff=0`、`NoNewPrivs=1`，
+  能在同一远端工作区写入并读回中文 JSON，环境中没有 harness 模型 Key。
+- 当前集群不支持再嵌套 bubblewrap namespace，原生 `workspace-write` 执行返回 ENOSPC。
+  已验证原生 `externalSandbox` policy 可在平台专属容器边界内执行。
+  该 policy 本身不提供只读文件隔离。独立分析/报告线程使用 `environments: []`，
+  不连接主会话、宿主或 sandbox 文件系统，不继承 Skills、平台 SDK 和主线程历史。
+  真实模型主动调用原生命令读取 `/etc/passwd` 时，被执行端以没有可用环境拒绝。
+  分析只接收传入证据；报告仅调用 Runtime 已有的 `list_evidence/read_evidence/submit_report`，
+  其路径、attempt 和报告校验仍由 Runtime 执行。固定 Actor 仍沿用 Pi。
+- 普通平台 SDK 已通过 terminal 隧道中的 loopback HTTP 代理测试，容器侧只使用
+  会话票据。真实 `PlatformExecutionServices` 已通过正常 SDK 查询训练节点元数据，测试容器
+  已确认删除。网关已装配 Runtime 的 SDK 上下文、计划 attempt 检查和任务回执注册。
+  SDK wrapper 每次执行前刷新当前 out_id，不把旧 shell 的任务身份用于下一次提交。
+- 创建接口先持久化会话及初始输入，异步准备远端执行环境；无初始输入的空会话不启动
+  容器。真实 EchoMind API 已返回 201（约 47–52 毫秒），原生 SDK 查询与最终回复已持久化。
+  初始化总时限由 `PYROMIND_CODEX_STARTUP_TIMEOUT` 控制，超时保留输入并允许重新 attach。
+  初始输入在产品 Store 建立后才调度。忙时用户输入持久排队，终态经现有 finalize_run
+  后继续。断线 attach 重连原生线程；未知 turn/训练提交不自动重发。策略切换创建新阶段
+  线程并撤销旧 SDK/执行通道，保留旧线程引用。模型身份和极少量非敏感 sandbox 配置可落盘。
+- 产品接口包括计划、受信的富交互评审、工作区初始化、无新资源的持久文件读取、Storage
+  绑定和既有数据处理回执。原生事件投影为既有消息、操作、用量和压缩事件；EchoMind
+  公开回复标记在 Adapter 内投影，原生 reasoning item 不向上暴露。
+- 真实分析和报告线程先以固定证据通过模型测试，随后对实际训练与独立评测生成报告，
+  通过受控回调读取证据并提交 JSON，两个交付报告均已登记为 ready。
+  已发现并修复用量字段与 Product
+  Store 的契约不匹配；SDK 查询和公开回复已能完整投影。一次空闲会话约四分钟后断线，
+  已补充平台应用层 ping/pong 和主动关闭保护，修复后的长时间空闲仍待真实验收。
+- 用户确认的数据为 `/datasets/hql_test/pcb_avi_recheck_0823_0828_test5`，已核对原始
+  3 条训练与 2 条验证数据；包含全部 5 条的 normalized 文件不作为独立训练集。
+  基模为 Storage 中的 Qwen3-VL-4B-Instruct。真实 Init 任务 1747 成功，2 条样本均完成
+  推理与评分（分类正确 1/2）；随后 `create_project` 确认返回 202。
+- 沙箱普通 SDK 已提交真实 Train 任务 1756。平台分配单张 H20-3e，日志记录显存约
+  150 GB；在 `Dataset.from_list` 因 `content` 混合字符串与列表而失败，尚未开始优化器
+  更新，无适配器产物。原始数据只读，修正仅在会话副本统一消息结构；独立检查确认
+  原始 3/2 条均复现 Arrow 错误，修正副本均可载入，逐条文本与图片引用未变。
+  测试控制器检查后批准新 attempt 2，普通 SDK 提交任务 1760；数据及模型加载成功，
+  随后因缺少 W&B 配置在训练开始回调中失败，未执行优化器更新。
+  经控制器审核最小 W&B 引用修正后，attempt 3 提交任务 1762 并成功完成。
+  `trainer_state.json` 确认 global_step=1、epoch=1、max_steps=1，训练 loss=2.5097、
+  验证 loss=2.5756；最终 LoRA 适配器约 11.8 MB、288 个张量，已核验可读。
+  两条验证预测已保存。独立 Eval 1766 已成功：合并最终 LoRA、推理并评分 2/2 条，
+  无请求错误、无复用预测，accuracy=0.5、macro-F1=1/3，与 Init 一致。
+  训练交付报告 v6、评测交付报告 v11 均已由独立报告线程生成、校验并登记为 ready；
+  实际评分端另输出 evaluation_report.html、metrics.json 及逐条预测。
+  三条训练和两条验证只用于接入冒烟，不据此宣称质量提升。
+  ready 只代表报告交付成功。独立训练报告的授权证据只包含提交时 Pending 回执及
+  final_model，缺少后来宿主核验的成功日志和 checkpoint，因而保留“无法确认成功”的
+  结论；评测报告也明确缺少独立可读的 Init 原始证据。最终验收记录另以实际平台终态、
+  trainer_state 和原始评分结果核对，不把报告登记等同于完整业务验收。
+- 任务回执持久化后，对本会话 app-server 进程组发送 SIGKILL，恢复后原生 threadId
+  保持不变。平台完整列表共检查 392 条，同名训练只有任务 1756，本地仅有一个训练提交
+  回执；未重做 Init 或重复提交 Train。现有 TaskMonitor 已将真实失败终态送回模型，
+  模型读取失败证据并保留任务事实。Kafka 端点的元数据连接实测失败，推送路径未验收。
+  1762 回执落盘后再次完整中断测试服务，约 145 秒恢复同一原生线程；平台完整列表
+  396 条中，1756、1760、1762 各自唯一。恢复后的真实成功终态触发
+  `callback:1762:succeeded` 轮次，模型自动核验产物并继续处理 Eval。
+  Eval 1766 的真实成功终态同样触发 `callback:1766:succeeded`，自动核验并生成报告。
+- 格式预览阶段再次出现执行连接断开，恢复后完成了后续训练、评测和报告。
+  间歇断线根因未确定。首次环境准备约 268 秒，
+  开放执行阶段的切换约 423 秒，其中资源同步约 284 秒、SDK 准备约 81 秒；
+  后续完整服务恢复约 159 秒。真实终端 130,000 字节中文输入及文件读回的摘要一致，
+  尚无证据把断线归因于简单帧长度限制。不据此承诺生产稳定性或低延迟。
+- 内部 Project 续跑通知没有显式 cluster；Adapter 改为沿用当前授权租约，仅对显式
+  cluster 做一致性检查。conversation、owner、Profile 和 SDK 提交的集群校验不放宽。
+  完整服务重启后，持久队列自动派发 attempt 2，没有依赖新用户消息重新触发。
+- 节点元数据原先可能含明文凭据默认值；SDK 网关现清除疑似凭据的字符串默认值，
+  保留 schema 结构和数值 token 参数。W&B 使用 `WANDB_API_KEY` 引用，服务端按当前
+  平台身份读取节点配置并仅在发往平台的创建请求中注入；明文或缺失引用在提交账本
+  写入前被拒绝。实际平台元数据已通过引用解析、原始请求不变和公开返回脱敏预检。
+  代理错误响应使用 SDK 可解析的结构，避免将授权拒绝误报为 AttributeError。
+  未确认的创建阻断其他新提交；已接受但尚未登记的回执须先恢复，历史 attempt
+  不允许重新绑定。正常重复请求仍重放原回执。
+  本次实际发现 W&B 默认凭据曾进入修复前的测试轨迹；远端缓存已清除，结束测试后
+  已脱敏本会话的 9 份本地历史文件（含 SQLite，保留行数并校验完整性）。
+  复扫 19,629 份测试观察文件未发现已知模型、平台、Cookie 或 W&B 凭据；远端
+  347 份当前会话文件及环境摘要检查亦无匹配。清理不能撤回此前已发送的模型上下文，
+  本次未更改或轮换共享平台凭据。
+- 原生历史副本恢复后，在真实网关执行 `thread/compact/start`，收到原生
+  `contextCompaction` 完成事件；原历史文件摘要保持不变，不替换原生压缩提示词。
+- 最新 Runtime 全量回归为 1731 通过、7 跳过（152.33 秒）。包含初始化超时、队列、
+  恢复和主动关闭回归；计划、SDK、终端及防重复聚焦测试 88 项通过，
+  鉴权、Profile 与 Pyromind 共存聚焦测试 15 项通过。
+  87 个实现及验证文件的 pre-commit（含 pyright 和架构依赖检查）通过，后续文档单独检查。
+  全部五个 workspace 包的 wheel/sdist 构建通过。
+  真实恢复还发现后台终态事件覆盖前台 running 状态的通用竞态，已在快照投影器保留
+  活跃前台轮次状态，新增成功/失败终态乱序测试；没有增加 Harness 条件或协议字段。
+  Server 全量回归有一个 HEAD 已存在的文本断言失败：
+  `test_generate_workflow_skill_uses_progressive_reference_disclosure`，其期望字符串
+  与现有 Skill 文本不一致；本接入未修改该 Skill 或放宽断言。
+- 最终完整平台列表核查 401 条，1756、1760、1762 和 Eval 1766 各自唯一；
+  平台列表不提供 out_id，平台核对以唯一任务名配合本地持久回执完成。
+  主测试服务已关闭，当前与遗留测试 sandbox 均已回收；不删除原始数据和模型产物。
+
+## 上游同步（2026-12-10）
+
+已将 `feat/echomind_v0` 的 27 个新提交快进合入当前分支，源提交为 `602fe9f3`。
+Pi 模块中的新增平台逻辑同步到共享实现，保留 Pi 兼容导出和 EchoMind 的 Codex 选型。
+
+平台 SDK 随上游升级到 `0.1.19.dev3`。终端连接在打开前按当前集群和 sandbox
+换取短期票据，使用 SDK 返回的集群地址，并通过 WebSocket 首帧认证；长期 Key
+不再作为终端 URL 参数。服务端转发 SDK 操作前同样先换取 HTTP 票据。
+远端 SDK 的 `/auth/token` 只返回本会话原有短期代理票据和固定 loopback 地址，
+不会转发平台凭据或开放 WebSocket/其他资源票据；后续操作仍逐次校验授权与有效期。
+SDK 换票保留 portal 地址，不使用已经切换到集群直连地址的客户端 base URL。
+
+本轮验证使用本地真实 SDK、PTY 和固定 CLI 的集成测试，未重新提交真实平台训练任务。
+上文 12 月 4 日的真实训练与评测证据对应合并前版本，不代表新 SDK 的真实集群复验。
+合并后 Runtime 与 Server 回归共 2744 通过、8 跳过；两项 Server 提示词断言与源分支
+现有 Skill/指令文本不符，相关文件未由本次合并改动。额外平台及 sandbox 测试
+100 项通过，Pi runner 360 项通过；86 个变更文件 pre-commit、Node 构建及类型检查通过。
+
+## 配置、部署与回退
+
+可信服务主机安装固定版本的开源 CLI `0.171.0-alpha.13`，并将可执行路径交给
+`PYROMIND_CODEX_BINARY`。远端 executor 由受信安装器按固定版本和 SHA-512 自动安装，
+不使用 sandbox 中任意预装的 `codex`。固定版本源码为
+[581161ab41e6](https://github.com/openai/codex/tree/581161ab41e643d942e1e1b5f561034060bf18e3)。
+
+```bash
+# 原有全局选型保留 Pi；以下开关只影响新建 EchoMind。
+export PYROMIND_HARNESS_BACKEND=pi
+export PYROMIND_ECHOMIND_HARNESS_BACKEND=codex
+export PYROMIND_CODEX_BINARY=/opt/codex/bin/codex
+export PYROMIND_CODEX_BASE_URL=https://your-model-gateway.example/v1
+export PYROMIND_CODEX_RPC_TIMEOUT=60
+export PYROMIND_CODEX_STARTUP_TIMEOUT=600
+# PYROMIND_CODEX_API_KEY 从服务端 Secret 注入，不写入镜像或会话文件。
+```
+
+未设置专用网关和 Key 时，分别复用现有 `LLM_BASE_URL`、`OPENAI_API_KEY`。
+用户已配置的 `start_inference.sh` 和 `.env.test.local` 保持原样；测试驱动读取其实际值，
+不会将凭据复制到本 worktree。请求可使用 `llm: {}`，或明确指定 `gpt-6.1-sol`。
+明确指定其他模型或其他网关会被拒绝；不静默改模型或转发请求携带的 Key。
+原有 `APP_ENV`、Pi terminal、平台签名 Secret、集群路由及实验数据库迁移仍按现有部署配置。
+
+平台 sandbox 只获得限时的本会话代理票据。代理目前开放节点契约、当前授权任务的查询
+和 Studio 创建，创建使用持久提交账本。任意代理 URL、跨集群、其他会话 out_id、凭据端点
+和其他写操作会被拒绝。文件通过既有用户 Storage 挂载；上传/签名/下载及需要业务 LLM
+凭据的 worker 完整兼容性尚未验收，不应据此宣称支持整个 SDK。
+Codex 不注册也不执行 `df_submit_pipeline`、`df_submit_evaluation`：现有 worker 路径会
+导出 harness 模型凭据，须先接入独立的业务凭据代理才能开放。Pi 的既有工具保持可用。
+
+原生训练 DSL 的 `PyroMindWandbConfigBuilderNode.wandb_api_key` 必须填写字面引用
+`WANDB_API_KEY`，并连接其 `wandb_config` 输出到 SFT 输入。引用来自当前平台账户可见的
+节点配置，不使用请求携带的明文或其他账户配置。配置缺失时不发出 Studio 创建请求；
+真实值不进入 sandbox、工作流副本或提交账本，平台侧按现有机制执行 W&B 节点。
+
+回退将 `PYROMIND_ECHOMIND_HARNESS_BACKEND` 改为 `pi` 并重启服务。该开关不重标旧会话；
+Pi 与 Codex 仍须同时注册，保留各自运行时和持久目录以恢复存量。Pi 数据继续读取原有
+`pi/`，共享工具实现通过兼容导出保留旧路径；Codex 状态和业务文件分别使用 `codex/`、
+`codex-tools/`。目前 Codex 不声明 fork/workflow rollback，调用方应按 capabilities 展示能力。
+真实单会话训练、TaskMonitor 终态恢复与报告已完成；Kafka 推送、生产并发、持续空闲
+稳定性与性能尚未验收，扩大灰度前须补齐。
 
 ## 核查入口
 

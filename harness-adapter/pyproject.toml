@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "Harness adapters for the Pyromind runtime"
 requires-python = ">=3.12"
 dependencies = [
+    "aiohttp>=3.13.3",
     "pyromind-runtime",
     "pyromind-common",
     "wheel>=0.45",

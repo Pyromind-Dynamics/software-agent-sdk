@@ -20,6 +20,7 @@ from pyromind_agent_server.accepted_workflow import (
     read_accepted_node_output,
     read_accepted_workflow,
 )
+from pyromind_agent_server.codex_bootstrap import build_codex_installation
 from pyromind_agent_server.config import (
     Config,
 )
@@ -200,7 +201,18 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         return await runtime.record_training_artifacts(scope, task_id, nodes, context)
 
     pi_adapter.set_training_artifact_hook(record_training_artifacts)
-    adapters: dict[str, HarnessAdapter] = {"pi": pi_adapter}
+    codex = build_codex_installation(
+        service.conversations_dir,
+        pipeline_runs=pipeline_runs,
+        resource_reporter=record_resource,
+        platform_sdk_enabled=(
+            config.platform_sdk_enabled if isinstance(config, Config) else True
+        ),
+    )
+    codex.tools.version_call = version_call
+    codex.tools.execution_call = execution_call
+    codex.tools.training_artifact_hook = record_training_artifacts
+    adapters: dict[str, HarnessAdapter] = {"pi": pi_adapter, "codex": codex.adapter}
     idle_eviction_seconds = int(
         os.getenv("PYROMIND_IDLE_CONVERSATION_EVICTION_SECONDS", "300")
     )
@@ -312,6 +324,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.preparation_revision,
         runtime.preparation_review,
     )
+    codex.bind(runtime)
 
     async def propose_runtime_resources(
         conversation_id: str, arguments: JsonObject, context: RequestContext
@@ -399,6 +412,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         }
 
     pi_adapter.set_runtime_resource_proposer(propose_runtime_resources)
+    codex.tools.set_runtime_resource_proposer(propose_runtime_resources)
     logger.info(
         "Pyromind product runtime ready: default_harness=%s "
         "PYROMIND_HARNESS_BACKEND=%s registered_harnesses=%s "

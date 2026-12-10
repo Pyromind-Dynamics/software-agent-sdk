@@ -77,6 +77,6 @@ async def test_deferred_product_service_initializes_pi_and_closes(
             assert response.status_code == 200
             runtime = app.state.product_runtime
             assert isinstance(runtime, ConversationRuntime)
-            assert set(runtime.adapters) == {"pi"}
+            assert set(runtime.adapters) == {"pi", "codex"}
             assert runtime.default_harness_id == "pi"
     assert app.state.product_runtime is None
