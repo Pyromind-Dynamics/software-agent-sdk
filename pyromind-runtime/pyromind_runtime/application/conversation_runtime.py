@@ -476,7 +476,8 @@ _PREPARATION_INIT_INSTRUCTION = (
     "requires calibration. Write the training_plan receipt to "
     "/workspace/agent-runs/<conversation_id>/prepare-init.json in the SDK "
     "submission command. After the verified baseline returns, "
-    "submit the plan for review and keep training pending user approval."
+    "save the plan and continue execution already authorized by the user. "
+    "Keep planning-only requests for review; ask only for new scope."
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -1842,6 +1843,21 @@ class ConversationRuntime:
                     error_summary=f"Studio evaluation {task_id}: {status}",
                     trusted_platform=True,
                 )
+            if (
+                terminal
+                and not receipt.get("score")
+                and not (known and known.resume_auto_run)
+            ):
+                self._queue_preparation_failure(
+                    store,
+                    f"preparation-init-failed:{task_id}",
+                    f"Studio Init task {task_id} ended with status {status}. "
+                    "Inspect its existing receipt and logs. Preserve the failed "
+                    "attempt and correct recoverable problems within the user's "
+                    "authorized scope. Stage a new Init attempt when needed and "
+                    "continue the current request. Honor later scope changes and "
+                    "stop requests; ask only for missing decisions or new scope.",
+                )
             if state.baseline and state.approved_reward and receipt.get("score"):
                 score = receipt_score(
                     pending,
@@ -1967,24 +1983,32 @@ class ConversationRuntime:
             return
         if not latest["receipt"].get("run_id"):
             return
+        run_id = str(latest["receipt"]["run_id"])
+        if not run_id.isascii() or not run_id.isdecimal():
+            return
+        self._queue_preparation_failure(
+            store,
+            f"preparation-eval-failed:{latest['id']}",
+            f"Baseline Eval Run {run_id} failed and automatic retries have ended. "
+            "Inspect the existing run and explain the failure. If a new evaluation is "
+            "needed within the approved scope, use the Prepare Init Studio workflow. "
+            "Continue work already authorized by the user; ask only for new scope.",
+        )
+
+    def _queue_preparation_failure(
+        self, store: FileProductStore, task_id: str, instruction: str
+    ) -> None:
         snapshot = store.load_snapshot()
         if snapshot.automatic_turns_suspended:
             return
-        task_id = f"preparation-eval-failed:{latest['id']}"
         if any(event.event_id == f"queued:{task_id}" for event in store.replay()):
-            return
-        run_id = str(latest["receipt"]["run_id"])
-        if not run_id.isascii() or not run_id.isdecimal():
             return
         self._queue_task(
             store,
             snapshot.conversation_id,
             task_id,
             "preparation_eval_failure",
-            f"Baseline Eval Run {run_id} failed and automatic retries have ended. "
-            "Inspect the existing run and explain the failure. If a new evaluation is "
-            "needed within the approved scope, use the Prepare Init Studio workflow. "
-            "Keep training pending user approval.",
+            instruction,
             origin_turn_id=latest_origin(snapshot),
         )
         self._schedule_notification_retry(snapshot.conversation_id)
@@ -2025,7 +2049,8 @@ class ConversationRuntime:
             "Verified preparation evidence is available. Continue the user's current "
             "request using these artifacts and the session’s preparation instructions. "
             "Honor a later change of scope or stop request. "
-            "Keep execution pending user approval.\n" + json.dumps(evidence),
+            "Continue execution already authorized by the user; ask only for new "
+            "scope.\n" + json.dumps(evidence),
             origin_turn_id=latest_origin(scope),
         )
         self._schedule_notification_retry(scope.conversation_id)
@@ -2278,7 +2303,10 @@ class ConversationRuntime:
                 )
             )
             self._notify_preparation(conversation_id, "project.changed")
-            await self._ensure_active(conversation_id, context)
+            if from_preparation_tool:
+                self._schedule_notification_retry(conversation_id)
+            else:
+                await self._ensure_active(conversation_id, context)
             return receipt
 
     async def enqueue_chat_requirement(
@@ -4009,6 +4037,111 @@ class ConversationRuntime:
         self._record_execution(store, baseline)
         return store.load_snapshot()
 
+    async def _recover_training_submissions(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        rows: list,
+        context: RequestContext,
+    ) -> bool:
+        """Recover owned Studio training when its callback has not arrived."""
+        if (
+            self._accepted_workflow_reader is None
+            or not project.cluster
+            or project.cluster != self._project_cluster(context)
+        ):
+            return False
+        stages = {stage.id for stage in project.plan.stages if stage.kind == "train"}
+        tasks = {task.id for task in project.plan.tasks if task.stage_id in stages}
+        graphs = validated_init_graphs(snapshot)
+        known = {task.task_id for task in snapshot.external_tasks}
+        restored = False
+        for row in rows:
+            if not isinstance(row, dict) or row.get("id") not in tasks:
+                continue
+            task_id = row.get("platform_task_id")
+            attempt = row.get("plan_attempt", row.get("attempt", 1))
+            if (
+                not isinstance(task_id, str)
+                or not task_id.isascii()
+                or not task_id.isdecimal()
+                or task_id in known
+                or type(attempt) is not int
+                or attempt < 1
+                or self.resolve_external_task_owner(task_id)
+                not in (None, project.conversation_id)
+            ):
+                continue
+            run = self._plan_attempt(snapshot, project, row["id"])
+            if (
+                (run is None and attempt != 1)
+                or run is not None
+                and (
+                    attempt != (run.plan_attempt or 1)
+                    or run.platform_task_id
+                    or run.platform_task_ids
+                )
+            ):
+                continue
+            try:
+                accepted = await self._accepted_workflow_reader(task_id, context)
+                workflow_id = accepted.get("id")
+                expected = (
+                    graphs.get(workflow_id) if isinstance(workflow_id, str) else None
+                )
+                if expected is None:
+                    continue
+                checkpoint_producer(expected)
+                original = portable_sdk_workflow(expected)
+                actual = portable_sdk_workflow(accepted)
+                for graph in (original, actual):
+                    nodes = graph.get("nodes")
+                    for node in nodes if isinstance(nodes, list) else []:
+                        data = node.get("data") if isinstance(node, dict) else None
+                        config = data.get("config") if isinstance(data, dict) else None
+                        if (
+                            isinstance(data, dict)
+                            and data.get("nodeType") == "PyroMindWandbConfigBuilderNode"
+                            and isinstance(config, dict)
+                            and config.get("wandb_api_key") == "Auto-fill"
+                        ):
+                            config["wandb_api_key"] = WORB_API_KEY_ENV
+                if any(
+                    original.get(key) != actual.get(key) for key in ("nodes", "edges")
+                ):
+                    continue
+                correlation = store.issue_task_correlation(
+                    TaskCorrelation(
+                        conversation_id=project.conversation_id,
+                        task_kind="workflow_run",
+                        cluster=project.cluster,
+                        execution=ProjectTaskReference(
+                            project_id=project.project_id,
+                            task_id=row["id"],
+                            attempt=attempt,
+                            plan_sequence=project.plan_sequence,
+                        ),
+                    )
+                )
+                self.register_external_task(
+                    project.conversation_id,
+                    {
+                        "task_id": task_id,
+                        "kind": "workflow_run",
+                        "status": "pending",
+                        "correlation": correlation.model_dump(
+                            mode="json", exclude_none=True
+                        ),
+                    },
+                )
+                await self._bind_sdk_project_task(store, task_id, correlation)
+            except (EvaluationStorageUnavailableError, OSError, ValueError):
+                continue
+            known.add(task_id)
+            restored = True
+        return restored
+
     async def _recover_dataset_submissions(
         self,
         store: FileProductStore,
@@ -4092,6 +4225,24 @@ class ConversationRuntime:
             }
             if not origins:
                 continue
+            retry_callbacks = ()
+            if attempt > 1:
+                previous_attempt = ProjectTaskReference(
+                    project_id=project.project_id,
+                    task_id=run.task_id,
+                    attempt=attempt - 1,
+                    plan_sequence=project.plan_sequence,
+                )
+                retry_callbacks = tuple(
+                    f"callback:{task.task_id}:{task.status}:"
+                    for task in snapshot.external_tasks
+                    if task.kind == "data_preparation"
+                    and task.status in {"failed", "error", "terminated"}
+                    and task.correlation is not None
+                    and task.correlation.execution == previous_attempt
+                    and task.correlation.cluster == project.cluster
+                    and store.verify_task_correlation(task.correlation)
+                )
             correlation = None
             receipt_workflow_id = None
             if active is not None:
@@ -4114,7 +4265,23 @@ class ConversationRuntime:
                         and signed.execution == reference
                         and signed.cluster == project.cluster
                         and signed.task_kind == "data_preparation"
-                        and signed.origin_run_id in origins
+                        and (
+                            signed.origin_run_id in origins
+                            or (
+                                signed.origin_run_id is not None
+                                and signed.origin_run_id.startswith(retry_callbacks)
+                            )
+                            or any(
+                                isinstance(item, TimelineOperation)
+                                and item.name == "validate_workflow_dsl"
+                                and item.status == "completed"
+                                and item.run_id == signed.origin_run_id
+                                and isinstance(item.details, dict)
+                                and item.details.get("workflow_id")
+                                == receipt.get("workflow_id")
+                                for item in snapshot.timeline
+                            )
+                        )
                         and store.verify_task_correlation(signed)
                         and isinstance(receipt.get("workflow_id"), str)
                     ):
@@ -4139,24 +4306,6 @@ class ConversationRuntime:
                 not in (None, project.conversation_id)
             ):
                 continue
-            retry_callbacks = ()
-            if attempt > 1:
-                previous_attempt = ProjectTaskReference(
-                    project_id=project.project_id,
-                    task_id=run.task_id,
-                    attempt=attempt - 1,
-                    plan_sequence=project.plan_sequence,
-                )
-                retry_callbacks = tuple(
-                    f"callback:{task.task_id}:{task.status}:"
-                    for task in snapshot.external_tasks
-                    if task.kind == "data_preparation"
-                    and task.status in {"failed", "error", "terminated"}
-                    and task.correlation is not None
-                    and task.correlation.execution == previous_attempt
-                    and task.correlation.cluster == project.cluster
-                    and store.verify_task_correlation(task.correlation)
-                )
             submission_origin = max(origins, key=origins.__getitem__)
             prior_requirement = (
                 max(
@@ -4372,6 +4521,10 @@ class ConversationRuntime:
                         plan_read_finished,
                     )
                 )
+                if await self._recover_training_submissions(
+                    store, snapshot, project, rows, active.context
+                ):
+                    snapshot = store.load_snapshot()
                 if await self._recover_dataset_submissions(
                     store, snapshot, project, rows, active.context
                 ):
@@ -12095,7 +12248,7 @@ class ConversationRuntime:
                 )
         if retired:
             return persisted
-        if normalized == "succeeded" and task.kind in {"workflow_run", "evaluation"}:
+        if terminal and task.kind in {"workflow_run", "evaluation"}:
             policy = store.preparation_policy()
             context = (
                 active.context if active else self._task_contexts.get(conversation_id)

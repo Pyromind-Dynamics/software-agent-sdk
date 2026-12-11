@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 
 import pytest
@@ -145,6 +146,33 @@ async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
             "revision": context.preparation_revision + 1,
         }
         assert preparation.get(owner).plan is not None and project is None
+
+
+async def test_plan_tool_returns_while_notification_dispatch_holds_lock(
+    queued_preparation,
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    active = runtime._active[owner.conversation_id]
+    async with active.notification_resume_lock:
+        result = await asyncio.wait_for(
+            runtime.preparation_call(
+                owner.conversation_id,
+                "set_preparation_plan",
+                request.model_copy(update={"start_execution": True}).model_dump(
+                    mode="json"
+                ),
+                context,
+            ),
+            timeout=2,
+        )
+    assert result["phase"] == "executing"
+    project = preparation.project(owner)
+    assert project is not None
+    queued = runtime._store(owner.conversation_id).load_snapshot().experiment_queue
+    assert queued is not None
+    assert [(item["kind"], item["task_id"]) for item in queued] == [
+        ("project_start", f"project-start:{project.project_id}")
+    ]
 
 
 @pytest.mark.parametrize("kind", ["requirement", "chat_message", "unknown_internal"])

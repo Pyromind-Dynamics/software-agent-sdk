@@ -835,6 +835,22 @@ class PiAdapter:
         result = await self._stage_runner(
             handle.session_id, role, evidence, context, tool, "stage_delivery"
         )
+        if (
+            result.get("accepted") is not True
+            and result.get("errorCode") == "model_error"
+            and "presentation" in evidence
+        ):
+            logger.info("Retrying Stage Report without optional presentation")
+            report_evidence = dict(evidence)
+            report_evidence.pop("presentation")
+            result = await self._stage_runner(
+                handle.session_id,
+                role,
+                report_evidence,
+                context,
+                tool,
+                "stage_delivery",
+            )
         if result.get("accepted") is not True:
             code = result.get("errorCode")
             if not isinstance(code, str) or re.fullmatch(r"[a-z_]{1,60}", code) is None:

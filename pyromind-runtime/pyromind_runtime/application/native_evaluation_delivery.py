@@ -44,6 +44,15 @@ def completed_model_evaluations(
             continue
         config = row["config"]
         task = tasks.get(row["node"])
+        if task is None:
+            candidates = [
+                task
+                for task in tasks.values()
+                if task.stage_id == row["node"] and task.id in required
+            ]
+            if len(candidates) != 1:
+                continue
+            [task] = candidates
         if task is None or task.id not in required:
             continue
         run = runs.get(task.id)

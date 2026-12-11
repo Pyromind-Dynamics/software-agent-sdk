@@ -7,7 +7,6 @@ import json
 import mimetypes
 import os
 import re
-import shutil
 import sys
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -65,9 +64,7 @@ def report_browser():
             and fallback_fonts.is_file()
         ):
             environment["FONTCONFIG_FILE"] = str(fallback_fonts)
-        chromium = environment.get("PYROMIND_REPORT_CHROMIUM") or shutil.which(
-            "chromium"
-        )
+        chromium = environment.get("PYROMIND_REPORT_CHROMIUM")
         with p.chromium.launch(
             headless=True,
             executable_path=chromium,

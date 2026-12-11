@@ -138,11 +138,23 @@ def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
 
 
 @pytest.mark.parametrize("custom_name", [False, True])
-@pytest.mark.parametrize("method", ["sft", "rule_rl", "rubric_rl"])
+@pytest.mark.parametrize(
+    ("method", "init_outcome", "suspended"),
+    [
+        ("sft", "Succeeded", False),
+        ("rule_rl", "Succeeded", False),
+        ("rubric_rl", "Succeeded", False),
+        ("sft", "Failed", False),
+        ("sft", "Terminated", False),
+        ("sft", "Failed", True),
+    ],
+)
 async def test_project_inherits_verified_sdk_init_without_resubmitting(
     preparation_setup,
     ready_request,
     method,
+    init_outcome,
+    suspended,
     custom_name,
     tmp_path,
 ):
@@ -400,10 +412,47 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ]
             # Only the verified evidence should start the planning turn.
             assert tracked[0].resume_auto_run is False
-            storage[out + "/report.json"] = pending_report
-            platform_status = "Succeeded"
             active = runtime._active[scope]
             active.context = replace(ctx, authorization="fixture")
+            if init_outcome != "Succeeded":
+                if suspended:
+                    product.append(
+                        ProductEvent(
+                            conversation_id=scope,
+                            type="execution.policy.updated",
+                            payload={"automatic_turns_suspended": True},
+                        )
+                    )
+                platform_status = init_outcome
+                await runtime.deliver_external_task_status(
+                    scope,
+                    task_id="task-123",
+                    status=init_outcome.lower(),
+                    trusted_platform=True,
+                )
+                recovery = runtime._read_recoveries.get(scope)
+                if recovery:
+                    await recovery
+                for _ in range(2):
+                    assert (await runtime.get_preparation(scope, ctx)).baseline is None
+                continuations = [
+                    event
+                    for event in product.replay()
+                    if event.type == "task.queued"
+                    and event.payload.get("kind") == "preparation_eval_failure"
+                ]
+                assert len(continuations) == (0 if suspended else 1)
+                if continuations:
+                    (continuation,) = continuations
+                    assert continuation.payload["task_id"] == (
+                        "preparation-init-failed:task-123"
+                    )
+                    instruction = continuation.payload["instruction"]
+                    assert isinstance(instruction, str)
+                    assert "authorized scope" in instruction
+                return
+            storage[out + "/report.json"] = pending_report
+            platform_status = "Succeeded"
             await runtime.deliver_external_task_status(
                 scope, task_id="task-123", status="succeeded", trusted_platform=True
             )
@@ -446,6 +495,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ]
             for notification in notifications:
                 assert digest in notification.hidden_text
+                assert "already authorized by the user" in notification.hidden_text
+                assert "pending user approval" not in notification.hidden_text
             assert not active.adapter.sent
 
         await verify_continuation([] if method == "rule_rl" else [run_id])

@@ -7,11 +7,11 @@ description: 模型效果评测的统一入口，包括基模 Benchmark、训后
 
 ### EchoMind 平台评测
 
-EchoMind 在项目启动前由 Main Agent 按下文生成、校验并提交 Studio Init 工作流，登记 Prepare 回执。项目内每个已保存的 checkpoint 和独立测试交给 Eval 子 Agent，使用 `run_checkpoint_eval`。选卡前调用 `get_available_gpu`，已知集群时传完整 `expected_cluster`。使用已确认的训练 Run、工作台节点 ID、step、冻结 Rubric、样本来源和模型路径。首次生成并保存自定义脚本，后续沿用 recipe、Rubric 和同一验证集。LoRA 记录 adapter 的 checkpoint 路径和对应已验证的合并模型。资源等待、凭据错误和不确定回执均留在原任务记录，查询沿用相同的 attempt。
+EchoMind 在项目启动前由 Main Agent 按下文生成、校验并提交 Studio Init 工作流，登记 Prepare 回执。项目内的 checkpoint 评测和训后独立评测交给 Eval 子 Agent，使用 `run_checkpoint_eval`。选卡前调用 `get_available_gpu`，已知集群时传完整 `expected_cluster`。使用已确认的训练 Run、工作台节点 ID、step、冻结 Rubric、样本来源和模型路径。首次生成并保存自定义脚本，后续沿用 recipe、Rubric 和同一验证集。LoRA 记录 adapter 的 checkpoint 路径和对应已验证的合并模型。资源等待、凭据错误和不确定回执均留在原任务记录，查询沿用相同的 attempt。
 
-启动带下游 Eval 的训练前，用 `operation=watch` 登记冻结配置。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>` 和训练图的 `output_path` 作为 `directory`。每次训练尝试使用独立 Storage 目录。Runtime 在 Studio 接收训练后开始扫描，全参 checkpoint 直接核验完整权重，LoRA checkpoint 先与原始基模合并。对应模型可推理后登记 `checkpoint-ready.json`，再由 Eval 子 Agent 提交。按每个 checkpoint 对应的模型分别评测。
+Train 上下文含 `requires_checkpoint_watch=true` 时，在训练提交前用 `operation=watch` 登记冻结配置。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>` 和训练图的 `output_path` 作为 `directory`。每次训练尝试使用独立 Storage 目录。Runtime 在 Studio 接收训练后开始扫描，全参 checkpoint 直接核验完整权重，LoRA checkpoint 先与原始基模合并。对应模型可推理后登记 `checkpoint-ready.json`，再由 Eval 子 Agent 提交。没有此要求时，核验训练产物后用 `operation=submit` 执行计划中的独立评测。
 
-下文的 Studio 提交说明适用于 Prepare Init 和常规 Studio 评测。EchoMind 已提交的历史任务沿用原回执收尾。
+下文的 Studio 提交说明适用于 Prepare Init 和其他常规 Studio 评测；EchoMind 项目内使用上述 Eval 入口。已提交的历史任务沿用原回执收尾。
 
 当前 Agent 负责理解任务和制定 rubric；被测模型只生成 prediction，固定的评测脚本负责评分。
 业务效果评测统一走本 Skill，包括训练前后的独立评测；不通过 generate-workflow-dsl

@@ -9,6 +9,9 @@ from pyromind_runtime.application.model_evaluation_plan import (
     MISSING_INFERENCE_RECEIPT,
     checkpoint_eval_tasks,
 )
+from pyromind_runtime.application.native_evaluation_delivery import (
+    completed_model_evaluations,
+)
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
     independent_plan_steps,
@@ -29,6 +32,108 @@ from .test_preparation import (
 )
 from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
 from .test_version_integration import version_runtime as version_runtime
+
+
+@pytest.mark.parametrize(
+    ("node", "ambiguous", "expected"),
+    [
+        ("evaluate", False, True),
+        ("eval-stage", False, True),
+        ("eval-stage", True, False),
+        ("unrelated", False, False),
+    ],
+)
+async def test_independent_native_eval_resolves_only_an_unambiguous_stage(
+    sdk_project_runtime, node, ambiguous, expected
+):
+    runtime, _, original = sdk_project_runtime
+    evaluator = {
+        "id": "evaluate",
+        "stage_id": "eval-stage",
+        "kind": "model_eval",
+        "name": "Evaluate",
+        "inputs": [
+            {"name": "model", "task_id": "train", "output_name": "model"},
+            {"name": "eval_dataset", "resource_id": "validation"},
+        ],
+        "outputs": [{"name": "report", "kind": "report"}],
+    }
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "resources": [
+                    {
+                        "id": "validation",
+                        "name": "Validation",
+                        "storage_path": "/workspace/data/validation.jsonl",
+                    }
+                ],
+                "stages": [
+                    {"id": "train", "kind": "train", "name": "Train"},
+                    {"id": "eval-stage", "kind": "eval", "name": "Eval"},
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "outputs": [{"name": "model", "kind": "model"}],
+                    },
+                    evaluator,
+                    *([{**evaluator, "id": "another"}] if ambiguous else []),
+                ],
+            },
+        }
+    )
+    store = runtime._store(project.conversation_id)
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    assert train is not None
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={
+                "state": "succeeded",
+                "execution_outputs": {"model": "/workspace/models/trained"},
+            }
+        ),
+    )
+    identity = {
+        "run_id": 30,
+        "training_run": train.run_id,
+        "stage": node,
+        "step": 10,
+        "checkpoint": "/workspace/models/trained",
+        "model_path": "/workspace/models/trained",
+    }
+    row = {
+        "id": "native-attempt",
+        "kind": "test",
+        "node": node,
+        "checkpoint": identity["checkpoint"],
+        "status": "completed",
+        "config": {
+            **{key: identity[key] for key in ("training_run", "step", "model_path")},
+            "node_id": node,
+            "sample_data": "/workspace/data/validation.jsonl",
+        },
+        "receipt": {
+            "phase": "report_ready",
+            "run_id": 30,
+            "verified_sample_ids_sha256": "a" * 64,
+            "verified_execution": identity,
+            "report_path": "/reports/report.html",
+            "metrics_path": "/reports/metrics.json",
+            "predictions_path": "/reports/predictions.jsonl",
+        },
+    }
+    result = completed_model_evaluations(
+        project,
+        ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+        store.load_snapshot(),
+        [row],
+    )
+    assert result == ({"evaluate": row} if expected else {})
 
 
 @pytest.mark.parametrize(

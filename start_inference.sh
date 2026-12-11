@@ -102,7 +102,7 @@ fi
 # ----------------------------------------------------------
 # LiteLLM requires a provider prefix (e.g. openai/) for custom OpenAI-compatible endpoints.
 # export LLM_MODEL="${LLM_MODEL:-deepseek-v4.1-flash-1017}"
-export LLM_MODEL="${LLM_MODEL:-gpt-6.1-sol}"
+export LLM_MODEL="${LLM_MODEL:-gpt-6.2-sol}"
 # export LLM_BASE_URL="${LLM_BASE_URL:-https://token-plan-cn-east-1.pyromind-asia.cn/v1}"
 export LLM_BASE_URL="https://api.aivr.cc/v1"
 # export LLM_MODEL="deepseek/deepseek-v4.1-flash-1017"

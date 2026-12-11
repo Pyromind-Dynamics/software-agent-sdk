@@ -219,6 +219,22 @@ test("a model failure after a report rejection becomes the delivery terminal cau
   assert.equal(requests.length, 2);
 });
 
+test("stage failures log provider diagnostics without the model credential", async t => {
+  const logs: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => logs.push(args));
+  const { config, peer } = await fixture(t, (_body, response) => {
+    response.writeHead(400, { "content-type": "application/json" });
+    response.end(JSON.stringify({ error: { message: "provider rejected private-fixture-credential" } }));
+  });
+  const model = { ...(config.model as object), api_key: "private-fixture-credential" };
+  assert.deepEqual(await deliverStage({ model, role: "train_analysis", evidence: {} }, peer),
+    { accepted: false, outcome: "error", errorCode: "model_error" });
+  const logged = JSON.stringify(logs);
+  assert.match(logged, /provider rejected/);
+  assert.match(logged, /REDACTED/);
+  assert.doesNotMatch(logged, /private-fixture-credential/);
+});
+
 test("stage runners share one report and keep retries inside their phase", async t => {
   const batches: string[] = [];
   let analysisCollectorResponded = false;
