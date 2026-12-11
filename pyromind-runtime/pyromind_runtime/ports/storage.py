@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Protocol, runtime_checkable
 
 from pyromind_common.platform.dataset_replay import DatasetReplayPaths
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.domain.context import RequestContext
 
 
@@ -26,10 +27,22 @@ WorkflowStorageResolver = Callable[[str, RequestContext], WorkflowStorageReader 
 
 
 @runtime_checkable
+class StorageFileDigestReader(Protocol):
+    def file_sha256(self, path: str) -> str:
+        """Hash an authorized Storage source without loading it as a replay asset."""
+        ...
+
+
+@runtime_checkable
 class DatasetReplayReader(Protocol):
     def read(self, path: str) -> bytes: ...
 
     def verify_splits(self, paths: DatasetReplayPaths) -> tuple[int, str, str]: ...
+
+
+@runtime_checkable
+class TrainingDataReader(Protocol):
+    def verify_training_data(self, spec: TrainingDataSpec) -> dict: ...
 
 
 class EvaluationStorageMissingError(LookupError):

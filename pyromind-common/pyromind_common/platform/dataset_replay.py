@@ -25,6 +25,8 @@ class DatasetReplayPaths:
     fixed_validation: str | None = None
     probe_train_reader: bool = True
     train_fields: Mapping[str, str] | None = None
+    message_media: str = "inline"
+    source_fields: Mapping[str, str] | None = None
 
     def verification_command(self, mount_root: str) -> list[str]:
         verification = [
@@ -48,6 +50,14 @@ class DatasetReplayPaths:
         if self.fixed_validation:
             verification.extend(
                 ["--fixed-validation", mount_root + self.fixed_validation]
+            )
+        verification.extend(["--message-media", self.message_media])
+        if self.source_fields is not None:
+            verification.extend(
+                [
+                    "--source-fields",
+                    json.dumps(dict(self.source_fields), sort_keys=True),
+                ]
             )
         if self.train_fields:
             verification.extend(

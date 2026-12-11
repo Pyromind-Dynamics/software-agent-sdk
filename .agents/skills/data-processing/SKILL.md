@@ -35,6 +35,9 @@ Storage 根路径。不要把脚本读取文件时的容器路径直接写进输
 得到的执行路径只用于读文件，不写回数据。默认 Vision collator 直接读取的最终训练清单使用训练挂载路径，见格式转换 playbook 的「平铺 Vision 训练清单」。
 只处理确定的文件引用，不全文替换正文、提示词、来源记录或日志，也不改动远程 URL。
 
+格式与字段映射参见 [训练目标格式](references/paradigms/format-conversion/target-formats.md)。
+文档路径以本入口的链接为准；查询 SDK 安装位置时，用当前解释器读取模块的 `__file__`，不假定固定虚拟环境目录。
+
 ## 复核已有训练导出
 
 已在会话沙箱完成确定性转换且计划只要求复核已有训练导出时，对现有文件执行只读校验。
@@ -64,18 +67,26 @@ processor 实测不属于通用 Dataset 结构校验；沙箱缺依赖时记录�
 
 ## 复核已有训练、验证和测试集
 
-先用现有校验脚本一次完成复核。该模式用普通 Python 即可运行，按各 JSONL 所在目录
-解析相对图片路径，检查缺失文件和跨集合重复，输出样本数和文件摘要。原始数据保持只读。
+先用现有校验脚本一次完成复核。按各 JSONL 所在目录解析相对图片路径，输出样本数和文件摘要。
+训练用途传 `--decode-images` 完整解码图片，使用带 Pillow 的解释器；原始数据保持只读。
 
 ```bash
-python3 .agents/skills/data-processing/scripts/preparation/verify_training_splits.py \
+"$PYROMIND_SDK_PYTHON" .agents/skills/data-processing/scripts/preparation/verify_training_splits.py \
   existing-splits --train /workspace/datasets/run/train_messages.jsonl \
   --val /workspace/datasets/run/val_messages.jsonl \
-  --test /workspace/datasets/run/test_messages.jsonl
+  --test /workspace/datasets/run/test_messages.jsonl --decode-images
 ```
 
 平铺记录默认读取 `user_prompt` 和 `gt`，字段名不同时传 `--prompt-field` 和
 `--answer-field`。遇到路径错误，先按报错检查该文件和所属目录，再用修正后的路径调用。
+
+val/test 按实际存在的划分提供，无需补造。用 `--train-fields` 传入实际训练字段映射。
+按任务的隔离要求选择 `--split-unit media`（图片跨集隔离，默认）或 `record`（图文样本隔离，允许同图不同问）。
+样本身份包含实际读取的 system、历史上下文及图片顺序，改 ID 或最终答案不改变相同输入的身份。
+可用 `--group-fields '["document_id"]'` 追加业务分组隔离；多个字段组成联合键，同组跨划分会被拒绝。
+自定义 collator 确实支持独立图片列时，用 `message_media="top_level"` 贯穿 Dataset 的 SDK 调用与训练契约；只读脚本对应 `--message-media top_level`。默认读取器仍要求内联图片。
+按实际读取字段省略可选提示，不为通过校验补造问题。已有数据满足训练读取要求且无需处理时可直接进入 Train；
+需要处理时，Dataset 交付的数据也使用同一核心读取校验，另核对来源及保留/过滤数量。
 
 领域参考（如 PCB AVI/AOI）不内联在本文件：由对应 case 文档按需引入，并在那里
 给出运行时知识库逻辑路径的读取方式。执行方式遵循对应范式：模型批处理在小样确认后
@@ -99,6 +110,33 @@ profile 的 `DF_API_BASE_URL`、`DF_MODEL_NAME` 实际值；用户可指定其�
 
 从当前会话目录运行，先初始化路径；再按当前阶段只选一个入口。
 `options`、`sample_options`、`replay_options` 为已确认的 `PipelineOptions`；后两者用 full 模式、导出脚本和小样路径。`train_fields`、`train_uses_validation` 使用已确认的 Train 契约。
+`training_data.splits` 即使引用 Dataset 尚未生成的输出，也填写约定的绝对 `/workspace/...` 路径，不填描述文字。
+
+确定性转换也需要 `script_path`：prepare 脚本接收源路径和清单路径，处理脚本接收
+输入清单与处理结果两个位置参数，export 脚本接收处理结果和输出目录。例如：
+
+```python
+from pyromind_common.platform.scene_options import PipelineOptions
+
+options = PipelineOptions(
+    input_path="/workspace/datasets/source/train.jsonl",
+    prepare_script_path="public_data/dataset/prepare.py",
+    script_path="public_data/dataset/process.py",
+    sft_export_script_path="public_data/dataset/export.py",
+    batch_label_source="collection", model_profile="none", python_only=True,
+)
+```
+
+源字段与训练导出字段不同时，分别传 `source_fields` 和 `train_fields`。
+源图片为对象列表时，`image_field` 指定列表列，`image_path_field` 指定每个对象中的路径键；
+如 `source_fields={"image_field":"media","image_path_field":"url","user_prompt_field":"prompt"}`。
+平铺路径列表不填 `image_path_field`，对话源使用 `messages_field`；system 提示按实际输入声明。
+`source_fields` 未使用时设为 `None`。同一映射贯穿 `run_pipeline_locally`、`prepare_pipeline` 和 `verify_pipeline_locally`，也会冻结到配方中。
+只读来源校验对应 `--source-fields`。不声明时沿用已有识别规则。
+源是包含多个划分的数据目录时，用 `source_fields.records_path` 指定相对训练清单路径，
+如 `splits/train.jsonl`；小样输入文件和正式目录沿用同一映射，不能把整个目录当作纯图片源。
+导出在原问题外增加固定任务指令时，在 `source_fields.user_prompt_template` 声明同一个
+确定性模板，如 `"任务指令\n{value}"`。模板须完整保留一次原问题；校验不会自行去掉前缀或忽略文本差异。
 
 ```python
 from pathlib import Path
@@ -122,7 +160,7 @@ run_id = uuid4()
 staging = StagingDirectory.mounted(root / "public_data/data-preparation/full" / str(run_id))
 graph = prepare_pipeline(
     options, files=files, staging=staging, runtime_dir=runtime_dir,
-    run_id=run_id, train_fields=train_fields,
+    run_id=run_id, train_fields=train_fields, source_fields=source_fields,
     train_uses_validation=train_uses_validation,
 )
 dsl_path = staging.write("workflow.py", DslConverter().to_python(graph).encode("utf-8"))
@@ -136,6 +174,9 @@ print(json.dumps({"dsl_path": str(dsl_path.relative_to(root)), "name": graph["na
 如果验证集用于独立 Eval，且本轮 Train 没有绑训练内验证，正式图和小样均传
 `train_uses_validation=False`，不传 `fixed_validation_path`。导出器只需生成
 `train_messages.jsonl`。训练内验证启用时，按批准配置导出验证文件。
+`fixed_validation_path` 绑定训练格式文件时保持原文件不变；绑定原始验证集且需要转换时，
+显式声明 `source_fields` 的输入、模板与答案映射。转换后逐条核对图片、上下文、标签、顺序及条数，
+保持官方划分与原始文件不变；导出器通过第三个位置参数读取该固定来源，不写死另一个验证集路径。
 对于只用 Python 标准库和 Pillow 的确定性转换，在小样和正式图的 `PipelineOptions`
 中都设置 `model_profile="none", python_only=True`，Studio 会安装运行时固定版本的
 Pillow。脚本使用 DataFlow 或其他第三方库时，沿用默认运行环境。
@@ -157,7 +198,7 @@ sample_id = uuid4()
 sample_staging = StagingDirectory.mounted(root / "public_data/data-preparation/sample" / str(sample_id))
 sample = run_pipeline_locally(
     sample_options, files=files, staging=sample_staging,
-    runtime_dir=runtime_dir, run_id=sample_id, train_fields=train_fields,
+    runtime_dir=runtime_dir, run_id=sample_id, train_fields=train_fields, source_fields=source_fields,
     train_uses_validation=train_uses_validation,
 )
 sample_output_dir = sample["output_dir"]
@@ -174,7 +215,7 @@ replay_id = uuid4()
 replay_staging = StagingDirectory.mounted(root / "public_data/data-preparation/replay" / str(replay_id))
 proof = verify_pipeline_locally(
     replay_options, files=files, staging=replay_staging,
-    runtime_dir=runtime_dir, run_id=replay_id, train_fields=train_fields,
+    runtime_dir=runtime_dir, run_id=replay_id, train_fields=train_fields, source_fields=source_fields,
     train_uses_validation=train_uses_validation,
 )
 print(proof)

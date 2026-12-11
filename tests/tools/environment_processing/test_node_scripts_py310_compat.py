@@ -1,10 +1,4 @@
-"""Platform nodes run Python 3.10; skill scripts must stay compatible.
-
-Regression guard (conversation ebda2d49): render_manifest.py used
-``from datetime import UTC`` (3.11+) and the render task died at import time
-on the node, wedging the whole edp_render stage until a human fixed the
-read-only skill directory.
-"""
+"""Skill scripts shipped to platform nodes must support Python 3.10."""
 
 from __future__ import annotations
 
@@ -14,13 +8,10 @@ from pathlib import Path
 import pytest
 
 
-_SCRIPTS = (
-    Path(__file__).resolve().parents[3]
-    / ".agents"
-    / "skills"
-    / "data-processing"
-    / "scripts"
-    / "edp"
+_SKILLS = Path(__file__).resolve().parents[3] / ".agents" / "skills"
+_SCRIPT_DIRECTORIES = (
+    _SKILLS / "data-processing" / "scripts" / "edp",
+    _SKILLS / "inference-evaluation" / "scripts",
 )
 
 # Modules/symbols that only exist on Python 3.11+ / 3.12+.
@@ -33,14 +24,17 @@ _FORBIDDEN_IMPORTS = {
 
 
 def _node_scripts() -> list[Path]:
-    scripts = sorted(_SCRIPTS.glob("*.py"))
-    assert scripts, f"no skill scripts found under {_SCRIPTS}"
+    scripts = []
+    for directory in _SCRIPT_DIRECTORIES:
+        found = sorted(directory.glob("*.py"))
+        assert found, f"no skill scripts found under {directory}"
+        scripts.extend(found)
     return scripts
 
 
 @pytest.mark.parametrize("script", _node_scripts(), ids=lambda p: p.name)
 def test_skill_script_is_py310_compatible(script: Path) -> None:
-    tree = ast.parse(script.read_text(encoding="utf-8"))
+    tree = ast.parse(script.read_text(encoding="utf-8"), feature_version=(3, 10))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module in _FORBIDDEN_IMPORTS:
@@ -62,11 +56,11 @@ def test_skill_script_is_py310_compatible(script: Path) -> None:
                     )
         if (
             isinstance(node, ast.Attribute)
-            and node.attr == "UTC"
             and isinstance(node.value, ast.Name)
-            and node.value.id == "datetime"
+            and (node.value.id, node.attr)
+            in {("datetime", "UTC"), ("hashlib", "file_digest")}
         ):
             pytest.fail(
-                f"{script.name}: `datetime.UTC` requires Python 3.11+; "
-                "use `datetime.timezone.utc`"
+                f"{script.name}: `{node.value.id}.{node.attr}` "
+                "requires Python 3.11+; nodes run 3.10"
             )

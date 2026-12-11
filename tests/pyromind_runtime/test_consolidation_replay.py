@@ -139,6 +139,42 @@ def test_inline_message_images_keep_source_traceability_and_media_order(tmp_path
     assert "Fixed validation overlaps with this batch" in result.stderr
 
 
+@pytest.mark.parametrize("fixed", [False, True])
+def test_jsonl_replay_preserves_record_splits_with_shared_images(tmp_path, fixed):
+    image = tmp_path / "shared.png"
+    Image.new("RGB", (2, 2), "red").save(image)
+    source = tmp_path / "source.jsonl"
+    prompts = ["Is the object red?", "Is the object round?"]
+    _jsonl(
+        source,
+        [
+            {"id": str(i), "images": [str(image)], "user_prompt": prompt}
+            for i, prompt in enumerate(prompts[:1] if fixed else prompts)
+        ],
+    )
+    output = tmp_path / "output"
+    output.mkdir()
+    _jsonl(output / "train_messages.jsonl", [_message(prompts[0], [image])])
+    _jsonl(output / "val_messages.jsonl", [_message(prompts[1], [image])])
+    options = ["--read-only", "--approved-source", str(source)]
+    frozen = tmp_path / "fixed.jsonl"
+    if fixed:
+        frozen.write_bytes((output / "val_messages.jsonl").read_bytes())
+        options.extend(["--fixed-validation", str(frozen)])
+    result = _run(source, output, *options)
+    assert result.returncode == 0, result.stderr
+    proof = json.loads(result.stdout)
+    assert (proof["train_rows"], proof["val_rows"]) == (1, 1)
+    _jsonl(output / "val_messages.jsonl", [_message(prompts[0], [image])])
+    if fixed:
+        frozen.write_bytes((output / "val_messages.jsonl").read_bytes())
+    duplicate = _run(source, output, *options)
+    assert duplicate.returncode != 0
+    assert (
+        "Fixed validation overlaps" if fixed else "Sample duplicated"
+    ) in duplicate.stderr
+
+
 def test_read_only_replay_decodes_bounded_media_without_remote_pillow(
     tmp_path: Path, train_reader_probe
 ):

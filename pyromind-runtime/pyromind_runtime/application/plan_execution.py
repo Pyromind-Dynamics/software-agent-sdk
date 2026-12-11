@@ -38,6 +38,7 @@ from pyromind_runtime.domain.versions import ArtifactVersion
 logger = logging.getLogger(__name__)
 
 PLAN_PATH = "public_data/workflowPLAN.json"
+CHECKPOINT_SELECTION_PENDING = "checkpoint_selection_pending"
 INVALID_PLAN_STATUS = (
     "工作流任务的 business_status 无效。请使用 pending、in_progress、"
     "blocked、completed 或 failed。"
@@ -352,7 +353,7 @@ def preparation_baseline_execution(
 
 
 def has_plan_report(run: ExperimentExecutionView, output_name: str) -> bool:
-    return bool(
+    return CHECKPOINT_SELECTION_PENDING not in run.blockers and bool(
         run.registered_report_ids
         or (run.preparation_run_id and run.delivery_outputs.get(output_name))
     )
@@ -1761,11 +1762,16 @@ def with_platform_states(
     )
     runs = []
     for run in snapshot.experiment_executions or ():
-        if run.preparation_run_id:
+        if run.preparation_run_id or (
+            run.run_id in (verified_native_evaluations or ())
+            and run.state == "succeeded"
+            and run.report_state == "ready"
+        ):
             runs.append(run)
             continue
         model_eval = (
             run.role_id == "main"
+            and CHECKPOINT_SELECTION_PENDING not in run.blockers
             and model_evals
             and run.task_id in model_evals
             and run.run_id not in (verified_native_evaluations or ())

@@ -448,9 +448,17 @@ def checkpoint_evaluation_task(
             for task in candidates
             if any(
                 evaluation_role(item) == "dataset"
-                and (path := resources.get(item.resource_id or ""))
-                and path.startswith("/")
-                and to_storage_api_path(path) == to_storage_api_path(sample_data)
+                and (
+                    # Task outputs are resolved against verified executions by
+                    # Runtime; a static plan has no path for them yet.
+                    item.task_id is not None
+                    or (
+                        (path := resources.get(item.resource_id or ""))
+                        and path.startswith("/")
+                        and to_storage_api_path(path)
+                        == to_storage_api_path(sample_data)
+                    )
+                )
                 for item in task.inputs
             )
         ]

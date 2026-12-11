@@ -317,6 +317,8 @@ def prepare_pipeline(
     runtime_dir: Path,
     run_id: UUID,
     train_fields: Mapping[str, str] | None = None,
+    source_fields: Mapping[str, str] | None = None,
+    message_media: Literal["inline", "top_level"] = "inline",
     train_uses_validation: bool = True,
 ) -> dict[str, Any]:
     """Freeze a pipeline revision; bind worker credentials only during submission."""
@@ -500,6 +502,8 @@ def prepare_pipeline(
             prepared_gateway=uses_gateway,
             llm_config_binding=uses_gateway,
             train_fields=train_fields,
+            source_fields=source_fields,
+            message_media=message_media,
             train_uses_validation=train_uses_validation,
             runtime_setup=(
                 prepare_pillow_runtime(inputs.pillow_requirement)
@@ -569,6 +573,8 @@ def _verify_local_train_splits(
         for number, line in enumerate(rows, 1):
             row = json.loads(line)
             for role, name in fields.items():
+                if role in {"user_prompt_field", "system_prompt_field"} and not name:
+                    continue
                 value = row.get(name)
                 if role == "messages_field":
                     valid = isinstance(value, list) and bool(value)
@@ -576,7 +582,7 @@ def _verify_local_train_splits(
                     valid = isinstance(value, list) and bool(value)
                 else:
                     valid = isinstance(value, str) and (
-                        role == "system_prompt_field" or bool(value.strip())
+                        role != "assistant_response_field" or bool(value.strip())
                     )
                 if not valid:
                     raise ValueError(f"{path.name} line {number} cannot read {name}")
@@ -801,6 +807,15 @@ def _local_dataset_failure(
         "Vision image placeholders do not match training media",
         "Incompatible Train reader types",
         "Sample does not identify one source record",
+        "Source image",
+        "Source user_prompt_template",
+        "Source records_path",
+        "Source directory contains record manifests",
+        "Fixed validation conversion requires",
+        "Invalid source fields",
+        "Expected a local Storage media path",
+        "must contain a string prompt",
+        "missing source",
         "Sample duplicated across training or validation",
         "Empty training split",
         "Fixed train-time validation has changed",
@@ -815,6 +830,24 @@ def _local_dataset_failure(
         *(f"cannot read {name}" for name in fields.values()),
     )
     reason = next((text for text in diagnostics if text in result.stderr), None)
+    if reason in {
+        "Sample does not identify one source record",
+        "Replay requires 1-5 manifest rows",
+        "Source image",
+        "Source user_prompt_template",
+        "Source records_path",
+        "Source directory contains record manifests",
+        "Fixed validation conversion requires",
+        "Invalid source fields",
+        "Expected a local Storage media path",
+        "must contain a string prompt",
+        "missing source",
+    }:
+        detail = next(
+            (line for line in reversed(result.stderr.splitlines()) if reason in line),
+            reason,
+        )
+        reason = detail.removeprefix("ValueError: ")
     if reason == "Missing relative image in the input manifest":
         reason += (
             "; resolve relative image paths against the original dataset directory"
@@ -849,6 +882,8 @@ def run_pipeline_locally(
     run_id: UUID,
     train_uses_validation: bool = True,
     train_fields: Mapping[str, str] | None = None,
+    source_fields: Mapping[str, str] | None = None,
+    message_media: Literal["inline", "top_level"] = "inline",
 ) -> LocalDatasetRun:
     """Execute a bounded, frozen Dataset sample in the mounted sandbox."""
     if options.mode != "full" or not options.sft_export_script_path:
@@ -875,6 +910,8 @@ def run_pipeline_locally(
         runtime_dir=runtime_dir,
         run_id=run_id,
         train_fields=train_fields,
+        source_fields=source_fields,
+        message_media=message_media,
         train_uses_validation=train_uses_validation,
     )
     config = graph["nodes"][0]["data"]["config"]
@@ -932,6 +969,8 @@ def run_pipeline_locally(
             train_uses_validation and recipe.fixed_validation_path is None
         ),
         train_fields=train_fields,
+        source_fields=source_fields,
+        message_media=recipe.message_media,
         train_uses_validation=recipe.train_uses_validation,
         runtime_setup=recipe.runtime_setup,
     )
@@ -1000,6 +1039,8 @@ def verify_pipeline_locally(
     run_id: UUID,
     train_uses_validation: bool = True,
     train_fields: Mapping[str, str] | None = None,
+    source_fields: Mapping[str, str] | None = None,
+    message_media: Literal["inline", "top_level"] = "inline",
 ) -> str:
     """Execute a Dataset replay and publish its proof for consolidation."""
     if (
@@ -1018,6 +1059,8 @@ def verify_pipeline_locally(
         run_id=run_id,
         train_uses_validation=train_uses_validation,
         train_fields=train_fields,
+        source_fields=source_fields,
+        message_media=message_media,
     )
     recipe, graph = result["recipe"], result["workflow"]
     builder = dataflow_llm_config(graph)

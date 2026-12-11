@@ -10,6 +10,7 @@ import sys
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
+from string import Formatter
 
 
 try:
@@ -27,12 +28,14 @@ def digest(value: object) -> str:
 
 
 def regular_file(path: Path) -> Path:
-    if path.resolve() != path.absolute():
-        raise ValueError("Expected a regular Storage file without symlinks")
+    if path.is_symlink():
+        raise ValueError(f"Expected a regular Storage file without symlinks: {path}")
     if not path.exists():
-        raise ValueError(f"Missing required Storage file: {path}")
+        raise FileNotFoundError(f"Missing required Storage file: {path}")
     if not path.is_file():
         raise ValueError(f"Expected a regular Storage file: {path}")
+    if path.resolve(strict=True) != path.absolute():
+        raise ValueError(f"Expected a regular Storage file without symlinks: {path}")
     return path
 
 
@@ -50,7 +53,12 @@ def rows(path: Path):
         for number, line in enumerate(stream, 1):
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"{path.name} line {number}: invalid JSON: {exc.msg}"
+                ) from exc
             if not isinstance(row, dict):
                 raise ValueError(f"{path.name} line {number}: expected object")
             yield row
@@ -137,42 +145,256 @@ def source_message_evidence(messages: object) -> tuple[set[str], list[object]]:
     return texts, images
 
 
-def jsonl_source_ids(path: Path, mount: Path | None) -> dict[str, str]:
+def question_texts(row: dict, fields: dict[str, str]) -> list[str]:
+    prompt = row.get(fields.get("user_prompt_field", ""))
+    if isinstance(prompt, str) and prompt.strip():
+        return [value] if (value := prompt.replace("<image>", "").strip()) else []
+    messages = row.get(fields.get("messages_field", "messages"))
+    texts = []
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict) or message.get("role") != "user":
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                texts.append(
+                    "\n".join(
+                        value
+                        for block in content
+                        if isinstance(block, dict)
+                        and block.get("type") == "text"
+                        and isinstance(
+                            value := block.get("value", block.get("text")), str
+                        )
+                    )
+                )
+    else:
+        for field in (
+            fields.get("user_prompt_field"),
+            "user_prompt",
+            "question",
+            "prompt",
+            "text",
+            "input",
+        ):
+            if field and isinstance(value := row.get(field), str) and value.strip():
+                texts.append(value)
+                break
+    return [text for value in texts if (text := value.replace("<image>", "").strip())]
+
+
+def input_context(
+    row: dict,
+    fields: dict[str, str],
+    *,
+    infer: bool = False,
+    normalize_images: bool = False,
+) -> list:
+    """Canonical model context, excluding only the final supervised response."""
+    messages = row.get(fields.get("messages_field", "messages"))
+    mapped_flat = "messages_field" not in fields and any(
+        fields.get(role) in row
+        for role in (
+            "image_field",
+            "user_prompt_field",
+            "system_prompt_field",
+            "assistant_response_field",
+        )
+        if fields.get(role)
+    )
+    if isinstance(messages, list) and (
+        "messages_field" in fields or not fields or (infer and not mapped_flat)
+    ):
+        if any(not isinstance(message, dict) for message in messages):
+            raise ValueError("Invalid message context")
+        context = (
+            messages[:-1]
+            if messages and messages[-1].get("role") == "assistant"
+            else messages
+        )
+        result = []
+        for message in context:
+            content = message.get("content")
+            if isinstance(content, list):
+                content = "\n".join(
+                    str(block.get("value", block.get("text", "")))
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+            if isinstance(content, str):
+                text = (
+                    content.replace("<image>", "")
+                    if normalize_images and message.get("role") == "user"
+                    else content
+                )
+            else:
+                text = ""
+            if text.strip():
+                text = text.strip()
+                entry = [message.get("role"), text]
+                metadata = {
+                    key: message[key]
+                    for key in ("name", "tool_calls", "tool_call_id")
+                    if key in message
+                }
+                if metadata:
+                    entry.append(metadata)
+                result.append(entry)
+        return result
+    result = []
+    for role, candidates in (
+        ("system", ("system_prompt", "system")),
+        ("user", ("user_prompt", "question", "prompt", "text", "input")),
+    ):
+        field = fields.get(role + "_prompt_field")
+        if not field and (infer or not fields):
+            field = next(
+                (name for name in candidates if isinstance(row.get(name), str)), None
+            )
+        if field and isinstance(value := row.get(field), str):
+            text = (
+                value.replace("<image>", "")
+                if normalize_images and role == "user"
+                else value
+            )
+            text = text.strip()
+            if text:
+                result.append([role, text])
+    return result
+
+
+def input_alias(
+    shas: list[str], row: dict, fields: dict[str, str], *, infer: bool = False
+) -> set[str]:
+    context = input_context(row, fields, infer=infer, normalize_images=bool(shas))
+    return (
+        {"input:" + digest([shas, context])}
+        if context or (shas and not infer)
+        else set()
+    )
+
+
+def media_aliases(shas: list[str], texts: list[str]) -> set[str]:
+    aliases = {"media:" + digest(sorted(shas)), "image_input:" + digest(shas)} | {
+        "image:" + sha for sha in shas
+    }
+    if texts:
+        aliases.add("media_text:" + digest([shas, texts]))
+    return aliases
+
+
+def project_source_row(row: dict, fields: dict[str, str]) -> dict:
+    row = dict(row)
+    if image_path_field := fields.get("image_path_field"):
+        images = row.get(fields["image_field"])
+        if not isinstance(images, list) or not images:
+            raise ValueError("Source image field must contain a nonempty list")
+        references = []
+        for image in images:
+            if not isinstance(image, dict) or not isinstance(
+                reference := image.get(image_path_field), str
+            ):
+                raise ValueError(
+                    f"Source image items require a string {image_path_field!r} field"
+                )
+            references.append(reference)
+        row[fields["image_field"]] = references
+    if template := fields.get("user_prompt_template"):
+        field = fields["user_prompt_field"]
+        value = row.get(field)
+        if not isinstance(value, str):
+            raise ValueError(f"Source {field!r} must contain a string prompt")
+        row[field] = template.format(value=value)
+    return row
+
+
+def jsonl_source_ids(
+    path: Path,
+    mount: Path | None,
+    fields: dict[str, str] | None = None,
+    *,
+    strict_fields: bool = False,
+) -> dict[str, str]:
+    fields = fields or {}
     identities = {}
     seen = set()
-    for row in rows(path):
+    for number, row in enumerate(rows(path), 1):
+        row = project_source_row(row, fields)
+        for role in ("user_prompt_field", "system_prompt_field"):
+            if (
+                strict_fields
+                and role in fields
+                and not isinstance(row.get(fields[role]), str)
+            ):
+                raise ValueError(
+                    f"{path.name} line {number}: source {fields[role]!r} "
+                    "must contain a string prompt"
+                )
+        if strict_fields:
+            for role in ("image_field", "messages_field"):
+                if role in fields and not row.get(fields[role]):
+                    raise ValueError(
+                        f"{path.name} line {number}: missing source {fields[role]!r}"
+                    )
         keys = strings(row, ("id", "task_id", "sample_id", "source_id"))
         texts = strings(row, ("text", "prompt", "user_prompt", "question", "input"))
-        message_texts, message_images = source_message_evidence(row.get("messages"))
-        texts.update(message_texts)
+        prompts = question_texts(row, fields)
+        texts.update(prompts)
         aliases = {"id:" + item for item in keys} | {"text:" + item for item in texts}
-        images = row.get("images")
+        images = row.get(fields.get("image_field", "images"), row.get("images"))
         if isinstance(images, dict):
             images = list(images.values())
         if not images:
-            images = message_images
+            _, images = source_message_evidence(
+                row.get(fields.get("messages_field", "messages"))
+            )
+        shas = []
         if isinstance(images, list) and images:
             paths = []
             for image in images:
                 try:
                     paths.append(media_path(image, path.parent, mount))
-                except ValueError as error:
+                except (ValueError, FileNotFoundError) as error:
                     if (
                         isinstance(image, str)
                         and not Path(image).is_absolute()
-                        and str(error).startswith("Missing required Storage file:")
+                        and not (path.parent / image).exists()
                     ):
                         raise ValueError(
                             f"Missing relative image in the input manifest: {path}"
                         ) from error
                     raise
-            aliases.add("media:" + media_identity(paths))
+            shas = [file_sha(p) for p in paths]
+            aliases.update(media_aliases(shas, prompts))
+        aliases.update(input_alias(shas, row, fields, infer=True))
+        if (
+            not shas
+            and not input_context(row, fields, infer=True)
+            and isinstance(
+                answer := row.get(fields.get("assistant_response_field", "")), str
+            )
+            and answer.strip()
+        ):
+            aliases.add("supervision:" + digest(answer))
         if not aliases:
             raise ValueError(
                 "JSONL sample needs stable identity, source text or images"
             )
         primary = next(
-            (key for key in aliases if key.startswith("media:")),
+            (
+                alias
+                for prefix in (
+                    "input:",
+                    "media_text:",
+                    "image_input:",
+                    "media:",
+                    "supervision:",
+                )
+                for alias in aliases
+                if alias.startswith(prefix)
+            ),
             digest([sorted(keys), sorted(texts)]),
         )
         if primary in seen:
@@ -186,13 +408,48 @@ def jsonl_source_ids(path: Path, mount: Path | None) -> dict[str, str]:
     return identities
 
 
-def source_ids(source: Path, mount: Path | None) -> tuple[str, dict[str, str]]:
+def selected_source_manifest(source: Path, fields: dict[str, str]) -> Path:
+    if source.is_dir() and (selection := fields.get("records_path")):
+        selected = source / selection
+        if Path(selection).is_absolute() or not selected.resolve().is_relative_to(
+            source
+        ):
+            raise ValueError(
+                "Source records_path must stay inside the source directory"
+            )
+        return regular_file(selected)
+    return source
+
+
+def source_ids(
+    source: Path,
+    mount: Path | None,
+    fields: dict[str, str] | None = None,
+    *,
+    strict_fields: bool = False,
+) -> tuple[str, dict[str, str]]:
+    if source.is_dir() and fields and fields.get("records_path"):
+        return "record_directory", jsonl_source_ids(
+            selected_source_manifest(source, fields),
+            mount,
+            fields,
+            strict_fields=strict_fields,
+        )
     if source.is_dir() and (source / "train.jsonl").is_file():
-        return "record_directory", jsonl_source_ids(source / "train.jsonl", mount)
+        return "record_directory", jsonl_source_ids(
+            source / "train.jsonl", mount, fields, strict_fields=strict_fields
+        )
     if source.is_file() and source.suffix.lower() == ".jsonl":
-        return "jsonl", jsonl_source_ids(source, mount)
+        return "jsonl", jsonl_source_ids(
+            source, mount, fields, strict_fields=strict_fields
+        )
     if not source.is_dir():
         raise ValueError("Expected an image directory or a JSONL source")
+    if strict_fields and next(source.rglob("*.jsonl"), None) is not None:
+        raise ValueError(
+            "Source directory contains record manifests; select records_path "
+            "or pass the training source JSONL instead of an image directory"
+        )
     groups: dict[Path, list[Path]] = {}
     for path in sorted(source.rglob("*")):
         if path.suffix.lower() in IMAGE_EXTENSIONS and path.is_file():
@@ -246,6 +503,7 @@ def read_message_row(
     *,
     messages_field: str = "messages",
     require_inline_images: bool = False,
+    image_field: str = "images",
 ) -> set[str]:
     messages = row.get(messages_field)
     if not isinstance(messages, list) or not messages:
@@ -256,7 +514,6 @@ def read_message_row(
         )
     expected_images = []
     placeholders = 0
-    user_texts = set()
     roles = set()
     for item in messages:
         if not isinstance(item, dict) or item.get("role") not in {
@@ -284,28 +541,30 @@ def read_message_row(
                     block, require_inline_images=require_inline_images
                 )
                 expected_images.append(media_path(value, base, mount))
+                if role != "assistant":
+                    roles.add(role)
             elif kind == "text":
                 value = block.get("value", block.get("text"))
+                if role == "system" and value == "":
+                    continue
                 if not isinstance(value, str) or not value.strip():
                     raise ValueError("Empty message supervision or prompt")
                 placeholders += value.count("<image>")
                 roles.add(role)
-                if role == "user":
-                    user_texts.add(value)
             else:
                 raise ValueError("Unsupported SFT content block")
-    if not {"user", "assistant"} <= roles:
+    if not {"user", "assistant"} <= roles or messages[-1]["role"] != "assistant":
         raise ValueError("Missing user prompt or assistant supervision")
     if require_inline_images and (
-        placeholders or (row.get("images") and not expected_images)
+        placeholders or (row.get(image_field) and not expected_images)
     ):
         raise ValueError(
             "The Message Train reader requires inline image blocks. "
             "Use the Vision reader for a top-level images column."
         )
     paths = expected_images
-    if "images" in row or placeholders:
-        images = row.get("images")
+    if image_field in row or placeholders:
+        images = row.get(image_field)
         if (
             not isinstance(images, list)
             or len(images) != len(expected_images) + placeholders
@@ -314,10 +573,17 @@ def read_message_row(
         paths = [media_path(item, base, mount) for item in images]
         if expected_images and expected_images != paths:
             raise ValueError("Message images do not match training media order")
+    user_texts = question_texts(row, {"messages_field": messages_field})
+    shas = [image_sha(path) for path in paths]
+    identities = input_alias(shas, row, {"messages_field": messages_field})
     if paths:
-        return {"media:" + digest(sorted(image_sha(path) for path in paths))}
+        return media_aliases(shas, user_texts) | identities
     keys = strings(row, ("id", "source_id", "sample_id", "task_id"))
-    return {"id:" + key for key in keys} | {"text:" + text for text in user_texts}
+    return (
+        identities
+        | {"id:" + key for key in keys}
+        | {"text:" + text for text in user_texts}
+    )
 
 
 def read_training_row(
@@ -326,7 +592,11 @@ def read_training_row(
     mount: Path | None,
     image_sha: Callable[[Path], str],
     fields: dict[str, str],
+    *,
+    message_media: str = "inline",
 ) -> set[str]:
+    if message_media not in {"inline", "top_level"}:
+        raise ValueError("message_media must be inline or top_level")
     if not fields or "messages_field" in fields:
         return read_message_row(
             row,
@@ -334,28 +604,49 @@ def read_training_row(
             mount,
             image_sha,
             messages_field=fields.get("messages_field", "messages"),
-            require_inline_images="messages_field" in fields,
+            require_inline_images="messages_field" in fields
+            and message_media == "inline",
+            image_field=fields.get("image_field", "images"),
         )
     for role in (
         "user_prompt_field",
         "assistant_response_field",
         "system_prompt_field",
     ):
-        if role == "system_prompt_field" and role not in fields:
+        if role != "assistant_response_field" and not fields.get(role):
             continue
         value = row.get(fields[role])
         if not isinstance(value, str) or (
-            role != "system_prompt_field" and not value.strip()
+            role == "assistant_response_field" and not value.strip()
         ):
             raise ValueError(f"cannot read {fields[role]}")
+    if "image_field" not in fields:
+        identities = input_alias([], row, fields)
+        return identities or {
+            "supervision:" + digest(row[fields["assistant_response_field"]])
+        }
     images = row.get(fields["image_field"])
     if not isinstance(images, list) or not images:
         raise ValueError(f"cannot read {fields['image_field']}")
-    placeholders = row[fields["user_prompt_field"]].count("<image>")
+    placeholders = row.get(fields.get("user_prompt_field", ""), "").count("<image>")
     if placeholders and placeholders != len(images):
         raise ValueError("Vision image placeholders do not match training media")
-    paths = [media_path(image, base, mount) for image in images]
-    return {"media:" + digest(sorted(image_sha(path) for path in paths))}
+    paths = []
+    for index, image in enumerate(images):
+        try:
+            paths.append(media_path(image, base, mount))
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Image field {fields['image_field']!r} item {index}: {exc}; "
+                f"received {type(image).__name__}, expected a local file path string"
+            ) from exc
+    shas = [image_sha(path) for path in paths]
+    prompts = [
+        text
+        for role, text in input_context(row, fields, normalize_images=True)
+        if role == "user"
+    ]
+    return media_aliases(shas, prompts) | input_alias(shas, row, fields)
 
 
 def validate_train_fields(fields: dict[str, str]) -> None:
@@ -367,21 +658,102 @@ def validate_train_fields(fields: dict[str, str]) -> None:
         "system_prompt_field",
     }
     if not isinstance(fields, dict) or any(
-        role not in roles or not isinstance(name, str) or not name.strip()
+        role not in roles
+        or not isinstance(name, str)
+        or (
+            role in {"messages_field", "image_field", "assistant_response_field"}
+            and not name.strip()
+        )
         for role, name in fields.items()
     ):
         raise ValueError("Invalid Train reader fields")
     if (
         fields
         and "messages_field" not in fields
-        and not {
-            "image_field",
-            "user_prompt_field",
-            "assistant_response_field",
-        }
-        <= fields.keys()
+        and "assistant_response_field" not in fields
     ):
-        raise ValueError("Vision reader requires image, prompt and answer fields")
+        raise ValueError("Flat reader requires an answer field")
+
+
+def validate_source_fields(fields: dict[str, str]) -> None:
+    roles = {
+        "messages_field",
+        "image_field",
+        "image_path_field",
+        "user_prompt_template",
+        "records_path",
+        "user_prompt_field",
+        "system_prompt_field",
+        "assistant_response_field",
+    }
+    if (
+        not isinstance(fields, dict)
+        or not fields
+        or any(
+            key not in roles or not isinstance(value, str) or not value.strip()
+            for key, value in fields.items()
+        )
+    ):
+        raise ValueError("Invalid source fields: use nonempty field names")
+    if "image_path_field" in fields and "image_field" not in fields:
+        raise ValueError("Source image_path_field requires image_field")
+    if template := fields.get("user_prompt_template"):
+        parts = [
+            (name, spec, conversion)
+            for _, name, spec, conversion in Formatter().parse(template)
+            if name is not None
+        ]
+        if (
+            parts != [("value", "", None)]
+            or "user_prompt_field" not in fields
+            or "messages_field" in fields
+        ):
+            raise ValueError(
+                "Source user_prompt_template requires a flat user_prompt_field "
+                "and exactly one {value} placeholder without formatting"
+            )
+
+
+def supervised_answer(row: dict, fields: dict[str, str]) -> str:
+    if fields and "messages_field" not in fields:
+        value = row.get(fields.get("assistant_response_field", ""))
+    else:
+        messages = row.get(fields.get("messages_field", "messages"))
+        value = (
+            messages[-1].get("content")
+            if isinstance(messages, list) and messages
+            else None
+        )
+        if isinstance(value, list):
+            value = "\n".join(
+                block.get("value", block.get("text", ""))
+                for block in value
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "Fixed validation conversion requires an explicit answer mapping"
+        )
+    return value
+
+
+def mapped_validation_records(
+    path: Path, mount: Path | None, source_fields: dict[str, str]
+) -> list[tuple[str, str]]:
+    result = []
+    for row in rows(path):
+        projected = project_source_row(row, source_fields)
+        answer = supervised_answer(projected, source_fields)
+        aliases = read_training_row(
+            projected, path.parent, mount, file_sha, source_fields
+        )
+        result.append(
+            (
+                record_identity(aliases, projected, source_fields),
+                answer,
+            )
+        )
+    return result
 
 
 def check_train_column_types(
@@ -415,7 +787,9 @@ def verify(
     decode_fixed_media: bool = True,
     prepared_manifest: Path | None = None,
     train_fields: dict[str, str] | None = None,
+    source_fields: dict[str, str] | None = None,
     train_only: bool = False,
+    message_media: str = "inline",
 ) -> dict:
     if train_only and fixed_validation is not None:
         raise ValueError("Train-only verification cannot take fixed validation")
@@ -425,20 +799,37 @@ def verify(
     output = output.resolve(strict=True)
     if output == source or output.is_relative_to(source):
         raise ValueError("Replay output must be separate from its input")
+    if source_fields is not None:
+        validate_source_fields(source_fields)
+    effective_source_fields = source_fields if source_fields is not None else fields
     if prepared_manifest is None:
-        kind, expected = source_ids(source, mount)
+        kind, expected = source_ids(
+            source,
+            mount,
+            effective_source_fields,
+            strict_fields=source_fields is not None,
+        )
     else:
         manifest = regular_file(
             prepared_manifest.parent.resolve(strict=True) / prepared_manifest.name
         )
         if not manifest.is_relative_to(output):
             raise ValueError("Prepared manifest must be inside the recipe output")
-        kind, expected = "jsonl", jsonl_source_ids(manifest, mount)
+        kind, expected = (
+            "jsonl",
+            jsonl_source_ids(
+                manifest,
+                mount,
+                effective_source_fields,
+                strict_fields=source_fields is not None,
+            ),
+        )
     assigned: dict[str, list[str]] = {"train": []}
     if not train_only:
         assigned["val"] = []
     fingerprints: dict[str, str] = {}
     seen: set[str] = set()
+    fixed_records: list[tuple[str, str]] | None = None
     for split in assigned:
         path = output / f"{split}_messages.jsonl"
         if (
@@ -453,7 +844,11 @@ def verify(
         split_image_sha = image_sha
         if split == "val" and fixed_validation:
             if fingerprints[split] != file_sha(fixed_validation):
-                raise ValueError("Fixed train-time validation has changed")
+                if source_fields is None:
+                    raise ValueError("Fixed train-time validation has changed")
+                fixed_records = mapped_validation_records(
+                    fixed_validation, mount, source_fields
+                )
             if not decode_fixed_media:
                 split_image_sha = file_sha
         column_types: dict[tuple[str, ...], str] = {}
@@ -465,23 +860,87 @@ def verify(
                 for name in columns:
                     check_train_column_types(row.get(name), (name,), column_types)
                 aliases = read_training_row(
-                    row, path.parent, mount, split_image_sha, fields
+                    row,
+                    path.parent,
+                    mount,
+                    split_image_sha,
+                    fields,
+                    message_media=message_media,
                 )
-                matches = {expected[a] for a in aliases if expected.get(a)}
+                media = {a for a in aliases if a.startswith("media:")}
+                joint = {
+                    expected[a]
+                    for a in aliases
+                    if a.startswith("input:") and expected.get(a)
+                }
+                if joint:
+                    matches = joint
+                elif media:
+                    # Question-bearing sources require a joint match; image-only
+                    # sources retain their directory/image identity contract.
+                    matches = {
+                        expected[a]
+                        for a in aliases
+                        if expected.get(a)
+                        and (
+                            (
+                                a.startswith("media_text:")
+                                and (
+                                    source_fields is None
+                                    or expected[a].startswith("media_text:")
+                                )
+                            )
+                            or (
+                                a.startswith("image_input:")
+                                and expected[a].startswith("image_input:")
+                            )
+                            or (a in media and expected[a].startswith("media:"))
+                        )
+                    }
+                else:
+                    matches = {
+                        expected[a]
+                        for a in aliases
+                        if expected.get(a)
+                        and (
+                            source_fields is None
+                            or a.startswith("input:")
+                            or not expected[a].startswith("input:")
+                        )
+                    }
                 if split == "val" and fixed_validation:
                     if matches.intersection(assigned["train"]):
                         raise ValueError("Fixed validation overlaps with this batch")
-                    identity = digest(sorted(aliases))
+                    identity = record_identity(aliases, row, fields)
+                    if fixed_records is not None and (
+                        number > len(fixed_records)
+                        or (identity, supervised_answer(row, fields))
+                        != fixed_records[number - 1]
+                    ):
+                        raise ValueError(
+                            "Fixed train-time validation has changed: "
+                            "mapped input, label or row order differs"
+                        )
                 elif len(matches) == 1:
                     identity = matches.pop()
                 else:
-                    raise ValueError("Sample does not identify one source record")
+                    raise ValueError(
+                        "Sample does not identify one source record; "
+                        f"matched {len(matches)} source identities. "
+                        "Check source_fields against the original input, "
+                        "train_fields against the export, and preserve image order "
+                        "and prompt context. Declare deterministic prompt wrapping "
+                        "with source_fields.user_prompt_template using {value}. "
+                        "Matching IDs alone is insufficient."
+                    )
                 if identity in seen:
                     raise ValueError("Sample duplicated across training or validation")
             except (OSError, ValueError) as exc:
                 raise ValueError(f"{path.name} line {number}: {exc}") from exc
             seen.add(identity)
             assigned[split].append(identity)
+    if fixed_records is not None and len(assigned.get("val", [])) != len(fixed_records):
+        raise ValueError("Fixed train-time validation has changed: row count differs")
     required = set(expected.values()) - {""}
     validation_rows = assigned.get("val", [])
     if train_only:
@@ -513,9 +972,17 @@ def verify(
     }
 
 
-def approved_members(source: Path, approved: Path, mount: Path | None = None) -> bool:
+def approved_members(
+    source: Path,
+    approved: Path,
+    mount: Path | None = None,
+    source_fields: dict[str, str] | None = None,
+) -> bool:
     source = source.resolve(strict=True)
     approved = approved.resolve(strict=True)
+    if source_fields:
+        source = selected_source_manifest(source, source_fields)
+        approved = selected_source_manifest(approved, source_fields)
     if approved == source:
         return True
     if source.is_file() and approved.is_file():
@@ -570,73 +1037,170 @@ def approved_members(source: Path, approved: Path, mount: Path | None = None) ->
     return False
 
 
+def record_identity(aliases: set[str], row: dict, fields: dict[str, str]) -> str:
+    """Identify the model input; IDs and answer changes do not hide duplicates."""
+    for prefix in ("input:", "media_text:", "media:", "supervision:"):
+        values = [value for value in aliases if value.startswith(prefix)]
+        if values:
+            return values[0]
+    prompts = question_texts(row, fields)
+    if not prompts:
+        raise ValueError("Missing user prompt")
+    return "text:" + digest(prompts)
+
+
 def verify_existing_splits(
-    splits: dict[str, Path], mount: Path, prompt_field: str, answer_field: str
+    splits: dict[str, Path],
+    mount: Path,
+    prompt_field: str = "user_prompt",
+    answer_field: str = "gt",
+    *,
+    train_fields: dict[str, str] | None = None,
+    split_unit: str = "media",
+    decode_images: bool = False,
+    group_fields: tuple[str, ...] = (),
+    message_media: str = "inline",
 ) -> dict:
-    """Check existing splits in place, using byte identity for cross-split images."""
+    """Read existing training inputs without changing files or official splits.
+
+    ``media`` isolates each image across splits; ``record`` isolates image/question
+    inputs and permits shared images with different questions. Decoding is explicit
+    so metadata-only checks remain usable in environments without Pillow.
+    """
+    if "train" not in splits or any(
+        name not in {"train", "val", "test"} for name in splits
+    ):
+        raise ValueError("Provide train and optional val/test splits")
+    if split_unit not in {"media", "record"}:
+        raise ValueError("split_unit must be media or record")
+    if message_media not in {"inline", "top_level"}:
+        raise ValueError("message_media must be inline or top_level")
+    if any(not isinstance(field, str) or not field.strip() for field in group_fields):
+        raise ValueError("group_fields must contain nonempty field names")
+    if train_fields is not None:
+        validate_train_fields(train_fields)
     mount = mount.resolve(strict=True)
-    seen: dict[str, str] = {}
+    seen_records: dict[str, tuple[str, int]] = {}
+    seen_media: dict[str, str] = {}
+    seen_groups: dict[str, str] = {}
+    media_fingerprints: dict[str, str] = {}
     summary = {}
 
     @cache
     def image_sha(path: Path) -> str:
         if path.stat().st_size == 0:
             raise ValueError(f"Empty image: {path}")
-        return file_sha(path)
+        sha = decoded_image_sha(path) if decode_images else file_sha(path)
+        media_fingerprints[path.relative_to(mount).as_posix()] = sha
+        return sha
 
     for split, path in splits.items():
         if not path.is_absolute() or not path.is_relative_to(mount):
             raise ValueError(f"{split} requires an absolute Storage path: {path}")
         fingerprint = file_sha(path)
         count = 0
-        for count, row in enumerate(rows(path), 1):
-            try:
-                if "messages" in row:
-                    read_message_row(row, path.parent, mount, image_sha)
-                elif not all(
-                    isinstance(row.get(field), str) and row[field].strip()
-                    for field in (prompt_field, answer_field)
-                ):
-                    raise ValueError(f"Missing {prompt_field} or {answer_field}")
-                images = row.get("images", [])
-                if not isinstance(images, list):
-                    raise ValueError("Expected an images list")
-                identities = {
-                    "image:" + image_sha(media_path(image, path.parent, mount))
-                    for image in images
-                }
-                identities.update(
-                    "id:" + value
-                    for value in strings(row, ("id", "source_id", "sample_id"))
+        column_types: dict[tuple[str, ...], str] = {}
+        try:
+            for count, row in enumerate(rows(path), 1):
+                if count == 1:
+                    columns = tuple(row)
+                for name in columns:
+                    check_train_column_types(row.get(name), (name,), column_types)
+                fields = train_fields
+                if fields is None:
+                    fields = (
+                        {}
+                        if "messages" in row
+                        else {
+                            "user_prompt_field": prompt_field,
+                            "assistant_response_field": answer_field,
+                            **({"image_field": "images"} if "images" in row else {}),
+                        }
+                    )
+                aliases = read_training_row(
+                    row,
+                    path.parent,
+                    mount,
+                    image_sha,
+                    fields,
+                    message_media=message_media,
                 )
-                for identity in identities:
-                    previous = seen.setdefault(identity, split)
-                    if previous != split:
-                        raise ValueError(f"Image or ID also appears in {previous}")
-            except (OSError, ValueError) as exc:
-                raise ValueError(f"{split} ({path.name}) row {count}: {exc}") from exc
+                identity = record_identity(aliases, row, fields)
+                previous = seen_records.get(identity)
+                if previous is not None:
+                    raise ValueError(
+                        f"Sample duplicated; also appears in {previous[0]} "
+                        f"row {previous[1]}"
+                    )
+                seen_records[identity] = (split, count)
+                if group_fields:
+                    values = []
+                    for field in group_fields:
+                        value = row.get(field)
+                        if type(value) not in (str, int) or not str(value).strip():
+                            raise ValueError(f"Missing or invalid group field {field}")
+                        values.append(str(value).strip())
+                    previous_split = seen_groups.setdefault(digest(values), split)
+                    if previous_split != split:
+                        raise ValueError(f"Group also appears in {previous_split}")
+                if split_unit == "media":
+                    groups = {value for value in aliases if value.startswith("image:")}
+                    for group in groups:
+                        previous_split = seen_media.setdefault(group, split)
+                        if previous_split != split:
+                            raise ValueError(f"Image also appears in {previous_split}")
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{split} ({path.name}) row {count or 1}: {exc}") from exc
         if count == 0:
             raise ValueError(f"{split} contains no records: {path}")
         summary[split] = {"file": str(path), "n_records": count, "sha256": fingerprint}
-    return {"schema_version": 1, "splits": summary}
+    return {
+        "schema_version": 1,
+        "split_unit": split_unit,
+        "group_fields": list(group_fields),
+        "group_count": len(seen_groups),
+        "message_media": message_media,
+        "image_validation": "decoded" if decode_images else "bytes",
+        "unique_images": image_sha.cache_info().currsize,
+        "media_sha256": digest(sorted(media_fingerprints.items())),
+        "train_fields": train_fields,
+        "splits": summary,
+    }
 
 
 def _existing_splits_cli() -> None:
     parser = argparse.ArgumentParser(
-        description="Verify train, validation and test splits without editing them"
+        description="Verify existing training inputs without editing them"
     )
-    for split in ("train", "val", "test"):
-        parser.add_argument(f"--{split}", type=Path, required=True)
+    parser.add_argument("--train", type=Path, required=True)
+    for split in ("val", "test"):
+        parser.add_argument(f"--{split}", type=Path)
     parser.add_argument("--mount-root", type=Path, default=Path("/workspace"))
     parser.add_argument("--prompt-field", default="user_prompt")
     parser.add_argument("--answer-field", default="gt")
+    parser.add_argument("--train-fields", type=json.loads)
+    parser.add_argument("--split-unit", choices=("media", "record"), default="media")
+    parser.add_argument("--decode-images", action="store_true")
+    parser.add_argument("--group-fields", type=json.loads, default=[])
+    parser.add_argument(
+        "--message-media", choices=("inline", "top_level"), default="inline"
+    )
     args = parser.parse_args(sys.argv[2:])
     try:
         report = verify_existing_splits(
-            {"train": args.train, "val": args.val, "test": args.test},
+            {
+                split: path
+                for split in ("train", "val", "test")
+                if (path := getattr(args, split)) is not None
+            },
             args.mount_root,
             args.prompt_field,
             args.answer_field,
+            train_fields=args.train_fields,
+            split_unit=args.split_unit,
+            decode_images=args.decode_images,
+            group_fields=tuple(args.group_fields),
+            message_media=args.message_media,
         )
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Dataset verification failed: {exc}\n")
@@ -650,6 +1214,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source-batch", type=Path, required=True)
     parser.add_argument("--prepared-manifest", type=Path)
+    parser.add_argument("--source-fields", type=json.loads)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--fixed-validation", type=Path)
     parser.add_argument("--approved-source", type=Path)
@@ -657,6 +1222,9 @@ def main() -> None:
     parser.add_argument("--train-only", action="store_true")
     parser.add_argument("--mount-root", type=Path)
     parser.add_argument("--train-fields", type=json.loads)
+    parser.add_argument(
+        "--message-media", choices=("inline", "top_level"), default="inline"
+    )
     parser.add_argument(
         "--defer-image-decode", nargs=3, type=int, metavar=("COUNT", "FILE", "TOTAL")
     )
@@ -697,12 +1265,17 @@ def main() -> None:
         decode_fixed_media=not args.defer_image_decode,
         prepared_manifest=args.prepared_manifest,
         train_fields=args.train_fields,
+        source_fields=args.source_fields,
         train_only=args.train_only,
+        message_media=args.message_media,
     )
     if args.read_only:
         if args.approved_source:
             receipt["approved_source_member"] = approved_members(
-                args.source_batch, args.approved_source, args.mount_root
+                args.source_batch,
+                args.approved_source,
+                args.mount_root,
+                args.source_fields,
             )
         if deferred and deferred.media:
             receipt["deferred_media"] = deferred.media

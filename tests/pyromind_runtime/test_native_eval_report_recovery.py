@@ -9,7 +9,11 @@ from pyromind_runtime.application.model_evaluation_plan import (
     MISSING_INFERENCE_RECEIPT,
     checkpoint_eval_tasks,
 )
+from pyromind_runtime.application.native_evaluation_delivery import (
+    completed_model_evaluations,
+)
 from pyromind_runtime.application.plan_execution import (
+    CHECKPOINT_SELECTION_PENDING,
     PLAN_PATH,
     independent_plan_steps,
 )
@@ -17,8 +21,10 @@ from pyromind_runtime.application.project_observations import (
     observation_report_details,
     project_observations,
 )
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.snapshot import ExternalTaskState
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
@@ -32,10 +38,114 @@ from .test_version_integration import version_runtime as version_runtime
 
 
 @pytest.mark.parametrize(
+    ("node", "ambiguous", "expected"),
+    [
+        ("evaluate", False, True),
+        ("eval-stage", False, True),
+        ("eval-stage", True, False),
+        ("unrelated", False, False),
+    ],
+)
+async def test_independent_native_eval_resolves_only_an_unambiguous_stage(
+    sdk_project_runtime, node, ambiguous, expected
+):
+    runtime, _, original = sdk_project_runtime
+    evaluator = {
+        "id": "evaluate",
+        "stage_id": "eval-stage",
+        "kind": "model_eval",
+        "name": "Evaluate",
+        "inputs": [
+            {"name": "model", "task_id": "train", "output_name": "model"},
+            {"name": "eval_dataset", "resource_id": "validation"},
+        ],
+        "outputs": [{"name": "report", "kind": "report"}],
+    }
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "resources": [
+                    {
+                        "id": "validation",
+                        "name": "Validation",
+                        "storage_path": "/workspace/data/validation.jsonl",
+                    }
+                ],
+                "stages": [
+                    {"id": "train", "kind": "train", "name": "Train"},
+                    {"id": "eval-stage", "kind": "eval", "name": "Eval"},
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "outputs": [{"name": "model", "kind": "model"}],
+                    },
+                    evaluator,
+                    *([{**evaluator, "id": "another"}] if ambiguous else []),
+                ],
+            },
+        }
+    )
+    store = runtime._store(project.conversation_id)
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    assert train is not None
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={
+                "state": "succeeded",
+                "execution_outputs": {"model": "/workspace/models/trained"},
+            }
+        ),
+    )
+    identity = {
+        "run_id": 30,
+        "training_run": train.run_id,
+        "stage": node,
+        "step": 10,
+        "checkpoint": "/workspace/models/trained",
+        "model_path": "/workspace/models/trained",
+    }
+    row = {
+        "id": "native-attempt",
+        "kind": "test",
+        "node": node,
+        "checkpoint": identity["checkpoint"],
+        "status": "completed",
+        "config": {
+            **{key: identity[key] for key in ("training_run", "step", "model_path")},
+            "node_id": node,
+            "sample_data": "/workspace/data/validation.jsonl",
+        },
+        "receipt": {
+            "phase": "report_ready",
+            "run_id": 30,
+            "verified_sample_ids_sha256": "a" * 64,
+            "verified_execution": identity,
+            "report_path": "/reports/report.html",
+            "metrics_path": "/reports/metrics.json",
+            "predictions_path": "/reports/predictions.jsonl",
+        },
+    }
+    result = completed_model_evaluations(
+        project,
+        ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+        store.load_snapshot(),
+        [row],
+    )
+    assert result == ({"evaluate": row} if expected else {})
+
+
+@pytest.mark.parametrize(
     "evidence",
     [
         "verified",
         "failed_sibling",
+        "partial_checkpoint",
+        "stale_platform",
         "incomplete",
         "missing_identity",
         "missing_model",
@@ -185,8 +295,43 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
         )
     )
     active = runtime._active[project.conversation_id]
+    if evidence in {"partial_checkpoint", "stale_platform"}:
+        partial = runtime._ensure_plan_attempt(store, project, "evaluate")
+        assert partial is not None
+        runtime._record_execution(
+            store,
+            partial.model_copy(
+                update={
+                    "state": "waiting_analysis",
+                    "report_state": "ready",
+                    "platform_task_id": "2438",
+                    "report_evidence_key": "accepted-single-checkpoint",
+                    "blockers": (CHECKPOINT_SELECTION_PENDING,),
+                }
+            ),
+        )
+        if evidence == "stale_platform":
+            external = ExternalTaskState(
+                task_id="2438",
+                kind="workflow_run",
+                status="running",
+                submitted_at="2026-12-11T04:00:00Z",
+                updated_at="2026-12-11T04:00:00Z",
+            )
+            store.append(
+                ProductEvent(
+                    conversation_id=project.conversation_id,
+                    type="external_task.submitted",
+                    payload=external.model_dump(mode="json"),
+                )
+            )
     await runtime._register_checkpoint_comparisons(store, context)
-    valid = evidence in {"verified", "failed_sibling"}
+    valid = evidence in {
+        "verified",
+        "failed_sibling",
+        "partial_checkpoint",
+        "stale_platform",
+    }
     snapshot = store.load_snapshot()
     for _ in range(2):
         await runtime._capture_plan_progress(active, store)
@@ -199,6 +344,7 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
             if valid:
                 assert run.state == "succeeded" and run.report_state == "ready"
                 assert run.registered_report_ids and run.report_uri
+                assert CHECKPOINT_SELECTION_PENDING not in run.blockers
             else:
                 assert run.state == "needs_input"
                 assert run.waiting_reason == MISSING_INFERENCE_RECEIPT

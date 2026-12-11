@@ -168,11 +168,28 @@ Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`�
 ]
 ```
 
+SFT 任务用 `training_data` 声明实际训练输入，例如：
+Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；存在性在依赖完成后核验，不填“由 Dataset 产出”等描述。
+
+```json
+{"splits":{"train":"/workspace/datasets/run/train.jsonl","val":"/workspace/datasets/run/val.jsonl"},"train_fields":{"image_field":"images","user_prompt_field":"user_prompt","assistant_response_field":"response"},"split_unit":"record"}
+```
+
+`train_fields` 对应实际训练读取字段；消息格式用 `{"messages_field":"messages"}`。
+`split_unit="record"` 按模型输入判重，包括图片顺序、system 和历史上下文，不用 ID 或最终答案区分相同输入；任务要求图片跨集隔离时用 `"media"`。
+可选 `group_fields` 指定业务隔离组，多字段组成联合分组键；不声明时不额外按业务 ID 隔离。
+提示字段按实际读取器配置，可省略或留空，不补造问题。自定义 collator 使用独立图片列时，声明 `collator_entry` 与 `message_media="top_level"`，并在 Dataset 的 `run_pipeline_locally` / `prepare_pipeline` 中传相同 `message_media`。
+该配置核验结构和实际提交入口，不执行任意自定义 collator，也不替代模型 processor 的训练兼容性试跑。
+只声明实际使用的划分，val/test 可省略。已有数据由 Runtime 在 Prepare 只读校验；
+通过后可直接规划 Train → Eval。需要清洗、转换、标注或重切分时保留 Dataset，
+Train 声明处理后的文件，待上游产物就绪后在训练提交前校验。校验失败时依据错误修正数据或读取配置。
+无论是否经过 Dataset，提交时都会按实际训练输入重验；旧的校验记录不能替代它。
+
 实例 ID 保持稳定，edges 连接 stage ID；下游任务用 task_id/output_name 引用上游产物。
 
 按实际交付声明 outputs 和 kind。需要主报告时使用 kind="report"；仅交付模型、数据或预测时直接声明对应产物。
 
-计划写明目标、真实输入、已确认约束、任务目的与交付物；节点构造器、DSL 参数等实现细节留到执行时决定。
+计划写明目标、真实输入、已确认约束、任务目的与交付物；训练读取字段供数据校验使用，其余节点构造器、DSL 参数等实现细节留到执行时决定。
 根据当前阶段需要的证据推进。已有路线、评分标准和资源估算时，将剩余接口、容量和环境不确定性列为执行检查，继续提交计划；仅为解决具体错误或会改变路线的问题补查文件，不把完整训练环境实测变成规划前置条件。
 entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用有实际位置的资源。
 重要信息放入 constraints 或任务 description，不再复制另一份 facts。

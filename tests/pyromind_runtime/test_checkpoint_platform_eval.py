@@ -995,19 +995,60 @@ def test_evaluation_html_checks_viewer_structure_and_javascript():
         )
 
 
-def test_report_assets_copy_from_the_owner_mount_before_sdk_download(environment):
+@pytest.mark.parametrize("asset", ["images/a.jpg", "image-01"])
+def test_report_assets_copy_from_the_owner_mount_before_sdk_download(
+    environment, asset
+):
     _, storage, _, client = environment
     path = "/workspace/evaluations/output/runs/8/atif/sample/atif.json"
-    records = [{"path": path, "atif": {"extra": {"image": "images/a.jpg"}}}]
-    source = "/evaluations/output/runs/8/atif/sample/images/a.jpg"
+    records = [{"path": path, "atif": {"extra": {"image": asset}}}]
+    source = f"/evaluations/output/runs/8/atif/sample/{asset}"
     copied = Mock(return_value={source})
     result, missing = stage_report_assets(
         client, storage, 8, "/evaluations/reports/run-8", records, copy_assets=copied
     )
-    target = result[f"{path}:images/a.jpg"]
+    target = result[f"{path}:{asset}"]
     copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
     client.evaluations.read_asset.assert_not_called()
     assert missing == 0
+
+
+def test_extensionless_images_require_explicit_image_context():
+    records = [
+        {
+            "atif": {
+                "steps": [
+                    {
+                        "content": [
+                            {"type": "image", "path": "image-01"},
+                            {"type": "image_url", "image_url": {"url": "image-02"}},
+                            {"type": "image", "source": {"path": "image-03"}},
+                            {"type": "input_image", "src": "media/hash"},
+                            {"type": "text", "path": "ordinary-file"},
+                            {"type": "image", "path": "../outside"},
+                            {"type": "image", "path": "/tmp/outside"},
+                            {"type": "image", "url": "https://external/image"},
+                        ]
+                    }
+                ],
+                "extra": {
+                    "image": "/workspace/media/hash",
+                    "screenshot": "screenshot-no-suffix",
+                    "path": "ordinary-path",
+                    "url": "ordinary-url",
+                    "image_url": "/workspace/../outside",
+                },
+            }
+        }
+    ]
+    assert report_media_paths(records) == {
+        "image-01",
+        "image-02",
+        "image-03",
+        "media/hash",
+        "/workspace/media/hash",
+        "screenshot-no-suffix",
+    }
 
 
 def test_only_stage_run_or_workspace_media():

@@ -1074,7 +1074,15 @@ def test_sft_submission_checks_answer_field_in_both_inputs(
 ):
     monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
     for split in ("train", "val"):
-        record = {"gt": "A"} if split == missing else {"cot_target": "A"}
+        from PIL import Image
+
+        image = tmp_path / f"{split}.png"
+        Image.new("RGB", (2, 2), "red" if split == "train" else "blue").save(image)
+        record = {
+            "images": [str(image)],
+            "user_prompt": "Inspect",
+            **({"gt": "A"} if split == missing else {"cot_target": "A"}),
+        }
         (tmp_path / f"{split}.jsonl").write_text(json.dumps(record) + "\n")
     graph = {
         "name": "sft",
@@ -1093,7 +1101,11 @@ def test_sft_submission_checks_answer_field_in_both_inputs(
                 "id": "reader",
                 "data": {
                     "nodeType": "DatasetConfigBuilderVisionNode",
-                    "config": {"assistant_response_field": "cot_target"},
+                    "config": {
+                        "assistant_response_field": "cot_target",
+                        "image_field": "images",
+                        "user_prompt_field": "user_prompt",
+                    },
                 },
             },
             {"id": "train", "data": {"nodeType": "ModelTrainSFTNode"}},
@@ -1202,6 +1214,10 @@ def test_sft_messages_rejects_mixed_arrow_content_before_submission(
         submit_workflow(direct_sdk, graph, out_id="signed-context")
     assert studio_http.requests == []
 
+    from PIL import Image
+
+    Image.new("RGB", (2, 2)).save(tmp_path / "a.jpg")
+    messages[0]["content"].append({"type": "text", "text": "Inspect"})
     path.write_text(json.dumps({"messages": messages}) + "\n")
     studio_http.responses.append(
         (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
@@ -1286,6 +1302,249 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
     bind_training_rewards(request["workflow"])
     refreshed = runpy.run_path(factory_file)[factory_name](**parameters)
     assert refreshed(["sample"], images=[[decoded]]) == [1.0]
+
+
+@pytest.mark.parametrize(
+    "problem",
+    [
+        None,
+        "missing_image",
+        "corrupt_image",
+        "duplicate",
+        "changed_data",
+        "changed_reader",
+        "media_isolation",
+        "group_overlap",
+    ],
+)
+def test_project_sft_revalidates_actual_training_inputs_before_create(
+    tmp_path, studio_http, direct_sdk, monkeypatch, problem
+):
+    from PIL import Image
+
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    image = tmp_path / "shared.png"
+    Image.new("RGB", (2, 2), "red").save(image)
+    fields = {
+        "image_field": "images",
+        "user_prompt_field": "question",
+        "assistant_response_field": "answer",
+    }
+    for split in ("train", "val"):
+        question = (
+            "Is it red?"
+            if split == "train" or problem == "duplicate"
+            else "Is it round?"
+        )
+        (tmp_path / f"{split}.jsonl").write_text(
+            json.dumps(
+                {
+                    "id": split,
+                    "document": "same-document",
+                    "images": ["shared.png"],
+                    "question": question,
+                    "answer": "True",
+                }
+            )
+            + "\n"
+        )
+    splits = {split: f"/workspace/{split}.jsonl" for split in ("train", "val")}
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "sft",
+                    "attempt": 1,
+                    "out_ids": {"train_lora": "signed-context"},
+                    "is_current_turn": True,
+                    "training_data": {
+                        "splits": splits,
+                        "train_fields": fields,
+                        "group_fields": ["document"]
+                        if problem == "group_overlap"
+                        else [],
+                        "split_unit": "media"
+                        if problem == "media_isolation"
+                        else "record",
+                    },
+                }
+            ]
+        ),
+    )
+    graph = {
+        "name": "sft",
+        "nodes": [
+            {
+                "id": "reader",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderVisionNode",
+                    "config": dict(fields),
+                },
+            },
+            {
+                "id": "data",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {
+                        f"{split}_data_path": path for split, path in splits.items()
+                    },
+                },
+            },
+            {"id": "train", "data": {"nodeType": "ModelTrainSFTNode"}},
+        ],
+        "edges": [
+            {
+                "source": "reader",
+                "target": "data",
+                "targetHandle": "dataset_kind_config",
+            },
+            {"source": "data", "target": "train", "targetHandle": "dataset_config"},
+        ],
+    }
+    if problem == "missing_image":
+        image.unlink()
+    elif problem == "corrupt_image":
+        image.write_bytes(b"not an image")
+    elif problem == "changed_data":
+        (tmp_path / "other.jsonl").write_bytes((tmp_path / "train.jsonl").read_bytes())
+        graph["nodes"][1]["data"]["config"]["train_data_path"] = (
+            "/workspace/other.jsonl"
+        )
+    elif problem == "changed_reader":
+        graph["nodes"][0]["data"]["config"]["system_prompt_field"] = "system"
+    if problem:
+        with pytest.raises(ValueError):
+            submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert studio_http.requests == []
+    else:
+        studio_http.responses.append(
+            (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
+        )
+        assert (
+            submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+        )
+        assert len(studio_http.requests) == 1
+
+
+@pytest.mark.parametrize(
+    "reader", ["vision_no_prompt", "custom_messages", "changed_collator"]
+)
+def test_sft_optional_prompts_and_declared_custom_collator_submit_safely(
+    tmp_path, studio_http, direct_sdk, monkeypatch, reader
+):
+    from PIL import Image
+
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    Image.new("RGB", (2, 2)).save(tmp_path / "image.png")
+    if reader == "vision_no_prompt":
+        fields = {"image_field": "media", "assistant_response_field": "answer"}
+        row = {"media": ["image.png"], "answer": "defect"}
+        kind = "DatasetConfigBuilderVisionNode"
+        spec_extra = {}
+        collator = None
+    else:
+        fields = {"messages_field": "dialogue", "image_field": "media"}
+        row = {
+            "media": ["image.png"],
+            "dialogue": [
+                {"role": "user", "content": "<image>Inspect"},
+                {"role": "assistant", "content": "defect"},
+            ],
+        }
+        kind = "DatasetConfigBuilderMessageNode"
+        spec_extra = {
+            "message_media": "top_level",
+            "collator_entry": "project.collator:create",
+        }
+        collator = (
+            "project.other:create"
+            if reader == "changed_collator"
+            else "project.collator:create"
+        )
+    (tmp_path / "train.jsonl").write_text(json.dumps(row))
+    spec = {
+        "splits": {"train": "/workspace/train.jsonl"},
+        "train_fields": fields,
+        "split_unit": "record",
+        **spec_extra,
+    }
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "sft",
+                    "attempt": 1,
+                    "out_ids": {"workflow_run": "signed-context"},
+                    "is_current_turn": True,
+                    "training_data": spec,
+                }
+            ]
+        ),
+    )
+    graph = {
+        "name": "sft",
+        "nodes": [
+            {
+                "id": "reader",
+                "data": {
+                    "nodeType": kind,
+                    "config": {
+                        k: v
+                        for k, v in fields.items()
+                        if reader == "vision_no_prompt" or k == "messages_field"
+                    },
+                },
+            },
+            {
+                "id": "data",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {"train_data_path": "/workspace/train.jsonl"},
+                },
+            },
+            {"id": "train", "data": {"nodeType": "ModelTrainSFTNode"}},
+        ],
+        "edges": [
+            {
+                "source": "reader",
+                "target": "data",
+                "targetHandle": "dataset_kind_config",
+            },
+            {"source": "data", "target": "train", "targetHandle": "dataset_config"},
+        ],
+    }
+    if collator:
+        graph["nodes"].append(
+            {
+                "id": "extra",
+                "data": {
+                    "nodeType": "DatasetExtraConfigBuilderNode",
+                    "config": {"sft_collator_entry": collator},
+                },
+            }
+        )
+        graph["edges"].append(
+            {
+                "source": "extra",
+                "target": "data",
+                "targetHandle": "dataset_extra_config",
+            }
+        )
+    if reader == "changed_collator":
+        with pytest.raises(ValueError, match="collator differs"):
+            submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert studio_http.requests == []
+    else:
+        studio_http.responses.append(
+            (200, {"data": {"task_id": "111", "name": "sft", "status": "Pending"}})
+        )
+        assert (
+            submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
+        )
 
 
 @pytest.mark.parametrize(

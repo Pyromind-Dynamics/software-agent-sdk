@@ -117,3 +117,24 @@ def test_read_mounted_file_uses_current_bytes_across_pages(
         reader.read_mounted_file(prefix + "/missing")
     with pytest.raises(ValueError):
         reader.read_mounted_file("/.pyromind-agent/other/card")
+
+
+def test_hashes_shared_sources_without_relaxing_replay_asset_scope(recorded_outputs):
+    import hashlib
+
+    reader, prefix, output = recorded_outputs
+    root = output.parents[2]
+    shared = root / "datasets/test.jsonl"
+    shared.parent.mkdir()
+    shared.write_bytes(b"abc")
+    assert (
+        reader.file_sha256("/workspace/datasets/test.jsonl")
+        == hashlib.sha256(b"abc").hexdigest()
+    )
+    with pytest.raises(ValueError, match="source conversation"):
+        reader.read("/workspace/datasets/test.jsonl")
+    with pytest.raises(ValueError, match="source conversation"):
+        reader.file_sha256("/.pyromind-agent/other/test.jsonl")
+    shared.write_bytes(b"abcd")
+    with pytest.raises(EvaluationStorageUnavailableError):
+        reader.file_sha256("/datasets/test.jsonl")

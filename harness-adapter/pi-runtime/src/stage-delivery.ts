@@ -4,6 +4,7 @@ import { isRecord, type JsonObject } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import { stageModel, stagePresentationGuidance } from "./stage-analysis.js";
 import { stageToolErrorCode, stageToolPayload, type StageObservation, type StageOutcome } from "./observability/stage-observation.js";
+import { redact } from "./observability/recorder.js";
 
 const MAX_REJECTED_SUBMISSIONS = 5;
 const MAX_REPEATED_REJECTIONS = 3;
@@ -60,6 +61,13 @@ async function runStageAgent(request: JsonObject, configuration: Awaited<ReturnT
   });
   await agent.prompt(JSON.stringify(request.evidence));
   const finalMessage = agent.state.messages.findLast(message => message.role === "assistant");
+  if (finalMessage?.role === "assistant" && finalMessage.stopReason === "error") {
+    const apiKey = isRecord(request.model) && typeof request.model.api_key === "string"
+      ? request.model.api_key : "";
+    console.error("[pi-stage] Model failed:", JSON.stringify(redact({
+      role: request.role, error: finalMessage.errorMessage,
+    }, [apiKey])));
+  }
   return finalMessage?.role === "assistant" ? finalMessage.stopReason : undefined;
 }
 

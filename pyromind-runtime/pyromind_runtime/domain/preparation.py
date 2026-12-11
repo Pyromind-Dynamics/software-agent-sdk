@@ -143,6 +143,9 @@ class CaseReviewReceipt(ContractModel):
 class PreparationState(ContractModel):
     """Durable plan and review state."""
 
+    training_data_checks: dict[str, JsonObject] = Field(
+        default_factory=dict, exclude_if=lambda value: not value
+    )
     revision: int = 0
     phase: Literal["collecting", "planning", "ready", "active"] = "collecting"
     plan: ExperimentContext | None = None

@@ -5,6 +5,7 @@ import json
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from typing import Literal
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -79,7 +80,13 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
         ),
     )
 
-    def prepare(task_id="123", parent=None, output_root="/workspace/jobs"):
+    def prepare(
+        task_id="123",
+        parent=None,
+        output_root="/workspace/jobs",
+        message_media: Literal["inline", "top_level"] = "inline",
+        source_fields: dict[str, str] | None = None,
+    ):
         staging = StagingDirectory(tmp_path / task_id, f"{output_root}/{task_id}")
         graph = prepare_pipeline(
             PipelineOptions(
@@ -96,6 +103,8 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
                 / ".agents/skills/data-processing/scripts/preparation"
             ),
             run_id=uuid4(),
+            message_media=message_media,
+            source_fields=source_fields,
         )
         recipe = json.loads((staging.local / "dataset-recipe.json").read_text())
         assert recipe["uses_labeling_gateway"] is True
@@ -867,4 +876,48 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
             ),
             "foreign-replay",
             context,
+        )
+
+
+@pytest.mark.parametrize("mode", ["inline", "top_level"])
+def test_frozen_recipe_media_contract_survives_server_validation(
+    sdk_recipe_factory, mode
+):
+    from pyromind_runtime.application.sdk_execution_metadata import (
+        _verify_replay_command,
+    )
+    from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
+
+    metadata = sdk_recipe_factory(message_media=mode)
+    recipe = DatasetRecipeReceipt.model_validate(metadata["dataset_recipe"])
+    _verify_replay_command(metadata["workflow"], recipe)
+    other = "top_level" if mode == "inline" else "inline"
+    with pytest.raises(ValueError):
+        _verify_replay_command(
+            metadata["workflow"], recipe.model_copy(update={"message_media": other})
+        )
+
+
+def test_frozen_source_mapping_survives_validation_and_rejects_tampering(
+    sdk_recipe_factory,
+):
+    from pyromind_runtime.application.sdk_execution_metadata import (
+        _verify_replay_command,
+    )
+    from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
+
+    fields = {
+        "image_field": "media",
+        "image_path_field": "url",
+        "user_prompt_field": "prompt",
+    }
+    metadata = sdk_recipe_factory(source_fields=fields)
+    recipe = DatasetRecipeReceipt.model_validate(metadata["dataset_recipe"])
+    assert recipe.source_fields == fields
+    assert "--source-fields" in recipe.command_template
+    _verify_replay_command(metadata["workflow"], recipe)
+    with pytest.raises(ValueError):
+        _verify_replay_command(
+            metadata["workflow"],
+            recipe.model_copy(update={"source_fields": {"image_field": "wrong"}}),
         )

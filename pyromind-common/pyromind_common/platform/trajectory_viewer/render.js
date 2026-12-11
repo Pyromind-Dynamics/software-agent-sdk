@@ -47,10 +47,13 @@
     });
   }
   window.addEventListener("pagehide", () => urls.forEach(url => URL.revokeObjectURL(url)));
-  async function media(value, key, recordPath) {
+  const mediaKeys = new Set(["image", "url", "src", "path", "image_url", "screenshot"]);
+  const imageKeys = new Set(["image", "image_url", "screenshot"]);
+  async function media(value, key, recordPath, image = false) {
+    image = image || imageKeys.has(key);
     if (typeof value === "string") {
-      if (!["image", "url", "src", "path", "image_url", "screenshot"].includes(key) ||
-          !/\.(png|jpe?g|gif|webp|bmp|mp4|webm)$/i.test(value) || !allowed(value)) return value;
+      if (!mediaKeys.has(key) ||
+          !(image || /\.(png|jpe?g|gif|webp|bmp|mp4|webm)$/i.test(value)) || !allowed(value)) return value;
       const scoped = !config.hosted && config.storageAssets[`${recordPath}:${value}`];
       const path = config.hosted ? hostedPath(value, recordPath) : scoped || value;
       if (!assetCache.has(path)) {
@@ -58,9 +61,11 @@
       }
       return assetCache.get(path);
     }
-    if (Array.isArray(value)) return Promise.all(value.map(item => media(item, key, recordPath)));
+    if (Array.isArray(value)) return Promise.all(value.map(item => media(item, key, recordPath, image)));
     if (value && typeof value === "object") {
-      const fields = await Promise.all(Object.entries(value).map(async ([name, item]) => [name, await media(item, name, recordPath)]));
+      image = image || ["image", "image_url", "input_image"].includes(value.type);
+      const fields = await Promise.all(Object.entries(value).map(async ([name, item]) => [name,
+        await media(item, name, recordPath, image && (mediaKeys.has(name) || name === "source"))]));
       return Object.fromEntries(fields);
     }
     return value;

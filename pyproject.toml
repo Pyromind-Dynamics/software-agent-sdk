@@ -90,6 +90,7 @@ extend-select = ["B006", "B008", "B039", "RUF012"]
 [tool.ruff.per-file-target-version]
 ".agents/skills/inference-evaluation/scripts/evaluate_inference.py" = "py310"
 "pyromind-embodied-runtime/**/*.py" = "py310"
+".agents/skills/inference-evaluation/scripts/**/*.py" = "py310"
 
 
 # Allowlist safe default calls for flake8-bugbear rules (e.g., FastAPI Depends)

@@ -68,6 +68,20 @@ source = {"name": "installed", "execution_argos": []}
 prepared = workflows.prepare_debug_workflow(source)
 assert prepared["execution_argos"] == [{"execution_mode": "test"}]
 assert source["execution_argos"] == []
+from PIL import Image
+from pyromind_common.platform.training_data import (
+    TrainingDataSpec, verify_training_data,
+)
+Image.new("RGB", (2, 2)).save(root / "image.png")
+row = {"images": ["image.png"], "question": "Inspect", "answer": "OK"}
+(root / "train.jsonl").write_text(json.dumps(row))
+spec = TrainingDataSpec(
+    splits={"train": "/workspace/train.jsonl"},
+    train_fields={"image_field": "images", "user_prompt_field": "question",
+                  "assistant_response_field": "answer"},
+    split_unit="record",
+)
+assert verify_training_data(spec, str(root))["image_validation"] == "decoded"
 for name in sys.modules:
     for forbidden in (
         "pyromind_common.tools",
@@ -102,7 +116,13 @@ def test_helper_wheel_metadata_and_record_are_complete(tmp_path):
         dependencies = {
             Requirement(value).name for value in metadata.get_all("Requires-Dist", [])
         }
-        assert {"pyromind-sdk", "httpx", "pydantic", "requests"} <= dependencies
+        assert {
+            "pyromind-sdk",
+            "httpx",
+            "pydantic",
+            "requests",
+            "Pillow",
+        } <= dependencies
         assert not dependencies & {
             "pyromind-common",
             "pyromind-runtime",
@@ -136,3 +156,14 @@ def test_helper_wheel_version_changes_with_source_bytes(tmp_path, monkeypatch):
     assert changed.version != first.version
     with ZipFile(changed.path) as archive:
         assert archive.read("pyromind_common/platform/workflows.py") == changed_source
+
+    verifier = tmp_path / "verifier.py"
+    verifier.write_bytes(bundle.VERIFIER.read_bytes() + b"\n# verifier revision\n")
+    monkeypatch.setattr(bundle, "VERIFIER", verifier)
+    revised = bundle.build_platform_helper_wheel(tmp_path / "revised")
+    assert revised.version != changed.version
+    with ZipFile(revised.path) as archive:
+        assert (
+            archive.read("pyromind_common/platform/_training_verifier.py")
+            == verifier.read_bytes()
+        )

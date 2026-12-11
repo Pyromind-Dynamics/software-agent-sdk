@@ -30,6 +30,7 @@ from pyromind_common.platform.sample_batch import (
     sample_batch_command,
     sampled_source_path,
 )
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
@@ -177,6 +178,9 @@ class RecordedActorReplayReader:
             ) from exc
         return set(names)
 
+    def file_sha256(self, path: str) -> str:
+        return self._inspect("read", self._mounted(path), self.max_read_bytes)
+
     def read_mounted_file(self, path: str) -> bytes:
         """Read from the writer's mount, where file bytes and sizes agree."""
         return self._read_mounted_bytes(self._artifact_path(path), self.max_read_bytes)
@@ -289,6 +293,37 @@ class RecordedActorReplayReader:
         if not isinstance(rows, list) or len(rows) != 5:
             raise ValueError("PCB selection returned an incomplete page")
         return rows
+
+    def verify_training_data(self, spec: TrainingDataSpec) -> dict:
+        for path in spec.splits.values():
+            self._mounted(path)
+        command = shlex.join(
+            [
+                "sh",
+                "-c",
+                'for py in "$PYROMIND_SDK_PYTHON" /workspace/.conda/bin/python '
+                "/opt/pyromind/dataflow-venv/bin/python python3; do "
+                '[ -n "$py" ] || continue; '
+                '"$py" -I -c "from PIL import Image" >/dev/null 2>&1 || continue; '
+                'exec "$py" "$@"; done; '
+                "echo training_image_decoder_missing >&2; exit 1",
+                "verify-training-data",
+                *spec.verification_command(self.workspace.storage_path),
+            ]
+        )
+        try:
+            result = self.workspace.execute_command(command, timeout=180)
+        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
+            raise EvaluationStorageUnavailableError(
+                "Training data verification is unavailable"
+            ) from exc
+        if result.timeout_occurred:
+            raise EvaluationStorageUnavailableError(
+                "Training data verification timed out"
+            )
+        if result.exit_code or "[Actor output truncated]" in result.stdout:
+            raise ValueError(result.stderr or "Training data verification failed")
+        return json.loads(result.stdout)
 
     def verify_splits(self, paths: DatasetReplayPaths) -> tuple[int, str, str]:
         for path in (paths.source_batch, paths.approved_source, paths.fixed_validation):

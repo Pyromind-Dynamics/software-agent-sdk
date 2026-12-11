@@ -57,6 +57,12 @@ class DatasetRecipeReceipt(ContractModel):
     replay_of_task_id: str | None = Field(default=None, pattern=r"^[0-9]{1,64}$")
     uses_labeling_gateway: bool
     train_uses_validation: bool = Field(default=True, exclude_if=lambda value: value)
+    message_media: Literal["inline", "top_level"] = Field(
+        default="inline", exclude_if=lambda value: value == "inline"
+    )
+    source_fields: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     train_fields: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

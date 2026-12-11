@@ -35,8 +35,14 @@ class RecipeReceipt(BaseModel):
     replay_of_task_id: str | None = None
     uses_labeling_gateway: bool
     train_uses_validation: bool = Field(default=True, exclude_if=lambda value: value)
+    source_fields: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     train_fields: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None
+    )
+    message_media: Literal["inline", "top_level"] = Field(
+        default="inline", exclude_if=lambda value: value == "inline"
     )
     runtime_setup: str | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -73,9 +79,11 @@ _CREDENTIAL_ASSIGNMENT = re.compile(
     r"\b(?:DF_API_KEY|PYROMIND_API_KEY|PYROMIND_AUTH_TOKEN|LLM_AUTH_TOKEN|WANDB_API_KEY)\s*="
 )
 _REPLAY_LIMIT = (
-    "awk 'NF && ++n > 5 { exit 1 } END { if (!n) exit 1 }' "
+    "awk 'NF { ++n } END { if (n < 1 || n > 5) { "
+    'printf "Replay requires 1-5 manifest rows (got %d); '
+    'sample the prepared manifest before processing\\n", n > "/dev/stderr"; '
+    "exit 1 } }' "
     '"$recipe_input"'
-    ' || { echo "Replay requires 1-5 manifest rows" >&2; exit 1; }'
 )
 _REPLAY_SPLIT_MINIMUM = (
     "awk 'NF { ++n } END { if (n < 2) exit 1 }' "
@@ -185,6 +193,8 @@ def compose_recipe(
     local_python: str | None = None,
     require_batch_split: bool = False,
     train_fields: Mapping[str, str] | None = None,
+    source_fields: Mapping[str, str] | None = None,
+    message_media: Literal["inline", "top_level"] = "inline",
     train_uses_validation: bool = True,
     runtime_setup: str | None = None,
     verify_prepared_manifest: bool = True,
@@ -307,6 +317,13 @@ def compose_recipe(
         )
         + (f" --fixed-validation {fixed}" if fixed else "")
         + ("" if train_uses_validation else " --train-only")
+        + (" --message-media top_level" if message_media == "top_level" else "")
+        + (
+            " --source-fields "
+            + shlex.quote(json.dumps(dict(source_fields), sort_keys=True))
+            if source_fields is not None
+            else ""
+        )
         + (
             " --train-fields "
             + shlex.quote(json.dumps(dict(train_fields), sort_keys=True))
@@ -335,6 +352,8 @@ def compose_recipe(
         replay_of_task_id=replay_of_task_id,
         train_uses_validation=train_uses_validation,
         train_fields=dict(train_fields) if train_fields else None,
+        source_fields=dict(source_fields) if source_fields is not None else None,
+        message_media=message_media,
         runtime_setup=runtime_setup,
     )
     development = _development_command(

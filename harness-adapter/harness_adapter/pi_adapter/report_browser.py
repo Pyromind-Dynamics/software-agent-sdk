@@ -52,8 +52,8 @@ def validate_report_in_sandbox(
     interpreter = os.environ.get(
         "PYROMIND_REPORT_BROWSER_PYTHON", cache + "/python/bin/python"
     )
-    browser_cache = os.environ.get("PYROMIND_REPORT_BROWSER_PATH", cache + "/browsers")
-    chromium = os.environ.get("PYROMIND_REPORT_CHROMIUM", cache + "/bin/chromium")
+    browser_cache = os.environ.get("PYROMIND_REPORT_BROWSER_PATH")
+    chromium = os.environ.get("PYROMIND_REPORT_CHROMIUM")
     documents = {"hosted": candidate.hosted}
     if candidate.local is not None:
         documents["local"] = candidate.local
@@ -84,15 +84,17 @@ def validate_report_in_sandbox(
             for file in (*staging.iterdir(), script):
                 workspace.checked_file_upload(file, str(root / file.name))
         python = shlex.quote(interpreter)
+        browser_environment = ""
+        if browser_cache is not None:
+            browser_environment += (
+                f"PLAYWRIGHT_BROWSERS_PATH={shlex.quote(browser_cache)} "
+            )
+        if chromium is not None:
+            browser_environment += f"PYROMIND_REPORT_CHROMIUM={shlex.quote(chromium)} "
         command = (
             f"browser_python={python}; "
             'if [ ! -x "$browser_python" ]; then browser_python=python3; fi; '
-            f"chromium={shlex.quote(chromium)}; "
-            'if [ -x "$chromium" ]; then '
-            'export PYROMIND_REPORT_CHROMIUM="$chromium"; fi; '
-            f"browser_cache={shlex.quote(browser_cache)}; "
-            'if [ -d "$browser_cache" ]; then '
-            'export PLAYWRIGHT_BROWSERS_PATH="$browser_cache"; fi; '
+            f"{browser_environment}"
             f'DEBUG=pw:browser "$browser_python" '
             f"{shlex.quote(str(root / script.name))} {path}"
         )

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import PurePosixPath
+
+from pyromind_common.platform.paths import to_storage_api_path
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import with_checkpoint_selection
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import (
     DelegatedTask,
     DelegateExperimentTask,
@@ -19,6 +25,7 @@ from pyromind_runtime.domain.preparation import (
 )
 from pyromind_runtime.domain.reward_bundle import TrainingMethod
 from pyromind_runtime.ports.preparation import PreparationStore
+from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 
 
 def group_eval_tasks(plan: ExperimentContext) -> ExperimentContext:
@@ -194,6 +201,8 @@ class Preparations:
         request: SetPreparationPlan,
         policy: PreparationPolicy,
         expected_revision: int,
+        *,
+        training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
     ) -> PreparationState:
         current = self.store.get(owner)
         if current.project_id:
@@ -273,6 +282,55 @@ class Preparations:
             training_method,
             request.baseline_run_id,
         )
+        training_checks = {}
+        if training_method == "sft":
+            for planned in plan.tasks:
+                stage = next(
+                    stage for stage in plan.stages if stage.id == planned.stage_id
+                )
+                if stage.kind != "train" or not stage.enabled or stage.placeholder:
+                    continue
+                spec = planned.training_data
+                if spec is None:
+                    raise ValueError(
+                        f"SFT task {planned.id} requires training_data: "
+                        "files, reader fields and split_unit"
+                    )
+                if any(
+                    item.task_id
+                    and stage_kinds[
+                        next(t.stage_id for t in plan.tasks if t.id == item.task_id)
+                    ]
+                    == "dataset"
+                    for item in planned.inputs
+                ):
+                    continue
+                roots = [
+                    PurePosixPath(to_storage_api_path(resource.storage_path))
+                    for item in planned.inputs
+                    if (resource := resources.get(item.resource_id or ""))
+                    and resource.storage_path
+                ]
+                if not all(
+                    any(
+                        PurePosixPath(to_storage_api_path(path)).is_relative_to(root)
+                        for root in roots
+                    )
+                    for path in spec.splits.values()
+                ):
+                    raise ValueError(
+                        f"Training files for {planned.id} must belong "
+                        "to its input resources"
+                    )
+                if training_verifier is None:
+                    raise ValueError(
+                        "Training data verification is unavailable; "
+                        "keep the plan pending"
+                    )
+                try:
+                    training_checks[planned.id] = training_verifier(spec)
+                except EvaluationStorageUnavailableError as exc:
+                    raise ValueError(str(exc)) from exc
         if request.reward_approval_id is not None and training_method != "rubric_rl":
             raise ValueError("reward_approval_id requires training_method rubric_rl")
         approval_id = request.reward_approval_id
@@ -290,6 +348,7 @@ class Preparations:
                 "review_pending": False,
                 "training_method": training_method,
                 "route_evidence": request.route_evidence,
+                "training_data_checks": training_checks,
                 "reward_approval_id": approval_id,
             }
         )

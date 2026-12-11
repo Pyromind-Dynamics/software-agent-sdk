@@ -521,11 +521,15 @@ async def test_continue_after_model_error_reuses_the_unsubmitted_attempt(
 
 @pytest.mark.parametrize("signed", [True, False])
 @pytest.mark.parametrize("state", ["preparing", "queued", "needs_input"])
+@pytest.mark.parametrize(
+    "receipt_origin", ["current", "failed_attempt", "other_task", "validated_request"]
+)
 async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
     stopped_project,
     monkeypatch,
     signed,
     state,
+    receipt_origin,
 ):
     case = stopped_project
     task = case.task.model_copy(update={"requires_dataset_studio": True})
@@ -544,10 +548,45 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         content=(TextContent(text="继续数据准备"),),
     )
     [current] = await _start_user_turn(case, command)
+    address = current["out_ids"]["data_preparation"]
+    if receipt_origin in {"failed_attempt", "other_task"}:
+        previous = case.store.issue_task_correlation(
+            TaskCorrelation(
+                conversation_id=project.conversation_id,
+                task_kind="data_preparation",
+                cluster=project.cluster,
+                execution=ProjectTaskReference(
+                    project_id=project.project_id,
+                    task_id=task.id if receipt_origin == "failed_attempt" else "other",
+                    attempt=1,
+                    plan_sequence=project.plan_sequence,
+                ),
+            )
+        )
+        case.runtime.register_external_task(
+            project.conversation_id,
+            {
+                "task_id": "430",
+                "kind": "data_preparation",
+                "status": "failed",
+                "correlation": previous.model_dump(mode="json"),
+            },
+        )
+        address = case.store.issue_task_correlation(
+            TaskCorrelation.model_validate_json(address).model_copy(
+                update={"origin_run_id": "callback:430:failed:repair-turn"}
+            )
+        ).model_dump_json()
+    if receipt_origin == "validated_request":
+        address = case.store.issue_task_correlation(
+            TaskCorrelation.model_validate_json(address).model_copy(
+                update={"origin_run_id": "callback:requirement:repair:succeeded:turn"}
+            )
+        ).model_dump_json()
     receipt = {
         "task_id": "431",
         "workflow_id": "approved-workflow",
-        "out_id": current["out_ids"]["data_preparation"] if signed else "unsigned",
+        "out_id": address if signed else "unsigned",
     }
     snapshot = case.store.load_snapshot()
     validation = TimelineOperation(
@@ -556,9 +595,17 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         status="completed",
         name="validate_workflow_dsl",
         details={"workflow_id": receipt["workflow_id"]},
-        run_id=command.command_id,
+        run_id=(
+            TaskCorrelation.model_validate_json(address).origin_run_id
+            if receipt_origin == "validated_request"
+            else command.command_id
+        ),
     )
-    (run,) = snapshot.experiment_executions
+    run = next(
+        run
+        for run in snapshot.experiment_executions
+        if run.run_id == case.execution.run_id
+    )
     case.runtime._record_execution(
         case.store,
         run.model_copy(
@@ -601,19 +648,133 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         [] if signed else [{**case.row, "platform_task_id": "431"}],
         case.context,
     )
-    assert restored is signed
+    expected = signed and receipt_origin != "other_task"
+    assert restored is expected
     assert [task.task_id for task in case.store.load_snapshot().external_tasks] == (
-        ["431"] if signed else []
+        (["430"] if receipt_origin in {"failed_attempt", "other_task"} else [])
+        + (["431"] if expected else [])
     )
     assert case.adapter.read_workspace_text.await_args.args[1].endswith(
         dataset_submission_filename(case.execution.run_id)
     )
-    if signed:
-        (bound,) = case.store.load_snapshot().experiment_executions
+    if expected:
+        bound = next(
+            run
+            for run in case.store.load_snapshot().experiment_executions
+            if run.run_id == case.execution.run_id
+        )
         assert bound.platform_task_id == "431"
         assert bound.waiting_reason is None
         if state == "needs_input":
             assert bound.state == "waiting_platform"
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "verified",
+        "resolved_tracking",
+        "changed_tracking_project",
+        "changed_graph",
+        "unvalidated",
+        "wrong_route",
+        "old_attempt",
+        "foreign",
+    ],
+)
+async def test_training_callback_recovery_requires_owned_validated_graph(
+    stopped_project, monkeypatch, evidence
+):
+    case = stopped_project
+    stage = case.project.plan.stages[0].model_copy(update={"kind": "train"})
+    project = case.project.model_copy(
+        update={"plan": case.project.plan.model_copy(update={"stages": (stage,)})}
+    )
+    case.runtime.get_project.return_value = project
+    monkeypatch.setattr(case.runtime._preparations.store, "project", lambda _: project)
+    graph = {
+        "id": "validated-training",
+        "nodes": [
+            {
+                "id": "train",
+                "data": {
+                    "nodeType": "ModelTrainSFTNode",
+                    "config": {"output_path": "/workspace/project/train"},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    if evidence in {"resolved_tracking", "changed_tracking_project"}:
+        graph["nodes"].append(
+            {
+                "id": "tracking",
+                "data": {
+                    "nodeType": "PyroMindWandbConfigBuilderNode",
+                    "config": {
+                        "wandb_api_key": "Auto-fill",
+                        "wandb_project": "training",
+                    },
+                },
+            }
+        )
+    accepted = json.loads(json.dumps(graph))
+    if evidence in {"resolved_tracking", "changed_tracking_project"}:
+        accepted["nodes"][1]["data"]["config"]["wandb_api_key"] = "resolved-test-key"
+    if evidence == "changed_tracking_project":
+        accepted["nodes"][1]["data"]["config"]["wandb_project"] = "another-project"
+    if evidence == "changed_graph":
+        accepted["nodes"][0]["data"]["config"]["output_path"] += "-other"
+    validation = TimelineOperation(
+        item_id="training-validation",
+        started_seq=case.store.load_snapshot().through_seq,
+        status="completed",
+        name="validate_workflow_dsl",
+        details={
+            "valid": True,
+            "workflow_id": graph["id"],
+            "raw_response": {"data": {"workflow": graph}},
+        },
+    )
+    snapshot = case.store.load_snapshot().model_copy(
+        update={"timeline": () if evidence == "unvalidated" else (validation,)}
+    )
+    reader = AsyncMock(return_value=accepted)
+    query = AsyncMock(return_value={"status": "Running"})
+    monkeypatch.setattr(case.runtime, "_accepted_workflow_reader", reader)
+    monkeypatch.setattr(
+        case.runtime, "_external_task_query", SimpleNamespace(query=query)
+    )
+    if evidence == "foreign":
+        monkeypatch.setattr(
+            case.runtime, "resolve_external_task_owner", lambda _: "other"
+        )
+    row = {
+        **case.row,
+        "platform_task_id": "432",
+        "attempt": 1 if evidence == "old_attempt" else 2,
+    }
+    context = (
+        replace(case.context, x_cluster="other")
+        if evidence == "wrong_route"
+        else case.context
+    )
+    restored = await case.runtime._recover_training_submissions(
+        case.store, snapshot, project, [row], context
+    )
+    expected = evidence in {"verified", "resolved_tracking"}
+    assert restored is expected
+    tasks = case.store.load_snapshot().external_tasks
+    if expected:
+        assert [(task.task_id, task.status) for task in tasks] == [("432", "pending")]
+        bound = case.runtime._plan_attempt(
+            case.store.load_snapshot(), project, case.task.id
+        )
+        assert bound.platform_task_id == "432"
+        assert case.store.verify_task_correlation(tasks[0].correlation)
+    else:
+        assert not tasks
+        query.assert_not_awaited()
 
 
 async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(
