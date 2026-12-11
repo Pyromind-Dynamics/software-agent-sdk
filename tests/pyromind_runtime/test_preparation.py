@@ -516,12 +516,25 @@ async def test_runtime_snapshot_restore_and_project_notification(
             )
         revision = await runtime.preparation_revision(owner.conversation_id, context)
         if start_execution:
-            runtime._store(owner.conversation_id).append(
+            store_handle = runtime._store(owner.conversation_id)
+            store_handle.append(
                 ProductEvent(
                     conversation_id=owner.conversation_id,
                     type="status.changed",
                     payload={"status": "running"},
                     run_id="preparing",
+                )
+            )
+            store_handle.append(
+                ProductEvent(
+                    conversation_id=owner.conversation_id,
+                    event_id="queued:preparation-evidence:run-1",
+                    type="task.queued",
+                    payload={
+                        "task_id": "preparation-evidence:run-1",
+                        "kind": "preparation_evidence",
+                        "instruction": "Verified preparation evidence is available.",
+                    },
                 )
             )
             ready_request = ready_request.model_copy(update={"start_execution": True})
@@ -536,10 +549,9 @@ async def test_runtime_snapshot_restore_and_project_notification(
             project = store.project(owner)
             assert project is not None
             saved = runtime._store(owner.conversation_id).load_snapshot()
-            assert any(
-                task.get("task_id") == f"project-start:{project.project_id}"
-                for task in saved.experiment_queue or ()
-            )
+            queued_ids = [task.get("task_id") for task in saved.experiment_queue or ()]
+            assert f"project-start:{project.project_id}" in queued_ids
+            assert "preparation-evidence:run-1" not in queued_ids
             return
         assert result == {"phase": "ready", "revision": 1}
         snapshot = await runtime.get_snapshot(owner.conversation_id, context)
@@ -965,6 +977,122 @@ async def test_project_identity_name_and_resource_lineage_precede_plan(
         )
     finally:
         await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "problem", [None, "no_spec", "no_verifier", "invalid_data", "outside_resource"]
+)
+def test_sft_plan_requires_verified_existing_training_inputs(
+    preparation_setup, ready_request, problem
+):
+    from pyromind_common.platform.training_data import TrainingDataSpec
+
+    store, owner, policy = preparation_setup
+    body = ready_request.model_dump()
+    body["training_method"] = "sft"
+    body["plan"]["stages"][0]["kind"] = "train"
+    body["plan"]["resources"][0]["storage_path"] = "/workspace/data"
+    task = body["plan"]["tasks"][0]
+    spec = TrainingDataSpec(
+        splits={"train": "/workspace/data/train.jsonl"},
+        train_fields={"messages_field": "messages"},
+        split_unit="record",
+    )
+    if problem == "outside_resource":
+        spec = spec.model_copy(
+            update={"splits": {"train": "/workspace/other/train.jsonl"}}
+        )
+    if problem != "no_spec":
+        task["training_data"] = spec.model_dump()
+    policy = policy.model_copy(
+        update={
+            "workflow_nodes": (
+                policy.workflow_nodes[0].model_copy(update={"id": "train"}),
+            )
+        }
+    )
+    request = SetPreparationPlan.model_validate(body)
+    calls = []
+
+    def verify(actual):
+        calls.append(actual)
+        if problem == "invalid_data":
+            raise ValueError("Image cannot be decoded")
+        return {
+            "image_validation": "decoded",
+            "splits": {"train": {"sha256": "abc", "n_records": 1}},
+        }
+
+    preparation = Preparations(store)
+    if problem:
+        error = {
+            "no_spec": "requires training_data",
+            "no_verifier": "unavailable",
+            "invalid_data": "cannot be decoded",
+            "outside_resource": "input resources",
+        }[problem]
+        with pytest.raises(ValueError, match=error):
+            preparation.set_plan(
+                owner,
+                request,
+                policy,
+                0,
+                training_verifier=None if problem == "no_verifier" else verify,
+            )
+        assert store.get(owner).phase == "collecting"
+    else:
+        saved = preparation.set_plan(
+            owner, request, policy, 0, training_verifier=verify
+        )
+        assert saved.phase == "ready"
+        assert calls == [spec]
+        assert (
+            store.get(owner).training_data_checks["first"]["image_validation"]
+            == "decoded"
+        )
+
+
+def test_sft_with_dataset_upstream_defers_full_input_check_until_submission(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+    body = ready_request.model_dump(mode="json")
+    body["training_method"] = "sft"
+    first = body["plan"]["tasks"][0]
+    first["outputs"] = [{"name": "prepared"}]
+    body["plan"]["stages"][0]["kind"] = "dataset"
+    body["plan"]["stages"].append({"id": "training", "kind": "train", "name": "Train"})
+    body["plan"]["edges"] = [{"source": "evaluation", "target": "training"}]
+    body["plan"]["tasks"].append(
+        {
+            "id": "sft",
+            "stage_id": "training",
+            "kind": "score",
+            "name": "SFT",
+            "inputs": [
+                {"name": "dataset", "task_id": "first", "output_name": "prepared"}
+            ],
+            "training_data": {
+                "splits": {"train": "/workspace/future/train.jsonl"},
+                "train_fields": {"messages_field": "messages"},
+                "split_unit": "record",
+            },
+        }
+    )
+    node = policy.workflow_nodes[0]
+    policy = policy.model_copy(
+        update={
+            "workflow_nodes": (
+                node.model_copy(update={"id": "dataset"}),
+                node.model_copy(update={"id": "train"}),
+            )
+        }
+    )
+    saved = Preparations(store).set_plan(
+        owner, SetPreparationPlan.model_validate(body), policy, 0
+    )
+    assert saved.phase == "ready"
+    assert saved.training_data_checks == {}
 
 
 @pytest.mark.parametrize(

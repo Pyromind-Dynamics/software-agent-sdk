@@ -168,7 +168,7 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         return [result] if method == "submit_workflow_batch" else result
 
     monkeypatch.setattr(module, method, invoke)
-    block_index = 4 if kind == "data_preparation" else None
+    block_index = 5 if kind == "data_preparation" else None
     exec(compile(_example(path, heading, block_index), path, "exec"), namespace)
     output = capsys.readouterr().out
     assert len(calls) == 1
@@ -246,9 +246,10 @@ def test_dataset_preparation_example_saves_the_returned_graph_as_dsl(
             "assistant_response_field": "gt",
         },
         "train_uses_validation": False,
+        "source_fields": None,
     }
     path = ".agents/skills/data-processing/SKILL.md"
-    for index in (0, 1):
+    for index in (1, 2):
         exec(compile(_example(path, "SDK 最小示例", index), path, "exec"), namespace)
     metadata = json.loads(capsys.readouterr().out)
     dsl_path = tmp_path / metadata["dsl_path"]

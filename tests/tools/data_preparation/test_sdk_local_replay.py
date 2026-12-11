@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -52,6 +53,7 @@ from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
         (4, True, "adapted_messages", None, None),
         (6, True, "messages", None, "1-5 manifest rows"),
         (1, False, "vision", None, None),
+        (1, False, "vision_source_mapping", None, None),
         (1, False, "vision_train_only", None, None),
         (1, False, "vision_missing_gt", None, "cannot read target"),
         (
@@ -111,7 +113,10 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         if vision:
             image = mount / f"image-{number}.png"
             Image.new("RGB", (2, 2), (number, 0, 0)).save(image)
-            row["images"] = [str(image)]
+            if field == "vision_source_mapping":
+                row["media"] = [{"url": str(image)}]
+            else:
+                row["images"] = [str(image)]
         if optional_export:
             row["optional_info"] = "answer"
         source_rows.append(row)
@@ -160,7 +165,13 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             )
     target = (
         "    row['target'] = 'answer'\n"
-        if field in {"vision", "vision_train_only", "vision_mixed_messages"}
+        if field
+        in {
+            "vision",
+            "vision_train_only",
+            "vision_mixed_messages",
+            "vision_source_mapping",
+        }
         else ""
     )
     if field == "vision_optional_missing":
@@ -172,9 +183,13 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             "    row['messages'] = [{'role': 'system', 'content': 'Inspect'}, "
             "{'role': 'user', 'content': [{'type': 'text', 'text': 'Inspect'}]}]\n"
         )
+    image_export = (
+        "    row['media'] = [item['url'] for item in row['media']]\n"
+        if field == "vision_source_mapping"
+        else "    row['media'] = row.pop('images')\n"
+    )
     export_fields = (
-        "    row['media'] = row.pop('images')\n"
-        "    row['question'] = row['text']\n"
+        image_export + "    row['question'] = row['text']\n"
         "    row['instructions'] = ''\n" + target
         if vision
         else '    row["messages"] = [{"role": "user", "content": row["text"]},\n'
@@ -214,7 +229,11 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         assert "PYROMIND_DATAFLOW_PROFILES" not in kwargs["env"]
         assert " -m venv " not in command[2]
         return real_process(
-            [*command[:2], command[2].replace("/workspace", str(mount))], **kwargs
+            [
+                *command[:2],
+                re.sub(r"(?<![\w/])/workspace\b", lambda _: str(mount), command[2]),
+            ],
+            **kwargs,
         )
 
     monkeypatch.setattr(subprocess, "Popen", execute_in_test_mount)
@@ -260,6 +279,13 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             run_id=sdk_run_id,
             train_uses_validation=uses_validation,
             train_fields=train_fields,
+            source_fields={
+                "image_field": "media",
+                "image_path_field": "url",
+                "user_prompt_field": "text",
+            }
+            if field == "vision_source_mapping"
+            else None,
         )
 
     marker = staging.local / "local-replay.json"
@@ -401,6 +427,12 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     recipe = read_prepared_dataset_recipe(config["command"])
     assert recipe is not None and result["recipe"] == recipe.model_dump(mode="json")
     assert recipe.replay_of_task_id == original_task
+    if field == "vision_source_mapping":
+        assert recipe.source_fields == {
+            "image_field": "media",
+            "image_path_field": "url",
+            "user_prompt_field": "text",
+        }
     proof = json.loads((staging.local / "verification.json").read_text())
     assert proof["train_rows"] == 1 and proof["val_rows"] == sample_count - 1
     _verify_replay_command(

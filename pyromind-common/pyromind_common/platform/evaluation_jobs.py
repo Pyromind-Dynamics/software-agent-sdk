@@ -1302,19 +1302,22 @@ def report_media_paths(records: list[dict]) -> set[str]:
     """Read explicit media objects from the run or its user Storage."""
     result: set[str] = set()
     keys = {"image", "url", "src", "path", "image_url", "screenshot"}
+    image_keys = {"image", "image_url", "screenshot"}
     suffixes = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".mp4", ".webm"}
 
-    def walk(item: object, key: str = "") -> None:
+    def walk(item: object, key: str = "", image: bool = False) -> None:
+        image = image or key in image_keys
         if isinstance(item, dict):
+            image = image or item.get("type") in ("image", "image_url", "input_image")
             for k, v in item.items():
-                walk(v, k)
+                walk(v, k, image and (k in keys or k == "source"))
         elif isinstance(item, list):
             for v in item:
-                walk(v, key)
+                walk(v, key, image)
         elif isinstance(item, str) and key in keys:
             path = PurePosixPath(item)
             if (
-                path.suffix.lower() in suffixes
+                (image or path.suffix.lower() in suffixes)
                 and (not path.is_absolute() or item.startswith("/workspace/"))
                 and str(path) == item
                 and ".." not in path.parts

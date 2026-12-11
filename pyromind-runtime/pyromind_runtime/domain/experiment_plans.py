@@ -5,6 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.domain.base import AwareDatetime, ContractModel, utc_now
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
@@ -143,6 +144,12 @@ class CompletionCondition(ContractModel):
 
 
 class ExperimentTask(ContractModel):
+    training_data: TrainingDataSpec | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="SFT input files, actual reader fields and split isolation rule. "
+        "Required for new SFT plans; Runtime verifies existing inputs before review.",
+    )
     requires_dataset_studio: bool = Field(
         default=False,
         exclude_if=lambda value: not value,

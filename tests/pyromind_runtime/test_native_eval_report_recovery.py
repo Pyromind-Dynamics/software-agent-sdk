@@ -13,6 +13,7 @@ from pyromind_runtime.application.native_evaluation_delivery import (
     completed_model_evaluations,
 )
 from pyromind_runtime.application.plan_execution import (
+    CHECKPOINT_SELECTION_PENDING,
     PLAN_PATH,
     independent_plan_steps,
 )
@@ -20,8 +21,10 @@ from pyromind_runtime.application.project_observations import (
     observation_report_details,
     project_observations,
 )
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.snapshot import ExternalTaskState
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
@@ -141,6 +144,8 @@ async def test_independent_native_eval_resolves_only_an_unambiguous_stage(
     [
         "verified",
         "failed_sibling",
+        "partial_checkpoint",
+        "stale_platform",
         "incomplete",
         "missing_identity",
         "missing_model",
@@ -290,8 +295,43 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
         )
     )
     active = runtime._active[project.conversation_id]
+    if evidence in {"partial_checkpoint", "stale_platform"}:
+        partial = runtime._ensure_plan_attempt(store, project, "evaluate")
+        assert partial is not None
+        runtime._record_execution(
+            store,
+            partial.model_copy(
+                update={
+                    "state": "waiting_analysis",
+                    "report_state": "ready",
+                    "platform_task_id": "2438",
+                    "report_evidence_key": "accepted-single-checkpoint",
+                    "blockers": (CHECKPOINT_SELECTION_PENDING,),
+                }
+            ),
+        )
+        if evidence == "stale_platform":
+            external = ExternalTaskState(
+                task_id="2438",
+                kind="workflow_run",
+                status="running",
+                submitted_at="2026-12-11T04:00:00Z",
+                updated_at="2026-12-11T04:00:00Z",
+            )
+            store.append(
+                ProductEvent(
+                    conversation_id=project.conversation_id,
+                    type="external_task.submitted",
+                    payload=external.model_dump(mode="json"),
+                )
+            )
     await runtime._register_checkpoint_comparisons(store, context)
-    valid = evidence in {"verified", "failed_sibling"}
+    valid = evidence in {
+        "verified",
+        "failed_sibling",
+        "partial_checkpoint",
+        "stale_platform",
+    }
     snapshot = store.load_snapshot()
     for _ in range(2):
         await runtime._capture_plan_progress(active, store)
@@ -304,6 +344,7 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
             if valid:
                 assert run.state == "succeeded" and run.report_state == "ready"
                 assert run.registered_report_ids and run.report_uri
+                assert CHECKPOINT_SELECTION_PENDING not in run.blockers
             else:
                 assert run.state == "needs_input"
                 assert run.waiting_reason == MISSING_INFERENCE_RECEIPT

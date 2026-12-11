@@ -240,6 +240,8 @@ def recheck_dataset_replay(
         else None,
         probe_train_reader=False,
         train_fields=recipe.train_fields,
+        source_fields=recipe.source_fields,
+        message_media=recipe.message_media,
     )
     if isinstance(storage, DatasetReplayReader):
         code, output, error = storage.verify_splits(paths)

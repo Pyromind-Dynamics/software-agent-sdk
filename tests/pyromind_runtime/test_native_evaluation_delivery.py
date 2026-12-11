@@ -10,6 +10,8 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     checkpoint_watch_task,
 )
+from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
+from pyromind_runtime.application.project_observations import project_observations
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
@@ -29,6 +31,226 @@ def _project(document):
         for item in document["plan"].get(group, []):
             item.setdefault("name", item["id"])
     return ProjectView.model_validate(document)
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "valid",
+        "wrong_dataset",
+        "wrong_checkpoint",
+        "wrong_model",
+        "wrong_training",
+        "wrong_identity",
+        "waiting_report",
+        "retry_pending",
+    ],
+)
+async def test_checkpoint_report_is_registered_without_completing_selection(
+    sdk_project_runtime, version_runtime, tmp_path, monkeypatch, evidence
+):
+    runtime, context, original = sdk_project_runtime
+    project = _project(
+        {
+            **original.model_dump(),
+            "plan": {
+                "resources": [
+                    {"id": "val", "storage_path": "/workspace/val.jsonl"},
+                    {"id": "test", "storage_path": "/workspace/test.jsonl"},
+                ],
+                "stages": [
+                    {"id": "train", "kind": "train"},
+                    {"id": "eval", "kind": "eval"},
+                ],
+                "tasks": [
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "kind": "train_run",
+                        "inputs": [{"name": "validation", "resource_id": "val"}],
+                        "outputs": [{"name": "checkpoints", "kind": "model"}],
+                    },
+                    {
+                        "id": "validation",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "train",
+                                "output_name": "checkpoints",
+                            },
+                            {"name": "dataset", "resource_id": "val"},
+                        ],
+                        "outputs": [
+                            {"name": "selected_model", "kind": "model"},
+                            {"name": "report", "kind": "report"},
+                        ],
+                    },
+                    {
+                        "id": "heldout",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "validation",
+                                "output_name": "selected_model",
+                            },
+                            {"name": "dataset", "resource_id": "test"},
+                        ],
+                    },
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "inputs": [
+                            {
+                                "name": "report",
+                                "task_id": "validation",
+                                "output_name": "report",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    store = runtime._store(project.conversation_id)
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
+    )
+    runtime.versions = version_runtime[0].versions
+    assert runtime.versions is not None
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    assert train is not None
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={
+                "state": "succeeded",
+                "report_state": "ready",
+                "delivery_outputs": {"checkpoints": "/workspace/train"},
+            }
+        ),
+    )
+    config = {
+        "training_run": train.run_id,
+        "node_id": "validation",
+        "checkpoint": "/workspace/train/checkpoint-8",
+        "model_path": "/workspace/train/checkpoint-8/merged",
+        "sample_data": "/workspace/val.jsonl",
+        "step": 8,
+    }
+    if evidence == "wrong_dataset":
+        config["sample_data"] = "/workspace/test.jsonl"
+    if evidence == "wrong_checkpoint":
+        config["checkpoint"] = "/workspace/other/checkpoint-8"
+    if evidence == "wrong_model":
+        config["model_path"] = "/workspace/other/merged"
+    if evidence == "wrong_training":
+        config["training_run"] = "older-train:1"
+    scope: dict = dict(
+        owner=context.user_id,
+        conversation=project.conversation_id,
+        project=project.project_id,
+        route=project.cluster,
+        training_run=config["training_run"],
+        node="validation",
+        checkpoint=config["checkpoint"],
+        step=8,
+        kind="checkpoint",
+    )
+    key, _ = ledger.register(**scope, attempt=1, config=config)
+    receipt = {
+        "phase": "waiting_report" if evidence == "waiting_report" else "report_ready",
+        "run_id": 10,
+        "task_id": "123",
+        "task_status": "Succeeded",
+        "verified_sample_ids_sha256": "a" * 64,
+        "report_path": "/native/checkpoint.html",
+        "metrics_path": "/native/metrics.json",
+        "predictions_path": "/workspace/native/predictions.jsonl",
+        "verified_execution": {
+            "run_id": 10,
+            "training_run": config["training_run"],
+            "stage": "validation",
+            "step": 8,
+            "checkpoint": config["checkpoint"],
+            "model_path": config["model_path"],
+        },
+    }
+    if evidence == "wrong_identity":
+        receipt["verified_execution"] = {}
+    ledger.record(key, receipt)
+    if evidence == "retry_pending":
+        ledger.register(**scope, attempt=2, config=config)
+    path = runtime.versions.snapshots.path(receipt["report_path"], context)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("<!doctype html><html>Verified checkpoint report</html>")
+    await runtime._register_native_evaluation_reports(store, context)
+    saved = runtime._plan_attempt(store.load_snapshot(), project, "validation")
+    if evidence in {"wrong_dataset", "wrong_training"}:
+        assert saved is not None and saved.state == "needs_input"
+        assert saved.blockers == ("evaluation_input_binding_mismatch",)
+        assert saved.waiting_reason
+        assert not saved.registered_report_ids and not saved.delivery_outputs
+        return
+    if evidence != "valid":
+        assert saved is None
+        return
+    assert saved is not None
+    assert saved.state == "waiting_analysis" and saved.report_state == "ready"
+    assert saved.platform_task_id == "123" and saved.registered_report_ids
+    assert saved.blockers == (CHECKPOINT_SELECTION_PENDING,)
+    assert not saved.execution_outputs and not saved.delivery_outputs
+    overview = project_observations(
+        store.load_snapshot().model_copy(update={"project": project}),
+        project.project_id,
+    )
+    node = next(node for node in overview.nodes if node.id == "eval")
+    assert saved.run_id in node.current_run_ids
+    assert set(saved.registered_report_ids).issubset(node.report_version_ids)
+    assert not node.execution_complete
+    assert saved.run_id not in await runtime._verified_checkpoint_evaluations(
+        store, store.load_snapshot(), project
+    )
+    for consumer in project.plan.tasks[2:]:
+        assert runtime._submission_prerequisites(
+            store, store.load_snapshot(), project, consumer
+        ) == ["validation"]
+    await runtime._register_native_evaluation_reports(store, context)
+    assert runtime._plan_attempt(store.load_snapshot(), project, "validation") == saved
+
+    # A workspace claim of completion cannot select this checkpoint implicitly.
+    plan = store.conversation_dir / "public_data/workflowPLAN.json"
+    plan.parent.mkdir(parents=True, exist_ok=True)
+    plan.write_text(
+        json.dumps(
+            {
+                "runtime": {
+                    "tasks": {
+                        "validation": {
+                            "business_status": "completed",
+                            "verified_outputs": {
+                                "selected_model": config["model_path"]
+                            },
+                        }
+                    }
+                }
+            }
+        )
+    )
+    await runtime._capture_plan_progress(
+        runtime._active[project.conversation_id], store
+    )
+    assert runtime._plan_attempt(store.load_snapshot(), project, "validation") == saved
 
 
 @pytest.mark.parametrize(

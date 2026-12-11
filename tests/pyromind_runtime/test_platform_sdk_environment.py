@@ -1163,6 +1163,7 @@ async def test_checkpoint_selection_waits_for_successful_training(
     directory = "/workspace/checkpoints"
     watch = {"directory": directory, "config": {"managed": True}}
     ledger, storage = Mock(), Mock()
+    ledger.summary.return_value = None
     ledger.remember_watch_steps.return_value = {10}
     adapter._checkpoint_training_task = AsyncMock(return_value=("studio", status))
     adapter._checkpoint_training_graph = AsyncMock(
@@ -1298,3 +1299,34 @@ async def test_inspect_uses_saved_eval_identity_without_resubmission(
     with pytest.raises(ValueError, match="does not belong"):
         await adapter._checkpoint_eval(session, {"operation": "inspect", "run_id": 81})
     exchange.assert_not_awaited()
+
+
+async def test_version_argument_errors_identify_fields_without_echoing_values(
+    sdk_session,
+):
+    from pyromind_runtime.domain.versions import PlanDeliveryRequest
+
+    adapter, session, host = sdk_session
+
+    async def reject(scope, request, command, context):
+        PlanDeliveryRequest.model_validate(request.arguments)
+        raise AssertionError("Invalid delivery must not reach registration")
+
+    adapter.set_version_handler(reject, AsyncMock())
+    result = await host.execute(
+        "product_versions",
+        {
+            "action": "deliver_plan_outputs",
+            "command_id": "report",
+            "arguments": {
+                "plan_task_id": "summary",
+                "plan_attempt": 1,
+                "verified_outputs": [{"private": "do-not-echo-this-value"}],
+            },
+        },
+        adapter._control_tool_context(session),
+    )
+    assert result["is_error"]
+    text = result["content"][0]["text"]
+    assert "verified_outputs" in text and "dictionary" in text
+    assert "do-not-echo-this-value" not in str(result)

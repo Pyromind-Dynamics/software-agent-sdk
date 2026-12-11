@@ -365,6 +365,8 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             else None,
             development_environment='export DF_API_KEY="$param"',
             train_fields=recipe.train_fields,
+            source_fields=recipe.source_fields,
+            message_media=recipe.message_media,
             train_uses_validation=recipe.train_uses_validation,
             runtime_setup=recipe.runtime_setup,
             llm_config_binding=builder is not None,

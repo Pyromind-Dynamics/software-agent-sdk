@@ -45,7 +45,9 @@ same command_id when retrying the same operation. A reference_only record is not
 a restorable snapshot. Selection affects future executions, not running tasks.
 Use version://<slot> in workflow path fields to consume a selected version.
 deliver_plan_outputs: submit plan_task_id, plan_attempt and verified_outputs for
-the approved task's named /workspace paths. Set validate_only to check inputs.
+the approved task's named /workspace paths as {output_name: path}, not a list.
+When a stage report agent owns delivery, record execution evidence in
+workflowPLAN.json so Runtime can hand it off. Set validate_only to check inputs.
 The primary JSON report must include schema_version: 1. Repeat the same request
 and command_id to read progress. A ready receipt includes report_version_id.
 inspect_dashboard: provide project_node_id and optional run_id, report_version_id

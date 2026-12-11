@@ -466,6 +466,10 @@ class PiAdapter:
         self._eval_slots = asyncio.Semaphore(2)
         self._checkpoint_store: CheckpointEvaluationStore | None = None
         self._eval_storage: Callable[[RequestContext], EvaluationStorage] | None = None
+        self._validate_plan_content: Callable[..., Awaitable[None]] | None = None
+        self._validate_checkpoint_submission: Callable[..., Awaitable[None]] | None = (
+            None
+        )
         self._configure_checkpoint_watch: (
             Callable[..., Awaitable[str | None]] | None
         ) = None
@@ -622,6 +626,11 @@ class PiAdapter:
     ) -> None:
         self._business_tools.training_artifact_hook = callback
 
+    def set_plan_validation_handler(
+        self, callback: Callable[..., Awaitable[None]]
+    ) -> None:
+        self._validate_plan_content = callback
+
     def set_plan_submission_handler(
         self, callback: Callable[..., Awaitable[str | None]]
     ) -> None:
@@ -648,7 +657,9 @@ class PiAdapter:
             AbstractContextManager[Callable[[str | None], None]],
         ]
         | None = None,
+        validate: Callable[..., Awaitable[None]] | None = None,
     ) -> None:
+        self._validate_checkpoint_submission = validate
         self._configure_checkpoint_watch = configure
         self._checkpoint_training_task = task
         self._checkpoint_training_graph = graph
@@ -2163,6 +2174,13 @@ class PiAdapter:
                 "checkpoint_directory": request.directory,
                 "managed": stage is not None,
             }
+        if (
+            request.operation == "submit"
+            and self._validate_checkpoint_submission is not None
+        ):
+            await self._validate_checkpoint_submission(
+                session.session_id, session.context, request
+            )
         try:
             sdk = await self._cluster_sdk_client(session)
         except PermissionError as error:
@@ -4164,6 +4182,10 @@ class PiAdapter:
             if not isinstance(content, str):
                 raise ValueError("workflow plan write requires text")
             validate_plan_write(content)
+            if self._validate_plan_content is not None:
+                await self._validate_plan_content(
+                    session.session_id, content, session.context
+                )
             return {}
         if method == "execution.can_settle_turn":
             run_id = params.get("run_id")

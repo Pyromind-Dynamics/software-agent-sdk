@@ -1064,7 +1064,15 @@ class PyromindBusinessToolHost:
                     content=[
                         {
                             "type": "text",
-                            "text": "Invalid version operation arguments"
+                            "text": (
+                                "Invalid version operation arguments: "
+                                + "; ".join(
+                                    f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
+                                    for item in exc.errors(
+                                        include_input=False, include_url=False
+                                    )
+                                )
+                            )
                             if isinstance(exc, ValidationError)
                             else str(exc),
                         }

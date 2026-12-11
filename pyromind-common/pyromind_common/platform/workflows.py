@@ -48,6 +48,11 @@ from pyromind_common.platform.reward_worker import bind_training_rewards
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
+from pyromind_common.platform.training_data import (
+    TrainingDataSpec,
+    normalized_collator,
+    verify_training_data,
+)
 from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
     inference_runtime_paths,
@@ -314,7 +319,9 @@ def _check_inference_storage(
         )
 
 
-def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
+def _check_sft_training_data(
+    workflow: dict[str, Any], training_data: TrainingDataSpec | None = None
+) -> None:
     """Check existing mounted SFT inputs against the selected reader."""
     nodes = {
         str(n["id"]): n["data"]
@@ -331,6 +338,7 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
         ]
         return nodes.get(str(matches[0]["source"])) if len(matches) == 1 else None
 
+    checked = False
     for identity, data in nodes.items():
         if data.get("nodeType") != "DatasetConfigBuilderNode":
             continue
@@ -347,15 +355,19 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
         if reader_type not in (
             "DatasetConfigBuilderVisionNode",
             "DatasetConfigBuilderMessageNode",
+            "DatasetConfigBuilderTextNode",
         ):
             continue
         assert reader is not None
         messages = reader_type == "DatasetConfigBuilderMessageNode"
         config = reader.get("config", {})
+        reader_config = config
+        splits = {}
         extra = source(identity, "dataset_extra_config") or {}
-        require_inline_images = messages and not extra.get("config", {}).get(
-            "sft_collator_entry"
+        collator_entry = normalized_collator(
+            extra.get("config", {}).get("sft_collator_entry")
         )
+        require_inline_images = messages and collator_entry is None
         field = (
             config.get("messages_field", "messages")
             if messages
@@ -366,17 +378,23 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
             upstream = source(identity, port)
             if upstream:
                 if upstream.get("nodeType") != "PathJoinNode":
-                    continue  # An earlier workflow node produces the data at runtime.
+                    raise ValueError(
+                        "SFT inputs must exist before submission; complete Dataset "
+                        "processing and bind its registered files first."
+                    )
                 config = upstream.get("config", {})
                 base, sub = config.get("base_path"), config.get("subpath")
                 if not isinstance(base, str) or not isinstance(sub, str):
                     continue
                 path = base.rstrip("/") + "/" + sub.lstrip("/")
-            if not isinstance(path, str) or not path.startswith("/workspace/"):
+            if not path and port == "val_data_path":
                 continue
+            if not isinstance(path, str) or not path.startswith("/workspace/"):
+                raise ValueError(f"SFT {port} requires a Storage file path")
+            splits[port.removesuffix("_data_path")] = path
             local = Path(WORKSPACE_ROOT) / to_storage_api_path(path).lstrip("/")
             if not local.is_file():
-                continue  # Non-mounted inputs cannot be inspected locally.
+                raise FileNotFoundError(f"SFT input is not mounted or missing: {path}")
             content_type = None
             with local.open(encoding="utf-8") as stream:
                 for line_number, line in enumerate(stream, 1):
@@ -424,6 +442,71 @@ def _check_sft_answer_fields(workflow: dict[str, Any]) -> None:
                                 "Use the Vision reader for a top-level images column."
                             )
 
+        fields = (
+            {"messages_field": reader_config.get("messages_field", "messages")}
+            if messages
+            else {
+                **(
+                    {"user_prompt_field": reader_config["user_prompt_field"]}
+                    if reader_config.get("user_prompt_field")
+                    else {}
+                ),
+                "assistant_response_field": reader_config.get(
+                    "assistant_response_field", "gt"
+                ),
+                **(
+                    {"image_field": reader_config.get("image_field", "")}
+                    if reader_type == "DatasetConfigBuilderVisionNode"
+                    else {}
+                ),
+                **(
+                    {"system_prompt_field": reader_config["system_prompt_field"]}
+                    if reader_config.get("system_prompt_field")
+                    else {}
+                ),
+            }
+        )
+        if (
+            messages
+            and collator_entry
+            and training_data
+            and "image_field" in training_data.train_fields
+        ):
+            fields["image_field"] = training_data.train_fields["image_field"]
+        if training_data is not None:
+            if collator_entry != training_data.collator_entry:
+                raise ValueError("SFT collator differs from the reviewed training_data")
+            if (
+                (set(splits) != set(training_data.splits) - {"test"})
+                or fields != training_data.train_fields
+                or any(
+                    to_storage_api_path(path)
+                    != to_storage_api_path(training_data.splits.get(split, "/invalid"))
+                    for split, path in splits.items()
+                )
+            ):
+                raise ValueError(
+                    "SFT data or reader differs from the reviewed training_data; "
+                    "update the plan before submitting"
+                )
+        spec = TrainingDataSpec(
+            splits=splits,
+            train_fields=fields,
+            split_unit=training_data.split_unit if training_data else "media",
+            group_fields=training_data.group_fields if training_data else (),
+            message_media=training_data.message_media
+            if training_data
+            else ("top_level" if messages and collator_entry else "inline"),
+            collator_entry=collator_entry,
+        )
+        verify_training_data(spec, WORKSPACE_ROOT)
+        checked = True
+
+    if training_data is not None and not checked:
+        raise ValueError(
+            "SFT submission requires a supported, connected training reader"
+        )
+
 
 def _invalid_message_media(messages: list, images: object) -> bool:
     inline_images = False
@@ -452,6 +535,7 @@ def _invalid_message_media(messages: list, images: object) -> bool:
 
 
 class _ProjectTaskContext(BaseModel):
+    training_data: TrainingDataSpec | None = None
     project_id: str
     task_id: str
     attempt: int = Field(ge=1, strict=True)
@@ -560,7 +644,7 @@ def submit_workflow(
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
-    _check_sft_answer_fields(workflow)
+    _check_sft_training_data(workflow, execution.training_data if execution else None)
     _check_inference_storage(client, workflow)
     _, declaration = detach_replay_declaration(workflow)
     if declaration is None:

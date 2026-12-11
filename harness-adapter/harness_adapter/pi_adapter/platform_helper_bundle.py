@@ -20,6 +20,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_VERSION,
     platform_sdk_bootstrap_source,
 )
+from pyromind_common.platform.training_data import VERIFIER
 
 
 HELPER_DISTRIBUTION = "pyromind-platform-helpers"
@@ -33,6 +34,7 @@ HELPER_SOURCE_FILES = (
     "platform/inspection.py",
     "platform/progress.py",
     "platform/workflows.py",
+    "platform/training_data.py",
     "platform/checkpoint_graph.py",
     "platform/workflow_paths.py",
     "platform/workflow_replay.py",
@@ -52,6 +54,7 @@ _REQUIREMENTS = (
     "requests>=2.28.0",
     "filelock>=3.20.1",
     "PyYAML>=6.0",
+    "Pillow>=12.1.1",
 )
 
 
@@ -71,6 +74,11 @@ def build_platform_helper_wheel(directory: Path) -> PlatformHelperWheel:
         name = "pyromind_common/" + relative
         sources[name] = source
         digest.update(name.encode() + b"\0" + source + b"\0")
+    verifier = VERIFIER.read_bytes()
+    ast.parse(verifier, filename="_training_verifier.py", feature_version=(3, 10))
+    name = "pyromind_common/platform/_training_verifier.py"
+    sources[name] = verifier
+    digest.update(name.encode() + b"\0" + verifier + b"\0")
     version = "0.1.0+" + digest.hexdigest()[:16]
     distribution = HELPER_DISTRIBUTION.replace("-", "_")
     metadata_root = f"{distribution}-{version}.dist-info"

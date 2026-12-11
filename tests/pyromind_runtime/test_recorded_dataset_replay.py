@@ -5,6 +5,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from runpy import run_path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -624,3 +625,65 @@ async def test_replay_reader_reaches_each_workbench_compiler(
     paths = reader.verify_splits.call_args.args[0]
     command = paths.verification_command("/workspace")
     assert json.loads(command[command.index("--train-fields") + 1]) == train_fields
+
+
+def test_recorded_training_verification_runs_server_owned_script_read_only(
+    tmp_path, monkeypatch
+):
+    from PIL import Image
+
+    from pyromind_common.platform.training_data import TrainingDataSpec
+
+    root = tmp_path / "storage"
+    root.mkdir()
+    Image.new("RGB", (2, 2)).save(root / "image.png")
+    (root / "train.jsonl").write_text(
+        json.dumps(
+            {"images": ["image.png"], "question": "Is it red?", "answer": "False"}
+        )
+        + "\n"
+    )
+    workspace = ActorWorkspace(
+        working_dir=str(root / ".pyromind-agent" / "session"),
+        transport=ActorTransport("http://router.test", "dev/actor"),
+    )
+    monkeypatch.setattr(
+        ActorWorkspace, "storage_path", property(lambda self: str(root))
+    )
+    commands = []
+
+    def execute(_workspace, command, **kwargs):
+        commands.append(command)
+        result = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            text=True,
+            env={
+                "PATH": str(Path(sys.executable).parent) + ":/usr/bin:/bin",
+                "PYROMIND_SDK_PYTHON": sys.executable,
+            },
+        )
+        return CommandResult(
+            command=command,
+            exit_code=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            timeout_occurred=False,
+        )
+
+    monkeypatch.setattr(ActorWorkspace, "execute_command", execute)
+    spec = TrainingDataSpec(
+        splits={"train": "/workspace/train.jsonl"},
+        train_fields={
+            "image_field": "images",
+            "user_prompt_field": "question",
+            "assistant_response_field": "answer",
+        },
+        split_unit="record",
+    )
+    receipt = RecordedActorReplayReader(workspace).verify_training_data(spec)
+    assert receipt["splits"]["train"]["n_records"] == 1
+    assert receipt["image_validation"] == "decoded"
+    assert len(commands) == 1
+    assert sorted(path.name for path in root.iterdir()) == ["image.png", "train.jsonl"]
