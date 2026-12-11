@@ -10,6 +10,7 @@ from pyromind_sdk.client.base import PyroMindAPIError
 
 from pyromind_agent_server.api.router import context_for_profile, get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
+from pyromind_agent_server.echomind_cutover import PairedCutoverConflict
 from pyromind_agent_server.echomind_projects import ProjectClusterMismatchError
 from pyromind_agent_server.echomind_storage import ProjectLeaseTimeout
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
@@ -53,6 +54,8 @@ class ReportDocument(BaseModel):
 async def _execute[T](operation: Awaitable[T]) -> T:
     try:
         return await operation
+    except PairedCutoverConflict as exc:
+        raise HTTPException(409, str(exc)) from None
     except (
         ProjectClusterMismatchError,
         ProjectLeaseTimeout,

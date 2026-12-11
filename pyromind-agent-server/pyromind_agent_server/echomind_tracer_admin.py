@@ -4,6 +4,7 @@ from pydantic import BaseModel, SecretStr
 
 from pyromind_agent_server.config import Config
 from pyromind_agent_server.echomind_storage import (
+    canonical_sha256,
     canonical_uuid,
     project_directory,
     read_model,
@@ -27,6 +28,11 @@ def _scope(project_id: str, resource_id: str) -> str:
     return f"{canonical_uuid(project_id, kind='project')}:{resource_id}:"
 
 
+def _candidate_key_path(directory: Path, resource_id: str) -> Path:
+    key_id = canonical_sha256(resource_id).removeprefix("sha256:")
+    return directory / "tracer_admin" / f"{key_id}.json"
+
+
 def save_tracer_admin_key(
     *,
     projects_root: Path,
@@ -34,12 +40,18 @@ def save_tracer_admin_key(
     resource_id: str,
     cipher: Cipher,
     key: str,
+    candidate: bool = False,
 ) -> None:
     ciphertext = cipher.encrypt(SecretStr(_scope(project_id, resource_id) + key))
     assert ciphertext is not None
+    directory = project_directory(projects_root, project_id)
+    path = (
+        _candidate_key_path(directory, resource_id)
+        if candidate
+        else directory / "tracer_admin.json"
+    )
     write_model(
-        project_directory(projects_root, project_id) / "tracer_admin.json",
-        _TracerAdminSecret(resource_id=resource_id, ciphertext=ciphertext),
+        path, _TracerAdminSecret(resource_id=resource_id, ciphertext=ciphertext)
     )
 
 
@@ -52,15 +64,18 @@ def load_tracer_admin_key(
 ) -> str | None:
     if cipher is None:
         return None
-    try:
-        stored = read_model(
-            project_directory(projects_root, project_id) / "tracer_admin.json",
-            _TracerAdminSecret,
-        )
-    except FileNotFoundError:
-        return None
-    if stored.resource_id != resource_id:
-        return None
-    value = cipher.try_decrypt_str(stored.ciphertext)
+    directory = project_directory(projects_root, project_id)
     scope = _scope(project_id, resource_id)
-    return value.removeprefix(scope) if value and value.startswith(scope) else None
+    for path in (
+        directory / "tracer_admin.json",
+        _candidate_key_path(directory, resource_id),
+    ):
+        try:
+            stored = read_model(path, _TracerAdminSecret)
+        except FileNotFoundError:
+            continue
+        if stored.resource_id == resource_id:
+            value = cipher.try_decrypt_str(stored.ciphertext)
+            if value and value.startswith(scope):
+                return value.removeprefix(scope)
+    return None

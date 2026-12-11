@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -10,6 +11,11 @@ from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.client import PyroMindAPIClient
 from pyromind_sdk.client.models import EchoMindJobResponse, InferenceJobResponse
 
+from pyromind_agent_server.echomind_acquisition_runtime import (
+    AcquisitionRuntimeError,
+    TracerCollectionStatus,
+)
+from pyromind_agent_server.echomind_cutover import PairedCutoverConflict
 from pyromind_agent_server.echomind_deployments import (
     PlatformDeploymentProvider,
     ProjectDeploymentStore,
@@ -35,8 +41,20 @@ from pyromind_agent_server.echomind_runtime_slots import (
 )
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import ProjectLease, ProjectLeaseTimeout
+from pyromind_agent_server.echomind_tracer_admin import (
+    load_tracer_admin_key,
+    save_tracer_admin_key,
+)
+from pyromind_common.sdk.utils.cipher import Cipher
+from pyromind_runtime.domain.batch_schedule import (
+    BatchScheduleConfig,
+    BatchScheduleState,
+)
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_deployments import DeploymentTarget
+from pyromind_runtime.infrastructure.file_batch_schedule_store import (
+    FileBatchScheduleStore,
+)
 
 
 @pytest.fixture
@@ -196,6 +214,279 @@ def test_commit_updates_serving_binding_without_deleting_old_inference(
     assert slot.tracer.target_inference_resource_id == "inf-new"
     assert "new-key" not in slot.model_dump_json()
     client.inference.delete.assert_not_called()
+
+
+@pytest.fixture
+def paired_target(platform_deployment):
+    _, client, _, project_id = platform_deployment
+    previous = client.echomind.get_job.return_value
+    candidate = previous.model_copy(
+        update={
+            "job_id": "em-new",
+            "name": "em-tracer-new",
+            "api_url": "https://new.test",
+            "origin_model": "em-model-unique",
+            "secret_key": "candidate-proxy-key",
+            "custom_runtime_script_path": (
+                f"/app/trigger/echomind-project-{project_id}-{'a' * 64}.sh"
+            ),
+        }
+    )
+    client.echomind.get_job.side_effect = {
+        "em-test": previous,
+        "em-new": candidate,
+    }.__getitem__
+    client.echomind.list.return_value = [previous, candidate]
+    return DeploymentTarget(
+        resource_id="inf-new",
+        model_uri="/workspace/new",
+        endpoint="https://new.test",
+        tracer_resource_id="em-new",
+    )
+
+
+def test_paired_tracer_clone_and_probe_leave_current_route_untouched(
+    platform_deployment, paired_target, monkeypatch
+):
+    provider, client, _, _ = platform_deployment
+    client.echomind.create.return_value = "em-new"
+    assert provider.create_tracer("em-tracer-new", paired_target) == "em-new"
+    request = client.echomind.create.call_args.args[0]
+    assert request.api_url == paired_target.endpoint
+    assert request.origin_model == "em-model-unique"
+    assert request.access_key == "new-key"
+    assert request.custom_runtime_script_path == "/workspace/trigger.py"
+    assert request.training_batch_size == 5
+    assert request.trajectory_buffer_size == 60
+    assert provider.find_tracer("em-tracer-new", paired_target) == "em-new"
+
+    call = Mock(
+        return_value=httpx.Response(
+            200,
+            json={"model": "em-model-unique"},
+            request=httpx.Request("POST", "https://candidate.test"),
+        )
+    )
+    monkeypatch.setattr(httpx, "post", call)
+    assert not provider.route_ready(paired_target)
+    call.return_value = httpx.Response(
+        200,
+        json={"model": "em-model-unique", "choices": [{"message": {"content": "OK"}}]},
+        request=call.return_value.request,
+    )
+    assert provider.route_ready(paired_target)
+    assert call.call_args.args[0].endswith("/echomind/em-new/v1/chat/completions")
+    assert call.call_args.kwargs["headers"] == {
+        "Authorization": "Bearer candidate-proxy-key",
+        "X-Task-Trace": "false",
+        "X-Task-No-Trace": "true",
+    }
+    assert provider.active_target().tracer_resource_id == "em-test"
+    client.echomind.update.assert_not_called()
+    client.echomind.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "state", ["stopped", "unavailable", "incomplete", "busy", "idle"]
+)
+def test_paired_cutover_checks_local_work_and_live_tracer_buffer(
+    platform_deployment, monkeypatch, state
+):
+    provider, client, root, project_id = platform_deployment
+    local_check = Mock()
+    monkeypatch.setattr(
+        "pyromind_agent_server.echomind_deployments.require_paired_cutover", local_check
+    )
+    job = client.echomind.get_job.return_value
+    if state == "stopped":
+        client.echomind.get_job.return_value = job.model_copy(
+            update={"status": "Stopped"}
+        )
+    status = Mock(
+        return_value=TracerCollectionStatus(
+            held=0,
+            collected_data_size=0,
+            ready_count=0,
+            inflight_count=int(state == "busy"),
+        )
+    )
+    if state in {"stopped", "unavailable"}:
+        status.side_effect = AcquisitionRuntimeError("Tracer status returned 503")
+    if state == "incomplete":
+        status.return_value = TracerCollectionStatus(collected_data_size=0)
+    monkeypatch.setattr(
+        "pyromind_agent_server.echomind_deployments.HttpTracerAcquisitionTransport.status",
+        status,
+    )
+
+    if state == "busy":
+        with pytest.raises(PairedCutoverConflict, match="in-flight: 1"):
+            provider.require_paired_cutover()
+    elif state in {"unavailable", "incomplete"}:
+        with pytest.raises(PairedCutoverConflict, match="batch status is unavailable"):
+            provider.require_paired_cutover()
+    else:
+        provider.require_paired_cutover()
+
+    local_check.assert_called_once_with(
+        root, project_id, provider.slots.load(project_id)
+    )
+    assert status.call_count == int(state != "stopped")
+
+
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_paired_commit_checks_scheduled_access_then_updates_both_resources(
+    platform_deployment, paired_target, monkeypatch, scheduled
+):
+    provider, client, root, project_id = platform_deployment
+    check_cutover = Mock(return_value=SimpleNamespace(release_id=None))
+    monkeypatch.setattr(provider, "_paired_release", check_cutover)
+    schedules = FileBatchScheduleStore(root)
+    schedule = BatchScheduleState(
+        project_id=project_id,
+        owner_user_id="42",
+        config=BatchScheduleConfig(enabled=True),
+    )
+    schedules.save(schedule)
+    with pytest.raises(ValueError, match="verified candidate Tracer admin access"):
+        provider.commit(paired_target)
+    assert provider.active_target().tracer_resource_id == "em-test"
+
+    verify_admin = Mock(return_value=True)
+    if scheduled:
+        cipher = Cipher("unit-test-cipher")
+        provider.cipher = cipher
+        save_tracer_admin_key(
+            projects_root=root,
+            project_id=project_id,
+            resource_id="em-test",
+            cipher=cipher,
+            key="old-admin-key",
+        )
+        monkeypatch.setattr(
+            provider.platform, "batch_admin_key", lambda _: "new-admin-key"
+        )
+        monkeypatch.setattr(provider.platform, "verify_batch_admin", verify_admin)
+    else:
+        schedules.save(schedule.model_copy(update={"config": BatchScheduleConfig()}))
+    provider.commit(paired_target)
+    assert provider.active_target() == paired_target
+    check_cutover.assert_called_once()
+    slot = RuntimeSlotStore(root).load(project_id)
+    assert slot.tracer is not None and slot.serving_inference is not None
+    assert slot.tracer.resource_id == "em-new"
+    assert slot.tracer.proxy_secret_ref == "secret://echomind/em-new/proxy"
+    assert (
+        slot.tracer.target_inference_resource_id == slot.serving_inference.resource_id
+    )
+    assert slot.tracer.buffer_config.batch_size == 5
+    assert slot.batch_execution_available
+    assert "candidate-proxy-key" not in slot.model_dump_json()
+    if scheduled:
+        verify_admin.assert_called_once_with(
+            resource_id="em-new", admin_key="new-admin-key"
+        )
+        for resource_id, key in (
+            ("em-test", "old-admin-key"),
+            ("em-new", "new-admin-key"),
+        ):
+            assert (
+                load_tracer_admin_key(
+                    projects_root=root,
+                    project_id=project_id,
+                    resource_id=resource_id,
+                    cipher=provider.cipher,
+                )
+                == key
+            )
+    client.echomind.update.assert_not_called()
+    client.echomind.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "protected_by", ["live_tracer", "buffer", "other_route", "stopped", None]
+)
+def test_paired_cleanup_protects_shared_resources_and_verifies_absence(
+    platform_deployment, paired_target, monkeypatch, protected_by
+):
+    provider, client, _, _ = platform_deployment
+    actual = provider.active_target()
+    protected = paired_target if protected_by == "live_tracer" else actual
+    candidate = client.echomind.get_job("em-new")
+    current = client.echomind.get_job("em-test")
+    if protected_by == "stopped":
+        candidate = candidate.model_copy(update={"status": "Stopped"})
+    if protected_by is None:
+        candidate = candidate.model_copy(
+            update={"status": "Starting", "secret_key": None, "api_url": None}
+        )
+        current = current.model_copy(update={"origin_model": candidate.origin_model})
+    tracers = {"em-new": candidate, "em-test": current}
+    if protected_by == "other_route":
+        tracers["em-shared"] = candidate.model_copy(update={"job_id": "em-shared"})
+    inferences = {"inf-new": client.inference.get_job.return_value}
+    retirement = []
+
+    def get_resource(resources, resource_id):
+        if resource_id not in resources:
+            raise PyroMindAPIError("Missing", status_code=404)
+        return resources[resource_id]
+
+    def delete_resource(resources, resource_id):
+        retirement.append(resource_id)
+        del resources[resource_id]
+
+    client.echomind.get_job.side_effect = lambda resource_id: get_resource(
+        tracers, resource_id
+    )
+    client.echomind.delete.side_effect = lambda resource_id: delete_resource(
+        tracers, resource_id
+    )
+    client.echomind.list.side_effect = lambda: list(tracers.values())
+    client.inference.get_job.side_effect = lambda resource_id: get_resource(
+        inferences, resource_id
+    )
+    client.inference.delete.side_effect = lambda resource_id: delete_resource(
+        inferences, resource_id
+    )
+    status = Mock(
+        return_value=TracerCollectionStatus(
+            held=int(protected_by == "buffer"),
+            collected_data_size=0,
+            ready_count=0,
+            inflight_count=0,
+        )
+    )
+    monkeypatch.setattr(
+        "pyromind_agent_server.echomind_deployments.HttpTracerAcquisitionTransport.status",
+        status,
+    )
+    args = {
+        "protected": protected,
+        "inference_name": "em-model-unique",
+        "tracer_name": None
+        if protected_by in {"buffer", "stopped"}
+        else "em-tracer-new",
+    }
+    assert provider.release_stack(paired_target, **args) is (
+        protected_by in {"stopped", None}
+    )
+    assert (
+        retirement
+        == {
+            "live_tracer": [],
+            "buffer": [],
+            "other_route": ["em-new"],
+            "stopped": ["inf-new"],
+            None: ["em-new", "inf-new"],
+        }[protected_by]
+    )
+    if protected_by == "stopped":
+        assert "em-new" in tracers
+        status.assert_not_called()
+    if protected_by is None:
+        assert provider.release_stack(paired_target, **args)
+        assert retirement == ["em-new", "inf-new"]
 
 
 def test_platform_deployment_enforces_project_owner_and_cluster(platform_deployment):

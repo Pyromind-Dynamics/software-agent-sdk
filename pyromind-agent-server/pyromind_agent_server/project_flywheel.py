@@ -586,6 +586,7 @@ class ProjectFlywheelServices:
             context=context,
             credential_store=self.credential_store,
             resolve_candidate=self._candidate,
+            cipher=self.cipher,
         ) as service:
             return service.start(project_id, request)
 
@@ -599,6 +600,7 @@ class ProjectFlywheelServices:
             context=context,
             credential_store=self.credential_store,
             resolve_candidate=self._candidate,
+            cipher=self.cipher,
         ) as service:
             return service.advance(project_id, deployment_id)
 

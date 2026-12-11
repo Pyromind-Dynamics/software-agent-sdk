@@ -21,6 +21,7 @@ from pyromind_agent_server.echomind_acquisition_runtime import (
     AcquisitionPaused,
     platform_run_inputs,
 )
+from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_failure_evidence import redact_graph_failure_text
 from pyromind_agent_server.echomind_graph_runs import GraphRunStore
 from pyromind_agent_server.echomind_platform_tracer import is_platform_tracer_script
@@ -76,6 +77,8 @@ def _reserve(
             if saved.selection != selection:
                 raise HTTPException(409, "本次请求已经用于另一组采集参数。")
             return simulations.load(project_id=pid, simulation_id=saved.simulation_id)
+        if model_deployment_in_progress(root, pid):
+            raise HTTPException(409, "模型部署进行中，请在切换结束后开始采集。")
         release = PublicationStore(root).load_active(pid)
         slot = RuntimeSlotStore(root).load(pid)
         tracer = slot.tracer

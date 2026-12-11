@@ -11,6 +11,9 @@ DeploymentStatus = Literal[
     "submitting",
     "submission_unknown",
     "waiting_inference",
+    "tracer_submitting",
+    "tracer_submission_unknown",
+    "waiting_tracer",
     "switching",
     "verifying",
     "rolling_back",
@@ -19,6 +22,7 @@ DeploymentStatus = Literal[
     "failed",
 ]
 TERMINAL_DEPLOYMENT_STATUSES = frozenset({"succeeded", "failed"})
+DeploymentCleanupDiscovery = Literal["inference", "tracer"]
 
 
 class DeploymentConflictError(ValueError):
@@ -34,6 +38,7 @@ class DeploymentTarget(ContractModel):
     resource_id: str = Field(min_length=1)
     model_uri: str = Field(min_length=1)
     endpoint: str | None = None
+    tracer_resource_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class DeploymentRequest(ContractModel):
@@ -57,8 +62,15 @@ class DeploymentRecord(ContractModel):
     previous: DeploymentTarget
     target: DeploymentTarget | None = None
     status: DeploymentStatus
+    mode: Literal["paired"] | None = Field(default=None, exclude_if=lambda v: v is None)
     error: str | None = None
     cleanup_status: Literal["not_required", "pending", "released"] = "not_required"
+    cleanup_target: DeploymentTarget | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    cleanup_discovery: DeploymentCleanupDiscovery | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     cleanup_error: str | None = None
     created_at: AwareDatetime = Field(default_factory=utc_now)
     updated_at: AwareDatetime = Field(default_factory=utc_now)

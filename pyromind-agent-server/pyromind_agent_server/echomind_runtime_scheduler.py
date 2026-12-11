@@ -10,6 +10,7 @@ from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_dataset_runtime import DatasetRuntimeExecutor
 from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_graph_runs import (
@@ -66,14 +67,13 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     StageSubmissionResult,
     utc_now,
 )
-from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
+from pyromind_agent_server.echomind_runtime_slots import RuntimeSlot, RuntimeSlotStore
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import (
     ProjectLease,
     ProjectLeaseTimeout,
     canonical_sha256,
 )
-from pyromind_runtime.domain.echomind_deployments import TERMINAL_DEPLOYMENT_STATUSES
 from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     normalize_workspace_path,
@@ -190,7 +190,7 @@ class RuntimeGraphScheduler:
                 project_id,
                 owner_user_id=project.project.owner_user_id,
             )
-            self._validate_start(
+            slot = self._validate_start(
                 project=project,
                 published=published,
                 execution_mode=execution_mode,
@@ -204,7 +204,15 @@ class RuntimeGraphScheduler:
                 source_batch_id=source_batch_id,
             )
             if run is None:
-                training_base = self._snapshot_training_base(published)
+                if slot is not None and (
+                    slot.tracer is None
+                    or slot.tracer.resource_id != source_tracer_resource_id
+                ):
+                    raise RuntimeSchedulerError(
+                        "The batch belongs to a previous Tracer. "
+                        "Use the active Tracer for a new round."
+                    )
+                training_base = self._snapshot_training_base(published, slot=slot)
                 if training_base is not None:
                     inputs = {**inputs, SERVING_MODEL_INPUT: training_base.model_uri}
                 run = self.graph_run_store.create(
@@ -1033,11 +1041,8 @@ class RuntimeGraphScheduler:
         published: PublishedGraph,
         execution_mode: GraphRunExecutionMode,
         require_runtime_slot: bool,
-    ) -> None:
-        deployments = FileDeploymentStore(self.projects_root).list(
-            project.project.project_id
-        )
-        if any(item.status not in TERMINAL_DEPLOYMENT_STATUSES for item in deployments):
+    ) -> RuntimeSlot | None:
+        if model_deployment_in_progress(self.projects_root, project.project.project_id):
             raise RuntimeSchedulerError("A model deployment is still in progress")
         if published.project_id != project.project.project_id:
             raise RuntimeSchedulerError("PublishedGraph belongs to another Project")
@@ -1055,13 +1060,13 @@ class RuntimeGraphScheduler:
             )
             if saved.content_sha256 != published.content_sha256:
                 raise RuntimeSchedulerError("Debug snapshot digest changed")
-            return
+            return None
         if project.project.lifecycle != "frozen":
             raise RuntimeSchedulerError("Project must be published before GraphRun")
         if project.project.active_release_id != published.release_id:
             raise RuntimeSchedulerError("PublishedGraph is not the active release")
         if not require_runtime_slot:
-            return
+            return None
         slot = self.runtime_slot_store.load_optional(project.project.project_id)
         if (
             slot is None
@@ -1071,9 +1076,10 @@ class RuntimeGraphScheduler:
             raise RuntimeSchedulerError(
                 "RuntimeSlot is not ready for this published release"
             )
+        return slot
 
     def _snapshot_training_base(
-        self, published: PublishedGraph
+        self, published: PublishedGraph, *, slot: RuntimeSlot | None
     ) -> GraphRunTrainingBase | None:
         if not any(
             port.binding.kind == "runtime_slot"
@@ -1083,7 +1089,8 @@ class RuntimeGraphScheduler:
         ):
             return None
         project_id = published.project_id
-        slot = self.runtime_slot_store.load_optional(project_id)
+        if slot is None:
+            slot = self.runtime_slot_store.load_optional(project_id)
         serving = slot.serving_inference if slot is not None else None
         if (
             slot is None
@@ -1114,6 +1121,7 @@ class RuntimeGraphScheduler:
                 and record.target is not None
                 and record.target.resource_id == serving.resource_id
                 and record.target.model_uri == serving.model_uri
+                and record.target.tracer_resource_id in (None, slot.tracer.resource_id)
             ),
             None,
         )

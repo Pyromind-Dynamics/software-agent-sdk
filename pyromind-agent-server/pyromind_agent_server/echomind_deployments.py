@@ -1,32 +1,59 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import UUID
 
 import httpx
+from pydantic import ValidationError
 from pyromind_sdk.client.base import PyroMindAPIError
-from pyromind_sdk.client.models import EchoMindJobRequest
+from pyromind_sdk.client.models import (
+    EchoMindJobRequest,
+    EchoMindJobResponse,
+    InferenceJobResponse,
+)
 
+from pyromind_agent_server.echomind_acquisition_runtime import (
+    AcquisitionRuntimeError,
+    HttpTracerAcquisitionTransport,
+    TracerCollectionStatus,
+)
+from pyromind_agent_server.echomind_cutover import (
+    PairedCutoverConflict,
+    finish_cutover_release,
+    require_paired_cutover,
+    stage_cutover_release,
+)
 from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
+from pyromind_agent_server.echomind_platform_tracer import is_platform_tracer_script
 from pyromind_agent_server.echomind_projects import ProjectStore
+from pyromind_agent_server.echomind_publication import PublishedGraph
 from pyromind_agent_server.echomind_runtime_access import (
     platform_request_token,
     refresh_runtime_access,
 )
 from pyromind_agent_server.echomind_runtime_credentials import RuntimeCredentialStore
 from pyromind_agent_server.echomind_runtime_slots import (
+    _RESOURCE_ID_PATTERN,
     EchoMindTracerProvider,
     RuntimeHealth,
+    RuntimeSlot,
+    RuntimeSlotEnsureError,
     RuntimeSlotStore,
     ServingInferenceRuntime,
+    TracerBufferConfig,
+    TracerRuntime,
     _private_sdk_request,
     _ServingInferencePending,
     _submission_was_rejected,
+    _tracer_rejection,
 )
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore
 from pyromind_agent_server.echomind_storage import ProjectLease
+from pyromind_agent_server.echomind_tracer_admin import save_tracer_admin_key
+from pyromind_common.sdk.utils.cipher import Cipher
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
@@ -43,19 +70,29 @@ from pyromind_runtime.domain.echomind_deployments import (
     DeploymentConflictError,
     DeploymentTarget,
 )
+from pyromind_runtime.infrastructure.file_batch_schedule_store import (
+    FileBatchScheduleStore,
+)
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 
 
 CandidateResolver = Callable[[str, str], DeploymentCandidate]
+_READY_STATES = frozenset({"ready", "running"})
+_TERMINAL_STATES = frozenset(
+    {"failed", "error", "terminated", "stopped", "deleted", "canceled"}
+)
 
 
 class ProjectDeploymentStore(FileDeploymentStore):
     @contextmanager
     def lease(self, project_id: str) -> Iterator[None]:
-        with ProjectLease(self.root, project_id, timeout_seconds=0).acquire():
-            with super().lease(project_id):
-                yield
+        with (
+            FileBatchScheduleStore(self.root).lease(project_id),
+            ProjectLease(self.root, project_id, timeout_seconds=0).acquire(),
+            super().lease(project_id),
+        ):
+            yield
 
 
 class PlatformDeploymentProvider:
@@ -67,6 +104,7 @@ class PlatformDeploymentProvider:
         context: RequestContext,
         platform: EchoMindTracerProvider,
         resolve_candidate: CandidateResolver,
+        cipher: Cipher | None = None,
     ) -> None:
         self.projects = ProjectStore(projects_root)
         self.slots = RuntimeSlotStore(projects_root)
@@ -74,6 +112,7 @@ class PlatformDeploymentProvider:
         self.context = context
         self.platform = platform
         self.resolve_candidate = resolve_candidate
+        self.cipher = cipher
 
     def authorize(self, project_id: str) -> None:
         if UUID(project_id) != UUID(self.project_id):
@@ -87,6 +126,61 @@ class PlatformDeploymentProvider:
         if candidate.candidate_id != candidate_id:
             raise ValueError("Candidate ID does not match the selected report")
         return candidate
+
+    @_private_sdk_request()
+    def require_paired_cutover(self) -> None:
+        self._paired_release(self.slots.load(self.project_id))
+
+    def _paired_release(self, slot: RuntimeSlot) -> PublishedGraph:
+        release = require_paired_cutover(
+            self.slots.projects_root, self.project_id, slot
+        )
+        target = self._active_target(slot)
+        assert target.tracer_resource_id is not None
+        job = self.platform.client.echomind.get_job(target.tracer_resource_id)
+        if job.job_id != target.tracer_resource_id:
+            raise PairedCutoverConflict(
+                "The platform did not return the Project's current Tracer."
+            )
+        if job.status.lower() == "stopped":
+            return release
+        collection = self._tracer_collection_status(job)
+        if collection is None:
+            raise PairedCutoverConflict(
+                "The current Tracer's batch status is unavailable. "
+                "Check its health before switching."
+            )
+        if self._has_pending_traces(collection):
+            raise PairedCutoverConflict(
+                "The current Tracer has pending collections or batches "
+                f"(held: {collection.held}, "
+                f"collected: {collection.collected_data_size}, "
+                f"ready: {collection.ready_count}, "
+                f"in-flight: {collection.inflight_count})."
+            )
+        return release
+
+    def active_target(self) -> DeploymentTarget:
+        return self._active_target(self.slots.load(self.project_id))
+
+    @staticmethod
+    def _active_target(slot: RuntimeSlot) -> DeploymentTarget:
+        serving, tracer = slot.serving_inference, slot.tracer
+        if (
+            serving is None
+            or not serving.resource_id
+            or not serving.model_uri
+            or tracer is None
+            or not tracer.resource_id
+            or tracer.target_inference_resource_id != serving.resource_id
+        ):
+            raise DeploymentConflictError("No aligned serving Inference and Tracer")
+        return DeploymentTarget(
+            resource_id=serving.resource_id,
+            model_uri=serving.model_uri,
+            endpoint=serving.endpoint,
+            tracer_resource_id=tracer.resource_id,
+        )
 
     def current(self) -> DeploymentTarget:
         slot = self.slots.load(self.project_id)
@@ -108,21 +202,15 @@ class PlatformDeploymentProvider:
             raise DeploymentConflictError(
                 "Project must be ready with no active training round"
             )
-        if slot.serving_inference is None or not slot.serving_inference.resource_id:
-            raise DeploymentConflictError(
-                "No serving Inference to preserve for rollback"
-            )
-        binding, _ = self.platform.serving_binding(slot.serving_inference.resource_id)
-        target = DeploymentTarget(
-            resource_id=binding.resource_id,
-            model_uri=binding.model_uri,
-            endpoint=binding.endpoint,
-        )
-        if not self.routes_to(target):
+        target = self._active_target(slot)
+        binding, _ = self.platform.serving_binding(target.resource_id)
+        if binding.model_uri != target.model_uri or not self.routes_to(
+            target.model_copy(update={"endpoint": binding.endpoint})
+        ):
             raise DeploymentConflictError(
                 "Tracer does not target the recorded serving Inference"
             )
-        return target
+        return target.model_copy(update={"endpoint": binding.endpoint})
 
     def _paused_round_is_idle(self, run: GraphRun, runs: GraphRunStore) -> bool:
         if run.status != "paused":
@@ -174,11 +262,19 @@ class PlatformDeploymentProvider:
             raise
         return DeploymentTarget(resource_id=resource_id, model_uri=model_uri)
 
+    @_private_sdk_request()
     def ready(self, target: DeploymentTarget) -> DeploymentTarget | None:
         try:
             binding, key = self.platform.serving_binding(target.resource_id)
         except _ServingInferencePending:
             return None
+        except RuntimeSlotEnsureError:
+            job = self.platform.client.inference.get_job(target.resource_id)
+            if job.status.lower() in _TERMINAL_STATES:
+                raise ValueError(
+                    "Candidate Inference entered a terminal state"
+                ) from None
+            raise
         if binding.model_uri != target.model_uri:
             raise ValueError("Inference weights do not match the selected candidate")
         health = self.platform.probe_inference(
@@ -188,6 +284,93 @@ class PlatformDeploymentProvider:
             return None
         return target.model_copy(update={"endpoint": binding.endpoint})
 
+    @_private_sdk_request()
+    def find_tracer(self, name: str, target: DeploymentTarget) -> str | None:
+        matches = [
+            job.job_id
+            for job in self.platform.client.echomind.list()
+            if job.name == name
+        ]
+        if len(matches) > 1:
+            raise ValueError("Multiple Tracer jobs match the deployment name")
+        if not matches:
+            return None
+        resource_id = matches[0]
+        self._require_candidate_tracer_id(resource_id)
+        job = self.platform.client.echomind.get_job(resource_id)
+        inference = self._target_inference(target)
+        if (
+            job.job_id != resource_id
+            or job.name != name
+            or (
+                job.api_url is not None
+                and not _same_endpoint(job.api_url, target.endpoint)
+            )
+            or (
+                job.origin_model is not None
+                and job.origin_model != inference.model_name
+            )
+        ):
+            raise ValueError(
+                "Matching Tracer name belongs to a different serving stack"
+            )
+        return resource_id
+
+    @_private_sdk_request()
+    def create_tracer(self, name: str, target: DeploymentTarget) -> str:
+        inference = self._target_inference(target)
+        serving, access_key = self.platform.serving_binding(target.resource_id)
+        if serving.model_uri != target.model_uri or not _same_endpoint(
+            serving.endpoint, target.endpoint
+        ):
+            raise ValueError(
+                "Candidate Inference binding changed before Tracer creation"
+            )
+        source_id = self._tracer_id()
+        current = self.platform.client.echomind.get_job(source_id)
+        if current.job_id != source_id:
+            raise ValueError("Current Tracer job ID did not match")
+        payload = current.model_dump(
+            include=set(EchoMindJobRequest.model_fields) - {"access_key"}
+        )
+        payload.update(
+            name=name,
+            api_url=serving.endpoint,
+            access_key=access_key,
+            origin_model=inference.model_name,
+        )
+        try:
+            request = EchoMindJobRequest.model_validate(payload)
+        except ValidationError:
+            raise ValueError("Current Tracer configuration cannot be copied") from None
+        try:
+            resource_id = self.platform.create(request)
+        except PyroMindAPIError as exc:
+            if reason := _tracer_rejection(exc):
+                raise ValueError(reason) from None
+            raise
+        self._require_candidate_tracer_id(resource_id)
+        return resource_id
+
+    def _require_candidate_tracer_id(self, resource_id: str) -> None:
+        if (
+            not re.fullmatch(_RESOURCE_ID_PATTERN, resource_id)
+            or resource_id == self._tracer_id()
+        ):
+            raise DeploymentConflictError(
+                "Expected a separate candidate Tracer resource"
+            )
+
+    def _target_inference(self, target: DeploymentTarget) -> InferenceJobResponse:
+        inference = self.platform.client.inference.get_job(target.resource_id)
+        if (
+            inference.id != target.resource_id
+            or inference.model_path != target.model_uri
+            or not inference.model_name
+        ):
+            raise ValueError("Inference does not match the selected model")
+        return inference
+
     def _tracer_id(self) -> str:
         tracer = self.slots.load(self.project_id).tracer
         if tracer is None or tracer.resource_id is None:
@@ -196,7 +379,7 @@ class PlatformDeploymentProvider:
 
     def routes_to(self, target: DeploymentTarget) -> bool:
         return bool(target.endpoint) and self.platform.tracer_targets(
-            self._tracer_id(), target.endpoint or ""
+            target.tracer_resource_id or self._tracer_id(), target.endpoint or ""
         )
 
     @_private_sdk_request()
@@ -217,18 +400,35 @@ class PlatformDeploymentProvider:
 
     @_private_sdk_request()
     def route_ready(self, target: DeploymentTarget) -> bool:
-        if not self.routes_to(target):
+        tracer_id = target.tracer_resource_id or self._tracer_id()
+        if target.tracer_resource_id is None and not self.routes_to(target):
             return False
-        inference = self.platform.client.inference.get_job(target.resource_id)
-        tracer_id = self._tracer_id()
-        key = self.platform.secret_key(tracer_id)
+        inference = self._target_inference(target)
+        if target.tracer_resource_id is not None:
+            tracer = self.platform.client.echomind.get_job(tracer_id)
+            if tracer.job_id != tracer_id:
+                raise ValueError("Candidate Tracer job ID did not match")
+            if tracer.status.lower() in _TERMINAL_STATES:
+                raise ValueError("Candidate Tracer entered a terminal state")
+            if (
+                tracer.status.lower() not in _READY_STATES
+                or not _same_endpoint(tracer.api_url, target.endpoint)
+                or tracer.origin_model != inference.model_name
+            ):
+                return False
+            key = tracer.secret_key
+        else:
+            key = self.platform.secret_key(tracer_id)
         if not key:
             return False
         base = self.platform.endpoint(tracer_id).rstrip("/").removesuffix("/v1")
+        headers = {"Authorization": f"Bearer {key}", "X-Task-Trace": "false"}
+        if target.tracer_resource_id is not None:
+            headers["X-Task-No-Trace"] = "true"
         try:
             response = httpx.post(
                 f"{base}/v1/chat/completions",
-                headers={"Authorization": f"Bearer {key}", "X-Task-Trace": "false"},
+                headers=headers,
                 json={
                     "model": inference.model_name,
                     "messages": [{"role": "user", "content": "Reply OK."}],
@@ -241,14 +441,35 @@ class PlatformDeploymentProvider:
             body = response.json()
         except (httpx.HTTPError, ValueError):
             return False
-        return isinstance(body, dict) and body.get("model") == inference.model_name
+        if not isinstance(body, dict) or body.get("model") != inference.model_name:
+            return False
+        choices = body.get("choices")
+        return target.tracer_resource_id is None or (
+            isinstance(choices, list) and bool(choices)
+        )
 
     @_private_sdk_request()
     def commit(self, target: DeploymentTarget) -> None:
         slot = self.slots.load(self.project_id)
         assert slot.tracer is not None
+        if target.tracer_resource_id is not None:
+            current = self._active_target(slot)
+            if (
+                current.resource_id == target.resource_id
+                and current.tracer_resource_id == target.tracer_resource_id
+                and current.model_uri == target.model_uri
+            ):
+                finish_cutover_release(
+                    self.projects, self.slots, slot, owner_user_id=self.context.user_id
+                )
+                return
+            self._require_candidate_tracer_id(target.tracer_resource_id)
+            if current.resource_id == target.resource_id:
+                raise DeploymentConflictError("Expected a separate candidate Inference")
         binding, _ = self.platform.serving_binding(target.resource_id)
-        inference = self.platform.client.inference.get_job(target.resource_id)
+        inference = self._target_inference(target)
+        if binding.model_uri != target.model_uri:
+            raise ValueError("Inference weights changed before deployment commit")
         config = slot.serving_inference_create
         if config is not None:
             config = config.model_copy(
@@ -257,27 +478,233 @@ class PlatformDeploymentProvider:
                     "model_name": inference.model_name,
                 }
             )
-        self.slots.save(
+        health = RuntimeHealth(status="healthy", checked_at=utc_now())
+        tracer = slot.tracer.model_copy(
+            update={
+                "target_inference_resource_id": target.resource_id,
+                "health": health,
+            }
+        )
+        batch_execution_available = slot.batch_execution_available
+        release_id = slot.active_release_id
+        previous_release_id = None
+        if target.tracer_resource_id is not None:
+            if not _same_endpoint(binding.endpoint, target.endpoint):
+                raise ValueError("Inference endpoint changed before deployment commit")
+            tracer = self._paired_tracer_runtime(target, inference.model_name, health)
+            batch_execution_available = self._paired_batch_access(tracer)
+            release = self._paired_release(slot)
+            if release_id != release.release_id:
+                assert release_id is not None
+                stage_cutover_release(self.projects, release, release_id)
+                previous_release_id, release_id = release_id, release.release_id
+        committed = self.slots.save(
             slot.model_copy(
                 update={
                     "status": "ready",
                     "error": None,
                     "updated_at": utc_now(),
                     "serving_inference": ServingInferenceRuntime(
-                        **binding.model_dump(),
-                        health=RuntimeHealth(status="healthy", checked_at=utc_now()),
+                        **binding.model_dump(), health=health
                     ),
                     "serving_inference_create": config,
-                    "tracer": slot.tracer.model_copy(
-                        update={
-                            "target_inference_resource_id": target.resource_id,
-                            "health": RuntimeHealth(
-                                status="healthy", checked_at=utc_now()
-                            ),
-                        }
-                    ),
+                    "tracer": tracer,
+                    "batch_execution_available": batch_execution_available,
                     "baseline": None,
+                    "active_release_id": release_id,
+                    "deployment_previous_release_id": previous_release_id,
                 }
+            )
+        )
+        finish_cutover_release(
+            self.projects, self.slots, committed, owner_user_id=self.context.user_id
+        )
+
+    def _paired_tracer_runtime(
+        self, target: DeploymentTarget, model_name: str | None, health: RuntimeHealth
+    ) -> TracerRuntime:
+        resource_id = target.tracer_resource_id
+        assert resource_id is not None
+        job = self.platform.client.echomind.get_job(resource_id)
+        if (
+            job.job_id != resource_id
+            or job.status.lower() not in _READY_STATES
+            or not job.secret_key
+            or not _same_endpoint(job.api_url, target.endpoint)
+            or job.origin_model != model_name
+            or job.time_per_round is None
+        ):
+            raise ValueError("Candidate Tracer no longer matches the verified stack")
+        return TracerRuntime(
+            resource_id=resource_id,
+            endpoint=self.platform.endpoint(resource_id),
+            admin_secret_ref=f"secret://echomind/{resource_id}/admin",
+            proxy_secret_ref=f"secret://echomind/{resource_id}/proxy",
+            target_inference_resource_id=target.resource_id,
+            custom_runtime_script_path=job.custom_runtime_script_path,
+            buffer_config=TracerBufferConfig.model_validate(
+                {
+                    "batch_size": job.training_batch_size,
+                    "trajectory_buffer_size": job.trajectory_buffer_size,
+                    "time_per_round_seconds": max(1, int(float(job.time_per_round))),
+                    "training_save_path": job.training_save_path,
+                }
+            ),
+            health=health,
+        )
+
+    def _paired_batch_access(self, tracer: TracerRuntime) -> bool:
+        resource_id = tracer.resource_id
+        assert resource_id is not None
+        schedule = FileBatchScheduleStore(self.slots.projects_root).load(
+            self.project_id
+        )
+        if self.cipher is not None:
+            key = self.platform.batch_admin_key(resource_id)
+            if key and self.platform.verify_batch_admin(
+                resource_id=resource_id, admin_key=key
+            ):
+                save_tracer_admin_key(
+                    projects_root=self.slots.projects_root,
+                    project_id=self.project_id,
+                    resource_id=resource_id,
+                    key=key,
+                    cipher=self.cipher,
+                    candidate=True,
+                )
+                return True
+        if schedule is not None and schedule.config.enabled:
+            raise PairedCutoverConflict(
+                "Scheduled batches need verified candidate Tracer admin access"
+            )
+        return is_platform_tracer_script(
+            self.project_id, tracer.custom_runtime_script_path
+        )
+
+    @_private_sdk_request()
+    def release_stack(
+        self,
+        target: DeploymentTarget,
+        *,
+        protected: DeploymentTarget,
+        inference_name: str | None,
+        tracer_name: str | None,
+    ) -> bool:
+        inference_ids, tracer_ids = self._reserved_resource_ids(protected)
+        if not re.fullmatch(_RESOURCE_ID_PATTERN, target.resource_id):
+            return False
+        tracer_id = target.tracer_resource_id
+        if tracer_id is not None and (
+            not re.fullmatch(_RESOURCE_ID_PATTERN, tracer_id) or tracer_id in tracer_ids
+        ):
+            return False
+        inference_api = self.platform.client.inference
+        inference = _read_resource(inference_api.get_job, target.resource_id)
+        if inference is not None and (
+            inference.id != target.resource_id
+            or inference.model_path != target.model_uri
+            or (inference_name is not None and inference.name != inference_name)
+            or (
+                target.endpoint is not None
+                and not _same_endpoint(inference.endpoint_url, target.endpoint)
+            )
+        ):
+            return False
+        if tracer_id is not None and not self._retire_tracer(
+            target, tracer_id, tracer_name
+        ):
+            return False
+        if inference is None:
+            return True
+        former_tracer_id = tracer_id if tracer_name is None else None
+        if target.resource_id in inference_ids or self._inference_has_tracer(
+            inference, former_tracer_id
+        ):
+            return False
+        return _remove_resource(
+            inference_api.delete, inference_api.get_job, target.resource_id
+        )
+
+    def _reserved_resource_ids(
+        self, protected: DeploymentTarget
+    ) -> tuple[set[str], set[str]]:
+        inference_ids = {protected.resource_id}
+        tracer_ids = (
+            {protected.tracer_resource_id} if protected.tracer_resource_id else set()
+        )
+        for path in self.slots.projects_root.glob("*/runtime_slot.json"):
+            slot = self.slots.load_optional(path.parent.name)
+            if slot is None:
+                continue
+            if slot.serving_inference and slot.serving_inference.resource_id:
+                inference_ids.add(slot.serving_inference.resource_id)
+            if slot.tracer:
+                if slot.tracer.resource_id:
+                    tracer_ids.add(slot.tracer.resource_id)
+                if slot.tracer.target_inference_resource_id:
+                    inference_ids.add(slot.tracer.target_inference_resource_id)
+        return inference_ids, tracer_ids
+
+    def _retire_tracer(
+        self, target: DeploymentTarget, resource_id: str, name: str | None
+    ) -> bool:
+        api = self.platform.client.echomind
+        tracer = _read_resource(api.get_job, resource_id)
+        if tracer is None:
+            return True
+        if tracer.job_id != resource_id or (name is not None and tracer.name != name):
+            return False
+        if name is None and tracer.status.lower() == "stopped":
+            # Its buffer is inaccessible while stopped. Preserve the job and its data.
+            return True
+        if not (name is not None and tracer.api_url is None) and not _same_endpoint(
+            tracer.api_url, target.endpoint
+        ):
+            return False
+        if name is None:
+            collection = self._tracer_collection_status(tracer)
+            if collection is None or self._has_pending_traces(collection):
+                return False
+        return _remove_resource(api.delete, api.get_job, resource_id)
+
+    def _tracer_collection_status(
+        self, tracer: EchoMindJobResponse
+    ) -> TracerCollectionStatus | None:
+        if not tracer.secret_key:
+            return None
+        try:
+            status = HttpTracerAcquisitionTransport(timeout_seconds=5).status(
+                endpoint=self.platform.endpoint(tracer.job_id),
+                access_key=tracer.secret_key,
+            )
+        except (AcquisitionRuntimeError, ValueError):
+            return None
+        fields = {"held", "collected_data_size", "ready_count", "inflight_count"}
+        return status if fields <= status.model_fields_set else None
+
+    @staticmethod
+    def _has_pending_traces(status: TracerCollectionStatus) -> bool:
+        return any(
+            (
+                status.held,
+                status.collected_data_size,
+                status.ready_count,
+                status.inflight_count,
+            )
+        )
+
+    def _inference_has_tracer(
+        self, inference: InferenceJobResponse, former_tracer_id: str | None
+    ) -> bool:
+        return any(
+            _same_endpoint(tracer.api_url, inference.endpoint_url)
+            if tracer.api_url
+            else bool(
+                inference.model_name and tracer.origin_model == inference.model_name
+            )
+            for tracer in self.platform.client.echomind.list()
+            if not (
+                tracer.job_id == former_tracer_id and tracer.status.lower() == "stopped"
             )
         )
 
@@ -323,6 +750,34 @@ class PlatformDeploymentProvider:
         return False
 
 
+def _same_endpoint(left: str | None, right: str | None) -> bool:
+    return bool(left and right) and (left or "").rstrip("/").removesuffix("/v1") == (
+        right or ""
+    ).rstrip("/").removesuffix("/v1")
+
+
+def _read_resource[Resource](
+    get: Callable[[str], Resource], resource_id: str
+) -> Resource | None:
+    try:
+        return get(resource_id)
+    except PyroMindAPIError as exc:
+        if exc.status_code != 404:
+            raise
+        return None
+
+
+def _remove_resource(
+    delete: Callable[[str], None], get: Callable[[str], object], resource_id: str
+) -> bool:
+    try:
+        delete(resource_id)
+    except PyroMindAPIError as exc:
+        if exc.status_code != 404:
+            raise
+    return _read_resource(get, resource_id) is None
+
+
 @contextmanager
 def build_manual_deployment_service(
     *,
@@ -331,6 +786,7 @@ def build_manual_deployment_service(
     context: RequestContext,
     credential_store: RuntimeCredentialStore | None,
     resolve_candidate: CandidateResolver,
+    cipher: Cipher | None = None,
 ) -> Iterator[ManualDeploymentService]:
     root = Path(projects_root)
     project = ProjectStore(root).load(project_id, owner_user_id=context.user_id)
@@ -373,6 +829,7 @@ def build_manual_deployment_service(
                 context=context,
                 platform=platform,
                 resolve_candidate=resolve_candidate,
+                cipher=cipher,
             ),
         )
     finally:

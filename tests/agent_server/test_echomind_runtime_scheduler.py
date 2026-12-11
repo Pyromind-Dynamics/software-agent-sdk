@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 
+from pyromind_agent_server.echomind_cutover import require_paired_cutover
 from pyromind_agent_server.echomind_dataset_runtime import DatasetRuntimeExecutor
 from pyromind_agent_server.echomind_evaluator_runtime import (
     EvaluatorRuntimeExecutor,
@@ -69,10 +70,15 @@ from pyromind_agent_server.echomind_train_runtime import (
     TrainRuntimeExecutor,
     TrainTaskState,
 )
+from pyromind_runtime.domain.batch_schedule import BatchReceipt, BatchScheduleState
 from pyromind_runtime.domain.echomind_deployments import (
+    DeploymentConflictError,
     DeploymentRecord,
     DeploymentRequest,
     DeploymentTarget,
+)
+from pyromind_runtime.infrastructure.file_batch_schedule_store import (
+    FileBatchScheduleStore,
 )
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 from pyromind_runtime.infrastructure.file_product_store import (
@@ -1727,6 +1733,8 @@ def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
     )
     slots = RuntimeSlotStore(root)
     slot = slots.load(project_id)
+    assert slot.tracer is not None
+    require_paired_cutover(root, project_id, slot)
     first = scheduler.start(
         project=project,
         published=published,
@@ -1739,9 +1747,12 @@ def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
     previous = DeploymentTarget(
         resource_id=first.training_base.inference_resource_id,
         model_uri=first.training_base.model_uri,
+        tracer_resource_id="tracer-1",
     )
     candidate = DeploymentTarget(
-        resource_id="inference-b", model_uri="/workspace/models/checkpoint-25-merged"
+        resource_id="inference-b",
+        model_uri="/workspace/models/checkpoint-25-merged",
+        tracer_resource_id="tracer-2",
     )
     deployment = DeploymentRecord(
         deployment_id="deploy-1",
@@ -1756,7 +1767,6 @@ def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
     deployment_store = FileDeploymentStore(root)
     deployment_store.save(deployment)
     assert slot.serving_inference is not None
-    assert slot.tracer is not None
     slots.save(
         slot.model_copy(
             update={
@@ -1767,15 +1777,30 @@ def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
                     }
                 ),
                 "tracer": slot.tracer.model_copy(
-                    update={"target_inference_resource_id": candidate.resource_id}
+                    update={
+                        "resource_id": candidate.tracer_resource_id,
+                        "target_inference_resource_id": candidate.resource_id,
+                    }
                 ),
             }
         )
     )
+    with pytest.raises(
+        RuntimeSchedulerError, match="batch belongs to a previous Tracer"
+    ):
+        scheduler.start(
+            project=project,
+            published=published,
+            request_id="retired-tracer",
+            inputs=_run_inputs("old-batch"),
+            trigger="tracer_batch",
+            source_tracer_resource_id="tracer-1",
+            source_batch_id="old-batch",
+        )
     source = _ReadyBatchSource(
         [
             ReadyBatch(
-                tracer_resource_id="tracer-1",
+                tracer_resource_id="tracer-2",
                 batch_id="batch-2",
                 inputs={**_run_inputs("batch-2"), SERVING_MODEL_INPUT: "stale-model"},
             )
@@ -1785,8 +1810,9 @@ def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
         project=project,
         published=published,
         source=source,
-        tracer_resource_id="tracer-1",
+        tracer_resource_id="tracer-2",
     )
+    assert second.source_tracer_resource_id == "tracer-2"
     assert second.training_base is not None
     assert second.training_base.model_uri == candidate.model_uri
     assert second.training_base.candidate_id == "checkpoint-25"
@@ -1871,6 +1897,46 @@ def test_retry_preserves_training_base_from_round_start(tmp_path, monkeypatch):
     )
     assert retried.training_base == run.training_base
     assert retried.inputs == run.inputs
+
+
+def test_paired_cutover_rejects_unupgradable_debug_publication(tmp_path):
+    root = tmp_path / "projects"
+    project, _ = _published_project(root, with_runtime_slot=True)
+    project_id = project.project.project_id
+    with pytest.raises(
+        DeploymentConflictError, match="Train 或 Eval 配方暂无法自动绑定"
+    ):
+        require_paired_cutover(
+            root, project_id, RuntimeSlotStore(root).load(project_id)
+        )
+
+
+def test_paired_cutover_waits_for_previous_tracer_batch_release(tmp_path):
+    root = tmp_path / "projects"
+    project, published = _published_project(
+        root, with_runtime_slot=True, follow_serving_model=True
+    )
+    project_id = project.project.project_id
+    slot = RuntimeSlotStore(root).load(project_id)
+    receipt = BatchReceipt(
+        batch_id="batch-1",
+        batch_index=1,
+        tracer_resource_id="tracer-1",
+        release_id=published.release_id,
+        status="releasing",
+        created_at=datetime.now(UTC),
+    )
+    schedule = BatchScheduleState(
+        project_id=project_id, owner_user_id="42", receipts=(receipt,)
+    )
+    store = FileBatchScheduleStore(root)
+    store.save(schedule)
+    with pytest.raises(DeploymentConflictError, match="scheduled Tracer batch"):
+        require_paired_cutover(root, project_id, slot)
+
+    released = receipt.model_copy(update={"status": "released"})
+    store.save(schedule.model_copy(update={"receipts": (released,)}))
+    require_paired_cutover(root, project_id, slot)
 
 
 def test_new_lineage_pins_consumed_stage_and_legacy_read_never_backfills(tmp_path):

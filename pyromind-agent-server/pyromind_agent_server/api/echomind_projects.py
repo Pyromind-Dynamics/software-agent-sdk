@@ -62,6 +62,7 @@ from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_references,
 )
 from pyromind_agent_server.echomind_consolidation_replay import recheck_dataset_replay
+from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_failure_evidence import (
     read_graph_failure_diagnostics,
     redact_graph_failure_text,
@@ -1665,6 +1666,8 @@ async def ensure_echomind_runtime_slot(
         project_id,
         require_cluster=True,
     )
+    if model_deployment_in_progress(store.root, project_id):
+        raise HTTPException(409, "Wait for the model deployment to finish.")
     published = _runtime_setup_release(store, project)
     try:
         service = await _runtime_slot_service(
@@ -1677,10 +1680,12 @@ async def ensure_echomind_runtime_slot(
             body, project_id=project_id, context=context
         )
         if needs_merge or setup.model_preparation is not None:
-            slot = service.store.load_optional(project_id) or RuntimeSlot(
-                project_id=project_id, active_release_id=published.release_id
-            )
             async with service.store.lease(project_id):
+                if model_deployment_in_progress(store.root, project_id):
+                    raise HTTPException(409, "Wait for the model deployment to finish.")
+                slot = service.store.load_optional(project_id) or RuntimeSlot(
+                    project_id=project_id, active_release_id=published.release_id
+                )
                 slot = service.store.save(
                     slot.model_copy(update={"status": "initializing", "error": None})
                 )
@@ -1767,6 +1772,8 @@ async def confirm_echomind_runtime_resource_proposal(
     background_tasks: BackgroundTasks,
 ) -> dict[str, str]:
     context, project, store = _load_project(request, project_id, require_cluster=True)
+    if model_deployment_in_progress(store.root, project_id):
+        raise HTTPException(409, "Wait for the model deployment to finish.")
     published = _runtime_setup_release(store, project)
     proposal = read_runtime_resource_proposal(
         store.root, project_id, published.release_id
@@ -1813,6 +1820,8 @@ async def confirm_echomind_runtime_resource_proposal(
             await _notify_resource_setup_repair(request, project, slots, context)
         raise
     async with slots.lease(project_id):
+        if model_deployment_in_progress(store.root, project_id):
+            raise HTTPException(409, "Wait for the model deployment to finish.")
         current = slots.load_optional(project_id) or RuntimeSlot(project_id=project_id)
         if slot is not None and current.resource_failure != slot.resource_failure:
             raise HTTPException(409, detail="资源失败记录已变化，请刷新后重试。")
@@ -2247,6 +2256,10 @@ async def create_echomind_collection_simulation(
         project_id,
         require_cluster=True,
     )
+    if model_deployment_in_progress(store.root, project_id):
+        raise HTTPException(
+            409, "Wait for candidate deployment to finish before collecting."
+        )
     simulation = AcquisitionSimulationStore(store.root).create(
         project_id=project_id,
         request_id=body.request_id,
@@ -3191,6 +3204,10 @@ async def _launch_collection_simulation(
 ) -> None:
     if simulation.status in {"succeeded", "failed", "canceled"}:
         return
+    if model_deployment_in_progress(projects_root, project.project.project_id):
+        raise HTTPException(
+            409, "Wait for candidate deployment to finish before collecting."
+        )
     if project.project.lifecycle != "frozen":
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,

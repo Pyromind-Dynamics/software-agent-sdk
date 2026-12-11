@@ -47,6 +47,7 @@ from pyromind_runtime.domain.echomind_resource_repairs import (
 )
 from pyromind_runtime.domain.echomind_resources import RuntimeModelPreparationPlan
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 
 
 HealthStatus = Literal["unknown", "healthy", "unhealthy"]
@@ -304,6 +305,9 @@ class RuntimeSlot(BaseModel):
     baseline: BaselineSnapshot | None = None
     batch_execution_available: bool = False
     active_release_id: str | None = Field(default=None, max_length=128)
+    deployment_previous_release_id: str | None = Field(
+        default=None, max_length=128, exclude_if=lambda value: value is None
+    )
     active_graph_run_id: str | None = Field(default=None, max_length=128)
     error: str | None = Field(default=None, max_length=4000)
     updated_at: datetime = Field(default_factory=_utc_now)
@@ -653,6 +657,10 @@ class RuntimeSlotService:
         self.provider = provider
         self.store = RuntimeSlotStore(projects_root)
 
+    def _require_no_deployment(self, project_id: str) -> None:
+        if FileDeploymentStore(self.store.projects_root).has_in_progress(project_id):
+            raise RuntimeSlotEnsureError("Wait for the model deployment to finish.")
+
     async def setup(
         self,
         *,
@@ -664,6 +672,7 @@ class RuntimeSlotService:
     ) -> RuntimeSlot:
         try:
             async with self.store.lease(project_id):
+                self._require_no_deployment(project_id)
                 existing = self.store.load_optional(project_id)
                 if request.serving_inference_create is None:
                     resource_id = request.resource_id()
@@ -894,6 +903,7 @@ class RuntimeSlotService:
     ) -> RuntimeSlot:
         try:
             async with self.store.lease(project_id):
+                self._require_no_deployment(project_id)
                 return await self._ensure(
                     project_id=project_id,
                     release_id=release_id,

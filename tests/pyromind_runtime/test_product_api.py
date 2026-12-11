@@ -55,7 +55,10 @@ from pyromind_agent_server.echomind_runtime_slots import (
 from pyromind_agent_server.echomind_script_consolidation import ConsolidationCompilation
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore
 from pyromind_agent_server.echomind_storage import ProjectLease
-from pyromind_agent_server.echomind_tracer_admin import load_tracer_admin_key
+from pyromind_agent_server.echomind_tracer_admin import (
+    load_tracer_admin_key,
+    save_tracer_admin_key,
+)
 from pyromind_agent_server.profiles import (
     ECHOMIND_PRODUCT_PROFILE,
     ConversationProfile,
@@ -564,6 +567,27 @@ async def test_tracer_admin_is_verified_and_scoped_to_the_project(
         )
         is None
     )
+    save_tracer_admin_key(
+        projects_root=projects.root,
+        project_id=project_id,
+        resource_id="candidate-tracer",
+        cipher=app.state.config.cipher,
+        key="candidate-admin-key",
+        candidate=True,
+    )
+    for resource_id, key in (
+        ("tracer-owned", "test-admin-key"),
+        ("candidate-tracer", "candidate-admin-key"),
+    ):
+        assert (
+            load_tracer_admin_key(
+                projects_root=projects.root,
+                project_id=project_id,
+                resource_id=resource_id,
+                cipher=app.state.config.cipher,
+            )
+            == key
+        )
     await runtime.close()
 
 

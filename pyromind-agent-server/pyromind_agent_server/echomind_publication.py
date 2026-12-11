@@ -66,6 +66,7 @@ from pyromind_runtime.domain.storage_paths import (
     normalize_workspace_path,
 )
 from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
+from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 
 
 ExecutionProfile = Literal["echomind.flywheel/v1"]
@@ -938,6 +939,8 @@ class ProjectPublicationService:
             )
 
     def _require_no_active_run(self, project_id: str) -> None:
+        if FileDeploymentStore(self.projects_root).has_in_progress(project_id):
+            raise ProjectLifecycleError("Wait for the model deployment to finish.")
         active_run = self.graph_run_store.active(project_id)
         if active_run is not None:
             raise ActiveGraphRunExistsError(

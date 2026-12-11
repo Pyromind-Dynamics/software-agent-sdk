@@ -24,6 +24,7 @@ from pyromind_runtime.domain.echomind_resource_repairs import (
 )
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 
 
 async def record_resource_setup_failure(
@@ -40,6 +41,10 @@ async def record_resource_setup_failure(
             project_id=project.project.project_id,
             active_release_id=release.release_id,
         )
+        if FileDeploymentStore(store.projects_root).has_in_progress(
+            project.project.project_id
+        ):
+            return slot
         preparation = slot.model_preparation
         if slot.serving_inference_submission_pending or slot.tracer_submission_pending:
             return slot

@@ -246,6 +246,8 @@ def test_templates_are_pinned_per_attempt_and_releases_never_follow_latest(tmp_p
     store.register("c", other, second)
     assert store.select("c", scope) == first
     assert store.freeze_release("c", "p", "release", ("train",)) == {"train": first.id}
+    store.inherit_release("c", "p", "release", "model-switch")
+    assert store.freeze_release("c", "p", "model-switch") == {"train": first.id}
     flywheel = scope.model_copy(
         update={"phase": "flywheel", "release_id": "release", "graph_run_id": "round"}
     )

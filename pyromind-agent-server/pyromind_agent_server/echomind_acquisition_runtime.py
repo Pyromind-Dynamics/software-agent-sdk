@@ -25,6 +25,7 @@ from pyromind_agent_server.echomind_acquisition import (
     AcquisitionSource,
     AcquisitionSplit,
 )
+from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_graph_runs import GraphRunStore
 from pyromind_agent_server.echomind_projects import ProjectInfo, ProjectNode
 from pyromind_agent_server.echomind_publication import PublishedGraph
@@ -32,8 +33,8 @@ from pyromind_agent_server.echomind_runtime_scheduler import (
     ReadyBatch,
     RuntimeGraphScheduler,
 )
-from pyromind_agent_server.echomind_runtime_slots import RuntimeSlot
-from pyromind_agent_server.echomind_storage import canonical_uuid
+from pyromind_agent_server.echomind_runtime_slots import RuntimeSlot, RuntimeSlotStore
+from pyromind_agent_server.echomind_storage import ProjectLease, canonical_uuid
 from pyromind_agent_server.echomind_tracer_batch_admin import (
     is_tracer_batch_admin_response,
 )
@@ -834,21 +835,38 @@ class AcquisitionSimulationRunner:
             if not models:
                 raise AcquisitionPaused("Tracer did not expose a model for acquisition")
             model = models[0]
-        return self.store.save(
-            simulation.model_copy(
-                update={
-                    "status": "feeding",
-                    "tracer_resource_id": tracer.resource_id,
-                    "model": model,
-                    "error": (
-                        simulation.error
-                        if self.continue_after_buffered_labeled_errors
-                        else None
-                    ),
-                    "updated_at": _utc_now(),
-                }
+        project_id = simulation.project_id
+        with ProjectLease(self.store.projects_root, project_id).acquire():
+            if model_deployment_in_progress(self.store.projects_root, project_id):
+                raise AcquisitionPaused(
+                    "Wait for candidate deployment to finish before collecting."
+                )
+            current = RuntimeSlotStore(self.store.projects_root).load_optional(
+                project_id
             )
-        )
+            if current is not None and (
+                current.tracer is None
+                or current.tracer.resource_id != tracer.resource_id
+            ):
+                raise AcquisitionPaused(
+                    "The Project switched Tracers. "
+                    "Start collection against the active Tracer."
+                )
+            return self.store.save(
+                simulation.model_copy(
+                    update={
+                        "status": "feeding",
+                        "tracer_resource_id": tracer.resource_id,
+                        "model": model,
+                        "error": (
+                            simulation.error
+                            if self.continue_after_buffered_labeled_errors
+                            else None
+                        ),
+                        "updated_at": _utc_now(),
+                    }
+                )
+            )
 
     def _run_active(self, simulation: AcquisitionSimulation) -> AcquisitionSimulation:
         tracer = self.slot.tracer

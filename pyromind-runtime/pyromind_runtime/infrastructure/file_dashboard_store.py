@@ -149,3 +149,15 @@ class FileDashboardStore:
     ) -> dict[str, str]:
         with self._state(conversation_id) as state:
             return dict(state.releases.get(fingerprint([project_id, release_id]), {}))
+
+    def inherit_release(
+        self,
+        conversation_id: str,
+        project_id: str,
+        previous_release_id: str,
+        release_id: str,
+    ) -> None:
+        with self._state(conversation_id) as state:
+            previous = fingerprint([project_id, previous_release_id])
+            current = fingerprint([project_id, release_id])
+            state.releases.setdefault(current, dict(state.releases.get(previous, {})))

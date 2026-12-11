@@ -18,6 +18,7 @@ from pyromind_agent_server.echomind_acquisition_runtime import (
     TracerBatchMaterializer,
     platform_run_inputs,
 )
+from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
 from pyromind_agent_server.echomind_projects import ProjectInfo
 from pyromind_agent_server.echomind_publication import PublishedGraph
@@ -102,6 +103,12 @@ class PlatformBatchScheduleRuntime:
         return self.published.release_id
 
     def preflight(self, config: BatchScheduleConfig) -> None:
+        if model_deployment_in_progress(
+            self.runs.projects_root, self.project.project.project_id
+        ):
+            raise BatchScheduleBlocked(
+                "Wait for candidate deployment to finish before claiming a batch."
+            )
         if (
             self.project.project.lifecycle != "frozen"
             or self.published.publication_mode != "production"

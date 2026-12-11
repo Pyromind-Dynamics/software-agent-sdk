@@ -1,5 +1,6 @@
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -13,22 +14,42 @@ from pyromind_agent_server.echomind_consolidation import (
 from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_evaluation_reference,
 )
+from pyromind_agent_server.echomind_cutover import (
+    finish_cutover_release,
+    stage_cutover_release,
+)
+from pyromind_agent_server.echomind_deployment_release import (
+    deployment_training_release,
+)
 from pyromind_agent_server.echomind_native_evaluation import (
     native_consolidation_evaluations,
     native_evaluation_runtime,
 )
-from pyromind_agent_server.echomind_projects import SERVING_MODEL_INPUT, ProjectStore
+from pyromind_agent_server.echomind_projects import (
+    SERVING_MODEL_INPUT,
+    ProjectInfo,
+    ProjectStore,
+)
 from pyromind_agent_server.echomind_publication import (
     ProjectPublicationService,
+    PublicationStore,
     PublicationValidationError,
     PublishedGraph,
     compile_working_graph,
+)
+from pyromind_agent_server.echomind_runtime_slots import (
+    RuntimeHealth,
+    RuntimeSlot,
+    RuntimeSlotStore,
+    ServingInferenceRuntime,
+    TracerBufferConfig,
+    TracerRuntime,
 )
 from pyromind_agent_server.echomind_script_consolidation import (
     ConsolidationCompilation,
     save_script_compilation,
 )
-from pyromind_agent_server.echomind_storage import canonical_sha256
+from pyromind_agent_server.echomind_storage import canonical_sha256, project_directory
 from pyromind_common.platform.workflow_replay import (
     prepare_replay_binding,
     replay_runtime_config,
@@ -37,8 +58,11 @@ from pyromind_runtime.application.consolidation_evidence import (
     select_consolidation_evidence,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.dashboards import DashboardContext, DashboardTemplate
+from pyromind_runtime.domain.echomind_deployments import DeploymentConflictError
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.task_correlation import ProjectTaskReference
+from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
@@ -353,7 +377,7 @@ def test_native_recipe_compiles_adopts_and_passes_production_validation(
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
 def test_serving_model_opt_in_freezes_train_replay_and_eval_slots(
-    native_setup, context, proposal
+    native_setup, context, proposal, tmp_path, monkeypatch
 ):
     graph = {
         "nodes": [
@@ -473,7 +497,43 @@ def test_serving_model_opt_in_freezes_train_replay_and_eval_slots(
         "edges": production.edges,
         "published_by": "42",
     }
-    PublishedGraph.build(**snapshot, nodes=production.nodes)
+    compatible = PublishedGraph.build(**snapshot, nodes=production.nodes)
+    assert deployment_training_release(compatible, published_by="42") is compatible
+
+    fixed = PublishedGraph.build(
+        **{
+            **snapshot,
+            "release_id": legacy.candidate_release_id,
+            "source_graph_digest": legacy.source_graph_digest,
+        },
+        nodes=legacy.nodes,
+    )
+    original = fixed.model_dump_json()
+    revised = deployment_training_release(fixed, published_by="42")
+    assert revised == deployment_training_release(fixed, published_by="42")
+    assert deployment_training_release(revised, published_by="42") is revised
+    assert revised.release_id != fixed.release_id
+    assert revised.source_graph_digest == fixed.source_graph_digest
+    assert revised.source_graph_id == fixed.source_graph_id
+    assert revised.promotion_policy == fixed.promotion_policy
+    assert fixed.model_dump_json() == original
+    for old, new in zip(fixed.nodes, revised.nodes, strict=True):
+        assert old.id == new.id
+        if new.type == "dataset":
+            assert old == new
+            continue
+        assert old.inputs["base_model"].binding.kind == "literal"
+        assert new.inputs["base_model"].binding == train.inputs["base_model"].binding
+        if new.type == "evaluator":
+            assert new.config == old.config
+        else:
+            assert new.config["train_runtime"] == runtime
+    _check_cutover_recovery(tmp_path, native_setup.project, fixed, revised, monkeypatch)
+
+    corrupted = fixed.model_copy(update={"content_sha256": "sha256:" + "0" * 64})
+    with pytest.raises(DeploymentConflictError, match="release content digest"):
+        deployment_training_release(corrupted, published_by="42")
+
     legacy_evaluator = next(node for node in legacy.nodes if node.type == "evaluator")
     with pytest.raises(PublicationValidationError, match="must both bind"):
         PublishedGraph.build(
@@ -505,6 +565,159 @@ def test_serving_model_opt_in_freezes_train_replay_and_eval_slots(
                 for node in production.nodes
             ],
         )
+
+
+def _check_cutover_recovery(
+    root: Path,
+    project: ProjectInfo,
+    fixed: PublishedGraph,
+    revised: PublishedGraph,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    projects = ProjectStore(
+        root / "cutover-projects", conversations_dir=root / "cutover-chats"
+    )
+    publications = PublicationStore(projects.root)
+    slots = RuntimeSlotStore(projects.root)
+    project_id, conversation_id = fixed.project_id, project.project.conversation_id
+    projects.save(
+        ProjectInfo(
+            project=project.project.model_copy(
+                update={
+                    "lifecycle": "frozen",
+                    "active_release_id": fixed.release_id,
+                    "frozen_at": fixed.published_at,
+                }
+            ),
+            graph=project.graph.model_copy(update={"lifecycle": "frozen"}),
+        )
+    )
+    publications.activate(fixed)
+    path = (
+        project_directory(projects.root, project_id)
+        / "published_graphs"
+        / fixed.release_id
+        / "graph.json"
+    )
+    original_file = path.read_bytes(), path.stat().st_mtime_ns
+    dashboards = FileDashboardStore(projects.conversations_dir)
+    train = next(node for node in fixed.nodes if node.type == "train")
+    dashboard = DashboardContext(
+        project_id=project_id,
+        conversation_id=conversation_id,
+        project_node_id=train.id,
+        stage_type="train",
+        config_version="cutover-test",
+        execution_status="succeeded",
+    )
+    html = "<html><body>Train</body></html>"
+    template = dashboards.register(
+        conversation_id,
+        dashboard,
+        DashboardTemplate(
+            id="original-dashboard",
+            project_id=project_id,
+            project_node_id=train.id,
+            html=html,
+            sha256=sha256(html.encode()).hexdigest(),
+            created_at=fixed.published_at.isoformat(),
+        ),
+    )
+    bindings = {train.id: template.id}
+    assert (
+        dashboards.freeze_release(conversation_id, project_id, fixed.release_id)
+        == bindings
+    )
+    dashboards.register(
+        conversation_id,
+        dashboard,
+        template.model_copy(update={"id": "later-research-dashboard"}),
+    )
+
+    stage_cutover_release(projects, revised, fixed.release_id)
+    assert publications.load_active(project_id) == fixed
+    assert (
+        projects.load(project_id, owner_user_id="42").project.active_release_id
+        == fixed.release_id
+    )
+    assert (
+        publications.load(project_id=project_id, release_id=revised.release_id)
+        == revised
+    )
+    assert (
+        dashboards.release_templates(conversation_id, project_id, revised.release_id)
+        == bindings
+    )
+
+    healthy = RuntimeHealth(status="healthy")
+    committed = slots.save(
+        RuntimeSlot(
+            project_id=project_id,
+            status="ready",
+            active_release_id=revised.release_id,
+            deployment_previous_release_id=fixed.release_id,
+            serving_inference=ServingInferenceRuntime(
+                resource_id="inf-candidate",
+                endpoint="https://inference.example.test",
+                model_uri="/workspace/merged-candidate",
+                secret_ref="secret://inference/candidate",
+                health=healthy,
+            ),
+            tracer=TracerRuntime(
+                resource_id="em-candidate",
+                endpoint="https://tracer.example.test",
+                admin_secret_ref="secret://echomind/candidate/admin",
+                proxy_secret_ref="secret://echomind/candidate/proxy",
+                target_inference_resource_id="inf-candidate",
+                health=healthy,
+                buffer_config=TracerBufferConfig(
+                    batch_size=5,
+                    trajectory_buffer_size=15,
+                    time_per_round_seconds=60,
+                    training_save_path="/workspace/tracer",
+                ),
+            ),
+        )
+    )
+
+    def write_interrupted(_: ProjectInfo) -> None:
+        assert publications.load_active(project_id) == revised
+        raise OSError("Interrupted while saving the Project release pointer")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(projects, "save", write_interrupted)
+        with pytest.raises(OSError, match="saving the Project release pointer"):
+            finish_cutover_release(projects, slots, committed, owner_user_id="42")
+    assert slots.load(project_id) == committed
+    assert (
+        projects.load(project_id, owner_user_id="42").project.active_release_id
+        == fixed.release_id
+    )
+
+    finish_cutover_release(projects, slots, slots.load(project_id), owner_user_id="42")
+    current = projects.load(project_id, owner_user_id="42")
+    settled = slots.load(project_id)
+    assert publications.load_active(project_id) == revised
+    assert current.project.active_release_id == revised.release_id
+    assert settled == committed.model_copy(
+        update={"deployment_previous_release_id": None}
+    )
+
+    finish_cutover_release(projects, slots, settled, owner_user_id="42")
+    assert projects.load(project_id, owner_user_id="42") == current
+    assert slots.load(project_id) == settled
+    assert (
+        publications.load(project_id=project_id, release_id=fixed.release_id) == fixed
+    )
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == original_file
+    assert (
+        dashboards.release_templates(conversation_id, project_id, fixed.release_id)
+        == bindings
+    )
+    assert (
+        dashboards.release_templates(conversation_id, project_id, revised.release_id)
+        == bindings
+    )
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
