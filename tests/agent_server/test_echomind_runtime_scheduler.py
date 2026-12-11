@@ -20,6 +20,7 @@ from pyromind_agent_server.echomind_lineage_submission import (
     record_prepared_workflow,
 )
 from pyromind_agent_server.echomind_projects import (
+    SERVING_MODEL_INPUT,
     ProjectEdge,
     ProjectGraph,
     ProjectInfo,
@@ -41,6 +42,7 @@ from pyromind_agent_server.echomind_run_lineage import (
     list_lineage_runs,
 )
 from pyromind_agent_server.echomind_runtime_contracts import (
+    ContractProbeRuntimeExecutor,
     ExternalTaskIntent,
     RuntimeCredentialUnavailableError,
     RuntimeSubmissionNotAttemptedError,
@@ -1301,9 +1303,20 @@ def _published_project(
     train_runtime: bool = False,
     evaluator_runtime: bool = False,
     development: bool = False,
+    follow_serving_model: bool = False,
 ) -> tuple[ProjectInfo, PublishedGraph]:
+    if follow_serving_model:
+        dataset_runtime = train_runtime = evaluator_runtime = True
     project_id = str(uuid4())
     digest = canonical_sha256({"executor": "contract_probe", "version": 1})
+    base_model = ProjectNodeInput(
+        artifact_type="model.checkpoint",
+        schema_ref="echomind://schemas/model/v1",
+        binding=ProjectNodeInputBinding(
+            kind="runtime_slot" if follow_serving_model else "run_input",
+            name=SERVING_MODEL_INPUT if follow_serving_model else "base_model",
+        ),
+    )
     nodes = [
         ProjectNode(
             id="dataset",
@@ -1378,14 +1391,7 @@ def _published_project(
                         port="val_messages",
                     ),
                 ),
-                "base_model": ProjectNodeInput(
-                    artifact_type="model.checkpoint",
-                    schema_ref="echomind://schemas/model/v1",
-                    binding=ProjectNodeInputBinding(
-                        kind="run_input",
-                        name="base_model",
-                    ),
-                ),
+                "base_model": base_model,
             },
             outputs={
                 "trained_model": ProjectNodeOutput(
@@ -1436,6 +1442,7 @@ def _published_project(
                 }
             ),
             inputs={
+                **({"base_model": base_model} if follow_serving_model else {}),
                 "candidate_model": ProjectNodeInput(
                     artifact_type="model.checkpoint",
                     schema_ref="echomind://schemas/model/v1",
@@ -1494,6 +1501,18 @@ def _published_project(
             ),
         ),
     ]
+    if follow_serving_model:
+        nodes[1] = nodes[1].model_copy(update={"config": _checkpoint_train_config()})
+        nodes[2] = nodes[2].model_copy(
+            update={
+                "config": {
+                    "evaluator_runtime": {
+                        "provider": "pyromind.platform.evaluation",
+                        "checkpoint_mode": "all_saved",
+                    }
+                }
+            }
+        )
     edges = [
         ProjectEdge(source="dataset", target="train"),
         ProjectEdge(source="train", target="evaluator"),
@@ -1506,6 +1525,7 @@ def _published_project(
         source_graph_digest=canonical_sha256({"nodes": [node.id for node in nodes]}),
         runtime_requirements=RuntimeRequirements(),
         promotion_policy=PromotionPolicy(metric="accuracy"),
+        publication_mode="production" if follow_serving_model else "debug",
         nodes=nodes,
         edges=edges,
         published_by="42",
@@ -1543,6 +1563,52 @@ def _published_project(
     return project, published
 
 
+def _checkpoint_train_config():
+    return {
+        "train_runtime": {
+            "checkpoint_evaluation": True,
+            "output_uri": "/workspace/runs/{stage_run_id}",
+            "output_node_id": "train",
+            "workflow": {
+                "nodes": [
+                    {
+                        "id": "model",
+                        "data": {
+                            "nodeType": "ModelConfigBuilderNode",
+                            "config": {"model_path": "/workspace/default"},
+                        },
+                    },
+                    {
+                        "id": "config",
+                        "data": {"nodeType": "TrainingConfigBuilderNode", "config": {}},
+                    },
+                    {
+                        "id": "train",
+                        "data": {
+                            "nodeType": "ModelTrainSFTNode",
+                            "config": {"output_path": "/workspace/output"},
+                        },
+                    },
+                ],
+                "edges": [
+                    {
+                        "source": "model",
+                        "sourceHandle": "model_config",
+                        "target": "train",
+                        "targetHandle": "model_config",
+                    },
+                    {
+                        "source": "config",
+                        "target": "train",
+                        "targetHandle": "training_config",
+                    },
+                ],
+            },
+            "workflow_bindings": {"nodes[0].data.config.model_path": "base_model"},
+        }
+    }
+
+
 def _save_ready_runtime_slot(
     projects_root,
     project_id: str,
@@ -1572,7 +1638,7 @@ def _save_ready_runtime_slot(
                 resource_id="inference-a",
                 endpoint="https://serving.example.test",
                 secret_ref="secret://echomind/inference/a",
-                model_uri="storage://models/baseline",
+                model_uri="/workspace/models/baseline",
                 health=health,
             ),
         )
@@ -1642,6 +1708,169 @@ def test_graph_start_waits_for_manual_deployment_under_project_lease(tmp_path):
             inputs=_run_inputs("batch"),
         )
     assert scheduler.graph_run_store.list(project_id) == []
+
+
+def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
+    root = tmp_path / "projects"
+    project, published = _published_project(
+        root, with_runtime_slot=True, follow_serving_model=True
+    )
+    project_id = project.project.project_id
+    probe = ContractProbeRuntimeExecutor()
+    scheduler = RuntimeGraphScheduler(
+        projects_root=root,
+        executors={
+            "dataset_runtime": probe,
+            "train_runtime": probe,
+            "evaluator_runtime": probe,
+        },
+    )
+    slots = RuntimeSlotStore(root)
+    slot = slots.load(project_id)
+    first = scheduler.start(
+        project=project,
+        published=published,
+        request_id="before-switch",
+        inputs=_run_inputs("batch-1"),
+    )
+    assert first.training_base is not None
+    assert first.training_base.deployment_id is None
+    assert first.training_base.model_uri == "/workspace/models/baseline"
+    previous = DeploymentTarget(
+        resource_id=first.training_base.inference_resource_id,
+        model_uri=first.training_base.model_uri,
+    )
+    candidate = DeploymentTarget(
+        resource_id="inference-b", model_uri="/workspace/models/checkpoint-25-merged"
+    )
+    deployment = DeploymentRecord(
+        deployment_id="deploy-1",
+        project_id=project_id,
+        request=DeploymentRequest(request_id="deploy", candidate_id="checkpoint-25"),
+        candidate_id="checkpoint-25",
+        model_uri=candidate.model_uri,
+        previous=previous,
+        target=candidate,
+        status="succeeded",
+    )
+    deployment_store = FileDeploymentStore(root)
+    deployment_store.save(deployment)
+    assert slot.serving_inference is not None
+    assert slot.tracer is not None
+    slots.save(
+        slot.model_copy(
+            update={
+                "serving_inference": slot.serving_inference.model_copy(
+                    update={
+                        "resource_id": candidate.resource_id,
+                        "model_uri": candidate.model_uri,
+                    }
+                ),
+                "tracer": slot.tracer.model_copy(
+                    update={"target_inference_resource_id": candidate.resource_id}
+                ),
+            }
+        )
+    )
+    source = _ReadyBatchSource(
+        [
+            ReadyBatch(
+                tracer_resource_id="tracer-1",
+                batch_id="batch-2",
+                inputs={**_run_inputs("batch-2"), SERVING_MODEL_INPUT: "stale-model"},
+            )
+        ]
+    )
+    (second,) = scheduler.dispatch_ready_batches(
+        project=project,
+        published=published,
+        source=source,
+        tracer_resource_id="tracer-1",
+    )
+    assert second.training_base is not None
+    assert second.training_base.model_uri == candidate.model_uri
+    assert second.training_base.candidate_id == "checkpoint-25"
+    assert second.training_base.deployment_id == deployment.deployment_id
+    for node in ("train", "evaluator"):
+        stage = _stage_for_node(scheduler, project, second.run_id, node)
+        assert candidate.model_uri in stage.input_refs
+
+    slots.save(slot)
+    deployment_store.save(
+        DeploymentRecord(
+            deployment_id="rollback-1",
+            project_id=project_id,
+            request=DeploymentRequest(
+                request_id="rollback", rollback_deployment_id=deployment.deployment_id
+            ),
+            model_uri=previous.model_uri,
+            previous=candidate,
+            target=previous,
+            status="succeeded",
+        )
+    )
+    assert (
+        scheduler.start(
+            project=project,
+            published=published,
+            request_id=second.request_id,
+            inputs=_run_inputs("batch-2"),
+        )
+        == second
+    )
+    third = scheduler.start(
+        project=project,
+        published=published,
+        request_id="after-rollback",
+        inputs=_run_inputs("batch-3"),
+    )
+    assert third.training_base is not None
+    assert third.training_base.model_uri == previous.model_uri
+    assert third.training_base.deployment_id == "rollback-1"
+
+
+def test_retry_preserves_training_base_from_round_start(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    project, published = _published_project(
+        root, with_runtime_slot=True, follow_serving_model=True
+    )
+    backend = _SchedulerTrainBackend()
+    monkeypatch.setattr(
+        backend,
+        "query_task",
+        lambda **_: TrainTaskState(status="failed", message="Train failed."),
+    )
+    probe = ContractProbeRuntimeExecutor()
+    scheduler = RuntimeGraphScheduler(
+        projects_root=root,
+        executors={
+            "dataset_runtime": probe,
+            "evaluator_runtime": probe,
+            "train_runtime": TrainRuntimeExecutor(
+                projects_root=str(root), backend=backend
+            ),
+        },
+    )
+    inputs = _run_inputs("batch-1")
+    run = scheduler.start(
+        project=project, published=published, request_id="retry", inputs=inputs
+    )
+    assert scheduler.recover(project=project, run_id=run.run_id).status == "paused"
+
+    with pytest.raises(
+        RuntimeSchedulerError, match="cannot change the round's training base"
+    ):
+        scheduler.retry(
+            project=project,
+            published=published,
+            run_id=run.run_id,
+            inputs={**inputs, SERVING_MODEL_INPUT: "/workspace/models/other"},
+        )
+    retried = scheduler.retry(
+        project=project, published=published, run_id=run.run_id, inputs=inputs
+    )
+    assert retried.training_base == run.training_base
+    assert retried.inputs == run.inputs
 
 
 def test_new_lineage_pins_consumed_stage_and_legacy_read_never_backfills(tmp_path):

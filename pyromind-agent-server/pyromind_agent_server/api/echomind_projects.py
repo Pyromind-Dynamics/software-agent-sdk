@@ -268,6 +268,7 @@ class ReviseConsolidation(RequestConsolidation):
 
 
 class CompileConsolidation(RequestConsolidation):
+    follow_serving_model: bool = Field(default=False, strict=True)
     recipe_path: str | None = Field(
         default=None,
         max_length=240,
@@ -370,6 +371,30 @@ class CreateEchoMindCollectionSimulationRequest(BaseModel):
     def validate_splits(self) -> CreateEchoMindCollectionSimulationRequest:
         if len(set(self.splits)) != len(self.splits):
             raise ValueError("collection simulation splits must be unique")
+        return self
+
+
+class ResumeEchoMindCollectionSimulationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    recover_labeled_error_sample_id: str | None = Field(
+        default=None, min_length=1, max_length=512
+    )
+    continue_after_buffered_labeled_errors: bool = Field(default=False, strict=True)
+    retry_unadmitted_labeled_error: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="after")
+    def validate_buffered_recovery(self) -> ResumeEchoMindCollectionSimulationRequest:
+        if (
+            self.retry_unadmitted_labeled_error
+            and not self.continue_after_buffered_labeled_errors
+        ):
+            raise ValueError("Retrying an unadmitted sample requires buffered recovery")
+        if (
+            self.continue_after_buffered_labeled_errors
+            and self.recover_labeled_error_sample_id is None
+        ):
+            raise ValueError("Buffered recovery requires a failed sample ID")
         return self
 
 
@@ -799,6 +824,7 @@ async def compile_echomind_script_plan(
             conversations_root,
             context,
             versions=runtime.versions,
+            follow_serving_model=body.follow_serving_model,
             recipe=recipe,
             read_replay_file=read,
             check_replay=check,
@@ -825,6 +851,7 @@ async def compile_echomind_script_plan(
 
 
 class GenerateConsolidation(RequestConsolidation):
+    follow_serving_model: bool = Field(default=False, strict=True)
     retry_command_id: str | None = Field(default=None, max_length=180)
 
 
@@ -939,6 +966,14 @@ async def generate_echomind_consolidation(
         conversation, context.evidence_sha256, ctx
     )
     prior = await asyncio.to_thread(load_script_compilation, store, context)
+    follow_serving_model = body.follow_serving_model
+    if (
+        "follow_serving_model" not in body.model_fields_set
+        and prior is not None
+        and prior.proposal is None
+        and prior.follow_serving_model is not None
+    ):
+        follow_serving_model = prior.follow_serving_model
     awaiting = (
         snapshot.pending_inputs
         or conversation_has_work(snapshot)
@@ -971,6 +1006,7 @@ async def generate_echomind_consolidation(
                 root,
                 ctx,
                 versions=runtime.versions,
+                follow_serving_model=follow_serving_model,
                 recipe=recipe,
                 read_replay_file=read,
                 check_replay=check,
@@ -2274,6 +2310,7 @@ async def resume_echomind_collection_simulation(
     project_id: str,
     simulation_id: str,
     request: Request,
+    payload: ResumeEchoMindCollectionSimulationRequest | None = None,
 ) -> AcquisitionSimulation:
     context, project, store = _load_project(
         request,
@@ -2291,6 +2328,39 @@ async def resume_echomind_collection_simulation(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Collection simulation not found: {simulation_id}",
         ) from exc
+    recovery_sample_id = payload.recover_labeled_error_sample_id if payload else None
+    continue_after_buffered_labeled_errors = (
+        payload is not None and payload.continue_after_buffered_labeled_errors
+    )
+    if recovery_sample_id is not None:
+        if (
+            not continue_after_buffered_labeled_errors
+            and recovery_sample_id in simulation.recovered_labeled_error_sample_ids
+        ):
+            return simulation
+        batch = simulation.collecting_batch
+        if (
+            simulation.status != "paused"
+            or simulation.source.input_format != "labeled_jsonl"
+            or not simulation.model
+            or not simulation.release_id
+            or not simulation.tracer_resource_id
+            or batch is None
+            or recovery_sample_id not in batch.sample_ids
+            or recovery_sample_id not in simulation.failed_sample_ids
+            or (
+                continue_after_buffered_labeled_errors
+                and (
+                    batch.claimed
+                    or simulation.failed_sample_ids != [recovery_sample_id]
+                )
+            )
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Recovery requires a failed sample in the active batch "
+                "of a paused, model-bound labeled collection simulation.",
+            )
     if simulation.status in {"succeeded", "failed", "canceled"}:
         return simulation
     await _launch_collection_simulation(
@@ -2299,6 +2369,11 @@ async def resume_echomind_collection_simulation(
         projects_root=store.root,
         simulation=simulation,
         request=request,
+        recover_labeled_error_sample_id=recovery_sample_id,
+        continue_after_buffered_labeled_errors=continue_after_buffered_labeled_errors,
+        retry_unadmitted_labeled_error=(
+            payload is not None and payload.retry_unadmitted_labeled_error
+        ),
     )
     return simulation
 
@@ -3110,6 +3185,9 @@ async def _launch_collection_simulation(
     projects_root: Path,
     simulation: AcquisitionSimulation,
     request: Request,
+    recover_labeled_error_sample_id: str | None = None,
+    continue_after_buffered_labeled_errors: bool = False,
+    retry_unadmitted_labeled_error: bool = False,
 ) -> None:
     if simulation.status in {"succeeded", "failed", "canceled"}:
         return
@@ -3237,9 +3315,15 @@ async def _launch_collection_simulation(
                 "offset": source.offset,
             }
         )
-        simulation = AcquisitionSimulationStore(projects_root).save(
-            simulation.model_copy(update={"source": prepared_source})
-        )
+        if prepared_source != source:
+            if recover_labeled_error_sample_id is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="Recovery requires the existing collection source snapshot.",
+                )
+            simulation = AcquisitionSimulationStore(projects_root).save(
+                simulation.model_copy(update={"source": prepared_source})
+            )
     runner = AcquisitionSimulationRunner(
         projects_root=str(projects_root),
         project=project,
@@ -3268,6 +3352,9 @@ async def _launch_collection_simulation(
             "PYROMIND_ECHOMIND_ACQUISITION_DISPATCH_TIMEOUT_SECONDS",
             3600,
         ),
+        recover_labeled_error_sample_id=recover_labeled_error_sample_id,
+        continue_after_buffered_labeled_errors=continue_after_buffered_labeled_errors,
+        retry_unadmitted_labeled_error=retry_unadmitted_labeled_error,
     )
     manager = getattr(request.app.state, "echomind_acquisition_tasks", None)
     if not isinstance(manager, EchoMindAcquisitionTaskManager):

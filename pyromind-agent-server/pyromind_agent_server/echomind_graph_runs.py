@@ -153,6 +153,15 @@ class TaskRun(BaseModel):
         return self
 
 
+class GraphRunTrainingBase(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    model_uri: str = Field(min_length=1, max_length=2000)
+    inference_resource_id: str = Field(min_length=1, max_length=128)
+    deployment_id: str | None = None
+    candidate_id: str | None = None
+
+
 class GraphRun(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -172,6 +181,9 @@ class GraphRun(BaseModel):
     status: GraphRunStatus = "pending"
     outcome: GraphRunOutcome | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
+    training_base: GraphRunTrainingBase | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     current_stage_ids: list[str] = Field(default_factory=list)
     promotion_result: dict[str, Any] = Field(default_factory=dict)
     failure: RuntimeFailure | None = None
@@ -270,23 +282,21 @@ class GraphRunStore:
         execution_mode: GraphRunExecutionMode = "published",
         source_tracer_resource_id: str | None = None,
         source_batch_id: str | None = None,
+        training_base: GraphRunTrainingBase | None = None,
         lineage_recording: bool | None = None,
         lineage_cluster: str | None = None,
         repair_of_run_id: str | None = None,
         run_id: str | None = None,
     ) -> GraphRun:
-        existing_request = self.find_by_request_id(project_id, request_id)
-        if existing_request is not None:
-            return existing_request
-
-        if trigger == "tracer_batch" and source_tracer_resource_id and source_batch_id:
-            existing_batch = self.find_by_batch_key(
-                project_id=project_id,
-                tracer_resource_id=source_tracer_resource_id,
-                batch_id=source_batch_id,
-            )
-            if existing_batch is not None:
-                return existing_batch
+        existing = self.find_start(
+            project_id=project_id,
+            request_id=request_id,
+            trigger=trigger,
+            source_tracer_resource_id=source_tracer_resource_id,
+            source_batch_id=source_batch_id,
+        )
+        if existing is not None:
+            return existing
 
         active = self.active(project_id)
         if active is not None:
@@ -310,9 +320,30 @@ class GraphRunStore:
             source_tracer_resource_id=source_tracer_resource_id,
             source_batch_id=source_batch_id,
             inputs=inputs,
+            training_base=training_base,
             repair_of_run_id=repair_of_run_id,
         )
         return self.save(run)
+
+    def find_start(
+        self,
+        *,
+        project_id: str,
+        request_id: str,
+        trigger: GraphRunTrigger,
+        source_tracer_resource_id: str | None,
+        source_batch_id: str | None,
+    ) -> GraphRun | None:
+        existing = self.find_by_request_id(project_id, request_id)
+        if existing is not None:
+            return existing
+        if trigger == "tracer_batch" and source_tracer_resource_id and source_batch_id:
+            return self.find_by_batch_key(
+                project_id=project_id,
+                tracer_resource_id=source_tracer_resource_id,
+                batch_id=source_batch_id,
+            )
+        return None
 
     def save(self, run: GraphRun) -> GraphRun:
         write_model(self._run_path(run.project_id, run.run_id), run)

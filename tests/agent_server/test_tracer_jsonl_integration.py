@@ -50,7 +50,7 @@ from tests.pyromind_runtime.test_project_storage import storage_setup as storage
 
 
 @pytest.fixture
-def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch):
+def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
     mount, sandbox, binding, _ = storage_setup
     root, conversation = tmp_path / "projects", uuid4().hex
     project, original, slot = _published_platform_inputs(
@@ -82,7 +82,17 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch):
             "replay_artifacts": {"report": {"uri": "/workspace/reports/summary.json"}}
         },
     )
-    nodes = [*original.nodes, evaluation]
+    dataset, *remaining = original.nodes
+    if source_default is not None:
+        dataset = dataset.model_copy(
+            update={
+                "config": {
+                    **dataset.config,
+                    "runtime_input_defaults": {"data": source_default},
+                }
+            }
+        )
+    nodes = [dataset, *remaining, evaluation]
     edges = [*original.edges, ProjectEdge(source="train", target="evaluate")]
     published = PublishedGraph.build(
         project_id=binding.project_id,
@@ -315,14 +325,23 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch):
     http.close()
 
 
-@pytest.mark.parametrize("selection_size", [5, 10])
+@pytest.mark.parametrize(
+    ("selection_size", "source_default", "source_suffix"),
+    [
+        (5, None, ""),
+        (10, None, ""),
+        (5, "/workspace/data/verified-input.jsonl", "/train.jsonl"),
+        (5, "/workspace/data/verified-input.jsonl/", ""),
+    ],
+)
 async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
-    tracer_jsonl_protocol, selection_size
+    tracer_jsonl_protocol, selection_size, source_suffix
 ):
     case = tracer_jsonl_protocol
     pid = case.project.project.project_id
     endpoint = f"/api/echomind/projects/{pid}/tracer-collections"
     simulations = AcquisitionSimulationStore(case.root)
+    graph_runs = GraphRunStore(case.root)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=case.app), base_url="http://product.test"
     ) as client:
@@ -357,8 +376,16 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
                 simulation.completed_samples == selection_size
                 and simulation.completed_rounds == selection_size // 5
             )
-            for batch in simulation.batches.values():
+            for batch_id, batch in simulation.batches.items():
                 assert batch.claimed and batch.input_directory
+                assert simulation.tracer_resource_id
+                run = graph_runs.find_by_batch_key(
+                    project_id=pid,
+                    tracer_resource_id=simulation.tracer_resource_id,
+                    batch_id=batch_id,
+                )
+                assert run is not None
+                assert run.inputs["data"] == batch.input_directory + source_suffix
                 rows = [
                     json.loads(line)
                     for line in case.storage.read(
@@ -380,7 +407,7 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
                         "attributes"
                     ].to_pylist()
                 ) == {"{}"}
-            runs = GraphRunStore(case.root).list(pid)
+            runs = graph_runs.list(pid)
             assert len(runs) == len(case.completed) // 5 and all(
                 run.status == "succeeded" for run in runs
             )

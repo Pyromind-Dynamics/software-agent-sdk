@@ -17,13 +17,22 @@ from pyromind_agent_server.echomind_native_evaluation import (
     native_consolidation_evaluations,
     native_evaluation_runtime,
 )
-from pyromind_agent_server.echomind_projects import ProjectStore
-from pyromind_agent_server.echomind_publication import ProjectPublicationService
+from pyromind_agent_server.echomind_projects import SERVING_MODEL_INPUT, ProjectStore
+from pyromind_agent_server.echomind_publication import (
+    ProjectPublicationService,
+    PublicationValidationError,
+    PublishedGraph,
+    compile_working_graph,
+)
 from pyromind_agent_server.echomind_script_consolidation import (
     ConsolidationCompilation,
     save_script_compilation,
 )
 from pyromind_agent_server.echomind_storage import canonical_sha256
+from pyromind_common.platform.workflow_replay import (
+    prepare_replay_binding,
+    replay_runtime_config,
+)
 from pyromind_runtime.application.consolidation_evidence import (
     select_consolidation_evidence,
 )
@@ -340,6 +349,162 @@ def test_native_recipe_compiles_adopts_and_passes_production_validation(
     assert runtime["checkpoint_mode"] == "all_saved"
     train = next(node for node in published.nodes if node.type == "train")
     assert train.config["train_runtime"]["checkpoint_evaluation"] is True
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+def test_serving_model_opt_in_freezes_train_replay_and_eval_slots(
+    native_setup, context, proposal
+):
+    graph = {
+        "nodes": [
+            {"id": name, "data": {"nodeType": kind, "config": configuration}}
+            for name, kind, configuration in (
+                ("base", "ModelConfigBuilderNode", {"model_path": context.base_model}),
+                (
+                    "data",
+                    "DatasetConfigBuilderNode",
+                    {
+                        "train_data_path": "/workspace/train",
+                        "val_data_path": "/workspace/validation",
+                    },
+                ),
+                ("settings", "TrainingConfigBuilderNode", {}),
+                ("wandb", "PyroMindWandbConfigBuilderNode", {}),
+                ("lora", "LoraConfigBuilderNode", {}),
+                ("trainer", "ModelTrainSFTNode", {"output_path": "/workspace/output"}),
+            )
+        ],
+        "edges": [
+            {
+                "source": source,
+                "sourceHandle": port,
+                "target": "trainer",
+                "targetHandle": port,
+            }
+            for source, port in (
+                ("base", "model_config"),
+                ("data", "dataset_config"),
+                ("settings", "training_config"),
+                ("wandb", "wandb_config"),
+                ("lora", "lora_config"),
+            )
+        ],
+    }
+    replay = prepare_replay_binding(
+        graph,
+        workflow_bindings={
+            "nodes[1].data.config.train_data_path": "train_dataset",
+            "nodes[1].data.config.val_data_path": "validation_dataset",
+        },
+        original_inputs={
+            "train_dataset": "/workspace/train",
+            "validation_dataset": "/workspace/validation",
+            "output_uri": "/workspace/output",
+        },
+        output_uri="/workspace/runs/{graph_run_id}/model",
+        output_node_id="trainer",
+    )
+    context = context.model_copy(
+        update={
+            "evidence": context.evidence.model_copy(
+                update={
+                    "train": context.evidence.train.model_copy(
+                        update={"definition_sha256": f"sha256:{replay.workflow_sha256}"}
+                    ),
+                }
+            )
+        }
+    )
+    native = context.evidence.eval.native_evaluation
+    assert native is not None
+    legacy_proposal = proposal.model_copy(
+        update={
+            "train_runtime": replay_runtime_config(graph, replay),
+            "evaluator_runtime": native_evaluation_runtime(native),
+        }
+    )
+    assert "follow_serving_model" not in legacy_proposal.model_dump(mode="json")
+
+    def compile_project(reviewed):
+        project = native_setup.project
+        adopted = compile_consolidation(project, context, reviewed)
+        return project.model_copy(
+            update={"graph": project.graph.model_copy(update={"nodes": adopted.nodes})}
+        )
+
+    legacy = compile_working_graph(
+        compile_project(legacy_proposal), publication_mode="production"
+    )
+    opted_in = compile_project(
+        legacy_proposal.model_copy(update={"follow_serving_model": True})
+    )
+    debug = compile_working_graph(opted_in)
+    production = compile_working_graph(opted_in, publication_mode="production")
+    assert production.content_sha256 != legacy.content_sha256
+    for draft in (legacy, debug):
+        for node in draft.nodes:
+            if node.type in {"train", "evaluator"}:
+                assert node.inputs["base_model"].binding.kind == "literal"
+                assert node.inputs["base_model"].binding.value == context.base_model
+    for node in production.nodes:
+        if node.type in {"train", "evaluator"}:
+            assert node.inputs["base_model"].binding.kind == "runtime_slot"
+            assert node.inputs["base_model"].binding.name == SERVING_MODEL_INPUT
+
+    train = next(node for node in production.nodes if node.type == "train")
+    runtime = train.config["train_runtime"]
+    assert runtime["workflow"] == graph
+    assert runtime["replay_binding"]["workflow_sha256"] == replay.workflow_sha256
+    assert (
+        runtime["workflow_bindings"]["nodes[0].data.config.model_path"] == "base_model"
+    )
+    assert (
+        runtime["replay_binding"]["original_inputs"]["base_model"] == context.base_model
+    )
+
+    snapshot = {
+        "release_id": production.candidate_release_id,
+        "project_id": production.project_id,
+        "source_graph_id": production.source_graph_id,
+        "source_graph_digest": production.source_graph_digest,
+        "runtime_requirements": production.runtime_requirements,
+        "promotion_policy": production.promotion_policy,
+        "publication_mode": "production",
+        "edges": production.edges,
+        "published_by": "42",
+    }
+    PublishedGraph.build(**snapshot, nodes=production.nodes)
+    legacy_evaluator = next(node for node in legacy.nodes if node.type == "evaluator")
+    with pytest.raises(PublicationValidationError, match="must both bind"):
+        PublishedGraph.build(
+            **snapshot,
+            nodes=[
+                legacy_evaluator if node.type == "evaluator" else node
+                for node in production.nodes
+            ],
+        )
+
+    wrong_train = train.model_copy(
+        update={
+            "config": {
+                **train.config,
+                "train_runtime": {
+                    **runtime,
+                    "workflow_bindings": replay.workflow_bindings,
+                },
+            }
+        }
+    )
+    with pytest.raises(
+        PublicationValidationError, match="does not use its base_model input"
+    ):
+        PublishedGraph.build(
+            **snapshot,
+            nodes=[
+                wrong_train if node.type == "train" else node
+                for node in production.nodes
+            ],
+        )
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)

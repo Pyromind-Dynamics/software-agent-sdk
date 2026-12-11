@@ -75,7 +75,11 @@ class AcquisitionSimulation(BaseModel):
     source: AcquisitionSource
     requested_samples: int = Field(gt=0)
     model: str | None = Field(default=None, max_length=256)
-    completed_samples: int = Field(default=0, ge=0)
+    completed_samples: int = Field(
+        default=0,
+        ge=0,
+        description="Collected samples, including recovered source-labeled errors.",
+    )
     failed_samples: int = Field(default=0, ge=0)
     requested_rounds: int = Field(gt=0)
     completed_rounds: int = Field(default=0, ge=0)
@@ -93,6 +97,14 @@ class AcquisitionSimulation(BaseModel):
     graph_run_ids: list[str] = Field(default_factory=list)
     attempted_sample_ids: list[str] = Field(default_factory=list)
     completed_sample_ids: list[str] = Field(default_factory=list)
+    recovered_labeled_error_sample_ids: list[str] = Field(
+        default_factory=list, exclude_if=lambda value: not value
+    )
+    buffered_labeled_error_sample_ids: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Attempted samples awaiting persisted Tracer completion evidence.",
+    )
     failed_sample_ids: list[str] = Field(default_factory=list)
     error: str | None = Field(default=None, max_length=4000)
     created_at: datetime = Field(default_factory=_utc_now)
@@ -112,6 +124,8 @@ class AcquisitionSimulation(BaseModel):
         for field_name in (
             "attempted_sample_ids",
             "completed_sample_ids",
+            "recovered_labeled_error_sample_ids",
+            "buffered_labeled_error_sample_ids",
             "failed_sample_ids",
         ):
             values = getattr(self, field_name)
@@ -122,10 +136,33 @@ class AcquisitionSimulation(BaseModel):
         failed = set(self.failed_sample_ids)
         if not completed <= attempted:
             raise ValueError("completed samples must have been attempted")
+        if not set(self.recovered_labeled_error_sample_ids) <= completed:
+            raise ValueError("recovered labeled errors must be completed samples")
+        if (
+            self.recovered_labeled_error_sample_ids
+            and self.source.input_format != "labeled_jsonl"
+        ):
+            raise ValueError("recovered labeled errors require a labeled JSONL source")
         if not failed <= attempted:
             raise ValueError("failed samples must have been attempted")
         if completed & failed:
             raise ValueError("a sample cannot be both completed and failed")
+        buffered = set(self.buffered_labeled_error_sample_ids)
+        if buffered:
+            if self.source.input_format != "labeled_jsonl":
+                raise ValueError(
+                    "buffered labeled errors require a labeled JSONL source"
+                )
+            if (
+                self.collecting_batch is None
+                or not buffered <= attempted
+                or not buffered.issubset(self.collecting_batch.sample_ids)
+            ):
+                raise ValueError(
+                    "buffered labeled errors must be attempted in the collecting batch"
+                )
+            if buffered & (completed | failed):
+                raise ValueError("buffered samples cannot be completed or failed")
         if self.completed_samples != len(completed):
             raise ValueError("completed_samples must match completed_sample_ids")
         if self.failed_samples != len(failed):

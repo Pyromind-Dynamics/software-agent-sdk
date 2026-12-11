@@ -141,6 +141,22 @@ def _observation_reports(
     return reports
 
 
+def _training_base_evidence(run: GraphRun) -> dict[str, Any] | None:
+    base = run.training_base
+    if base is None or safe_storage_uri(base.model_uri) is None:
+        return None
+    evidence = base.model_dump(
+        mode="json",
+        include={"model_uri", "inference_resource_id", "deployment_id", "candidate_id"},
+        exclude_none=True,
+    )
+    try:
+        validate_archive_document(evidence)
+    except ValueError:
+        return None
+    return evidence
+
+
 def _summary(run: GraphRun, status: str) -> dict[str, Any]:
     result = run.model_dump(
         mode="json",
@@ -159,6 +175,8 @@ def _summary(run: GraphRun, status: str) -> dict[str, Any]:
             "source_batch_id",
         },
     )
+    if training_base := _training_base_evidence(run):
+        result["training_base"] = training_base
     result["archive_status"] = status
     return result
 
@@ -662,6 +680,7 @@ def archive_graph_run(projects_root: Path, run: GraphRun) -> None:
     try:
         box = ArchiveOutbox(projects_root, run.project_id)
         prefix = f"runs/{run.run_id}"
+        summary = _summary(run, "recorded")
         manifest = {
             "schema_version": 1,
             "project_id": run.project_id,
@@ -670,6 +689,8 @@ def archive_graph_run(projects_root: Path, run: GraphRun) -> None:
             "release_digest": run.release_digest,
             "revisions": "revisions",
         }
+        if "training_base" in summary:
+            manifest["training_base"] = summary["training_base"]
         if run.lineage_cluster:
             bound = ProjectStore(projects_root).load(run.project_id, owner_user_id=None)
             if bound.project.cluster != run.lineage_cluster:
@@ -729,7 +750,7 @@ def archive_graph_run(projects_root: Path, run: GraphRun) -> None:
             if box.entry(batch_manifest)
             else None,
             **manifest,
-            "run": _summary(run, "recorded"),
+            "run": summary,
             "nodes": nodes,
             "inputs": inputs,
             "report_candidate_id": report.candidate_id if report else None,

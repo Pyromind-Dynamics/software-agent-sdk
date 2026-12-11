@@ -51,6 +51,9 @@ from pyromind_runtime.ports.storage import (
 
 
 logger = logging.getLogger(__name__)
+_BUFFERED_COMPLETION_ERROR = (
+    "AcquisitionRuntimeError: Tracer POST /v1/chat/completions failed: HTTP 500"
+)
 
 
 class AcquisitionRuntimeError(RuntimeError):
@@ -305,6 +308,10 @@ class HttpTracerAcquisitionTransport:
             payload = response.json()
         except TracerAdminUnavailable:
             raise
+        except httpx.HTTPStatusError as exc:
+            raise AcquisitionRuntimeError(
+                f"Tracer {method} {path} failed: HTTP {exc.response.status_code}"
+            ) from None
         except (httpx.HTTPError, ValueError) as exc:
             raise AcquisitionRuntimeError(
                 f"Tracer {method} {path} failed: {type(exc).__name__}"
@@ -402,6 +409,45 @@ class TracerBatchMaterializer:
                 "Tracer resource ID cannot name a Storage path"
             )
         return f"/EchoMind/{tracer_resource_id}/data"
+
+    def verify_completion_statuses(
+        self,
+        *,
+        tracer_resource_id: str,
+        batch_index: int,
+        expected: Mapping[str, str],
+        allow_unflushed: bool = False,
+    ) -> None:
+        prefix = f"{self._tracer_data_path(tracer_resource_id)}/spans/{batch_index}"
+        observed: dict[str, str] = {}
+        try:
+            shards = self.storage.list(prefix)
+        except EvaluationStorageMissingError:
+            shards = []
+        for name in sorted(shards):
+            if not re.fullmatch(r"spans_[A-Za-z0-9_-]+\.parquet", name):
+                continue
+            try:
+                table = parquet.read_table(
+                    BytesIO(self.storage.read(f"{prefix}/{name}")),
+                    columns=["name", "rollout_id", "status"],
+                )
+            except (OSError, ValueError, EvaluationStorageMissingError) as exc:
+                raise AcquisitionPaused(
+                    "The Tracer completion evidence could not be read"
+                ) from exc
+            for trace in table.to_pylist():
+                if trace["name"] != "llm.completion":
+                    continue
+                rollout_id = trace["rollout_id"]
+                status = trace["status"]
+                if rollout_id in observed or expected.get(rollout_id) != status:
+                    raise AcquisitionPaused(
+                        "Tracer completion evidence does not match the reserved samples"
+                    )
+                observed[rollout_id] = status
+        if not allow_unflushed and observed != expected:
+            raise AcquisitionPaused("Tracer has not persisted all expected completions")
 
     def latest_platform_batch_index(self, tracer_resource_id: str) -> int | None:
         prefix = self._tracer_data_path(tracer_resource_id)
@@ -702,6 +748,9 @@ class AcquisitionSimulationRunner:
         backpressure_timeout_seconds: float = 300,
         dispatch_timeout_seconds: float = 3600,
         max_inflight_batches: int = 2,
+        recover_labeled_error_sample_id: str | None = None,
+        continue_after_buffered_labeled_errors: bool = False,
+        retry_unadmitted_labeled_error: bool = False,
     ) -> None:
         if slot.tracer is None or not slot.tracer.endpoint:
             raise AcquisitionRuntimeError("RuntimeSlot has no Tracer endpoint")
@@ -724,6 +773,11 @@ class AcquisitionSimulationRunner:
         self.backpressure_timeout_seconds = backpressure_timeout_seconds
         self.dispatch_timeout_seconds = dispatch_timeout_seconds
         self.max_inflight_batches = max_inflight_batches
+        self.recover_labeled_error_sample_id = recover_labeled_error_sample_id
+        self.continue_after_buffered_labeled_errors = (
+            continue_after_buffered_labeled_errors
+        )
+        self.retry_unadmitted_labeled_error = retry_unadmitted_labeled_error
         self.store = AcquisitionSimulationStore(projects_root)
         self.graph_run_store = GraphRunStore(projects_root)
 
@@ -786,7 +840,11 @@ class AcquisitionSimulationRunner:
                     "status": "feeding",
                     "tracer_resource_id": tracer.resource_id,
                     "model": model,
-                    "error": None,
+                    "error": (
+                        simulation.error
+                        if self.continue_after_buffered_labeled_errors
+                        else None
+                    ),
                     "updated_at": _utc_now(),
                 }
             )
@@ -838,10 +896,23 @@ class AcquisitionSimulationRunner:
             and dataset_labels_batch(self.published)
             and not provided_labels,
         )
+        if self.retry_unadmitted_labeled_error:
+            current = self._retry_unadmitted_error(current, samples, endpoint=endpoint)
+        elif self.continue_after_buffered_labeled_errors:
+            current = self._buffer_labeled_error(
+                current,
+                samples,
+                self.recover_labeled_error_sample_id,
+                endpoint=endpoint,
+            )
+        elif self.recover_labeled_error_sample_id:
+            current = self._recover_labeled_error(current, samples, endpoint=endpoint)
         attempted = set(current.attempted_sample_ids)
-        completed = set(current.completed_sample_ids)
+        settled = set(current.completed_sample_ids) | set(
+            current.buffered_labeled_error_sample_ids
+        )
         for sample in samples:
-            if sample.sample_id in attempted and sample.sample_id not in completed:
+            if sample.sample_id in attempted and sample.sample_id not in settled:
                 current = self._mark_failed(
                     current,
                     sample.sample_id,
@@ -922,7 +993,10 @@ class AcquisitionSimulationRunner:
             if (
                 pending is not None
                 and before_status.current_batch_index != pending.index
-                and not set(pending.sample_ids).issubset(current.completed_sample_ids)
+                and not set(pending.sample_ids).issubset(
+                    set(current.completed_sample_ids)
+                    | set(current.buffered_labeled_error_sample_ids)
+                )
             ):
                 raise AcquisitionPaused(
                     "Tracer collecting batch changed before its samples completed"
@@ -950,7 +1024,7 @@ class AcquisitionSimulationRunner:
                     current.model_copy(update={"collecting_batch": pending})
                 )
             for sample in round_samples:
-                if sample.sample_id in current.completed_sample_ids:
+                if sample.sample_id in current.attempted_sample_ids:
                     continue
                 current = self._attempt_sample(
                     current,
@@ -958,14 +1032,22 @@ class AcquisitionSimulationRunner:
                     endpoint=endpoint,
                 )
                 if current.failed_sample_ids:
-                    raise AcquisitionPaused(
-                        current.error or "A Tracer sample did not complete"
+                    if not self.continue_after_buffered_labeled_errors:
+                        raise AcquisitionPaused(
+                            current.error or "A Tracer sample did not complete"
+                        )
+                    current = self._buffer_labeled_error(
+                        current, samples, sample.sample_id, endpoint=endpoint
                     )
             if self.platform_batch_trigger:
                 assert pending is not None
                 sealed_index = self._wait_for_platform_batch(
                     tracer.resource_id, pending
                 )
+                if current.buffered_labeled_error_sample_ids:
+                    current = self._settle_buffered_labeled_errors(
+                        current, pending, samples
+                    )
             else:
                 sealed_index = self._seal_batch(
                     endpoint=endpoint,
@@ -1033,14 +1115,16 @@ class AcquisitionSimulationRunner:
         sample: AcquisitionSample,
         *,
         endpoint: str,
+        retry_existing: bool = False,
     ) -> AcquisitionSimulation:
         current = self.store.save(
             simulation.model_copy(
                 update={
-                    "attempted_sample_ids": [
-                        *simulation.attempted_sample_ids,
-                        sample.sample_id,
-                    ],
+                    "attempted_sample_ids": (
+                        simulation.attempted_sample_ids
+                        if retry_existing
+                        else [*simulation.attempted_sample_ids, sample.sample_id]
+                    ),
                     "updated_at": _utc_now(),
                 }
             )
@@ -1106,6 +1190,8 @@ class AcquisitionSimulationRunner:
         sample_id: str,
         error: str,
     ) -> AcquisitionSimulation:
+        if sample_id in simulation.failed_sample_ids:
+            return simulation
         return self.store.save(
             simulation.model_copy(
                 update={
@@ -1116,6 +1202,293 @@ class AcquisitionSimulationRunner:
                     ],
                     "status": "paused",
                     "error": error[:4000],
+                    "updated_at": _utc_now(),
+                }
+            )
+        )
+
+    def _labeled_failure_batch(
+        self,
+        simulation: AcquisitionSimulation,
+        sample_id: str | None,
+    ) -> tuple[AcquisitionBatch, TracerBatchMaterializer, str]:
+        batch = simulation.collecting_batch
+        materializer = self.batch_materializer
+        tracer_id = simulation.tracer_resource_id
+        if (
+            not self.platform_batch_trigger
+            or simulation.source.input_format != "labeled_jsonl"
+            or not simulation.source.origin_uri
+            or simulation.release_id != self.published.release_id
+            or not simulation.model
+            or materializer is None
+            or not tracer_id
+            or batch is None
+            or batch.claimed
+            or sample_id is None
+            or simulation.failed_sample_ids != [sample_id]
+            or sample_id not in batch.sample_ids
+        ):
+            raise AcquisitionPaused(
+                "No matching labeled Tracer failure can be recovered"
+            )
+        return batch, materializer, tracer_id
+
+    def _labeled_batch_status(
+        self, batch: AcquisitionBatch, *, endpoint: str
+    ) -> TracerCollectionStatus:
+        status = self.transport.status(endpoint=endpoint, access_key=self.tracer_secret)
+        required_fields = {
+            "batch_mode",
+            "current_batch_index",
+            "collected_data_size",
+            "inflight_count",
+            "buffer_size",
+        }
+        if (
+            not required_fields.issubset(status.model_fields_set)
+            or not status.batch_mode
+            or status.buffer_size != len(batch.sample_ids)
+        ):
+            raise AcquisitionPaused(
+                "Tracer did not verify its current collection batch"
+            )
+        return status
+
+    def _retry_unadmitted_error(
+        self,
+        simulation: AcquisitionSimulation,
+        samples: Sequence[AcquisitionSample],
+        *,
+        endpoint: str,
+    ) -> AcquisitionSimulation:
+        sample_id = self.recover_labeled_error_sample_id
+        batch, materializer, tracer_id = self._labeled_failure_batch(
+            simulation, sample_id
+        )
+        sample = next((item for item in samples if item.sample_id == sample_id), None)
+        if (
+            not self.continue_after_buffered_labeled_errors
+            or sample is None
+            or not sample.ground_truth
+            or sample.record.get("confirmed") is not True
+            or simulation.attempted_sample_ids[-1:] != [sample_id]
+        ):
+            raise AcquisitionPaused(
+                "Only the latest confirmed, unadmitted sample can be retried"
+            )
+        preceding = set(batch.sample_ids).intersection(simulation.attempted_sample_ids)
+        preceding.remove(sample.sample_id)
+        accounted = set(simulation.completed_sample_ids) | set(
+            simulation.buffered_labeled_error_sample_ids
+        )
+        status = self._labeled_batch_status(batch, endpoint=endpoint)
+        if (
+            preceding != accounted.intersection(batch.sample_ids)
+            or status.current_batch_index != batch.index
+            or status.collected_data_size != len(preceding)
+            or status.inflight_count
+        ):
+            raise AcquisitionPaused(
+                "Tracer has not ruled out admission of the failed sample"
+            )
+        # This failure is recorded while preparing the request, before Tracer sees it.
+        failed_before_send = simulation.error in {
+            f"AcquisitionRuntimeError: Could not read acquisition image: {path}"
+            for path in sample.images
+        }
+        materializer.verify_completion_statuses(
+            tracer_resource_id=tracer_id,
+            batch_index=batch.index,
+            expected=_labeled_completion_statuses(
+                simulation,
+                samples,
+                preceding,
+                simulation.buffered_labeled_error_sample_ids,
+            ),
+            allow_unflushed=failed_before_send,
+        )
+        current = self._attempt_sample(
+            simulation.model_copy(
+                update={"failed_samples": 0, "failed_sample_ids": [], "error": None}
+            ),
+            sample,
+            endpoint=endpoint,
+            retry_existing=True,
+        )
+        if current.failed_sample_ids:
+            current = self._buffer_labeled_error(
+                current, samples, sample.sample_id, endpoint=endpoint
+            )
+        return current
+
+    def _buffer_labeled_error(
+        self,
+        simulation: AcquisitionSimulation,
+        samples: Sequence[AcquisitionSample],
+        sample_id: str | None,
+        *,
+        endpoint: str,
+    ) -> AcquisitionSimulation:
+        batch, materializer, tracer_id = self._labeled_failure_batch(
+            simulation, sample_id
+        )
+        assert sample_id is not None
+        if (simulation.error or "").partition("\n")[0] != _BUFFERED_COMPLETION_ERROR:
+            raise AcquisitionPaused(
+                simulation.error or "The Tracer sample did not complete"
+            )
+
+        attempted = set(batch.sample_ids).intersection(simulation.attempted_sample_ids)
+        buffered = [*simulation.buffered_labeled_error_sample_ids, sample_id]
+        accounted = set(simulation.completed_sample_ids) | set(buffered)
+        try:
+            if not attempted.issubset(accounted):
+                raise AcquisitionPaused("The Tracer batch has unaccounted attempts")
+            expected = _labeled_completion_statuses(
+                simulation, samples, attempted, buffered
+            )
+            status = self._labeled_batch_status(batch, endpoint=endpoint)
+            collecting = (
+                status.current_batch_index == batch.index
+                and status.collected_data_size == len(attempted)
+                and not status.inflight_count
+            )
+            if not collecting and not (
+                len(attempted) == len(batch.sample_ids)
+                and (status.current_batch_index, status.collected_data_size)
+                in {(batch.index, len(attempted)), (batch.index + 1, 0)}
+                and status.inflight_count == status.ready_count <= 1
+                and materializer.platform_batch_ready(
+                    tracer_id, batch.index, expected_samples=len(batch.sample_ids)
+                )
+            ):
+                raise AcquisitionPaused(
+                    "The Tracer batch does not match its reserved attempts"
+                )
+            materializer.verify_completion_statuses(
+                tracer_resource_id=tracer_id,
+                batch_index=batch.index,
+                expected=expected,
+                allow_unflushed=collecting,
+            )
+        except AcquisitionRuntimeError as exc:
+            raise AcquisitionPaused(f"{_BUFFERED_COMPLETION_ERROR}\n{exc}") from None
+
+        return self.store.save(
+            simulation.model_copy(
+                update={
+                    "status": "feeding",
+                    "error": None,
+                    "failed_samples": 0,
+                    "failed_sample_ids": [],
+                    "buffered_labeled_error_sample_ids": buffered,
+                    "updated_at": _utc_now(),
+                }
+            )
+        )
+
+    def _settle_buffered_labeled_errors(
+        self,
+        simulation: AcquisitionSimulation,
+        batch: AcquisitionBatch,
+        samples: Sequence[AcquisitionSample],
+    ) -> AcquisitionSimulation:
+        materializer = self.batch_materializer
+        tracer_id = simulation.tracer_resource_id
+        assert materializer is not None and tracer_id
+        buffered = simulation.buffered_labeled_error_sample_ids
+        materializer.verify_completion_statuses(
+            tracer_resource_id=tracer_id,
+            batch_index=batch.index,
+            expected=_labeled_completion_statuses(
+                simulation, samples, set(batch.sample_ids), buffered
+            ),
+        )
+        return self.store.save(
+            simulation.model_copy(
+                update={
+                    "completed_samples": simulation.completed_samples + len(buffered),
+                    "completed_sample_ids": [
+                        *simulation.completed_sample_ids,
+                        *buffered,
+                    ],
+                    "recovered_labeled_error_sample_ids": [
+                        *simulation.recovered_labeled_error_sample_ids,
+                        *buffered,
+                    ],
+                    "buffered_labeled_error_sample_ids": [],
+                    "updated_at": _utc_now(),
+                }
+            )
+        )
+
+    def _recover_labeled_error(
+        self,
+        simulation: AcquisitionSimulation,
+        samples: Sequence[AcquisitionSample],
+        *,
+        endpoint: str,
+    ) -> AcquisitionSimulation:
+        sample_id = self.recover_labeled_error_sample_id
+        if sample_id in simulation.recovered_labeled_error_sample_ids:
+            return simulation
+        batch = simulation.collecting_batch
+        materializer = self.batch_materializer
+        tracer_id = simulation.tracer_resource_id
+        if (
+            not self.platform_batch_trigger
+            or simulation.source.input_format != "labeled_jsonl"
+            or not simulation.source.origin_uri
+            or simulation.release_id != self.published.release_id
+            or materializer is None
+            or not tracer_id
+            or batch is None
+            or sample_id is None
+            or simulation.failed_sample_ids != [sample_id]
+            or sample_id not in batch.sample_ids
+        ):
+            raise AcquisitionPaused(
+                "No matching labeled Tracer failure can be recovered"
+            )
+
+        attempted = set(batch.sample_ids).intersection(simulation.attempted_sample_ids)
+        completed = set(simulation.completed_sample_ids)
+        expected = _labeled_completion_statuses(
+            simulation, samples, attempted, [sample_id]
+        )
+        status = self._collection_status(
+            endpoint=endpoint, access_key=self.tracer_secret
+        )
+        if (
+            attempted - completed != {sample_id}
+            or not status.batch_mode
+            or status.current_batch_index != batch.index
+            or status.collected_data_size != len(attempted)
+            or status.inflight_count
+        ):
+            raise AcquisitionPaused(
+                "The open Tracer batch does not match this recovery"
+            )
+        materializer.verify_completion_statuses(
+            tracer_resource_id=tracer_id,
+            batch_index=batch.index,
+            expected=expected,
+        )
+        return self.store.save(
+            simulation.model_copy(
+                update={
+                    "completed_samples": simulation.completed_samples + 1,
+                    "completed_sample_ids": [
+                        *simulation.completed_sample_ids,
+                        sample_id,
+                    ],
+                    "failed_samples": 0,
+                    "failed_sample_ids": [],
+                    "recovered_labeled_error_sample_ids": [
+                        *simulation.recovered_labeled_error_sample_ids,
+                        sample_id,
+                    ],
                     "updated_at": _utc_now(),
                 }
             )
@@ -1292,6 +1665,21 @@ class AcquisitionSimulationRunner:
             completed_sample_ids = set(simulation.completed_sample_ids)
             if not completed_sample_ids.issuperset(batch.sample_ids):
                 raise AcquisitionPaused("Platform Tracer batch has unconfirmed samples")
+        recovered = set(batch.sample_ids).intersection(
+            simulation.recovered_labeled_error_sample_ids
+        )
+        if recovered:
+            materializer.verify_completion_statuses(
+                tracer_resource_id=tracer.resource_id,
+                batch_index=batch.index,
+                expected={
+                    _platform_task_id(simulation.simulation_id, sample): (
+                        "ERROR" if sample.sample_id in recovered else "OK"
+                    )
+                    for sample in samples
+                    if sample.sample_id in batch.sample_ids
+                },
+            )
         rows = materializer.rows(
             tracer_resource_id=tracer.resource_id,
             simulation_id=simulation.simulation_id,
@@ -1375,12 +1763,24 @@ class AcquisitionSimulationRunner:
         batch = simulation.batches[batch_id]
         assert batch.input_directory is not None
         source_name, inputs = self._platform_inputs()
+        source_path = batch.input_directory
+        if (
+            simulation.source.input_format == "labeled_jsonl"
+            and simulation.source.image_layout is None
+        ):
+            dataset = next(
+                node for node in self.published.nodes if node.type == "dataset"
+            )
+            defaults = dataset.config.get("runtime_input_defaults")
+            default = defaults.get(source_name) if isinstance(defaults, dict) else None
+            if isinstance(default, str) and default.lower().endswith(".jsonl"):
+                source_path = str(PurePosixPath(source_path) / "train.jsonl")
         return ready.model_copy(
             update={
                 "inputs": {
                     **inputs,
                     **ready.inputs,
-                    source_name: batch.input_directory,
+                    source_name: source_path,
                 }
             }
         )
@@ -1782,6 +2182,27 @@ def _task_id(simulation_id: str, sample_id: str) -> str:
 def _platform_task_id(simulation_id: str, sample: AcquisitionSample) -> str:
     # A legacy span may lack GT, so a resumed round must use the original source row.
     return _task_id(simulation_id, sample.model_dump_json())
+
+
+def _labeled_completion_statuses(
+    simulation: AcquisitionSimulation,
+    samples: Sequence[AcquisitionSample],
+    sample_ids: set[str],
+    buffered: Sequence[str],
+) -> dict[str, str]:
+    errors = {*simulation.recovered_labeled_error_sample_ids, *buffered}
+    expected = {
+        _platform_task_id(simulation.simulation_id, sample): (
+            "ERROR" if sample.sample_id in errors else "OK"
+        )
+        for sample in samples
+        if sample.sample_id in sample_ids
+        and sample.ground_truth
+        and (sample.sample_id not in errors or sample.record.get("confirmed") is True)
+    }
+    if len(expected) != len(sample_ids):
+        raise AcquisitionPaused("The Tracer attempts do not match the confirmed source")
+    return expected
 
 
 def _batch_id(index: int) -> str:

@@ -5,9 +5,17 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from pyromind_agent_server.echomind_graph_runs import ArtifactRef, GraphRunStore
-from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
+from pyromind_agent_server.echomind_graph_runs import (
+    ArtifactRef,
+    GraphRunStore,
+    GraphRunTrainingBase,
+)
+from pyromind_agent_server.echomind_model_reports import (
+    GraphModelReportStore,
+    _input_uri,
+)
 from pyromind_agent_server.echomind_projects import (
+    SERVING_MODEL_INPUT,
     ProjectEdge,
     ProjectNode,
     ProjectNodeInput,
@@ -20,7 +28,10 @@ from pyromind_agent_server.echomind_publication import (
     PublishedGraph,
     RuntimeRequirements,
 )
-from pyromind_agent_server.echomind_run_lineage import get_lineage_run
+from pyromind_agent_server.echomind_run_lineage import (
+    archive_graph_run,
+    get_lineage_run,
+)
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import project_directory, write_model
@@ -239,6 +250,7 @@ def test_lineage_projects_ready_eval_report_in_the_observation_shape(
 
     result = get_lineage_run(root, project_id, run_id)
 
+    assert "training_base" not in result["run"]
     assert result["report_candidate_id"] == run_id
     assert result["training_config_version"] == record.release_digest
     assert result["observation_reports"]["eval"] == {
@@ -404,6 +416,55 @@ def test_catalog_resolves_the_evaluated_train_output(archived_candidate, selecti
     assert cached.deployment_model_uri == (
         trained_model if selection == "merged_model" else None
     )
+
+
+def test_serving_training_base_is_retained_in_report_and_lineage(
+    archived_candidate, monkeypatch
+):
+    root, project_id, run_id, _ = archived_candidate
+    store = GraphModelReportStore(root)
+    run = store.runs.load(project_id=project_id, run_id=run_id)
+    evidence = {
+        "model_uri": "/workspace/model/promoted",
+        "inference_resource_id": "inference-1",
+        "deployment_id": "deployment-2",
+        "candidate_id": "candidate-3",
+    }
+    training_base = GraphRunTrainingBase.model_validate(evidence)
+    run = store.runs.save(
+        run.model_copy(
+            update={
+                "inputs": {**run.inputs, SERVING_MODEL_INPUT: training_base.model_uri},
+                "training_base": training_base,
+            }
+        )
+    )
+    release = store.publications.load(project_id=project_id, release_id=run.release_id)
+    (node,) = release.nodes
+    slot = node.inputs["base_model"].model_copy(
+        update={
+            "binding": ProjectNodeInputBinding(
+                kind="runtime_slot", name=SERVING_MODEL_INPUT
+            )
+        }
+    )
+    bound = node.model_copy(update={"inputs": {**node.inputs, "base_model": slot}})
+
+    assert _input_uri(bound, "base_model", run, []) == training_base.model_uri
+    assert get_lineage_run(root, project_id, run_id)["run"]["training_base"] == evidence
+
+    box = Mock()
+    box.entry.return_value = None
+    lineage_module = "pyromind_agent_server.echomind_run_lineage"
+    monkeypatch.setattr(f"{lineage_module}.ArchiveOutbox", lambda *args: box)
+    monkeypatch.setattr(f"{lineage_module}.lineage_enabled", lambda *_: True)
+    archive_graph_run(root, run.model_copy(update={"lineage_recording": True}))
+
+    path, manifest = box.record.call_args_list[0].args
+    assert path == f"runs/{run_id}/manifest.json"
+    assert manifest["training_base"] == evidence
+    _, revision = box.revision.call_args.args
+    assert revision["run"]["training_base"] == evidence
 
 
 @pytest.fixture

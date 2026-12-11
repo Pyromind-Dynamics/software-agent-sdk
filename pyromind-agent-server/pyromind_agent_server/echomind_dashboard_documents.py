@@ -14,7 +14,7 @@ from pyromind_agent_server.echomind_stage_runs import (
     ProjectRunStore,
     StageRun,
 )
-from pyromind_agent_server.echomind_storage import canonical_json_bytes
+from pyromind_agent_server.echomind_storage import canonical_json_bytes, canonical_uuid
 from pyromind_agent_server.evaluation_storage import build_evaluation_storage
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -61,7 +61,8 @@ def _candidate_source(
     document: ProjectArtifactDocument, run: GraphRun, candidate: ModelEvaluationRecord
 ) -> str:
     if (
-        candidate.project_id != run.project_id
+        canonical_uuid(candidate.project_id, kind="project")
+        != canonical_uuid(run.project_id, kind="project")
         or candidate.run_id != run.run_id
         or candidate.release_id != run.release_id
         or candidate.release_digest != run.release_digest

@@ -3,11 +3,14 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from pyromind_agent_server import echomind_dashboard_documents as documents
+from pyromind_agent_server import (
+    echomind_dashboard_context as dashboard_context,
+    echomind_dashboard_documents as documents,
+)
 from pyromind_agent_server.echomind_dashboard_context import graph_dashboard_report
 from pyromind_agent_server.echomind_graph_runs import ArtifactRef, GraphRunStore
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
@@ -20,7 +23,7 @@ from pyromind_runtime.ports.storage import EvaluationStorageMissingError
 
 @pytest.fixture
 def report_round(tmp_path):
-    project_id = str(uuid4())
+    project_id = uuid4().hex
     run = GraphRunStore(tmp_path).create(
         project_id=project_id,
         release_id=str(uuid4()),
@@ -135,7 +138,7 @@ def test_native_checkpoint_reads_its_exact_json_source(report_round, monkeypatch
     )
     candidate = ModelEvaluationRecord(
         candidate_id=str(uuid4()),
-        project_id=run.project_id,
+        project_id=str(UUID(run.project_id)),
         run_id=run.run_id,
         release_id=run.release_id,
         release_digest=run.release_digest,
@@ -149,6 +152,18 @@ def test_native_checkpoint_reads_its_exact_json_source(report_round, monkeypatch
         provider="pyromind.platform.evaluation",
         report_artifact_id=stage.artifacts[0].artifact_id,
         created_at=datetime.now(UTC),
+    )
+    evaluator = stage.model_copy(update={"node_type": "evaluator"})
+    report_store = Mock()
+    report_store.candidates_for_run.return_value = [candidate]
+    monkeypatch.setattr(
+        dashboard_context, "GraphModelReportStore", lambda _: report_store
+    )
+    assert (
+        dashboard_context._stage_candidate(
+            root, run, [evaluator], evaluator, candidate.candidate_id
+        )
+        == candidate
     )
     storage = Mock()
     storage.read.return_value = b'{"project_specific":{"score":0.81}}'
@@ -167,6 +182,17 @@ def test_native_checkpoint_reads_its_exact_json_source(report_round, monkeypatch
         candidate=candidate.model_copy(update={"metrics_uri": source + "10"}),
     )
     assert unavailable and not storage.read.called
+    for field in ("project_id", "release_id", "report_artifact_id"):
+        foreign = candidate.model_copy(update={field: str(uuid4())})
+        report_store.candidates_for_run.return_value = [foreign]
+        with pytest.raises(FileNotFoundError, match="not bound to this attempt"):
+            dashboard_context._stage_candidate(
+                root, run, [evaluator], evaluator, foreign.candidate_id
+            )
+        _, unavailable = documents.graph_report_documents(
+            root, run, stage, context, candidate=foreign
+        )
+        assert unavailable and not storage.read.called
 
 
 def test_report_receipt_tampering_is_rejected_before_storage_read(
@@ -174,7 +200,7 @@ def test_report_receipt_tampering_is_rejected_before_storage_read(
 ):
     root, run, _, bind, source, context = report_round
     stage = bind({"uri": source}, source=source)
-    artifact_path = root / run.project_id / stage.artifacts[0].uri
+    artifact_path = root / str(UUID(run.project_id)) / stage.artifacts[0].uri
     body = json.loads(artifact_path.read_text())
     body["content"]["uri"] = "/workspace/another-round/report.json"
     artifact_path.write_text(json.dumps(body))

@@ -4,7 +4,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import (
     BaseModel,
@@ -22,6 +22,7 @@ from pyromind_agent_server.echomind_graph_runs import (
     GraphRunStore,
 )
 from pyromind_agent_server.echomind_projects import (
+    SERVING_MODEL_INPUT,
     ProjectEdge,
     ProjectGraph,
     ProjectInfo,
@@ -34,6 +35,7 @@ from pyromind_agent_server.echomind_projects import (
     ProjectRecord,
     ProjectStore,
 )
+from pyromind_agent_server.echomind_runtime_contracts import RuntimeStageContext
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore
 from pyromind_agent_server.echomind_storage import (
@@ -46,7 +48,13 @@ from pyromind_agent_server.echomind_storage import (
 )
 from pyromind_agent_server.echomind_train_runtime import (
     TrainRuntimeError,
+    configured_train_workflow_spec,
+    prepare_workflow_for_submission,
     render_workflow_template,
+)
+from pyromind_common.platform.checkpoint_graph import (
+    checkpoint_producer,
+    training_base_model_binding,
 )
 from pyromind_runtime.domain.graph_repair import (
     GraphRepairDraft,
@@ -71,6 +79,7 @@ _RUNTIME_EXECUTOR_TYPES: dict[str, ProjectNodeType] = {
     "evaluator_runtime": "evaluator",
 }
 RUNTIME_VALIDATION_GRAPH_TEMPLATE = "echomind.runtime-validation/v1"
+FOLLOW_SERVING_MODEL_CONFIG = "follow_serving_model"
 
 
 def _utc_now() -> datetime:
@@ -162,6 +171,8 @@ class PublishedGraph(BaseModel):
             node.executor in DEBUG_ONLY_EXECUTORS for node in self.nodes
         ):
             raise ValueError("production publication cannot use debug executors")
+        if issues := _serving_model_issues(self.nodes, self.publication_mode):
+            raise PublicationValidationError(issues)
         if self.content_sha256 != self.compute_content_sha256():
             raise ValueError("published graph content digest does not match content")
         return self
@@ -183,6 +194,10 @@ class PublishedGraph(BaseModel):
         published_at: datetime | None = None,
         adopted_debug_run: DebugExecutionCandidate | None = None,
     ) -> PublishedGraph:
+        if issues := _serving_model_issues(
+            nodes, publication_mode, check_workflow=True
+        ):
+            raise PublicationValidationError(issues)
         published_at = published_at or _utc_now()
         draft = cls.model_construct(
             schema_version=1,
@@ -2052,7 +2067,7 @@ def compile_working_graph(
     if preflight.issues:
         raise PublicationValidationError(preflight.issues)
 
-    nodes = _publication_nodes(project.graph)
+    nodes = _publication_nodes(project.graph, publication_mode=publication_mode)
     evaluator = next(node for node in nodes if node.type == "evaluator")
     draft = PublishedGraphDraft.model_construct(
         schema_version=1,
@@ -2161,7 +2176,133 @@ def validate_for_publication(
     _validate_ports(project, issues)
     _validate_profile_topology(project, nodes_by_type, issues)
     _validate_evaluator_policies(nodes_by_type, issues)
+    issues.extend(
+        _serving_model_issues(
+            _publication_nodes(project.graph, publication_mode=publication_mode),
+            publication_mode,
+            check_workflow=True,
+        )
+    )
     return issues
+
+
+def _serving_model_issues(
+    nodes: list[ProjectNode],
+    publication_mode: PublicationMode,
+    *,
+    check_workflow: bool = False,
+) -> list[PublicationIssue]:
+    slots = [
+        (node, port)
+        for node in nodes
+        for port, contract in node.inputs.items()
+        if contract.binding.kind == "runtime_slot"
+        and contract.binding.name == SERVING_MODEL_INPUT
+    ]
+    opted_in = publication_mode == "production" and any(
+        node.config.get(FOLLOW_SERVING_MODEL_CONFIG) is True for node in nodes
+    )
+    if not slots and not opted_in:
+        return []
+    nodes_by_type: dict[str, list[ProjectNode]] = {}
+    for node in nodes:
+        nodes_by_type.setdefault(node.type, []).append(node)
+    train = _single_node(nodes_by_type, "train")
+    evaluator = _single_node(nodes_by_type, "evaluator")
+    if (
+        publication_mode != "production"
+        or train is None
+        or evaluator is None
+        or len(slots) != 2
+        or any(
+            port != "base_model" or node not in (train, evaluator)
+            for node, port in slots
+        )
+        or not train.inputs["base_model"].required
+        or not evaluator.inputs["base_model"].required
+    ):
+        return [
+            PublicationIssue(
+                code="serving_model_binding_invalid",
+                message="Train and Eval must both bind their required base_model "
+                "input to the serving_model slot in production.",
+            )
+        ]
+    evaluation = evaluator.config.get("evaluator_runtime")
+    candidate = evaluator.inputs.get("candidate_model")
+    if (
+        train.executor != "train_runtime"
+        or evaluator.executor != "evaluator_runtime"
+        or not isinstance(evaluation, dict)
+        or evaluation.get("provider") != "pyromind.platform.evaluation"
+        or evaluation.get("checkpoint_mode") != "all_saved"
+        or candidate is None
+        or candidate.binding.kind != "node_output"
+        or candidate.binding.node_id != train.id
+        or candidate.binding.port != "trained_model"
+    ):
+        return [
+            PublicationIssue(
+                code="serving_model_eval_invalid",
+                message=f"Eval {evaluator.id} must evaluate the checkpoints of Train "
+                f"{train.id} to follow the same serving model.",
+                node_id=evaluator.id,
+            )
+        ]
+    if check_workflow:
+        try:
+            _validate_serving_model_train(train)
+        except (
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            TrainRuntimeError,
+        ) as exc:
+            return [
+                PublicationIssue(
+                    code="serving_model_train_invalid",
+                    message=f"Train {train.id} must bind the serving model to its "
+                    f"Studio model_path. {_validation_detail(exc)[:1500]}",
+                    node_id=train.id,
+                )
+            ]
+    return []
+
+
+def _validate_serving_model_train(train: ProjectNode) -> None:
+    config = train.config.get("train_runtime")
+    if not isinstance(config, dict) or config.get("checkpoint_evaluation") is not True:
+        raise ValueError("Train must produce checkpoints for native Eval.")
+    base_model = f"/workspace/publication-probe/{uuid4()}"
+    inputs = {
+        name: contract.binding.value
+        if contract.binding.kind == "literal"
+        else f"/workspace/publication-probe/{name}"
+        for name, contract in train.inputs.items()
+    }
+    inputs["base_model"] = base_model
+    probe = "publication-probe"
+    context = RuntimeStageContext(
+        project_id=probe,
+        release_id=probe,
+        graph_run_id=probe,
+        stage_run_id=probe,
+        node=train,
+        inputs=inputs,
+    )
+    spec = configured_train_workflow_spec(
+        config, context=context, task_name=probe, conversation_id=probe, cluster=probe
+    )
+    assert spec.workflow is not None
+    rendered = prepare_workflow_for_submission(spec.workflow, spec=spec)
+    binding = training_base_model_binding(rendered)
+    if binding is None or binding[1] != base_model:
+        raise ValueError("The rendered trainer does not use its base_model input.")
+    if checkpoint_producer(rendered).directory != spec.output_uri:
+        raise ValueError(
+            "The rendered trainer needs the declared checkpoint directory."
+        )
 
 
 def _validate_executor(
@@ -2216,25 +2357,29 @@ def _validate_executor(
         else:
             _validate_platform_workflow_source(config)
     except (ValueError, RuntimeError) as exc:
-        if isinstance(exc, ValidationError):
-            detail = "; ".join(
-                f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
-                if error["loc"]
-                else error["msg"]
-                for error in exc.errors(include_input=False)
-            )
-        else:
-            detail = str(exc)
         issues.append(
             PublicationIssue(
                 code="executor_configuration_invalid",
                 message=(
                     f"Node {node.id} has invalid {node.executor} configuration: "
-                    f"{detail[:1700]}"
+                    f"{_validation_detail(exc)[:1700]}"
                 ),
                 node_id=node.id,
             )
         )
+
+
+def _validation_detail(exc: Exception) -> str:
+    if isinstance(exc, ValidationError):
+        return "; ".join(
+            f"{'.'.join(map(str, error['loc']))}: {error['msg']}"
+            if error["loc"]
+            else error["msg"]
+            for error in exc.errors(include_input=False)
+        )
+    if isinstance(exc, (ValueError, RuntimeError)):
+        return str(exc)
+    return "The frozen workflow has invalid nodes or bindings."
 
 
 def _validate_platform_workflow_source(config: Any) -> None:
@@ -2531,11 +2676,36 @@ def _source_graph_digest(graph: ProjectGraph) -> str:
     )
 
 
-def _publication_nodes(graph: ProjectGraph) -> list[ProjectNode]:
-    return [
+def _publication_nodes(
+    graph: ProjectGraph, *, publication_mode: PublicationMode = "debug"
+) -> list[ProjectNode]:
+    nodes = [
         node.model_copy(update={"status": "idle"})
         for node in sorted(graph.nodes, key=lambda node: node.id)
     ]
+    if publication_mode != "production":
+        return nodes
+    for index, node in enumerate(nodes):
+        base_model = node.inputs.get("base_model")
+        if (
+            node.type in {"train", "evaluator"}
+            and node.config.get(FOLLOW_SERVING_MODEL_CONFIG) is True
+            and base_model is not None
+        ):
+            binding = ProjectNodeInputBinding(
+                kind="runtime_slot", name=SERVING_MODEL_INPUT
+            )
+            nodes[index] = node.model_copy(
+                update={
+                    "inputs": {
+                        **node.inputs,
+                        "base_model": base_model.model_copy(
+                            update={"binding": binding}
+                        ),
+                    }
+                }
+            )
+    return nodes
 
 
 def _draft_content_payload(

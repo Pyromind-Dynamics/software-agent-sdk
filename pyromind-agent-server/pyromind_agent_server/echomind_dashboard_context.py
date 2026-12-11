@@ -8,6 +8,7 @@ from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
 from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
 from pyromind_agent_server.echomind_run_lineage import _release
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
+from pyromind_agent_server.echomind_storage import canonical_uuid
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.dashboards import (
@@ -39,10 +40,11 @@ def _stage_candidate(
             if ref.artifact_type == "evaluation.report"
             and isinstance(ref.metadata.get("artifact_id"), str)
         }
+        project_id = canonical_uuid(run.project_id, kind="project")
         records = [
             record
             for record in records
-            if record.project_id == run.project_id
+            if canonical_uuid(record.project_id, kind="project") == project_id
             and record.run_id == run.run_id
             and record.release_id == run.release_id
             and record.release_digest == run.release_digest

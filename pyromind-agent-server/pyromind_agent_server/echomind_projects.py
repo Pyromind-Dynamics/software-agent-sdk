@@ -36,6 +36,7 @@ ProjectNodeInputBindingKind = Literal[
     "runtime_slot",
     "literal",
 ]
+SERVING_MODEL_INPUT = "serving_model"
 RequirementStatus = Literal["confirmed", "missing"]
 ProjectNodeStatus = Literal[
     "idle",

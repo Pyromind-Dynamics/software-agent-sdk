@@ -3,12 +3,14 @@ import json
 import shutil
 import subprocess
 import sys
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
 from uuid import uuid4
 
 import pytest
+from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.client import PyroMindAPIClient
 from pyromind_sdk.client.models import (
     SandboxExecResponse,
@@ -29,6 +31,7 @@ from pyromind_agent_server.echomind_projects import (
 from pyromind_agent_server.echomind_sandbox_storage import (
     SandboxBindingVerifier,
     SandboxEvaluationStorage,
+    _ScopedSandboxClient,
     build_acquisition_storage,
     build_bound_evaluation_storage,
     build_project_storage_bindings,
@@ -365,6 +368,45 @@ def test_development_storage_is_transient_read_only_and_defers_to_binding(
     storage = read_only_proxy(StorageProxyConfig(sandbox_id="sb-other"))
     assert isinstance(storage, SandboxEvaluationStorage)
     assert storage.binding.config == binding.config
+
+
+@pytest.mark.parametrize(
+    ("status_code", "retry"),
+    [
+        (None, True),
+        (429, True),
+        (502, True),
+        (503, True),
+        (504, True),
+        (403, False),
+        (404, False),
+        (500, False),
+    ],
+)
+def test_scoped_sandbox_lookup_retries_only_transient_sdk_errors(
+    storage_setup, status_code, retry
+):
+    _, client, binding, _ = storage_setup
+    failed_client = Mock(spec=SandboxClient)
+    error = PyroMindAPIError("Sandbox lookup failed", status_code=status_code)
+    failed_client.get_sandbox.side_effect = error
+    factory = Mock(side_effect=[nullcontext(failed_client), nullcontext(client)])
+    scoped = _ScopedSandboxClient(factory)
+
+    if retry:
+        assert (
+            scoped.get_sandbox(binding.config.sandbox_id)
+            == client.get_sandbox.return_value
+        )
+        client.get_sandbox.assert_called_once_with(binding.config.sandbox_id)
+        assert factory.call_count == 2
+    else:
+        with pytest.raises(PyroMindAPIError) as raised:
+            scoped.get_sandbox(binding.config.sandbox_id)
+        assert raised.value is error
+        client.get_sandbox.assert_not_called()
+        assert factory.call_count == 1
+    failed_client.get_sandbox.assert_called_once_with(binding.config.sandbox_id)
 
 
 def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(

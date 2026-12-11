@@ -9,6 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Never, Protocol
 from uuid import UUID
 
+from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import (
     SandboxExecResponse,
     SandboxResponse,
@@ -124,6 +125,12 @@ class _ScopedSandboxClient:
         self.factory = factory
 
     def get_sandbox(self, sandbox_id: str) -> SandboxResponse:
+        with self.factory() as client:
+            try:
+                return client.get_sandbox(sandbox_id)
+            except PyroMindAPIError as exc:
+                if exc.status_code not in {None, 429, 502, 503, 504}:
+                    raise
         with self.factory() as client:
             return client.get_sandbox(sandbox_id)
 

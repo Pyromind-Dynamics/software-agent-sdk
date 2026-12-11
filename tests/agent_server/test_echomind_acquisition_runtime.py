@@ -295,6 +295,361 @@ def test_next_round_after_tracer_fills_its_current_batch(
 
 
 @pytest.mark.parametrize(
+    ("failed_status", "extra_rollout"),
+    [("ERROR", None), ("ERROR", "duplicate"), ("ERROR", "foreign"), ("OK", None)],
+)
+def test_runner_recovers_only_a_verified_labeled_tracer_error(
+    tmp_path, failed_status, extra_rollout
+):
+    project_id = "6a1170d0-c1ce-4e37-9cd8-336fcfcff625"
+    project, published, slot = _published_platform_inputs(
+        tmp_path, project_id=project_id, conversation_id=uuid4().hex
+    )
+    assert slot.tracer is not None
+    store = AcquisitionSimulationStore(tmp_path)
+    initial = _simulation(store=store, project_id=project_id)
+    rows = [
+        {**_sample_row(f"sample-{i}", f"images/{i}.jpg"), "confirmed": True}
+        for i in range(3)
+    ]
+    first, failed, remaining = (row["id"] for row in rows)
+    simulation = store.save(
+        initial.model_copy(
+            update={
+                "source": initial.source.model_copy(
+                    update={
+                        "input_format": "labeled_jsonl",
+                        "origin_uri": initial.source.train_uri,
+                    }
+                ),
+                "status": "paused",
+                "release_id": published.release_id,
+                "tracer_resource_id": slot.tracer.resource_id,
+                "requested_samples": 3,
+                "requested_rounds": 1,
+                "attempted_sample_ids": [first, failed],
+                "completed_samples": 1,
+                "completed_sample_ids": [first],
+                "failed_samples": 1,
+                "failed_sample_ids": [failed],
+                "collecting_batch": AcquisitionBatch(
+                    index=0, sample_ids=[first, failed, remaining]
+                ),
+            }
+        )
+    )
+    storage = _BatchStorage(
+        {
+            "datasets/avi/train.jsonl": _jsonl(rows),
+            **{f"datasets/avi/images/{i}.jpg": b"image" for i in range(3)},
+        }
+    )
+    source = JsonlAcquisitionSampleSource(storage)
+    samples = source.load(source=simulation.source, splits=["train"], limit=3)
+    first_task, failed_task, remaining_task = (
+        _platform_task_id(simulation.simulation_id, sample) for sample in samples
+    )
+    completions = [(first_task, "OK"), (failed_task, failed_status)]
+    if extra_rollout:
+        completions.append(
+            (failed_task if extra_rollout == "duplicate" else extra_rollout, "ERROR")
+        )
+    shard = BytesIO()
+    parquet.write_table(
+        pa.Table.from_pylist(
+            [
+                {"name": "llm.completion", "rollout_id": task_id, "status": status}
+                for task_id, status in completions
+            ]
+        ),
+        shard,
+    )
+    storage.files["/EchoMind/tracer-1/data/spans/0/spans_recovery.parquet"] = (
+        shard.getvalue()
+    )
+    transport = Mock(wraps=_FakeTransport())
+    transport.status.return_value = TracerCollectionStatus(
+        capacity=9, buffer_size=3, collected_data_size=2, batch_mode=True
+    )
+    transport.end_task.return_value = {"task_id": remaining_task}
+    runner = AcquisitionSimulationRunner(
+        projects_root=str(tmp_path),
+        project=project,
+        published=published,
+        slot=slot,
+        tracer_secret="tracer-secret",
+        sample_source=source,
+        batch_materializer=TracerBatchMaterializer(storage),
+        platform_batch_trigger=True,
+        backpressure_timeout_seconds=0,
+        transport=transport,
+        recover_labeled_error_sample_id=failed,
+    )
+
+    result = runner.run(simulation)
+
+    assert result.status == "paused"
+    assert result.batch_ids == result.graph_run_ids == []
+    if failed_status == "ERROR" and extra_rollout is None:
+        assert "did not publish" in (result.error or "")
+        assert result.completed_sample_ids == [first, failed, remaining]
+        assert result.recovered_labeled_error_sample_ids == [failed]
+        assert result.failed_sample_ids == []
+        assert runner.run(result).completed_sample_ids == result.completed_sample_ids
+        transport.chat_completion.assert_called_once()
+        assert transport.chat_completion.call_args.kwargs["task_id"] == remaining_task
+        transport.end_task.assert_called_once()
+        assert transport.end_task.call_args.kwargs["task_id"] == remaining_task
+        assert (
+            json.loads(transport.end_task.call_args.kwargs["ground_truth"])
+            == rows[2]["gt"]
+        )
+    else:
+        assert "does not match the reserved samples" in (result.error or "")
+        assert result.completed_sample_ids == [first]
+        assert result.failed_sample_ids == [failed]
+        assert result.recovered_labeled_error_sample_ids == []
+        transport.chat_completion.assert_not_called()
+        transport.end_task.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "complete",
+        "wrong_count",
+        "missing_span",
+        "unadmitted",
+        "missing_prior_span",
+        "counted_before_retry",
+        "inflight_before_retry",
+        "pre_send_image_read",
+        "unknown_unflushed",
+    ],
+)
+def test_buffered_labeled_errors_require_verified_sealed_batch(tmp_path, evidence):
+    project_id = "6a1170d0-c1ce-4e37-9cd8-336fcfcff625"
+    project, published, slot = _published_platform_inputs(
+        tmp_path, project_id=project_id, conversation_id=uuid4().hex
+    )
+    assert slot.tracer is not None
+    store = AcquisitionSimulationStore(tmp_path)
+    initial = _simulation(store=store, project_id=project_id)
+    partially_flushed = evidence in {"pre_send_image_read", "unknown_unflushed"}
+    failed_index = 2 if partially_flushed else 1
+    rows = [
+        {**_sample_row(f"sample-{i}", f"images/{i}.jpg"), "confirmed": True}
+        for i in range(failed_index + 3)
+    ]
+    ids = [row["id"] for row in rows]
+    failed = ids[failed_index]
+    preceding = ids[:failed_index]
+    attempted = ids[: failed_index + 1]
+    error = "AcquisitionRuntimeError: Tracer POST /v1/chat/completions failed: HTTP 500"
+    if evidence == "pre_send_image_read":
+        image = rows[failed_index]["images"][0]
+        error = (
+            "AcquisitionRuntimeError: Could not read acquisition image: "
+            f"datasets/avi/{image}"
+        )
+    elif evidence == "unknown_unflushed":
+        error = (
+            "AcquisitionRuntimeError: Tracer POST /v1/chat/completions "
+            "failed: ReadTimeout"
+        )
+    simulation = store.save(
+        initial.model_copy(
+            update={
+                "source": initial.source.model_copy(
+                    update={
+                        "input_format": "labeled_jsonl",
+                        "origin_uri": initial.source.train_uri,
+                    }
+                ),
+                "status": "paused",
+                "release_id": published.release_id,
+                "tracer_resource_id": slot.tracer.resource_id,
+                "requested_samples": len(rows),
+                "requested_rounds": 1,
+                "attempted_sample_ids": attempted,
+                "completed_samples": len(preceding),
+                "completed_sample_ids": preceding,
+                "failed_samples": 1,
+                "failed_sample_ids": [failed],
+                "error": error,
+                "collecting_batch": AcquisitionBatch(index=0, sample_ids=ids),
+            }
+        )
+    )
+    storage = _BatchStorage(
+        {
+            "datasets/avi/train.jsonl": _jsonl(rows),
+            **{f"datasets/avi/images/{i}.jpg": b"image" for i in range(len(rows))},
+        },
+        interrupt_once=False,
+    )
+    source = JsonlAcquisitionSampleSource(storage)
+    task_ids = [
+        _platform_task_id(simulation.simulation_id, sample)
+        for sample in source.load(
+            source=simulation.source, splits=["train"], limit=len(rows)
+        )
+    ]
+    retry_unadmitted = partially_flushed or evidence in {
+        "unadmitted",
+        "missing_prior_span",
+        "counted_before_retry",
+        "inflight_before_retry",
+    }
+    completions = [(task_id, "OK") for task_id in task_ids[:failed_index]]
+    if not retry_unadmitted or evidence == "counted_before_retry":
+        completions.append((task_ids[failed_index], "ERROR"))
+    sent: list[str] = []
+    status = TracerCollectionStatus(
+        capacity=12,
+        buffer_size=len(rows),
+        batch_mode=True,
+        inflight_count=int(evidence == "inflight_before_retry"),
+    )
+
+    def persist_completions(*, omit: str | None = None) -> None:
+        shard = BytesIO()
+        parquet.write_table(
+            pa.Table.from_pylist(
+                [
+                    {
+                        "name": "llm.completion",
+                        "rollout_id": rollout,
+                        "status": completion_status,
+                        "attributes": "{}",
+                    }
+                    for rollout, completion_status in completions
+                    if rollout != omit
+                ]
+            ),
+            shard,
+        )
+        storage.files["/EchoMind/tracer-1/data/spans/0/spans_buffered.parquet"] = (
+            shard.getvalue()
+        )
+
+    if retry_unadmitted and evidence != "missing_prior_span":
+        persist_completions(omit=task_ids[1] if partially_flushed else None)
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/status":
+            sealed = len(completions) == len(rows)
+            return httpx.Response(
+                200,
+                json=status.model_copy(
+                    update={
+                        "current_batch_index": int(sealed),
+                        "collected_data_size": (
+                            0
+                            if sealed
+                            else len(completions) - (evidence == "wrong_count")
+                        ),
+                    }
+                ).model_dump(),
+            )
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"data": [{"id": "tracer-model"}]})
+        if request.url.path == "/end_task":
+            task_id = json.loads(request.content)["task_id"]
+            completions.append((task_id, "OK"))
+            return httpx.Response(200, json={"task_id": task_id})
+        assert request.url.path == "/v1/chat/completions"
+        task_id = request.headers["X-Task-ID"]
+        sent.append(task_id)
+        if task_id != task_ids[-1]:
+            progress = store.load(
+                project_id=project_id, simulation_id=simulation.simulation_id
+            )
+            assert progress.attempted_sample_ids.count(failed) == 1
+            if retry_unadmitted:
+                assert progress.buffered_labeled_error_sample_ids == []
+            else:
+                assert progress.buffered_labeled_error_sample_ids == [failed]
+                assert progress.completed_sample_ids == preceding
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "prediction"}}]}
+            )
+        completions.append((task_id, "ERROR"))
+        persist_completions(omit=task_id if evidence == "missing_span" else None)
+        storage.files["/EchoMind/tracer-1/data/project-batches/0.json"] = (
+            b'{"batch_index":0}'
+        )
+        return httpx.Response(500)
+
+    scheduler = _FakeScheduler()
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        runner = AcquisitionSimulationRunner(
+            projects_root=str(tmp_path),
+            project=project,
+            published=published,
+            slot=slot,
+            tracer_secret="tracer-secret",
+            sample_source=source,
+            batch_materializer=TracerBatchMaterializer(storage),
+            batch_control=Mock(),
+            scheduler=cast(RuntimeGraphScheduler, scheduler),
+            platform_batch_trigger=True,
+            backpressure_timeout_seconds=0,
+            transport=HttpTracerAcquisitionTransport(client=client),
+            recover_labeled_error_sample_id=failed,
+            continue_after_buffered_labeled_errors=True,
+            retry_unadmitted_labeled_error=retry_unadmitted,
+        )
+        result = runner.run(simulation)
+
+    expected_sends = {
+        "complete": task_ids[2:],
+        "missing_span": task_ids[2:],
+        "unadmitted": task_ids[1:],
+        "pre_send_image_read": task_ids[failed_index:],
+    }
+    assert sent == expected_sends.get(evidence, []), result.error
+    if evidence in {"complete", "unadmitted", "pre_send_image_read"}:
+        assert result.status == "succeeded"
+        assert result.completed_samples == len(rows)
+        assert set(result.completed_sample_ids) == set(ids)
+        assert result.attempted_sample_ids == ids
+        assert result.recovered_labeled_error_sample_ids == (
+            [ids[-1]] if retry_unadmitted else [failed, ids[-1]]
+        )
+        assert result.buffered_labeled_error_sample_ids == []
+        assert list(scheduler.runs) == ["batch-00000000"]
+        directory = result.batches["batch-00000000"].input_directory
+        assert directory is not None
+        data = storage.files[f"{directory.removeprefix('/workspace')}/train.jsonl"]
+        assert [
+            (row["id"], row["gt"]) for row in map(json.loads, data.splitlines())
+        ] == [(row["id"], row["gt"]) for row in rows]
+    else:
+        assert result.status == "paused"
+        assert result.recovered_labeled_error_sample_ids == []
+        assert result.graph_run_ids == []
+        assert scheduler.runs == {}
+        assert storage.written == []
+        if retry_unadmitted:
+            assert result.attempted_sample_ids == attempted
+            assert result.completed_sample_ids == preceding
+            assert result.failed_sample_ids == [failed]
+            reason = (
+                "has not persisted all expected completions"
+                if evidence in {"missing_prior_span", "unknown_unflushed"}
+                else "has not ruled out admission of the failed sample"
+            )
+        else:
+            reason = (
+                "does not match its reserved attempts"
+                if evidence == "wrong_count"
+                else "has not persisted all expected completions"
+            )
+        assert reason in (result.error or "")
+
+
+@pytest.mark.parametrize(
     ("platform_batch_trigger", "dataset_labels", "fixed_validation"),
     [
         (False, False, False),
@@ -865,9 +1220,12 @@ class _MemoryReader:
 
 
 class _BatchStorage(_MemoryReader):
-    def __init__(self, files: Mapping[str, bytes]) -> None:
+    def __init__(
+        self, files: Mapping[str, bytes], *, interrupt_once: bool = True
+    ) -> None:
         super().__init__(files)
         self.written: list[str] = []
+        self.interrupt_once = interrupt_once
 
     def read(self, path: str) -> bytes:
         if path not in self.files:
@@ -883,7 +1241,11 @@ class _BatchStorage(_MemoryReader):
 
     def write(self, path: str, payload: bytes) -> None:
         basename = path.rsplit("/", 1)[-1]
-        if basename == "val.jsonl" and self.written == ["train.jsonl"]:
+        if (
+            self.interrupt_once
+            and basename == "val.jsonl"
+            and self.written == ["train.jsonl"]
+        ):
             self.written.append("interrupted")
             raise OSError("simulated interrupted upload")
         if self.written and self.written[-1] == "interrupted":

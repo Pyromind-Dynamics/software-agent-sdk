@@ -36,6 +36,9 @@ from pyromind_agent_server.echomind_projects import (
     ProjectStore,
 )
 from pyromind_agent_server.echomind_publication import (
+    FOLLOW_SERVING_MODEL_CONFIG,
+    PublicationIssue,
+    PublicationValidationError,
     RuntimeContractUpgradeDraft,
     _source_graph_digest,
     build_runtime_contract_draft,
@@ -53,6 +56,7 @@ from pyromind_agent_server.echomind_train_runtime import (
     TrainWorkflowSpec,
     prepare_workflow_for_submission,
 )
+from pyromind_common.platform.checkpoint_graph import training_base_model_binding
 from pyromind_common.platform.recipe import read_prepared_dataset_recipe
 from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
@@ -119,6 +123,9 @@ class ConsolidationProposal(BaseModel):
     )
     fixed_validation_path: str | None = Field(
         default=None, exclude_if=lambda v: v is None
+    )
+    follow_serving_model: bool = Field(
+        default=False, strict=True, exclude_if=lambda value: not value
     )
     evidence_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     dataset_runtime: JsonObject
@@ -216,6 +223,9 @@ class ConsolidationRecipe(BaseModel):
 class ConsolidationReview(BaseModel):
     context: ConsolidationContext
     proposal_path: str
+    follow_serving_model: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     proposal_sha256: str | None = None
     draft: RuntimeContractUpgradeDraft | None = None
     issue: str | None = None
@@ -627,6 +637,20 @@ def compile_consolidation(
         _validate_stage_config(
             node, config, inputs, provenance.task_id, provenance.definition_sha256
         )
+        if node.type == "train" and proposal.follow_serving_model:
+            try:
+                config = _with_serving_model_replay(config, context.base_model)
+            except (AttributeError, KeyError, TypeError, ValueError) as exc:
+                raise PublicationValidationError(
+                    [
+                        PublicationIssue(
+                            code="serving_model_train_invalid",
+                            message=f"Train {node.id} could not bind the verified "
+                            f"serving model input. {str(exc)[:1500]}",
+                            node_id=node.id,
+                        )
+                    ]
+                ) from exc
         node_config = {
             **node.config,
             executor: {**config, "checkpoint_evaluation": True}
@@ -635,6 +659,10 @@ def compile_consolidation(
             else config,
             "development_evidence": provenance.model_dump(mode="json"),
         }
+        if node.type in {"train", "evaluator"}:
+            node_config.pop(FOLLOW_SERVING_MODEL_CONFIG, None)
+            if proposal.follow_serving_model:
+                node_config[FOLLOW_SERVING_MODEL_CONFIG] = True
         if node.type == "dataset":
             for field in (
                 "batch_label_source",
@@ -676,6 +704,31 @@ def compile_consolidation(
         publication_mode="production",
     )
     return draft
+
+
+def _with_serving_model_replay(config: JsonObject, base_model: str) -> JsonObject:
+    declaration = config.get("replay_binding")
+    if declaration is None:
+        return config
+    replay = ReplayBinding.model_validate(declaration)
+    if "base_model" in replay.input_names():
+        return config
+    workflow = config.get("workflow")
+    if not isinstance(workflow, dict):
+        raise ValueError("The Train replay needs its archived source graph.")
+    binding = training_base_model_binding(workflow)
+    if binding is None or normalize_workspace_path(binding[1]) != base_model:
+        raise ValueError(
+            "The archived Studio model_path differs from the research base model."
+        )
+    path, archived_value = binding
+    replay = replay.model_copy(
+        update={
+            "workflow_bindings": {**replay.workflow_bindings, path: "base_model"},
+            "original_inputs": {**replay.original_inputs, "base_model": archived_value},
+        }
+    )
+    return {**config, **replay_runtime_config(workflow, replay)}
 
 
 def validate_consolidation_stage(

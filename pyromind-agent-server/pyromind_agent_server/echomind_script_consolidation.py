@@ -59,6 +59,9 @@ from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 class ConsolidationCompilation(BaseModel):
     evidence_sha256: str
+    follow_serving_model: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     proposal: ConsolidationProposal | None = None
     dataset_replay: ConsolidationDatasetReplay | None = None
     stages: tuple[ConsolidationStageStatus, ...]
@@ -75,6 +78,9 @@ class ConsolidationCompilation(BaseModel):
         return ConsolidationReview(
             context=context,
             proposal_path=context.proposal_path,
+            follow_serving_model=(
+                proposal.follow_serving_model if proposal else self.follow_serving_model
+            ),
             stages=self.stages,
             blockers=self.blockers,
             assets=self.assets,
@@ -207,6 +213,7 @@ def build_script_compilation(
     request_context: RequestContext,
     *,
     versions: Versions | None,
+    follow_serving_model: bool = False,
     recipe: ConsolidationRecipe | None = None,
     read_replay_file: Callable[[str], bytes] | None = None,
     check_replay: Callable[[DatasetRecipeReceipt], bytes] | None = None,
@@ -457,6 +464,7 @@ def build_script_compilation(
     if blockers:
         return ConsolidationCompilation(
             evidence_sha256=context.evidence_sha256,
+            follow_serving_model=follow_serving_model,
             stages=stages,
             blockers=tuple(blockers),
             assets=assets,
@@ -482,6 +490,7 @@ def build_script_compilation(
             else "batch"
         ),
         fixed_validation_path=(policy.fixed_validation_path if policy else None),
+        follow_serving_model=follow_serving_model,
         evidence_sha256=context.evidence_sha256,
         dataset_runtime=verified["dataset"],
         train_runtime=verified["train"],
@@ -518,6 +527,7 @@ def build_script_compilation(
         )
         return ConsolidationCompilation(
             evidence_sha256=context.evidence_sha256,
+            follow_serving_model=follow_serving_model,
             stages=tuple(
                 row.model_copy(update={"status": "blocked"})
                 if row.stage in blocked_stages
@@ -532,6 +542,7 @@ def build_script_compilation(
         )
     return ConsolidationCompilation(
         evidence_sha256=context.evidence_sha256,
+        follow_serving_model=follow_serving_model,
         stages=stages,
         blockers=(),
         proposal=proposal,

@@ -22,6 +22,7 @@ from pyromind_agent_server.echomind_graph_runs import (
     GraphRunRepairHandoff,
     GraphRunRepairRestart,
     GraphRunStore,
+    GraphRunTrainingBase,
     GraphRunTrigger,
     ProviderReportedTaskStatus,
     RuntimeFailure,
@@ -32,6 +33,7 @@ from pyromind_agent_server.echomind_lineage_submission import (
     observe_platform_submission,
 )
 from pyromind_agent_server.echomind_projects import (
+    SERVING_MODEL_INPUT,
     ProjectInfo,
     ProjectNode,
     ProjectNodeInput,
@@ -72,6 +74,10 @@ from pyromind_agent_server.echomind_storage import (
     canonical_sha256,
 )
 from pyromind_runtime.domain.echomind_deployments import TERMINAL_DEPLOYMENT_STATUSES
+from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
+    normalize_workspace_path,
+)
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 from pyromind_runtime.infrastructure.file_product_store import ProductStoreError
 
@@ -190,19 +196,31 @@ class RuntimeGraphScheduler:
                 execution_mode=execution_mode,
                 require_runtime_slot=trigger == "tracer_batch",
             )
-            run = self.graph_run_store.create(
-                lineage_recording=lineage_enabled(project_id),
-                lineage_cluster=project.project.cluster,
+            run = self.graph_run_store.find_start(
                 project_id=project_id,
-                release_id=published.release_id,
-                release_digest=published.content_sha256,
                 request_id=request_id,
                 trigger=trigger,
-                execution_mode=execution_mode,
-                inputs=inputs,
                 source_tracer_resource_id=source_tracer_resource_id,
                 source_batch_id=source_batch_id,
             )
+            if run is None:
+                training_base = self._snapshot_training_base(published)
+                if training_base is not None:
+                    inputs = {**inputs, SERVING_MODEL_INPUT: training_base.model_uri}
+                run = self.graph_run_store.create(
+                    lineage_recording=lineage_enabled(project_id),
+                    lineage_cluster=project.project.cluster,
+                    project_id=project_id,
+                    release_id=published.release_id,
+                    release_digest=published.content_sha256,
+                    request_id=request_id,
+                    trigger=trigger,
+                    execution_mode=execution_mode,
+                    inputs=inputs,
+                    source_tracer_resource_id=source_tracer_resource_id,
+                    source_batch_id=source_batch_id,
+                    training_base=training_base,
+                )
             if run.lineage_recording:
                 archive_release(self.projects_root, published)
             if run.execution_mode != execution_mode:
@@ -716,6 +734,13 @@ class RuntimeGraphScheduler:
                 failed_stages,
                 key=lambda stage: (stage.attempt, stage.created_at),
             )
+            next_inputs = dict(run.inputs if inputs is None else inputs)
+            if run.training_base is not None:
+                model_uri = run.training_base.model_uri
+                if next_inputs.setdefault(SERVING_MODEL_INPUT, model_uri) != model_uri:
+                    raise RuntimeSchedulerError(
+                        "Retry cannot change the round's training base model."
+                    )
             cleanup_error = self._cancel_checkpoint_dependents(
                 published, run, failed_stage
             )
@@ -728,7 +753,6 @@ class RuntimeGraphScheduler:
                     + f"; {cleanup_error}",
                 )
             node = _published_node(published, failed_stage.node_id)
-            next_inputs = dict(run.inputs if inputs is None else inputs)
             resumable_task = _credential_blocked_task(failed_stage)
             if next_inputs != run.inputs:
                 if resumable_task is not None:
@@ -1047,6 +1071,58 @@ class RuntimeGraphScheduler:
             raise RuntimeSchedulerError(
                 "RuntimeSlot is not ready for this published release"
             )
+
+    def _snapshot_training_base(
+        self, published: PublishedGraph
+    ) -> GraphRunTrainingBase | None:
+        if not any(
+            port.binding.kind == "runtime_slot"
+            and port.binding.name == SERVING_MODEL_INPUT
+            for node in published.nodes
+            for port in node.inputs.values()
+        ):
+            return None
+        project_id = published.project_id
+        slot = self.runtime_slot_store.load_optional(project_id)
+        serving = slot.serving_inference if slot is not None else None
+        if (
+            slot is None
+            or slot.status != "ready"
+            or slot.active_release_id != published.release_id
+            or serving is None
+            or not serving.model_uri
+            or not serving.resource_id
+            or slot.tracer is None
+            or slot.tracer.target_inference_resource_id != serving.resource_id
+        ):
+            raise RuntimeSchedulerError(
+                "A verified serving model is required to start this training round"
+            )
+        try:
+            model_uri = normalize_workspace_path(serving.model_uri, field="model_uri")
+        except StoragePathError as exc:
+            raise RuntimeSchedulerError(
+                "The serving model must have a training-compatible Storage path"
+            ) from exc
+        deployment = next(
+            (
+                record
+                for record in reversed(
+                    FileDeploymentStore(self.projects_root).list(project_id)
+                )
+                if record.status == "succeeded"
+                and record.target is not None
+                and record.target.resource_id == serving.resource_id
+                and record.target.model_uri == serving.model_uri
+            ),
+            None,
+        )
+        return GraphRunTrainingBase(
+            model_uri=model_uri,
+            inference_resource_id=serving.resource_id,
+            deployment_id=deployment.deployment_id if deployment is not None else None,
+            candidate_id=deployment.candidate_id if deployment is not None else None,
+        )
 
     def _advance_locked(
         self,

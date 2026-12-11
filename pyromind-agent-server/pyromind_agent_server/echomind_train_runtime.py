@@ -402,13 +402,39 @@ def build_train_workflow_spec(
         owner_user_id=None,
     )
     config = _runtime_config(context.node.config, config_key)
-    if config.get("checkpoint_evaluation"):
-        config = checkpoint_train_config(config)
     task_name = (
         _task_name(task_run.idempotency_key, prefix=task_name_prefix)
         if task_run is not None
         else str(config.get("task_name") or pending_task_name)
     )
+    spec = configured_train_workflow_spec(
+        config,
+        context=context,
+        task_name=task_name,
+        conversation_id=project.project.conversation_id,
+        cluster=project.project.cluster,
+        owner_user_id=project.project.owner_user_id,
+        runtime_name=runtime_name,
+        output_input_name=output_input_name,
+    )
+    if spec.workflow is not None:
+        prepare_workflow_for_submission(spec.workflow, spec=spec)
+    return spec
+
+
+def configured_train_workflow_spec(
+    config: Mapping[str, Any],
+    *,
+    context: RuntimeStageContext,
+    task_name: str,
+    conversation_id: str,
+    cluster: str,
+    owner_user_id: str | None = None,
+    runtime_name: str = "Train",
+    output_input_name: str = "trained_model_uri",
+) -> TrainWorkflowSpec:
+    if config.get("checkpoint_evaluation"):
+        config = checkpoint_train_config(config)
     bindings = _bindings(config.get("workflow_bindings"))
     for port in bindings.values():
         if port not in context.inputs:
@@ -440,11 +466,11 @@ def build_train_workflow_spec(
         if config.get("replay_binding") is not None
         else None
     )
-    spec = TrainWorkflowSpec(
+    return TrainWorkflowSpec(
         task_name=task_name,
-        conversation_id=project.project.conversation_id,
-        cluster=project.project.cluster,
-        owner_user_id=project.project.owner_user_id,
+        conversation_id=conversation_id,
+        cluster=cluster,
+        owner_user_id=owner_user_id,
         workflow=_workflow_definition(config.get("workflow")),
         workflow_path=(_optional_string(config.get("workflow_path"))),
         wandb_credential_task_id=config.get("wandb_credential_task_id"),
@@ -465,9 +491,6 @@ def build_train_workflow_spec(
         template_values=_template_values(context=context, output_uri=output_uri),
         asset_sha256=dict(replay.assets) if replay is not None else {},
     )
-    if spec.workflow is not None:
-        prepare_workflow_for_submission(spec.workflow, spec=spec)
-    return spec
 
 
 def checkpoint_train_config(config: Mapping[str, Any]) -> dict[str, Any]:

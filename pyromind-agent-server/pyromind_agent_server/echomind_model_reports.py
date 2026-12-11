@@ -353,7 +353,7 @@ def _input_uri(
     if definition is None:
         return None
     binding = definition.binding
-    if binding.kind == "run_input":
+    if binding.kind in {"run_input", "runtime_slot"}:
         value = run.inputs.get(binding.name or "")
         return value if isinstance(value, str) else None
     if binding.kind == "literal":
