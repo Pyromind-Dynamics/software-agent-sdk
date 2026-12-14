@@ -12,9 +12,9 @@ from pyromind_common.platform.auth import (
     add_request_context_to_user,
     get_current_login_user_from_token,
     get_dev_login_user_from_headers,
-    get_env_value,
     parse_auth_token_from_cookie_header,
 )
+from pyromind_common.sdk.utils.env_util import is_pre
 from pyromind_common.tools.utils.platform_env import (
     cluster_header,
     platform_cluster_route,
@@ -94,7 +94,7 @@ def authenticate_request(request: Request, session_api_key: str | None) -> None:
         return
 
     session_key_valid = is_session_api_key_valid(config, session_api_key)
-    if not session_key_valid or get_env_value() == "pre":
+    if not session_key_valid or is_pre():
         token = get_pyromind_jwt_token_from_request(request)
         if (user := verify_pyromind_jwt_token(config, token)) is not None:
             request.state.auth_method = "pyromind_jwt"
@@ -173,7 +173,7 @@ def check_workspace_session(
     session_key_valid = session_cookie_valid or is_session_api_key_valid(
         config, header_key
     )
-    if not session_key_valid or get_env_value() == "pre":
+    if not session_key_valid or is_pre():
         for candidate in (
             request.cookies.get(PYROMIND_AUTH_COOKIE_NAME),
             None if session_cookie_valid else cookie_key,
@@ -197,7 +197,7 @@ def get_workspace_session_cookie_value(request: Request) -> str:
     config: Config = request.app.state.config
     session_api_key = request.headers.get("x-session-api-key")
     session_key_valid = is_session_api_key_valid(config, session_api_key)
-    if not session_key_valid or get_env_value() == "pre":
+    if not session_key_valid or is_pre():
         token = get_pyromind_jwt_token_from_request(request)
         if verify_pyromind_jwt_token(config, token) is not None:
             return token or ""

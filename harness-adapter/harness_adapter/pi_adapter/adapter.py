@@ -45,7 +45,10 @@ from harness_adapter.pi_adapter.event_translator import (
     tool_operation_id,
     translate_runner_event,
 )
-from harness_adapter.pi_adapter.fixed_actor import FixedActorExecutionManager
+from harness_adapter.pi_adapter.fixed_actor import (
+    FixedActorExecutionManager,
+    actor_router_url,
+)
 from harness_adapter.pi_adapter.permissions import TerminalPermissionPolicy
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.platform_helper_bundle import prepare_host_sdk
@@ -111,6 +114,7 @@ from pyromind_common.platform.evaluation_jobs import (
 )
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
+from pyromind_common.sdk.utils.env_util import is_pre
 from pyromind_common.sdk.workspace.base import BaseWorkspace
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.pyromind_dataset.definition import (
@@ -435,8 +439,8 @@ def _stage_trace_env_enabled() -> bool:
 
 _PRE_ACTOR_ROUTER = "http://atenet-router.ate-system.svc.cluster.local"
 _PRE_ACTOR_TARGETS = {
-    "1000002036": "custom-user-1000002036/appv5",
-    "1000063388": "custom-user-1000063388/appv17",
+    "10000020": "custom-user-1000002036/appv5",
+    "10000633": "custom-user-1000063388/appv17",
 }
 
 
@@ -585,8 +589,9 @@ class PiAdapter:
                 Path(eval_delivery.__file__),
             )
         )
-        self._pre_actor_routing = (
-            self._terminal_backend == "sandbox" and os.getenv("APP_ENV") == "pre"
+        self._pre_actor_routing = is_pre()
+        router = (
+            os.getenv("PYROMIND_SANDBOX_ACTOR_URL", "").strip() or _PRE_ACTOR_ROUTER
         )
         self._conversation_owner = conversation_owner
         self._pre_actor_targets = (
@@ -594,7 +599,7 @@ class PiAdapter:
         )
         self._pre_actor_managers = {
             uid: FixedActorExecutionManager(
-                ActorTransport(_PRE_ACTOR_ROUTER, target),
+                ActorTransport(actor_router_url(router), target),
                 resource_roots=resource_roots,
                 sdk_ca_bundle=os.getenv("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE") or None,
             )
@@ -1357,7 +1362,7 @@ class PiAdapter:
         ]
 
     def _delegated_tool_specs(self, session: _PiSession) -> dict[str, Any]:
-        specs = self._business_tools.specs(sandbox=self._terminal_backend == "sandbox")
+        specs = self._business_tools.specs(sandbox=self._uses_sandbox(session.config))
         return {
             role["name"]: [spec for spec in specs if spec["name"] in role["tools"]]
             for role in self._delegated_definitions(session)
@@ -1387,7 +1392,7 @@ class PiAdapter:
                     and any(
                         spec["name"] == "sandbox_read_file"
                         for spec in self._business_tools.specs(
-                            sandbox=self._terminal_backend == "sandbox"
+                            sandbox=self._uses_sandbox(session.config)
                         )
                     )
                 )
@@ -2460,10 +2465,10 @@ class PiAdapter:
             return result
 
     def _tool_specs(self, session: _PiSession) -> list[dict[str, Any]]:
-        specs = self._business_tools.specs(sandbox=self._terminal_backend == "sandbox")
+        specs = self._business_tools.specs(sandbox=self._uses_sandbox(session.config))
         if self._platform_sdk_enabled(session):
             migrated_tools = SDK_ATOMIC_TOOL_NAMES
-            if self._terminal_backend == "os-sandbox":
+            if not self._uses_sandbox(session.config):
                 migrated_tools = migrated_tools - {"sandbox_terminal"}
             else:
                 migrated_tools = migrated_tools | SDK_REMOTE_STORAGE_TOOL_NAMES
@@ -2633,11 +2638,9 @@ class PiAdapter:
     def set_runtime_resource_proposer(self, callback: RuntimeResourceProposer) -> None:
         self._business_tools.set_runtime_resource_proposer(callback)
 
-    def _prepare_session_workspace(self, root: Path, *, create: bool) -> None:
-        return _prepare_workspace(
-            root,
-            create=create,
-            prepare_public_data=self._terminal_backend == "os-sandbox",
+    def _uses_sandbox(self, config: dict[str, Any]) -> bool:
+        return self._terminal_backend == "sandbox" or (
+            self._pre_actor_routing and "staging_actor_target" in config
         )
 
     def _sandbox_for(
@@ -2664,7 +2667,7 @@ class PiAdapter:
         return self._sandbox_for(session.files, session.config, session.context.user_id)
 
     async def _workspace(self, session: _PiSession) -> BaseWorkspace:
-        if self._terminal_backend == "sandbox":
+        if self._uses_sandbox(session.config):
             return await self._session_sandbox(session).workspace(
                 self._control_tool_context(session), session.files
             )
@@ -2674,7 +2677,7 @@ class PiAdapter:
 
     def _has_execution_workspace(self, session: _PiSession) -> bool:
         """False when a sandbox session never materialized its execution workspace."""
-        if self._terminal_backend == "os-sandbox":
+        if not self._uses_sandbox(session.config):
             return True
         sandbox = self._session_sandbox(session)
         if isinstance(sandbox, FixedActorExecutionManager):
@@ -2685,7 +2688,7 @@ class PiAdapter:
         return session.files.load_sandbox() is not None
 
     def _execution_workspace_root(self, session: _PiSession) -> str | None:
-        if self._terminal_backend != "sandbox":
+        if not self._uses_sandbox(session.config):
             return None
         sandbox = self._session_sandbox(session)
         live = sandbox.execution_workspace_path(session.session_id)
@@ -2706,7 +2709,7 @@ class PiAdapter:
         resumable. Container deletion happens only through the explicit delete
         path or the platform's own TTL cleanup.
         """
-        if self._terminal_backend != "sandbox":
+        if not self._uses_sandbox(session.config):
             return
         try:
             await self._session_sandbox(session).pause(
@@ -2721,7 +2724,7 @@ class PiAdapter:
 
     def _prewarm_sandbox(self, session: _PiSession) -> None:
         """Prepare the execution plane while the model reads the first message."""
-        if self._terminal_backend != "sandbox":
+        if not self._uses_sandbox(session.config):
             return
         self._session_sandbox(session).prewarm(
             self._control_tool_context(session), session.files
@@ -2729,7 +2732,7 @@ class PiAdapter:
 
     async def _discard_sandbox(self, session: _PiSession) -> None:
         """Delete a sandbox that failed before it became usable."""
-        if self._terminal_backend != "sandbox":
+        if not self._uses_sandbox(session.config):
             return
         try:
             await self._session_sandbox(session).delete(
@@ -2862,8 +2865,6 @@ class PiAdapter:
             await asyncio.to_thread(_write_workspace_text, workspace, relative, text)
 
     def _recorded_actor_workspace(self, conversation_id: str) -> ActorWorkspace | None:
-        if self._terminal_backend != "sandbox":
-            return None
         sandbox = self._sandbox
         if not self._pre_actor_routing and not isinstance(
             sandbox, FixedActorExecutionManager
@@ -2944,12 +2945,12 @@ class PiAdapter:
         *,
         max_bytes: int | None = None,
     ) -> str | None:
-        if self._terminal_backend != "sandbox":
+        root = self._safe_conversation_dir(handle.session_id)
+        config = PiSessionFiles(root).load_session()
+        if not self._uses_sandbox(config):
             return await self.read_workspace_text(
                 handle, path, context, max_bytes=max_bytes
             )
-        root = self._safe_conversation_dir(handle.session_id)
-        config = PiSessionFiles(root).load_session()
         extra = config.get("extra")
         return await self._read_stored_workspace_text(
             handle.session_id,
@@ -2967,7 +2968,7 @@ class PiAdapter:
         *,
         max_bytes: int | None = None,
     ) -> str | None:
-        if self._terminal_backend == "sandbox" and (
+        if self._uses_sandbox(session.config) and (
             isinstance(self._session_sandbox(session), FixedActorExecutionManager)
             or not self._has_execution_workspace(session)
             or (
@@ -2987,7 +2988,7 @@ class PiAdapter:
                 max_bytes=max_bytes,
             )
         except WorkspaceFileNotFoundError:
-            if self._terminal_backend == "sandbox":
+            if self._uses_sandbox(session.config):
                 return await self._read_stored_workspace_text(
                     session.session_id, session.extra, session.context, path, max_bytes
                 )
@@ -3001,7 +3002,10 @@ class PiAdapter:
         tool_name: str,
         arguments: dict[str, Any],
     ) -> dict[str, Any]:
-        if self._terminal_backend != "sandbox" or tool_name != "validate_workflow_dsl":
+        if (
+            not self._uses_sandbox(session.config)
+            or tool_name != "validate_workflow_dsl"
+        ):
             return arguments
         if arguments.get("dsl") is not None:
             return arguments
@@ -3116,9 +3120,7 @@ class PiAdapter:
         workspace, so staging a canvas must not materialize one; the sandbox
         runtime replays the staged DSL once the container is created.
         """
-        if self._terminal_backend != "sandbox" or self._has_execution_workspace(
-            session
-        ):
+        if self._has_execution_workspace(session):
             return False
         staging = session.files.load_pending_sandbox_staging() or {}
         source_id = staging.get("source_conversation_id")
@@ -3140,16 +3142,17 @@ class PiAdapter:
             raise ValueError(
                 "Pi SessionSpec.workspace_root must be the conversation directory"
             )
+        config = _session_config(spec)
+        if actor_target := self._pre_actor_targets.get(context.user_id):
+            config["staging_actor_target"] = actor_target
+        local = not self._uses_sandbox(config)
         session: _PiSession | None = None
         try:
-            self._prepare_session_workspace(root, create=True)
-            if self._terminal_backend == "os-sandbox":
+            _prepare_workspace(root, create=True, prepare_public_data=local)
+            if local:
                 self._apply_quota(root, spec.conversation_id)
             _prepare_pi_runtime_directories(root)
             files = PiSessionFiles(root)
-            config = _session_config(spec)
-            if actor_target := self._pre_actor_targets.get(context.user_id):
-                config["staging_actor_target"] = actor_target
             files.initialize(config)
             session = _PiSession(
                 spec.conversation_id,
@@ -3192,7 +3195,11 @@ class PiAdapter:
             raise
 
     def can_recover_on_read(self, context: RequestContext) -> bool:
-        return self._terminal_backend != "sandbox" or bool(_auth_token(context))
+        remote = (
+            self._terminal_backend == "sandbox"
+            or context.user_id in self._pre_actor_targets
+        )
+        return not remote or bool(_auth_token(context))
 
     def refresh_execution_context(
         self, handle: SessionHandle, context: RequestContext
@@ -3299,10 +3306,12 @@ class PiAdapter:
         require_api_key: bool = True,
     ) -> _PiSession:
         root = self._safe_conversation_dir(conversation_id)
-        self._prepare_session_workspace(root, create=False)
+        _prepare_workspace(root, create=False, prepare_public_data=False)
         _prepare_pi_runtime_directories(root)
         files = PiSessionFiles(root)
         config = files.load_session()
+        if not self._uses_sandbox(config):
+            _prepare_public_data(root)
         files.ensure_session_log()
         return _PiSession(
             conversation_id,
@@ -3684,9 +3693,9 @@ class PiAdapter:
         target_root = (self._conversation_root / spec.target_conversation_id).resolve()
         if target_root.parent != self._conversation_root:
             raise ValueError("unsafe Pi fork target")
-        sandbox_fork = self._terminal_backend == "sandbox"
+        sandbox_fork = self._uses_sandbox(source.config)
         if sandbox_fork:
-            self._prepare_session_workspace(target_root, create=True)
+            _prepare_workspace(target_root, create=True, prepare_public_data=False)
         else:
             _copy_public_data_for_fork(source.workspace_root, target_root)
         target: _PiSession | None = None
@@ -3867,7 +3876,7 @@ class PiAdapter:
         task_id = notification.task_id
         if notification.reset_attempt_budget:
             self._business_tools.reset_attempt_budget(session.workspace_root)
-            if self._terminal_backend == "sandbox" and self._has_execution_workspace(
+            if self._uses_sandbox(session.config) and self._has_execution_workspace(
                 session
             ):
                 await self._session_sandbox(session).push_debug_budget(
@@ -3950,7 +3959,7 @@ class PiAdapter:
         window, the sandbox is deleted and its persisted record cleared so a
         later attach rebuilds a fresh container.
         """
-        if self._terminal_backend != "sandbox":
+        if self._terminal_backend != "sandbox" and not self._pre_actor_routing:
             return
         conversation_id = handle.session_id
         try:
@@ -3959,6 +3968,8 @@ class PiAdapter:
             return
         files = PiSessionFiles(root)
         config = files.load_session()
+        if not self._uses_sandbox(config):
+            return
         tool_context = ToolExecutionContext(
             conversation_id=conversation_id,
             workspace_root=root,
@@ -4119,7 +4130,7 @@ class PiAdapter:
         system_prompt += "\n" + str(session.config.get("product_instructions", ""))
         if self._platform_sdk_enabled(session):
             system_prompt += "\n" + PLATFORM_SDK_INSTRUCTIONS
-        if self._terminal_backend == "sandbox":
+        if self._uses_sandbox(session.config):
             system_prompt += _sandbox_system_prompt(
                 SandboxSettings.from_extra(session.extra).mount_path,
                 session.session_id,
@@ -4168,7 +4179,9 @@ class PiAdapter:
                     else {}
                 ),
                 "workspace_root": str(session.workspace_root),
-                "terminal_backend": self._terminal_backend,
+                "terminal_backend": "sandbox"
+                if self._uses_sandbox(session.config)
+                else "os-sandbox",
                 "platform_sdk_enabled": self._platform_sdk_enabled(session),
                 "session_path": str(session.files.session_log_path),
                 "skills_directory": str(self._skills_directory),
@@ -4343,7 +4356,7 @@ class PiAdapter:
                     session.sdk_secrets.get_secret_value(name)
                 stage = "sdk_interpreter"
                 try:
-                    if self._terminal_backend == "sandbox":
+                    if self._uses_sandbox(session.config):
                         environment["PYROMIND_SDK_PYTHON"] = await sandbox.sdk_python(
                             context, session.files
                         )
@@ -4854,7 +4867,7 @@ class PiAdapter:
         tool_call_id: str | None = None,
         origin_run_id: str | None = None,
     ) -> JsonObject:
-        remote_debug = name == "workflow_debug" and self._terminal_backend == "sandbox"
+        remote_debug = name == "workflow_debug" and self._uses_sandbox(session.config)
         if remote_debug:
             await self._session_sandbox(session).debug_state_path(
                 context, session.files
@@ -5705,9 +5718,11 @@ def _prepare_workspace(
             f"PI_WORKSPACE_INVALID: conversation root resolves outside itself: {root}"
         )
     root.chmod(0o700)
-    if not prepare_public_data:
-        return
+    if prepare_public_data:
+        _prepare_public_data(root)
 
+
+def _prepare_public_data(root: Path) -> None:
     public_data = root / "public_data"
     if public_data.is_symlink():
         raise RuntimeError(

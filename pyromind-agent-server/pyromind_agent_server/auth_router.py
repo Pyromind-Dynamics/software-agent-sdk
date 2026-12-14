@@ -132,7 +132,7 @@ async def create_workspace_session(request: Request, response: Response) -> Resp
 
     Caller must already be authenticated by the parent router's dependency.
     The HttpOnly cookie carries a validated session API key or PyroMind JWT.
-    In pre, a valid Portal JWT takes priority when both credentials are present.
+    In pre and pre2, a valid Portal JWT takes priority over a session API key.
     """
     _set_workspace_cookie(
         response,

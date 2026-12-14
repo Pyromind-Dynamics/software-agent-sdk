@@ -79,6 +79,76 @@ async def test_persisted_plan_reads_use_the_recorded_actor_disk(tmp_path, monkey
         await adapter.read_persisted_workspace_text(handle, plan, context)
 
 
+async def test_pre2_routes_login_user_ids_with_os_sandbox_default(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("APP_ENV", "pre2")
+    monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_URL", "https://router.test/")
+    monkeypatch.setattr(FixedActorExecutionManager, "_prepare", lambda *_: None)
+    start = AsyncMock()
+    monkeypatch.setattr(pi_adapter_module.PiRunnerProcess, "start", start)
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    for user_id, target in (
+        ("10000020", "custom-user-1000002036/appv5"),
+        ("1000002036", None),
+        ("10000633", "custom-user-1000063388/appv17"),
+        ("1000063388", None),
+    ):
+        cid = f"chat-{user_id}"
+        root = tmp_path / cid
+        context = RequestContext(user_id=user_id)
+        await adapter.create_session(
+            SessionSpec(
+                conversation_id=cid,
+                user_id=user_id,
+                workspace_root=str(root),
+                model_configuration={"api_key": "fixture"},
+            ),
+            context,
+        )
+        config = PiSessionFiles(root).load_session()
+        assert config.get("staging_actor_target") == target
+        assert (root / "public_data").is_dir() == (target is None)
+        backend = "sandbox" if target else "os-sandbox"
+        assert start.call_args.args[0]["terminal_backend"] == backend
+        if target:
+            session = adapter._sessions[cid]
+            endpoint = await adapter._runner_request(session, "sandbox.ensure", {})
+            assert endpoint["base_url"] == "https://router.test"
+            assert endpoint["actor_target"] == target
+            restored = adapter._restored_session(
+                cid, context, None, require_api_key=False
+            )
+            assert adapter._session_sandbox(restored) is adapter._session_sandbox(
+                session
+            )
+
+
+async def test_pre2_keeps_existing_local_chat_on_its_original_workspace(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("APP_ENV", "pre2")
+    monkeypatch.setenv("LLM_API_KEY", "fixture")
+    start = AsyncMock()
+    monkeypatch.setattr(pi_adapter_module.PiRunnerProcess, "start", start)
+    root = tmp_path / "existing-chat"
+    files = PiSessionFiles(root)
+    files.initialize({"model": {"provider": "openai", "id": "gpt-5"}})
+    (root / "public_data").mkdir()
+    (root / "public_data/plan.txt").write_text("original")
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    context = RequestContext(user_id="10000633")
+    handle = await adapter.attach_session(root.name, context)
+    assert start.call_args.args[0]["terminal_backend"] == "os-sandbox"
+    assert "staging_actor_target" not in files.load_session()
+    assert (
+        await adapter.read_persisted_workspace_text(
+            handle, "public_data/plan.txt", context
+        )
+        == "original"
+    )
+
+
 @pytest.mark.parametrize("user_id", ["1001", "1002"])
 async def test_pre_actor_routes_pinned_sessions_and_preserves_dynamic_sessions(
     tmp_path, monkeypatch, user_id

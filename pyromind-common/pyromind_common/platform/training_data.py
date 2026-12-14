@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import runpy
 from pathlib import Path
 from typing import Literal
@@ -12,12 +13,26 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from pyromind_common.platform.paths import to_storage_api_path
 
 
-VERIFIER = Path(__file__).with_name("_training_verifier.py")
-if not VERIFIER.is_file():
-    VERIFIER = (
-        Path(__file__).resolve().parents[3]
-        / ".agents/skills/data-processing/scripts/preparation/verify_training_splits.py"
-    )
+def _training_verifier_path() -> Path:
+    module = Path(__file__).resolve()
+    packaged = module.with_name("_training_verifier.py")
+    if packaged.is_file():
+        return packaged
+
+    script = "data-processing/scripts/preparation/verify_training_splits.py"
+    configured = os.getenv("PYROMIND_SKILLS_PATH")
+    if configured:
+        candidate = Path(configured) / script
+        if candidate.is_file():
+            return candidate
+
+    bundled = module.parents[2] / ".agents/skills" / script
+    if bundled.is_file():
+        return bundled
+    return module.parents[3] / ".agents/skills" / script
+
+
+VERIFIER = _training_verifier_path()
 
 
 def normalized_collator(value: str | None) -> str | None:

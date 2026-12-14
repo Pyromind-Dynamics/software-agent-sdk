@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import runpy
 import subprocess
 import sys
 from email.parser import Parser
@@ -9,9 +10,41 @@ from io import StringIO
 from pathlib import Path
 from zipfile import ZipFile
 
+import pytest
 from packaging.requirements import Requirement
 
 from harness_adapter.pi_adapter import platform_helper_bundle as bundle
+
+
+@pytest.mark.parametrize("layout", ["installed", "frozen"])
+def test_helper_wheel_includes_training_verifier_outside_checkout(
+    tmp_path, monkeypatch, layout
+):
+    root = tmp_path / "site-packages"
+    module = root / "pyromind_common/platform/training_data.py"
+    module.parent.mkdir(parents=True)
+    module.write_bytes(
+        bundle.files("pyromind_common")
+        .joinpath("platform/training_data.py")
+        .read_bytes()
+    )
+    if layout == "installed":
+        skills = tmp_path / "agent-server/.agents/skills"
+        monkeypatch.setenv("PYROMIND_SKILLS_PATH", str(skills))
+    else:
+        skills = root / ".agents/skills"
+        monkeypatch.delenv("PYROMIND_SKILLS_PATH", raising=False)
+    script = skills / "data-processing/scripts/preparation/verify_training_splits.py"
+    script.parent.mkdir(parents=True)
+    script.write_bytes(b"def verify_existing_splits(): pass\n")
+    monkeypatch.setattr(bundle, "VERIFIER", runpy.run_path(str(module))["VERIFIER"])
+
+    wheel = bundle.build_platform_helper_wheel(tmp_path / "wheels")
+
+    with ZipFile(wheel.path) as archive:
+        assert archive.read("pyromind_common/platform/_training_verifier.py") == (
+            script.read_bytes()
+        )
 
 
 def test_helper_wheel_installs_and_imports_without_host_packages(tmp_path):

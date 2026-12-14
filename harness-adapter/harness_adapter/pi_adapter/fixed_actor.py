@@ -63,6 +63,21 @@ matches_receipt || exit 43
 """
 
 
+def actor_router_url(base: str) -> str:
+    url = urlsplit(base)
+    if (
+        url.scheme not in {"http", "https"}
+        or not url.hostname
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or any(ord(ch) < 33 for ch in base)
+    ):
+        raise ValueError("PYROMIND_SANDBOX_ACTOR_URL must be a router HTTP(S) URL")
+    return base.rstrip("/")
+
+
 class FixedActorExecutionManager:
     def __init__(
         self,
@@ -109,21 +124,10 @@ class FixedActorExecutionManager:
                 "Set PYROMIND_SANDBOX_ACTOR_URL and PYROMIND_SANDBOX_ACTOR_TARGET "
                 "together"
             )
-        url = urlsplit(base)
-        if (
-            url.scheme not in {"http", "https"}
-            or not url.hostname
-            or url.username is not None
-            or url.password is not None
-            or url.query
-            or url.fragment
-            or any(ord(ch) < 33 for ch in base)
-        ):
-            raise ValueError("PYROMIND_SANDBOX_ACTOR_URL must be a router HTTP(S) URL")
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", target):
             raise ValueError("PYROMIND_SANDBOX_ACTOR_TARGET requires account/actor")
         return cls(
-            ActorTransport(base.rstrip("/"), target),
+            ActorTransport(actor_router_url(base), target),
             resource_roots=resource_roots,
             sdk_ca_bundle=os.environ.get("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE", "").strip()
             or None,

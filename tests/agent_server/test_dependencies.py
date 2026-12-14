@@ -222,6 +222,7 @@ def test_check_session_api_key_stores_context_for_pyromind_jwt(monkeypatch):
     ("environment", "portal_cookie", "expected_user"),
     [
         ("pre", "valid", "42"),
+        ("pre2", "valid", "42"),
         ("pre", "invalid", None),
         ("pre", None, None),
         ("prod", "valid", None),
