@@ -182,7 +182,7 @@ class FixedActorExecutionManager:
     @staticmethod
     def _record(files: PiSessionFiles) -> dict[str, Any] | None:
         try:
-            return _load_object(files.directory / "actor-workspace.json")
+            return _load_object(files.actor_workspace_path)
         except FileNotFoundError:
             return None
 
@@ -275,9 +275,7 @@ class FixedActorExecutionManager:
             pending = files.load_pending_sandbox_staging()
             self._prepare(workspace, pending or {})
             if record is None:
-                _atomic_json(
-                    files.directory / "actor-workspace.json", self._endpoint(workspace)
-                )
+                _atomic_json(files.actor_workspace_path, self._endpoint(workspace))
             if pending is not None and files.load_pending_sandbox_staging() == pending:
                 files.clear_pending_sandbox_staging()
             return workspace

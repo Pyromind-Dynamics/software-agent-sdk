@@ -2,6 +2,9 @@ from collections.abc import Mapping
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import APIKeyCookie, APIKeyHeader
+
+from pyromind_agent_server.config import Config
+from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_common.platform.auth import (
     LOGIN_REQUIRED_DETAIL,
     PYROMIND_AUTH_COOKIE_NAME,
@@ -9,6 +12,7 @@ from pyromind_common.platform.auth import (
     add_request_context_to_user,
     get_current_login_user_from_token,
     get_dev_login_user_from_headers,
+    get_env_value,
     parse_auth_token_from_cookie_header,
 )
 from pyromind_common.tools.utils.platform_env import (
@@ -16,9 +20,6 @@ from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
 )
-
-from pyromind_agent_server.config import Config
-from pyromind_agent_server.service_context import ProductServiceContext
 
 
 # Cookie name used to authenticate the workspace static-file routes.
@@ -92,17 +93,18 @@ def authenticate_request(request: Request, session_api_key: str | None) -> None:
         request.state.current_user = dev_user
         return
 
-    if is_session_api_key_valid(config, session_api_key):
-        request.state.auth_method = "session_api_key"
-        return
+    session_key_valid = is_session_api_key_valid(config, session_api_key)
+    if not session_key_valid or get_env_value() == "pre":
+        token = get_pyromind_jwt_token_from_request(request)
+        if (user := verify_pyromind_jwt_token(config, token)) is not None:
+            request.state.auth_method = "pyromind_jwt"
+            request.state.current_user = add_request_context_to_user(
+                user, request.headers
+            )
+            return
 
-    pyromind_token = get_pyromind_jwt_token_from_request(request)
-    pyromind_user = verify_pyromind_jwt_token(config, pyromind_token)
-    if pyromind_user is not None:
-        request.state.auth_method = "pyromind_jwt"
-        request.state.current_user = add_request_context_to_user(
-            pyromind_user, request.headers
-        )
+    if session_key_valid:
+        request.state.auth_method = "session_api_key"
         return
 
     if not is_auth_configured(config):
@@ -167,21 +169,24 @@ def check_workspace_session(
         request.state.current_user = dev_user
         return
 
-    for candidate in (header_key, cookie_key):
-        if is_session_api_key_valid(config, candidate):
-            return
+    session_cookie_valid = is_session_api_key_valid(config, cookie_key)
+    session_key_valid = session_cookie_valid or is_session_api_key_valid(
+        config, header_key
+    )
+    if not session_key_valid or get_env_value() == "pre":
+        for candidate in (
+            request.cookies.get(PYROMIND_AUTH_COOKIE_NAME),
+            None if session_cookie_valid else cookie_key,
+        ):
+            if (user := verify_pyromind_jwt_token(config, candidate)) is not None:
+                request.state.auth_method = "pyromind_jwt"
+                request.state.current_user = add_request_context_to_user(
+                    user, request.headers
+                )
+                return
 
-    for candidate in (
-        request.cookies.get(PYROMIND_AUTH_COOKIE_NAME),
-        cookie_key,
-    ):
-        pyromind_user = verify_pyromind_jwt_token(config, candidate)
-        if pyromind_user is not None:
-            request.state.auth_method = "pyromind_jwt"
-            request.state.current_user = add_request_context_to_user(
-                pyromind_user, request.headers
-            )
-            return
+    if session_key_valid:
+        return
 
     if not is_auth_configured(config):
         return
@@ -191,14 +196,13 @@ def check_workspace_session(
 def get_workspace_session_cookie_value(request: Request) -> str:
     config: Config = request.app.state.config
     session_api_key = request.headers.get("x-session-api-key")
-    if is_session_api_key_valid(config, session_api_key):
-        return session_api_key or ""
+    session_key_valid = is_session_api_key_valid(config, session_api_key)
+    if not session_key_valid or get_env_value() == "pre":
+        token = get_pyromind_jwt_token_from_request(request)
+        if verify_pyromind_jwt_token(config, token) is not None:
+            return token or ""
 
-    token = get_pyromind_jwt_token_from_request(request)
-    if verify_pyromind_jwt_token(config, token) is not None:
-        return token or ""
-
-    return ""
+    return (session_api_key or "") if session_key_valid else ""
 
 
 def get_conversation_service(request: Request) -> ProductServiceContext:

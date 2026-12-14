@@ -3,14 +3,19 @@ Unit tests for dependency-based authentication functionality.
 Tests the check_session_api_key dependency with multiple session API keys support.
 """
 
+import jwt
+import pytest
 from fastapi import Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 
 from pyromind_agent_server import dependencies as dependencies_module
 from pyromind_agent_server.config import Config
 from pyromind_agent_server.dependencies import (
+    WORKSPACE_SESSION_COOKIE_NAME,
     check_session_api_key,
+    check_workspace_session,
     get_current_user_id,
+    get_workspace_session_cookie_value,
 )
 from pyromind_common.platform.auth import CurrentLoginUser
 
@@ -211,3 +216,62 @@ def test_check_session_api_key_stores_context_for_pyromind_jwt(monkeypatch):
         "cookie": "auth_token=portal-token; other=value",
         "x_cluster": "us-west-1#pre",
     }
+
+
+@pytest.mark.parametrize(
+    ("environment", "portal_cookie", "expected_user"),
+    [
+        ("pre", "valid", "42"),
+        ("pre", "invalid", None),
+        ("pre", None, None),
+        ("prod", "valid", None),
+    ],
+)
+def test_portal_identity_priority(
+    monkeypatch, environment, portal_cookie, expected_user
+):
+    secret = "fixture-signing-secret-for-portal-jwt"
+    monkeypatch.setenv("APP_ENV", environment)
+    monkeypatch.setenv("PYROMIND_WEB_SECRET_KEY", secret)
+    token = jwt.encode(
+        {"sub": "portal-user", "email": "user@example.test", "user_id": 42},
+        secret,
+        algorithm="HS256",
+    )
+    app = FastAPI()
+    app.state.config = Config(session_api_keys=["test-key"])
+
+    @app.get("/api", dependencies=[Depends(check_session_api_key)])
+    def api(request: Request):
+        return {
+            "user_id": get_current_user_id(request),
+            "workspace_cookie": get_workspace_session_cookie_value(request),
+        }
+
+    @app.get("/workspace", dependencies=[Depends(check_workspace_session)])
+    def workspace(request: Request):
+        return {"user_id": get_current_user_id(request)}
+
+    client = TestClient(app)
+    headers = {"X-Session-API-Key": "test-key"}
+    if portal_cookie is not None:
+        cookie_value = token if portal_cookie == "valid" else "invalid"
+        headers["Cookie"] = f"auth_token={cookie_value}"
+    api_response = client.get("/api", headers=headers)
+    assert api_response.status_code == 200
+    workspace_cookie = token if expected_user is not None else "test-key"
+    assert api_response.json() == {
+        "user_id": expected_user,
+        "workspace_cookie": workspace_cookie,
+    }
+
+    workspace_response = client.get("/workspace", headers=headers)
+    assert workspace_response.status_code == 200
+    assert workspace_response.json() == {"user_id": expected_user}
+
+    workspace_response = client.get(
+        "/workspace",
+        headers={"Cookie": f"{WORKSPACE_SESSION_COOKIE_NAME}={workspace_cookie}"},
+    )
+    assert workspace_response.status_code == 200
+    assert workspace_response.json() == {"user_id": expected_user}

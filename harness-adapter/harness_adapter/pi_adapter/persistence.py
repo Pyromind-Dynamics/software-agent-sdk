@@ -35,6 +35,7 @@ class PiSessionFiles:
         self.checkpoint_index_path = self.directory / "fork-index.json"
         self.completions_path = self.directory / "run-completions.json"
         self.sandbox_path = self.directory / "sandbox.json"
+        self.actor_workspace_path = self.directory / "actor-workspace.json"
         # Stages what the next sandbox creation has to replay: an optional fork
         # copy plus the workflow DSL. The file name predates workflow staging.
         self.sandbox_staging_path = self.directory / "sandbox-fork.json"

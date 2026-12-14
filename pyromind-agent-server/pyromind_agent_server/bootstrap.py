@@ -188,6 +188,9 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         ),
         apply_workspace_quota=ensure_conversation_quota,
         pipeline_runs=pipeline_runs,
+        conversation_owner=lambda conversation_id: FileProductStore(
+            service.conversations_dir / conversation_id
+        ).owner_id(),
     )
     pi_adapter.set_version_handler(version_call, execution_call)
 

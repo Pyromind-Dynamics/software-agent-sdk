@@ -29,6 +29,7 @@ from harness_adapter.checkpoint_merge import prepare_checkpoint_adapter
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
 from harness_adapter.pi_adapter.actor_workspace import (
     ActorStartupUnconfirmed,
+    ActorTransport,
     ActorWorkspace,
 )
 from harness_adapter.pi_adapter.business_tool_host import (
@@ -50,6 +51,7 @@ from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.platform_helper_bundle import prepare_host_sdk
 from harness_adapter.pi_adapter.protocol import (
     PROTOCOL_VERSION,
+    FixedActorUnavailable,
     SandboxAuthorizationRequired,
 )
 from harness_adapter.pi_adapter.report_browser import (
@@ -431,6 +433,13 @@ def _stage_trace_env_enabled() -> bool:
     )
 
 
+_PRE_ACTOR_ROUTER = "http://atenet-router.ate-system.svc.cluster.local"
+_PRE_ACTOR_TARGETS = {
+    "1000002036": "custom-user-1000002036/appv5",
+    "1000063388": "custom-user-1000063388/appv17",
+}
+
+
 class PiAdapter:
     def __init__(
         self,
@@ -445,6 +454,7 @@ class PiAdapter:
         pipeline_runs: Callable[[str], PipelineRuns] | None = None,
         workflow_call: WorkflowCall | None = None,
         resource_reporter: ResourceReporter | None = None,
+        conversation_owner: Callable[[str], str] | None = None,
     ) -> None:
         self._resource_reporter = resource_reporter
         if workflow_call is not None:
@@ -575,9 +585,24 @@ class PiAdapter:
                 Path(eval_delivery.__file__),
             )
         )
+        self._pre_actor_routing = (
+            self._terminal_backend == "sandbox" and os.getenv("APP_ENV") == "pre"
+        )
+        self._conversation_owner = conversation_owner
+        self._pre_actor_targets = (
+            dict(_PRE_ACTOR_TARGETS) if self._pre_actor_routing else {}
+        )
+        self._pre_actor_managers = {
+            uid: FixedActorExecutionManager(
+                ActorTransport(_PRE_ACTOR_ROUTER, target),
+                resource_roots=resource_roots,
+                sdk_ca_bundle=os.getenv("PYROMIND_SANDBOX_ACTOR_CA_BUNDLE") or None,
+            )
+            for uid, target in self._pre_actor_targets.items()
+        }
         fixed_actor = (
             FixedActorExecutionManager.from_env(resource_roots=resource_roots)
-            if self._terminal_backend == "sandbox"
+            if self._terminal_backend == "sandbox" and not self._pre_actor_routing
             else None
         )
         self._sandbox = fixed_actor or SandboxExecutionManager(
@@ -2615,9 +2640,32 @@ class PiAdapter:
             prepare_public_data=self._terminal_backend == "os-sandbox",
         )
 
+    def _sandbox_for(
+        self, files: PiSessionFiles, config: dict[str, Any], uid: str
+    ) -> FixedActorExecutionManager | SandboxExecutionManager:
+        if not self._pre_actor_routing:
+            return self._sandbox
+        pinned_target = config.get("staging_actor_target")
+        if pinned_target is None and not files.actor_workspace_path.is_file():
+            return self._sandbox
+        actor = self._pre_actor_managers.get(uid)
+        if actor is None or (
+            pinned_target is not None and pinned_target != self._pre_actor_targets[uid]
+        ):
+            raise FixedActorUnavailable(
+                "The Actor configured for this account has changed. "
+                "Start a new conversation."
+            )
+        return actor
+
+    def _session_sandbox(
+        self, session: _PiSession
+    ) -> FixedActorExecutionManager | SandboxExecutionManager:
+        return self._sandbox_for(session.files, session.config, session.context.user_id)
+
     async def _workspace(self, session: _PiSession) -> BaseWorkspace:
         if self._terminal_backend == "sandbox":
-            return await self._sandbox.workspace(
+            return await self._session_sandbox(session).workspace(
                 self._control_tool_context(session), session.files
             )
         if session.workspace is None:
@@ -2628,9 +2676,10 @@ class PiAdapter:
         """False when a sandbox session never materialized its execution workspace."""
         if self._terminal_backend == "os-sandbox":
             return True
-        if isinstance(self._sandbox, FixedActorExecutionManager):
+        sandbox = self._session_sandbox(session)
+        if isinstance(sandbox, FixedActorExecutionManager):
             return (
-                self._sandbox.recorded_workspace(session.session_id, session.files)
+                sandbox.recorded_workspace(session.session_id, session.files)
                 is not None
             )
         return session.files.load_sandbox() is not None
@@ -2638,11 +2687,12 @@ class PiAdapter:
     def _execution_workspace_root(self, session: _PiSession) -> str | None:
         if self._terminal_backend != "sandbox":
             return None
-        live = self._sandbox.execution_workspace_path(session.session_id)
+        sandbox = self._session_sandbox(session)
+        live = sandbox.execution_workspace_path(session.session_id)
         if live is not None:
             return live
-        if isinstance(self._sandbox, FixedActorExecutionManager):
-            actor = self._sandbox.recorded_workspace(session.session_id, session.files)
+        if isinstance(sandbox, FixedActorExecutionManager):
+            actor = sandbox.recorded_workspace(session.session_id, session.files)
             return actor.working_dir if actor is not None else None
         record = session.files.load_sandbox() or {}
         recorded = record.get("workspace_path")
@@ -2659,7 +2709,7 @@ class PiAdapter:
         if self._terminal_backend != "sandbox":
             return
         try:
-            await self._sandbox.pause(
+            await self._session_sandbox(session).pause(
                 self._control_tool_context(session), session.files
             )
         except Exception as exc:  # noqa: BLE001
@@ -2673,14 +2723,16 @@ class PiAdapter:
         """Prepare the execution plane while the model reads the first message."""
         if self._terminal_backend != "sandbox":
             return
-        self._sandbox.prewarm(self._control_tool_context(session), session.files)
+        self._session_sandbox(session).prewarm(
+            self._control_tool_context(session), session.files
+        )
 
     async def _discard_sandbox(self, session: _PiSession) -> None:
         """Delete a sandbox that failed before it became usable."""
         if self._terminal_backend != "sandbox":
             return
         try:
-            await self._sandbox.delete(
+            await self._session_sandbox(session).delete(
                 self._control_tool_context(session), session.files
             )
         except Exception as exc:  # noqa: BLE001
@@ -2810,12 +2862,28 @@ class PiAdapter:
             await asyncio.to_thread(_write_workspace_text, workspace, relative, text)
 
     def _recorded_actor_workspace(self, conversation_id: str) -> ActorWorkspace | None:
-        if self._terminal_backend != "sandbox" or not isinstance(
-            self._sandbox, FixedActorExecutionManager
+        if self._terminal_backend != "sandbox":
+            return None
+        sandbox = self._sandbox
+        if not self._pre_actor_routing and not isinstance(
+            sandbox, FixedActorExecutionManager
         ):
             return None
-        root = self._safe_conversation_dir(conversation_id)
-        return self._sandbox.recorded_workspace(conversation_id, PiSessionFiles(root))
+        files = PiSessionFiles(self._safe_conversation_dir(conversation_id))
+        if self._pre_actor_routing:
+            if (
+                not files.actor_workspace_path.is_file()
+                or self._conversation_owner is None
+            ):
+                return None
+            uid = self._conversation_owner(conversation_id)
+            try:
+                sandbox = self._sandbox_for(files, files.load_session(), uid)
+            except FixedActorUnavailable:
+                return None
+        if isinstance(sandbox, FixedActorExecutionManager):
+            return sandbox.recorded_workspace(conversation_id, files)
+        return None
 
     def recorded_workflow_storage(
         self, conversation_id: str
@@ -2900,7 +2968,7 @@ class PiAdapter:
         max_bytes: int | None = None,
     ) -> str | None:
         if self._terminal_backend == "sandbox" and (
-            isinstance(self._sandbox, FixedActorExecutionManager)
+            isinstance(self._session_sandbox(session), FixedActorExecutionManager)
             or not self._has_execution_workspace(session)
             or (
                 PurePosixPath(path) == PurePosixPath("public_data/workflowPLAN.json")
@@ -2970,26 +3038,35 @@ class PiAdapter:
         relative = PurePosixPath(path)
         if relative.is_absolute() or ".." in relative.parts or "\\" in path:
             raise ValueError("Path must stay inside the conversation workspace")
-        if isinstance(self._sandbox, FixedActorExecutionManager):
+        if self._pre_actor_routing or isinstance(
+            self._sandbox, FixedActorExecutionManager
+        ):
             files = PiSessionFiles(self._safe_conversation_dir(session_id))
-            workspace = self._sandbox.recorded_workspace(session_id, files)
-            if workspace is None:
-                return None
-            reader = RecordedActorReplayReader(
-                workspace,
-                max_read_bytes=max_bytes if max_bytes is not None else 2 * 1024 * 1024,
-                timeout=timeout,
-            )
-            try:
-                body = await asyncio.to_thread(
-                    reader.read_mounted_file,
-                    str(PurePosixPath(workspace.working_dir) / relative),
+            config = files.load_session() if self._pre_actor_routing else {}
+            sandbox = self._sandbox_for(files, config, context.user_id)
+            if isinstance(sandbox, FixedActorExecutionManager):
+                workspace = sandbox.recorded_workspace(session_id, files)
+                if workspace is None:
+                    return None
+                reader = RecordedActorReplayReader(
+                    workspace,
+                    max_read_bytes=max_bytes
+                    if max_bytes is not None
+                    else 2 * 1024 * 1024,
+                    timeout=timeout,
                 )
-                return body.decode("utf-8")
-            except EvaluationStorageMissingError:
-                return None
-            except EvaluationStorageUnavailableError as exc:
-                raise ProductRuntimeError("harness_operation_failed", str(exc)) from exc
+                try:
+                    body = await asyncio.to_thread(
+                        reader.read_mounted_file,
+                        str(PurePosixPath(workspace.working_dir) / relative),
+                    )
+                    return body.decode("utf-8")
+                except EvaluationStorageMissingError:
+                    return None
+                except EvaluationStorageUnavailableError as exc:
+                    raise ProductRuntimeError(
+                        "harness_operation_failed", str(exc)
+                    ) from exc
         if not context.cookie and not context.authorization:
             return None
         base_url = (
@@ -3071,6 +3148,8 @@ class PiAdapter:
             _prepare_pi_runtime_directories(root)
             files = PiSessionFiles(root)
             config = _session_config(spec)
+            if actor_target := self._pre_actor_targets.get(context.user_id):
+                config["staging_actor_target"] = actor_target
             files.initialize(config)
             session = _PiSession(
                 spec.conversation_id,
@@ -3628,6 +3707,9 @@ class PiAdapter:
                 "session_id": spec.target_conversation_id,
             }
             target_config.pop("resource_scope", None)
+            if self._pre_actor_routing and source.files.actor_workspace_path.is_file():
+                if actor_target := self._pre_actor_targets.get(context.user_id):
+                    target_config.setdefault("staging_actor_target", actor_target)
             target_files.initialize(target_config)
             if sandbox_fork:
                 target_files.save_pending_sandbox_staging(
@@ -3788,7 +3870,7 @@ class PiAdapter:
             if self._terminal_backend == "sandbox" and self._has_execution_workspace(
                 session
             ):
-                await self._sandbox.push_debug_budget(
+                await self._session_sandbox(session).push_debug_budget(
                     self._control_tool_context(session), session.files
                 )
         details = notification.model_dump(mode="json")
@@ -3888,7 +3970,9 @@ class PiAdapter:
             extra=dict(config.get("extra") or {}),
         )
         try:
-            await self._sandbox.delete(tool_context, files)
+            await self._sandbox_for(files, config, context.user_id).delete(
+                tool_context, files
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Pi sandbox purge failed conversation_id=%s error=%s",
@@ -4039,7 +4123,9 @@ class PiAdapter:
             system_prompt += _sandbox_system_prompt(
                 SandboxSettings.from_extra(session.extra).mount_path,
                 session.session_id,
-                fixed_actor=isinstance(self._sandbox, FixedActorExecutionManager),
+                fixed_actor=isinstance(
+                    self._session_sandbox(session), FixedActorExecutionManager
+                ),
             )
         recovery = session.attach_recovery
         tool_allowlist = session.config.get("tool_allowlist")
@@ -4217,12 +4303,13 @@ class PiAdapter:
             if not self._platform_sdk_enabled(session):
                 return {}
             context = self._control_tool_context(session)
+            sandbox = self._session_sandbox(session)
             try:
                 environment = await self._business_tools.sdk_environment(context)
             except PermissionError:
-                if isinstance(self._sandbox, FixedActorExecutionManager):
+                if isinstance(sandbox, FixedActorExecutionManager):
                     try:
-                        python = await self._sandbox.sdk_python(context, session.files)
+                        python = await sandbox.sdk_python(context, session.files)
                     except Exception as exc:
                         raise _sdk_setup_failure(
                             session.session_id, "sdk_interpreter", exc
@@ -4257,22 +4344,22 @@ class PiAdapter:
                 stage = "sdk_interpreter"
                 try:
                     if self._terminal_backend == "sandbox":
-                        environment[
-                            "PYROMIND_SDK_PYTHON"
-                        ] = await self._sandbox.sdk_python(context, session.files)
-                        if isinstance(self._sandbox, FixedActorExecutionManager):
-                            environment.update(self._sandbox.sdk_trust_environment())
-                            if processor := await self._sandbox.processor_python():
+                        environment["PYROMIND_SDK_PYTHON"] = await sandbox.sdk_python(
+                            context, session.files
+                        )
+                        if isinstance(sandbox, FixedActorExecutionManager):
+                            environment.update(sandbox.sdk_trust_environment())
+                            if processor := await sandbox.processor_python():
                                 environment["PYROMIND_TRAIN_PROCESSOR_PYTHON"] = (
                                     processor
                                 )
-                        workspace_path = self._sandbox.execution_workspace_path(
+                        workspace_path = sandbox.execution_workspace_path(
                             session.session_id
                         )
                         stage = "debug_budget_sync"
                         environment[
                             "PYROMIND_DEBUG_STATE_PATH"
-                        ] = await self._sandbox.debug_state_path(
+                        ] = await sandbox.debug_state_path(
                             context, session.files, initialize_only=True
                         )
                     else:
@@ -4621,7 +4708,7 @@ class PiAdapter:
             )
             return {"authorized": True}
         if method == "sandbox.ensure":
-            return await self._sandbox.ensure(
+            return await self._session_sandbox(session).ensure(
                 self._control_tool_context(session),
                 session.files,
                 refresh=params.get("refresh") is True,
@@ -4769,7 +4856,9 @@ class PiAdapter:
     ) -> JsonObject:
         remote_debug = name == "workflow_debug" and self._terminal_backend == "sandbox"
         if remote_debug:
-            await self._sandbox.debug_state_path(context, session.files)
+            await self._session_sandbox(session).debug_state_path(
+                context, session.files
+            )
         try:
             return await self._business_tools.execute(
                 name,
@@ -4780,7 +4869,9 @@ class PiAdapter:
             )
         finally:
             if remote_debug:
-                await self._sandbox.push_debug_budget(context, session.files)
+                await self._session_sandbox(session).push_debug_budget(
+                    context, session.files
+                )
 
     async def _tool_context(self, session: _PiSession) -> ToolExecutionContext:
         return replace(
