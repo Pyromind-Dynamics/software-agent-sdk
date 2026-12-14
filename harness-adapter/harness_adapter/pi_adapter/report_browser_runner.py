@@ -17,6 +17,7 @@ from playwright.sync_api import expect, sync_playwright
 
 
 ORIGIN = "https://eval-report.invalid"
+IMAGE_TYPES = ("image", "image_url", "input_image")
 ASSET_BRIDGE = """
 const frame = document.querySelector("iframe");
 window.addEventListener("message", async event => {
@@ -178,8 +179,7 @@ def validate(directory: Path) -> dict:
                         role == "user"
                         and isinstance(content, list)
                         and any(
-                            isinstance(part, dict)
-                            and part.get("type") in ("image", "image_url")
+                            isinstance(part, dict) and part.get("type") in IMAGE_TYPES
                             for part in content
                         )
                         and not viewer.locator(".conv-msg.role-user img").count()

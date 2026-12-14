@@ -7,8 +7,36 @@ import pytest
 
 from harness_adapter.pi_adapter.report_browser import validate_report_in_sandbox
 from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
-from pyromind_common.platform.evaluation_html import EvaluationHtml
+from pyromind_common.platform.evaluation_html import VIEWER, EvaluationHtml
 from pyromind_common.sdk.workspace.models import CommandResult
+
+
+def test_trajectory_viewer_keeps_extensionless_input_images():
+    subprocess.run(
+        ["node", "-"],
+        cwd=VIEWER,
+        text=True,
+        check=True,
+        timeout=10,
+        input="""
+const assert = require("node:assert/strict");
+global.window = global;
+require("./js/schema.js");
+require("./js/normalize.js");
+require("./js/adapters/to_atif.js");
+require("./js/adapters/atif.js");
+const message = [
+  {type: "input_image", src: "media/hash"},
+  {type: "input_image", source: {path: "media/other"}},
+];
+const episode = TrajAdapters.atif({
+  schema_version: "ATIF-v1.7", steps: [{source: "user", message}],
+});
+assert.deepEqual(episode.messages[0].parts.map(p => [p.type, p.url]), [
+  ["media", "media/hash"], ["media", "media/other"],
+]);
+""",
+    )
 
 
 @pytest.mark.parametrize("override", [False, True])

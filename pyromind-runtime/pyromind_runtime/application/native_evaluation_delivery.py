@@ -2,6 +2,7 @@
 
 from pathlib import PurePosixPath
 
+from pyromind_runtime.application.checkpoint_summary import checkpoint_attempt_matches
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     evaluation_dataset_path,
@@ -9,9 +10,93 @@ from pyromind_runtime.application.model_evaluation_plan import (
     model_evaluation_tasks,
     validate_evaluation_inputs,
 )
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.experiment_plans import ExperimentTask
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
+
+
+CheckpointModels = set[tuple[str, str, int | None]]
+
+
+def watched_checkpoint_models(
+    watch: dict, attempts: list[dict], observed_steps: set[int]
+) -> CheckpointModels:
+    """Only the initial Watch registration can establish a model for retries."""
+    directory = watch.get("directory")
+    if not directory:
+        return set()
+    return {
+        (row["checkpoint"], model, row["step"])
+        for row in attempts
+        if row["kind"] == "checkpoint"
+        and row["attempt"] == 1
+        and row["training_run"] == watch["training_run"]
+        and row["node"] == watch["config"]["node_id"]
+        and row["step"] in observed_steps
+        and row["checkpoint"] == f"{directory}/checkpoint-{row['step']}"
+        and checkpoint_attempt_matches(watch, row)
+        and row["config"].get("node_id") == row["node"]
+        and all(
+            row["config"].get(k) == row[k]
+            for k in ("training_run", "step", "checkpoint")
+        )
+        and isinstance(model := row["config"].get("model_path"), str)
+    }
+
+
+def bind_evaluation_model(
+    task: ExperimentTask,
+    runs: dict[str, ExperimentExecutionView],
+    config: dict,
+    *,
+    checkpoint_source: str | None = None,
+    watched_models: CheckpointModels | None = None,
+    selected_models: dict[str, CheckpointModels] | None = None,
+) -> list[dict]:
+    """Bind one request to current approved outputs without changing the snapshot."""
+    outputs = {
+        key: {**run.execution_outputs, **run.delivery_outputs}
+        for key, run in runs.items()
+        if run.state == "succeeded"
+    }
+    model, checkpoint = config.get("model_path"), config.get("checkpoint")
+    if not isinstance(model, str) or not model:
+        raise ValueError("Project evaluation requires a model path")
+    identity = (checkpoint, model, config.get("step"))
+    checkpoint_bound = checkpoint_source is None
+    for item in task.inputs:
+        if not item.task_id or not item.output_name or evaluation_role(item) != "model":
+            continue
+        source = runs.get(item.task_id)
+        if source is None:
+            continue
+        declared = outputs.get(item.task_id, {}).get(item.output_name)
+        if item.task_id == checkpoint_source:
+            if (
+                source.run_id == config.get("training_run")
+                and (
+                    source.state == "succeeded"
+                    or (
+                        source.platform_task_id
+                        and source.state
+                        in {"running", "waiting_platform", "waiting_analysis"}
+                    )
+                )
+                and _checkpoint_model_matches(identity, declared, watched_models)
+            ):
+                outputs.setdefault(item.task_id, {})[item.output_name] = model
+                checkpoint_bound = True
+        elif (
+            declared
+            and source.report_state == "ready"
+            and (selected_models or {}).get(source.run_id) == {identity}
+        ):
+            outputs[item.task_id][item.output_name] = model
+    if not checkpoint_bound:
+        raise ValueError("Checkpoint must belong to the approved training output")
+    return [{"id": key, "verified_outputs": value} for key, value in outputs.items()]
 
 
 def completed_model_evaluations(
@@ -20,35 +105,31 @@ def completed_model_evaluations(
     snapshot: ConversationSnapshot,
     attempts: list[dict],
     *,
-    selected_models: dict[str, set[tuple[str, str, int | None]]] | None = None,
+    selected_models: dict[str, CheckpointModels] | None = None,
+    watched_models: dict[str, CheckpointModels] | None = None,
     issues: dict[str, str] | None = None,
 ) -> dict[str, dict]:
     tasks = {task.id: task for task in project.plan.tasks}
-    required = model_evaluation_tasks(project, policy)
+    model_tasks = model_evaluation_tasks(project, policy)
     checkpoint_tasks = checkpoint_eval_tasks(project, policy)
     runs = {}
     for run in snapshot.experiment_executions or ():
         if (
             run.project_id == project.project_id
             and run.plan_sequence == project.plan_sequence
+            and run.role_id == "main"
         ):
             if run.task_id not in runs or (run.plan_attempt or 1) >= (
                 runs[run.task_id].plan_attempt or 1
             ):
                 runs[run.task_id] = run
-    rows = [
-        {
-            "id": key,
-            "verified_outputs": {**run.execution_outputs, **run.delivery_outputs},
-        }
-        for key, run in runs.items()
-        if run.state == "succeeded"
-    ]
     latest = {}
     for row in attempts:
         if row["kind"] not in {"test", "baseline", "checkpoint"}:
             continue
         config = row["config"]
+        checkpoint = row["kind"] == "checkpoint"
+        required = checkpoint_tasks if checkpoint else model_tasks
         task = tasks.get(row["node"])
         if task is None:
             candidates = [
@@ -61,11 +142,9 @@ def completed_model_evaluations(
             [task] = candidates
         if task is None or task.id not in required:
             continue
-        if row["kind"] == "checkpoint" and task.id not in checkpoint_tasks:
-            continue
         expected = evaluation_training_runs(project, task.id, runs)
         if config.get("training_run") not in expected:
-            if issues is not None:
+            if issues is not None and task.id not in latest:
                 issues[task.id] = (
                     "Evaluation does not belong to the current "
                     "plan task or training attempt"
@@ -77,47 +156,28 @@ def completed_model_evaluations(
         dataset = evaluation_dataset_path(dataset)
         if dataset is None:
             continue
-        bound_rows = {
-            item["id"]: {**item, "verified_outputs": dict(item["verified_outputs"])}
-            for item in rows
-        }
-        checkpoint_bound = row["kind"] != "checkpoint"
-        for item in task.inputs:
-            source = runs.get(item.task_id)
-            if evaluation_role(item) != "model" or source is None:
-                continue
-            if (
-                row["kind"] == "checkpoint"
-                and source.task_id == checkpoint_tasks[task.id]
-                and source.task_id in bound_rows
-                and _checkpoint_model_matches(
-                    row,
-                    source.run_id,
-                    bound_rows[source.task_id]["verified_outputs"].get(
-                        item.output_name
-                    ),
-                )
-            ):
-                bound_rows[source.task_id]["verified_outputs"][item.output_name] = model
-                checkpoint_bound = True
-                continue
-            selections = (selected_models or {}).get(source.run_id, set())
-            if (
-                len(selections) == 1
-                and (row["checkpoint"], model, config.get("step")) in selections
-                and source.state == "succeeded"
-                and source.report_state == "ready"
-                and source.task_id in bound_rows
-                and item.output_name in bound_rows[source.task_id]["verified_outputs"]
-            ):
-                bound_rows[source.task_id]["verified_outputs"][item.output_name] = model
-        if not checkpoint_bound:
+        if checkpoint and (
+            config.get("checkpoint") != row["checkpoint"]
+            or config.get("step") != row["step"]
+            or config.get("training_run") != row["training_run"]
+        ):
+            continue
+        try:
+            bound_rows = bind_evaluation_model(
+                task,
+                runs,
+                config,
+                checkpoint_source=checkpoint_tasks[task.id] if checkpoint else None,
+                watched_models=(watched_models or {}).get(task.id),
+                selected_models=selected_models,
+            )
+        except ValueError:
             continue
         try:
             validate_evaluation_inputs(
                 project,
                 task,
-                list(bound_rows.values()),
+                bound_rows,
                 model,
                 dataset,
                 require_bindings=True,
@@ -126,6 +186,8 @@ def completed_model_evaluations(
             if issues is not None:
                 issues[task.id] = str(error)
             continue
+        if issues is not None:
+            issues.pop(task.id, None)
         latest[task.id] = row
     result = {}
     for task_id, row in latest.items():
@@ -158,23 +220,25 @@ def completed_model_evaluations(
     return result
 
 
-def _checkpoint_model_matches(row: dict, training_run: str, output: object) -> bool:
-    checkpoint, model = row["checkpoint"], row["config"].get("model_path")
-    if (
-        row["config"].get("training_run") != training_run
-        or not isinstance(output, str)
-        or not isinstance(checkpoint, str)
-        or not isinstance(model, str)
-    ):
+def _checkpoint_model_matches(
+    identity: tuple, output: object, watched_models: CheckpointModels | None
+) -> bool:
+    checkpoint, model, step = identity
+    if not isinstance(checkpoint, str) or not isinstance(model, str):
         return False
     try:
-        root, checkpoint, model = (
-            PurePosixPath(to_storage_api_path(path))
-            for path in (output, checkpoint, model)
+        path = PurePosixPath(to_storage_api_path(checkpoint))
+        model_path = PurePosixPath(to_storage_api_path(model))
+        if watched_models is not None:
+            return identity in watched_models and model_path.is_relative_to(path.parent)
+        return (
+            isinstance(output, str)
+            and path.name == f"checkpoint-{step}"
+            and path.is_relative_to(to_storage_api_path(output))
+            and model_path.is_relative_to(path)
         )
     except ValueError:
         return False
-    return checkpoint.is_relative_to(root) and model.is_relative_to(root)
 
 
 def evaluation_training_runs(

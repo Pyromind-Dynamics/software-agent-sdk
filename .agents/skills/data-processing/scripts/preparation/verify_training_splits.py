@@ -317,10 +317,16 @@ def jsonl_source_ids(
     *,
     strict_fields: bool = False,
 ) -> dict[str, str]:
-    fields = fields or {}
+    configured = fields or {}
     identities = {}
     seen = set()
     for number, row in enumerate(rows(path), 1):
+        # Export column names are only hints when no source mapping was supplied.
+        fields = (
+            configured
+            if strict_fields
+            else {role: name for role, name in configured.items() if name in row}
+        )
         row = project_source_row(row, fields)
         for role in ("user_prompt_field", "system_prompt_field"):
             if (

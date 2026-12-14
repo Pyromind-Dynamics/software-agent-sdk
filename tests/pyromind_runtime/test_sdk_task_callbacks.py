@@ -890,12 +890,19 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
         ("evaluate", True),
         ("evaluate", False),
         ("no_report", True),
+        ("dual", True),
+        ("dual", False),
     ],
 )
 async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
     sdk_project_runtime, version_runtime, monkeypatch, owner, verified_predictions
 ):
     runtime, context, original = sdk_project_runtime
+    outputs = [{"name": "scores", "kind": "report"}]
+    if owner != "no_report":
+        outputs.append({"name": "case_predictions", "kind": "evaluation"})
+    if owner in {"dual", "no_report"}:
+        outputs.append({"name": "trajectory", "kind": "trajectory"})
     project = ProjectView.model_validate(
         {
             **original.model_dump(),
@@ -923,10 +930,7 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
                                 "output_name": "model",
                             }
                         ],
-                        "outputs": [
-                            {"name": "scores", "kind": "report"},
-                            {"name": "case_predictions", "kind": "evaluation"},
-                        ],
+                        "outputs": outputs,
                     },
                     {
                         "id": "compare",
@@ -1167,8 +1171,12 @@ async def test_checkpoint_eval_retry_delivers_new_report_without_a_ranking(
                 assert analysis.registered_report_ids
         if owner != "no_report":
             assert comparison.delivery_outputs["scores"] == f"/workspace{path}"
+        if owner in {"no_report", "dual"}:
+            assert comparison.delivery_outputs.get("trajectory") == (
+                predictions if verified_predictions else None
+            )
         version_ids.append(comparison.registered_report_ids[0])
-        if owner == "evaluate":
+        if owner in {"evaluate", "dual"}:
             assert consumer is not None
             assert comparison.platform_task_id is None
             assert comparison.report_evidence_key

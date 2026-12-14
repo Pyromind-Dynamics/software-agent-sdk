@@ -489,14 +489,11 @@ def _check_sft_training_data(
                     "SFT data or reader differs from the reviewed training_data; "
                     "update the plan before submitting"
                 )
-        spec = TrainingDataSpec(
+        spec = training_data or TrainingDataSpec(
             splits=splits,
             train_fields=fields,
-            split_unit=training_data.split_unit if training_data else "media",
-            group_fields=training_data.group_fields if training_data else (),
-            message_media=training_data.message_media
-            if training_data
-            else ("top_level" if messages and collator_entry else "inline"),
+            split_unit="media",
+            message_media="top_level" if messages and collator_entry else "inline",
             collator_entry=collator_entry,
         )
         verify_training_data(spec, WORKSPACE_ROOT)

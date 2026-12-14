@@ -137,6 +137,8 @@ from pyromind_runtime.application.checkpoint_ready import (
     refresh_watch,
 )
 from pyromind_runtime.application.checkpoint_summary import (
+    checkpoint_attempt_matches,
+    checkpoint_submission_blocker,
     comparison_evidence,
     deliver_checkpoint_comparison,
     load_checkpoint_baseline,
@@ -369,6 +371,10 @@ def _sandbox_system_prompt(
         "Storage mount to locate a skill script or a dataset: the skill "
         "documentation names the path to use."
     )
+
+
+class _EvaluationBindingError(ValueError):
+    """A registered attempt cannot yet be bound to its approved plan inputs."""
 
 
 @dataclass(slots=True)
@@ -1498,6 +1504,18 @@ class PiAdapter:
                             session.session_id,
                             session.context if row["kind"] == "test" else None,
                         )
+                except _EvaluationBindingError:
+                    if row["kind"] == "checkpoint" and not row["receipt"]:
+                        await asyncio.to_thread(
+                            ledger.record,
+                            row["id"],
+                            {
+                                "phase": "waiting_submission",
+                                "reason": "evaluation_input_binding_mismatch",
+                            },
+                        )
+                        if self._checkpoint_eval_changed:
+                            self._checkpoint_eval_changed(session.session_id, None)
                 except Exception as error:
                     logger.warning(
                         "Checkpoint reconciliation pending attempt=%s reason=%s",
@@ -1587,6 +1605,23 @@ class PiAdapter:
             )
         return result
 
+    async def _checkpoint_watch_with_criteria(
+        self, session: _PiSession, watch: dict
+    ) -> tuple[dict, JsonObject | None]:
+        criteria = (
+            await self._checkpoint_comparison_criteria(
+                session.session_id, session.context, watch
+            )
+            if watch["config"].get("managed") and self._checkpoint_comparison_criteria
+            else None
+        )
+        if criteria and (task_id := criteria.get("evaluation_task_id")):
+            watch = {
+                **watch,
+                "config": {**watch["config"], "node_aliases": [task_id]},
+            }
+        return watch, criteria
+
     async def _summarize_checkpoint_watch(
         self,
         session: _PiSession,
@@ -1605,18 +1640,7 @@ class PiAdapter:
             watch["project"],
             watch["route"],
         )
-        criteria = (
-            await self._checkpoint_comparison_criteria(
-                session.session_id, session.context, watch
-            )
-            if watch["config"].get("managed") and self._checkpoint_comparison_criteria
-            else None
-        )
-        if criteria and (task_id := criteria.get("evaluation_task_id")):
-            watch = {
-                **watch,
-                "config": {**watch["config"], "node_aliases": [task_id]},
-            }
+        watch, criteria = await self._checkpoint_watch_with_criteria(session, watch)
         reports = comparison_evidence(watch, rows, steps) if steps else []
         if reports is None:
             return
@@ -2097,7 +2121,8 @@ class PiAdapter:
             isinstance(request, CheckpointEvalRequest) and request.operation == "submit"
         ):
             validate_evaluation_sample_data(request.sample_data)
-        if isinstance(request, CheckpointEvalInspection):
+        saved = None
+        if request.operation == "inspect":
             if not route or self._checkpoint_store is None:
                 raise RuntimeError("Evaluation attempt storage is unavailable")
             project = str(session.config.get("resource_scope") or session.session_id)
@@ -2108,24 +2133,29 @@ class PiAdapter:
                 project,
                 route,
             )
-            requested_attempt = request.attempt_id
-            requested_run = request.run_id
-            matches = [
-                row
-                for row in rows
-                if (
-                    requested_attempt == row["id"]
-                    if requested_attempt
-                    else str(requested_run) == str(row["receipt"].get("run_id"))
-                )
-            ]
+            if isinstance(request, CheckpointEvalInspection):
+                matches = [
+                    row
+                    for row in rows
+                    if (
+                        request.attempt_id == row["id"]
+                        if request.attempt_id
+                        else str(request.run_id) == str(row["receipt"].get("run_id"))
+                    )
+                ]
+            else:
+                config = request.model_dump(exclude={"operation", "expected_cluster"})
+                matches = [row for row in rows if row["config"] == config]
             if len(matches) != 1:
                 raise ValueError(
                     "Eval Run or attempt does not belong to this session and cluster"
                 )
             [saved] = matches
-            if saved["status"] in {"completed", "failed"}:
-                return {**saved["receipt"], "attempt_id": saved["id"]}
+            if saved["status"] in {"completed", "failed"} or not saved["receipt"].get(
+                "run_id"
+            ):
+                receipt = saved["receipt"] or {"phase": "waiting_submission"}
+                return {**receipt, "attempt_id": saved["id"]}
             request = CheckpointEvalRequest.model_validate(
                 {**saved["config"], "operation": "inspect"}
             )
@@ -2144,32 +2174,32 @@ class PiAdapter:
                 if self._configure_checkpoint_watch is not None
                 else None
             )
-            if stage is not None:
-                request = request.model_copy(update={"node_id": stage})
-            await asyncio.to_thread(
-                self._checkpoint_store.watch,
-                session.context.user_id,
-                session.session_id,
-                project,
-                route,
-                request.training_run,
-                request.training_node,
-                request.directory,
-                request.model_dump(
-                    exclude={
-                        "operation",
-                        "expected_cluster",
-                        "directory",
-                        "training_node",
-                    }
-                )
-                | ({"managed": True} if stage is not None else {}),
+            config = request.model_dump(
+                exclude={"operation", "expected_cluster", "directory", "training_node"}
             )
+            if stage is not None:
+                config.update(node_id=stage, managed=True)
+            scope = {
+                "owner": session.context.user_id,
+                "conversation": session.session_id,
+                "project": project,
+                "route": route,
+            }
+            watch: dict = {
+                **scope,
+                "training_run": request.training_run,
+                "training_node": request.training_node,
+                "directory": request.directory,
+                "config": config,
+            }
+            await asyncio.to_thread(self._checkpoint_store.watch, **watch)
             session.eval_wakeup.set()
             session.checkpoint_wakeup.set()
+            rows = await asyncio.to_thread(self._checkpoint_store.attempts, **scope)
+            if rows:
+                watch, _ = await self._checkpoint_watch_with_criteria(session, watch)
             return {
-                "status": "waiting",
-                "reason": "checkpoint_manifest_pending",
+                **_checkpoint_watch_progress(watch, rows),
                 "training_run": request.training_run,
                 "checkpoint_directory": request.directory,
                 "managed": stage is not None,
@@ -2178,9 +2208,12 @@ class PiAdapter:
             request.operation == "submit"
             and self._validate_checkpoint_submission is not None
         ):
-            await self._validate_checkpoint_submission(
-                session.session_id, session.context, request
-            )
+            try:
+                await self._validate_checkpoint_submission(
+                    session.session_id, session.context, request
+                )
+            except ValueError as error:
+                raise _EvaluationBindingError(str(error)) from error
         try:
             sdk = await self._cluster_sdk_client(session)
         except PermissionError as error:
@@ -2202,19 +2235,24 @@ class PiAdapter:
                 raise RuntimeError("Evaluation project Storage is unavailable")
             project = str(session.config.get("resource_scope") or session.session_id)
             ledger = self._checkpoint_store
-            attempt_id, worker = ledger.register(
-                owner=session.context.user_id,
-                conversation=session.session_id,
-                project=project,
-                route=route,
-                training_run=request.training_run,
-                node=request.node_id,
-                checkpoint=request.checkpoint,
-                step=request.step,
-                kind=request.kind,
-                attempt=request.attempt,
-                config=request.model_dump(exclude={"operation", "expected_cluster"}),
-            )
+            if saved is not None:
+                attempt_id, worker = saved["id"], saved["worker"]
+            else:
+                attempt_id, worker = ledger.register(
+                    owner=session.context.user_id,
+                    conversation=session.session_id,
+                    project=project,
+                    route=route,
+                    training_run=request.training_run,
+                    node=request.node_id,
+                    checkpoint=request.checkpoint,
+                    step=request.step,
+                    kind=request.kind,
+                    attempt=request.attempt,
+                    config=request.model_dump(
+                        exclude={"operation", "expected_cluster"}
+                    ),
+                )
             if (terminal := ledger.terminal_receipt(attempt_id)) is not None:
                 return terminal
             work = self._checkpoint_evaluation_work(
@@ -2471,7 +2509,7 @@ class PiAdapter:
                     "description": (
                         "Use get_available_gpu to look up available GPUs. "
                         "Supply operation and expected_cluster if known. "
-                        "For inspect, supply just run_id or attempt_id. "
+                        "Inspect checks an existing run_id or attempt_id. "
                         "Submit requires checkpoint, recipe, rubric and sample_data. "
                         "Set sample_data to the exact dataset file path, JSON/JSONL "
                         "samples, or a JSON object with dataset_path. Put all "
@@ -2486,7 +2524,8 @@ class PiAdapter:
                         "or a bound Eval task ID. "
                         "Include directory, recipe, rubric, sample_data "
                         "and gpu_product. The watch derives the model from training. "
-                        "Runtime starts evaluating each checkpoint as it becomes ready."
+                        "Runtime evaluates each checkpoint as it becomes ready. "
+                        "Repeat the same watch to see the latest attempt per step."
                     ),
                     "input_schema": {
                         "type": "object",
@@ -4410,13 +4449,15 @@ class PiAdapter:
                         result = await self._checkpoint_eval(session, arguments)
                     if (
                         self._checkpoint_eval_changed
+                        and arguments.get("operation") != "inspect"
                         and arguments.get("kind") == "test"
                         and result.get("phase") == "submitted"
                     ):
                         self._checkpoint_eval_changed(
                             session.session_id, session.context
                         )
-                    self._schedule_evaluations(session)
+                    if arguments.get("operation") != "inspect":
+                        self._schedule_evaluations(session)
                 return {
                     "content": [{"type": "text", "text": json.dumps(result)}],
                     "details": result,
@@ -5299,6 +5340,45 @@ class PiAdapter:
                 update={"user_input_reply": session.user_input_enabled}
             ),
         )
+
+
+def _checkpoint_watch_progress(watch: dict, rows: list[dict]) -> JsonObject:
+    latest = {
+        row["step"]: row
+        for row in rows
+        if row["training_run"] == watch["training_run"]
+        and row["kind"] == "checkpoint"
+        and row["checkpoint"] == f"{watch['directory']}/checkpoint-{row['step']}"
+        and checkpoint_attempt_matches(watch, row)
+    }
+    if not latest:
+        return {"status": "waiting", "reason": "checkpoint_manifest_pending"}
+
+    attempts = []
+    for step, row in sorted(latest.items()):
+        receipt = row["receipt"]
+        attempt = {"step": step, "attempt_id": row["id"], "status": row["status"]}
+        if receipt.get("phase"):
+            attempt["phase"] = receipt["phase"]
+        elif row["status"] == "waiting" and not receipt.get("run_id"):
+            attempt["phase"] = "waiting_submission"
+        if receipt.get("run_id"):
+            attempt["run_id"] = receipt["run_id"]
+        if blocker := checkpoint_submission_blocker(receipt):
+            attempt["submission_blocker"] = blocker
+        attempts.append(attempt)
+    pending = all(
+        item["status"] == "waiting" and "run_id" not in item for item in attempts
+    )
+    return {
+        "status": "waiting" if pending else "watching",
+        "reason": (
+            "checkpoint_submission_pending"
+            if pending
+            else "checkpoint_attempts_registered"
+        ),
+        "attempts": attempts,
+    }
 
 
 def _mask_sdk_output(secrets: SecretRegistry, value: Any) -> Any:

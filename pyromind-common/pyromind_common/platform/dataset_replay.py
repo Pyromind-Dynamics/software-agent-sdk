@@ -3,13 +3,10 @@
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
+
+from pyromind_common.platform.training_data import VERIFIER
 
 
-VERIFIER = (
-    Path(__file__).resolve().parents[3]
-    / ".agents/skills/data-processing/scripts/preparation/verify_training_splits.py"
-)
 MAX_DECODE_IMAGES = 64
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_DECODE_BYTES = 12 * 1024 * 1024
@@ -27,6 +24,7 @@ class DatasetReplayPaths:
     train_fields: Mapping[str, str] | None = None
     message_media: str = "inline"
     source_fields: Mapping[str, str] | None = None
+    train_uses_validation: bool = True
 
     def verification_command(self, mount_root: str) -> list[str]:
         verification = [
@@ -51,6 +49,8 @@ class DatasetReplayPaths:
             verification.extend(
                 ["--fixed-validation", mount_root + self.fixed_validation]
             )
+        if not self.train_uses_validation:
+            verification.append("--train-only")
         verification.extend(["--message-media", self.message_media])
         if self.source_fields is not None:
             verification.extend(

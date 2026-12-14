@@ -5,9 +5,37 @@ import sys
 from PIL import Image
 
 from pyromind_common.platform.training_data import (
+    VERIFIER,
     TrainingDataSpec,
     verify_training_data,
 )
+
+
+def test_frozen_training_and_replay_use_bundled_verifier(tmp_path):
+    verifier = (
+        tmp_path / ".agents/skills/data-processing/scripts/preparation" / VERIFIER.name
+    )
+    verifier.parent.mkdir(parents=True)
+    verifier.write_bytes(VERIFIER.read_bytes())
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from pathlib import Path
+
+sys.frozen = True
+sys._MEIPASS = sys.argv[1]
+from pyromind_common.platform import dataset_replay, training_data
+
+assert training_data.VERIFIER == dataset_replay.VERIFIER == Path(sys.argv[2])
+""",
+            str(tmp_path),
+            str(verifier),
+        ],
+        check=True,
+    )
 
 
 def test_planning_command_and_submission_check_use_the_same_reader(tmp_path):

@@ -745,6 +745,19 @@ def test_independent_replay_accepts_frozen_recipe_with_prepare(
     _verify_replay_command(
         workflow, DatasetRecipeReceipt.model_validate(receipt.model_dump())
     )
+    guard = next(line for line in command.splitlines() if "Replay requires 1-5" in line)
+    legacy_guard = (
+        "awk 'NF && ++n > 5 { exit 1 } END { if (!n) exit 1 }' "
+        '"$recipe_input"'
+        ' || { echo "Replay requires 1-5 manifest rows" >&2; exit 1; }'
+    )
+    config = workflow["nodes"][0]["data"]["config"]
+    config["command"] = command.replace(guard, legacy_guard, 1)
+    frozen = DatasetRecipeReceipt.model_validate(receipt.model_dump())
+    _verify_replay_command(workflow, frozen)
+    config["command"] = config["command"].replace("++n > 5", "++n > 6")
+    with pytest.raises(ValueError):
+        _verify_replay_command(workflow, frozen)
 
 
 @pytest.mark.parametrize(

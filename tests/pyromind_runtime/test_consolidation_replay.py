@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
@@ -14,6 +15,7 @@ from pyromind_agent_server.echomind_consolidation_replay import (
     _finish_live_verification,
     _vision_export_issue,
     compatible_train_reader,
+    recheck_dataset_replay,
     train_reader_fields,
     verify_dataset_replays,
     verify_local_dataset_replays,
@@ -33,7 +35,11 @@ from pyromind_common.platform.scene_core import (
     _build_dataflow_command,
     runtime_bundle_fingerprint,
 )
-from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
+from pyromind_runtime.domain.workflow_execution import (
+    DatasetRecipeReceipt,
+    WorkflowExecutionRequest,
+)
+from pyromind_runtime.ports.storage import DatasetReplayReader
 
 
 def _jsonl(path: Path, data: list[dict]) -> None:
@@ -68,6 +74,40 @@ def _run(source: Path, output: Path, *options: str) -> subprocess.CompletedProce
         text=True,
         check=False,
     )
+
+
+def test_train_only_recheck_preserves_absent_validation_file(tmp_path: Path):
+    _jsonl(tmp_path / "source.jsonl", [{"text": "first"}])
+    output = tmp_path / "output"
+    output.mkdir()
+    train = output / "train_messages.jsonl"
+    _jsonl(train, [_message("first")])
+    recipe = DatasetRecipeReceipt(
+        source_path="/workspace/source.jsonl",
+        output_directory="/workspace/output",
+        command_template="prepare {source_batch} {output_uri}",
+        assets=(),
+        uses_labeling_gateway=False,
+        train_uses_validation=False,
+        train_fields={"messages_field": "messages"},
+    )
+
+    def verify(paths: DatasetReplayPaths):
+        args = paths.verification_command(str(tmp_path))
+        result = subprocess.run(
+            [sys.executable, *args[1:]], capture_output=True, text=True
+        )
+        return result.returncode, result.stdout, result.stderr
+
+    reader = Mock(spec=DatasetReplayReader)
+    reader.verify_splits.side_effect = verify
+    reader.read.return_value = train.read_bytes()
+    proof = json.loads(
+        recheck_dataset_replay(reader, recipe, approved_source=recipe.source_path)
+    )
+    assert proof["train_rows"] == 1
+    assert proof["val_rows"] == 0 and proof["val_sha256"] is None
+    reader.read.assert_called_once_with("/output/train_messages.jsonl")
 
 
 def test_image_contract_decodes_media_and_links_to_approved_source(tmp_path: Path):

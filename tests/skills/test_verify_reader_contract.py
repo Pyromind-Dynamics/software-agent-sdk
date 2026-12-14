@@ -232,6 +232,32 @@ def test_flat_vision_verifier_keeps_storage_and_lineage_checks(
         )
 
 
+@pytest.mark.parametrize("with_image", [False, True])
+def test_renamed_message_export_still_recognizes_standard_source(tmp_path, with_image):
+    verify = run_path(str(VERIFIER))["verify"]
+    content = [{"type": "text", "text": "Inspect"}]
+    if with_image:
+        image = tmp_path / "image.png"
+        Image.new("RGB", (2, 2)).save(image)
+        content.insert(0, {"type": "image", "image": str(image)})
+    messages = [
+        {"role": "user", "content": content},
+        {"role": "assistant", "content": [{"type": "text", "text": "Defect"}]},
+    ]
+    source = tmp_path / "source.jsonl"
+    source.write_text(json.dumps({"messages": messages}))
+    output = tmp_path / "out"
+    output.mkdir()
+    (output / "train_messages.jsonl").write_text(json.dumps({"dialogue": messages}))
+    fields = {"messages_field": "dialogue"}
+    result = verify(source, output, None, tmp_path, train_fields=fields)
+    assert result["train_rows"] == 1
+    with pytest.raises(ValueError, match="missing source 'dialogue'"):
+        verify(
+            source, output, None, tmp_path, train_fields=fields, source_fields=fields
+        )
+
+
 def test_message_reader_uses_its_configured_column_and_still_requires_messages(
     tmp_path,
 ):

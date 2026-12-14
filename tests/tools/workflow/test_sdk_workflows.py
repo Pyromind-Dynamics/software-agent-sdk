@@ -1315,6 +1315,7 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
         "changed_reader",
         "media_isolation",
         "group_overlap",
+        "test_overlap",
     ],
 )
 def test_project_sft_revalidates_actual_training_inputs_before_create(
@@ -1349,6 +1350,10 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
             + "\n"
         )
     splits = {split: f"/workspace/{split}.jsonl" for split in ("train", "val")}
+    reviewed_splits = splits.copy()
+    if problem == "test_overlap":
+        reviewed_splits["test"] = "/workspace/test.jsonl"
+        (tmp_path / "test.jsonl").write_bytes((tmp_path / "train.jsonl").read_bytes())
     monkeypatch.setenv(
         "PYROMIND_PROJECT_EXECUTIONS",
         json.dumps(
@@ -1360,7 +1365,7 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
                     "out_ids": {"train_lora": "signed-context"},
                     "is_current_turn": True,
                     "training_data": {
-                        "splits": splits,
+                        "splits": reviewed_splits,
                         "train_fields": fields,
                         "group_fields": ["document"]
                         if problem == "group_overlap"

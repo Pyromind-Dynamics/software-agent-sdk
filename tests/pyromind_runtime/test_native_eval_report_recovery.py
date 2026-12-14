@@ -436,7 +436,14 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
                                 },
                                 {"name": "dataset", "resource_id": task},
                             ],
-                            "outputs": [{"name": "scores", "kind": "evaluation"}],
+                            "outputs": [
+                                {
+                                    "name": "scores",
+                                    "kind": "trajectory"
+                                    if task == "full"
+                                    else "evaluation",
+                                }
+                            ],
                         }
                         for task in ("subset", "full")
                     ],
@@ -583,7 +590,7 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
         )
         full = runtime._ensure_plan_attempt(store, project, "full")
         assert full is not None
-        full_metrics = record_test("full", 260, 2433, full_path, "verified")
+        record_test("full", 260, 2433, full_path, "verified")
         rows = await runtime._capture_plan_progress(active, store)
         assert rows is not None
         [(task, inputs, analysis)] = independent_plan_steps(
@@ -593,4 +600,7 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
             completed_native_evaluations={subset.run_id, full.run_id},
         )
         assert task.id == "final" and analysis is not None
-        assert inputs == {"subset": subset_metrics, "full": full_metrics}
+        assert inputs == {
+            "subset": subset_metrics,
+            "full": "/workspace/evaluations/output/runs/260/predictions.jsonl",
+        }

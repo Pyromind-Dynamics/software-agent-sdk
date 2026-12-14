@@ -1,10 +1,12 @@
 import asyncio
 import json
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
 from pyromind_runtime.application.checkpoint_summary import comparison_evidence
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
@@ -37,6 +39,8 @@ def _project(document):
     "evidence",
     [
         "valid",
+        "watched_final_model",
+        "watched_sibling_merge",
         "wrong_dataset",
         "wrong_checkpoint",
         "wrong_model",
@@ -50,6 +54,8 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
     sdk_project_runtime, version_runtime, tmp_path, monkeypatch, evidence
 ):
     runtime, context, original = sdk_project_runtime
+    watched = evidence in {"watched_final_model", "watched_sibling_merge"}
+    output = "final_model" if watched else "checkpoints"
     project = _project(
         {
             **original.model_dump(),
@@ -68,7 +74,7 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
                         "stage_id": "train",
                         "kind": "train_run",
                         "inputs": [{"name": "validation", "resource_id": "val"}],
-                        "outputs": [{"name": "checkpoints", "kind": "model"}],
+                        "outputs": [{"name": output, "kind": "model"}],
                     },
                     {
                         "id": "validation",
@@ -78,7 +84,7 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
                             {
                                 "name": "model",
                                 "task_id": "train",
-                                "output_name": "checkpoints",
+                                "output_name": output,
                             },
                             {"name": "dataset", "resource_id": "val"},
                         ],
@@ -136,15 +142,21 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
             update={
                 "state": "succeeded",
                 "report_state": "ready",
-                "delivery_outputs": {"checkpoints": "/workspace/train"},
+                "delivery_outputs": {
+                    output: "/workspace/train/final_model"
+                    if watched
+                    else "/workspace/train"
+                },
             }
         ),
     )
     config = {
         "training_run": train.run_id,
-        "node_id": "validation",
+        "node_id": "eval" if watched else "validation",
         "checkpoint": "/workspace/train/checkpoint-8",
-        "model_path": "/workspace/train/checkpoint-8/merged",
+        "model_path": "/workspace/train/merged-8"
+        if evidence == "watched_sibling_merge"
+        else "/workspace/train/checkpoint-8/merged",
         "sample_data": "/workspace/val.jsonl",
         "step": 8,
     }
@@ -162,12 +174,54 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
         project=project.project_id,
         route=project.cluster,
         training_run=config["training_run"],
-        node="validation",
+        node=config["node_id"],
         checkpoint=config["checkpoint"],
         step=8,
         kind="checkpoint",
     )
     key, _ = ledger.register(**scope, attempt=1, config=config)
+    if watched:
+        assert project.cluster
+        context = replace(context, x_cluster=project.cluster)
+        ledger.watch(
+            context.user_id,
+            project.conversation_id,
+            project.project_id,
+            project.cluster,
+            train.run_id,
+            "train",
+            "/workspace/train",
+            {"node_id": "eval", "managed": True, "sample_data": config["sample_data"]},
+        )
+        [watch] = ledger.watches(context.user_id, project.cluster)
+        request = CheckpointEvalRequest.model_validate(
+            {
+                **config,
+                "recipe": "exact",
+                "rubric": "Exact",
+                "gpu_product": "NVIDIA-H20",
+            }
+        )
+        submit = runtime.validate_native_evaluation_submission
+        with pytest.raises(ValueError, match="approved training output"):
+            await submit(project.conversation_id, context, request)
+        ledger.remember_watch_steps(watch, {8})
+        await submit(project.conversation_id, context, request)
+        await submit(
+            project.conversation_id,
+            context,
+            request.model_copy(update={"node_id": "validation", "attempt": 2}),
+        )
+        for change in (
+            {"model_path": "/workspace/train/merged-9"},
+            {"model_path": "/workspace/train/checkpoint-8/unregistered"},
+            {"model_path": "/workspace/train/checkpoint-9/merged"},
+            {"step": 9},
+        ):
+            with pytest.raises(ValueError, match="approved training output"):
+                await submit(
+                    project.conversation_id, context, request.model_copy(update=change)
+                )
     receipt = {
         "phase": "waiting_report" if evidence == "waiting_report" else "report_ready",
         "run_id": 10,
@@ -180,7 +234,7 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
         "verified_execution": {
             "run_id": 10,
             "training_run": config["training_run"],
-            "stage": "validation",
+            "stage": config["node_id"],
             "step": 8,
             "checkpoint": config["checkpoint"],
             "model_path": config["model_path"],
@@ -202,7 +256,7 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
         assert saved.waiting_reason
         assert not saved.registered_report_ids and not saved.delivery_outputs
         return
-    if evidence != "valid":
+    if evidence != "valid" and not watched:
         assert saved is None
         return
     assert saved is not None
@@ -755,6 +809,25 @@ async def test_selected_checkpoint_heldout_report_uses_verified_selection(
     source = runtime.versions.snapshots.path("/native/heldout.html", context)
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("<html>Held-out evaluation</html>")
+    request = CheckpointEvalRequest.model_validate(
+        {
+            **test["config"],
+            "kind": "test",
+            "recipe": "exact",
+            "rubric": "Exact",
+            "gpu_product": "NVIDIA-H20",
+        }
+    )
+    context = replace(context, x_cluster=project.cluster)
+    if evidence in {"valid", "older_final_retry"}:
+        await runtime.validate_native_evaluation_submission(
+            project.conversation_id, context, request
+        )
+    else:
+        with pytest.raises(ValueError):
+            await runtime.validate_native_evaluation_submission(
+                project.conversation_id, context, request
+            )
     await runtime._register_native_evaluation_reports(store, context)
     snapshot = store.load_snapshot()
     saved = runtime._plan_attempt(snapshot, project, "heldout")

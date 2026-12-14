@@ -77,7 +77,7 @@ class _Verification(BaseModel):
     source_sha256: Digest
     train_identity_sha256: Digest
     train_sha256: Digest
-    val_sha256: Digest
+    val_sha256: Digest | None
     train_rows: int = Field(gt=0)
     val_rows: int = Field(ge=0)
 
@@ -242,6 +242,7 @@ def recheck_dataset_replay(
         train_fields=recipe.train_fields,
         source_fields=recipe.source_fields,
         message_media=recipe.message_media,
+        train_uses_validation=recipe.train_uses_validation,
     )
     if isinstance(storage, DatasetReplayReader):
         code, output, error = storage.verify_splits(paths)
@@ -319,6 +320,10 @@ def _summary(
     if len(raw) > 4096:
         raise ValueError("Unexpected validation artifact")
     result = _Verification.model_validate_json(raw)
+    if result.val_sha256 is None and (
+        result.val_rows or recipe.train_uses_validation or recipe.fixed_validation_path
+    ):
+        raise _DatasetSplitIssue("验证集缺少文件摘要，请重新验证小样。")
     needs_batch_val = context.train_uses_validation and not context.training_validation
     if needs_batch_val and not result.val_rows:
         raise _DatasetSplitIssue(
@@ -576,7 +581,7 @@ def _verify_replays(
             proof = _summary(recipe, context, read, check)
             if train_fields and "image_field" in train_fields:
                 splits = [("train", proof.train_sha256)]
-                if proof.val_rows:
+                if proof.val_rows and proof.val_sha256:
                     splits.append(("val", proof.val_sha256))
                 for split, sha in splits:
                     issue = _vision_export_issue(

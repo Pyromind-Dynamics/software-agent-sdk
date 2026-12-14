@@ -107,8 +107,11 @@ from pyromind_runtime.application.model_evaluation_plan import (
     with_checkpoint_selection,
 )
 from pyromind_runtime.application.native_evaluation_delivery import (
+    CheckpointModels,
+    bind_evaluation_model,
     completed_model_evaluations,
     evaluation_training_runs,
+    watched_checkpoint_models,
 )
 from pyromind_runtime.application.plan_artifact_delivery import (
     DATASET_REPORT_FORMAT_VERSION,
@@ -318,6 +321,7 @@ from pyromind_runtime.domain.preparation import (
     PREPARATION_TOOLS,
     BaselineJob,
     CaseReviewReceipt,
+    PreparationPolicy,
     PreparationState,
     PreparationView,
     ProjectIdentity,
@@ -3399,21 +3403,21 @@ class ConversationRuntime:
             return
         if project.cluster != context.x_cluster:
             raise PermissionError("Evaluation belongs to the project cluster")
+        policy = store.preparation_policy()
+        bindings = checkpoint_eval_tasks(project, policy)
+        checkpoint = request.kind == "checkpoint"
+        required = bindings if checkpoint else model_evaluation_tasks(project, policy)
         task = next(
             (task for task in project.plan.tasks if task.id == request.node_id), None
         )
-        if task is None and request.kind == "checkpoint":
+        if task is None and checkpoint:
             candidates = [
                 task
                 for task in project.plan.tasks
-                if task.stage_id == request.node_id
-                and task.id
-                in checkpoint_eval_tasks(project, store.preparation_policy())
+                if task.stage_id == request.node_id and task.id in bindings
             ]
             task = candidates[0] if len(candidates) == 1 else None
-        if task is None or task.id not in model_evaluation_tasks(
-            project, store.preparation_policy()
-        ):
+        if task is None or task.id not in required:
             raise ValueError("Use the approved model evaluation task ID")
         snapshot = store.load_snapshot()
         runs = {
@@ -3425,79 +3429,91 @@ class ConversationRuntime:
             raise ValueError(
                 "Evaluation requires the current plan task or training attempt"
             )
-        rows = [
-            {
-                "id": run.task_id,
-                "verified_outputs": {**run.execution_outputs, **run.delivery_outputs},
-            }
-            for run in snapshot.experiment_executions or ()
-            if run.project_id == project.project_id
-            and run.plan_sequence == project.plan_sequence
-            and run.state == "succeeded"
-        ]
-        if request.kind == "checkpoint":
-            source_id = checkpoint_eval_tasks(project, store.preparation_policy()).get(
-                task.id
-            )
-            train = (
-                self._plan_attempt(snapshot, project, source_id) if source_id else None
-            )
-            if train is None or request.training_run != train.run_id:
-                raise ValueError(
-                    "Checkpoint evaluation requires the current training attempt"
-                )
-            if self.checkpoint_evaluations is not None:
-                watches = await asyncio.to_thread(
-                    self.checkpoint_evaluations.watches,
-                    context.user_id,
-                    project.cluster or "",
-                    conversation=conversation_id,
-                )
-                values = request.model_dump()
-                for watch in watches:
-                    if (
-                        watch["project"] == project.project_id
-                        and watch["training_run"] == train.run_id
-                        and watch["training_node"] == source_id
-                    ):
-                        for field in ("sample_data", "recipe", "rubric", "layout"):
-                            if (
-                                field in watch["config"]
-                                and values.get(field) != watch["config"][field]
-                            ):
-                                raise ValueError(
-                                    f"Checkpoint evaluation {field} differs "
-                                    "from the frozen Watch; reuse its protocol "
-                                    "or explicitly revise the evaluation plan"
-                                )
-            for item in task.inputs:
-                if item.task_id == source_id and evaluation_role(item) == "model":
-                    source = next((row for row in rows if row["id"] == source_id), None)
-                    output = (
-                        source["verified_outputs"].get(item.output_name)
-                        if source
-                        else None
-                    )
-                    if (
-                        source is None
-                        or not isinstance(output, str)
-                        or not PurePosixPath(
-                            to_storage_api_path(request.checkpoint)
-                        ).is_relative_to(to_storage_api_path(output))
-                    ):
-                        raise ValueError(
-                            "Checkpoint must belong to the approved training output"
-                        )
-                    source["verified_outputs"][item.output_name] = request.model_path
         dataset = evaluation_dataset_path(request.sample_data)
         if dataset is None or not request.model_path:
             raise ValueError(
                 "Project evaluation requires a model path and "
                 "the exact approved dataset file"
             )
+        source_id = bindings[task.id] if checkpoint else None
+        watched_models = None
+        selected_models = None
+        if source_id:
+            train = runs.get(source_id)
+            if train is None or request.training_run != train.run_id:
+                raise ValueError(
+                    "Checkpoint evaluation requires the current training attempt"
+                )
+            watched_models = await self._submission_checkpoint_models(
+                project, policy, context, task, train, request
+            )
+        elif request.kind == "test" and request.step is not None:
+            _, selected_models, _ = await self._checkpoint_evaluation_evidence(
+                store, snapshot, project
+            )
+        rows = bind_evaluation_model(
+            task,
+            runs,
+            request.model_dump(),
+            checkpoint_source=source_id,
+            watched_models=watched_models,
+            selected_models=selected_models,
+        )
         validate_evaluation_inputs(
             project, task, rows, request.model_path, dataset, require_bindings=True
         )
+
+    async def _submission_checkpoint_models(
+        self,
+        project: ProjectView,
+        policy: PreparationPolicy | None,
+        context: RequestContext,
+        task: ExperimentTask,
+        train: ExperimentExecutionView,
+        request: CheckpointEvalRequest,
+    ) -> CheckpointModels | None:
+        ledger = self.checkpoint_evaluations
+        if ledger is None or not project.cluster:
+            return None
+        watches = await asyncio.to_thread(
+            ledger.watches,
+            context.user_id,
+            project.cluster,
+            conversation=project.conversation_id,
+        )
+        values = request.model_dump()
+        for watch in watches:
+            if (
+                watch["project"] != project.project_id
+                or watch["training_run"] != train.run_id
+                or watch["training_node"] != train.task_id
+            ):
+                continue
+            config = watch["config"]
+            for key in ("sample_data", "recipe", "rubric", "layout"):
+                if key in config and values[key] != config[key]:
+                    raise ValueError(
+                        f"Checkpoint evaluation {key} differs from the frozen Watch; "
+                        "reuse its protocol or explicitly revise the evaluation plan"
+                    )
+            if config.get("managed"):
+                target = checkpoint_watch_task(project, policy, watch)
+                if target is None or target.id != task.id:
+                    raise ValueError(
+                        "Checkpoint does not match the approved Watch task"
+                    )
+                steps = await asyncio.to_thread(
+                    ledger.remember_watch_steps, watch, set()
+                )
+                attempts = await asyncio.to_thread(
+                    ledger.attempts,
+                    context.user_id,
+                    project.conversation_id,
+                    project.project_id,
+                    project.cluster,
+                )
+                return watched_checkpoint_models(watch, attempts, steps)
+        return None
 
     async def configure_checkpoint_watch(
         self,
@@ -9075,7 +9091,7 @@ class ConversationRuntime:
         snapshot: ConversationSnapshot,
         project: ProjectView,
     ) -> set[str]:
-        verified, _ = await self._checkpoint_evaluation_evidence(
+        verified, _, _ = await self._checkpoint_evaluation_evidence(
             store, snapshot, project
         )
         return verified
@@ -9085,14 +9101,16 @@ class ConversationRuntime:
         store: FileProductStore,
         snapshot: ConversationSnapshot,
         project: ProjectView,
-    ) -> tuple[set[str], dict[str, set[tuple[str, str, int | None]]]]:
+        *,
+        issues: dict[str, str] | None = None,
+    ) -> tuple[set[str], dict[str, CheckpointModels], dict[str, dict]]:
         ledger = self.checkpoint_evaluations
         if (
             ledger is None
             or not project.cluster
             or not self._uses_checkpoint_eval(store)
         ):
-            return set(), {}
+            return set(), {}, {}
         owner = store.owner_id()
         watches = await asyncio.to_thread(
             ledger.watches, owner, project.cluster, conversation=project.conversation_id
@@ -9105,7 +9123,8 @@ class ConversationRuntime:
             project.cluster,
         )
         verified: set[str] = set()
-        selected_models: dict[str, set[tuple[str, str, int | None]]] = {}
+        selected_models: dict[str, CheckpointModels] = {}
+        watched_models: dict[str, CheckpointModels] = {}
         bindings = checkpoint_eval_tasks(project, store.preparation_policy())
         for watch in watches:
             if watch["project"] != project.project_id or not watch["config"].get(
@@ -9122,10 +9141,13 @@ class ConversationRuntime:
                 **watch,
                 "config": {**watch["config"], "node_aliases": [target.id]},
             }
+            steps = await asyncio.to_thread(ledger.remember_watch_steps, watch, set())
+            watched_models[target.id] = watched_checkpoint_models(
+                watch, attempts, steps
+            )
             summary = await asyncio.to_thread(ledger.summary, watch)
             if not summary or not isinstance(summary.get("path"), str):
                 continue
-            steps = await asyncio.to_thread(ledger.remember_watch_steps, watch, set())
             if steps:
                 current = comparison_evidence(watch, attempts, steps)
                 if current is None or [
@@ -9180,19 +9202,22 @@ class ConversationRuntime:
                 and bindings.get(task.id) == training.task_id
                 and (run := self._plan_attempt(snapshot, project, task.id)) is not None
             )
+        completed = completed_model_evaluations(
+            project,
+            store.preparation_policy(),
+            snapshot,
+            attempts,
+            selected_models=selected_models,
+            watched_models=watched_models,
+            issues=issues,
+        )
         verified.update(
             run.run_id
-            for task_id, row in completed_model_evaluations(
-                project,
-                store.preparation_policy(),
-                snapshot,
-                attempts,
-                selected_models=selected_models,
-            ).items()
+            for task_id, row in completed.items()
             if row["kind"] != "checkpoint"
             and (run := self._plan_attempt(snapshot, project, task_id)) is not None
         )
-        return verified, selected_models
+        return verified, selected_models, completed
 
     async def _register_native_evaluation_reports(
         self, store: FileProductStore, context: RequestContext
@@ -9201,30 +9226,11 @@ class ConversationRuntime:
             return
         scope = store.conversation_dir.name
         project = await self.get_project(scope, context)
-        if (
-            project is None
-            or not project.cluster
-            or not self._uses_checkpoint_eval(store)
-        ):
+        if project is None or not project.cluster:
             return
-        attempts = await asyncio.to_thread(
-            self.checkpoint_evaluations.attempts,
-            store.owner_id(),
-            scope,
-            project.project_id,
-            project.cluster,
-        )
-        snapshot = store.load_snapshot()
-        verified_runs, selected_models = await self._checkpoint_evaluation_evidence(
-            store, snapshot, project
-        )
-        completed = completed_model_evaluations(
-            project,
-            store.preparation_policy(),
-            snapshot,
-            attempts,
-            selected_models=selected_models,
-            issues=(issues := {}),
+        issues: dict[str, str] = {}
+        verified_runs, _, completed = await self._checkpoint_evaluation_evidence(
+            store, store.load_snapshot(), project, issues=issues
         )
         for task_id, reason in issues.items():
             if task_id in completed:
@@ -9245,7 +9251,8 @@ class ConversationRuntime:
             task = next(task for task in project.plan.tasks if task.id == task_id)
             checkpoint = row["kind"] == "checkpoint"
             if not checkpoint and any(
-                output.kind not in {"report", "evaluation"} for output in task.outputs
+                output.kind not in {"report", "evaluation", "trajectory"}
+                for output in task.outputs
             ):
                 continue
             run = self._ensure_plan_attempt(store, project, task.id)
@@ -9463,9 +9470,6 @@ class ConversationRuntime:
                 if task.report_output
                 else {}
             )
-            evaluation_outputs = [
-                output.name for output in task.outputs if output.kind == "evaluation"
-            ]
             selected_reports = [
                 item
                 for item in comparison.get("reports", [])
@@ -9473,12 +9477,15 @@ class ConversationRuntime:
                 and item.get("step") == comparison["selected_step"]
                 and item.get("status") == "completed"
             ]
-            if len(evaluation_outputs) == 1 and len(selected_reports) == 1:
+            if len(selected_reports) == 1:
                 selected = selected_reports[0]
                 if selected.get("verified_sample_ids_sha256") and isinstance(
                     predictions := selected.get("predictions_path"), str
                 ):
-                    outputs[evaluation_outputs[0]] = predictions
+                    for kind in ("evaluation", "trajectory"):
+                        names = [o.name for o in task.outputs if o.kind == kind]
+                        if len(names) == 1:
+                            outputs[names[0]] = predictions
             models = [output.name for output in task.outputs if output.kind == "model"]
             if len(models) == 1 and isinstance(
                 model := comparison.get("selected_model"), str

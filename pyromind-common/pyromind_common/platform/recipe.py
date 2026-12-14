@@ -85,6 +85,11 @@ _REPLAY_LIMIT = (
     "exit 1 } }' "
     '"$recipe_input"'
 )
+_LEGACY_REPLAY_LIMIT = (
+    "awk 'NF && ++n > 5 { exit 1 } END { if (!n) exit 1 }' "
+    '"$recipe_input"'
+    ' || { echo "Replay requires 1-5 manifest rows" >&2; exit 1; }'
+)
 _REPLAY_SPLIT_MINIMUM = (
     "awk 'NF { ++n } END { if (n < 2) exit 1 }' "
     '"$recipe_input"'
@@ -142,6 +147,22 @@ def _development_command(
     return command
 
 
+def matches_dataset_command(
+    command: str, expected: str, receipt: RecipeReceipt
+) -> bool:
+    """Accept the exact row-limit guard embedded in older frozen SDK replays."""
+    if command == expected:
+        return True
+    if not receipt.replay_of_task_id:
+        return False
+    before, pipeline, rest = expected.partition("\n(\n")
+    guard = "\n" + _REPLAY_LIMIT
+    if not pipeline or not before.endswith(guard):
+        return False
+    legacy = before.removesuffix(guard) + "\n" + _LEGACY_REPLAY_LIMIT
+    return command == legacy + pipeline + rest
+
+
 def read_prepared_dataset_recipe(command: str) -> RecipeReceipt | None:
     if not command.startswith(_RECIPE_COMMENT):
         return None
@@ -152,7 +173,11 @@ def read_prepared_dataset_recipe(command: str) -> RecipeReceipt | None:
         rendered = _development_command(receipt)
     except (AttributeError, IndexError, KeyError, ValueError):
         raise ValueError("Invalid SDK Dataset recipe declaration") from None
-    if not newline or metadata != receipt.model_dump_json() or body != rendered:
+    if (
+        not newline
+        or metadata != receipt.model_dump_json()
+        or not matches_dataset_command(body, rendered, receipt)
+    ):
         raise ValueError("Dataset command does not match its declared recipe")
     allowed = _GATEWAY_EXPORT + "\n"
     builder_binding = shlex.quote(LLM_CONFIG_RUNNER) in rendered

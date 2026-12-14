@@ -22,6 +22,8 @@ def checkpoint_submission_blocker(receipt: dict) -> str | None:
     if receipt.get("phase") != "waiting_submission":
         return None
     reason = receipt.get("reason")
+    if reason == "evaluation_input_binding_mismatch":
+        return "评测尚未提交，请核对当前训练轮次、检查点模型和已批准的评测数据与配置。"
     if reason == "The bound evaluation dataset is unavailable":
         return "暂时无法读取绑定的评测数据。"
     if reason == "Platform HTML validation failed":
@@ -97,7 +99,7 @@ def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
         return False
     return all(
         row["config"].get(key) == config.get(key)
-        for key in ("sample_data", "recipe", "layout")
+        for key in ("sample_data", "recipe", "rubric", "layout")
         if key in config
     )
 

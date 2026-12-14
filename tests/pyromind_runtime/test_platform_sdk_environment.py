@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from contextlib import nullcontext
@@ -37,10 +38,14 @@ from pyromind_common.tools.data_preparation.platform_submit import (
 )
 from pyromind_common.tools.sandbox.definition import default_sandbox_image
 from pyromind_common.tools.utils import pyromind_api_client
+from pyromind_runtime.application.checkpoint_ready import register_ready
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.task_correlation import TaskOrigin
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
 
 
 _LEGACY_SUBMISSION_TOOLS = frozenset(
@@ -1185,13 +1190,8 @@ async def test_checkpoint_selection_waits_for_successful_training(
         summarize.assert_not_awaited()
 
 
-async def test_eval_watch_registers_before_exchanging_platform_credentials(
-    tmp_path, monkeypatch, sdk_session
-):
-    from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
-        CheckpointEvaluations,
-    )
-
+@pytest.fixture
+def eval_session(tmp_path, monkeypatch, sdk_session):
     adapter, session, host = sdk_session
     session.config.update(
         profile_id="echomind",
@@ -1203,7 +1203,12 @@ async def test_eval_watch_registers_before_exchanging_platform_credentials(
     adapter.set_checkpoint_eval_storage(Mock(), ledger)
     exchange = AsyncMock()
     monkeypatch.setattr(host, "sdk_environment", exchange)
-    request = {
+    return adapter, session, ledger, exchange
+
+
+@pytest.fixture
+def watch_request():
+    return {
         "operation": "watch",
         "training_run": "train",
         "training_node": "sft",
@@ -1214,7 +1219,13 @@ async def test_eval_watch_registers_before_exchanging_platform_credentials(
         "sample_data": "/workspace/val.jsonl",
         "gpu_product": "NVIDIA-H20",
     }
-    result = await adapter._checkpoint_eval(session, request)
+
+
+async def test_eval_watch_registers_before_exchanging_platform_credentials(
+    eval_session, watch_request
+):
+    adapter, session, ledger, exchange = eval_session
+    result = await adapter._checkpoint_eval(session, watch_request)
     assert result == {
         "status": "waiting",
         "reason": "checkpoint_manifest_pending",
@@ -1227,6 +1238,98 @@ async def test_eval_watch_registers_before_exchanging_platform_credentials(
     )
     assert watch["project"] == "test-project" and watch["training_node"] == "sft"
     assert watch["config"]["node_id"] == "eval"
+    exchange.assert_not_awaited()
+
+
+@pytest.fixture
+async def watched_checkpoint(eval_session, watch_request):
+    adapter, session, ledger, _ = eval_session
+    adapter._configure_checkpoint_watch = AsyncMock(return_value="eval-stage")
+    adapter._checkpoint_comparison_criteria = AsyncMock(
+        return_value={"evaluation_task_id": "eval"}
+    )
+    await adapter._checkpoint_eval(session, watch_request)
+    (watch,) = ledger.watches(session.context.user_id, session.context.x_cluster)
+    path = "/workspace/checkpoints/checkpoint-10"
+    evidence = {
+        "training_run": "train",
+        "training_node": "sft",
+        "step": 10,
+        "checkpoint": path,
+        "model_path": path,
+    }
+    attempt, _ = register_ready(ledger, watch, evidence, directory=path)
+    return watch, evidence, attempt
+
+
+async def test_eval_watch_reports_latest_attempt_and_safe_blocker(
+    eval_session, watch_request, watched_checkpoint
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, evidence, attempt = watched_checkpoint
+    path = evidence["checkpoint"]
+    other = {**watch, "training_run": "other"}
+    register_ready(ledger, other, {**evidence, "training_run": "other"}, directory=path)
+    result = await adapter._checkpoint_eval(session, watch_request)
+    assert result["reason"] == "checkpoint_submission_pending"
+    assert result["attempts"] == [
+        {
+            "step": 10,
+            "attempt_id": attempt,
+            "status": "waiting",
+            "phase": "waiting_submission",
+        }
+    ]
+    ledger.record(
+        attempt,
+        {
+            "phase": "waiting_submission",
+            "reason": "Platform HTML validation failed",
+            "error": "private details: Playwright is unavailable in the Eval sandbox",
+        },
+    )
+    result = await adapter._checkpoint_eval(session, watch_request)
+    assert "Playwright" in result["attempts"][0]["submission_blocker"]
+    assert "private details" not in str(result)
+    ledger.record(attempt, {"phase": "failed"})
+    retry = {**watch, "config": {**watch["config"], "node_id": "eval"}}
+    retry_id, _ = register_ready(ledger, retry, evidence, directory=path)
+    ledger.record(retry_id, {"phase": "submitted", "run_id": 81})
+    result = await adapter._checkpoint_eval(session, watch_request)
+    assert result["status"] == "watching"
+    (latest,) = result["attempts"]
+    assert latest["attempt_id"] == retry_id and latest["status"] == "running"
+    ledger.record(retry_id, {"phase": "report_ready", "run_id": 81})
+    result = await adapter._checkpoint_eval(session, watch_request)
+    assert result["attempts"][0]["status"] == "completed"
+    assert result["attempts"][0]["run_id"] == 81
+    exchange.assert_not_awaited()
+
+
+async def test_watch_reports_rejected_automatic_submission_without_private_details(
+    eval_session, watch_request, watched_checkpoint
+):
+    adapter, session, ledger, exchange = eval_session
+    _, _, attempt = watched_checkpoint
+    changed = asyncio.Event()
+    adapter._checkpoint_eval_changed = lambda *_: changed.set()
+    adapter._validate_checkpoint_submission = AsyncMock(
+        side_effect=ValueError("unverified private path")
+    )
+    monitor = asyncio.create_task(adapter._reconcile_eval_attempts(session, ledger))
+    try:
+        await asyncio.wait_for(changed.wait(), timeout=3)
+    finally:
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+    result = await adapter._checkpoint_eval(session, watch_request)
+    [registered] = result["attempts"]
+    assert registered["attempt_id"] == attempt
+    assert registered["phase"] == "waiting_submission"
+    assert "评测尚未提交" in registered["submission_blocker"]
+    assert "private path" not in str(result)
+    assert ledger.terminal_receipt(attempt) is None
     exchange.assert_not_awaited()
 
 
@@ -1260,24 +1363,8 @@ async def test_main_cannot_submit_new_baseline_to_platform_eval(
     exchange.assert_not_awaited()
 
 
-async def test_inspect_uses_saved_eval_identity_without_resubmission(
-    tmp_path, monkeypatch, sdk_session
-):
-    from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
-        CheckpointEvaluations,
-    )
-
-    adapter, session, host = sdk_session
-    session.config.update(
-        profile_id="echomind",
-        resource_scope="test-project",
-        tool_allowlist=["terminal", "run_checkpoint_eval"],
-    )
-    session.context = replace(session.context, profile_id="echomind")
-    ledger = CheckpointEvaluations(tmp_path)
-    adapter.set_checkpoint_eval_storage(Mock(), ledger)
-    exchange = AsyncMock()
-    monkeypatch.setattr(host, "sdk_environment", exchange)
+async def test_inspect_uses_saved_eval_identity_without_resubmission(eval_session):
+    adapter, session, ledger, exchange = eval_session
     attempt, _ = ledger.register(
         owner=session.context.user_id,
         conversation=session.session_id,
@@ -1299,6 +1386,49 @@ async def test_inspect_uses_saved_eval_identity_without_resubmission(
     with pytest.raises(ValueError, match="does not belong"):
         await adapter._checkpoint_eval(session, {"operation": "inspect", "run_id": 81})
     exchange.assert_not_awaited()
+
+
+async def test_inspect_cannot_register_or_supersede_an_attempt(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, _, attempt = watched_checkpoint
+    scope = (
+        session.context.user_id,
+        session.session_id,
+        "test-project",
+        watch["route"],
+    )
+    (row,) = ledger.attempts(*scope)
+    inspect = {**row["config"], "operation": "inspect"}
+    scheduled = Mock()
+    monkeypatch.setattr(adapter, "_schedule_evaluations", scheduled)
+    for changes in ({"model_path": "/workspace/other"}, {"attempt": 2}):
+        with pytest.raises(ValueError, match="does not belong"):
+            await adapter._checkpoint_eval(session, {**inspect, **changes})
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "run_checkpoint_eval", "arguments": inspect},
+    )
+    assert result["details"] == {"phase": "waiting_submission", "attempt_id": attempt}
+    scheduled.assert_not_called()
+    assert ledger.attempts(*scope) == [row]
+    ledger.record(attempt, {"phase": "submitted", "run_id": 82})
+    lookup = {"operation": "inspect", "attempt_id": attempt}
+    exchange.assert_not_awaited()
+
+    work = Mock()
+    work.read.return_value = {"phase": "submitted", "run_id": 82}
+    work.inspect.return_value = {"phase": "report_ready", "run_id": 82}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    monkeypatch.setattr(ledger, "register", Mock(side_effect=AssertionError))
+    await adapter._checkpoint_eval(session, lookup)
+    assert ledger.terminal_receipt(attempt) == work.inspect.return_value
+    work.submit.assert_not_called()
 
 
 async def test_version_argument_errors_identify_fields_without_echoing_values(

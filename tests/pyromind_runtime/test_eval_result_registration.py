@@ -284,3 +284,68 @@ async def test_checkpoint_submit_rejects_protocol_drift_before_creation(
     assert not ledger.attempts(
         context.user_id, project.conversation_id, project.project_id, project.cluster
     )
+
+
+@pytest.mark.parametrize("combined", [False, True])
+async def test_checkpoint_submit_uses_only_latest_training_outputs(
+    evaluation_project, monkeypatch, combined
+):
+    runtime, context, project, store = evaluation_project
+    if combined:
+        data, train, select, control = project.plan.tasks
+        train = train.model_copy(
+            update={
+                "inputs": (
+                    train.inputs[0].model_copy(update={"name": "validation_data"}),
+                )
+            }
+        )
+        select = select.model_copy(
+            update={
+                "kind": "analysis",
+                "inputs": (
+                    select.inputs[0].model_copy(
+                        update={"name": "candidate_checkpoints"}
+                    ),
+                    select.inputs[1],
+                ),
+            }
+        )
+        plan = project.plan.model_copy(update={"tasks": (data, train, select, control)})
+        project = project.model_copy(update={"plan": plan})
+        monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    first = runtime._plan_attempt(store.load_snapshot(), project, "train")
+    assert first is not None
+    second = first.model_copy(
+        update={
+            "run_id": f"{project.project_id}:train:2",
+            "plan_attempt": 2,
+            "execution_outputs": {"checkpoints": "/workspace/retry"},
+        }
+    )
+    runtime._record_execution(store, second)
+    request = CheckpointEvalRequest(
+        node_id="eval",
+        training_run=second.run_id,
+        checkpoint="/workspace/retry/checkpoint-8",
+        model_path="/workspace/retry/checkpoint-8/merged",
+        step=8,
+        recipe="exact",
+        rubric="Exact",
+        sample_data="/workspace/val.jsonl",
+        gpu_product="NVIDIA-H20",
+    )
+    submit = runtime.validate_native_evaluation_submission
+    await submit(project.conversation_id, context, request)
+    for change in (
+        {"training_run": first.run_id},
+        {"model_path": "/workspace/retry/checkpoint-9/merged"},
+        {
+            "checkpoint": "/workspace/train/checkpoint-8",
+            "model_path": "/workspace/train/checkpoint-8/merged",
+        },
+    ):
+        with pytest.raises(ValueError, match="training"):
+            await submit(
+                project.conversation_id, context, request.model_copy(update=change)
+            )

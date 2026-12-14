@@ -23,7 +23,7 @@
       if (typeof raw === "string") {
         url = raw;
       } else if (raw && typeof raw === "object") {
-        url = raw.url || raw.data || null;
+        url = raw.url || raw.path || raw.src || raw.data || null;
         if (!url && raw.source && typeof raw.source === "object") url = raw.source.url;
         if (!url && raw.data && raw.media_type) {
           url = "data:" + raw.media_type + ";base64," + raw.data;

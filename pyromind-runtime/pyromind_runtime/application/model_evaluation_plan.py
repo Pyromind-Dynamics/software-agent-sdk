@@ -65,6 +65,8 @@ def evaluation_role(item: PlanInput) -> str | None:
         return "model"
     if item.name in MODEL_EVALUATION_DATA_INPUTS:
         return "dataset"
+    if item.task_id and item.output_name in _CHECKPOINT_OUTPUTS:
+        return "model"
     return None
 
 
@@ -589,7 +591,10 @@ def checkpoint_test_execution(
     attempts: list[dict],
 ) -> ExperimentExecutionView | None:
     """Project a native independent test onto the approved Eval attempt."""
-    if len(task.outputs) != 1 or task.outputs[0].kind != "evaluation":
+    if len(task.outputs) != 1 or task.outputs[0].kind not in {
+        "evaluation",
+        "trajectory",
+    }:
         return None
     candidates = []
     for row in attempts:
@@ -605,7 +610,7 @@ def checkpoint_test_execution(
         if not isinstance(model, str) or not isinstance(sample_data, str):
             continue
         try:
-            data = evaluation_sample_source(sample_envelope(sample_data))
+            data = evaluation_dataset_path(sample_data)
             if not data:
                 continue
             validate_evaluation_inputs(
@@ -689,7 +694,11 @@ def checkpoint_test_execution(
     ):
         updates.update(
             state="succeeded",
-            execution_outputs={task.outputs[0].name: from_storage_api_path(metrics)},
+            execution_outputs={
+                task.outputs[0].name: predictions
+                if task.outputs[0].kind == "trajectory"
+                else from_storage_api_path(metrics)
+            },
             report_state="ready",
             report_uri=from_storage_api_path(report),
             waiting_reason=None,

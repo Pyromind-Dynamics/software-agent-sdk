@@ -26,6 +26,7 @@ from pyromind_common.platform.llm_config import (
 from pyromind_common.platform.recipe import (
     RecipeAsset,
     compose_recipe,
+    matches_dataset_command,
     read_prepared_dataset_recipe,
 )
 from pyromind_common.platform.reward_worker import portable_reward_config
@@ -375,10 +376,9 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
         )
     except (ValueError, KeyError, IndexError):
         raise invalid from None
-    if (
-        DatasetRecipeReceipt.model_validate(expected.model_dump()) != recipe
-        or expected_command != command
-    ):
+    if DatasetRecipeReceipt.model_validate(
+        expected.model_dump()
+    ) != recipe or not matches_dataset_command(command, expected_command, expected):
         raise invalid
 
 
