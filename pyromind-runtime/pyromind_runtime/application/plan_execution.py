@@ -927,7 +927,8 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         f"Set runtime.project_id={project.project_id}, "
         f"runtime.conversation_id={project.conversation_id} and "
         f"runtime.plan_sequence={project.plan_sequence}. "
-        "Use an object keyed by approved task ID for runtime.tasks. "
+        "Keep the approved plan header unchanged. If starting a runtime-only ledger, "
+        "omit plan. Update runtime.tasks keyed by approved task ID. "
         "Record each completed task in that object, including "
         "business_status, attempt, verified non-report outputs and raw evidence_paths. "
         "Use the exact output names declared by the approved task in verified_outputs; "
@@ -995,7 +996,7 @@ def runtime_task_records(runtime: object) -> dict | None:
     return records
 
 
-def validate_plan_write(text: str) -> None:
+def validate_plan_write(text: str, project: ProjectView | None = None) -> None:
     """Validate new ledger writes without narrowing the historical reader."""
     try:
         document = json.loads(text)
@@ -1003,6 +1004,32 @@ def validate_plan_write(text: str) -> None:
         raise ValueError("workflowPLAN.json must contain complete JSON") from None
     if not isinstance(document, dict):
         raise ValueError("workflowPLAN.json must contain a JSON object")
+    if project is not None:
+        expected_header = {
+            "project_id": project.project_id,
+            "conversation_id": project.conversation_id,
+            "plan_sequence": project.plan_sequence,
+            "goal": project.plan.goal,
+        }
+        for key in ("", "plan", "project_plan", "runtime"):
+            header = document.get(key) if key else document
+            if not isinstance(header, dict):
+                continue
+            for name, expected_value in expected_header.items():
+                if name in header and (
+                    header[name] != expected_value
+                    or type(header[name]) is not type(expected_value)
+                ):
+                    field = f"{key}.{name}" if key else name
+                    raise ValueError(
+                        f"workflowPLAN.json {field} differs from the approved Project. "
+                        "Preserve the current plan header and edit runtime.tasks only"
+                    )
+    if "runtime_tasks" in document:
+        raise ValueError(
+            "workflowPLAN.json ignores runtime_tasks. Merge its updates into "
+            "runtime.tasks and remove runtime_tasks before saving"
+        )
     collections = {
         key: document[key]
         for key in ("tasks", "task_states", "task_records")
@@ -1019,6 +1046,7 @@ def validate_plan_write(text: str) -> None:
                 runtime_task_records(group) if key == "runtime" else group["tasks"]
             )
     has_tasks = False
+    states: list[tuple[str, str, dict]] = []
     for collection, rows in collections.items():
         expected_type = (
             (list, dict)
@@ -1049,6 +1077,7 @@ def validate_plan_write(text: str) -> None:
                 raise ValueError(
                     f"workflowPLAN.json {collection} tasks require a non-empty task ID"
                 )
+            states.append((collection, task_id, row))
             field = f"task {task_id} verified_outputs"
             if "verified_outputs" in row:
                 outputs = row["verified_outputs"]
@@ -1076,6 +1105,38 @@ def validate_plan_write(text: str) -> None:
             "whole plan and update runtime.tasks[<approved task ID>] "
             "(for example runtime.tasks[evaluate]); do not replace it with one task"
         )
+
+    if project is not None:
+        # Use the same projection as the scheduler before replacing a good file.
+        projected = {row["id"]: row for row in _plan_task_rows(document, project)}
+        approved = {task.id for task in project.plan.tasks}
+        if approved and not projected:
+            raise ValueError(
+                "workflowPLAN.json contains no task from the approved Project. "
+                "Use the current task IDs in runtime.tasks"
+            )
+        for collection, task_id, record in states:
+            # Older iterations can remain in a ledger. Only compare active tasks.
+            if task_id not in approved:
+                continue
+            current = projected.get(task_id, {})
+            attempt = current.get("attempt", current.get("plan_attempt", 1))
+            previous = record.get("attempt", record.get("plan_attempt", attempt))
+            if type(attempt) is int and type(previous) is int and previous < attempt:
+                continue
+            for name in _RUNTIME_TASK_FIELDS:
+                if name not in record:
+                    continue
+                value = (
+                    attempt
+                    if name in {"attempt", "plan_attempt"}
+                    else current.get(name)
+                )
+                if record[name] != value:
+                    raise ValueError(
+                        f"workflowPLAN.json {collection}[{task_id}].{name} conflicts "
+                        "with the scheduled task. Keep one state in runtime.tasks"
+                    )
 
 
 def _validate_plan_task_identity(row: dict, task: ExperimentTask) -> None:
@@ -1384,6 +1445,25 @@ def independent_plan_steps(
     enabled = {s.id for s in project.plan.stages if s.enabled and not s.placeholder}
     tasks = {task.id: task for task in project.plan.tasks if task.stage_id in enabled}
     external = {t.task_id: t for t in snapshot.external_tasks}
+
+    def execution_completed(run: ExperimentExecutionView) -> bool:
+        receipt = external.get(run.platform_task_id or "")
+        return run.state == "succeeded" and bool(
+            run.preparation_run_id
+            or not run.platform_task_id
+            or run.run_id in (completed_native_evaluations or ())
+            or (receipt and receipt.status == "succeeded" and receipt.resume_auto_run)
+        )
+
+    # Resource-only analyses can precede the execution they inspect in the
+    # plan. Their stage gate uses verified execution state, not traversal order.
+    completed_stages = {
+        task.stage_id
+        for task in tasks.values()
+        if not (task.kind == "analysis" and task.report_output is not None)
+        and (run := current.get(task.id)) is not None
+        and execution_completed(run)
+    }
     ledger = {
         row["id"]: row
         for row in rows
@@ -1413,22 +1493,11 @@ def independent_plan_steps(
                 status if isinstance(status, str) else type(status).__name__,
             )
         run = current.get(task.id)
-        if not child and run and run.state == "succeeded":
-            receipt = external.get(run.platform_task_id or "")
-            if (
-                run.preparation_run_id
-                or not run.platform_task_id
-                or run.run_id in (completed_native_evaluations or ())
-                or (
-                    receipt
-                    and receipt.status == "succeeded"
-                    and receipt.resume_auto_run
-                )
-            ):
-                completed_main.add(task.stage_id)
-                continue
+        if not child and run and execution_completed(run):
+            completed_main.add(task.stage_id)
+            continue
         if child:
-            if task.stage_id not in completed_main and not any(
+            if task.stage_id not in completed_stages and not any(
                 i.task_id for i in task.inputs
             ):
                 continue

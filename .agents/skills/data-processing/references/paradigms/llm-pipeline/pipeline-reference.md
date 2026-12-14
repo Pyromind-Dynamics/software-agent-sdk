@@ -324,15 +324,16 @@ Refiner，不调用 LLM。
 
 ## 运行约束
 
-### 单条硬截止与失败账本（必读）
+### 请求截止与失败账本（必读）
 
 serving 网关会让挂起的连接一直保持（socket `read_timeout` 不触发，实测单请求可挂
-20–30 分钟），所以 `LoggingLLMServing` 对每条数据强制墙钟截止
-`DF_REQUEST_DEADLINE`（默认 600s，覆盖该条的全部内部重试）：到点即记
-`status="deadline"`（`llm_calls.jsonl`）并放弃等待，其余数据继续。截止无法区分
+20–30 分钟），所以 `LoggingLLMServing` 从每个请求真正开始执行时计墙钟预算
+`DF_REQUEST_DEADLINE`（默认 600s，覆盖内部重试）。正常排队不消耗请求预算，并发请求的超时不会串行累加。
+超时项记 `status="deadline"`（`llm_calls.jsonl`）并放弃等待；若全部 worker 均超时，取消尚未开始的请求并记录原因，保留已完成结果。截止无法区分
 "挂起"与"慢而活着"（非流式请求无进度信号）——误杀的慢记录进失败账本，由补跑轮
 重试，不会丢数据。旋钮：`DF_REQUEST_DEADLINE`（截止）、`DF_SLOW_WARN_SECONDS`
 （慢调用 WARN 阈值，默认 120s）。
+线程取消不能终止已经发出的网络请求；仍需配置连接、读取超时和有限重试。
 
 pipeline 必须把无响应/解析失败的记录写入 `failures.jsonl`（`reason` + 完整
 `input` 行），`generate_report.py` 会汇总进 `report.json.failures`。交付/分诊时若

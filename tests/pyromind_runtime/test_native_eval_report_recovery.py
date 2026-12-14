@@ -640,3 +640,40 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
             "subset": subset_metrics,
             "full": "/workspace/evaluations/output/runs/260/predictions.jsonl",
         }
+
+        # On a later capture the reports have already been registered. The
+        # validated receipts must still release a resource-only stage audit.
+        for task_id in ("subset", "full"):
+            run = runtime._plan_attempt(store.load_snapshot(), project, task_id)
+            assert run is not None
+            runtime._record_execution(
+                store,
+                run.model_copy(update={"artifacts": ({"artifact_id": task_id},)}),
+            )
+        definition = project.plan.model_dump(mode="json")
+        definition["tasks"].insert(
+            2,
+            {
+                "id": "audit",
+                "stage_id": "eval",
+                "kind": "analysis",
+                "name": "Verify reference",
+                "inputs": [{"name": "reference", "resource_id": "validation"}],
+                "outputs": [{"name": "audit_report", "kind": "report"}],
+            },
+        )
+        project = ProjectView.model_validate(
+            {**project.model_dump(), "plan": definition}
+        )
+        monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+        monkeypatch.setattr(runtime, "_uses_report_agents", lambda _: True)
+        monkeypatch.setattr(
+            runtime, "_schedule_stage_analysis_recheck", lambda *_: None
+        )
+        assert not await runtime._checkpoint_test_executions(
+            store, store.load_snapshot(), project
+        )
+        await runtime._capture_plan_progress(active, store)
+        audit = runtime._plan_attempt(store.load_snapshot(), project, "audit")
+        assert audit is not None and audit.state == "waiting_analysis"
+        assert audit.report_input_paths == ("/workspace/eval/validation.jsonl",)

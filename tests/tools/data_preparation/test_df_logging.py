@@ -231,6 +231,98 @@ def test_logging_deadline_keeps_healthy_calls(
     ]
 
 
+@pytest.mark.parametrize("hung_count", [8, 1])
+def test_logging_parallel_deadlines_do_not_accumulate(
+    df_logging: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    hung_count: int,
+) -> None:
+    release = threading.Event()
+
+    class _HungBatch(_FakeInnerLLM):
+        max_workers = 8
+
+        def _api_chat_id_retry(self, id: int, *args: Any, **kwargs: Any) -> Any:
+            if id < hung_count:
+                release.wait(timeout=3)
+            return id, f"response-{id}"
+
+    monkeypatch.setenv("DF_REQUEST_DEADLINE", "0.1")
+    llm = df_logging.LoggingLLMServing(_HungBatch(), log_dir=str(tmp_path))
+    try:
+        start = time.monotonic()
+        results = llm.generate_from_input(["question"] * 8)
+        elapsed = time.monotonic() - start
+        assert results == [None] * hung_count + [
+            f"response-{i}" for i in range(hung_count, 8)
+        ]
+        assert elapsed < 0.5, f"Concurrent timeouts accumulated to {elapsed:.2f}s"
+    finally:
+        release.set()
+        llm.close()
+
+
+@pytest.mark.parametrize("max_workers", [1, 2])
+def test_logging_queued_requests_keep_their_own_deadline(
+    df_logging: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_workers: int,
+) -> None:
+    class _QueuedLLM(_FakeInnerLLM):
+        max_workers: int
+
+        def _api_chat_id_retry(self, id: int, *args: Any, **kwargs: Any) -> Any:
+            time.sleep(0.04)
+            return id, f"response-{id}"
+
+    inner = _QueuedLLM()
+    inner.max_workers = max_workers
+    monkeypatch.setenv("DF_REQUEST_DEADLINE", "0.1")
+    llm = df_logging.LoggingLLMServing(inner, log_dir=str(tmp_path))
+    try:
+        assert llm.generate_from_input(["question"] * 8) == [
+            f"response-{i}" for i in range(8)
+        ]
+    finally:
+        llm.close()
+
+
+@pytest.mark.parametrize("all_hung", [False, True])
+def test_logging_hung_workers_do_not_block_the_queue(
+    df_logging: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    all_hung: bool,
+) -> None:
+    release = threading.Event()
+
+    class _PartlyHung(_FakeInnerLLM):
+        max_workers = 2
+
+        def _api_chat_id_retry(self, id: int, *args: Any, **kwargs: Any) -> Any:
+            if all_hung or id == 0:
+                release.wait(timeout=3)
+            else:
+                time.sleep(0.04)
+            return id, f"response-{id}"
+
+    monkeypatch.setenv("DF_REQUEST_DEADLINE", "0.1")
+    llm = df_logging.LoggingLLMServing(_PartlyHung(), log_dir=str(tmp_path))
+    try:
+        start = time.monotonic()
+        results = llm.generate_from_input(["question"] * 8)
+        assert time.monotonic() - start < 1
+        expected = (
+            [None] * 8 if all_hung else [None] + [f"response-{i}" for i in range(1, 8)]
+        )
+        assert results == expected
+    finally:
+        release.set()
+        llm.close()
+
+
 def test_logging_slow_call_warns(
     df_logging: Any,
     tmp_path: Path,

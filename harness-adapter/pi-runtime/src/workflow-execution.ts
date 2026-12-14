@@ -148,27 +148,9 @@ export class WorkflowExecution {
     const decoder = new StringDecoder("utf8");
     let output = "";
     let truncated = false;
-    const updates = new Set<Promise<unknown>>();
-    let pendingBytes = 0;
-    let transportError: Error | undefined;
     const consume = (text: string): void => {
       output += text;
       if (output.length > 65536) { output = output.slice(-65536); truncated = true; }
-      if (params.stream === true) {
-        for (let start = 0; start < text.length; start += 16384) {
-          const chunk = text.slice(start, start + 16384);
-          pendingBytes += Buffer.byteLength(chunk);
-          if (pendingBytes > 1024 * 1024) {
-            transportError = new Error("workflow log receiver is too slow; execution interrupted");
-            controller.abort();
-            return;
-          }
-          const pending = this.peer.request("execution.output", { id, text: chunk })
-            .catch((error: Error) => { transportError = error; controller.abort(); })
-            .finally(() => { updates.delete(pending); pendingBytes -= Buffer.byteLength(chunk); });
-          updates.add(pending);
-        }
-      }
     };
     const judgeController = new AbortController();
     let judgeTask: Promise<void> | undefined;
@@ -193,9 +175,7 @@ export class WorkflowExecution {
         onData: (data) => consume(decoder.write(data)),
       });
       consume(decoder.end());
-      await Promise.all(updates);
       if (judgeError) throw judgeError;
-      if (transportError) throw transportError;
       const execution = (result as { execution?: TerminalExecutionEvidence }).execution;
       return { rc: result.exitCode, stdout: output, truncated,
         ...(execution ? { execution: { ...execution } } : {}) };
@@ -206,7 +186,6 @@ export class WorkflowExecution {
           error: error.message, execution: { ...error.execution } };
       }
       if (judgeError) throw judgeError;
-      if (transportError) throw transportError;
       if (controller.signal.aborted && this.access.confirmsAbort && error instanceof Error
           && /(^|: )aborted$/.test(error.message)) {
         return { rc: null, stdout: output, stopped: true, truncated };
@@ -216,7 +195,6 @@ export class WorkflowExecution {
       judgeController.abort();
       await judgeTask;
       this.running.delete(id);
-      await Promise.allSettled(updates);
     }
   }
 }

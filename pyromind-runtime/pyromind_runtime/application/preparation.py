@@ -24,6 +24,8 @@ from pyromind_runtime.domain.experiment_plans import (
 from pyromind_runtime.domain.preparation import (
     PreparationPolicy,
     PreparationState,
+    ProjectPlanRevision,
+    SetIterationPlan,
     SetPreparationPlan,
 )
 from pyromind_runtime.domain.reward_bundle import TrainingMethod
@@ -216,6 +218,57 @@ class Preparations:
                 "Review context changed; consider the latest conversation "
                 "before submitting a new plan."
             )
+        updated = self._build_plan(
+            current,
+            request,
+            policy,
+            training_verifier=training_verifier,
+            require_checkpoint_eval=require_checkpoint_eval,
+        )
+        return self.store.save(owner, updated, expected_revision)
+
+    def set_iteration_plan(
+        self,
+        owner: PlanOwner,
+        request: SetIterationPlan,
+        policy: PreparationPolicy,
+        expected_revision: int,
+        *,
+        training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
+        require_checkpoint_eval: bool = False,
+    ) -> PreparationState:
+        current = self.store.get(owner)
+        if not current.project_id or current.plan is None or current.entry_task is None:
+            raise ValueError("an iteration requires an activated Project")
+        if current.revision != expected_revision:
+            raise PlanConflictError("Project plan changed; refresh before continuing")
+        previous = ProjectPlanRevision(
+            plan_sequence=current.revision,
+            plan=current.plan,
+            entry_task=current.entry_task,
+        )
+        history = (*current.plan_history, previous)
+        used = {task.id for revision in history for task in revision.plan.tasks}
+        if used.intersection(task.id for task in request.plan.tasks):
+            raise ValueError("use new task IDs for a new iteration")
+        updated = self._build_plan(
+            current,
+            request,
+            policy,
+            training_verifier=training_verifier,
+            require_checkpoint_eval=require_checkpoint_eval,
+        ).model_copy(update={"phase": "active", "plan_history": history})
+        return self.store.save_iteration(owner, updated, expected_revision)
+
+    @staticmethod
+    def _build_plan(
+        current: PreparationState,
+        request: SetPreparationPlan,
+        policy: PreparationPolicy,
+        *,
+        training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
+        require_checkpoint_eval: bool = False,
+    ) -> PreparationState:
         if not request.plan.goal.strip() or not request.plan.stages:
             raise ValueError("a review plan requires a goal and stages")
         training_method = request.training_method or current.training_method
@@ -364,4 +417,4 @@ class Preparations:
             }
         )
         updated.reward_for_plan()
-        return self.store.save(owner, updated, expected_revision)
+        return updated

@@ -140,6 +140,12 @@ class CaseReviewReceipt(ContractModel):
     previous_request_ids: tuple[str, ...] = ()
 
 
+class ProjectPlanRevision(ContractModel):
+    plan_sequence: int
+    plan: ExperimentContext
+    entry_task: DelegateExperimentTask
+
+
 class PreparationState(ContractModel):
     """Durable plan and review state."""
 
@@ -155,6 +161,9 @@ class PreparationState(ContractModel):
     )
     review_pending: bool = False
     project_id: str | None = None
+    plan_history: tuple[ProjectPlanRevision, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     training_method: TrainingMethod | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -293,7 +302,26 @@ class ProjectView(ContractModel):
     )
 
 
-PREPARATION_TOOLS = {"set_preparation_plan": SetPreparationPlan}
+class SetIterationPlan(SetPreparationPlan):
+    """Start an authorized next plan in this Project after current work settles.
+
+    Use new stage and task IDs. Previous plans, executions and artifacts remain
+    available; this changes neither their definitions nor their task attempts.
+    """
+
+    start_execution: bool = True
+
+    @model_validator(mode="after")
+    def requires_execution(self):
+        if not self.start_execution:
+            raise ValueError("set_iteration_plan starts an authorized execution plan")
+        return self
+
+
+PREPARATION_TOOLS = {
+    "set_preparation_plan": SetPreparationPlan,
+    "set_iteration_plan": SetIterationPlan,
+}
 
 
 class ReviewRewardCases(ContractModel):

@@ -24,6 +24,11 @@ from pyromind_common.platform import evaluation, preparation, progress, workflow
 from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
 from pyromind_common.platform.scene_options import PipelineOptions
 from pyromind_common.platform.workflow_replay import detach_replay_declaration
+from pyromind_runtime.application.plan_execution import independent_plan_steps
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.snapshot import ConversationSnapshot
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -422,3 +427,70 @@ def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
                 checked += 1
             assert checked, f"No SDK calls checked in {path}"
     network.assert_not_called()
+
+
+def test_comparison_skill_example_waits_for_both_registered_reports():
+    skill = ROOT / ".agents/skills/model-evaluation-preparation/SKILL.md"
+    section = skill.read_text().split("### 比较结果的依赖", 1)[1]
+    inputs = json.loads(section.split("```json", 1)[1].split("```", 1)[0])
+    candidates = ("eval_first", "eval_second")
+    assert {item["task_id"] for item in inputs} == set(candidates)
+    tasks = [
+        dict(
+            id=key,
+            name=key,
+            stage_id="eval",
+            kind="model_eval",
+            outputs=[dict(name="candidate_report", kind="report")],
+        )
+        for key in candidates
+    ]
+    tasks.append(
+        dict(
+            id="compare",
+            name="Compare",
+            stage_id="eval",
+            kind="analysis",
+            inputs=inputs,
+            outputs=[dict(name="comparison", kind="report")],
+        )
+    )
+    project = ProjectView.model_validate(
+        dict(
+            project_id="p",
+            conversation_id="c",
+            plan_sequence=1,
+            creation_command_id="plan",
+            plan=dict(stages=[dict(id="eval", name="Eval", kind="eval")], tasks=tasks),
+        )
+    )
+
+    def eligible(ready):
+        runs = tuple(
+            ExperimentExecutionView(
+                run_id=f"p:{key}:1",
+                project_id="p",
+                plan_sequence=1,
+                plan_attempt=1,
+                task_id=key,
+                task_name=key,
+                stage_id="eval",
+                role_id="main",
+                state="succeeded",
+                report_state="ready" if key in ready else "registering",
+                artifacts=({"artifact_id": key},) if key in ready else (),
+                delivery_outputs={"candidate_report": f"/workspace/{key}.html"},
+            )
+            for key in candidates
+        )
+        snapshot = ConversationSnapshot(
+            conversation_id="c",
+            capabilities=HarnessCapabilities(),
+            experiment_executions=runs,
+        )
+        return [task.id for task, _, _ in independent_plan_steps(project, snapshot, [])]
+
+    assert eligible(set()) == []
+    for candidate in candidates:
+        assert eligible({candidate}) == []
+    assert eligible(set(candidates)) == ["compare"]

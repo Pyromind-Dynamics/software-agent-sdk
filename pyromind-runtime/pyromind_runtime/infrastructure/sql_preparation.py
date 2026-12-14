@@ -141,13 +141,37 @@ class SQLPreparationStore:
     def save(
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState:
+        return self._save(owner, view, expected_revision, iteration=False)
+
+    def save_iteration(
+        self, owner: PlanOwner, view: PreparationState, expected_revision: int
+    ) -> PreparationState:
+        return self._save(owner, view, expected_revision, iteration=True)
+
+    def _save(
+        self,
+        owner: PlanOwner,
+        view: PreparationState,
+        expected_revision: int,
+        *,
+        iteration: bool,
+    ) -> PreparationState:
         payload = view.model_copy(
             update={"revision": expected_revision + 1}
         ).model_dump(mode="json")
         with write_transaction(self.engine) as conn:
             row = self._row(conn, owner)
-            if row["revision"] != expected_revision or row["project_id"]:
+            if row["revision"] != expected_revision:
                 raise PlanConflictError("preparation changed; reread and merge")
+            if iteration:
+                if (
+                    not row["project_id"]
+                    or row["project_id"] != view.project_id
+                    or view.phase != "active"
+                ):
+                    raise PlanConflictError("iteration must retain its active Project")
+            elif row["project_id"]:
+                raise PlanConflictError("preparation is already activated")
             validate_persisted_payload(payload, path="")
             if len(json.dumps(payload).encode()) > 262144:
                 raise ValueError("preparation exceeds 256 KiB")

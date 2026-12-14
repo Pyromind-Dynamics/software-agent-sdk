@@ -14,6 +14,7 @@ from pyromind_common.platform.evaluation_jobs import (
     sample_envelope,
 )
 from pyromind_common.tools.utils.training_source import node_id
+from pyromind_runtime.application.model_artifact_bindings import model_copy_binding
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import (
@@ -642,6 +643,7 @@ def validate_evaluation_inputs(
     dataset: str,
     *,
     require_bindings: bool = False,
+    model_copies: frozenset[tuple[str, str]] = frozenset(),
 ) -> None:
     if require_bindings:
         roles = {evaluation_role(item) for item in task.inputs}
@@ -686,6 +688,15 @@ def validate_evaluation_inputs(
         if require_bindings and not expected:
             raise ValueError(f"{task.id} has no verified binding for {item.name}")
         if (
+            evaluation_role(item) == "model"
+            and isinstance(expected, str)
+            and expected.startswith("/")
+            and actual.startswith("/")
+            and (to_storage_api_path(expected), to_storage_api_path(actual))
+            in model_copies
+        ):
+            continue
+        if (
             expected
             and actual != expected
             and (
@@ -694,7 +705,13 @@ def validate_evaluation_inputs(
                 or to_storage_api_path(actual) != to_storage_api_path(expected)
             )
         ):
-            raise ValueError(f"{task.id} requires {item.name} at {expected}")
+            message = f"{task.id} requires {item.name} at {expected}"
+            if require_bindings and evaluation_role(item) == "model":
+                message += (
+                    ". Check model_path and checkpoint. To use a serving copy, "
+                    "register serving_copy_of with matching weight_files_sha256"
+                )
+            raise ValueError(message)
 
 
 def checkpoint_test_execution(
@@ -704,6 +721,8 @@ def checkpoint_test_execution(
     training_runs: set[str],
     inputs: list,
     attempts: list[dict],
+    *,
+    model_copies: frozenset[tuple[str, str]] = frozenset(),
 ) -> ExperimentExecutionView | None:
     """Project a native independent test onto the approved Eval attempt."""
     if len(task.outputs) != 1 or task.outputs[0].kind not in {
@@ -729,7 +748,13 @@ def checkpoint_test_execution(
             if not data:
                 continue
             validate_evaluation_inputs(
-                project, task, inputs, model, data, require_bindings=True
+                project,
+                task,
+                inputs,
+                model,
+                data,
+                require_bindings=True,
+                model_copies=model_copy_binding(row["checkpoint"], model, model_copies),
             )
         except ValueError:
             continue

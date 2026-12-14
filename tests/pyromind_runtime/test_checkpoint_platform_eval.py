@@ -283,6 +283,26 @@ def test_evaluation_description_is_rejected_as_a_dataset_and_not_retried():
         validate_evaluation_sample_data(sample)
 
 
+@pytest.mark.parametrize("managed", [False, True])
+def test_tokenizer_service_failure_requires_model_preparation(managed):
+    row = {
+        "attempt": 1,
+        "status": "failed",
+        "receipt": {
+            "run_id": 104,
+            "task_status": "Failed",
+            "error": (
+                "self._set_model_specific_special_tokens(special_tokens="
+                "self.extra_special_tokens)\n"
+                "AttributeError: 'list' object has no attribute 'keys'"
+            ),
+        },
+    }
+    assert can_repair_evaluation(row, model_preparation=managed) is managed
+    row["receipt"]["error"] = "Evaluation script: NameError: score is not defined"
+    assert can_repair_evaluation(row, model_preparation=managed)
+
+
 def test_incomplete_dataset_result_is_not_published_and_can_be_repaired(environment):
     request, storage, create, client = environment
     bound_input = json.dumps({"dataset": {"path": request.sample_data, "records": 100}})

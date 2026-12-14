@@ -51,7 +51,6 @@ from pyromind_runtime.ports.storage import (
 )
 
 
-MAX_EVALUATION_ATTEMPTS = 3
 _EVAL_LEGACY_HELPERS = (
     evaluation_sample_source,
     echomind_load_samples,
@@ -165,7 +164,15 @@ class CheckpointEvalRequest(BaseModel):
     expected_cluster: str | None = None
     layout: Layout = "single-turn"
     kind: Literal["baseline", "checkpoint", "test"] = "checkpoint"
-    training_run: str = Field(min_length=1, max_length=128)
+    training_run: str = Field(
+        min_length=1,
+        max_length=128,
+        description=(
+            "Execution binding. Independent planned model evaluations use their own "
+            "execution run ID; post-training evaluations may use the model producer's "
+            "training run ID."
+        ),
+    )
     node_id: str = Field(min_length=1, max_length=128)
     step: int | None = Field(default=None, ge=0)
 
@@ -231,8 +238,23 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
-def can_repair_evaluation(row: dict) -> bool:
+def is_checkpoint_tokenizer_load_error(error: str) -> bool:
+    return (
+        "self._set_model_specific_special_tokens" in error
+        and "AttributeError: 'list' object has no attribute 'keys'" in error
+    )
+
+
+def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool:
+    """Whether a new explicit attempt can reuse the failed script for repair."""
     receipt = row["receipt"]
+    # Editing the evaluation script cannot fix a tokenizer that prevents the
+    # inference service from starting. Only a managed model preparation path
+    # can repair this failure before the next service launch.
+    if not model_preparation and is_checkpoint_tokenizer_load_error(
+        str(receipt.get("error", ""))
+    ):
+        return False
     sample_data = row.get("config", {}).get("sample_data")
     if isinstance(sample_data, str):
         try:
@@ -240,8 +262,7 @@ def can_repair_evaluation(row: dict) -> bool:
         except ValueError:
             return False
     return (
-        row["attempt"] < MAX_EVALUATION_ATTEMPTS
-        and row["status"] == "failed"
+        row["status"] == "failed"
         and bool(receipt.get("run_id"))
         and (
             str(receipt.get("task_status")).lower() == "failed"

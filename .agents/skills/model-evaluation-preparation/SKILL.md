@@ -18,6 +18,7 @@ description: 核对数据、训练或评测需求，依据首次 Init 或本轮 
 Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载路径。
 有限预览不能说明全量数据已经验证。只补齐当前决策所需的证据，足以执行或明确阻塞后即推进。
 阻塞当前步骤且无法查证的信息用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
+保留基模选择、样本审核与 Rubric 确认等用户决策。已经明确的选择无需重复询问。
 缺少依据时不猜测，不把历史产物当作本轮确认或执行授权。
 提出训练参数或 GPU 资源建议时，读取 [训练配置决策](../training-resource-config/SKILL.md)，
 按任务、模型、数据和资源给出依据，并写入待审阅计划；训练执行仍在 Project 创建后开始。
@@ -26,14 +27,14 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 给出数据和训练目标时，先核对任务、标签语义、输入输出和基模。目标与样本不一致时用选择题确认。选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `bind_evaluation_replay` → `pyromind_common.platform.workflows.submit_workflow`，在 Studio 创建 Init 任务并核验 SDK 自动保存的 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
+训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `bind_evaluation_replay` → `pyromind_common.platform.workflows.submit_workflow`，在 Studio 创建 Init 任务并保存 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
 用户未指定基模时，先复用当前已核实的模型信息；不足时定向查询当前环境的 Clone Model
 候选，或检查 `/workspace/models/` 下可用的基模。已有可信候选不必重复探测两处。
 缓存模型需核对模态、权重完整性及基模来源，不能仅凭目录名或 config.json 排除历史微调产物。
-结合任务模态、训练方式、资源与预算给出候选和推荐理由；可用的完整缓存可直接复用。
-已有核实候选时用具体选项提问，推荐项在前，不让用户从零填写模型 ID。
-没有合适候选或查询不可用时说明缺口，允许用户提供模型来源；不编造固定候选名单。
+训练基模未指定时，用 ask_user 列出已核实的合适候选，推荐项在前，简述任务适配性和资源取舍。
+允许用户指定其他来源，等用户选定后再执行 Init。已有完整缓存可直接复用。
+没有合适候选时说明缺口，请用户提供模型来源，不编造候选。
 
 需要核对 GPU 可用性时，按 inference-evaluation 约定调用
 `get_available_gpu`；已知会话集群时传完整 `expected_cluster`。
@@ -143,6 +144,8 @@ Dataset 复用适用的数据源、清洗结果和划分，按本轮 reader 与 
 Train 绑定选定的 SFT 产物，LoRA 同时保留对应基模；Eval 使用同版 Reward、同一评测集
 比较本轮起点和 RL 候选。奖励变化时可对起点的已有预测重评分。
 新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物；技术修复递增原任务 attempt。
+已有 Project 的当前工作结束后，用 `set_iteration_plan(plan, entry_task_id)` 启动已授权的下一轮。
+它保存旧计划并装配新任务的执行上下文；版本记录中的 new_iteration 不会创建执行任务。
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
 
 ## 可审阅计划
@@ -153,6 +156,15 @@ Train 绑定选定的 SFT 产物，LoRA 同时保留对应基模；Eval 使用�
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
 Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`；Train 使用 `train_run`，Eval 结果汇总使用 `analysis`。任务类型校验失败时按目录能力说明修正后重提，类型名不匹配不代表能力缺失。
+从交付物反推每项决定所需的证据。外部资源用 `resource_id`，上游产物在 `tasks[].inputs` 用
+`task_id` 和已声明的 `output_name` 引用。`edges` 只连接阶段。每个任务至多声明一份
+`kind="report"` 主报告，其他输出按实际类型声明。
+
+需要判断训练数据的覆盖、合成偏差或训练适用性时，在 Dataset 安排独立的 `distribution_analysis`。
+已有训练集可直接作为入口资源。合成或清洗后分析时，输入引用 `clean_label` 的正式训练导出，小样流程保持不变。
+分析任务输出 `distribution_stats`（`kind="annotation"`）。若训练决策依赖分析，Train 同时引用原训练文件和该统计结果，
+统计仅供决策，不传给训练器。仅做分析时无需规划转换、训练或模型评测。
+
 训练前 Init 已在 Prepare 留存。训练后的评测和汇总共用一个 `kind: "eval"` 阶段，下游任务用 `tasks[].inputs` 表达依赖。未实现节点不启用。
 每轮 Train 必须评测所有保存的 checkpoint，即使只有一个。已绑定 Frozen Reward 时按专用协议为每个 checkpoint 规划独立 Studio 推理任务，收齐同一验证集和冻结 Reward 的结果后选模。其余项目按以下方式规划：
 
@@ -186,9 +198,23 @@ Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；
 Train 声明处理后的文件，待上游产物就绪后在训练提交前校验。校验失败时依据错误修正数据或读取配置。
 无论是否经过 Dataset，提交时都会按实际训练输入重验；旧的校验记录不能替代它。
 
-实例 ID 保持稳定，edges 连接 stage ID；下游任务用 task_id/output_name 引用上游产物。
+### 比较结果的依赖
 
-按实际交付声明 outputs 和 kind。需要主报告时使用 kind="report"；仅交付模型、数据或预测时直接声明对应产物。
+假设训练刚结束、还没有成绩，检查哪些结论会被提前发布。若 `analysis` 需要比较两份报告，
+在汇总任务的 `inputs` 中引用各自的结果。例如下游需要两份名为 `candidate_report` 的主报告：
+
+```json
+[
+  {"name": "first_result", "task_id": "eval_first", "output_name": "candidate_report"},
+  {"name": "second_result", "task_id": "eval_second", "output_name": "candidate_report"}
+]
+```
+
+只引用实际需要的结果。选模还需可追溯的候选模型来源，正式评测消费选中的模型，
+最终比较引用选模依据与对照结果。动态候选按实际保存清单和托管回执核对，避免预填
+未知步骤或重复创建托管任务。把候选范围、比较依据和必要的覆盖要求写进计划。
+
+### 计划与执行
 
 计划写明目标、真实输入、已确认约束、任务目的与交付物；训练读取字段供数据校验使用，其余节点构造器、DSL 参数等实现细节留到执行时决定。
 根据当前阶段需要的证据推进。已有路线、评分标准和资源估算时，将剩余接口、容量和环境不确定性列为执行检查，继续提交计划；仅为解决具体错误或会改变路线的问题补查文件，不把完整训练环境实测变成规划前置条件。
@@ -217,8 +243,10 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 ```
 
 用户已要求执行训练或模型改进闭环时，在 set_preparation_plan 传 start_execution=true，直接启动已授权范围内的计划。仅要求规划时保存预览，start_execution=false。
-创建后将已批准的计划原样保存到 `public_data/workflowPLAN.json` 的 `plan` 字段，保留 `plan.tasks`，由主会话执行已确认的入口任务。
-执行中按任务 ID 更新 `runtime.tasks`，记录当前 `attempt` 和实际执行状态。
+在会话的 `public_data/workflowPLAN.json` 中保留已批准的计划头。仅记录执行状态时可省略 `plan`，按 Runtime 提供的项目、会话和轮次更新 `runtime.tasks`。
+`start_execution=true` 返回 `phase="executing"` 后，保存计划与已有证据并结束当前准备回合。
+Runtime 会派发 Project 入口并装配正式执行工具；这是内部交接，继续原任务，无需用户再次确认。
+执行中按任务 ID 记录当前 `attempt` 和实际执行状态。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。
 例如 `"verified_outputs": {"train_messages": "/workspace/run/train.jsonl"}`，每个值只能是 `/workspace/` 绝对路径字符串，不能嵌套对象。
 条数、哈希等元数据另存证据文件，在 `evidence_paths` 中记录文件路径。

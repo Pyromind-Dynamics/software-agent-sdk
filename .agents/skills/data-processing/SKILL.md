@@ -2,7 +2,7 @@
 name: data-processing
 description: >-
   Pyromind 数据处理统一入口。用于格式转换、DataFlow 内容处理、从源数据分析
-  标签分布、PCB AVI/AOI 图片预打标、按已确认 Gap 合成文本或图片，以及数据自带镜像中的
+  标签分布、分析正式训练集的质量与适用性、PCB AVI/AOI 图片预打标、按已确认 Gap 合成文本或图片，以及数据自带镜像中的
   环境编排处理。统一执行预览、小样、人工确认、异步全量和报告校验。
 license: MIT
 ---
@@ -278,7 +278,7 @@ with PyroMindAPIClient(max_retries=0) as client:
 | 格式转换/字段映射/简单过滤，无 LLM、无跨行操作 | format-conversion | references/paradigms/format-conversion/playbook.md |
 | 内容级清洗/抽样/生成/评分，用 DataFlow 算子或 LLM | llm-pipeline | references/paradigms/llm-pipeline/playbook.md |
 | PCB AVI/AOI 真点/假点预判、问题分类及区域定位 | llm-pipeline（PCB 预打标，默认 structured JSONL） | references/paradigms/llm-pipeline/playbook.md → cases/vision/pcb-inspection.md |
-| 从源数据统计/推断标签分布并提出 Gap，不依赖 eval | distribution-analysis | references/paradigms/distribution-analysis.md |
+| 分析源数据或正式训练集的分布、质量、合成偏差与训练适用性，按需提出 Gap | distribution-analysis | [分布分析](references/paradigms/distribution-analysis.md) |
 | 按已确认 Gap 合成文本或图片数据 | gap-driven-synthesis | references/paradigms/gap-driven-synthesis.md |
 | 单条数据要在特定环境（数据自带镜像）执行复杂流程（跑命令/测试/判定），需多阶段编排 | environment-processing | references/paradigms/environment-processing/playbook.md |
 | S2/LeRobot 机器人数据的多模态对齐、静止帧清理、批量转换与校验 | environment-processing（embodied case） | references/paradigms/environment-processing/cases/embodied-data-cleaning.md |
@@ -326,7 +326,7 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    `references/paradigms/llm-pipeline/pipeline-reference.md` 的导入路径表，算子名、参数与
    语义以 case 文档为准；不要用 `import dataflow` 加 `getattr` 探测，或翻
    site-packages 反查算子签名。
-4. **小样验证**：Taxonomy 与合成小样验证通过后，推进已授权范围内的全量处理；缺少业务判断依据或需要扩大范围时再澄清；
+4. **小样验证**：流水线小样验证通过后，推进已授权范围内的全量处理。训练适用性按需另做[分布分析](references/paradigms/distribution-analysis.md)，使用正式训练数据。
    已有标签的确定性全量统计不设人工门禁，且模型调用必须为零。
 5. **全量**：需要平台执行时，按范式准备实际图并通过 SDK 提交。提交前先按
    llm-pipeline playbook 的「平台全量输入」确认 `input_path` 已指向 Storage 输入，

@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -81,6 +81,7 @@ from harness_adapter.pi_adapter.system_prompts import system_prompt_for_model
 from harness_adapter.pi_adapter.terminal_backend import validate_pi_terminal_backend
 from harness_adapter.pi_adapter.tool_output import (
     parse_business_tool_output_filename,
+    summarize_evaluation_result,
 )
 from harness_adapter.version_tools import ExecutionCall, VersionCall
 from pyromind_common.platform.checkpoint_graph import (
@@ -228,7 +229,7 @@ from pyromind_runtime.ports.storage import (
     EvaluationStorageMissingError,
     EvaluationStorageUnavailableError,
 )
-from pyromind_runtime.ports.workflows import WorkflowCall, WorkflowEventSink
+from pyromind_runtime.ports.workflows import WorkflowCall
 
 
 logger = logging.getLogger(__name__)
@@ -476,6 +477,13 @@ class PiAdapter:
         else:
             repository = Path(__file__).parents[3]
         self._plan_submission: Callable[..., Awaitable[str | None]] | None = None
+        self._validate_plan: (
+            Callable[[str, RequestContext, str], Awaitable[None]] | None
+        ) = None
+        self._validate_eval: (
+            Callable[[str, RequestContext, CheckpointEvalRequest], Awaitable[None]]
+            | None
+        ) = None
         self._external_wait_provider: (
             Callable[[str, str, RequestContext], Awaitable[tuple[str, ...]]] | None
         ) = None
@@ -500,6 +508,9 @@ class PiAdapter:
         ) = None
         self._checkpoint_comparison_criteria: (
             Callable[..., Awaitable[JsonObject | None]] | None
+        ) = None
+        self._checkpoint_failure: (
+            Callable[[str, RequestContext, str], Awaitable[None]] | None
         ) = None
         self._checkpoint_eval_changed: (
             Callable[[str, RequestContext | None], None] | None
@@ -536,7 +547,6 @@ class PiAdapter:
             ]
             | None
         ) = None
-        self._execution_outputs: dict[str, tuple[str, WorkflowEventSink]] = {}
         self._terminal_backend = validate_pi_terminal_backend(terminal_backend)
         self._platform_sdk_configured = platform_sdk_enabled
         self._conversation_root = Path(conversation_root).resolve()
@@ -603,33 +613,6 @@ class PiAdapter:
             resource_roots=resource_roots
         )
 
-    def execution_request(
-        self, conversation_id: str
-    ) -> Callable[[str, JsonObject], Coroutine[Any, Any, Any]]:
-        async def request(method: str, params: JsonObject) -> Any:
-            session = self._sessions[conversation_id]
-            await self._ensure_runner(session)
-            if method == "execution.run" and params.get("stream") is True:
-                permission = await self._check_permission(
-                    session,
-                    str(params.get("id", "")),
-                    {"command": params.get("command")},
-                )
-                if permission.get("allow") is not True:
-                    raise PermissionError(str(permission.get("reason")))
-            assert session.runner is not None
-            return await session.runner.request(method, params)
-
-        return request
-
-    def execution_subscribe(
-        self, conversation_id: str, execution_id: str, sink: WorkflowEventSink | None
-    ) -> None:
-        if sink is None:
-            self._execution_outputs.pop(execution_id, None)
-        else:
-            self._execution_outputs[execution_id] = (conversation_id, sink)
-
     def _apply_quota(self, root: Path, conversation_id: str) -> None:
         if self._apply_workspace_quota is not None:
             self._apply_workspace_quota(root, conversation_id)
@@ -649,6 +632,16 @@ class PiAdapter:
         self, callback: Callable[..., Awaitable[None]]
     ) -> None:
         self._validate_plan_content = callback
+
+    def set_project_validators(
+        self,
+        plan: Callable[[str, RequestContext, str], Awaitable[None]],
+        evaluation: Callable[
+            [str, RequestContext, CheckpointEvalRequest], Awaitable[None]
+        ],
+    ) -> None:
+        self._validate_plan = plan
+        self._validate_eval = evaluation
 
     def set_plan_submission_handler(
         self, callback: Callable[..., Awaitable[str | None]]
@@ -670,6 +663,7 @@ class PiAdapter:
         graph: Callable[..., Awaitable[CheckpointProducer | None]],
         changed: Callable[[str, RequestContext | None], None],
         *,
+        failed: Callable[[str, RequestContext, str], Awaitable[None]] | None = None,
         criteria: Callable[..., Awaitable[JsonObject | None]] | None = None,
         activity: Callable[
             [str, SubagentActivity],
@@ -683,6 +677,7 @@ class PiAdapter:
         self._checkpoint_training_task = task
         self._checkpoint_training_graph = graph
         self._checkpoint_eval_changed = changed
+        self._checkpoint_failure = failed
         self._checkpoint_comparison_criteria = criteria
         self._checkpoint_activity = activity
 
@@ -1491,18 +1486,13 @@ class PiAdapter:
 
             latest = {attempt_group(row): row for row in rows}
             for row in latest.values():
-                legacy_baseline = row["kind"] == "baseline"
-                repair = not legacy_baseline and can_repair_evaluation(row)
-                if row["status"] in {"completed", "failed"} and not repair:
+                # Reconcile existing work only. A new attempt requires an explicit
+                # decision after the agent has inspected the terminal failure.
+                if row["status"] in {"completed", "failed"}:
                     continue
+                legacy_baseline = row["kind"] == "baseline"
                 arguments = (
-                    {
-                        **row["config"],
-                        "operation": "submit",
-                        "attempt": row["attempt"] + 1,
-                    }
-                    if repair
-                    else {"operation": "inspect", "attempt_id": row["id"]}
+                    {"operation": "inspect", "attempt_id": row["id"]}
                     if row["receipt"].get("run_id")
                     else {**row["config"], "operation": "submit"}
                 )
@@ -1514,6 +1504,14 @@ class PiAdapter:
                             )
                         else:
                             result = await self._checkpoint_eval(session, arguments)
+                    if (
+                        self._checkpoint_failure
+                        and not legacy_baseline
+                        and result.get("phase") == "failed"
+                    ):
+                        await self._checkpoint_failure(
+                            session.session_id, session.context, row["id"]
+                        )
                     if self._checkpoint_eval_changed and any(
                         result.get(key) != row["receipt"].get(key)
                         for key in ("phase", "task_status", "reason", "run_id", "error")
@@ -2150,6 +2148,12 @@ class PiAdapter:
             isinstance(request, CheckpointEvalRequest) and request.operation == "submit"
         ):
             validate_evaluation_sample_data(request.sample_data)
+            if (
+                self._validate_eval
+                and isinstance(request, CheckpointEvalRequest)
+                and request.kind != "baseline"
+            ):
+                await self._validate_eval(session.session_id, session.context, request)
         saved = None
         if request.operation == "inspect":
             if not route or self._checkpoint_store is None:
@@ -2417,7 +2421,9 @@ class PiAdapter:
                     session.context.user_id, session.session_id, project, route
                 ):
                     if (
-                        can_repair_evaluation(earlier)
+                        can_repair_evaluation(
+                            earlier, model_preparation=bool(managed_watch)
+                        )
                         and earlier["training_run"] == request.training_run
                         and earlier["node"] == request.node_id
                         and earlier["kind"] == request.kind
@@ -2543,25 +2549,23 @@ class PiAdapter:
                 {
                     "name": "run_checkpoint_eval",
                     "description": (
-                        "Use get_available_gpu to look up available GPUs. "
-                        "Supply operation and expected_cluster if known. "
-                        "Inspect checks an existing run_id or attempt_id. "
-                        "Submit requires checkpoint, recipe, rubric and sample_data. "
-                        "Set sample_data to the exact dataset file path, JSON/JSONL "
-                        "samples, or a JSON object with dataset_path. Put all "
-                        "instructions in rubric. "
-                        "Use Studio for a new Prepare Init baseline. Existing platform "
-                        "baseline Runs can be inspected by ID. Checkpoints require "
-                        "training_run, node_id and step. A standalone local submit "
-                        "requires model_path and gpu_product. "
-                        "Before training, use watch with training_run as "
-                        "<project_id>:<Train task ID>:<attempt>, training_node as the "
-                        "approved Train task ID, and node_id as the Eval stage ID "
-                        "or a bound Eval task ID. "
-                        "Include directory, recipe, rubric, sample_data "
-                        "and gpu_product. The watch derives the model from training. "
-                        "Runtime evaluates each checkpoint as it becomes ready. "
-                        "Repeat the same watch to see the latest attempt per step."
+                        "Evaluate a model or inspect an existing attempt. "
+                        "Supply the full expected_cluster if known. "
+                        "inspect: give exactly one run_id or attempt_id. Check the "
+                        "original receipt before retrying an uncertain submission. "
+                        "submit: use node_id, training_run, checkpoint, recipe, "
+                        "rubric and sample_data (approved file path, JSON/JSONL "
+                        "samples or JSON with dataset_path). Put scorer invocation "
+                        "and label source in rubric. For independent model_eval "
+                        "use kind=test with its <project_id>:<Eval task ID>:<attempt>. "
+                        "For kind=checkpoint include the saved step. Local inference "
+                        "requires model_path and gpu_product from get_available_gpu. "
+                        "watch: before each managed Train attempt "
+                        "(requires_checkpoint_watch=true). "
+                        "Use training_run=<project_id>:<Train task ID>:<attempt>, "
+                        "training_node, node_id (Eval stage or bound task), directory, "
+                        "recipe, rubric, sample_data and gpu_product. Runtime tracks "
+                        "saved models. New Prepare baselines use Studio Init."
                     ),
                     "input_schema": {
                         "type": "object",
@@ -2620,15 +2624,20 @@ class PiAdapter:
         if self._preparation_call is not None:
             descriptions = {
                 "set_preparation_plan": (
-                    "Submit the complete workflow plan for user review once its "
-                    "prerequisites are verified. For a training plan, first create "
-                    "or resume this conversation's Prepare Init baseline in Studio "
-                    "as Main Agent and use its completed baseline_run_id. "
-                    "Does not create a Project or "
-                    "start work. Select kinds from the Skill's workflow catalog. "
+                    "Save a complete plan for review or set start_execution=true "
+                    "to start authorized work. Training plans require a completed "
+                    "Studio Init in this conversation. Supply its baseline_run_id, "
+                    "training_method and observed route_evidence. "
+                    "Select kinds from the Skill's workflow catalog. "
                     "Tasks use stage_id; edges connect stage IDs. entry_task_id "
                     "selects the first task with concrete resource inputs. "
                     "Runtime manages review versions."
+                ),
+                "set_iteration_plan": (
+                    "Start the user's authorized next plan in the same Project "
+                    "after current work settles. Supply new task IDs and concrete "
+                    "inputs. Prior plans, task receipts and artifacts are preserved. "
+                    "Use existing verified results as inputs where appropriate."
                 ),
             }
             specs += [
@@ -4256,7 +4265,10 @@ class PiAdapter:
             content = params.get("content")
             if not isinstance(content, str):
                 raise ValueError("workflow plan write requires text")
-            validate_plan_write(content)
+            if self._validate_plan:
+                await self._validate_plan(session.session_id, session.context, content)
+            else:
+                validate_plan_write(content)
             if self._validate_plan_content is not None:
                 await self._validate_plan_content(
                     session.session_id, content, session.context
@@ -4444,21 +4456,6 @@ class PiAdapter:
             )
             self._emit_tool_signals(session, name, result)
             return result
-        if method == "execution.output":
-            params = {
-                name: _mask_sdk_output(session.sdk_secrets, value)
-                for name, value in params.items()
-            }
-            execution_id = params.get("id")
-            if (
-                isinstance(execution_id, str)
-                and execution_id in self._execution_outputs
-            ):
-                scope, sink = self._execution_outputs[execution_id]
-                if scope != session.session_id:
-                    raise ValueError("execution belongs to another conversation")
-                await sink(params)
-            return {}
         if method == "chat.turn_history":
             command_id = params.get("command_id")
             if (
@@ -4473,7 +4470,7 @@ class PiAdapter:
             )
         if method == "preparation.version":
             if (
-                not self._tool_allowed(session, "set_preparation_plan")
+                not any(self._tool_allowed(session, name) for name in PREPARATION_TOOLS)
                 or self._preparation_revision is None
             ):
                 raise PermissionError("plan submission is not enabled")
@@ -4512,7 +4509,12 @@ class PiAdapter:
                     if arguments.get("operation") != "inspect":
                         self._schedule_evaluations(session)
                 return {
-                    "content": [{"type": "text", "text": json.dumps(result)}],
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(summarize_evaluation_result(result)),
+                        }
+                    ],
                     "details": result,
                     "is_error": False,
                 }

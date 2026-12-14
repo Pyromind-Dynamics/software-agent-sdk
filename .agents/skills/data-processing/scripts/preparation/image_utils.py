@@ -529,7 +529,7 @@ class MultiImageSemanticLabelOperator(OperatorABC):
         ``read_timeout`` never fires because the gateway keeps the connection
         alive. Owning the submission here is what makes the batch abandonable
         at ``DF_REQUEST_DEADLINE``, the same budget the text pipeline's
-        ``LoggingLLMServing`` enforces per record. A cut batch is ledgered by
+        ``LoggingLLMServing`` enforces per request. A cut batch is ledgered by
         the caller and retried by the follow-up run, so its slow records are
         not lost.
         """

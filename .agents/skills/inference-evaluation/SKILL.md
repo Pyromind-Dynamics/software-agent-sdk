@@ -5,48 +5,53 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 # 模型推理评测
 
+## 先确定缺少什么结果
+
+按目标选入口，已有预测、报告或脚本时先核对其来源和可用范围。模型只接收推理输入，标签独立保留。
+只需解释已有结果时直接读证据。补报告复用预测，补计分复用完整响应。需要新预测时才安排推理。
+
 ## EchoMind 平台评测
 
 Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind 项目每轮训练保存的**每个 checkpoint 都必须独立走平台 Eval**，只有一个也要评测。绑定 Frozen Reward 时按 `frozen-reward-evaluation` 逐个执行 Studio 推理，其余项目按以下步骤登记托管 Watch。
 
 1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练图独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、固定的 recipe、Rubric 和数据映射，`sample_data` 绑定计划中本轮训练的验证集。
-2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch` 也不能跳过。
+2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。
 4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。独立 test 用已登记的 `selected_model` 和 `operation="submit"` 单独评测，不参与选模。
 
 `eval_step_n.jsonl`、训练指标仅供诊断。不得用终端算分、CPU `operation="score"`、已有预测或只评最终模型替代上述流程。
 
-## 常规 Studio 评测
+- 独立 `model_eval` 用 `kind=test`、对应任务的 `node_id` 和 `training_run=<project_id>:<Eval task ID>:<attempt>`。已有训练产物可沿用已确认的生产者 Run。评具体 checkpoint 时使用实际保存的 step。LoRA 的 checkpoint 保留适配器身份，model_path 指向已验证的合并模型。
+- 比较时核对每份回执对应的模型、样本集合、生成参数与冻结的 recipe 和 Rubric。说明指标方向、覆盖和并列规则。缺少必要成绩时明确缺口，不能把最后保存的权重当成胜者。
 
-下文的工作流仅适用于 Prepare Init 和常规 Studio 任务。已有预测评分仅适用于独立评分任务，不能用于 EchoMind 项目 checkpoint 评测或选模。已提交的历史任务沿用原回执收尾。
+### 评分与恢复
 
-当前 Agent 负责理解任务和制定 rubric；被测模型只生成 prediction，固定的评测脚本负责评分。
-业务效果评测统一走本 Skill，包括训练前后的独立评测；不通过 generate-workflow-dsl
-另建 Metric/Eval 评测链。训练工作流负责训练及模型产物准备；已有预测评分不需要加载或合并模型。
-以计划中的评测对象为准。评测训练产出的模型时，从上游已核验的输出读取目标模型路径，用
-`operation="inference"` 在计划指定的数据集上生成逐样本预测并评分。Train 登记的 LoRA
-输出用 `model_source.type="checkpoint"` 和 `kind="lora"` 在评测图内合并，已合并的模型用
-`model_source.type="storage"`。即使只有 train 和 val，也在指定的 val 上执行这项评测。
-验证集更换或扩大时，使用目标模型在指定验证集上推理。独立 test 在验证集选模后推理和评分。
+复用脚本先核对实际入口、参数和输出。区分负责推理的完整程序与只读预测的计分函数或 CLI。
+将已确认的调用方式和独立标签来源写入 Rubric。可在隔离环境用小样验证计分，包括无效输出。
 
-用 `pyromind_common.platform.evaluation_core.EvaluationOptions` 校验业务参数，
-由 `pyromind_common.platform.evaluation.stage_evaluation` 冻结输入和工作流，再用
-`validate_workflow_dsl` 校验并由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+回执不明时沿用原尝试查询。确认失败后，检查替代任务、原始响应、样本 ID、模型和评分版本，
+明确下一次操作会新增哪些计算。能独立计分就只修计分，保留原失败状态并说明复算来源。
+更换评分规则时用同一新版本重算对照。需要重提时先验证修复，再按授权范围决定。
 
-## 独立 Studio 任务的已有预测评分
+### 已有预测与训练产物
 
-独立任务明确要求复用预测时，先核对模型版本和样本范围，读真实样例并明确业务判分含义，
-按 [已有预测评分契约](references/saved-predictions.md) 生成本轮解析、评分脚本和说明，
-用 `operation="score"` 对已有 Solver 预测评分。冻结 Reward 有视觉 Judge 时仍会调用 Judge。评分规则变化时复用原始预测，新建评分运行。
-任务允许本地 CPU 评分时，按同一参考中的「本地 CPU 评分交付」直接生成、校验并发布结构化 JSON，再回报 JSON 和报告路径。
-训练集与验证集标签分布随报告展示；优先查看所选 checkpoint 的 badcase。
-`iteration_context.json` 汇总目标、数据、step 对比、选模和人工反馈，供下一轮判断；
-原因假设由 Agent 结合证据提出，不套用固定的补数据或重训规则。
-独立 test 使用下面的推理入口，传 selection_run_id 绑定验证集选模批次；
-同时把已授权的冻结选择证据作为 `ValidationSelection` 传给准备函数的
-`selection`。函数校验精确 checkpoint、test 来源及与 train/validation 的路径和摘要差异，
-CPU 使用验证时冻结的评分脚本或 Reward。不能仅凭自报 task_id 证明来源或执行权限。
-parse_record 应支持 context.source=test，标识必须与 dataset_config 一致。LoRA 合并使用所选 step。
+独立评分任务中，已有 eval_step 文件或基线预测时，按[已有预测评分契约](references/saved-predictions.md)
+解析与计分。Studio 的 `operation="score"` 在 CPU 评分所需步骤，复用 Solver 预测；
+冻结 Reward 含视觉 Judge 时仍会调用 Judge。允许本地 CPU 评分时按该参考的「本地 CPU 评分交付」发布结果。
+`iteration_context.json` 汇总目标、数据、step 对比、选模和反馈，供下一轮决策。
+
+同权重兼容副本需要核对完整推理权重文件清单和 SHA-256。分片以索引为准，排除优化器和随机状态。
+用 `product_versions` 保存两侧版本时，`summary.weight_files_sha256` 记录相同的文件名到摘要映射，
+副本用 `parents` 的 `relation="serving_copy_of"` 指向原版本。回读核验映射和父边。LoRA 合并另保留适配器与基模来源。
+
+### Studio 工作流
+
+下列工作流参数适用于 Studio Init 和常规 SDK 评测。使用
+`pyromind_common.platform.evaluation_core.EvaluationOptions` 校验业务参数，
+通过 `pyromind_common.platform.evaluation.stage_evaluation` 冻结输入与工作流，
+再用 `validate_workflow_dsl` 校验，由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+独立 test 需要选模时传 selection_run_id 及已授权的 `ValidationSelection`，核对选中 checkpoint、
+测试来源和训练、验证数据的隔离。parse_record 应支持 context.source=test，标识与 dataset_config 一致。
 
 ## 输入与评价标准
 
@@ -72,12 +77,12 @@ parse_record 应支持 context.source=test，标识必须与 dataset_config 一�
 
 ## 执行
 
-只讨论方案或评价标准时，完成配置与说明即可。用户要求实际评测或生成报告时，使用
+只讨论方案或评价标准时，完成配置与说明即可。Studio 需要新预测时使用
 `operation="inference"`，提供 `input_path`、`model_path`、
 `dataset_config_path`、`evaluation_config_path`，参见
 [执行契约](references/command-node-pipeline.md)。
 
-EchoMind 提交前调用 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。无可用 GPU 时工具会持续重查，资源恢复后从返回的 `gpu` 列表选择 `gpu_product` 并继续当前任务。仅查询即时状态时传 `wait_for_available=false`。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
+需要 GPU 且提供查询工具时，提交前调用 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。无可用 GPU 时工具会持续重查，资源恢复后从返回的 `gpu` 列表选择 `gpu_product` 并继续当前任务。仅查询即时状态时传 `wait_for_available=false`。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
 独立 SDK 客户端可用 `client.get_gpu_info(available_only=True)` 查询当前集群，返回项的 `display_name` 对应 `gpu_product`。
 
 GPU 按任务实际需求选择：结合模型规模与精度、上下文长度、媒体分辨率和并发估算显存，
@@ -190,6 +195,9 @@ print(task.task_id, task.status)
 记录 Eval 执行完成。报告如实列出质量未达标、模型返回无效、评分覆盖不足
 等结果及其影响。指标未达标时保留评测报告。在已授权的模型改进闭环中，结合训练指标、badcase 和数据分布决定下一轮实验并继续执行；需要范围外资源或用户独有业务取舍时再澄清。
 实际执行失败或必需的产物缺失、不可读时，记录对应的技术原因。
+
+主报告交接时附上可读取的计分依据、覆盖情况和相关选模证据。区分阶段看板与用户要求的独立附件。
+按请求核验附件内容、可用入口和版本关系。交互网页还要核对样本覆盖、搜索与分页。缺失材料如实说明。
 
 评测报告的**首选交付链接**是
 产品记录已登记、与当前授权运行匹配的稳定报告入口（浏览器仍需有效 Storage 凭据）。

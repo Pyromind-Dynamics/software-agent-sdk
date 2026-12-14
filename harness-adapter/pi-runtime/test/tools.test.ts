@@ -20,12 +20,13 @@ import {
 import { WorkspaceAccessPolicy } from "../src/workspace-policy.js";
 import { LazySandboxTerminalOperations } from "../src/sandbox-terminal.js";
 
-test("business tools carry trusted context separately from model arguments", async () => {
+for (const name of ["set_preparation_plan", "set_iteration_plan"])
+test(`business tool ${name} carries trusted context separately from model arguments`, async () => {
   let request: unknown;
   const peer = { request: async (_method: string, params: unknown) => {
     request = params; return {content: [], details: {}, is_error: false};
   } } as unknown as JsonlRpcPeer;
-  const config = { name: "set_preparation_plan", description: "", inputSchema: {} };
+  const config = { name, description: "", inputSchema: {} };
   const tool = businessTool(peer, config, undefined, () => ({preparation_revision: 5}));
   const args = {entry_task_id: "first", plan: {}};
   assert.ok(tool.prepareArguments);
@@ -38,7 +39,7 @@ test("business tools carry trusted context separately from model arguments", asy
   await tool.execute("call", prepared, undefined);
   assert.deepEqual(request, {
     preparation_revision: 5, tool_call_id: "call",
-    tool_name: "set_preparation_plan", arguments: args,
+    tool_name: name, arguments: args,
   });
 });
 

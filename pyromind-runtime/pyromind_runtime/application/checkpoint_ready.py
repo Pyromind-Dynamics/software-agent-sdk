@@ -9,7 +9,10 @@ from pathlib import PurePosixPath
 from pydantic import BaseModel, ConfigDict, Field
 
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
-from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
+from pyromind_common.platform.evaluation_jobs import (
+    CheckpointEvalRequest,
+    is_checkpoint_tokenizer_load_error as is_checkpoint_tokenizer_load_error,
+)
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.storage import (
@@ -139,13 +142,6 @@ def prepare_full_checkpoint_for_inference(
                     "processor_class": processor.get("processor_class"),
                 }
                 storage.write(f"{path}/{filename}", json.dumps(config).encode())
-
-
-def is_checkpoint_tokenizer_load_error(error: str) -> bool:
-    return (
-        "self._set_model_specific_special_tokens" in error
-        and "AttributeError: 'list' object has no attribute 'keys'" in error
-    )
 
 
 def _native_checkpoint(

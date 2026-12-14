@@ -4,10 +4,10 @@ import argparse
 import os
 
 import uvicorn
-from pyromind_common.sdk.logger import DEBUG
 
 from pyromind_agent_server.logging_config import LOGGING_CONFIG
 from pyromind_agent_server.storage_quota import enforce_storage_quota_preflight
+from pyromind_common.sdk.logger import DEBUG
 
 
 RELOAD_DIRS = [
@@ -40,6 +40,9 @@ def main() -> None:
         reload=args.reload,
         reload_dirs=RELOAD_DIRS if args.reload else None,
         reload_includes=["*.py"] if args.reload else None,
+        # Event streams can outlive a reload; bound connection draining so the
+        # replacement worker can start even while clients remain connected.
+        timeout_graceful_shutdown=10 if args.reload else None,
         log_level="debug" if DEBUG else "info",
         log_config=LOGGING_CONFIG,
         ws="wsproto",

@@ -365,8 +365,8 @@ function createSandboxLaneTools(
   });
   terminal.description +=
     " Execute tasks and platform submissions here. Track Prepare Init only through the SDK receipt in prepare-init.json. " +
-    "Only active Project tasks require ledger updates. Use conversation write/edit tools for those updates, never terminal commands or scripts. " +
-    "If recording a task ID fails, retry the update without resubmitting the job. " +
+    ` For approved plan tasks, record submission receipts with conversation write/edit at ${PROJECT_PLAN_PATH} using the plan task ID. ` +
+    "Commands and scripts must not modify that ledger. If recording a returned task ID fails, retry the ledger update without resubmitting the job. " +
     "Search for this conversation's scripts, configs, and outputs under public_data/ " +
     "or use an exact path from this conversation's recorded artifacts. " +
     "Never search the shared agent directory or another conversation's workspace for examples, settings, or credentials. " +
@@ -497,7 +497,7 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
   };
   return { name: config.name, label: config.name, description: config.description,
     parameters: config.inputSchema as TSchema, executeChild,
-    ...(config.name === "set_preparation_plan" && {
+    ...((config.name === "set_preparation_plan" || config.name === "set_iteration_plan") && {
       prepareArguments: (args: unknown) => decodeObjectArgument(args, "plan"),
     }),
     async execute(id, args, signal, onUpdate) {

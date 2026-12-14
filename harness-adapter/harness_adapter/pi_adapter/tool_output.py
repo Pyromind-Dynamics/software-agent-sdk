@@ -20,6 +20,21 @@ _BUSINESS_TOOL_OUTPUT_PREFIX = "business-tool-"
 _BUSINESS_TOOL_OUTPUT_SUFFIX = ".txt"
 
 
+def summarize_evaluation_result(result: dict[str, Any]) -> dict[str, Any]:
+    summary = dict(result)
+    for key in ("sample_metrics", "atif_paths"):
+        if isinstance(values := summary.get(key), list):
+            summary.pop(key)
+            summary[f"{key}_count"] = len(values)
+    metrics = summary.get("aggregate_metrics")
+    if isinstance(metrics, dict) and isinstance(metrics.get("rows_detail"), list):
+        summary["aggregate_metrics"] = {
+            key: value for key, value in metrics.items() if key != "rows_detail"
+        }
+        summary["aggregate_metrics"]["rows_detail_count"] = len(metrics["rows_detail"])
+    return summary
+
+
 def _normalize_utf8_text(text: str) -> tuple[str, int]:
     normalized: list[str] = []
     replacements = 0

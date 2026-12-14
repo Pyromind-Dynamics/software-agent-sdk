@@ -31,6 +31,10 @@ class PreparationStore(Protocol):
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState: ...
 
+    def save_iteration(
+        self, owner: PlanOwner, view: PreparationState, expected_revision: int
+    ) -> PreparationState: ...
+
     def approve_reward(
         self, owner: PlanOwner, request_id: str, bundle: RewardBundle
     ) -> bool: ...

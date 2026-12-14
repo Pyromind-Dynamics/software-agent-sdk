@@ -334,6 +334,36 @@ async def test_bound_report_delivery_stays_in_main_agent(
             cid, artifact.id, html.id, ctx
         )
         assert filepath == "/runs/eval.html"
+        rendered = versions.save(
+            project,
+            "rendered",
+            SaveVersion(
+                kind="report",
+                logical_key="train/report-html",
+                parents=[
+                    VersionParent(version_id=artifact.id, relation="renders"),
+                    VersionParent(version_id=analysis.id, relation="derived_from"),
+                ],
+                source=SnapshotSource(
+                    storage_ref="/runs/eval.html", filename="eval.html"
+                ),
+            ),
+            ctx,
+        )
+        path.write_text("<h1>Replaced source</h1>")
+        preview, _ = await runtime.echomind_chat.report_attachment(
+            cid, artifact.id, rendered.id, ctx
+        )
+        assert preview == rendered.manifest.storage_ref
+        assert snapshots.path(preview, ctx).read_text() == "<h1>Evaluation</h1>"
+        with pytest.raises(ValueError):
+            await runtime.echomind_chat.report_attachment(
+                cid, analysis.id, rendered.id, ctx
+            )
+        with pytest.raises(PermissionError):
+            await runtime.echomind_chat.report_attachment(
+                cid, artifact.id, rendered.id, replace(ctx, user_id="foreign")
+            )
         with pytest.raises(ValueError):
             await runtime.echomind_chat.report_attachment(
                 cid, artifact.id, artifact.id, ctx

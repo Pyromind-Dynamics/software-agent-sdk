@@ -8,6 +8,7 @@ import type { AddressInfo } from "node:net";
 import type { JsonObject, JsonValue, RunnerEvent } from "../src/protocol.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { PiAgentRuntime } from "../src/agent-runtime.js";
+import { evaluateCheckpoint } from "../src/checkpoint-evaluation.js";
 import type { ObservationRecorder } from "../src/observability/recorder.js";
 
 test("a failed workflow callback runs the read-only child before the Main Agent", {timeout: 30000}, async (context) => {
@@ -154,6 +155,40 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   assert.match(JSON.stringify(requests.at(-1)?.messages), /verified failure was in node train/);
   assert.doesNotMatch(JSON.stringify(requests.at(-1)?.tools), /inspect_workflow_task/);
 });
+
+for (const stop of [true, false]) {
+  test(`Eval scorer can ${stop ? "stop" : "continue past three revisions"} after validation errors`, async (context) => {
+    let calls = 0;
+    const server = createServer(async (request, response) => {
+      const body = await readJson(request);
+      calls++;
+      if (calls > 1) assert.match(JSON.stringify(body), /STOP/);
+      sendText(response, stop && calls > 1 ? "STOP" : `print(${calls})`);
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    context.after(() => server.close());
+    const address = server.address() as AddressInfo;
+    let scripts = 0;
+    const peer = {
+      request: async (method: string, params: JsonObject) => {
+        assert.equal(method, "submit_checkpoint");
+        assert.match(String(params.script_content), /^print/);
+        return ++scripts < 4 ? { phase: "script_validation_failed", error: "invalid" } : { phase: "submitted" };
+      },
+    } as unknown as JsonlRpcPeer;
+    const result = await evaluateCheckpoint({
+      role: "checkpoint_evaluation",
+      model: {
+        provider: "openai", id: "custom-chat-model", api_key: "test-key",
+        base_url: `http://127.0.0.1:${address.port}/v1`,
+      },
+      evidence: { script_exists: false },
+    }, peer);
+    assert.equal(result.phase, stop ? "failed" : "submitted");
+    assert.equal(scripts, stop ? 1 : 4);
+    assert.equal(calls, stop ? 2 : 4);
+  });
+}
 
 test("execution notice uses the configured model without starting a chat turn", async (context) => {
   const tempEnvironment = new Map(["TMPDIR", "TMP", "TEMP"].map(key => [key, process.env[key]]));

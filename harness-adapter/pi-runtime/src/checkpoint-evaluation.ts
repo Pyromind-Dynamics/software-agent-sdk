@@ -16,8 +16,8 @@ export async function evaluateCheckpoint(request: JsonObject, peer: JsonlRpcPeer
   const messages: Message[] = [
     { role: "user", content: JSON.stringify(evidence), timestamp: Date.now() },
   ];
-  let receipt: JsonObject | undefined;
-  for (let revision = 0; revision < 3; revision += 1) {
+  let validationFailure: JsonObject | undefined;
+  while (true) {
     const stream = modelRuntime.streamSimple(model, { systemPrompt: instruction, messages });
     const answer = await stream.result();
     if (answer.stopReason === "length") {
@@ -30,15 +30,19 @@ export async function evaluateCheckpoint(request: JsonObject, peer: JsonlRpcPeer
         : "Eval scorer generation was interrupted" };
     }
     const text = answer.content.filter(item => item.type === "text").map(item => item.text).join("").trim();
+    if (validationFailure && text === "STOP") {
+      return { phase: "failed", reason: "script_validation_failed", error: validationFailure.error };
+    }
     const fence = text.match(/^```(?:python|py)?\s*\n([\s\S]*?)\n```$/i);
     const script = fence?.[1] ?? text;
-    receipt = await submit({ script_content: script });
+    const receipt = await submit({ script_content: script });
     if (receipt.phase !== "script_validation_failed") return receipt;
+    validationFailure = receipt;
     messages.push(answer, {
       role: "user",
-      content: "Return the complete corrected Python script. Script validation reported: " + String(receipt.error),
+      content: "Decide if you can fix this validation error. Return the complete corrected Python script, " +
+        "or exactly STOP if you cannot make progress. Validation error: " + String(receipt.error),
       timestamp: Date.now(),
     });
   }
-  return receipt ?? { phase: "waiting_submission", reason: "Eval scorer did not produce a script" };
 }

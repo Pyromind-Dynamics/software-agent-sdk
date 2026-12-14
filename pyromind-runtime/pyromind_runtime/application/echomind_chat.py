@@ -304,10 +304,25 @@ class EchoMindChat:
             or report.state != "ready"
             or item is None
             or item.state not in {"ready", "reference_only"}
-            or not any(p.version_id == item.id for p in report.manifest.parents)
+            or item.project_id != report.project_id
+            or item.id == report.id
         ):
             raise ValueError("No registered report attachment")
-        path = item.manifest.source.storage_ref
+        if any(p.version_id == item.id for p in report.manifest.parents):
+            path = item.manifest.source.storage_ref
+        elif (
+            item.kind == "report"
+            and item.state == "ready"
+            and any(
+                p.version_id == report.id and p.relation == "renders"
+                for p in item.manifest.parents
+            )
+        ):
+            # A rendering registered after the report points back to it.
+            # Serve the frozen file, never its mutable source.
+            path = item.manifest.storage_ref
+        else:
+            raise ValueError("No registered report attachment")
         if not path or PurePosixPath(path).suffix.lower() not in {
             ".json",
             ".md",

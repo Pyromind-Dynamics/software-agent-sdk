@@ -19,12 +19,10 @@ import json
 import os
 import threading
 import time
-from concurrent.futures import (
-    ThreadPoolExecutor,
-    TimeoutError as FuturesTimeoutError,
-)
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from queue import Empty, Queue
 from typing import Any
 
 try:
@@ -53,7 +51,7 @@ class LoggingLLMServing:
         self._log_file = open(self._log_path, "a", encoding="utf-8")
         self._lock = threading.Lock()
         self._seq = 0
-        # Per-item wall-clock budget covering all internal retry attempts.
+        # Per-request wall-clock budget covering internal retries once started.
         # The serving gateway keeps hung connections alive, which defeats
         # socket read_timeout, so wall-clock is the only enforceable limit;
         # a cut item is logged with status="deadline" and its output slot
@@ -130,28 +128,81 @@ class LoggingLLMServing:
     def _run_threadpool(self, task_args_list: list[dict], desc: str = "") -> list:  # noqa: ARG002
         """Replicate inner threadpool but use wrapper's logging method.
 
-        Each item gets a wall-clock budget (``DF_REQUEST_DEADLINE``) covering
-        all of its internal retry attempts, so a hung gateway connection
-        cannot stall the whole batch. ``shutdown(wait=False)`` matters:
+        Each request gets its own budget when a worker starts it. Completion
+        events avoid both sequential timeout accumulation and charging queued
+        requests for work ahead of them. If every worker is stuck past its
+        deadline, cancel queued work rather than waiting for unavailable
+        workers forever. ``shutdown(wait=False)`` matters:
         joining abandoned hung threads would reintroduce the stall this
         deadline exists to prevent.
         """
         responses: list[Any] = [None] * len(task_args_list)
         max_workers = getattr(self._inner, "max_workers", 8)
         executor = ThreadPoolExecutor(max_workers=max_workers)
-        futures = [
-            (task_args["id"], executor.submit(self._api_chat_id_retry, **task_args))
-            for task_args in task_args_list
-        ]
+        events: Queue[tuple[str, int, Any]] = Queue()
+        deadlines: dict[int, float] = {}
+        abandoned = set()
+
+        def invoke(task_args: dict) -> Any:
+            events.put(("started", task_args["id"], time.monotonic()))
+            return self._api_chat_id_retry(**task_args)
+
+        futures = {}
+        for task_args in task_args_list:
+            task_id = task_args["id"]
+            future = executor.submit(invoke, task_args)
+            futures[task_id] = future
+            future.add_done_callback(
+                lambda done, task_id=task_id: events.put(("done", task_id, done))
+            )
+
+        def completed(task_id: int) -> None:
+            future = futures.pop(task_id)
+            deadlines.pop(task_id, None)
+            try:
+                result_id, response = future.result()
+                responses[result_id] = response
+            except Exception:
+                pass
+
         try:
-            for task_id, future in futures:
+            while futures:
+                remaining = (
+                    max(0.0, min(deadlines.values()) - time.monotonic())
+                    if deadlines
+                    else None
+                )
                 try:
-                    result_id, response = future.result(timeout=self._request_deadline)
-                    responses[result_id] = response
-                except FuturesTimeoutError:
-                    self._record_deadline(task_id)
-                except Exception:
+                    kind, task_id, value = events.get(timeout=remaining)
+                    if kind == "done":
+                        abandoned.discard(value)
+                        if task_id in futures:
+                            completed(task_id)
+                    elif task_id in futures:
+                        deadlines[task_id] = value + self._request_deadline
+                except Empty:
                     pass
+                now = time.monotonic()
+                for task_id, deadline in list(deadlines.items()):
+                    if deadline > now:
+                        continue
+                    if futures[task_id].done():
+                        completed(task_id)
+                    else:
+                        abandoned.add(futures.pop(task_id))
+                        deadlines.pop(task_id)
+                        self._record_deadline(task_id)
+                if sum(not future.done() for future in abandoned) >= max_workers:
+                    for task_id, future in list(futures.items()):
+                        if future.cancel():
+                            futures.pop(task_id)
+                            self._record_deadline(
+                                task_id,
+                                reason=(
+                                    "not started: all workers exceeded "
+                                    "the request deadline"
+                                ),
+                            )
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
         return responses
@@ -264,14 +315,15 @@ class LoggingLLMServing:
                 self._stats["failed"] += 1
             self._stats["total_latency_ms"] += latency_ms
 
-    def _record_deadline(self, task_id: int) -> None:
+    def _record_deadline(self, task_id: int, *, reason: str | None = None) -> None:
         record: dict[str, Any] = {
             "seq": self._next_seq(),
             "batch_id": task_id,
             "timestamp": datetime.now(_UTC).isoformat(),
             "model": getattr(self._inner, "model_name", None),
             "status": "deadline",
-            "error": f"exceeded DF_REQUEST_DEADLINE={self._request_deadline:g}s",
+            "error": reason
+            or f"exceeded DF_REQUEST_DEADLINE={self._request_deadline:g}s",
             "latency_ms": round(self._request_deadline * 1000),
         }
         self._write_record(record)

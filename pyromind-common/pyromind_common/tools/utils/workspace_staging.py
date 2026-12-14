@@ -371,7 +371,11 @@ def _upload_remote(
     target_relative: str,
     timeout: float,
 ) -> None:
-    archive = _remote_archive_path()
+    # Upload transports may only expose the mounted execution workspace.
+    # Keep the intermediate archive in this conversation's writable directory.
+    archive = posixpath.join(
+        str(workspace.working_dir), posixpath.basename(_remote_archive_path())
+    )
     with _local_archive() as local_archive:
         _create_archive(source, local_archive, target_relative)
         result = workspace.file_upload(local_archive, archive)
@@ -385,7 +389,8 @@ def _upload_remote(
         _run_in_sandbox(
             workspace,
             f"mkdir -p {shlex.quote(workspace_root)} && "
-            f"tar -xzf {shlex.quote(archive)} -C {shlex.quote(workspace_root)}",
+            f"tar --no-same-owner -xzf {shlex.quote(archive)} "
+            f"-C {shlex.quote(workspace_root)}",
             timeout=timeout,
             action=f"publish {target_relative}",
         )

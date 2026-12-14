@@ -16,6 +16,7 @@ from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PEN
 from pyromind_runtime.application.project_observations import project_observations
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.versions import SaveVersion, SnapshotResult
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
@@ -33,6 +34,259 @@ def _project(document):
         for item in document["plan"].get(group, []):
             item.setdefault("name", item["id"])
     return ProjectView.model_validate(document)
+
+
+def _publish_serving_copy(
+    runtime, context, conversation_id, *, foreign=False, changed=False
+):
+    versions = runtime.versions
+    assert versions is not None
+    project = versions.project("foreign" if foreign else conversation_id, context)
+    assert project is not None
+    parent = None
+    for name, path in [("source", "/workspace/base"), ("copy", "/workspace/copy")]:
+        weights = {"model.bin": ("b" if changed and parent else "a") * 64}
+        request = SaveVersion.model_validate(
+            {
+                "kind": "model",
+                "logical_key": name,
+                "source": {"storage_ref": path, "reference_only": True},
+                "summary": {"weight_files_sha256": weights},
+                "parents": [{"version_id": parent, "relation": "serving_copy_of"}]
+                if parent
+                else [],
+            }
+        )
+        artifact = versions.store.reserve_version(
+            project,
+            name,
+            request,
+        )
+        artifact = versions.store.complete_version(
+            project.id,
+            artifact.id,
+            SnapshotResult(storage_ref=path, reference_only=True),
+        )
+        parent = artifact.id
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "submitted",
+        "failed",
+        "wrong_owner",
+        "wrong_project",
+        "wrong_conversation",
+        "wrong_route",
+        "unrelated_run",
+        "wrong_model",
+        "wrong_data",
+        "registered_copy",
+        "unregistered_copy",
+        "foreign_copy",
+        "changed_copy_weights",
+        "wrong_copy_checkpoint",
+    ],
+)
+@pytest.mark.parametrize("model_binding", ["resource", "producer"])
+async def test_independent_model_eval_tracks_its_execution_and_scope(
+    sdk_project_runtime, version_runtime, tmp_path, evidence, model_binding, monkeypatch
+):
+    runtime, context, original = sdk_project_runtime
+    project = _project(
+        {
+            **original.model_dump(),
+            "plan": {
+                "resources": [
+                    {"id": "model", "storage_path": "/workspace/base"},
+                    {"id": "data", "storage_path": "/workspace/validation.jsonl"},
+                    {"id": "training", "storage_path": "/workspace/train.jsonl"},
+                ],
+                "stages": [
+                    {"id": "train", "kind": "train"},
+                    {"id": "eval", "kind": "eval"},
+                ],
+                "tasks": [
+                    *(
+                        [
+                            {
+                                "id": "train",
+                                "stage_id": "train",
+                                "kind": "train_run",
+                                "inputs": [
+                                    {"name": "training_data", "resource_id": "training"}
+                                ],
+                                "outputs": [{"name": "model", "kind": "model"}],
+                            }
+                        ]
+                        if model_binding == "producer"
+                        else []
+                    ),
+                    {
+                        "id": "baseline",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "inputs": [
+                            {"name": "model", "resource_id": "model"}
+                            if model_binding == "resource"
+                            else {
+                                "name": "model",
+                                "task_id": "train",
+                                "output_name": "model",
+                            },
+                            {"name": "dataset", "resource_id": "data"},
+                        ],
+                        "outputs": [{"name": "predictions", "kind": "evaluation"}],
+                    },
+                ],
+            },
+        }
+    )
+    store = runtime._store(project.conversation_id)
+    if "copy" in evidence:
+        runtime.versions = version_runtime[0].versions
+        if evidence != "unregistered_copy":
+            _publish_serving_copy(
+                runtime,
+                context,
+                project.conversation_id,
+                foreign=evidence == "foreign_copy",
+                changed=evidence == "changed_copy_weights",
+            )
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
+    )
+    run = runtime._ensure_plan_attempt(store, project, "baseline")
+    assert run is not None
+    origin = run
+    if model_binding == "producer":
+        origin = runtime._ensure_plan_attempt(store, project, "train")
+        assert origin is not None
+        runtime._record_execution(
+            store,
+            origin.model_copy(
+                update={
+                    "state": "succeeded",
+                    "execution_outputs": {"model": "/workspace/base"},
+                }
+            ),
+        )
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+    binding = (
+        origin.run_id + ":unrelated" if evidence == "unrelated_run" else origin.run_id
+    )
+    config = {
+        "training_run": binding,
+        "node_id": "baseline",
+        "model_path": "/workspace/other"
+        if evidence == "wrong_model"
+        else "/workspace/base",
+        "sample_data": "/workspace/other.jsonl"
+        if evidence == "wrong_data"
+        else "/workspace/validation.jsonl",
+        "checkpoint": "/workspace/base",
+        "step": None,
+    }
+    if "copy" in evidence:
+        config["model_path"] = "/workspace/copy"
+    if evidence == "wrong_copy_checkpoint":
+        config["checkpoint"] = "/workspace/unrelated"
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    assert project.cluster
+    context = replace(context, x_cluster=project.cluster)
+    request = CheckpointEvalRequest.model_validate(
+        {
+            **config,
+            "kind": "test",
+            "recipe": "accuracy",
+            "rubric": "exact",
+            "gpu_product": "GPU",
+        }
+    )
+    preflight = runtime.validate_evaluation_submission(
+        project.conversation_id, context, request
+    )
+    if evidence in {
+        "wrong_model",
+        "wrong_data",
+        "unrelated_run",
+        "unregistered_copy",
+        "foreign_copy",
+        "changed_copy_weights",
+        "wrong_copy_checkpoint",
+    }:
+        with pytest.raises(ValueError, match="baseline"):
+            await preflight
+    else:
+        await preflight
+    key, _ = ledger.register(
+        owner="other" if evidence == "wrong_owner" else context.user_id,
+        conversation="other"
+        if evidence == "wrong_conversation"
+        else project.conversation_id,
+        project="other" if evidence == "wrong_project" else project.project_id,
+        route="other" if evidence == "wrong_route" else project.cluster,
+        training_run=binding,
+        node="baseline",
+        checkpoint=config["checkpoint"],
+        step=None,
+        kind="test",
+        attempt=1,
+        config=config,
+    )
+    ledger.record(
+        key,
+        {
+            "phase": "failed" if evidence == "failed" else "submitted",
+            "task_id": "123",
+            "run_id": 10,
+            "task_status": "Failed" if evidence == "failed" else "Running",
+            **({"error": "Scorer preparation failed"} if evidence == "failed" else {}),
+        },
+    )
+    progress = await runtime._checkpoint_test_executions(
+        store, store.load_snapshot(), project
+    )
+    if evidence == "failed":
+        monkeypatch.setattr(runtime, "_schedule_notification_retry", Mock())
+        for _ in range(2):
+            await runtime.queue_evaluation_failure(
+                project.conversation_id, context, key
+            )
+        messages = [
+            entry
+            for entry in store.load_snapshot().experiment_queue or ()
+            if entry["kind"] == "evaluation_failure"
+        ]
+        assert len(messages) == 1 and key in messages[0]["instruction"]
+        assert "inspect" in messages[0]["instruction"]
+        ledger.register(
+            owner=context.user_id,
+            conversation=project.conversation_id,
+            project=project.project_id,
+            route=project.cluster,
+            training_run=binding,
+            node="baseline",
+            checkpoint=config["checkpoint"],
+            step=None,
+            kind="test",
+            attempt=2,
+            config=config,
+        )
+        assert not await runtime._current_evaluation_failure(store, context, key)
+    if evidence not in {"submitted", "failed", "registered_copy"}:
+        assert progress == {}
+        return
+    assert set(progress) == {run.run_id}
+    assert progress[run.run_id].platform_task_ids == ("123",)
+    assert progress[run.run_id].state == (
+        "failed" if evidence == "failed" else "waiting_platform"
+    )
 
 
 @pytest.mark.parametrize(
@@ -317,6 +571,14 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
         "unverified_ids",
         "waiting_report",
         "retry_pending",
+        "single_checkpoint",
+        "checkpoint_stale_ids",
+        "checkpoint_no_browser",
+        "checkpoint_ambiguous",
+        "checkpoint_wrong_identity",
+        "checkpoint_unregistered_copy",
+        "registered_copy",
+        "foreign_copy",
     ],
 )
 async def test_native_report_clears_old_blocker_and_releases_only_verified_inputs(
@@ -372,6 +634,13 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
     )
     runtime.versions = version_runtime[0].versions
     assert runtime.versions is not None
+    if evidence in {"registered_copy", "foreign_copy"}:
+        _publish_serving_copy(
+            runtime,
+            context,
+            project.conversation_id,
+            foreign=evidence == "foreign_copy",
+        )
     ledger = CheckpointEvaluations(tmp_path)
     runtime.checkpoint_evaluations = ledger
     run = runtime._ensure_plan_attempt(store, project, "baseline")
@@ -403,8 +672,15 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
     }
     if evidence == "wrong_model":
         config["model_path"] = "/workspace/another-model"
+    if evidence in {"registered_copy", "foreign_copy"}:
+        config["model_path"] = "/workspace/copy"
     if evidence == "wrong_data":
         config["sample_data"] = "/workspace/train.jsonl"
+    if "checkpoint" in evidence:
+        scope.update(kind="checkpoint", step=12)
+        config.update(kind="checkpoint", step=12)
+        if evidence == "checkpoint_unregistered_copy":
+            config["model_path"] = "/workspace/copy"
     key, _ = ledger.register(**scope, attempt=1, config=config)
     receipt = {
         "phase": "report_ready",
@@ -424,6 +700,16 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
             "model_path": config["model_path"],
         },
     }
+    if "checkpoint" in evidence:
+        receipt["verified_execution"]["step"] = 12
+        receipt["expected_sample_ids_sha256"] = "a" * 64
+        receipt["report_browser_validation"] = {"engine": "chromium"}
+        if evidence == "checkpoint_stale_ids":
+            receipt["expected_sample_ids_sha256"] = "b" * 64
+        if evidence == "checkpoint_no_browser":
+            receipt.pop("report_browser_validation")
+        if evidence == "checkpoint_wrong_identity":
+            receipt["verified_execution"]["step"] = 13
     if evidence == "wrong_identity":
         receipt["verified_execution"] = {}
     if evidence == "unverified_ids":
@@ -431,7 +717,7 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
     if evidence == "waiting_report":
         receipt["phase"] = "waiting_report"
     ledger.record(key, receipt)
-    if evidence == "retry_pending":
+    if evidence in {"retry_pending", "checkpoint_ambiguous"}:
         ledger.register(**scope, attempt=2, config=config)
     source = runtime.versions.snapshots.path(receipt["report_path"], context)
     source.parent.mkdir(parents=True, exist_ok=True)
@@ -439,7 +725,7 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
     await runtime._register_native_evaluation_reports(store, context)
     saved = runtime._plan_attempt(store.load_snapshot(), project, "baseline")
     assert saved is not None
-    if evidence != "valid":
+    if evidence not in {"valid", "registered_copy", "single_checkpoint"}:
         assert saved.state == "needs_input" and saved.report_state == "not_started"
         assert runtime._submission_prerequisites(
             store, store.load_snapshot(), project, project.plan.tasks[1]
@@ -806,6 +1092,23 @@ async def test_selected_checkpoint_heldout_report_uses_verified_selection(
         }
         ledger.attempts.return_value = [selection, test, retry]
     runtime.checkpoint_evaluations = ledger
+    request = CheckpointEvalRequest.model_validate(
+        {
+            **test["config"],
+            "kind": "test",
+            "recipe": "accuracy",
+            "rubric": "exact",
+            "gpu_product": "GPU",
+        }
+    )
+    preflight = runtime.validate_evaluation_submission(
+        project.conversation_id, replace(context, x_cluster=project.cluster), request
+    )
+    if evidence in {"valid", "older_final_retry"}:
+        await preflight
+    else:
+        with pytest.raises(ValueError):
+            await preflight
     source = runtime.versions.snapshots.path("/native/heldout.html", context)
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_text("<html>Held-out evaluation</html>")
@@ -847,3 +1150,47 @@ async def test_selected_checkpoint_heldout_report_uses_verified_selection(
     )
     await runtime._register_native_evaluation_reports(store, context)
     assert runtime._plan_attempt(store.load_snapshot(), project, "heldout") == saved
+
+
+async def test_project_validators_use_authorized_conversation_and_approved_plan(
+    sdk_project_runtime,
+):
+    runtime, context, project = sdk_project_runtime
+    scope = project.conversation_id
+    task_id = project.plan.tasks[0].id
+    content = json.dumps({"runtime": {"tasks": {task_id: {"attempt": 1}}}})
+    await runtime.validate_workflow_plan(scope, context, content)
+    with pytest.raises(ValueError, match="plan.goal"):
+        await runtime.validate_workflow_plan(
+            scope,
+            context,
+            json.dumps(
+                {
+                    **json.loads(content),
+                    "plan": {"goal": project.plan.goal + " changed"},
+                }
+            ),
+        )
+    with pytest.raises(ValueError, match="current task IDs"):
+        await runtime.validate_workflow_plan(
+            scope, context, json.dumps({"runtime": {"tasks": {"obsolete": {}}}})
+        )
+    request = CheckpointEvalRequest(
+        kind="test",
+        training_run="project:eval:1",
+        node_id="eval",
+        checkpoint="/workspace/model",
+        model_path="/workspace/model",
+        sample_data="/workspace/data.jsonl",
+        recipe="exact",
+        rubric="score",
+        gpu_product="GPU",
+    )
+    for foreign in (
+        replace(context, user_id="foreign"),
+        replace(context, profile_id="foreign"),
+    ):
+        with pytest.raises(PermissionError):
+            await runtime.validate_workflow_plan(scope, foreign, content)
+        with pytest.raises(PermissionError):
+            await runtime.validate_evaluation_submission(scope, foreign, request)

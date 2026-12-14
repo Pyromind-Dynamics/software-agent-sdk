@@ -545,7 +545,8 @@ export async function createPiSession(
         });
       },
       (pi) => {
-        if (!config.toolAllowlist?.includes("set_preparation_plan")) return;
+        if (!config.toolAllowlist?.some((name) =>
+          name === "set_preparation_plan" || name === "set_iteration_plan")) return;
         pi.on("context", async () => {
           const revision = await peer.request("preparation.version", {});
           if (typeof revision !== "number" || !Number.isInteger(revision) || revision < 0) {

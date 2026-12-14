@@ -1139,6 +1139,9 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     session.config["tool_allowlist"] = ["terminal", "run_checkpoint_eval"]
     tools = {spec["name"]: spec for spec in adapter._tool_specs(session)}
     assert "get_available_gpu" not in tools
+    assert (
+        "requires_checkpoint_watch=true" in tools["run_checkpoint_eval"]["description"]
+    )
     assert tools["run_checkpoint_eval"]["input_schema"]["properties"]["operation"][
         "enum"
     ] == ["submit", "inspect", "watch"]
@@ -1153,6 +1156,53 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
         )
     exchange.assert_awaited_once()
     schedule.assert_not_called()
+
+
+async def test_eval_tool_keeps_full_details_but_returns_bounded_model_summary(
+    sdk_session, monkeypatch
+):
+    adapter, session, _ = sdk_session
+    session.config["tool_allowlist"] = ["run_checkpoint_eval"]
+    rows = [{"id": str(i), "prediction": "response " * 30} for i in range(1838)]
+    receipt = {
+        "phase": "report_ready",
+        "run_id": 123,
+        "predictions_path": "/workspace/results/predictions.jsonl",
+        "metrics_path": "/workspace/results/metrics.json",
+        "sample_metrics": rows,
+        "atif_paths": [f"/workspace/results/atif/{i}.json" for i in range(50)],
+        "aggregate_metrics": {
+            "correct": 1220,
+            "rows": 1838,
+            "accuracy": 1220 / 1838,
+            "rows_detail": rows,
+        },
+    }
+    original = json.dumps(receipt)
+    monkeypatch.setattr(adapter, "_checkpoint_eval", AsyncMock(return_value=receipt))
+    monkeypatch.setattr(adapter, "_schedule_evaluations", Mock())
+
+    response = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {
+            "tool_name": "run_checkpoint_eval",
+            "arguments": {"operation": "inspect", "run_id": 123},
+        },
+    )
+
+    text = response["content"][0]["text"]
+    assert len(text) < 8000
+    summary = json.loads(text)
+    assert summary["phase"] == "report_ready" and summary["run_id"] == 123
+    assert summary["aggregate_metrics"]["correct"] == 1220
+    assert summary["aggregate_metrics"]["rows_detail_count"] == 1838
+    assert summary["sample_metrics_count"] == 1838
+    assert summary["atif_paths_count"] == 50
+    assert summary["predictions_path"] == receipt["predictions_path"]
+    assert summary["metrics_path"] == receipt["metrics_path"]
+    assert response["details"] == receipt
+    assert json.dumps(receipt) == original
 
 
 @pytest.mark.parametrize(
@@ -1534,3 +1584,136 @@ async def test_version_argument_errors_identify_fields_without_echoing_values(
     text = result["content"][0]["text"]
     assert "verified_outputs" in text and "dictionary" in text
     assert "do-not-echo-this-value" not in str(result)
+
+
+async def test_ledger_validation_uses_the_current_conversation(sdk_session):
+    adapter, session, _ = sdk_session
+    validate = AsyncMock(side_effect=ValueError("plan.goal differs"))
+    adapter.set_project_validators(validate, AsyncMock())
+    content = json.dumps({"runtime": {"tasks": {"train": {}}}})
+    with pytest.raises(ValueError, match="plan.goal"):
+        await adapter._runner_request(
+            session, "workflow.plan_write.validate", {"content": content}
+        )
+    validate.assert_awaited_once_with(session.session_id, session.context, content)
+
+
+async def test_native_eval_validation_precedes_job_and_registration(
+    tmp_path, monkeypatch, sdk_session
+):
+    from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+        CheckpointEvaluations,
+    )
+
+    adapter, session, _ = sdk_session
+    session.config.update(
+        profile_id="echomind",
+        resource_scope="project",
+        tool_allowlist=["terminal", "run_checkpoint_eval"],
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    ledger = CheckpointEvaluations(tmp_path)
+    adapter.set_checkpoint_eval_storage(Mock(), ledger)
+    validate = AsyncMock(side_effect=ValueError("wrong dataset"))
+    adapter.set_project_validators(AsyncMock(), validate)
+    client = AsyncMock(return_value=nullcontext(Mock()))
+    monkeypatch.setattr(adapter, "_cluster_sdk_client", client)
+    work = Mock()
+    work.read.return_value = {}
+    work.restore_script.return_value = True
+    work.submit.return_value = {"phase": "submitted", "run_id": 123}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+
+    async def stage(scope, kind, evidence, context, submit, role):
+        return await submit("submit_checkpoint", {})
+
+    monkeypatch.setattr(adapter, "_stage_runner", stage)
+    request = {
+        "kind": "test",
+        "training_run": "project:eval:1",
+        "node_id": "eval",
+        "checkpoint": "/workspace/model",
+        "model_path": "/workspace/model",
+        "sample_data": "/workspace/data.jsonl",
+        "recipe": "exact",
+        "rubric": "score",
+        "gpu_product": "GPU",
+        "attempt": 4,
+    }
+    scope = (
+        session.context.user_id,
+        session.session_id,
+        "project",
+        session.context.x_cluster,
+    )
+    with pytest.raises(ValueError, match="wrong dataset"):
+        await adapter._checkpoint_eval(session, request)
+    assert not ledger.attempts(*scope)
+    client.assert_not_awaited()
+    work.submit.assert_not_called()
+    validate.side_effect = None
+    result = await adapter._checkpoint_eval(session, request)
+    assert result["run_id"] == 123
+    work.submit.assert_called_once()
+    (attempt,) = ledger.attempts(*scope)
+    assert attempt["attempt"] == 4
+    ledger.record(attempt["id"], {"phase": "failed", "run_id": 123})
+    validate.reset_mock()
+    receipt = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "run_id": 123}
+    )
+    assert receipt["phase"] == "failed"
+    validate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("attempt", [1, 2, 3, 4, 40])
+async def test_background_reconciliation_leaves_retry_to_the_agent(
+    sdk_session, monkeypatch, attempt
+):
+    import asyncio
+
+    from pyromind_common.platform.evaluation_jobs import can_repair_evaluation
+
+    adapter, session, _ = sdk_session
+    failed = {
+        "phase": "failed",
+        "task_status": "Failed",
+        "run_id": 311,
+        "error": "score failed",
+    }
+    row = {
+        "id": "failure",
+        "training_run": "project:eval:1",
+        "node": "eval",
+        "kind": "test",
+        "checkpoint": "/workspace/model",
+        "status": "failed",
+        "attempt": attempt,
+        "config": {},
+        "receipt": failed,
+    }
+    assert can_repair_evaluation(row)
+    ledger = Mock()
+    ledger.attempts.return_value = [
+        row,
+        {
+            **row,
+            "id": "active",
+            "node": "other",
+            "status": "running",
+            "receipt": {"phase": "submitted", "run_id": 312},
+        },
+    ]
+    inspect = AsyncMock(return_value={**failed, "run_id": 312})
+    monkeypatch.setattr(adapter, "_checkpoint_eval", inspect)
+    notify = AsyncMock()
+    adapter._checkpoint_failure = notify
+    monkeypatch.setattr(
+        session.eval_wakeup, "wait", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._reconcile_eval_attempts(session, ledger)
+    inspect.assert_awaited_once_with(
+        session, {"operation": "inspect", "attempt_id": "active"}
+    )
+    notify.assert_awaited_once_with(session.session_id, session.context, "active")

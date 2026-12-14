@@ -5,7 +5,6 @@ from pathlib import PurePosixPath
 
 from pyromind_common.platform.evaluation_jobs import (
     bind_checkpoint_metric_step,
-    can_repair_evaluation,
     digest,
     rank_checkpoint_reports,
 )
@@ -59,10 +58,7 @@ def comparison_evidence(
     if (
         not steps
         or set(latest) != steps
-        or any(
-            row["status"] not in {"completed", "failed"} or can_repair_evaluation(row)
-            for row in latest.values()
-        )
+        or any(row["status"] not in {"completed", "failed"} for row in latest.values())
     ):
         return None
     reports = []

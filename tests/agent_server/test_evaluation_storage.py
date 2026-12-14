@@ -51,3 +51,36 @@ def test_observation_storage_reads_large_run_manifest_with_bounded_metrics(monke
     with pytest.raises(EvaluationStorageTooLargeError) as error:
         storage.read("/run/metrics.json")
     assert error.value.retryable is False
+
+
+@pytest.mark.parametrize("phase", ["sign", "connect", "stream"])
+def test_evidence_range_timeout_is_unavailable(monkeypatch, phase):
+    def timeout(*args, **kwargs):
+        raise httpx.ConnectTimeout("sensitive URL")
+
+    class BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadTimeout("sensitive URL")
+
+    def stream(*args, **kwargs):
+        if phase == "connect":
+            timeout()
+        from contextlib import nullcontext
+
+        return nullcontext(httpx.Response(200, stream=BrokenStream()))
+
+    monkeypatch.setattr(httpx, "post", timeout)
+    if phase != "sign":
+        monkeypatch.setattr(
+            evaluation_storage,
+            "request_storage_url",
+            lambda **kw: "https://example.test",
+        )
+    monkeypatch.setattr(httpx, "stream", stream)
+    storage = evaluation_storage.PyromindEvaluationStorage(
+        base_url="https://storage.example.test/api", headers={}
+    )
+    with pytest.raises(EvaluationStorageUnavailableError) as error:
+        storage.read_evidence_range("/report.json", 0, 1024)
+    assert error.value.retryable is True
+    assert "sensitive URL" not in str(error.value)

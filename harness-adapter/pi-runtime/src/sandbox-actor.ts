@@ -149,7 +149,9 @@ export async function runActorCommand(
     env.push(`${name}=${value}`);
   }
   const timeout = Math.ceil(options.timeout && options.timeout > 0 ? options.timeout : 300);
-  if (!Number.isFinite(timeout) || timeout > 3600) throw new Error("Actor command timeout must be at most 3600 seconds");
+  if (!Number.isFinite(timeout) || timeout > 3600) {
+    throw new Error(`Command not started. Received timeout=${timeout} seconds. Omit timeout for the 300-second default or use at most 3600 seconds (120 for two minutes).`);
+  }
   const id = randomUUID();
   const body = JSON.stringify({
     run_id: id, command: env.length ? ["/usr/bin/env", ...env, ...argv] : argv, cwd, timeout_seconds: timeout,

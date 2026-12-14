@@ -43,14 +43,14 @@ export function createTerminalTool(
   const native = createBashTool(cwd, options);
   const timeout = {
     ...native.parameters.properties.timeout,
-    description: "Execution timeout in seconds. The backend default applies when omitted.",
+    description: "Optional seconds. Omit for routine commands. For two minutes use 120.",
   };
   const knownSecrets = new Set<string>();
   return {
     ...native,
     name: "terminal",
     label: "terminal",
-    description: "Run a Bash command or script. Each call starts at the workspace root. " +
+    description: "Run Bash from the workspace root. Omit timeout for routine commands, or specify seconds. " +
       "The result contains stdout and stderr, with long output tailed automatically. " +
       "Run scripts directly to preserve their exit status. " +
       "Redirect large results to a workspace file when you need to inspect them in full.",

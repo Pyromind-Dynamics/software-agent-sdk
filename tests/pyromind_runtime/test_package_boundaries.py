@@ -217,6 +217,59 @@ def test_evaluation_model_sources_stay_out_of_harness_and_tool_protocol() -> Non
                 assert node.value not in preparation_nodes, str(path)
 
 
+def test_preflight_bindings_are_owned_by_the_runtime() -> None:
+    imports = _imports(ROOT / "harness-adapter" / "harness_adapter")
+    for module in ("native_evaluation_delivery", "model_artifact_bindings"):
+        assert f"pyromind_runtime.application.{module}" not in imports
+    bootstrap = (
+        ROOT / "pyromind-agent-server/pyromind_agent_server/bootstrap.py"
+    ).read_text()
+    assert "runtime.validate_workflow_plan" in bootstrap
+    assert "runtime.validate_evaluation_submission" in bootstrap
+    assert "runtime.queue_evaluation_failure" in bootstrap
+
+
+def test_execution_prompts_and_eval_skill_follow_the_runtime_watch_flag() -> None:
+    from pyromind_agent_server.agent_profiles.echomind_manager import (
+        DEEPSEEK_PROMPTS,
+        ECHOMIND_MANAGER_PROFILE,
+    )
+
+    skill = (ROOT / ".agents/skills/inference-evaluation/SKILL.md").read_text()
+    for guidance in (
+        DEEPSEEK_PROMPTS.execution,
+        ECHOMIND_MANAGER_PROFILE.system_prompt,
+        skill,
+    ):
+        assert guidance is not None
+        assert "requires_checkpoint_watch=true" in guidance
+        assert "before submitting Train with downstream Eval" not in guidance
+
+
+@pytest.mark.parametrize("model", ["gpt-5", "deepseek/deepseek-v4.1-flash-1017"])
+def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+
+    profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
+    execution = profile.development_product_instructions
+    assert execution
+    for prompt in (profile.instructions, execution):
+        assert prompt.count("[[echomind:reply]]") == 1
+        assert "tasks[].inputs" in prompt
+        assert "task_id" in prompt and "output_name" in prompt
+    assert "standalone attachment" in execution
+    assert "Stage Report Agent owns RSI HTML dashboards" in execution
+    assert "register HTML" not in execution
+    assert "set_iteration_plan" in execution
+    assert "set_iteration_plan" not in profile.instructions
+    assert "ask_user" in (profile.tool_allowlist or ())
+    assert "rubric-elicitation" in (profile.skill_allowlist or ())
+    assert "user's choice before Init" in profile.instructions
+    assert "prepare-init.json" in profile.instructions
+    assert "public_data/workflowPLAN.json" not in profile.instructions
+    assert "public_data/workflowPLAN.json" in execution
+
+
 def test_evaluation_routes_delegate_to_product_runtime() -> None:
     route = ROOT / "pyromind-agent-server/pyromind_agent_server/api/evaluation_runs.py"
     tree = ast.parse(route.read_text(encoding="utf-8"), filename=str(route))
@@ -606,6 +659,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
     )
     assert "set_preparation_plan" in tools
+    assert "set_iteration_plan" not in tools
     assert not {"get_preparation", "update_preparation", "inspect_resource"} & tools
     assert {"read", "find", "grep", "write", "edit", "terminal"} <= tools
     assert not {
@@ -639,6 +693,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "submit_workflow",
         "training_analysis",
         "product_versions",
+        "set_iteration_plan",
     }
     assert set(ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()) == {
         "model-evaluation-preparation",

@@ -128,6 +128,28 @@ class PyromindEvaluationStorage(EvaluationStorage):
     def read_evidence_range(self, path: str, offset: int, size: int) -> bytes:
         if offset < 0 or not 0 < size <= 64 * 1024:
             raise ValueError("Invalid evidence range")
+        try:
+            return self._read_range(path, offset, size)
+        except StorageFileNotFoundError as exc:
+            raise EvaluationStorageMissingError(path) from exc
+        except StorageReadError as exc:
+            if exc.status_code == 401 or exc.reason == "authentication":
+                raise EvaluationStorageAuthenticationError(
+                    "Storage requires an updated platform login", retryable=False
+                ) from exc
+            raise EvaluationStorageUnavailableError(
+                "Evidence URL unavailable", retryable=exc.retryable
+            ) from exc
+        except httpx.TransportError as exc:
+            raise EvaluationStorageUnavailableError(
+                "Evidence range transport failed", retryable=True
+            ) from exc
+        except ValueError as exc:
+            raise EvaluationStorageUnavailableError(
+                "Invalid evidence URL response", retryable=False
+            ) from exc
+
+    def _read_range(self, path: str, offset: int, size: int) -> bytes:
         url = request_storage_url(
             storage_path=path,
             storage_base_url=self._base_url,
@@ -157,7 +179,8 @@ class PyromindEvaluationStorage(EvaluationStorage):
                     )
             elif response.status_code != 200 or offset:
                 raise EvaluationStorageUnavailableError(
-                    "Storage did not serve the requested evidence range"
+                    "Storage did not serve the requested evidence range",
+                    retryable=response.status_code in {502, 503, 504},
                 )
             data = bytearray()
             for chunk in response.iter_bytes(chunk_size=8192):

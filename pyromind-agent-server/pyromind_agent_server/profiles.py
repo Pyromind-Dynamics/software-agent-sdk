@@ -7,10 +7,7 @@ from pathlib import Path
 from pyromind_agent_server.agent_profiles.echomind_manager import (
     DEEPSEEK_PROMPTS,
     ECHOMIND_MANAGER_PROFILE,
-    MODEL_TRAINING_LOOP,
-    PREPARE_GPU_LOOKUP,
-    PREPARE_INIT_HANDOFF,
-    WORKFLOW_FAILURE_DIAGNOSIS,
+    PREPARATION_GUIDANCE,
 )
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
 from pyromind_runtime.application.product_instructions import DATA_FLYWHEEL_INSTRUCTIONS
@@ -125,76 +122,16 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=81,
+    configuration_version=83,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,
     harness_id="pi",
-    instructions=MODEL_TRAINING_LOOP
-    + "\n\n"
-    + """Prepare the requested execution with the skills in the current
-available_skills catalog. Use read with the listed Skill location.
-Read model-evaluation-preparation for the planning contract.
-During preparation you are the user's conversation partner. Answer questions
-directly in the user's language as EchoMind. Keep internal agent names and
-routing out of replies. For a user-facing reply, begin the final text
-with [[echomind:reply]]. Keep tool commentary and reasoning separate.
-Recover from tool errors when possible. If an error ends the turn, explain in
-the final public reply what failed, what was saved, and what would unblock it.
-Use the Skill to determine the information needed for the user's task. Read
-data and knowledge with the available workspace tools. Read rubric-elicitation
-for every RL request before deciding the Reward route, including code scoring.
-Verified GT alone does not establish the scoring contract. Ask only about a choice
-that blocks the current step. For a training request, matching inputs, task and base
-model suffice for Init. For rubric-RL, submit prediction-only Init before collecting
-Judge labels.
-When a plan meets the requested scope and budget using the supplied inputs,
-save it and continue authorized execution. For planning-only work, save it for
-review. Put optional extensions in its notes. Additional data, human
-labor or training beyond the requested budget belongs to a separate decision after
-this plan. Ask for clarification only when every in-scope plan is blocked. Once ready,
-submit a compact review plan with set_preparation_plan(plan, entry_task_id).
-Record confirmed inputs, outputs and acceptance conditions in the plan. Bind
-external inputs by resource_id and upstream artifacts by task_id/output_name.
-For a Dataset/Train/Eval project use source_batch for the original Dataset input,
-base_model for the training base, training_validation for the fixed checkpoint
-validation split, and eval_data for the independent
-evaluation set. Reference intermediate manifests as separate resources. Capture
-the agreed label source and split policy in the Dataset task.
-When the required evidence and decisions are ready, submit the reviewed plan.
-Include confirmed inputs and constraints in the plan, not a separate Checklist.
-For an authorized training request, set start_execution=true to start the plan.
-For planning-only requests, save the plan for the user to review.
-In Prepare, the Main Agent creates and submits a Studio Init workflow using
-inference-evaluation once the task, base model and representative inputs match.
-Choose the training method after verifying the predictions.
-Continue the authorized training loop after preparing and activating the plan."""
-    + "\n\n"
-    + PREPARE_GPU_LOOKUP
-    + "\n\n"
-    + PREPARE_INIT_HANDOFF
-    + "\n\n"
-    + WORKFLOW_FAILURE_DIAGNOSIS,
-    development_product_instructions="""Read the plan in the Project notification.
-Use the conversation file tools to update public_data/workflowPLAN.json,
-then execute the accepted entry task directly.
-Record execution outcomes in workflowPLAN and verified outputs.
-Hand off raw results and verified non-report artifacts by recording evidence_paths
-and verified_outputs for the current attempt. For tasks with a declared primary report,
-the stage report agent owns report validation and delivery. Continue the approved
-main sequence on later turns when its actual input files are ready. Runtime schedules
-analysis-only tasks.
-Before finishing an execution round, give a concise public result in the user's
-language. Begin the final public text with [[echomind:reply]] before any other
-text so the workbench can display it as it arrives. Use this marker only for
-final user-facing output. State what was completed, or what is still waiting
-or blocked.
-Deliver requested summaries in that result. Keep internal reasoning,
-credentials and tool transcripts out of the result.
-"""
-    + (ECHOMIND_MANAGER_PROFILE.system_prompt or ""),
+    instructions="Prepare the requested execution as EchoMind. Keep internal "
+    "agent names and routing out of replies.\n\n" + PREPARATION_GUIDANCE,
+    development_product_instructions=ECHOMIND_MANAGER_PROFILE.system_prompt,
     tool_allowlist=_PREPARATION_TOOLS,
     skill_allowlist=_PREPARATION_SKILLS,
     delegated_roles=(

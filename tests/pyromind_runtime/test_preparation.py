@@ -140,7 +140,7 @@ def ready_request():
 
 
 def test_plan_submission_schema():
-    assert set(PREPARATION_TOOLS) == {"set_preparation_plan"}
+    assert set(PREPARATION_TOOLS) == {"set_preparation_plan", "set_iteration_plan"}
     schema = SetPreparationPlan.model_json_schema()
     assert set(schema["properties"]) == {
         "plan",

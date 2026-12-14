@@ -29,6 +29,11 @@
           "id": "clean_label",
           "description": "准备训练数据，支持确定性格式转换、字段映射、清洗与标注；格式转换无需调用大模型或重新标注。用 run_pipeline_locally 校验同一流水线小样，随后通过 Dataset Studio 生成可核验的正式数据版本与统计。",
           "requires_dataset_studio": true
+        },
+        {
+          "id": "distribution_analysis",
+          "display_name": "训练数据分布分析",
+          "description": "独立分析已有训练集或上游正式训练导出。全量统计已有标签和可计算特征，按需为缺失维度补标，交付分布、覆盖率、风险与训练建议。"
         }
       ],
       "roles": []

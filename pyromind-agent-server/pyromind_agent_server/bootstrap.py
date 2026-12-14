@@ -282,6 +282,9 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         )
         runtime.task_monitor.recover(service.conversations_dir)
     pi_adapter.set_workflow_preparer(runtime.prepare_workflow_execution)
+    pi_adapter.set_project_validators(
+        runtime.validate_workflow_plan, runtime.validate_evaluation_submission
+    )
     pi_adapter.set_plan_submission_handler(runtime.bind_plan_submission)
     pi_adapter.set_plan_validation_handler(runtime.validate_plan_content)
     pi_adapter.set_graph_repair_handler(runtime.graph_repair_proposal)
@@ -300,6 +303,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.checkpoint_training_task,
         runtime.checkpoint_training_graph,
         runtime.checkpoint_evaluation_changed,
+        failed=runtime.queue_evaluation_failure,
         criteria=runtime.checkpoint_comparison_criteria,
         activity=runtime.checkpoint_subagent_activity,
         validate=runtime.validate_native_evaluation_submission,

@@ -86,6 +86,9 @@ from pyromind_runtime.application.lineage_deliveries import (
     register_eval_deliveries,
     register_training_artifacts,
 )
+from pyromind_runtime.application.model_artifact_bindings import (
+    registered_serving_copies,
+)
 from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
     checkpoint_comparison_task,
@@ -108,7 +111,10 @@ from pyromind_runtime.application.native_evaluation_delivery import (
     CheckpointModels,
     bind_evaluation_model,
     completed_model_evaluations,
+    current_evaluation_runs,
+    evaluation_task,
     evaluation_training_runs,
+    validate_native_evaluation_inputs,
     verified_checkpoint_selection,
     watched_checkpoint_models,
 )
@@ -156,6 +162,7 @@ from pyromind_runtime.application.plan_execution import (
     resumable_plan_execution,
     runtime_task_records,
     shared_plan_tasks,
+    validate_plan_write,
     with_plan_report,
     with_platform_states,
 )
@@ -329,6 +336,7 @@ from pyromind_runtime.domain.preparation import (
     ProjectIdentity,
     ProjectView,
     ReviewRewardCases,
+    SetIterationPlan,
     SetPreparationPlan,
 )
 from pyromind_runtime.domain.project_storage import (
@@ -1536,7 +1544,10 @@ class ConversationRuntime:
         self, conversation_id: str, context: RequestContext
     ) -> int:
         owner = self._preparation_owner(conversation_id, context)
-        if not self._store(conversation_id).permits_tool("set_preparation_plan"):
+        if not any(
+            self._store(conversation_id).permits_tool(name)
+            for name in ("set_preparation_plan", "set_iteration_plan")
+        ):
             raise PermissionError("plan submission is not enabled")
         assert self._preparations is not None
         state = await self._plan_io(self._preparations.store.get, owner)
@@ -1703,6 +1714,82 @@ class ConversationRuntime:
         ):
             self._queue_verified_preparation(self._store(conversation_id), state)
         return PreparationView.from_state(state, policy)
+
+    async def validate_workflow_plan(
+        self, conversation_id: str, context: RequestContext, content: str
+    ) -> None:
+        store = await self._authorized_store(conversation_id, context)
+        project = None
+        if self._preparations is not None and store.preparation_policy() is not None:
+            project = await self.get_project(conversation_id, context)
+        validate_plan_write(content, project)
+
+    async def validate_evaluation_submission(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        request: CheckpointEvalRequest,
+    ) -> None:
+        store = await self._authorized_store(conversation_id, context)
+        policy = store.preparation_policy()
+        if (
+            self._preparations is None
+            or policy is None
+            or request.inference_mode != "local"
+            or request.operation != "submit"
+            or request.kind == "baseline"
+        ):
+            return
+        project = await self.get_project(conversation_id, context)
+        if project is None:
+            return
+        required = model_evaluation_tasks(project, policy)
+        standalone = required - checkpoint_eval_tasks(project, policy).keys()
+        if not standalone:
+            return
+        task = evaluation_task(project, required, request.node_id)
+        if task is None:
+            if request.kind == "test":
+                raise ValueError(
+                    "node_id must identify one approved model evaluation task"
+                )
+            return
+        if task.id not in standalone:
+            return
+        if request.kind == "checkpoint" and request.node_id != task.id:
+            raise ValueError(
+                f"Use node_id={task.id} for an independent checkpoint evaluation"
+            )
+        if project.cluster and context.x_cluster != project.cluster:
+            raise ValueError("Evaluation cluster differs from the approved Project")
+        active = self._active.get(conversation_id)
+        rows = []
+        if active is not None:
+            text = await active.adapter.read_workspace_text(
+                active.handle, PLAN_PATH, context, max_bytes=1024 * 1024
+            )
+            if text:
+                rows = read_plan_tasks(text, project)
+                rows = await self._plan_rows_for_execution(
+                    project, store, rows, context
+                )
+        snapshot = await asyncio.to_thread(store.load_snapshot)
+        _, selections, _ = await self._checkpoint_evaluation_evidence(
+            store, snapshot, project
+        )
+        artifacts = await self._model_versions(store)
+        validate_native_evaluation_inputs(
+            project,
+            task,
+            current_evaluation_runs(project, snapshot),
+            request.model_dump(),
+            request.checkpoint,
+            checkpoint_mode=request.kind == "checkpoint",
+            selected_models=selections,
+            model_copies=registered_serving_copies(artifacts),
+            artifacts=artifacts,
+            plan_rows=rows,
+        )
 
     async def get_project(
         self, conversation_id: str, context: RequestContext
@@ -2108,6 +2195,109 @@ class ConversationRuntime:
         )
         self._schedule_notification_retry(scope.conversation_id)
 
+    @classmethod
+    def _superseded_preparation(
+        cls,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        run: ExperimentExecutionView,
+    ) -> bool:
+        """A successful retry can leave an earlier preparation in history."""
+        if run.role_id != "main" or run.state != "preparing":
+            return False
+        latest = cls._plan_attempt(snapshot, project, run.task_id)
+        if (
+            latest is None
+            or (latest.plan_attempt or 1) <= (run.plan_attempt or 1)
+            or latest.state != "succeeded"
+            or latest.report_state != "ready"
+        ):
+            return False
+        # Keep blocking the next iteration for live or unaccounted platform jobs.
+        bound = set(run.platform_task_ids)
+        if run.platform_task_id:
+            bound.add(run.platform_task_id)
+        return bound.issubset(
+            task.task_id
+            for task in snapshot.external_tasks
+            if task.status in _TERMINAL_EXTERNAL_TASK_STATUSES
+        )
+
+    async def _set_iteration_plan(
+        self,
+        owner: PlanOwner,
+        request: SetIterationPlan,
+        policy: PreparationPolicy,
+        context: RequestContext,
+    ) -> JsonObject:
+        assert self._preparations is not None
+        assert context.preparation_revision is not None
+        store = self._store(owner.conversation_id)
+        async with self._project_creation_locks.setdefault(
+            owner.conversation_id, asyncio.Lock()
+        ):
+            project = await self._plan_io(self._preparations.store.project, owner)
+            if project is None:
+                raise ValueError("an iteration requires an activated Project")
+            snapshot = store.load_snapshot()
+            active = [
+                run
+                for run in snapshot.experiment_executions or ()
+                if run.project_id == project.project_id
+                and run.plan_sequence == project.plan_sequence
+                and run.state not in {"succeeded", "failed", "cancelled"}
+                and not self._superseded_preparation(snapshot, project, run)
+            ]
+            if (
+                active
+                or snapshot.pending_inputs
+                or snapshot.pending_permissions
+                or snapshot.experiment_queue
+            ):
+                raise ValueError(
+                    "settle the current Project work before a new iteration"
+                )
+            reader = None
+            current = await self._plan_io(self._preparations.store.get, owner)
+            if (request.training_method or current.training_method) == "sft":
+                reader = await self.dataset_replay_reader(
+                    owner.conversation_id, context
+                )
+            updated = await self._plan_io(
+                self._preparations.set_iteration_plan,
+                owner,
+                request,
+                policy,
+                context.preparation_revision,
+                training_verifier=reader.verify_training_data
+                if isinstance(reader, TrainingDataReader)
+                else None,
+                require_checkpoint_eval=self._uses_checkpoint_eval(store),
+            )
+            project = await self._plan_io(self._preparations.store.project, owner)
+            assert project is not None
+            if self._experiment_plan_project_binder is not None:
+                await self._plan_io(
+                    self._experiment_plan_project_binder.bind_preparation,
+                    project,
+                    owner,
+                    cluster=self._project_cluster(context),
+                )
+            self._queue_project_entry(
+                store,
+                project,
+                PreparationView.from_state(updated, policy),
+                self._project_start_ids(project)[0],
+                latest_origin(snapshot),
+            )
+            self._notify_preparation(owner.conversation_id, "project.changed")
+        self._schedule_notification_retry(owner.conversation_id)
+        return {
+            "phase": "executing",
+            "revision": updated.revision,
+            **project.model_dump(mode="json"),
+        }
+
     async def _preparation_call(
         self,
         conversation_id: str,
@@ -2123,6 +2313,10 @@ class ConversationRuntime:
             raise ValueError("plan submission requires its model context revision")
         policy = self._store(conversation_id).preparation_policy()
         assert policy is not None
+        if tool_name == "set_iteration_plan":
+            return await self._set_iteration_plan(
+                owner, SetIterationPlan.model_validate(arguments), policy, context
+            )
         if tool_name != "set_preparation_plan":
             raise PermissionError("Unknown preparation tool")
         revision = context.preparation_revision
@@ -2292,10 +2486,6 @@ class ConversationRuntime:
             receipt, _ = store.claim_command(command)
             if receipt.status == "completed":
                 return receipt
-            already_started = project is not None and any(
-                e.event_id == f"queued:project-start:{project.project_id}"
-                for e in store.replay()
-            )
             project = await self._plan_io(
                 self._preparations.store.activate,
                 owner,
@@ -2314,59 +2504,19 @@ class ConversationRuntime:
                 )
             await self._activate_development_policy(conversation_id, store, context)
             preparation = await self.get_preparation(conversation_id, context)
+            start_id = self._project_start_ids(project)[
+                0 if preparation.plan_history else 1
+            ]
+            already_started = any(
+                e.event_id == f"queued:{start_id}" for e in store.replay()
+            )
             if preparation.entry_task is not None and not already_started:
-                entry = preparation.entry_task
-                if not preparation.policy.allowed_roles:
-                    entry = entry.model_copy(update={"role_id": "main"})
-                data: JsonObject = {
-                    "plan": project.plan.model_dump(mode="json"),
-                    "entry_task": entry.model_dump(mode="json"),
-                }
-                if project.baseline:
-                    data["completed_preparation_baseline"] = (
-                        project.baseline.model_dump(mode="json")
-                    )
-                    data["route_evidence"] = project.route_evidence
-                if project.reward_bundle:
-                    data["reward_studio_entry"] = project.reward_bundle.studio_entry
-                    data["reward_bundle"] = project.reward_bundle.model_dump(
-                        mode="json"
-                    )
-                if not preparation.policy.allowed_roles:
-                    self._record_execution(
-                        store,
-                        next(
-                            iter(
-                                plan_executions(
-                                    project,
-                                    [
-                                        {
-                                            "id": entry.request_id,
-                                            "stage_id": entry.stage_id,
-                                            "business_status": "pending",
-                                        }
-                                    ],
-                                )
-                            )
-                        ),
-                    )
-                action = (
-                    "Delegate the entry task to its assigned role"
-                    if preparation.policy.allowed_roles
-                    else "Execute the entry task directly"
-                )
-                self._queue_task(
+                self._queue_project_entry(
                     store,
-                    conversation_id,
-                    "project-start:" + project.project_id,
-                    "project_start",
-                    "The user approved this plan. Maintain the accepted plan at "
-                    f"{PLAN_PATH} with the conversation file tools. "
-                    f"{action} within the approved scope. "
-                    f"{plan_evidence_instruction(project)}"
-                    "Reuse existing submissions on recovery.\n"
-                    + json.dumps(data, ensure_ascii=False),
-                    origin_turn_id=latest_origin(snapshot),
+                    project,
+                    preparation,
+                    start_id,
+                    latest_origin(snapshot),
                 )
             receipt = store.complete_command(
                 receipt.model_copy(
@@ -2382,6 +2532,68 @@ class ConversationRuntime:
             else:
                 await self._ensure_active(conversation_id, context)
             return receipt
+
+    def _queue_project_entry(
+        self,
+        store: FileProductStore,
+        project: ProjectView,
+        preparation: PreparationView,
+        task_id: str,
+        origin_turn_id: str | None,
+    ) -> None:
+        conversation_id = project.conversation_id
+        assert preparation.entry_task is not None
+        entry = preparation.entry_task
+        if not preparation.policy.allowed_roles:
+            entry = entry.model_copy(update={"role_id": "main"})
+        data: JsonObject = {
+            "plan": project.plan.model_dump(mode="json"),
+            "entry_task": entry.model_dump(mode="json"),
+        }
+        if project.baseline:
+            data["completed_preparation_baseline"] = project.baseline.model_dump(
+                mode="json"
+            )
+            data["route_evidence"] = project.route_evidence
+        if project.reward_bundle:
+            data["reward_studio_entry"] = project.reward_bundle.studio_entry
+            data["reward_bundle"] = project.reward_bundle.model_dump(mode="json")
+        if not preparation.policy.allowed_roles:
+            self._record_execution(
+                store,
+                next(
+                    iter(
+                        plan_executions(
+                            project,
+                            [
+                                {
+                                    "id": entry.request_id,
+                                    "stage_id": entry.stage_id,
+                                    "business_status": "pending",
+                                }
+                            ],
+                        )
+                    )
+                ),
+            )
+        action = (
+            "Delegate the entry task to its assigned role"
+            if preparation.policy.allowed_roles
+            else "Execute the entry task directly"
+        )
+        self._queue_task(
+            store,
+            conversation_id,
+            task_id,
+            "project_start",
+            "The user approved this plan. Maintain the accepted plan at "
+            f"{PLAN_PATH} with the conversation file tools. "
+            f"{action} within the approved scope. "
+            f"{plan_evidence_instruction(project)}"
+            "Reuse existing submissions on recovery.\n"
+            + json.dumps(data, ensure_ascii=False),
+            origin_turn_id=origin_turn_id,
+        )
 
     async def enqueue_chat_requirement(
         self,
@@ -2525,6 +2737,25 @@ class ConversationRuntime:
         )
 
     @staticmethod
+    def _project_start_ids(project: ProjectView) -> tuple[str, str]:
+        """Current-plan entry ID and the original, persisted queue ID."""
+        legacy = f"project-start:{project.project_id}"
+        return f"{legacy}:{project.plan_sequence}", legacy
+
+    @classmethod
+    def _project_start_origin(
+        cls, project: ProjectView, snapshot: ConversationSnapshot
+    ) -> str | None:
+        return next(
+            (
+                snapshot.task_origins[start]
+                for start in cls._project_start_ids(project)
+                if start in snapshot.task_origins
+            ),
+            None,
+        )
+
+    @staticmethod
     def _continuation_id(project: ProjectView, task_id: str, attempt: int) -> str:
         # Keep first-attempt IDs stable for persisted queues and histories.
         prefix = "project-continue:" if attempt == 1 else f"project-continue:{attempt}:"
@@ -2557,10 +2788,14 @@ class ConversationRuntime:
     ) -> ProjectTaskReference | None:
         if turn_task_id is None:
             return None
-        if turn_task_id == f"project-start:{project.project_id}":
-            entry = (
-                await self.get_preparation(project.conversation_id, context)
-            ).entry_task
+        if turn_task_id in self._project_start_ids(project):
+            preparation = await self.get_preparation(project.conversation_id, context)
+            if (
+                turn_task_id == self._project_start_ids(project)[1]
+                and preparation.plan_history
+            ):
+                return None
+            entry = preparation.entry_task
             task_id = entry.request_id if entry else None
             attempt = 1
         elif turn_task_id.startswith("project-continue:"):
@@ -2644,15 +2879,17 @@ class ConversationRuntime:
             for task in snapshot.external_tasks
         ):
             return False
-        start = f"project-start:{project.project_id}"
-        if reference.attempt == 1 and start in commands:
+        if reference.attempt == 1:
             cached = turn_references if turn_references is not None else {}
-            if start not in cached:
-                cached[start] = await self._project_turn_reference(
-                    project, snapshot, start, active.context
-                )
-            if cached[start] == reference:
-                return False
+            for start in self._project_start_ids(project):
+                if start not in commands:
+                    continue
+                if start not in cached:
+                    cached[start] = await self._project_turn_reference(
+                        project, snapshot, start, active.context
+                    )
+                if cached[start] == reference:
+                    return False
         return True
 
     async def _bind_project_user_turn(
@@ -2873,6 +3110,7 @@ class ConversationRuntime:
                 "preparation_review",
                 "preparation_evidence",
                 "preparation_eval_failure",
+                "evaluation_failure",
                 "preparation_init",
             }:
                 continue
@@ -2927,6 +3165,12 @@ class ConversationRuntime:
                     return
                 job = state.planning_evidence()
                 if not job or task_id != f"preparation-evidence:{job.run_id}":
+                    self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
+                    continue
+            elif kind == "evaluation_failure":
+                if not await self._current_evaluation_failure(
+                    store, active.context, task_id.removeprefix("evaluation_failure:")
+                ):
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
             elif kind in {"preparation_eval_failure", "preparation_init"}:
@@ -3078,7 +3322,7 @@ class ConversationRuntime:
                     correlation=correlation,
                     task_id=task_id,
                     kind=str(kind),
-                    status="succeeded",
+                    status="failed" if kind == "evaluation_failure" else "succeeded",
                     hidden_text=instruction,
                     resume_interrupted=True,
                 ),
@@ -3952,6 +4196,66 @@ class ConversationRuntime:
             await self._accepted_workflow_reader(task_id, context)
         )
 
+    async def _current_evaluation_failure(
+        self, store: FileProductStore, context: RequestContext, attempt_id: str
+    ) -> bool:
+        ledger = self.checkpoint_evaluations
+        if (
+            ledger is None
+            or self._preparations is None
+            or store.preparation_policy() is None
+            or not self._uses_checkpoint_eval(store)
+        ):
+            return False
+        snapshot = await asyncio.to_thread(store.load_snapshot)
+        project = await self.get_project(snapshot.conversation_id, context)
+        if (
+            project is None
+            or not project.cluster
+            or project.cluster != context.x_cluster
+        ):
+            return False
+        rows = await asyncio.to_thread(
+            ledger.attempts,
+            store.owner_id(),
+            project.conversation_id,
+            project.project_id,
+            project.cluster,
+        )
+        row = next((item for item in rows if item["id"] == attempt_id), None)
+        if row is None or row["status"] != "failed":
+            return False
+        runs = current_evaluation_runs(project, snapshot)
+        if row["training_run"] not in {run.run_id for run in runs.values()}:
+            return False
+        # A user or an active turn may already have addressed the failure.
+        return not any(
+            other["attempt"] > row["attempt"]
+            and all(
+                other[k] == row[k]
+                for k in ("training_run", "node", "kind", "checkpoint")
+            )
+            for other in rows
+        )
+
+    async def queue_evaluation_failure(
+        self, conversation_id: str, context: RequestContext, attempt_id: str
+    ) -> None:
+        store = await self._authorized_store(conversation_id, context)
+        if not await self._current_evaluation_failure(store, context, attempt_id):
+            return
+        self._queue_task(
+            store,
+            conversation_id,
+            f"evaluation_failure:{attempt_id}",
+            "evaluation_failure",
+            f"Evaluation attempt {attempt_id} failed. Inspect this attempt using "
+            "run_checkpoint_eval(operation='inspect', attempt_id=...). Decide whether "
+            "to address the cause and submit a new attempt or stop and explain why. "
+            "Check for superseding work before submitting.",
+        )
+        self._schedule_notification_retry(conversation_id)
+
     def checkpoint_evaluation_changed(
         self, conversation_id: str, context: RequestContext | None
     ) -> None:
@@ -4491,14 +4795,15 @@ class ConversationRuntime:
                     preparation.entry_task
                     and preparation.entry_task.request_id == run.task_id
                 ):
-                    turns.add(f"project-start:{project.project_id}")
+                    current_start, legacy_start = self._project_start_ids(project)
+                    turns.add(current_start)
+                    if not preparation.plan_history:
+                        turns.add(legacy_start)
             origins = {
                 run_id: turn.seq
                 for run_id, turn in (snapshot.task_runs or {}).items()
                 if turn.task_id in turns
             }
-            if not origins:
-                continue
             retry_callbacks = ()
             if attempt > 1:
                 previous_attempt = ProjectTaskReference(
@@ -4543,6 +4848,23 @@ class ConversationRuntime:
                             signed.origin_run_id in origins
                             or (
                                 signed.origin_run_id is not None
+                                and (
+                                    origin := (snapshot.task_runs or {}).get(
+                                        signed.origin_run_id
+                                    )
+                                )
+                                is not None
+                                and origin.task_id.startswith("requirement:")
+                            )
+                            or any(
+                                isinstance(item, TimelineMessage)
+                                and item.role == "user"
+                                and item.run_id is not None
+                                and item.run_id == signed.origin_run_id
+                                for item in snapshot.timeline
+                            )
+                            or (
+                                signed.origin_run_id is not None
                                 and signed.origin_run_id.startswith(retry_callbacks)
                             )
                             or any(
@@ -4565,6 +4887,10 @@ class ConversationRuntime:
                         task_id = received_task
                         receipt_workflow_id = receipt["workflow_id"]
                         correlation = signed
+            if correlation is not None and correlation.origin_run_id is not None:
+                origins.setdefault(correlation.origin_run_id, snapshot.through_seq)
+            if not origins:
+                continue
             if correlation is None and not (
                 run.state == "preparing" or UNSUBMITTED_TURN_PAUSED in run.blockers
             ):
@@ -5380,6 +5706,14 @@ class ConversationRuntime:
                             run.run_id
                             for run in native_tests.values()
                             if run.state == "succeeded"
+                        }
+                        | {
+                            # Registered reports are skipped by native_tests.
+                            # Recheck their receipts before releasing dependents.
+                            run.run_id
+                            for run in previous_runs.values()
+                            if run.registered_report_ids
+                            and run.run_id in verified_native
                         },
                     )
                 recheck_steps.append(
@@ -6785,9 +7119,7 @@ class ConversationRuntime:
                     {"task": task.model_dump(mode="json"), "inputs": inputs},
                     ensure_ascii=False,
                 ),
-                origin_turn_id=snapshot.task_origins.get(
-                    f"project-start:{project.project_id}"
-                ),
+                origin_turn_id=self._project_start_origin(project, snapshot),
             )
             self._schedule_notification_retry(scope)
 
@@ -6821,7 +7153,6 @@ class ConversationRuntime:
         project = await self.get_project(conversation_id, active.context)
         if project is None:
             return
-        start_id = f"project-start:{project.project_id}"
         completed_platform_id = None
         if delivery is not None:
             current = self._plan_attempt(snapshot, project, delivery.task_id)
@@ -6833,11 +7164,13 @@ class ConversationRuntime:
                 return
             completed_task_id = delivery.task_id
             completed_platform_id = delivery.platform_task_id
-        elif task_id == start_id:
-            entry = (
-                await self.get_preparation(conversation_id, active.context)
-            ).entry_task
-            completed_task_id = entry.request_id if entry else ""
+        elif task_id in self._project_start_ids(project):
+            reference = await self._project_turn_reference(
+                project, snapshot, task_id, active.context
+            )
+            if reference is None:
+                return
+            completed_task_id = reference.task_id
         elif task_id and task_id.startswith("project-continue:"):
             completed_task_id = self._continuation_task(project, snapshot, task_id)
             if completed_task_id is None:
@@ -6914,7 +7247,7 @@ class ConversationRuntime:
             f"{plan_evidence_instruction(project)}"
             "Pause if additional authorization is required.\n"
             + json.dumps(payload, ensure_ascii=False),
-            origin_turn_id=snapshot.task_origins.get(start_id),
+            origin_turn_id=self._project_start_origin(project, snapshot),
         )
 
     async def _plan_rows_for_execution(
@@ -9190,6 +9523,7 @@ class ConversationRuntime:
             for stage in project.plan.stages
             if stage.kind == "eval" and stage.enabled and not stage.placeholder
         }
+        model_copies = registered_serving_copies(await self._model_versions(store))
         tests = {}
         for task in project.plan.tasks:
             run = current.get(task.id)
@@ -9203,7 +9537,9 @@ class ConversationRuntime:
                 in {"cancel_requested", "cancelled", "rejected", "abandoned"}
             ):
                 continue
-            training_runs = {
+            # Independent model evaluations bind their own execution. Keep
+            # producer-run bindings for existing post-training callers.
+            training_runs = {run.run_id} | {
                 train.run_id
                 for item in task.inputs
                 if evaluation_role(item) == "model"
@@ -9217,13 +9553,37 @@ class ConversationRuntime:
                 training_runs
                 and (
                     progress := checkpoint_test_execution(
-                        project, task, run, training_runs, inputs, attempts
+                        project,
+                        task,
+                        run,
+                        training_runs,
+                        inputs,
+                        attempts,
+                        model_copies=model_copies,
                     )
                 )
                 is not None
             ):
                 tests[run.run_id] = progress
         return tests
+
+    async def _model_versions(
+        self, store: FileProductStore
+    ) -> tuple[ArtifactVersion, ...]:
+        if self.versions is None:
+            return ()
+        project = await asyncio.to_thread(
+            self.versions.store.project,
+            store.conversation_dir.name,
+            store.owner_id(),
+            create=False,
+        )
+        if project is None:
+            return ()
+        artifacts = await asyncio.to_thread(
+            self.versions.store.list_versions, project.id
+        )
+        return tuple(artifact for artifact in artifacts if artifact.kind == "model")
 
     async def _verified_checkpoint_evaluations(
         self,
@@ -9310,12 +9670,13 @@ class ConversationRuntime:
             attempts,
             selected_models=selected_models,
             watched_models=watched_models,
+            artifacts=await self._model_versions(store),
             issues=issues,
         )
         verified.update(
             run.run_id
             for task_id, row in completed.items()
-            if row["kind"] != "checkpoint"
+            if (row["kind"] != "checkpoint" or task_id not in bindings)
             and (run := self._plan_attempt(snapshot, project, task_id)) is not None
         )
         return verified, selected_models, completed
@@ -9348,9 +9709,10 @@ class ConversationRuntime:
                         }
                     ),
                 )
+        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
         for task_id, row in completed.items():
             task = next(task for task in project.plan.tasks if task.id == task_id)
-            checkpoint = row["kind"] == "checkpoint"
+            checkpoint = row["kind"] == "checkpoint" and task_id in bindings
             if not checkpoint and any(
                 output.kind not in {"report", "evaluation", "trajectory"}
                 for output in task.outputs
@@ -13161,7 +13523,9 @@ class ConversationRuntime:
             }
         ):
             return True
-        if task_id != f"project-start:{project.project_id}":
+        if task_id not in self._project_start_ids(project) or (
+            task_id == self._project_start_ids(project)[1] and state.plan_history
+        ):
             return False
         if state.entry_task is None:
             return False

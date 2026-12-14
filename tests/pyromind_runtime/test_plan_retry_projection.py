@@ -381,6 +381,53 @@ def test_runtime_task_map_uses_approved_tasks_and_bound_receipts():
         }
     )
     validate_plan_write(retry_ledger)
+    validate_plan_write(retry_ledger, project)
+    canonical = {
+        "plan": project.plan.model_dump(mode="json"),
+        "runtime": {
+            "conversation_id": project.conversation_id,
+            "project_id": project.project_id,
+            "plan_sequence": project.plan_sequence,
+            "tasks": {"prelabel": record},
+        },
+    }
+    validate_plan_write(json.dumps(canonical), project)
+    for key, value in [
+        ("conversation_id", "foreign"),
+        ("project_id", "foreign"),
+        ("plan_sequence", project.plan_sequence + 1),
+        ("plan_sequence", True),
+    ]:
+        with pytest.raises(ValueError, match=f"runtime.{key}"):
+            validate_plan_write(
+                json.dumps(
+                    {**canonical, "runtime": {**canonical["runtime"], key: value}}
+                ),
+                project,
+            )
+    for plan_header in [canonical["plan"], {}]:
+        with pytest.raises(ValueError, match="plan.goal"):
+            validate_plan_write(
+                json.dumps({**canonical, "plan": {**plan_header, "goal": "changed"}}),
+                project,
+            )
+    with pytest.raises(ValueError, match="runtime_tasks"):
+        validate_plan_write(json.dumps({**canonical, "runtime_tasks": {}}), project)
+    with pytest.raises(ValueError, match="business_status"):
+        validate_plan_write(
+            json.dumps(
+                {
+                    **canonical,
+                    "task_states": {"prelabel": {"business_status": "pending"}},
+                }
+            ),
+            project,
+        )
+    with pytest.raises(ValueError, match="stage_id"):
+        validate_plan_write(
+            json.dumps({"runtime": {"tasks": {"prelabel": {"stage_id": "wrong"}}}}),
+            project,
+        )
     (retry_row,) = read_plan_tasks(retry_ledger, project)
     (retry,) = plan_executions(project, [retry_row], registered=[bound])
     assert retry_row["verified_outputs"] == {}

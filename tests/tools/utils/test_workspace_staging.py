@@ -1,4 +1,5 @@
 import os
+import shlex
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
@@ -10,6 +11,7 @@ from pyromind_common.sdk.workspace.workspace import LocalWorkspace
 from pyromind_common.tools.utils.workspace_staging import (
     WorkspaceArchiveTruncatedError,
     WorkspaceStagingError,
+    publish_workspace_path,
     resolve_workspace_path,
     stage_workspace_members,
     stage_workspace_path,
@@ -84,6 +86,66 @@ def test_resolve_workspace_path_accepts_pathlib_input() -> None:
     relative, _ = resolve_workspace_path(_workspace(), Path("public_data/out.jsonl"))
 
     assert relative == PurePosixPath("public_data/out.jsonl")
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_publish_uses_a_workspace_scoped_intermediate_archive(
+    sandbox_workspace, tmp_path: Path, monkeypatch, directory: bool
+) -> None:
+    """A mount-only transport can publish files and directories without /tmp access."""
+    source = tmp_path / "staged"
+    if directory:
+        source.mkdir()
+        (source / "report.md").write_text("verified training report\n")
+    else:
+        source.write_text("verified training report\n")
+    upload = sandbox_workspace.file_upload
+    uploaded = []
+
+    def mounted_upload(source_path, destination_path):
+        destination = Path(destination_path)
+        assert destination.is_relative_to(sandbox_workspace.workspace_dir)
+        uploaded.append(destination)
+        return upload(source_path, destination_path)
+
+    monkeypatch.setattr(sandbox_workspace, "file_upload", mounted_upload)
+    relative = "public_data/training-analysis/report"
+    publish_workspace_path(sandbox_workspace, source, relative)
+
+    target = sandbox_workspace.workspace_dir / relative
+    report = target / "report.md" if directory else target
+    assert report.read_text() == "verified training report\n"
+    assert len(uploaded) == 1
+    assert not uploaded[0].exists()
+
+
+def test_publish_does_not_restore_host_file_ownership(
+    sandbox_workspace, tmp_path: Path, monkeypatch
+) -> None:
+    """A root-squashed mount cannot chown files to the host archive's UID/GID."""
+    source = tmp_path / "report.md"
+    source.write_text("training metrics\n")
+    execute = sandbox_workspace.execute_command
+
+    def root_squashed_extract(command, **kwargs):
+        args = shlex.split(command)
+        if "tar" in args and "-xzf" in args and "--no-same-owner" not in args:
+            return CommandResult(
+                command=command,
+                exit_code=2,
+                stdout="",
+                stderr="tar: Cannot change ownership to uid 501: Permission denied",
+                timeout_occurred=False,
+            )
+        return execute(command, **kwargs)
+
+    monkeypatch.setattr(sandbox_workspace, "execute_command", root_squashed_extract)
+    relative = "public_data/training-analysis/report.md"
+    publish_workspace_path(sandbox_workspace, source, relative)
+
+    report = sandbox_workspace.workspace_dir / relative
+    assert report.read_text() == "training metrics\n"
+    assert not list(sandbox_workspace.workspace_dir.glob("pyromind-stage-*.tgz"))
 
 
 class _ArchiveFailingWorkspace:

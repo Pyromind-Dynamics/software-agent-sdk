@@ -11,7 +11,6 @@ from time import time
 from uuid import uuid4
 
 from pyromind_common.platform.evaluation_jobs import (
-    can_repair_evaluation,
     rank_checkpoint_reports,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
@@ -264,7 +263,7 @@ class CheckpointEvaluations:
                 (owner, conversation, route),
             ).fetchall()
             rows = db.execute(
-                "SELECT attempt,status,receipt FROM eval_attempt AS current "
+                "SELECT status FROM eval_attempt AS current "
                 "WHERE owner=? AND conversation=? AND route=? "
                 "AND NOT EXISTS (SELECT 1 FROM eval_attempt AS newer "
                 "WHERE newer.conversation=current.conversation "
@@ -292,13 +291,7 @@ class CheckpointEvaluations:
                 and summary.get("selected_step") not in ranking["eligible_steps"]
             ):
                 return True
-        return any(
-            row["status"] not in {"completed", "failed"}
-            or can_repair_evaluation(
-                {**dict(row), "receipt": json.loads(row["receipt"])}
-            )
-            for row in rows
-        )
+        return any(row["status"] not in {"completed", "failed"} for row in rows)
 
     def add_event(
         self,

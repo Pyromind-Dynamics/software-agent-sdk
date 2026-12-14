@@ -288,6 +288,71 @@ def test_independent_analysis_and_execution_use_declared_inputs(delivery, caplog
     assert eligible([evidence_ready]) == []
 
 
+@pytest.mark.parametrize("analysis_first", [True, False])
+@pytest.mark.parametrize("completion", ["local", "unverified", "callback", "native"])
+def test_resource_analysis_stage_gate_is_independent_of_task_order(
+    analysis_first, completion
+):
+    definition = plan_request().plan.model_dump(mode="json")
+    first, following = definition["tasks"]
+    analysis = {
+        "id": "resource_audit",
+        "stage_id": "stage",
+        "kind": "analysis",
+        "name": "Audit frozen resource",
+        "inputs": [{"name": "frozen", "resource_id": "source"}],
+        "outputs": [{"name": "audit", "kind": "report"}],
+    }
+    definition["tasks"] = (
+        [analysis, first, following] if analysis_first else [first, analysis, following]
+    )
+    project = ProjectView(
+        project_id="project",
+        conversation_id="session",
+        plan_sequence=1,
+        creation_command_id="create",
+        plan=ExperimentContext.model_validate(definition),
+    )
+    completed = next(plan_executions(project, [local_completion()])).model_copy(
+        update={"execution_outputs": {"samples": "/workspace/prepared.jsonl"}}
+    )
+    if completion != "local":
+        completed = completed.with_platform_binding("platform-task", ("platform-task",))
+    snapshot = ConversationSnapshot(
+        conversation_id="session",
+        capabilities=HarnessCapabilities(),
+        experiment_executions=(completed,),
+        external_tasks=(
+            ExternalTaskState(
+                task_id="platform-task",
+                kind="workflow_run",
+                status="succeeded",
+                resume_auto_run=True,
+                submitted_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:01Z",
+            ),
+        )
+        if completion == "callback"
+        else (),
+    )
+    steps = list(
+        independent_plan_steps(
+            project,
+            snapshot,
+            [],
+            completed_native_evaluations={completed.run_id}
+            if completion == "native"
+            else set(),
+        )
+    )
+    if completion == "unverified":
+        assert steps == []
+    else:
+        assert [task.id for task, _, _ in steps] == ["resource_audit", "baseline"]
+        assert steps[0][1] == {"frozen": "/workspace/source.jsonl"}
+        assert steps[0][2] is not None
+
+
 def test_approved_continuation_requires_proven_local_outputs():
     project = ProjectView(
         project_id="project",

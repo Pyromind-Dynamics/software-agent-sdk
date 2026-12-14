@@ -64,6 +64,14 @@ test("terminal passes SDK env as data, reads all final pages and preserves nonze
   assert.equal(result.execution.stopped, true);
 });
 
+test("oversized timeout explains seconds before any Actor command is sent", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail("unexpected request"));
+  const terminal = new LazySandboxTerminalOperations(new SandboxEndpointSession(async () => endpoint));
+  await assert.rejects(terminal.exec("run", ".", { timeout: 120_000, onData() {} }),
+    /not started.*120000 seconds.*300-second default.*3600 seconds/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test("aborting an Actor command confirms remote cancellation using the same run ID", async (t) => {
   const controller = new AbortController();
   const routes: string[] = [];

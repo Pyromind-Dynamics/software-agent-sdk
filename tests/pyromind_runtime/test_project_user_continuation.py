@@ -33,6 +33,8 @@ from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.snapshot import (
     ExternalTaskState,
     PendingPermission,
+    TaskRunProgress,
+    TimelineMessage,
     TimelineOperation,
 )
 from pyromind_runtime.domain.task_correlation import (
@@ -522,7 +524,19 @@ async def test_continue_after_model_error_reuses_the_unsubmitted_attempt(
 @pytest.mark.parametrize("signed", [True, False])
 @pytest.mark.parametrize("state", ["preparing", "queued", "needs_input"])
 @pytest.mark.parametrize(
-    "receipt_origin", ["current", "failed_attempt", "other_task", "validated_request"]
+    "receipt_origin",
+    [
+        "current",
+        "failed_attempt",
+        "other_task",
+        "validated_request",
+        "known_request",
+        "unknown_request",
+        "known_request_without_continuation",
+        "unknown_request_without_continuation",
+        "known_message_without_continuation",
+        "unknown_message_without_continuation",
+    ],
 )
 async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
     stopped_project,
@@ -583,6 +597,15 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
                 update={"origin_run_id": "callback:requirement:repair:succeeded:turn"}
             )
         ).model_dump_json()
+    request_origin = "callback:requirement:chat:follow-up:succeeded:turn"
+    if receipt_origin.startswith(
+        ("known_request", "unknown_request", "known_message", "unknown_message")
+    ):
+        address = case.store.issue_task_correlation(
+            TaskCorrelation.model_validate_json(address).model_copy(
+                update={"origin_run_id": request_origin}
+            )
+        ).model_dump_json()
     receipt = {
         "task_id": "431",
         "workflow_id": "approved-workflow",
@@ -620,7 +643,41 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
     snapshot = case.store.load_snapshot()
     snapshot = snapshot.model_copy(
         update={
-            "timeline": (*snapshot.timeline, validation),
+            "timeline": (
+                *snapshot.timeline,
+                validation,
+                *(
+                    (
+                        TimelineMessage(
+                            item_id="immediate-user-message",
+                            role="user",
+                            run_id=request_origin,
+                            status="completed",
+                            started_seq=snapshot.through_seq,
+                        ),
+                    )
+                    if receipt_origin.startswith("known_message")
+                    else ()
+                ),
+            ),
+            "task_runs": {
+                **(
+                    {}
+                    if receipt_origin.endswith("_without_continuation")
+                    else (snapshot.task_runs or {})
+                ),
+                **(
+                    {
+                        request_origin: TaskRunProgress(
+                            task_id="requirement:chat:follow-up",
+                            status="idle",
+                            seq=snapshot.through_seq,
+                        )
+                    }
+                    if receipt_origin.startswith("known_request")
+                    else {}
+                ),
+            },
         }
     )
     reader = AsyncMock(return_value={"id": receipt["workflow_id"]})
@@ -648,7 +705,11 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         [] if signed else [{**case.row, "platform_task_id": "431"}],
         case.context,
     )
-    expected = signed and receipt_origin != "other_task"
+    expected = (
+        signed
+        and receipt_origin != "other_task"
+        and not receipt_origin.startswith(("unknown_request", "unknown_message"))
+    )
     assert restored is expected
     assert [task.task_id for task in case.store.load_snapshot().external_tasks] == (
         (["430"] if receipt_origin in {"failed_attempt", "other_task"} else [])

@@ -1,13 +1,72 @@
+import asyncio
 import os
 import ssl
 from unittest.mock import Mock
 
 import certifi
+import pytest
+import uvicorn
 from uvicorn.config import Config
 from uvicorn.supervisors.watchfilesreload import FileFilter
 
 from pyromind_agent_server import _configure_platform_ca_bundle
 from pyromind_agent_server.__main__ import RELOAD_DIRS
+
+
+@pytest.mark.asyncio
+async def test_dev_reload_finishes_with_a_live_event_stream(monkeypatch) -> None:
+    from pyromind_agent_server import __main__ as server_main
+
+    launch = Mock()
+    monkeypatch.setattr("sys.argv", ["pyromind_agent_server", "--reload"])
+    monkeypatch.setattr(server_main, "enforce_storage_quota_preflight", lambda: None)
+    monkeypatch.setattr(server_main.uvicorn, "run", launch)
+    monkeypatch.setenv("OH_INTERNAL_SERVER_URL", "http://127.0.0.1:8000")
+    server_main.main()
+
+    async def event_stream(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b"data: ready\n\n",
+                "more_body": True,
+            }
+        )
+        await asyncio.Event().wait()
+
+    server = uvicorn.Server(
+        uvicorn.Config(
+            event_stream,
+            host="127.0.0.1",
+            port=0,
+            lifespan="off",
+            log_level="critical",
+            timeout_graceful_shutdown=launch.call_args.kwargs.get(
+                "timeout_graceful_shutdown"
+            ),
+        )
+    )
+    serving = asyncio.create_task(server.serve())
+    writer = None
+    try:
+        async with asyncio.timeout(3):
+            while not server.started:
+                await asyncio.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        await writer.drain()
+        await asyncio.wait_for(reader.readuntil(b"data: ready\n\n"), timeout=3)
+        server.should_exit = True
+        await asyncio.wait_for(serving, timeout=12)
+    finally:
+        if writer is not None:
+            writer.close()
+            await writer.wait_closed()
+        if not serving.done():
+            serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
 
 
 def _file_filter(tmp_path):

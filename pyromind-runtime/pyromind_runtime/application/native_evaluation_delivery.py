@@ -8,6 +8,10 @@ from pyromind_runtime.application.checkpoint_summary import (
     comparison_evidence,
     verified_checkpoint_execution,
 )
+from pyromind_runtime.application.model_artifact_bindings import (
+    model_copy_binding,
+    registered_serving_copies,
+)
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     evaluation_dataset_path,
@@ -20,6 +24,7 @@ from pyromind_runtime.domain.experiment_plans import ExperimentTask
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.versions import ArtifactVersion
 
 
 CheckpointModels = set[tuple[str, str, int | None]]
@@ -145,19 +150,9 @@ def bind_evaluation_model(
     return [{"id": key, "verified_outputs": value} for key, value in outputs.items()]
 
 
-def completed_model_evaluations(
-    project: ProjectView,
-    policy: PreparationPolicy | None,
-    snapshot: ConversationSnapshot,
-    attempts: list[dict],
-    *,
-    selected_models: dict[str, CheckpointModels] | None = None,
-    watched_models: dict[str, CheckpointModels] | None = None,
-    issues: dict[str, str] | None = None,
-) -> dict[str, dict]:
-    tasks = {task.id: task for task in project.plan.tasks}
-    model_tasks = model_evaluation_tasks(project, policy)
-    checkpoint_tasks = checkpoint_eval_tasks(project, policy)
+def current_evaluation_runs(
+    project: ProjectView, snapshot: ConversationSnapshot
+) -> dict[str, ExperimentExecutionView]:
     runs = {}
     for run in snapshot.experiment_executions or ():
         if (
@@ -169,6 +164,140 @@ def completed_model_evaluations(
                 runs[run.task_id].plan_attempt or 1
             ):
                 runs[run.task_id] = run
+    return runs
+
+
+def evaluation_task(
+    project: ProjectView, required: set[str], node: str
+) -> ExperimentTask | None:
+    candidates = []
+    for task in project.plan.tasks:
+        if task.id == node:
+            return task if task.id in required else None
+        if task.stage_id == node and task.id in required:
+            candidates.append(task)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def validate_native_evaluation_inputs(
+    project: ProjectView,
+    task: ExperimentTask,
+    runs: dict[str, ExperimentExecutionView],
+    config: dict,
+    checkpoint_path: str,
+    *,
+    checkpoint_mode: bool,
+    selected_models: dict[str, set[tuple[str, str, int | None]]] | None,
+    model_copies: frozenset[tuple[str, str]],
+    artifacts: tuple[ArtifactVersion, ...],
+    plan_rows: list | None = None,
+) -> None:
+    """Check a request and its eventual receipt against the same approved inputs."""
+    run = runs.get(task.id)
+    attempt = (run.plan_attempt or 1) if run else 1
+    bound_rows = {}
+    # Analysis outputs can be verified before their report is registered.
+    # Never replace accepted execution evidence with a workspace declaration.
+    for row in plan_rows or ():
+        source = runs.get(row["id"])
+        recorded = row.get("attempt", row.get("plan_attempt", 1))
+        if type(recorded) is not int or recorded < 1:
+            continue
+        if row["id"] == task.id:
+            attempt = max(attempt, recorded)
+        if source and (
+            (source.plan_attempt or 1) != recorded
+            or source.state
+            in {"failed", "cancel_requested", "cancelled", "rejected", "abandoned"}
+        ):
+            continue
+        if row.get("business_status") not in {"failed", "blocked"} and isinstance(
+            row.get("verified_outputs"), dict
+        ):
+            bound_rows[row["id"]] = {
+                "id": row["id"],
+                "verified_outputs": dict(row["verified_outputs"]),
+            }
+    for key, source in runs.items():
+        if source.state == "succeeded":
+            bound_rows[key] = {
+                "id": key,
+                "verified_outputs": {
+                    **source.execution_outputs,
+                    **source.delivery_outputs,
+                },
+            }
+    expected = evaluation_training_runs(project, task.id, runs)
+    if attempt != (run.plan_attempt or 1 if run else 1):
+        expected.discard(
+            f"{project.project_id}:{task.id}:{run.plan_attempt or 1 if run else 1}"
+        )
+        expected.add(f"{project.project_id}:{task.id}:{attempt}")
+    if config.get("training_run") not in expected:
+        raise ValueError(
+            f"{task.id} training_run must match the current evaluation "
+            f"or producer run: {sorted(expected)}"
+        )
+    model, sample_data = config.get("model_path"), config.get("sample_data")
+    if not isinstance(model, str) or not isinstance(sample_data, str):
+        raise ValueError(f"{task.id} requires model_path and sample_data")
+    dataset = evaluation_dataset_path(sample_data)
+    if dataset is None:
+        raise ValueError(
+            f"{task.id} sample_data must identify the approved dataset path"
+        )
+    for item in task.inputs:
+        source = runs.get(item.task_id) if item.task_id else None
+        if evaluation_role(item) != "model" or source is None:
+            continue
+        selections = (selected_models or {}).get(source.run_id, set())
+        if (
+            len(selections) == 1
+            and (checkpoint_path, model, config.get("step")) in selections
+            and source.state == "succeeded"
+            and source.report_state == "ready"
+            and source.task_id in bound_rows
+            and item.output_name in bound_rows[source.task_id]["verified_outputs"]
+        ):
+            bound_rows[source.task_id]["verified_outputs"][item.output_name] = model
+    copies = model_copy_binding(checkpoint_path, model, model_copies)
+    if checkpoint_mode and checkpoint_path != model:
+        copies = registered_serving_copies(
+            artifacts, receipt_pair=(checkpoint_path, model)
+        )
+        if not copies:
+            raise ValueError(
+                f"{task.id} requires a registered serving copy "
+                "for checkpoint and model_path"
+            )
+    validate_evaluation_inputs(
+        project,
+        task,
+        list(bound_rows.values()),
+        model,
+        dataset,
+        require_bindings=True,
+        model_copies=copies,
+    )
+
+
+def completed_model_evaluations(
+    project: ProjectView,
+    policy: PreparationPolicy | None,
+    snapshot: ConversationSnapshot,
+    attempts: list[dict],
+    *,
+    selected_models: dict[str, set[tuple[str, str, int | None]]] | None = None,
+    model_copies: frozenset[tuple[str, str]] = frozenset(),
+    artifacts: tuple[ArtifactVersion, ...] = (),
+    watched_models: dict[str, CheckpointModels] | None = None,
+    issues: dict[str, str] | None = None,
+) -> dict[str, dict]:
+    tasks = {task.id: task for task in project.plan.tasks}
+    model_tasks = model_evaluation_tasks(project, policy)
+    checkpoint_tasks = checkpoint_eval_tasks(project, policy)
+    runs = current_evaluation_runs(project, snapshot)
+    model_copies = model_copies | registered_serving_copies(artifacts)
     latest = {}
     for row in attempts:
         if row["kind"] not in {"test", "baseline", "checkpoint"}:
@@ -176,6 +305,64 @@ def completed_model_evaluations(
         config = row["config"]
         checkpoint = row["kind"] == "checkpoint"
         required = checkpoint_tasks if checkpoint else model_tasks
+        standalone = model_tasks - checkpoint_tasks.keys()
+        task = evaluation_task(project, model_tasks, row["node"])
+        if (
+            task is not None
+            and task.id in model_tasks
+            and task.id not in checkpoint_tasks
+        ):
+            run = runs.get(task.id)
+            attempt = run.plan_attempt or 1 if run else 1
+            if checkpoint:
+                # A standalone evaluation may have been submitted in checkpoint
+                # mode. Do not select among checkpoints, retries, or stage aliases.
+                receipt = row["receipt"]
+                if (
+                    task.id not in standalone
+                    or task.id != row["node"]
+                    or run is None
+                    or (attempt > 1 and config.get("training_run") != run.run_id)
+                    or run.state
+                    in {"cancel_requested", "cancelled", "rejected", "abandoned"}
+                    or config.get("node_id") != task.id
+                    or config.get("checkpoint") != row["checkpoint"]
+                    or not isinstance(row.get("step"), int)
+                    or config.get("step") != row.get("step")
+                    or config.get("training_run") != row.get("training_run")
+                    or receipt.get("task_status") != "Succeeded"
+                    or not receipt.get("task_id")
+                    or (
+                        run.platform_task_id
+                        and str(receipt["task_id"]) != run.platform_task_id
+                    )
+                    or not receipt.get("report_browser_validation")
+                    or receipt.get("expected_sample_ids_sha256")
+                    != receipt.get("verified_sample_ids_sha256")
+                    or any(
+                        other is not row and other["node"] in {task.id, task.stage_id}
+                        for other in attempts
+                    )
+                ):
+                    continue
+            try:
+                validate_native_evaluation_inputs(
+                    project,
+                    task,
+                    runs,
+                    config,
+                    row["checkpoint"],
+                    checkpoint_mode=checkpoint,
+                    selected_models=selected_models,
+                    model_copies=model_copies,
+                    artifacts=artifacts,
+                )
+            except ValueError as error:
+                if issues is not None:
+                    issues[task.id] = str(error)
+                continue
+            latest[task.id] = row
+            continue
         task = tasks.get(row["node"])
         if task is None or (checkpoint and task.id not in required):
             candidates = [
