@@ -764,6 +764,8 @@ async def test_training_callback_recovery_requires_owned_validated_graph(
     )
     expected = evidence in {"verified", "resolved_tracking"}
     assert restored is expected
+    if evidence in {"unvalidated", "wrong_route", "old_attempt", "foreign"}:
+        reader.assert_not_awaited()
     tasks = case.store.load_snapshot().external_tasks
     if expected:
         assert [(task.task_id, task.status) for task in tasks] == [("432", "pending")]
@@ -775,6 +777,103 @@ async def test_training_callback_recovery_requires_owned_validated_graph(
     else:
         assert not tasks
         query.assert_not_awaited()
+
+
+async def test_projection_reuses_owned_version_project(stopped_project, monkeypatch):
+    case = stopped_project
+    versions = Mock()
+    versions.project.return_value.id = "versions"
+    versions.store.list_versions.return_value = [
+        SimpleNamespace(
+            id="data",
+            project_id="versions",
+            producer_run_id="source",
+            created_at=1,
+            kind="dataset",
+            state="ready",
+        )
+    ]
+    versions.store.list_runs.return_value = []
+    monkeypatch.setattr(case.runtime, "versions", versions)
+
+    assert await case.runtime._capture_plan_progress(case.active, case.store)
+    versions.project.assert_called_once_with(
+        case.project.conversation_id, case.context, create=False
+    )
+    versions.store.list_runs.assert_called_once_with("versions")
+
+
+async def test_slow_projection_times_reconciliation_without_ledger(
+    stopped_project, monkeypatch, caplog
+):
+    case = stopped_project
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr("pyromind_runtime.ports.observability.monotonic", clock)
+    monkeypatch.setattr(
+        case.adapter, "read_workspace_text", AsyncMock(return_value=None)
+    )
+
+    def check_retries(*args):
+        clock.return_value = 1.5
+        return {}
+
+    monkeypatch.setattr(
+        "pyromind_runtime.application.conversation_runtime.verified_plan_retries",
+        check_retries,
+    )
+    with caplog.at_level("INFO", logger=ConversationRuntime.__module__):
+        assert (
+            await case.runtime._capture_plan_progress(case.active, case.store) is None
+        )
+    assert "outcome=no_ledger" in caplog.text
+    assert "'reconcile': 1500" in caplog.text
+
+
+@pytest.mark.parametrize("failure", [None, OSError("private details")])
+async def test_slow_projection_records_lock_time_on_early_exit(
+    stopped_project, monkeypatch, caplog, failure
+):
+    case = stopped_project
+    case.runtime.get_project.return_value = None
+    case.runtime.get_project.side_effect = failure
+    monkeypatch.setattr(
+        "pyromind_runtime.ports.observability.monotonic",
+        Mock(side_effect=[10.0, 10.25, 12.0]),
+    )
+    with caplog.at_level("INFO", logger=ConversationRuntime.__module__):
+        result = await case.runtime._capture_plan_progress(case.active, case.store)
+    assert result == ([] if failure is None else None)
+    assert not case.active.plan_projection_lock.locked()
+    outcome = "error" if failure else "no_project"
+    assert f"outcome={outcome} wait_ms=250 hold_ms=1750" in caplog.text
+    assert "private details" not in caplog.text
+
+
+@pytest.mark.parametrize("read_seconds", [0.1, 2.0])
+async def test_projection_timing_excludes_report_handoff(
+    stopped_project, monkeypatch, caplog, read_seconds
+):
+    case = stopped_project
+    clock = Mock(return_value=0.0)
+    monkeypatch.setattr("pyromind_runtime.ports.observability.monotonic", clock)
+
+    async def read_ledger(*args, **kwargs):
+        clock.return_value = read_seconds
+        return json.dumps({"tasks": [case.row]})
+
+    async def handoff(*args):
+        clock.return_value = 10.0
+
+    monkeypatch.setattr(case.adapter, "read_workspace_text", read_ledger)
+    monkeypatch.setattr(case.runtime, "_queue_report_handoffs", handoff)
+    with caplog.at_level("INFO", logger=ConversationRuntime.__module__):
+        await case.runtime._capture_plan_progress(case.active, case.store)
+    assert clock.return_value == 10.0
+    if read_seconds < 1:
+        assert "Slow plan projection" not in caplog.text
+    else:
+        assert "outcome=completed wait_ms=0 hold_ms=2000" in caplog.text
+        assert "'plan_read': 2000" in caplog.text
 
 
 async def test_immediate_user_turn_keeps_scope_and_stopped_step_can_continue(

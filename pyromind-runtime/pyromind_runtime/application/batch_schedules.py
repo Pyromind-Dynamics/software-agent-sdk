@@ -68,12 +68,7 @@ class BatchSchedules:
         with self.store.lease(project_id):
             state = self.get(project_id, owner_user_id)
             now = datetime.now(UTC)
-            if (
-                not force
-                and state.last_checked_at is not None
-                and (now - state.last_checked_at).total_seconds()
-                < state.config.poll_interval_seconds
-            ):
+            if not force and not state.is_due(now):
                 return state
             state = state.model_copy(
                 update={"last_checked_at": now, "last_error": None}

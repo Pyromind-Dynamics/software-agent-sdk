@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import Field, field_validator
 
-from pyromind_runtime.domain.base import ContractModel
+from pyromind_runtime.domain.base import ContractModel, as_utc
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
 
 
@@ -60,3 +60,9 @@ class BatchScheduleState(ContractModel):
     last_checked_at: datetime | None = None
     last_error: str | None = None
     receipts: tuple[BatchReceipt, ...] = ()
+
+    def is_due(self, now: datetime) -> bool:
+        if self.last_checked_at is None:
+            return True
+        elapsed = as_utc(now) - as_utc(self.last_checked_at)
+        return elapsed.total_seconds() >= self.config.poll_interval_seconds

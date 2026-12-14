@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import fcntl
+import logging
 import os
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
 from pyromind_runtime.domain.batch_schedule import BatchScheduleState
+
+
+logger = logging.getLogger(__name__)
 
 
 class FileBatchScheduleStore:
@@ -45,13 +50,22 @@ class FileBatchScheduleStore:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def list_projects(self) -> list[tuple[str, str]]:
+    def list_projects(self, *, due_at: datetime | None = None) -> list[tuple[str, str]]:
         projects: list[tuple[str, str]] = []
         for path in sorted(self.root.glob("*/batch_schedule.json")):
-            state = self.load(path.parent.name)
-            if state is not None and (
-                state.config.enabled
-                or any(item.status != "released" for item in state.receipts)
+            try:
+                state = self.load(path.parent.name)
+                if state is None or (due_at is not None and not state.is_due(due_at)):
+                    continue
+            except (OSError, ValueError, OverflowError) as exc:
+                logger.warning(
+                    "Skipping unreadable batch schedule: project=%s error=%s",
+                    path.parent.name,
+                    type(exc).__name__,
+                )
+                continue
+            if state.config.enabled or any(
+                item.status != "released" for item in state.receipts
             ):
                 projects.append((state.project_id, state.owner_user_id))
         return projects

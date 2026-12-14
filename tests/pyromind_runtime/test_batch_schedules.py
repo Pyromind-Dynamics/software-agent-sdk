@@ -1,4 +1,6 @@
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -8,6 +10,7 @@ from pyromind_runtime.domain.batch_schedule import (
     BatchReceipt,
     BatchRunState,
     BatchScheduleConfig,
+    BatchScheduleState,
     ReadyProjectBatch,
 )
 from pyromind_runtime.domain.content import JsonObject
@@ -100,6 +103,31 @@ def test_two_batches_continue_after_report_archive_and_survive_restart(batch_set
     assert restarted.tick(project, "owner", force=True).receipts[1].batch_id == "10"
     assert runtime.calls.count(("start", "2")) == 1
     assert runtime.calls.count(("start", "10")) == 1
+
+
+def test_background_scan_skips_early_polls_and_rechecks_under_lock(batch_setup):
+    project, service, runtime, config = batch_setup
+    service.configure(project, "owner", config)
+    store = service.store
+    assert isinstance(store, FileBatchScheduleStore)
+    state = service.tick(project, "owner", force=True)
+    checked = state.last_checked_at
+    assert checked is not None
+    due = checked + timedelta(seconds=config.poll_interval_seconds)
+    assert store.list_projects() == [(project, "owner")]
+    assert store.list_projects(due_at=checked) == []
+    assert store.list_projects(due_at=due) == [(project, "owner")]
+    store.save(
+        state.model_copy(update={"last_checked_at": checked.replace(tzinfo=None)})
+    )
+    assert store.list_projects(due_at=checked) == []
+    assert store.list_projects(due_at=due) == [(project, "owner")]
+    store.save(state)
+    with patch.object(runtime, "find_run", wraps=runtime.find_run) as find:
+        assert service.tick(project, "owner") == state
+    find.assert_not_called()
+    service.configure(project, "owner", config.model_copy(update={"enabled": False}))
+    assert store.list_projects(due_at=checked) == [(project, "owner")]
 
 
 def test_submission_receipt_recovers_without_duplicate_start(batch_setup):
@@ -198,3 +226,29 @@ def test_poll_interval_and_project_lease_prevent_overlapping_ticks(batch_setup):
         with pytest.raises(BlockingIOError):
             service.tick(project, "owner", force=True)
     assert runtime.calls.count(("start", "2")) == 1
+
+
+def test_bad_schedule_does_not_block_other_projects(batch_setup, tmp_path, caplog):
+    project, service, _, config = batch_setup
+    service.configure(project, "owner", config)
+    broken = tmp_path / "00000000-0000-0000-0000-000000000000"
+    broken.mkdir()
+    path = broken / "batch_schedule.json"
+    path.write_text("private malformed schedule")
+
+    with pytest.raises(ValueError):
+        service.store.load(broken.name)
+    assert service.store.list_projects() == [(project, "owner")]
+    assert broken.name in caplog.text
+    assert "private malformed schedule" not in caplog.text
+    assert path.read_text() == "private malformed schedule"
+
+    invalid = BatchScheduleState(
+        project_id=broken.name,
+        owner_user_id="owner",
+        config=config,
+        last_checked_at=datetime.fromisoformat("0001-01-01T00:00:00+08:00"),
+    )
+    service.store.save(invalid)
+    assert isinstance(service.store, FileBatchScheduleStore)
+    assert service.store.list_projects(due_at=datetime.now(UTC)) == [(project, "owner")]

@@ -22,6 +22,10 @@ from pyromind_agent_server.echomind_projects import (
 from pyromind_agent_server.project_flywheel import ProjectFlywheelServices
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.model_reports import ProjectModelReports
+from pyromind_runtime.domain.batch_schedule import (
+    BatchScheduleConfig,
+    BatchScheduleState,
+)
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_deployments import (
     DeploymentConflictError,
@@ -157,6 +161,27 @@ async def client(flywheel):
     ) as client:
         yield client
     await app.state.product_runtime.close()
+
+
+def test_poll_skips_project_load_and_lease_before_schedule_is_due(
+    flywheel, monkeypatch
+):
+    _, service, candidate, _, _ = flywheel
+    service.schedule_store.save(
+        BatchScheduleState(
+            project_id=candidate.project_id,
+            owner_user_id="42",
+            config=BatchScheduleConfig(enabled=True),
+            last_checked_at=datetime.now(UTC),
+        )
+    )
+    load = Mock(wraps=service.projects.load)
+    lease = Mock(wraps=service.schedule_store.lease)
+    monkeypatch.setattr(service.projects, "load", load)
+    monkeypatch.setattr(service.schedule_store, "lease", lease)
+    service.poll()
+    load.assert_not_called()
+    lease.assert_not_called()
 
 
 async def test_local_lists_require_owner_and_do_not_contact_platform(flywheel, client):

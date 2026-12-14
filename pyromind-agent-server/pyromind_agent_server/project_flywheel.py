@@ -629,7 +629,9 @@ class ProjectFlywheelServices:
                     project_id,
                     type(exc).__name__,
                 )
-        for project_id, owner in self.schedule_store.list_projects():
+        for project_id, owner in self.schedule_store.list_projects(
+            due_at=datetime.now(UTC)
+        ):
             try:
                 context = self._context(project_id, RequestContext(user_id=owner))
                 self._schedules(context).tick(project_id, owner)

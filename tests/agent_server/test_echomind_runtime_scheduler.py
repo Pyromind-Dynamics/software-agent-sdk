@@ -2,7 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from threading import Barrier
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
@@ -173,24 +173,47 @@ def test_train_runtime_waits_recovers_and_resumes_graph(tmp_path):
     assert train_stage.status == "waiting_external"
     assert [task.status for task in train_stage.task_runs] == ["submitted"]
 
-    running = scheduler.callback_by_provider_task(
-        provider_run_id="train-task-1",
-        status="Succeeded",
-    )
+    def notify():
+        return scheduler.callback_by_provider_task(
+            provider_run_id="train-task-1",
+            status="Succeeded",
+            conversation_id=project.project.conversation_id,
+            task_kind="echomind_train",
+        )
 
+    store = scheduler.graph_run_store
+    stage_store = scheduler.stage_run_store
+    with (
+        patch.object(store, "save", wraps=store.save) as save,
+        patch.object(
+            stage_store, "list_for_graph_run", wraps=stage_store.list_for_graph_run
+        ) as scans,
+    ):
+        running = notify()
+    assert scans.call_count <= 4
+    assert save.call_count == 1
     assert running is not None
     assert running.status == "waiting_external"
+    assert running.current_stage_ids == [train_stage.run_id]
     train_stage = _stage_for_node(scheduler, project, started.run_id, "train")
     assert [task.status for task in train_stage.task_runs] == ["running"]
     assert backend.submit_count == 1
 
-    completed = scheduler.callback_by_provider_task(
-        provider_run_id="train-task-1",
-        status="Succeeded",
-    )
+    completed = notify()
 
     assert completed is not None
     assert completed.status == "succeeded"
+    polls = backend.poll_count
+    with (
+        patch.object(store, "save", wraps=store.save) as save,
+        patch.object(store, "save_task_run", wraps=store.save_task_run) as save_task,
+        patch.object(stage_store, "save", wraps=stage_store.save) as save_stage,
+    ):
+        assert notify() == completed
+    save.assert_not_called()
+    save_task.assert_not_called()
+    save_stage.assert_not_called()
+    assert backend.poll_count == polls
     assert completed.outcome == "candidate_recorded"
     assert completed.promotion_result["decision"] == "awaiting_user_selection"
     assert backend.submit_count == 1
@@ -204,8 +227,9 @@ def test_train_runtime_waits_recovers_and_resumes_graph(tmp_path):
     assert [task.status for task in train_stage.task_runs] == ["succeeded"]
 
 
-def test_recovery_skips_corrupt_project_and_polls_next_run(
-    tmp_path, monkeypatch, caplog
+@pytest.mark.parametrize("failure", [ProductStoreCorruptionError, RuntimeError])
+def test_recovery_skips_failed_project_and_polls_next_run(
+    tmp_path, monkeypatch, caplog, failure
 ):
     projects_root = tmp_path / "projects"
     project, snapshot = _published_project(
@@ -233,7 +257,7 @@ def test_recovery_skips_corrupt_project_and_polls_next_run(
 
     def load(project_id, *, owner_user_id):
         if project_id == corrupt.name:
-            raise ProductStoreCorruptionError("product meta.json is invalid")
+            raise failure("private failure details")
         return load_project(project_id, owner_user_id=owner_user_id)
 
     monkeypatch.setattr(scheduler.project_store, "load", load)
@@ -241,7 +265,8 @@ def test_recovery_skips_corrupt_project_and_polls_next_run(
     assert recovered.run_id == started.run_id
     assert recovered.status == "waiting_external"
     assert backend.submit_count == 1
-    assert f"project={corrupt.name} error=ProductStoreCorruptionError" in caplog.text
+    assert f"project={corrupt.name} error={failure.__name__}" in caplog.text
+    assert "private failure details" not in caplog.text
 
 
 def test_debug_run_recovers_original_project_without_publishing(tmp_path):

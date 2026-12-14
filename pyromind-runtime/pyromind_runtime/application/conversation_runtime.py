@@ -490,6 +490,7 @@ _PREPARATION_INIT_INSTRUCTION = (
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
+_SLOW_PLAN_PROJECTION_SECONDS = 1
 _STUDIO_TASK_KINDS = frozenset(
     {
         "archive_extraction",
@@ -4274,7 +4275,7 @@ class ConversationRuntime:
             return False
         stages = {stage.id for stage in project.plan.stages if stage.kind == "train"}
         tasks = {task.id for task in project.plan.tasks if task.stage_id in stages}
-        graphs = validated_init_graphs(snapshot)
+        graphs = None
         known = {task.task_id for task in snapshot.external_tasks}
         restored = False
         for row in rows:
@@ -4304,6 +4305,10 @@ class ConversationRuntime:
                 )
             ):
                 continue
+            if graphs is None:
+                graphs = validated_init_graphs(snapshot)
+                if not graphs:
+                    return False
             try:
                 accepted = await self._accepted_workflow_reader(task_id, context)
                 workflow_id = accepted.get("id")
@@ -4407,6 +4412,7 @@ class ConversationRuntime:
         known = {task.task_id for task in snapshot.external_tasks}
         active = self._active.get(project.conversation_id)
         restored = False
+        graphs = None
         for row in candidates:
             task_id = str(row.get("platform_task_id") or "")
             plan_task_id = row.get("id")
@@ -4562,6 +4568,10 @@ class ConversationRuntime:
             }
             if not evidence:
                 continue
+            if graphs is None:
+                graphs = validated_init_graphs(snapshot)
+            if evidence.keys().isdisjoint(graphs):
+                continue
             try:
                 accepted = await reader(task_id, context)
                 workflow_id = accepted.get("id")
@@ -4574,7 +4584,7 @@ class ConversationRuntime:
                     )
                 ):
                     continue
-                validated = validated_init_graphs(snapshot).get(workflow_id)
+                validated = graphs.get(workflow_id)
                 recipe = (
                     matching_dataset_recipe(validated, accepted) if validated else None
                 )
@@ -4682,12 +4692,16 @@ class ConversationRuntime:
         if policy is None or policy.allowed_roles:
             return []
         scope = active.handle.session_id
+        lock_started = StageTimestamp.now()
+        lock_acquired = lock_released = None
+        recheck_steps = []
+        outcome = "error"
         try:
-            lock_started = StageTimestamp.now()
             async with active.plan_projection_lock:
                 lock_acquired = StageTimestamp.now()
                 project = await self.get_project(scope, active.context)
                 if project is None:
+                    outcome = "no_project"
                     return []
                 snapshot = self._sync_preparation_baseline_execution(
                     store, store.load_snapshot(), project
@@ -4699,7 +4713,6 @@ class ConversationRuntime:
                     self._record_execution(store, run)
                 if native_tests:
                     snapshot = store.load_snapshot()
-                recheck_steps = []
                 plan_read_started = StageTimestamp.now()
                 try:
                     text = await active.adapter.read_workspace_text(
@@ -4795,10 +4808,6 @@ class ConversationRuntime:
                     verified_retries=retries,
                     dataset_output_dirs=dataset_output_dirs,
                 )
-                if not text and not rows:
-                    if self.versions and self._observation_storage_factory:
-                        self._record_unrecoverable_delivery(store, snapshot, project)
-                    return None
                 artifact_index_started = StageTimestamp.now()
                 recheck_steps.append(
                     (
@@ -4807,9 +4816,26 @@ class ConversationRuntime:
                         artifact_index_started,
                     )
                 )
+                if not text and not rows:
+                    if self.versions and self._observation_storage_factory:
+                        self._record_unrecoverable_delivery(store, snapshot, project)
+                    outcome = "no_ledger"
+                    return None
                 artifacts = await asyncio.to_thread(
                     self._artifact_versions, scope, active.context
                 )
+                producers = {}
+                version_project_id = next(
+                    (item.project_id for item in artifacts if item.producer_run_id),
+                    None,
+                )
+                if self.versions and version_project_id is not None:
+                    producers = {
+                        item.id: item.source.task_id
+                        for item in await asyncio.to_thread(
+                            self.versions.store.list_runs, version_project_id
+                        )
+                    }
                 artifact_index_finished = StageTimestamp.now()
                 recheck_steps.append(
                     (
@@ -4845,18 +4871,6 @@ class ConversationRuntime:
                 external = {
                     task.task_id: task.status for task in snapshot.external_tasks
                 }
-                producers = {}
-                if self.versions and any(item.producer_run_id for item in artifacts):
-                    version_project = await asyncio.to_thread(
-                        self.versions.project, scope, active.context, create=False
-                    )
-                    if version_project:
-                        producers = {
-                            item.id: item.source.task_id
-                            for item in await asyncio.to_thread(
-                                self.versions.store.list_runs, version_project.id
-                            )
-                        }
                 required = model_evaluation_tasks(project, policy)
                 managed = (
                     checkpoint_eval_tasks(project, policy)
@@ -5338,16 +5352,29 @@ class ConversationRuntime:
                     lock_acquired=lock_acquired,
                     recheck_steps=tuple(recheck_steps),
                 )
+                outcome = "completed"
+            lock_released = StageTimestamp.now()
             await self._queue_report_handoffs(store, artifacts)
             # Restored tool receipts can register existing outputs only.
             return rows if text else []
         except Exception as exc:
+            lock_released = lock_released or StageTimestamp.now()
             logger.warning(
                 "Plan projection pending: conversation=%s error=%s",
                 scope,
                 type(exc).__name__,
             )
             return None
+        finally:
+            if lock_acquired is not None:
+                _log_slow_plan_projection(
+                    scope,
+                    outcome,
+                    lock_started,
+                    lock_acquired,
+                    lock_released or StageTimestamp.now(),
+                    recheck_steps,
+                )
 
     async def _capture_sdk_train_outputs(
         self,
@@ -14698,6 +14725,33 @@ class ConversationRuntime:
         elapsed_ms = (time.perf_counter() - started_at) * 1000
         suffix = " ".join(f"{key}={value}" for key, value in dimensions.items())
         logger.info("%s=%.3f %s", metric, elapsed_ms, suffix)
+
+
+def _log_slow_plan_projection(
+    scope: str,
+    outcome: str,
+    started: StageTimestamp,
+    acquired: StageTimestamp,
+    released: StageTimestamp,
+    steps: list[tuple[str, StageTimestamp, StageTimestamp]],
+) -> None:
+    elapsed = released.monotonic_seconds - started.monotonic_seconds
+    if elapsed < _SLOW_PLAN_PROJECTION_SECONDS:
+        return
+    steps_ms: dict[str, int] = {}
+    for name, start, end in steps:
+        key = name.removeprefix("analysis.recheck_")
+        duration = (end.monotonic_seconds - start.monotonic_seconds) * 1000
+        steps_ms[key] = steps_ms.get(key, 0) + round(duration)
+    logger.info(
+        "Slow plan projection: conversation=%s outcome=%s "
+        "wait_ms=%.0f hold_ms=%.0f steps_ms=%s",
+        scope,
+        outcome,
+        (acquired.monotonic_seconds - started.monotonic_seconds) * 1000,
+        (released.monotonic_seconds - acquired.monotonic_seconds) * 1000,
+        steps_ms,
+    )
 
 
 def _pollable_external_task(task: ExternalTaskState) -> bool:

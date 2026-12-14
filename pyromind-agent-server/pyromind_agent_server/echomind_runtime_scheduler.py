@@ -79,7 +79,6 @@ from pyromind_runtime.domain.storage_paths import (
     normalize_workspace_path,
 )
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
-from pyromind_runtime.infrastructure.file_product_store import ProductStoreError
 
 
 logger = logging.getLogger(__name__)
@@ -980,15 +979,14 @@ class RuntimeGraphScheduler:
                         run_id=run.run_id,
                     )
                 )
-            except ProductStoreError as exc:
+            except (OSError, ValueError, RuntimeSchedulerError):
+                continue
+            except Exception as exc:
                 logger.warning(
-                    "EchoMind Project recovery skipped unreadable data: "
-                    "project=%s error=%s",
+                    "EchoMind Project recovery failed: project=%s error=%s",
                     project_dir.name,
                     type(exc).__name__,
                 )
-            except (OSError, ValueError, FileNotFoundError, RuntimeSchedulerError):
-                continue
         return recovered
 
     def dispatch_ready_batches(
@@ -1200,7 +1198,13 @@ class RuntimeGraphScheduler:
 
             node = self._next_node(published=published, stages=stages)
             if node is None:
-                if active := self._active_stage_ids(run):
+                if active := self._active_stage_ids(run, stages=stages):
+                    if (
+                        run.status == "waiting_external"
+                        and run.current_stage_ids == active
+                        and polled_stages.issuperset(active)
+                    ):
+                        return run
                     return self._save_run(
                         run.model_copy(
                             update={
@@ -1666,12 +1670,16 @@ class RuntimeGraphScheduler:
             task_run=task,
         )
 
-    def _active_stage_ids(self, run: GraphRun) -> list[str]:
-        return [
-            stage.run_id
-            for stage in self.stage_run_store.list_for_graph_run(
+    def _active_stage_ids(
+        self, run: GraphRun, *, stages: list[StageRun] | None = None
+    ) -> list[str]:
+        if stages is None:
+            stages = self.stage_run_store.list_for_graph_run(
                 project_id=run.project_id, graph_run_id=run.run_id
             )
+        return [
+            stage.run_id
+            for stage in stages
             if stage.status in {"pending", "running", "waiting_external"}
         ]
 
@@ -1961,11 +1969,14 @@ class RuntimeGraphScheduler:
         run: GraphRun,
         stage: StageRun,
         inputs: dict[str, Any],
+        *,
+        stages: list[StageRun] | None = None,
     ) -> RuntimeStageContext:
         node = _published_node(published, stage.node_id)
-        stages = self.stage_run_store.list_for_graph_run(
-            project_id=run.project_id, graph_run_id=run.run_id
-        )
+        if stages is None:
+            stages = self.stage_run_store.list_for_graph_run(
+                project_id=run.project_id, graph_run_id=run.run_id
+            )
         upstream = {}
         if source := _checkpoint_training(published, node, stages):
             train, training, task = source
@@ -2005,7 +2016,7 @@ class RuntimeGraphScheduler:
             run_inputs=run.inputs,
             stages=stages,
         )
-        return self._stage_context(published, run, stage, inputs)
+        return self._stage_context(published, run, stage, inputs, stages=stages)
 
     def _validate_loaded_run(
         self,
