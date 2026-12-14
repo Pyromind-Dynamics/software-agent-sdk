@@ -215,7 +215,7 @@ def test_store_deduplicates_translations_from_same_source_event(
     first, _ = store.append(
         ProductEvent(
             event_id="streamed-completion",
-            source_event_id="openhands-message",
+            source_event_id="archived-message",
             conversation_id="conversation-1",
             type="message.completed",
             run_id="command-1",
@@ -228,12 +228,12 @@ def test_store_deduplicates_translations_from_same_source_event(
     )
     replayed, snapshot = store.append(
         ProductEvent(
-            event_id="openhands-message:completed",
-            source_event_id="openhands-message",
+            event_id="archived-message:completed",
+            source_event_id="archived-message",
             conversation_id="conversation-1",
             type="message.completed",
             payload={
-                "message_id": "openhands-message",
+                "message_id": "archived-message",
                 "role": "assistant",
                 "content": [{"type": "text", "text": "done"}],
             },
@@ -311,7 +311,7 @@ def test_store_repairs_legacy_duplicate_source_events(tmp_path: Path) -> None:
     original, snapshot = store.append(
         ProductEvent(
             event_id="streamed-completion",
-            source_event_id="openhands-message",
+            source_event_id="archived-message",
             conversation_id="conversation-1",
             type="message.completed",
             run_id="command-1",
@@ -325,10 +325,10 @@ def test_store_repairs_legacy_duplicate_source_events(tmp_path: Path) -> None:
     duplicate = original.model_copy(
         update={
             "seq": 2,
-            "event_id": "openhands-message:completed",
+            "event_id": "archived-message:completed",
             "run_id": None,
             "payload": {
-                "message_id": "openhands-message",
+                "message_id": "archived-message",
                 "role": "assistant",
                 "content": [{"type": "text", "text": "done"}],
             },
@@ -344,7 +344,7 @@ def test_store_repairs_legacy_duplicate_source_events(tmp_path: Path) -> None:
                 "timeline": (
                     *snapshot.timeline,
                     snapshot.timeline[0].model_copy(
-                        update={"item_id": "openhands-message", "run_id": None}
+                        update={"item_id": "archived-message", "run_id": None}
                     ),
                 ),
             }
@@ -450,7 +450,7 @@ def test_input_command_intent_survives_completion_and_reload(tmp_path: Path) -> 
     }
 
 
-def test_missing_harness_metadata_defaults_to_openhands(tmp_path: Path) -> None:
+def test_missing_harness_metadata_preserves_legacy_ownership(tmp_path: Path) -> None:
     store = _store(tmp_path)
     metadata = store.metadata_path.read_text()
     store.metadata_path.write_text(metadata.replace('"harness_id":"pi",', ""))

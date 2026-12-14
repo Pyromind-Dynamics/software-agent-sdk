@@ -1,34 +1,12 @@
----
-title: OpenHands Agent SDK Tests
-description: Test suite structure and execution strategy for the OpenHands Agent SDK. Includes unit tests, integration tests, and CI configuration.
----
+# Pyromind and EchoMind tests
 
-# OpenHands Agent SDK Tests
+Run the Python suites with `uv run pytest tests`. CI builds the Pi runner before
+running the Python suites and runs its TypeScript tests separately.
 
-This directory contains the test suite for the OpenHands Agent SDK.
+`tests/agent_server` and `tests/pyromind_server` cover HTTP, configuration, and
+server packaging. `tests/pyromind_runtime` covers product orchestration,
+persistence, and adapter boundaries. `tests/pyromind_common`, `tests/sdk`, and
+`tests/tools` cover shared contracts and business tools. `tests/skills` covers
+bundled skill behavior.
 
-## Test Structure
-
-```
-tests/
-├── cross/         # Cross-package tests
-├── integration/   # Integration tests
-├── sdk/           # SDK unit tests
-└── tools/         # Tools unit tests
-```
-
-## Test Categories
-
-### Integration Tests (`integration`)
-
-End-to-end tests that cover large parts of the code base and are generally slower than other tests.
-**CI Execution:** The CI runs those tests nightly. Code changes do not trigger those tests to run.
-
-### Unit Tests (`cross`, `sdk`, `tools`)
-
-Component-specific tests that prevent regressions in core functionality.
-
-**CI Execution:** The CI runs these tests intelligently based on code changes:
-- **SDK Tests** (`sdk/`): Run when changes are detected in `openhands-sdk/**` or `tests/sdk/**`
-- **Tools Tests** (`tools/`): Run when changes are detected in `openhands-tools/**` or `tests/tools/**`
-- **Cross Tests** (`cross/`): Run when changes are detected in any source code or test files
+Run the Pi runner tests with `npm test --prefix harness-adapter/pi-runtime`.

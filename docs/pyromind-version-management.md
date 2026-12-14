@@ -20,7 +20,7 @@
 
 ## 通过对话使用
 
-Pi 和 OpenHands 均提供 `product_versions` 工具，入口是 `ConversationRuntime.version_call`。
+Pi 提供 `product_versions` 工具，入口是 `ConversationRuntime.version_call`。
 
 保存示例：
 

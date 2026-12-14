@@ -1,4 +1,0 @@
-f8e04d1d 2026-12-02 Add task-aware training configuration guidance and clarify SDK contexts
-b8081d27 2026-12-02 Use workflow-declared model artifacts and streamline reward reviews
-66fbd593 2026-11-26 平台wandb
-99634670 2026-11-26 Integrate SDK execution, Actor sandboxes and the project flywheel

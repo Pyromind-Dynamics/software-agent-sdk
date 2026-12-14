@@ -72,6 +72,7 @@ async def test_legacy_snapshot_is_read_only_without_attach_or_recovery(
         assert snapshot.status == "closed"
         assert isinstance(snapshot.timeline[-1], TimelineNotice)
         assert snapshot.timeline[-1].code == "legacy_harness_retired"
+        assert "此会话已归档" in snapshot.timeline[-1].message
         assert not runtime._read_recoveries
         runtime._user_input.coordinate_recovery.assert_not_awaited()
         with pytest.raises(ProductRuntimeError, match="archived") as error:

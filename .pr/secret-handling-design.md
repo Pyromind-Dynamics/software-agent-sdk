@@ -1,7 +1,7 @@
 # 数据清洗任务的 LLM 网关密钥隔离：威胁模型与架构方案
 
 状态：设计评审稿（未实施）
-范围：`openhands-tools/openhands/tools/data_preparation/`（`df_run_pipeline` /
+范围：`pyromind-common/pyromind_common/tools/data_preparation/`（`df_run_pipeline` /
 `df_submit_pipeline`）+ Pyromind 平台节点 + 数据清洗执行链路
 
 ---
@@ -135,13 +135,15 @@ with open(os.environ["DF_OUTPUT"], "a") as f:
 
 ---
 
-## 4. 证据：当前实现把密钥放在了哪里
+## 4. 评审时的实现证据
+
+下表引用评审时的行号，模块路径使用现行包名。
 
 | # | 事实 | 位置 |
 |---|---|---|
-| E1 | 从会话 LLM 取出真密钥：`llm_api_key = llm.api_key.get_secret_value()` | `openhands-tools/openhands/tools/data_preparation/runner.py:355` |
+| E1 | 从会话 LLM 取出真密钥：`llm_api_key = llm.api_key.get_secret_value()` | `pyromind-common/pyromind_common/tools/data_preparation/runner.py:355` |
 | E2 | 密钥进入待注入 env 字典：`resolved[ENV_DF_API_KEY] = api_key`（回退链 `_nonempty_env(ENV_DF_API_KEY) or llm_api_key` 见 `:360`） | 同上 `:415` |
-| E3 | **密钥被拼进节点 command 字符串**：`env_parts` 逐项 `f"{key}={shlex.quote(value)}"` → `env_prefix = " ".join(env_parts)` → `pipeline_step = f"{env_prefix} {venv_python} ..."`。这个 command 就是提交给平台的节点定义 | `openhands-tools/openhands/tools/data_preparation/platform_submit.py:1028-1038`、`:1051`、`:1069-1072` |
+| E3 | **密钥被拼进节点 command 字符串**：`env_parts` 逐项 `f"{key}={shlex.quote(value)}"` → `env_prefix = " ".join(env_parts)` → `pipeline_step = f"{env_prefix} {venv_python} ..."`。这个 command 就是提交给平台的节点定义 | `pyromind-common/pyromind_common/tools/data_preparation/platform_submit.py:1028-1038`、`:1051`、`:1069-1072` |
 | E4 | 本地执行同样把密钥塞进子进程 env：`env.update(env_extra)` | `runner.py:522-526` |
 | E5 | **脱敏只作用于日志回显**：`_redact_subprocess_output` 把子进程输出里的 key 替换掉 —— 但子进程**本身**依然持有明文 env | `runner.py:486-488`、`:547-559` |
 | E6 | EDP 链路同构问题：`--set KEY=VALUE` 强制明文传值，值进 argv 与沙箱 env | `scripts/edp/sandbox_runner.py:1090-1096` |

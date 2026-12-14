@@ -28,7 +28,7 @@ Agent 按阶段调用现有 Skill 和 Tool
 前端把同一阶段的多个工具事件合并成一张进度卡
 ```
 
-这不是替换 OpenHands Harness，而是在现有 Harness 上补一层 Pyromind 业务控制和展示能力。
+原方案聚焦 Pyromind 业务控制和展示能力。
 
 三个改造的优先级建议是：
 
@@ -175,7 +175,7 @@ grant 由后端生成、消费一次后失效，模型只能看见，不能伪�
 
 #### 第四层：执行前检查确定性规则
 
-当前 OpenHands SDK 已经有 PreToolUse Hook，并且能够在工具执行前读取 `tool_name` 和参数、阻止 Action。应优先复用这个拦截点，而不是另建一套平行 Tool Guard 框架。
+此处的设计要求是复用工具执行前的拦截点，通过 `tool_name` 和参数判断是否允许执行。
 
 建议检查：
 

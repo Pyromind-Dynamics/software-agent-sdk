@@ -1,2 +1,0 @@
-c218c8fd 2026-12-02 Create project identities early and freeze unified case reviews
-f8e04d1d 2026-12-02 Add task-aware training configuration guidance and clarify SDK contexts

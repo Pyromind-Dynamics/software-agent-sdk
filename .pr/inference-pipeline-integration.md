@@ -31,14 +31,14 @@ df_submit_pipeline 固定生成 VLLMInference.endpoint → CustomCommandCPUNode.
 
 - Product Runtime domain 定义 PipelineRun；application/PipelineRuns 管理冻结配置、
   版本竞争、活跃任务限制、跨会话隔离及同配置恢复。它只访问 ProductStore 和
-  ExternalTaskRegistry 端口，不导入 Harness、FastAPI 或 OpenHands。
+  ExternalTaskRegistry 端口，不导入 具体 Harness 或 FastAPI。
 - FileProductStore 增加版本化 pipeline-runs.json，保存在本会话 product 目录；
   配置含模型引用、rubric、字段映射、生成参数、资源和脚本 SHA256，不保存请求凭据。
 - 平台工具实现配置验证、白名单、固定 DSL 构建、上传、校验及提交。工具通过结构化
   Protocol 接受运行服务，不依赖产品 Server。
 - Pi Adapter 注入运行服务和请求上下文，将任务转换为已有 data_preparation 事件。
   Server 仅装配依赖；回调沿用已有 Product Runtime 路径。
-- 未改 OpenHands 专属路由、Adapter、SDK 或 run_workflow。唯一打包修改是将新增
+- 打包修改将新增
   Pi Skill 资源加入共享二进制清单。
 
 ## 协议与恢复

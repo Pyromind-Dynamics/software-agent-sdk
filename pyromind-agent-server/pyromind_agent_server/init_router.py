@@ -6,8 +6,6 @@ the conversation, event, and bash routers return 503 until ``POST /api/init``
 delivers the runtime configuration. This is intended for warm-pool
 deployments where pods are pre-warmed before a user is matched and the
 per-user workspace + credentials are attached later.
-
-See: https://github.com/OpenHands/software-agent-sdk/issues/2523
 """
 
 from __future__ import annotations
@@ -20,10 +18,10 @@ from typing import Any, ClassVar, Literal
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
 from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
-from pyromind_common.sdk.logger import get_logger
 
 from pyromind_agent_server.config import Config, WebhookSpec
 from pyromind_agent_server.server_details_router import mark_initialization_complete
+from pyromind_common.sdk.logger import get_logger
 
 
 logger = get_logger(__name__)

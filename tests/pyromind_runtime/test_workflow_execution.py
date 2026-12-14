@@ -246,7 +246,7 @@ async def test_native_submission_keeps_changed_files_and_non_child_requests_sepa
 
 
 @pytest.mark.parametrize("training", [True, False])
-@pytest.mark.parametrize("harness_id", ["pi", "openhands"])
+@pytest.mark.parametrize("harness_id", ["pi", "other-harness"])
 async def test_workflow_submits_directly_once_and_resumes_followup(
     tmp_path, training, harness_id
 ):

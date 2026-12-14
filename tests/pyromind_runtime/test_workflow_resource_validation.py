@@ -197,7 +197,7 @@ def test_resource_endpoint_can_be_explicitly_configured(monkeypatch):
     ]
 
 
-def test_legacy_openhands_validator_remains_structure_only(monkeypatch):
+def test_base_workflow_validator_checks_structure_only(monkeypatch):
     from pyromind_common.tools.workflow.validate_workflow_dsl import (
         ValidateWorkflowDslExecutor,
         ValidateWorkflowDslObservation,

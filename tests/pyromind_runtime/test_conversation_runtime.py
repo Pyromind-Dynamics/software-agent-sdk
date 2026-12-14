@@ -506,7 +506,7 @@ async def test_runtime_routes_existing_session_by_persisted_harness(tmp_path) ->
     creator = FakeAdapter("pi")
     runtime = ConversationRuntime(
         conversations,
-        {"openhands": FakeAdapter(), "pi": creator},
+        {"other-harness": FakeAdapter(), "pi": creator},
         default_harness_id="pi",
     )
     await runtime.create_conversation(
@@ -519,18 +519,18 @@ async def test_runtime_routes_existing_session_by_persisted_harness(tmp_path) ->
     )
     await runtime.close()
 
-    openhands = FakeAdapter("openhands")
+    other_adapter = FakeAdapter("other-harness")
     pi = FakeAdapter("pi")
     restarted = ConversationRuntime(
         conversations,
-        {"openhands": openhands, "pi": pi},
-        default_harness_id="openhands",
+        {"other-harness": other_adapter, "pi": pi},
+        default_harness_id="other-harness",
     )
     snapshot = await restarted.get_snapshot(
         "pi-conversation", RequestContext(user_id="42")
     )
     assert snapshot.conversation_id == "pi-conversation"
-    assert pi.queues == {} and openhands.queues == {}
+    assert pi.queues == {} and other_adapter.queues == {}
 
     await restarted.submit_command(
         "pi-conversation",
@@ -541,7 +541,7 @@ async def test_runtime_routes_existing_session_by_persisted_harness(tmp_path) ->
         RequestContext(user_id="42"),
     )
     assert "pi-conversation" in pi.queues
-    assert "pi-conversation" not in openhands.queues
+    assert "pi-conversation" not in other_adapter.queues
     await restarted.close()
 
 
@@ -556,7 +556,7 @@ async def test_runtime_resumes_callback_through_owning_adapter(tmp_path) -> None
             capabilities=HarnessCapabilities(cancel=True),
         ),
         user_id="42",
-        harness_id="openhands",
+        harness_id="other-harness",
     )
     store.append(
         ProductEvent(
@@ -574,9 +574,9 @@ async def test_runtime_resumes_callback_through_owning_adapter(tmp_path) -> None
             },
         )
     )
-    adapter = FakeAdapter("openhands")
+    adapter = FakeAdapter("other-harness")
     runtime = ConversationRuntime(
-        conversations, {"openhands": adapter}, default_harness_id="openhands"
+        conversations, {"other-harness": adapter}, default_harness_id="other-harness"
     )
 
     await runtime.deliver_external_task_status(
@@ -1847,7 +1847,7 @@ async def test_history_result_recovers_once_without_reexecuting(
     await runtime.close()
 
 
-@pytest.mark.parametrize("harness", ["pi", "openhands"])
+@pytest.mark.parametrize("harness", ["pi", "other-harness"])
 async def test_runtime_preserves_profile_supplied_instructions(tmp_path, harness):
     adapter = FakeAdapter(harness)
     runtime = ConversationRuntime(tmp_path, adapter, default_harness_id=harness)

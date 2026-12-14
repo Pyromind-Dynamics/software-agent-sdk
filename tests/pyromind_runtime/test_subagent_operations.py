@@ -12,7 +12,7 @@ from pyromind_runtime.ports.harness import SessionSpec
 from .fake_adapter import FakeAdapter
 
 
-@pytest.mark.parametrize("label", ["pi", "openhands", "future-harness"])
+@pytest.mark.parametrize("label", ["pi", "other-harness", "future-harness"])
 async def test_generic_subagent_operation_holds_session_and_checkpoint(tmp_path, label):
     runtime = ConversationRuntime(tmp_path, FakeAdapter(), idle_eviction_seconds=3600)
     context = RequestContext(user_id="42")

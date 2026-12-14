@@ -58,6 +58,9 @@ class CommandConflictError(ProductStoreError):
     pass
 
 
+LEGACY_HARNESS_ID = "openhands"
+
+
 class _Metadata(ContractModel):
     preparation_policy: PreparationPolicy | None = None
     delegated_roles: tuple[str, ...] | None = None
@@ -65,7 +68,7 @@ class _Metadata(ContractModel):
     conversation_id: str
     user_id: str
     x_cluster: str | None = None
-    harness_id: str = Field(default="openhands", min_length=1)
+    harness_id: str = Field(default=LEGACY_HARNESS_ID, min_length=1)
     profile_id: str | None = None
     tool_allowlist: tuple[str, ...] | None = None
     skill_allowlist: tuple[str, ...] | None = None
@@ -623,9 +626,9 @@ class FileProductStore:
         )
 
     def harness_id(self) -> str:
-        """Return persisted ownership; pre-version-two records are OpenHands."""
+        """Return the original harness ID of the persisted conversation."""
         if not self.metadata_path.is_file():
-            return "openhands"
+            return LEGACY_HARNESS_ID
         return self._load_metadata().harness_id
 
     def harness_capabilities(self) -> HarnessCapabilities:

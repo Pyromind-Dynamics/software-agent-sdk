@@ -34,8 +34,6 @@ NO_CHANGE_TIMEOUT_SECONDS: Final[int] = 30
 POLL_INTERVAL: Final[float] = 0.5
 HISTORY_LIMIT: Final[int] = 10_000
 
-TMUX_SOCKET_NAME: Final[str] = "openhands"
-
 # Tmux session dimensions (columns x rows). Keep the viewport wide enough for
 # common command output while leaving scrollback retention to HISTORY_LIMIT.
 # Output wider than TMUX_SESSION_WIDTH columns will wrap; this is an accepted

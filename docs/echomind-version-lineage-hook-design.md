@@ -123,7 +123,7 @@ uv run pyromind-lineage CONVERSATION_ID \
 | DSL 通过 SDK 转为 nodes/edges；实际字段包括 `train_data_path`、`val_data_path`、`output_path` | `harness_adapter/workflow_submission.py`、`.agents/skills/generate-workflow-dsl/references/workflow-contracts.md` | 不能直接套 `train.params.dataset_path/output_dir` |
 | `training_analysis(operation="artifacts")` 已解析执行图、节点输出并检查 checkpoint | `.agents/skills/training-analysis/scripts/training_artifacts.py` | 复用真实产物发现，不按命名猜路径 |
 | Runtime 的现有轮询查询任务状态，没有现成 checkpoint 目录轮询器 | `application/conversation_runtime.py:402`、`harness_adapter/workflow_submission.py:56` | H4 不是简单挂载现成轮询；P0 先在训练终态发现 |
-| 新评测统一使用 `df_submit_evaluation`，支持 inference、score 等操作 | `.agents/skills/inference-evaluation/SKILL.md`、`openhands-tools/.../evaluation_submit.py` | 不新建一套 Eval DSL 拦截链 |
+| 新评测统一使用 `df_submit_evaluation`，支持 inference、score 等操作 | `.agents/skills/inference-evaluation/SKILL.md`、`pyromind-common/pyromind_common/tools/data_preparation/evaluation_submit.py` | 不新建一套 Eval DSL 拦截链 |
 | 已有完整 checkpoint、同 step、可比组、validation-only 选模与独立 test 校验 | `application/checkpoint_selection.py`、`application/test_evaluation.py` | 不按 pass_rate 自行再选一次 best |
 | 训练评分已有 `batch_result.json`、`checkpoint_selection.json`、`iteration_context.json` | `application/training_evaluations.py:42` | 实验归档引用现有结果，不重新生产评测报告 |
 | 实验数据库配置支持 SQLite 或 MariaDB，已有迁移链 | `pyromind-agent-server/.../plan_database.py`、`plan_migrations/` | 趋势索引接现有数据库配置，不另设连接体系 |

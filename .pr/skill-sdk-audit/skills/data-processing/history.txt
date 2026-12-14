@@ -1,6 +1,0 @@
-e01190d3 2026-12-02 Stabilize Dataset consolidation and runtime task delivery
-7e81760c 2026-12-01 Fix EchoMind execution and preserve replayable Langfuse inputs
-dc68d418 2026-12-01 Recover EchoMind execution state and verify training inputs
-439bb8e0 2026-11-27 Verify frozen SFT inputs and deliver executable debug repairs
-83c8820c 2026-11-26 Consolidate signed Dataset, vision training and evaluation workflows for replay
-99634670 2026-11-26 Integrate SDK execution, Actor sandboxes and the project flywheel

@@ -92,7 +92,6 @@
 - 确认后原子激活开发 allowlist；
 - Pi Adapter 持久化 `session.json`，下一次 prompt 前重启 runner；
 - 恢复会话后策略保持；
-- OpenHands Adapter 明确不支持 runtime policy change，避免通用层分支。
 
 验证：
 

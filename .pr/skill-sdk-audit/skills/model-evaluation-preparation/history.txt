@@ -1,8 +1,0 @@
-c218c8fd 2026-12-02 Create project identities early and freeze unified case reviews
-f8e04d1d 2026-12-02 Add task-aware training configuration guidance and clarify SDK contexts
-b8081d27 2026-12-02 Use workflow-declared model artifacts and streamline reward reviews
-203eaada 2026-12-01 Fix EchoMind task and stage status reporting
-832fb6c8 2026-11-30 Add preparation baselines and case review workflows
-df36f71c 2026-11-27 fix: isolate EchoMind task waits and validate report delivery
-3ad709bc 2026-11-26 Update EchoMind project context and runtime preparation
-b3cbac34 2026-11-26 Document the approved plan and evaluation receipt used for delivery

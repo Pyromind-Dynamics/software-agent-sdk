@@ -1,4 +1,0 @@
-c218c8fd 2026-12-02 Create project identities early and freeze unified case reviews
-b8081d27 2026-12-02 Use workflow-declared model artifacts and streamline reward reviews
-18e75b20 2026-12-01 Verify frozen reward rescoring during preparation
-832fb6c8 2026-11-30 Add preparation baselines and case review workflows

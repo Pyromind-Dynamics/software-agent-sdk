@@ -2,7 +2,7 @@
 
 确实存在过度展开。最突出的问题是：原子操作重复实现 SDK 已有能力；原 Tool 内部的准备和状态管理被拆成模型必须手动执行的步骤；通用 SDK 参考混入了 Project、SFT 和具体场景流程。精简应保持原业务语义，用短 SDK 调用替换入口，把确定性细节留在已有 helper 或 Runtime。
 
-本次只生成审查材料，没有恢复或改写 skill，也没有回退代码。当前工作区原有的 `wandb-training-analysis/scripts/wandb_helpers.py` 删除保持原样。
+这份审查生成于 2026 年 12 月 2 日，保留当时的结论和提交基线。
 
 ## 提交基线
 
@@ -18,17 +18,7 @@
 
 `99634670` 还改动大量 Runtime、Adapter、Project 与服务端代码，不能为了恢复 skill 用法直接 revert 整个提交。只恢复旧 skill 同样不构成可运行回退，因为当前 SDK 模式会移除对应 Tool；真正切回还涉及部署开关和工具注入，需另行实施。
 
-## 审查材料
-
-- [19 个 skill 逐项清单](skill-inventory.md)：各 skill 的旧版、迁移版、HEAD、独立 patch、行数与判断。
-- [42 个迁移文件逐项清单](file-diffs.md)：每个文件的增删行、修改性质及处理建议。
-- [主要迁移完整 diff](migration.patch)：只含 `2cc27b62 → 99634670` 的 .agents/skills 改动。
-- [后续完整 diff](later.patch)：只含 `99634670 → HEAD` 的 .agents/skills 改动。
-- [旧版到 HEAD 完整 diff](baseline-to-head.patch)：便于总览，不用于把所有改动归因于迁移。
-- [Tool 版本完整 skill 归档](tool-baseline-skills.tar.gz)：直接由 git archive 导出，包含当时整个 .agents/skills。
-- [提交历史](history.txt) 与 [机器可读清单](inventory.json)。
-
-每个 `skills/<name>/` 下都有 `tool-version.md`、`sdk-version.md`、`head-version.md` 和三份 patch；基线尚不存在的 training-resource-config 没有前两个版本。`snapshots/` 保存 42 个迁移文件在三个版本中的原始内容；新增文件没有 Tool 基线快照。
+Git 历史保留原始材料。可按上述提交范围复核对应的 `.agents/skills` 差异。
 
 ## 明确可以收敛的内容
 
@@ -150,7 +140,7 @@ stage_evaluation → validate_workflow_dsl → 读取 validated_workflow_path �
 | e01190d3，12 月 2 日 | Dataset 研发统一图、本地回放、归档和提交后结束纪律 | 业务编排进一步扩展 |
 | c218c8fd，12 月 2 日 | Project 标识及 rubric 复核和冻结规则 | 业务更新，应与 SDK 精简分开 |
 
-完整后续差异是 31 个文件、增加 1256 行、删除 266 行，单独保存在 later.patch。不能把它们和主要迁移相加后都叫作 SDK 调用增长。
+完整后续差异是 31 个文件、增加 1256 行、删除 266 行。不能把它们和主要迁移相加后都叫作 SDK 调用增长。
 
 ## 收敛顺序
 

@@ -119,12 +119,7 @@ def test_pyromind_instructions_enforce_workflow_skill_reference_order() -> None:
 
 
 def test_pyromind_kb_instructions_keep_the_documented_knowledge_paths() -> None:
-    """The KB instructions must keep pointing at the documented knowledge paths.
-
-    Carried over from the stale duplicate that sat inside the source package
-    (openhands-agent-server/tests/agent_server/test_pyromind_router.py), which
-    no CI job ever ran. Its other content assertions had already rotted.
-    """
+    """The KB instructions must keep pointing at the documented knowledge paths."""
     rendered = PYROMIND_KB_INSTRUCTIONS.format(
         knowledge_alias="knowledge",
         skills_alias=".agents/skills",

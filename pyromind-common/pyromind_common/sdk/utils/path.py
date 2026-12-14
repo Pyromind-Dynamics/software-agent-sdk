@@ -73,7 +73,7 @@ def is_local_path_source(source: str) -> bool:
 
     This accepts explicit local path syntax such as ``file://`` URLs,
     home-relative paths, any dot-prefixed relative path (``.``, ``..``,
-    ``.openhands``), host-native absolute paths, Windows absolute paths, and
+    ``.config``), host-native absolute paths, Windows absolute paths, and
     backslash-separated paths when they are not URL-like.
     """
 

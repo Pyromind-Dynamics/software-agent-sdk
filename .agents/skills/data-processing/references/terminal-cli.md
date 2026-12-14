@@ -40,8 +40,7 @@ OS 沙箱下技能资源可能位于工作区外，使用已知的技能绝对�
 ## 运行环境
 
 Pipeline 用的解释器由脚本自己解析，顺序为：`PYROMIND_SANDBOX_DATAFLOW_PYTHON` 指定的
-解释器（在本沙箱内存在且版本匹配时）→ 镜像内置解释器（`/opt/pyromind/dataflow-venv/bin/python`、
-`/home/openhands/dataflow-venv/bin/python`、`~/dataflow-venv/bin/python`）→ 沙箱自带
+解释器（在本沙箱内存在且版本匹配时）→ 脚本预置的镜像解释器（包括 `/opt/pyromind/dataflow-venv/bin/python`）→ 沙箱自带
 `python3`（版本匹配时）→ `/tmp/pyromind-dataflow-venv-1.0.13-cpu` 缓存 venv，缺失时按 pin 安装。
 首次安装会从沙箱内选择支持 CPU 依赖的 Python。上海沙箱默认使用阿里云 PyPI 镜像，
 同一沙箱内后续运行直接复用，沙箱重建后重新准备。

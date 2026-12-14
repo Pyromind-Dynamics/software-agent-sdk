@@ -801,7 +801,7 @@ class SnapshotProjector:
 
     @staticmethod
     def _normalize_plan_steps(value: JsonValue) -> JsonValue:
-        """Read plan steps written by the initial OpenHands adapter release."""
+        """Read plan steps written by archived sessions."""
         if not isinstance(value, list):
             return value
         normalized: list[JsonValue] = []

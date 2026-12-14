@@ -2,8 +2,7 @@
 
 Mirrors ``pyromind_common.tools.sandbox.create_sandbox_api_client`` using only
 pyromind-sdk + httpx, so the frozen ``sandbox_runner.py`` can run inside the
-pod's Python 3.10 without the openhands distributions (they require Python
->= 3.12). Keep behaviour identical: auth_token -> access key -> client.
+pod's Python 3.10. Authentication follows auth_token -> access key -> client.
 """
 
 from __future__ import annotations

@@ -1356,7 +1356,7 @@ async def test_purge_deletes_the_paused_sandbox_and_clears_the_record(
     assert files.load_sandbox() is None
 
 
-def test_business_tool_specs_are_generated_from_openhands_definitions() -> None:
+def test_business_tool_specs_are_generated_from_registered_tools() -> None:
     repository = Path(pi_adapter_module.__file__).parents[3]
     roots = [
         repository / ".agents" / "skills" / "data-processing",

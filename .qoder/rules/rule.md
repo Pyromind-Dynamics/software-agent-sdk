@@ -12,13 +12,13 @@ trigger: always_on
                     |
               HarnessAdapter
                /           \
-      OpenHands Adapter    其他 Adapter
+      Harness A Adapter    其他 Adapter
 ```
 
 ## 强制约束
 
 - Harness 差异只能存在于 `harness-adapter` 及其下层实现。
-- Adapter 上层不得出现 OpenHands、Pi 等 Harness 专属类型、事件、接口或条件分支。
+- Adapter 上层不得出现 Harness 专属类型、事件、接口或条件分支。
 - 新增 Harness 只能实现统一的 `HarnessAdapter`，不得复制或另建 Runtime、Server、API 和前端流程。
 - 产品命令、事件、快照、状态恢复和业务编排必须使用统一模型；原生 Harness 事件由 Adapter 转换后才能向上传递。
 - Adapter 上层需要新能力时，应扩展通用协议或 capabilities；不得为单个 Harness 打补丁。
@@ -33,9 +33,9 @@ pyromind-agent-server -> harness-adapter -> pyromind-runtime
 ```
 
 - 依赖只能沿箭头方向，下层不得反向依赖上层。
-- `pyromind-runtime` 不得导入 FastAPI、`harness-adapter`、OpenHands、Pi 或服务端代码。
+- `pyromind-runtime` 不得导入 FastAPI、`harness-adapter`、具体 Harness 或服务端代码。
 - `harness-adapter` 不得依赖 `pyromind-agent-server`。
-- `openhands-sdk` 保持平台无关，不得加入 Pyromind 产品语义或依赖产品层。
+- `pyromind_common.sdk` 保持平台无关，不得加入 Pyromind 产品语义或依赖产品层。
 
 ## 职责归属
 
@@ -44,7 +44,7 @@ pyromind-agent-server -> harness-adapter -> pyromind-runtime
 - `pyromind-agent-server` 只负责 HTTP、鉴权、配置和依赖装配；路由必须调用 `ConversationRuntime`，不得直接操作 Harness 会话。
 - Harness 原生事件必须由 Adapter 转换为统一事件，禁止直接暴露给 API 或前端。
 - 持久化必须通过 Product Store / External Task Registry 端口；Cookie、Token、Authorization 等请求凭据不得落盘。
-- 平台工具可放在 `openhands-tools`，但业务流程、任务状态和恢复策略必须留在 Product Runtime。
+- 平台工具可放在 `pyromind_common.tools`，但业务流程、任务状态和恢复策略必须留在 Product Runtime。
 - 旧实现兼容代码必须封装在 Adapter 或独立兼容模块中，不得污染统一协议。
 
 ## 稳定边界

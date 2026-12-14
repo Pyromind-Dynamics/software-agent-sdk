@@ -18,7 +18,6 @@ def _python(script: str) -> None:
     subprocess.run(
         [sys.executable, "-c", script],
         cwd=ROOT,
-        env={**os.environ, "OPENHANDS_SUPPRESS_BANNER": "1"},
         check=True,
         capture_output=True,
         text=True,

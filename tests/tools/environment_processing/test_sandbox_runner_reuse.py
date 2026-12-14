@@ -1,8 +1,7 @@
 """Sandbox reuse policy tests for the frozen EDP runner.
 
-The runner executes on platform nodes against the pod_runtime shim (the real
-openhands distributions need Python >= 3.12, nodes run 3.10). Register the
-shim modules under their dotted names, then load the frozen runner by path.
+The runner executes on platform nodes against the Python 3.10 pod runtime shim. Register
+the shim modules before loading the frozen runner by path.
 """
 
 from __future__ import annotations

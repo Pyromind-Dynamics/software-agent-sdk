@@ -11,11 +11,7 @@ _RISK_ORDER = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
 
 
 class SecurityRisk(str, Enum):  # noqa: UP042 - preserve Enum string formatting
-    """Security risk levels for actions.
-
-    Based on OpenHands security risk levels but adapted for agent-sdk.
-    Integer values allow for easy comparison and ordering.
-    """
+    """Security risk levels for actions."""
 
     UNKNOWN = "UNKNOWN"
     LOW = "LOW"

@@ -15,7 +15,7 @@
 ## 强制约束
 
 - Harness 差异只能存在于 `harness-adapter` 及其下层实现。
-- Adapter 上层不得出现 OpenHands、Pi 等 Harness 专属类型、事件、接口或条件分支。
+- Adapter 上层不得出现 Harness 专属类型、事件、接口或条件分支。
 - 新增 Harness 只能实现统一的 `HarnessAdapter`，不得复制或另建 Runtime、Server、API 和前端流程。
 - 产品命令、事件、快照、状态恢复和业务编排必须使用统一模型；原生 Harness 事件由 Adapter 转换后才能向上传递。
 - Adapter 上层需要新能力时，应扩展通用协议或 capabilities；不得为单个 Harness 打补丁。
@@ -30,7 +30,7 @@ pyromind-agent-server -> harness-adapter -> pyromind-runtime
 ```
 
 - 依赖只能沿箭头方向，下层不得反向依赖上层。
-- `pyromind-runtime` 不得导入 FastAPI、`harness-adapter`、OpenHands、Pi 或服务端代码。
+- `pyromind-runtime` 不得导入 FastAPI、`harness-adapter`、具体 Harness 或服务端代码。
 - `harness-adapter` 不得依赖 `pyromind-agent-server`。
 - `pyromind_common.sdk` 保持平台无关，不得加入 Pyromind 产品语义或依赖产品层。
 

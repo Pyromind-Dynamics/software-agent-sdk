@@ -64,8 +64,8 @@
 证据（代码考古）：
 
 ```
-git log -S'_region_results' -- openhands-tools/openhands/tools/label_studio/converter.py
-git log -S'finding.get("category")' -- openhands-tools/openhands/tools/label_studio/converter.py
+git log --follow -S'_region_results' -- pyromind-common/pyromind_common/tools/label_studio/converter.py
+git log --follow -S'finding.get("category")' -- pyromind-common/pyromind_common/tools/label_studio/converter.py
 → 两处都只命中 c2576200（09-17 20:01「打标问题优化」）
 ```
 

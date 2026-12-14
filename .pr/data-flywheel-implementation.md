@@ -12,7 +12,7 @@
 - `domain/review.py` 与 `application/review_tasks.py`：独立数据分布和复核任务模型、来源校验、人工反馈上下文更新；不执行评分脚本、不触发推理或重新渲染报告。
 - `application/test_evaluation.py`：验证独立 test 来源和验证集选模结果，冻结相同业务评分脚本，强制使用准确的所选权重与基模。
 - `ConversationRuntime`：完成回调、会话恢复、报告读取和人工反馈写入后的协调；版本系统登记所选模型和合并模型父来源。
-- `openhands-tools`：训练产物访问与 CPU 工作流打包。评分代码只在 CPU worker 子进程/平台容器运行，不由 HTTP 或 Product Runtime 加载执行。
+- `pyromind_common.tools`：训练产物访问与 CPU 工作流打包。评分代码只在 CPU worker 子进程/平台容器运行，不由 HTTP 或 Product Runtime 加载执行。
 - 两个 Adapter 消费同一可选 `SessionSpec.product_instructions`，沿用统一工具和模型。前端继续使用现有报告/标注 API。
 
 依赖方向不变。External Task Registry 只登记真实批次任务；各 step 是批次的 PipelineRun 子记录，不伪造平台任务。

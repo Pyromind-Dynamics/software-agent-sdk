@@ -58,7 +58,7 @@ export type PiTerminalBackend = "os-sandbox" | "sandbox";
 /**
  * Per-command address-space cap in KiB (RLIMIT_AS for `ulimit -v`).
  *
- * Mirrors the OpenHands backend: RLIMIT_AS is a process-level soft limit
+ * RLIMIT_AS is a process-level soft limit
  * inherited by every forked command, so one runaway sandbox command cannot
  * exhaust the shared pod. Linux only — on macOS the shell address space is
  * huge by design and `ulimit -v` kills bash outright.

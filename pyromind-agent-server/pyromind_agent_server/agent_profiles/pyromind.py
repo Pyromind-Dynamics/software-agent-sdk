@@ -162,13 +162,11 @@ PYROMIND_PROFILE = AgentProfileSpec(
     skill_allowlist=(
         "cross-repo-testing",
         "data-processing",
-        "debug-test-examples-workflow",
         "debug-workflow",
         "feature-release-rollout",
         "generate-workflow-dsl",
         "inference-evaluation",
         "label-studio",
-        "manage-evals",
         "sandbox",
         "sdk-release",
         "training-analysis",

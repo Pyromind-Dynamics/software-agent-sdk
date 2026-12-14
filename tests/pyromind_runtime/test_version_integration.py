@@ -702,9 +702,7 @@ async def test_reconcile_links_task_after_metadata_write_failure(
     assert len(submission.submissions) == 1
 
 
-async def test_pi_and_openhands_tools_share_runtime_semantics(
-    version_runtime, tmp_path
-):
+async def test_tool_entry_points_share_runtime_semantics(version_runtime, tmp_path):
     runtime, _, context = version_runtime
     host = PyromindBusinessToolHost(
         skill_roots=[],

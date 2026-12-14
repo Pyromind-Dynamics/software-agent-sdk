@@ -1,7 +1,7 @@
 # Pyromind Agent Server
 
-Pyromind and EchoMind use the Pi harness. The former OpenHands execution engine,
-SDK conversation endpoints and WebSocket chat transport have been retired.
+Pyromind and EchoMind use the Pi harness. The product APIs deliver snapshots
+and stream conversation events over SSE.
 
 ## Packages
 
@@ -99,9 +99,7 @@ build metadata environment keys are deployment compatibility names. The packaged
 binary retains the `openhands-agent-server` filename and `agent-server` CLI alias;
 both start `pyromind_agent_server` and use Pi.
 
-Historical Product Store records marked `openhands`, including records missing
-an engine ID, remain OpenHands records. They are read-only and never attach to
-Pi. New records explicitly use `pi`. A legacy command returns HTTP 409 with
-`legacy_harness_retired`; pending task callbacks can record terminal status
-without restarting the retired engine. This does not convert an old SDK
-checkpoint or automatically migrate a running remote task.
+Archived Product Store records, including records missing a harness ID, keep
+their original ownership and are read-only. New records explicitly use `pi`.
+A command for an archived conversation returns HTTP 409 with
+`legacy_harness_retired`. Pending task callbacks can still record terminal status.

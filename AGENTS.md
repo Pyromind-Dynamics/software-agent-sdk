@@ -130,7 +130,6 @@ AgentGenome是一个pi的插件，用于把历史轨迹沉淀成graph和脚本�
   - linting and formatter with `uv ruff`
 - NEVER USE `mypy`!
 - Do NOT commit ALL the file, just commit the relevant file you've changed!
-- In every commit message, you should add "Co-authored-by: openhands <openhands@all-hands.dev>"
 - You can run pytest with `uv run pytest`
 
 # Instruction for fixing "E501 Line too long"

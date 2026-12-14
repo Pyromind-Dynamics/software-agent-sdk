@@ -1,6 +1,6 @@
 # Workflow Agent 上下文压缩方案
 
-> 状态：设计稿，供 Demo 之后的正式实现评审使用  
+> 状态：历史设计稿，保留工作流上下文压缩的设计建议
 > 日期：2026-07-29  
 > 范围：Pyromind Agent 持续生成、修改和校验 workflow JSON/DSL 的长会话
 
@@ -81,119 +81,9 @@ Codex 不是简单地在完整历史末尾追加摘要，而是构造 replacemen
 1. 使用 Token 而不是消息条数衡量容量。
 2. 压缩后显式保留最近真实用户输入，摘要承担任务交接，而不是承担全部用户原文。
 
-## 3. 当前 Demo 的做法
+## 3. Workflow 场景推荐方案
 
-当前实现位于：
-
-- `openhands-sdk/openhands/sdk/context/condenser/llm_summarizing_condenser.py`
-- `openhands-sdk/openhands/sdk/context/condenser/prompts/summarizing_prompt.j2`
-- `openhands-sdk/openhands/sdk/event/condenser.py`
-- `openhands-sdk/openhands/sdk/context/view/view.py`
-- `openhands-sdk/openhands/sdk/agent/agent.py`
-
-### 3.1 当前触发条件
-
-当前共有三类触发：
-
-| 触发类型 | 当前逻辑 | 要求级别 |
-|---|---|---|
-| Token | 达到显式 `max_tokens`，否则达到模型输入窗口的 90% | HARD |
-| Event | 当前 View 的 Event 数超过 `max_size` | SOFT |
-| Request | 手动请求、上下文溢出恢复、异常历史恢复 | HARD |
-
-Pyromind 的 Codex preset 当前配置为：
-
-```python
-max_size = 480
-target_size = 120
-keep_first = 4
-keep_last_user_turns = 3
-auto_compact_ratio = 0.9
-summary_input_ratio = 0.6
-```
-
-本地 Demo 可以通过 `OH_CONDENSER_TEST_MAX_SIZE` 临时降低 Event 阈值。
-
-### 3.2 当前选择和保留策略
-
-Event 数触发时，目标 View 缩小到 `target_size`。以当前配置为例：
-
-```text
-压缩前：超过 480 个 View Event
-压缩后：目标 120 个 View Event
-
-组成：
-- 最前 4 个 Event
-- 1 个 CondensationSummaryEvent
-- 按容量计算的尾部 Event
-- 从倒数第 3 条用户消息开始的完整上下文；如果这部分超过目标容量，优先完整保留
-```
-
-`120` 是容量目标而不是破坏性硬上限。如果系统提示词和最近 3 个完整用户轮次本身超过
-120 个 Event，保护规则优先，压缩后的 View 会大于 120。
-
-Token 触发时，会计算需要释放的 Token，并保留满足目标 Token 数量的尾部 Event。
-如果多种条件同时满足，选择压缩力度最大的范围。
-
-切割点通过 `manipulation_indices` 调整，避免拆开模型 API 要求的原子结构，例如工具
-调用和工具结果。
-
-### 3.3 当前摘要与替换策略
-
-中间被遗忘的 Event 会发送给摘要模型。摘要 Prompt 维护用户要求、任务状态、代码状态、
-测试结果和版本控制状态等信息。
-
-摘要输入最多占摘要模型窗口的 60%。如果仍然过大，会优先丢弃最旧的摘要输入并重试，
-最多重试 5 次。
-
-成功后产生持久化 `Condensation` Event：
-
-```text
-forgotten_event_ids
-summary
-summary_offset
-llm_response_id
-```
-
-`View` 应用该事件时：
-
-1. 从模型 View 删除 `forgotten_event_ids` 对应的 Event。
-2. 在 `summary_offset` 插入一个合成的摘要 Event。
-3. 下一次 Agent step 使用新的 View 调用模型。
-
-完整 EventLog 不删除，因此前端和审计接口仍可读取原始历史。
-
-## 4. 当前 Demo 的主要问题
-
-### 4.1 Event 数不能代表上下文大小
-
-一个只含状态文本的 Event 可能只有几十个 Token，一个 workflow JSON 或工具输出可能有
-几万个 Token。当前采用 480 Event 作为较宽松的近似阈值，同时保留 Token 窗口硬保护。
-
-### 4.2 最近用户轮次可能本身很大
-
-当前从倒数第 3 条用户消息开始完整保留，因此不会丢失最近三轮的 Skill、工具调用和工具
-返回。代价是如果最近三轮本身非常大，普通摘要不能继续缩小这部分，需要依赖大工具输出
-外置或模型 Token 窗口硬保护。
-
-### 4.3 Workflow 状态不适合只用自然语言摘要保存
-
-节点 ID、边 ID、端口、参数、数据路径和版本 Hash 必须精确。LLM 摘要适合保存意图和
-决策，不适合作为 Workflow 真值来源。
-
-### 4.4 摘要输入超限时会优先丢掉最老内容
-
-这能保证压缩继续进行，但如果最初用户约束仅存在于旧 Event 中，约束可能退出摘要输入。
-因此关键约束需要结构化固定，而不能只依赖滚动摘要。
-
-### 4.5 首部固定保留 Event 的语义不稳定
-
-`keep_first=4` 只表达位置，不表达业务含义。前四个 Event 不一定就是最值得永久保留的
-用户要求。
-
-## 5. Workflow 场景推荐方案
-
-### 5.1 把上下文拆成三类数据
+### 3.1 把上下文拆成三类数据
 
 #### A. 不压缩的系统上下文
 
@@ -230,7 +120,7 @@ LLM 摘要只保存无法从 Workflow 真值推导的内容：
 - 最近失败及其根因；
 - 相关 Event ID、Workflow version 和 hash。
 
-### 5.2 以用户轮次划分压缩边界
+### 3.2 以用户轮次划分压缩边界
 
 推荐引入 `ConversationTurn` 概念：
 
@@ -265,7 +155,7 @@ LLM 摘要只保存无法从 Workflow 真值推导的内容：
 摘要模型只能接收被选中的中间历史，不能接收系统提示词、最近 3 Turn 或当前 Turn，避免
 摘要实现意外改写本应原样保留的内容。
 
-### 5.3 触发策略
+### 3.3 触发策略
 
 推荐使用两级 Token 阈值：
 
@@ -281,7 +171,7 @@ LLM 摘要只保存无法从 Workflow 真值推导的内容：
 阈值应由模型能力配置给出，而不是写死在 Agent 逻辑中。生产环境不使用
 `OH_CONDENSER_TEST_MAX_SIZE`。
 
-### 5.4 Workflow 专用的大内容处理
+### 3.4 Workflow 专用的大内容处理
 
 在会话压缩之前，先控制重复内容：
 
@@ -292,7 +182,7 @@ LLM 摘要只保存无法从 Workflow 真值推导的内容：
 5. 校验错误保留错误码、节点 ID、字段路径和修复状态，去掉重复堆栈。
 6. 已完成工具调用的原始大输出可以裁剪，但调用结论必须进入对话摘要。
 
-### 5.5 压缩选择算法
+### 3.5 压缩选择算法
 
 建议算法如下：
 
@@ -313,7 +203,7 @@ LLM 摘要只保存无法从 Workflow 真值推导的内容：
 Event 触发后的目标设为 120，而不是 `480 // 2`；Token 维度仍预留约一半窗口，避免
 频繁连续压缩。系统提示词和最近 3 个完整用户轮次始终优先于容量目标。
 
-### 5.6 推荐摘要格式
+### 3.6 推荐摘要格式
 
 ```text
 USER_INTENT
@@ -352,7 +242,7 @@ VERSION_CONTROL_STATUS
 摘要应限制为结构化事实，不要求保存模型思维过程，不复制、恢复或改写完整 Workflow
 JSON/DSL。
 
-### 5.7 替换后的 View
+### 3.7 替换后的 View
 
 建议压缩后的模型 View 为：
 
@@ -386,7 +276,7 @@ strategy_version
 这样前端、日志和复盘工具可以准确回答“为什么压缩、压缩了什么、保留了哪些用户轮次、
 压缩后节省了多少 Token”。Workflow 版本继续由已有 snapshot 系统负责。
 
-## 6. 是否应该根据用户消息划分
+## 4. 是否应该根据用户消息划分
 
 建议：**根据用户消息划分压缩单元，但不根据用户消息数量触发压缩。**
 
@@ -409,7 +299,7 @@ strategy_version
 如何保证 Workflow 正确：重新读取当前 workflow.py，不从摘要恢复 DSL
 ```
 
-## 7. 失败与降级策略
+## 5. 失败与降级策略
 
 1. 摘要模型超限：逐个移除最旧候选 Turn 后重试。
 2. 摘要调用失败：保持原 View，不写成功 Condensation Event。
@@ -419,7 +309,7 @@ strategy_version
 6. 紧急恢复最多重试一次正常 Agent 调用，防止无限压缩循环。
 7. 多次压缩后精度持续下降：前端提示用户开启新会话；Workflow 继续从权威文件加载。
 
-## 8. 实施阶段
+## 6. 实施阶段
 
 ### Phase 0：固定 Demo 行为
 
@@ -449,7 +339,7 @@ strategy_version
 - 压缩前后 Token 指标。
 - 多轮压缩恢复测试。
 
-## 9. 验收标准
+## 7. 验收标准
 
 ### 功能
 
@@ -487,7 +377,7 @@ strategy_version
 6. 摘要模型超限、失败和重试。
 7. 服务重启后从持久化 Event 重建压缩 View。
 
-## 10. 推荐默认配置
+## 8. 推荐默认配置
 
 ```yaml
 context_compaction:

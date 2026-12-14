@@ -125,7 +125,7 @@ test("encoded preparation plans still require a single object matching the tool 
   }
 });
 
-test("business tool content converts OpenHands inline image URLs for Pi", () => {
+test("business tool content converts inline image URLs for Pi", () => {
   assert.deepEqual(normalizeBusinessToolContent([
     { type: "text", text: "preview" },
     {

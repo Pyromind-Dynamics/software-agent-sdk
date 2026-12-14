@@ -143,13 +143,6 @@ class ToolExecutor[ActionT, ObservationT](ABC):
             action: The action to execute, containing the parameters and context
                    needed for the tool operation.
             conversation: The conversation context for the tool execution.
-                         Note: This is typed as ToolConversation (not
-                         ToolConversation) because all tool executions happen
-                         within a ToolConversation context. Even when tools are
-                         invoked via RemoteConversation, the remote agent server
-                         creates a ToolConversation instance to handle the actual
-                         tool execution. See https://github.com/OpenHands/agent-sdk/pull/925
-                         for more details.
 
         Returns:
             An observation containing the results of the tool execution.
@@ -567,7 +560,6 @@ def _prioritize_schema_fields(
 
     This ensures the LLM generates short metadata fields before large content
     parameters, so output-token truncation does not cut required fields.
-    See https://github.com/OpenHands/software-agent-sdk/issues/1911
     """
     if "properties" not in schema:
         return

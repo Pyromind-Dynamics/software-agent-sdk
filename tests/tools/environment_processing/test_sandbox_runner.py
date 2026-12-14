@@ -55,13 +55,7 @@ def _load_module(name: str, path: Path) -> Any:
 
 @pytest.fixture()
 def runner() -> Any:
-    """Import sandbox_runner with a scoped pod-runtime-style openhands shim.
-
-    The frozen runner resolves processing_profile + the sandbox shim through
-    the openhands namespace only on the platform (PYTHONPATH=pod_runtime);
-    the same names are stubbed for the import and restored afterwards so the
-    real openhands packages used by the rest of the suite stay untouched.
-    """
+    """Load the frozen runner with the pod runtime shim isolated to this fixture."""
     saved = {name: sys.modules.get(name) for name in _TRANSIENT_MODULES}
     try:
         for name in _SHIM_PACKAGES:

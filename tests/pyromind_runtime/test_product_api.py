@@ -1633,7 +1633,7 @@ def test_sse_cursor_prefers_after_seq_and_validates_last_event_id() -> None:
     assert _resolve_cursor(None, "2") == 2
 
 
-def test_install_product_api_does_not_modify_openhands_routes() -> None:
+def test_install_product_api_wraps_app_lifespan() -> None:
     app = FastAPI()
     original = app.router.lifespan_context
     installed = install_product_api(app)
@@ -1669,7 +1669,7 @@ async def test_product_api_creates_pi_metadata_and_reports_missing_checkpoint(
     runtime = ConversationRuntime(
         conversations,
         {
-            "openhands": FakeAdapter(),
+            "other-harness": FakeAdapter(),
             "pi": PiAdapter(conversations, terminal_backend="os-sandbox"),
         },
         default_harness_id="pi",

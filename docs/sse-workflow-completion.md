@@ -14,8 +14,7 @@ Runtime 不依赖 Harness 或 Server。
 
 Pi 在原生 finishRun 中冻结 DSL 与 checkpoint，Adapter 归一化结束结果。
 成功 write/edit 目标 workflow.py 才发修改事实。输入画布仅保存 in 快照。
-OpenHands 通过 Adapter 将旧 dirty hook 的输出转为内部生命周期事件，
-历史回放继续使用原有 ProductEvent 身份；不重复发布旧事件。
+历史回放继续使用原有 ProductEvent 身份，避免重复发布旧事件。
 
 ## 兼容与恢复
 

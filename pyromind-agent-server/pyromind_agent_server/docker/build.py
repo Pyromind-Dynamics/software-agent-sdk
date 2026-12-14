@@ -923,7 +923,7 @@ def build_with_telemetry(opts: BuildOptions) -> BuildResult:
                 "which does not support local dir caching. Fallback to INLINE CACHE\n"
                 " Consider running the following commands to set up a "
                 "compatible buildx environment:\n"
-                "  1. docker buildx create --name openhands-builder "
+                "  1. docker buildx create --name pyromind-builder "
                 "--driver docker-container --use\n"
                 "  2. docker buildx inspect --bootstrap\n"
             )

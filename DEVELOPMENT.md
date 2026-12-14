@@ -3,8 +3,7 @@
 ## Setup
 
 ```bash
-git clone https://github.com/OpenHands/agent-sdk.git
-cd agent-sdk
+cd software-agent-sdk
 make build
 ```
 
@@ -29,13 +28,13 @@ uv run pytest tests/tools/               # Tools tests only
 ## Project Structure
 
 ```
-agent-sdk/
-├── openhands-sdk/          # Core SDK package
-├── openhands-tools/        # Built-in tools
-├── openhands-workspace/    # Workspace management
-├── openhands-agent-server/ # Agent server
-├── examples/               # Usage examples
-└── tests/                  # Test suites
+software-agent-sdk/
+├── pyromind-common/          # Shared contracts, SDK utilities and business tools
+├── pyromind-runtime/         # Product commands, events and persistence
+├── pyromind-embodied-runtime/ # Processing for frozen sandbox jobs
+├── harness-adapter/          # Pi integration and TypeScript runner
+├── pyromind-agent-server/    # HTTP, authentication and service bootstrap
+└── tests/                    # Python test suites
 ```
 
 ## Contributing
@@ -44,5 +43,3 @@ agent-sdk/
 2. Make your changes
 3. Run tests and checks
 4. Push and create a pull request
-
-For questions, join our [Slack community](https://openhands.dev/joinslack).

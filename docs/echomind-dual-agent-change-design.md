@@ -173,13 +173,13 @@ EchoMind 页面只有一个正式入口：`?chat=echomind`。
 
 | 内容 | 位置 |
 |---|---|
-| EchoMind Profile 与工具清单 | `openhands-agent-server/openhands/agent_server/agent_profiles/echomind_manager.py` |
+| EchoMind Profile 与工具清单 | `pyromind-agent-server/pyromind_agent_server/agent_profiles/echomind_manager.py` |
 | Product Profile 注册 | `pyromind-agent-server/pyromind_agent_server/profiles.py` |
 | 通用会话策略 | `pyromind-runtime/pyromind_runtime/domain/session_policy.py` |
 | 确认与策略切换 | `pyromind-runtime/pyromind_runtime/application/conversation_runtime.py` |
 | Project binder | `pyromind-agent-server/pyromind_agent_server/experiment_plan_projects.py` |
-| Graph 生成 | `openhands-agent-server/openhands/agent_server/echomind_graph_templates.py` |
-| Project/Graph 持久化 | `openhands-agent-server/openhands/agent_server/echomind_projects.py` |
+| Graph 生成 | `pyromind-agent-server/pyromind_agent_server/echomind_graph_templates.py` |
+| Project/Graph 持久化 | `pyromind-agent-server/pyromind_agent_server/echomind_projects.py` |
 | Project/Stage API | `pyromind-agent-server/pyromind_agent_server/api/echomind_projects.py` |
 | 通用实验规划 Skill | `.agents/skills/experiment-planning/` |
 | AVI 场景 reference | `.agents/skills/experiment-planning/references/avi-single-turn.md` |

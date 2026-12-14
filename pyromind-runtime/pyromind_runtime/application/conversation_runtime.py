@@ -400,6 +400,7 @@ from pyromind_runtime.infrastructure.file_dashboard_authoring_store import (
 )
 from pyromind_runtime.infrastructure.file_dashboard_store import FileDashboardStore
 from pyromind_runtime.infrastructure.file_product_store import (
+    LEGACY_HARNESS_ID,
     FileProductStore,
     ProductStoreError,
 )
@@ -10740,8 +10741,7 @@ class ConversationRuntime:
                             severity="warning",
                             code="legacy_harness_retired",
                             message=(
-                                "此 OpenHands 会话已归档，仅可查看历史记录和产物。"
-                                "请新建 Pi 会话继续。"
+                                "此会话已归档，仅可查看历史记录和产物。请新建会话继续。"
                             ),
                         ),
                     ),
@@ -14512,11 +14512,11 @@ class ConversationRuntime:
         try:
             return self.adapters[harness_id]
         except KeyError as exc:
-            if harness_id == "openhands":
+            if harness_id == LEGACY_HARNESS_ID:
                 raise ProductRuntimeError(
                     "legacy_harness_retired",
-                    "This OpenHands conversation is archived and cannot continue. "
-                    "Create a new Pi conversation to continue.",
+                    "This conversation is archived and cannot continue. "
+                    "Create a new conversation to continue.",
                 ) from exc
             raise ValueError(f"harness is not registered: {harness_id}") from exc
 

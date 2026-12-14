@@ -212,7 +212,7 @@ if __name__ == "__main__":
 ### 3.1 目录结构
 
 ```
-openhands-tools/openhands/tools/label_studio/
+pyromind-common/pyromind_common/tools/label_studio/
 ├── __init__.py
 ├── definition.py          # Action, Observation, ToolDefinition
 ├── converter.py           # AVITrainToLabelStudioConverter + LabelStudioToAVITrainConverter
@@ -974,7 +974,7 @@ Skill 本身是 Markdown + Python 脚本，通过 `tests/test_skills.py` 验证 
 
 ### Phase 1: 核心 Tool + Converter（当前 PR）
 
-- [ ] `openhands-tools/openhands/tools/label_studio/` 目录及核心模块
+- [ ] `pyromind-common/pyromind_common/tools/label_studio/` 目录及核心模块
 - [ ] `AVITrainToLabelStudioConverter` + `LabelStudioToAVITrainConverter`
 - [ ] `label_studio_project` Tool 注册
 - [ ] `pyromind_router.py` 集成

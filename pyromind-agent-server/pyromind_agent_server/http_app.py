@@ -9,8 +9,6 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pyromind_common.sdk.logger import DEBUG, get_logger
-from pyromind_common.sdk.utils.redact import sanitize_dict
 from starlette.requests import Request
 
 from pyromind_agent_server.auth_router import auth_router
@@ -37,6 +35,8 @@ from pyromind_agent_server.server_details_router import (
 )
 from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_agent_server.workspace_router import workspace_router
+from pyromind_common.sdk.logger import DEBUG, get_logger
+from pyromind_common.sdk.utils.redact import sanitize_dict
 
 
 logger = get_logger(__name__)
@@ -233,8 +233,6 @@ def _add_exception_handlers(api: FastAPI) -> None:
         ``agent.llm.api_key``, MCP server ``env``), this would leak credentials
         in the error response.  We intercept the error, redact secret-bearing
         fields, and return a safe 422 response.
-
-        Refs: OpenHands/evaluation#385
         """
         logger.info(
             "Validation error on %s %s: %d error(s)",
