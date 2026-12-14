@@ -63,10 +63,14 @@ print(json.dumps({"task_id": task.task_id, "status": task.status}))
 
 On the terminal callback, use the submitted task ID:
 
-- Failed: call `pyromind_common.platform.inspection.inspect_workflow_task(client,
-  task_id)`, then query the failed node with `node_id` and `include_log=True`.
-  Missing node states remain unknown. Compare logs with the submitted DSL and
-  bound data. The approved task covers corrective attempts within its scope and
+- Failed: use the diagnosis attached to the callback. If none is attached and
+  the `workflow_failure_diagnosis` role is available, call it via `subagent` with
+  `async=false`, the task ID and the available error evidence. Other profiles can use
+  `pyromind_common.platform.inspection.inspect_workflow_task(client, task_id)`
+  and request a failed node's log with `node_id` and `include_log=True` if
+  the structured errors are insufficient. Missing node states remain unknown.
+  Compare the evidence with the submitted DSL and bound data. The approved
+  task covers corrective attempts within its scope and
   budget. Repair the DSL, validate it, and submit a new attempt when the evidence
   supports a fix. If progress requires a platform change or a user decision,
   explain the blocker and the evidence in your reply.
@@ -76,6 +80,6 @@ On the terminal callback, use the submitted task ID:
   For an EchoMind Watch, verify platform Eval results for every saved checkpoint
   before selection. Keep independent test data out of selection. Identify the
   run analyzed when there are several training stages.
-- Stopped or terminated: establish the cause. Honor a user cancellation;
-  otherwise repair recoverable technical failures and retry within the task's
+- Stopped or terminated: honor a confirmed user cancellation. Otherwise, use the
+  same diagnosis path as for a failure, then repair and retry within the task's
   scope and budget. Explain a genuine external blocker with the evidence.

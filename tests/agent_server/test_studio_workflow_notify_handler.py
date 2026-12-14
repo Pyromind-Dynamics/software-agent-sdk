@@ -105,6 +105,10 @@ async def test_debug_out_id_passes_from_workflow_debug(
         )
     )
 
+    receipt = captured.pop("callback_receipt")
+    assert receipt.message_id == "message-debug-1"
+    assert receipt.topic is None
+    assert receipt.received_at_ms > 0
     assert captured == {
         "task_id": "debug-task-1",
         "status": "Failed",

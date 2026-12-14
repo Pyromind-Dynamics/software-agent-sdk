@@ -107,8 +107,13 @@ from pyromind_common.platform.evaluation_jobs import (
     source_sample_examples,
     validate_evaluation_sample_data,
 )
+from pyromind_common.platform.inspection import (
+    WorkflowInspectionError,
+    inspect_workflow_task,
+)
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
+from pyromind_common.sdk.utils.redact import redact_text_secrets
 from pyromind_common.sdk.workspace.base import BaseWorkspace
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.pyromind_dataset.definition import (
@@ -124,6 +129,9 @@ from pyromind_common.tools.utils.workspace_files import (
 from pyromind_common.tools.workflow.dsl_to_xyflow import (
     convert_dsl_to_xyflow,
     convert_xyflow_to_dsl,
+)
+from pyromind_common.tools.workflow.inspect_workflow_task import (
+    InspectWorkflowTaskAction,
 )
 from pyromind_common.workflow_canvas.models import (
     SaveWorkflowCanvasEventSnapshotRequest,
@@ -183,7 +191,11 @@ from pyromind_runtime.domain.snapshot import (
     SubagentActivity,
     WorkflowState,
 )
-from pyromind_runtime.domain.task_correlation import PLATFORM_TASK_KINDS, TaskOrigin
+from pyromind_runtime.domain.task_correlation import (
+    PLATFORM_TASK_KINDS,
+    WORKFLOW_FAILURE_DIAGNOSIS_ROLE,
+    TaskOrigin,
+)
 from pyromind_runtime.domain.user_input import PreparedUserInput, UserInputRequest
 from pyromind_runtime.infrastructure.mounted_lineage import MountedLineageWriter
 from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
@@ -1331,7 +1343,9 @@ class PiAdapter:
                 "tools": list(role["tools"])
                 + (
                     ["ask_user"]
-                    if session.user_input_enabled and "ask_user" not in role["tools"]
+                    if session.user_input_enabled
+                    and role["name"] != WORKFLOW_FAILURE_DIAGNOSIS_ROLE
+                    and "ask_user" not in role["tools"]
                     else []
                 ),
             }
@@ -1358,7 +1372,10 @@ class PiAdapter:
             and profile in {"pyromind", "echomind"}
             and (session.context.profile_id or "pyromind") == profile
             and session.context.user_id != "anonymous"
-            and not session.config.get("delegated_roles")
+            and all(
+                role["name"] == WORKFLOW_FAILURE_DIAGNOSIS_ROLE
+                for role in session.config.get("delegated_roles") or ()
+            )
             and (origin is None or origin.type == "main")
             and _auth_token(session.context) is not None
             and self._tool_allowed(session, "terminal")
@@ -4394,6 +4411,21 @@ class PiAdapter:
             arguments = params.get("arguments")
             if not isinstance(arguments, dict):
                 raise ValueError("role tool arguments must be an object")
+            if (
+                role == WORKFLOW_FAILURE_DIAGNOSIS_ROLE
+                and name == "inspect_workflow_task"
+            ):
+                if self._platform_sdk_enabled(session):
+                    try:
+                        client = await self._cluster_sdk_client(session)
+                    except PermissionError:
+                        client = None
+                    if client is not None:
+                        return await asyncio.to_thread(
+                            _inspect_workflow_failure,
+                            client,
+                            InspectWorkflowTaskAction.model_validate(arguments),
+                        )
             tool_context = replace(
                 await self._tool_context(session),
                 request_context=replace(session.context, task_origin=origin),
@@ -4450,6 +4482,8 @@ class PiAdapter:
             tool_name = params.get("tool_name")
             if not isinstance(tool_name, str):
                 raise ValueError("tool_name must be a string")
+            if tool_name == "subagent":
+                raise PermissionError("subagent is a native runner tool")
             if not self._tool_allowed(session, tool_name) or (
                 tool_name == GET_PROJECT_REWARD
                 and GET_PROJECT_REWARD
@@ -5359,6 +5393,40 @@ class PiAdapter:
                 update={"user_input_reply": session.user_input_enabled}
             ),
         )
+
+
+def _inspect_workflow_failure(
+    client: PyroMindAPIClient, action: InspectWorkflowTaskAction
+) -> JsonObject:
+    try:
+        with client:
+            result = inspect_workflow_task(
+                client,
+                action.task_id,
+                node_id=action.node_id,
+                include_log=action.include_log,
+                tail_lines=action.tail_lines,
+                max_log_chars=action.max_log_chars,
+            )
+    except (WorkflowInspectionError, ValueError) as exc:
+        return {
+            "content": [{"type": "text", "text": str(exc)}],
+            "details": {},
+            "is_error": True,
+        }
+    if result.log:
+        result.log = redact_text_secrets(result.log)
+    if result.error:
+        result.error = redact_text_secrets(result.error)
+    for node in result.nodes:
+        if node.error:
+            node.error = redact_text_secrets(node.error)
+    details = result.model_dump(mode="json", exclude_none=True)
+    return {
+        "content": [{"type": "text", "text": json.dumps(details, ensure_ascii=False)}],
+        "details": details,
+        "is_error": False,
+    }
 
 
 def _checkpoint_watch_progress(

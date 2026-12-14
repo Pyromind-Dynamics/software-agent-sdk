@@ -123,6 +123,7 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "edit",
         "terminal",
         "ask_user",
+        "subagent",
         "set_preparation_plan",
         "validate_workflow_dsl",
         "get_storage_url",
@@ -147,9 +148,14 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist
         == ECHOMIND_MANAGER_DEVELOPMENT_SKILLS
     )
-    assert "subagent" not in ECHOMIND_MANAGER_DEVELOPMENT_TOOLS
+    assert "subagent" in ECHOMIND_MANAGER_DEVELOPMENT_TOOLS
+    assert "inspect_workflow_task" not in ECHOMIND_MANAGER_DEVELOPMENT_TOOLS
     assert "training-analysis" in ECHOMIND_MANAGER_DEVELOPMENT_SKILLS
-    assert ECHOMIND_PRODUCT_PROFILE.delegated_roles == ()
+    roles = ECHOMIND_PRODUCT_PROFILE.delegated_roles
+    assert roles and len(roles) == 1
+    diagnosis = roles[0]
+    assert diagnosis.name == "workflow_failure_diagnosis"
+    assert diagnosis.tools == ("inspect_workflow_task",)
 
 
 def test_plan_binding_creates_and_updates_one_project_with_revision_id(tmp_path):

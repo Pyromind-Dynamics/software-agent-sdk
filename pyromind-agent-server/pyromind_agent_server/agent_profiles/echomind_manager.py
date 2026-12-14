@@ -11,6 +11,7 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "edit",
     "terminal",
     "ask_user",
+    "subagent",
     "get_storage_url",
     "propose_runtime_resources",
     "graph_repair_proposal",
@@ -23,7 +24,6 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "df_stop_task",
     "validate_workflow_dsl",
     "submit_workflow",
-    "inspect_workflow_task",
     "training_analysis",
     "product_versions",
 )
@@ -232,6 +232,16 @@ or invalid dashboard never changes a successful report or task to failed.
 Publishing freezes the adopted HTML; flywheel runs bind it to each round's data.
 """
 
+WORKFLOW_FAILURE_DIAGNOSIS = """Use the workflow failure subagent's diagnosis
+attached to a platform callback before deciding whether to repair or retry.
+When no diagnosis is attached and a failed Project, Graph Debug or Prepare Init
+task requires platform task or node logs, call
+subagent(agent="workflow_failure_diagnosis", task=..., async=false) with the task
+ID, status and available error evidence. Do not open those logs from the Main
+terminal or repeat a completed diagnosis. Honor a confirmed user cancellation
+without retrying it. Keep workflow edits, validation, submission and user
+communication in the Main Agent."""
+
 _GRAPH_DEBUG_REPAIR = """For Graph Debug repairs and follow-up requests, first use
 graph_repair_proposal(action="inspect") to recover the original failure handoff.
 Inspect the failed reader and its actual inputs. Verify a concrete repair,
@@ -285,6 +295,8 @@ without resubmitting. Read the verified predictions before selecting the route.
     + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF
     + "\n\n"
+    + WORKFLOW_FAILURE_DIAGNOSIS
+    + "\n\n"
     + _PUBLIC_REPLY,
     execution=MODEL_TRAINING_LOOP
     + "\n\n"
@@ -336,6 +348,8 @@ and decisions with verified links from get_storage_url.
     + _EVAL_DELIVERY
     + "\n\n"
     + _GRAPH_DEBUG_REPAIR
+    + "\n\n"
+    + WORKFLOW_FAILURE_DIAGNOSIS
     + "\n\n"
     + _STAGE_DASHBOARD
     + "\n\n"
@@ -437,6 +451,8 @@ user-facing artifact links. Use the user's language."""
     + _EVAL_DELIVERY
     + "\n\n"
     + _GRAPH_DEBUG_REPAIR
+    + "\n\n"
+    + WORKFLOW_FAILURE_DIAGNOSIS
     + "\n\n"
     + PLATFORM_SUBMISSION_HANDOFF,
     tool_allowlist=ECHOMIND_MANAGER_DEVELOPMENT_TOOLS,

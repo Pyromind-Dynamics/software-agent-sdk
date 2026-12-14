@@ -6,6 +6,7 @@ import zlib
 from typing import Protocol
 
 from pyromind_agent_server.kafka_bus.message_event import MessageEvent
+from pyromind_common.platform.inspection import format_workflow_errors
 from pyromind_common.sdk.utils.redact import redact_text_secrets
 
 
@@ -24,6 +25,8 @@ class EvaluationEventSink(Protocol):
 
 
 _sink: EvaluationEventSink | None = None
+MAX_DECODED_FIELD_BYTES = 1 << 20
+MAX_WORKFLOW_ERROR_CHARS = 16000
 
 
 def set_evaluation_event_sink(sink: EvaluationEventSink | None) -> None:
@@ -34,7 +37,7 @@ def set_evaluation_event_sink(sink: EvaluationEventSink | None) -> None:
 def unpack_field(field: object) -> object | None:
     if not isinstance(field, dict) or field.get("encoding") != "gzip+base64":
         return None
-    limit = 1 << 20
+    limit = MAX_DECODED_FIELD_BYTES
     payload = field.get("payload")
     if not isinstance(payload, str) or len(payload) > limit:
         return None
@@ -50,6 +53,29 @@ def unpack_field(field: object) -> object | None:
             return decoded
     except (ValueError, zlib.error):
         return None
+
+
+def summarize_workflow_errors(data: dict) -> str | None:
+    def error_text(error: object) -> str | None:
+        decoded = unpack_field(error)
+        text = format_workflow_errors(decoded if decoded is not None else error)
+        return redact_text_secrets(text) if text else None
+
+    nodes = data.get("nodes")
+    workflow_error = error_text(data.get("error"))
+    if not isinstance(nodes, list):
+        return workflow_error[:MAX_WORKFLOW_ERROR_CHARS] if workflow_error else None
+
+    entries = [f"Workflow: {workflow_error[:500]}"] if workflow_error else []
+    remaining = MAX_WORKFLOW_ERROR_CHARS - sum(map(len, entries))
+    for node in nodes:
+        if remaining <= 0:
+            break
+        if isinstance(node, dict) and (error := error_text(node.get("error"))):
+            line = f"Node {node.get('node_code', '?')}: {error}"
+            entries.append(line[:remaining])
+            remaining -= len(line) + 1
+    return "\n".join(entries)[:MAX_WORKFLOW_ERROR_CHARS] or None
 
 
 def record_evaluation_event(event: MessageEvent) -> bool:
@@ -91,9 +117,8 @@ def record_evaluation_event(event: MessageEvent) -> bool:
             for item in outputs
             if isinstance(item, dict)
         ]
-    error = unpack_field(data.get("error"))
-    if isinstance(error, str):
-        detail["error"] = redact_text_secrets(error)[:16000]
+    if error := summarize_workflow_errors(data):
+        detail["error"] = error
     return _sink.add_event(
         route=route,
         workflow_id=str(workflow),

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { createServer } from "node:http";
 import test from "node:test";
@@ -8,8 +8,10 @@ import { createPiSession } from "../src/pi-session.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 
 test("real plugin bridges tools and model, resumes persisted history, and owns background runs", { timeout: 60000 }, async (t) => {
-  const root = await realpath(await mkdtemp("/tmp/pi-plugin-integration-"));
-  await mkdir(join(root, "public_data"));
+  const temporaryDirectory = await realpath(await mkdtemp("/tmp/pi-plugin-integration-"));
+  const root = join(temporaryDirectory, "workspace");
+  // Keep the workspace's parent dedicated to this test's sandbox policy.
+  await mkdir(join(root, "public_data"), {recursive: true});
   await mkdir(join(root, "pi", "terminal-output"), {recursive:true});
   await mkdir(join(root, "skills"));
   await writeFile(join(root, "public_data", "evidence.txt"), "CHILD_EVIDENCE_937\n");
@@ -65,7 +67,10 @@ test("real plugin bridges tools and model, resumes persisted history, and owns b
   const config = {session_id:"plugin-integration",workspace_root:root,terminal_backend:"os-sandbox",session_path:join(root,"pi","session.jsonl"),system_prompt:"Parent only",skills_directory:join(root,"skills"),skill_roots:[],model:{provider:"openai",id:"custom-chat-model",api_key:"PRIVATE_TEST_CREDENTIAL_824",base_url:`http://127.0.0.1:${port}/v1`},tools:[]};
   let {session, subagents} = await createPiSession(config,peer);
   t.after(async () => { await subagents.stopAll(); await session.abort(); await session.waitForIdle(); await session.extensionRunner.emit({type:"session_shutdown",reason:"quit"});session.dispose();await subagents.close(); });
-  t.after(() => server.close());
+  t.after(async () => {
+    server.close();
+    await rm(temporaryDirectory, {recursive: true, force: true});
+  });
   await subagents.attach(session);
   const launchId = 'test-launch-receipt';
   subagents.observeCall(launchId, { agent: 'search', task: 'Not started', async: true });

@@ -8,6 +8,152 @@ import type { AddressInfo } from "node:net";
 import type { JsonObject, JsonValue, RunnerEvent } from "../src/protocol.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { PiAgentRuntime } from "../src/agent-runtime.js";
+import type { ObservationRecorder } from "../src/observability/recorder.js";
+
+test("a failed workflow callback runs the read-only child before the Main Agent", {timeout: 30000}, async (context) => {
+  const temporaryEnvironment = new Map(["TMPDIR", "TMP", "TEMP"].map(key => [key, process.env[key]]));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-workflow-diagnosis-")));
+  const skills = join(root, "skills");
+  await Promise.all([
+    mkdir(skills), mkdir(join(root, "public_data")),
+    mkdir(join(root, "pi", "terminal-output"), {recursive: true}),
+  ]);
+  const requests: JsonObject[] = [];
+  const calls: JsonObject[] = [];
+  const events: RunnerEvent[] = [];
+  let diagnosisResponses = 0;
+  const spans: Array<{name: string; traceId: string; spanId: string; parentSpanId: string; attributes: unknown}> = [];
+  const server = createServer(async (request, response) => {
+    const body = await readJson(request);
+    if (request.url === "/api/public/otel/v1/traces") {
+      for (const resource of body.resourceSpans as Array<{scopeSpans: Array<{spans: typeof spans}>}>) {
+        for (const scope of resource.scopeSpans) spans.push(...scope.spans);
+      }
+      response.writeHead(200, {"content-type": "application/json"}).end("{}");
+      return;
+    }
+    requests.push(body);
+    const messages = body.messages as JsonObject[];
+    if ((body.tools as JsonObject[] | undefined)?.some(tool =>
+      (tool.function as JsonObject).name === "inspect_workflow_task")) {
+      if (messages.some(message => message.role === "tool")) {
+        if (++diagnosisResponses === 1) {
+          response.writeHead(200, {"content-type": "text/event-stream"});
+          response.end(`data: ${JSON.stringify({error: {message: "Upstream service temporarily unavailable"}})}\n\n`);
+          return;
+        }
+        sendText(response, "The verified failure was in node train.");
+      } else {
+        sendToolCall(response, "inspect_workflow_task", {task_id: "task-42"}, "inspect");
+      }
+      return;
+    }
+    sendText(response, "Main reviewed the diagnosis.");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const endpoint = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const traceEnv = {
+    LANGFUSE_PUBLIC_KEY: "pk-lf-failure-test", LANGFUSE_SECRET_KEY: "sk-lf-failure-test",
+    LANGFUSE_BASE_URL: endpoint, LANGFUSE_TRACING_ENABLED: "true",
+  };
+  for (const [key, value] of Object.entries(traceEnv)) {
+    temporaryEnvironment.set(key, process.env[key]);
+    process.env[key] = value;
+  }
+  const runtime = new PiAgentRuntime({
+    emit: (event: RunnerEvent) => events.push(event),
+    request: async (method: string, params: JsonObject) => {
+      if (method !== "role.tool.execute") return {allow: true};
+      calls.push(params);
+      return {content: [{type: "text", text: "train failed"}], details: {}, is_error: false};
+    },
+  } as unknown as JsonlRpcPeer);
+  const role = "workflow_failure_diagnosis";
+  const path = join(root, "session.jsonl");
+  context.after(async () => {
+    context.mock.method(process, "exit", () => undefined);
+    await runtime.handle("close", {}).catch(() => {});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    server.close();
+    for (const [key, value] of temporaryEnvironment) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await rm(root, {recursive: true, force: true});
+  });
+  await runtime.handle("start", {
+    session_id: "workflow-diagnosis", workspace_root: root, terminal_backend: "os-sandbox",
+    session_path: path, skills_directory: skills, skill_roots: [], tools: [],
+    tool_allowlist: ["read", "write", "subagent"],
+    delegated_roles: [{name: role, tools: ["inspect_workflow_task"]}],
+    delegated_tool_specs: {[role]: [{
+      name: "inspect_workflow_task", description: "Read task state",
+      input_schema: {type: "object", properties: {task_id: {type: "string"}}},
+    }]},
+    system_prompt: "Main does not have access to task logs.",
+    model: {provider: "openai", id: "custom-chat-model", api_key: "test",
+      base_url: `${endpoint}/v1`},
+  });
+  const callback = {
+    run_id: "callback:task-42:failed", content: "Platform workflow failed.",
+    details: {
+      task_id: "task-42", status: "failed", kind: "workflow_run", diagnosis_role: role,
+      error_summary: "train crashed", callback_receipt: {message_id: "msg-42", topic: "workflow_monitor_topic", received_at_ms: Date.now() - 25},
+      callback_recorded_at: new Date().toISOString(),
+    },
+  };
+  assert.deepEqual(await runtime.handle("notify", callback), {accepted: true, queued: false});
+  assert.deepEqual(await runtime.handle("notify", callback), {accepted: true, duplicate: true});
+  const deadline = Date.now() + 15000;
+  while (!events.some(event => event.kind === "run.finished" && event.runId?.startsWith(callback.run_id))) {
+    assert.ok(Date.now() < deadline, "callback turn did not finish");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.deepEqual(calls.map(call => [call.role, call.arguments]), [[role, {task_id: "task-42"}]]);
+  assert.equal(diagnosisResponses, 2);
+  assert.match(JSON.stringify(requests[0]?.messages), /train crashed/);
+  assert.match(JSON.stringify(requests.at(-1)?.messages), /verified failure was in node train/);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)?.tools), /inspect_workflow_task/);
+  while (!spans.some(span => span.name === "Workflow failure callback")) {
+    assert.ok(Date.now() < deadline, "callback trace was not exported");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const callbackSpan = spans.find(span => span.name === "Workflow failure callback")!;
+  assert.equal(spans.filter(span => span.name === callbackSpan.name).length, 1);
+  assert.match(JSON.stringify(callbackSpan.attributes), /msg-42/);
+  const childOf = (name: string, parent: typeof callbackSpan) => {
+    const span = spans.find(span => span.name === name && span.parentSpanId === parent.spanId);
+    assert.ok(span, `${name} was not exported under ${parent.name}`);
+    assert.equal(span.traceId, callbackSpan.traceId);
+    return span;
+  };
+  const kafka = childOf("Kafka callback persisted", callbackSpan);
+  assert.match(JSON.stringify(kafka.attributes), /msg-42/);
+  const dispatch = childOf("Workflow failure diagnosis", callbackSpan);
+  const child = childOf("Subagent Turn", dispatch);
+  childOf("LLM Call", child);
+  childOf("Tool: inspect_workflow_task", child);
+  childOf("LLM Call", childOf("Conversational Turn", callbackSpan));
+
+  const recorder = Reflect.get(runtime, "recorder") as ObservationRecorder;
+  context.mock.method(recorder, "startWorkflowCallback", () => ({
+    traceContext: undefined,
+    async diagnose(_role: string, work: () => Promise<unknown>) {
+      await work();
+      throw new Error("diagnosis span could not be recorded");
+    },
+    finish() {},
+  }));
+  const secondCallback = {...callback, run_id: "callback:task-43:failed"};
+  assert.deepEqual(await runtime.handle("notify", secondCallback), {accepted: true, queued: false});
+  while (!events.some(event => event.kind === "run.finished" && event.runId?.startsWith(secondCallback.run_id))) {
+    assert.ok(Date.now() < deadline, "callback turn did not finish after a telemetry error");
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(calls.length, 2);
+  assert.match(JSON.stringify(requests.at(-1)?.messages), /verified failure was in node train/);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)?.tools), /inspect_workflow_task/);
+});
 
 test("execution notice uses the configured model without starting a chat turn", async (context) => {
   const tempEnvironment = new Map(["TMPDIR", "TMP", "TEMP"].map(key => [key, process.env[key]]));

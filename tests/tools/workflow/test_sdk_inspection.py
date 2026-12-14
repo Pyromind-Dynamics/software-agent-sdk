@@ -37,6 +37,9 @@ def inspection_payload():
 def test_sdk_preserves_raw_execution_state_without_guessing_from_dates(
     studio_http, direct_sdk, inspection_payload
 ):
+    inspection_payload["data"]["nodes"][0]["error"] = [
+        {"message": "training process exited", "truncated": True}
+    ]
     studio_http.responses.append((200, inspection_payload))
     result = inspect_workflow_task(direct_sdk, "1304")
 
@@ -44,12 +47,13 @@ def test_sdk_preserves_raw_execution_state_without_guessing_from_dates(
     assert [node.node_id for node in result.nodes] == ["43050", "43051"]
     assert [node.state for node in result.nodes] == ["failed", "unknown"]
     assert result.nodes[0].raw_status == "Failed"
+    assert result.nodes[0].error == "training process exited [truncated]"
     assert result.nodes[1].raw_status is None
     assert result.node_status_available is False
     assert [node.node_id for node in result.failed_nodes] == ["43050"]
     assert result.log is None and result.selected_node is None
     assert studio_http.requests == [("/studio/tasks/1304", {})]
-    assert studio_http.headers[0]["Authorization"] == "Bearer test-key"
+    assert studio_http.headers[0]["Authorization"] == "Bearer test-ticket"
     assert "Cookie" not in studio_http.headers[0]
 
 
@@ -103,9 +107,11 @@ def test_sdk_inspection_errors_do_not_echo_response_body(
     studio_http, direct_sdk, inspection_payload, stage, caplog, capsys
 ):
     secret = "synthetic-unlabelled-key-in-server-response"
-    if stage == "log":
+    if stage == "task":
+        studio_http.responses.extend([(401, {"detail": secret})] * 2)
+    else:
         studio_http.responses.append((200, inspection_payload))
-    studio_http.responses.append((401 if stage == "task" else 503, {"detail": secret}))
+        studio_http.responses.append((503, {"detail": secret}))
 
     with caplog.at_level("DEBUG", logger="pyromind_sdk"):
         if stage == "task":

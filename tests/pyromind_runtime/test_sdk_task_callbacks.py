@@ -29,8 +29,10 @@ from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ExternalTaskState
 from pyromind_runtime.domain.task_correlation import (
+    WORKFLOW_FAILURE_DIAGNOSIS_ROLE,
     ProjectTaskReference,
     TaskCorrelation,
+    WorkflowCallbackReceipt,
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
@@ -1425,6 +1427,39 @@ async def test_untrusted_early_observation_cannot_win_over_the_platform_result(
             await runtime.deliver_external_task_status(
                 scope, task_id="sdk-task", status="Succeeded"
             )
+    finally:
+        await runtime.close()
+
+
+async def test_kafka_receipt_is_persisted_for_failure_diagnosis(tmp_path):
+    runtime, adapter, _, context = await _runtime(tmp_path)
+    scope = "workflow-conversation"
+    store = FileProductStore(tmp_path / scope)
+    store.apply_configuration(
+        SessionPolicy(
+            command_allowlist=("enqueue_task",),
+            delegated_roles=({"name": WORKFLOW_FAILURE_DIAGNOSIS_ROLE},),
+        )
+    )
+    try:
+        address = correlation(await runtime.platform_sdk_context(scope, context))
+        receipt = WorkflowCallbackReceipt(
+            message_id="msg-42", topic="workflow_monitor_topic", received_at_ms=42
+        )
+        await runtime.deliver_external_task_status(
+            scope,
+            task_id="sdk-task",
+            status="Failed",
+            correlation=address,
+            trusted_platform=True,
+            callback_receipt=receipt,
+        )
+        (task,) = store.load_snapshot().external_tasks
+        assert task.callback_receipt == receipt
+        ((_, notification, _),) = adapter.external_task_notifications
+        assert notification.diagnosis_role == WORKFLOW_FAILURE_DIAGNOSIS_ROLE
+        assert notification.callback_receipt == receipt
+        assert notification.callback_recorded_at == task.updated_at
     finally:
         await runtime.close()
 

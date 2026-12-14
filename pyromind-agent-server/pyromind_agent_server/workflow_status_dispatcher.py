@@ -8,7 +8,10 @@ from pyromind_agent_server.workflow_status import (
     normalize_platform_status,
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    TaskCorrelation,
+    WorkflowCallbackReceipt,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 
@@ -46,6 +49,7 @@ class WorkflowStatusDispatcher:
         from_workflow_debug: bool = False,  # noqa: ARG002
         correlation: TaskCorrelation | None = None,
         trusted_platform: bool = False,
+        callback_receipt: WorkflowCallbackReceipt | None = None,
     ) -> WorkflowCallbackResult:
         if correlation is not None:
             if (
@@ -138,6 +142,7 @@ class WorkflowStatusDispatcher:
             auto_run=auto_run,
             correlation=correlation,
             trusted_platform=trusted_platform,
+            callback_receipt=callback_receipt,
         )
         return WorkflowCallbackResult(
             outcome="delivered_async",

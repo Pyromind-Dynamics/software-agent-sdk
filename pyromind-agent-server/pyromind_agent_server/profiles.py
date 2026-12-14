@@ -10,10 +10,12 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
     MODEL_TRAINING_LOOP,
     PLATFORM_SUBMISSION_HANDOFF,
     PREPARE_GPU_LOOKUP,
+    WORKFLOW_FAILURE_DIAGNOSIS,
 )
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
 from pyromind_runtime.application.product_instructions import DATA_FLYWHEEL_INSTRUCTIONS
 from pyromind_runtime.domain.preparation import PreparationPolicy
+from pyromind_runtime.domain.task_correlation import WORKFLOW_FAILURE_DIAGNOSIS_ROLE
 from pyromind_runtime.ports.harness import DelegatedRole
 
 
@@ -90,6 +92,7 @@ _PREPARATION_TOOLS = (
     "edit",
     "terminal",
     "ask_user",
+    "subagent",
     "set_preparation_plan",
     "get_available_gpu",
     "run_checkpoint_eval",
@@ -122,7 +125,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=79,
+    configuration_version=80,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -173,7 +176,9 @@ Continue the authorized training loop after preparing and activating the plan.""
     + "\n\n"
     + PREPARE_GPU_LOOKUP
     + "\n\n"
-    + PLATFORM_SUBMISSION_HANDOFF,
+    + PLATFORM_SUBMISSION_HANDOFF
+    + "\n\n"
+    + WORKFLOW_FAILURE_DIAGNOSIS,
     development_product_instructions="""Read the plan in the Project notification.
 Use the conversation file tools to update public_data/workflowPLAN.json,
 then execute the accepted entry task directly.
@@ -194,7 +199,12 @@ credentials and tool transcripts out of the result.
     + (ECHOMIND_MANAGER_PROFILE.system_prompt or ""),
     tool_allowlist=_PREPARATION_TOOLS,
     skill_allowlist=_PREPARATION_SKILLS,
-    delegated_roles=(),
+    delegated_roles=(
+        DelegatedRole(
+            name=WORKFLOW_FAILURE_DIAGNOSIS_ROLE,
+            tools=("inspect_workflow_task",),
+        ),
+    ),
     development_tool_allowlist=ECHOMIND_MANAGER_PROFILE.tool_allowlist,
     development_skill_allowlist=ECHOMIND_MANAGER_PROFILE.skill_allowlist,
     command_allowlist=(

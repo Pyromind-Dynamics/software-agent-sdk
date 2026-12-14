@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import gzip
+import json
+import zlib
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +19,7 @@ from pyromind_agent_server.http_app import api_lifespan
 from pyromind_agent_server.kafka_bus.handlers.studio_workflow_notify_handler import (
     StudioWorkflowNotifyHandler,
     TrainingTaskEventType,
+    _decode_error_msg,
     _parse_conversation_id_from_out_id,
     _parse_out_id,
 )
@@ -525,6 +530,68 @@ async def test_studio_workflow_handler_delivers_debug_terminal_status():
         correlation=TaskCorrelation(conversation_id="c1", task_kind="workflow_debug"),
         trusted_platform=True,
     )
+
+
+@pytest.mark.asyncio
+async def test_kafka_terminal_node_error_survives_without_workflow_error(monkeypatch):
+    deliver = AsyncMock(
+        return_value=WorkflowCallbackResult(
+            outcome="delivered_async",
+            task_id="t1",
+            normalized_status="Failed",
+            conversation_id="c1",
+        )
+    )
+    monkeypatch.setattr(
+        "pyromind_agent_server.kafka_bus.handlers."
+        "studio_workflow_notify_handler.deliver_workflow_status",
+        deliver,
+    )
+    error = json.dumps([{"message": "training process exited", "truncated": True}])
+    packed = {
+        "encoding": "gzip+base64",
+        "payload": base64.b64encode(gzip.compress(error.encode())).decode(),
+    }
+    event = MessageEvent(
+        event_type="training_task_status_changed",
+        task_id="t1",
+        message_id="msg-42",
+        topic="workflow_monitor_topic_pre",
+        out_id=TaskCorrelation(
+            conversation_id="c1", task_kind="workflow_run"
+        ).to_out_id(),
+        data={
+            "status": "Failed",
+            "error": None,
+            "nodes": [
+                {"node_code": "train", "error": packed, "outputs": "[Omit]"},
+                {"node_code": "summarize", "status": "Omitted", "error": None},
+            ],
+        },
+    )
+    await StudioWorkflowNotifyHandler().handle(event)
+    call = deliver.await_args
+    assert call and call.kwargs["error_log"] == (
+        "Node train: training process exited [truncated]"
+    )
+    receipt = call.kwargs["callback_receipt"]
+    assert receipt.message_id == "msg-42"
+    assert receipt.topic == "workflow_monitor_topic_pre"
+    assert receipt.received_at_ms > 0
+
+
+def test_legacy_kafka_errors_remain_bounded_and_redacted():
+    def pack(error: str) -> str:
+        return base64.b64encode(
+            zlib.compress(json.dumps({"train": [error]}).encode())
+        ).decode()
+
+    secret = "synthetic-test-api-secret"
+    assert _decode_error_msg(pack(f"Authorization: Bearer {secret}")) == (
+        "--- train ---\nAuthorization: <redacted>"
+    )
+    assert _decode_error_msg(pack("a" * (1 << 20))) is None
+    assert len(_decode_error_msg(pack("a" * 20000)) or "") <= 16000
 
 
 @pytest.mark.asyncio

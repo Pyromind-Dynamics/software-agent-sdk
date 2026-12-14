@@ -568,7 +568,7 @@ export default function (
 
   // The turn root is the parent for subagents. pi runs tool calls in parallel,
   // so one global variable cannot point to one of many tool spans.
-  const publishParentContext = (root: LangfuseSpan, sessionId: string) => {
+  const publishParentContext = (root: Pick<LangfuseSpan, "otelSpan">, sessionId: string) => {
     if (subagent) return;
     const ctx = root.otelSpan.spanContext();
     // Do not publish a root that the sampler dropped. Child spans would point
@@ -651,6 +651,78 @@ export default function (
     }
   };
 
+  if (recorder && !subagent) recorder.startWorkflowCallback = (notificationId, details) => {
+    const receipt = details.callback_receipt;
+    const fromKafka = receipt && typeof receipt === "object" && "message_id" in receipt;
+    const received = fromKafka && "received_at_ms" in receipt ? receipt.received_at_ms : undefined;
+    const recorded = typeof details.callback_recorded_at === "string" ? Date.parse(details.callback_recorded_at) : NaN;
+    const resumed = Date.now();
+    const startedAt = typeof received === "number" && received > 0 && received <= resumed
+      ? new Date(received) : new Date(resumed);
+    const hasKafkaTiming = fromKafka && Number.isFinite(recorded) && recorded >= startedAt.getTime() && recorded <= resumed;
+    const name = "Workflow failure callback";
+    const lineage = {
+      notification_id: notificationId,
+      conversation_id: recorder.conversationId,
+      task_id: details.task_id,
+      task_kind: details.kind,
+      platform_status: details.status,
+      source: fromKafka ? "kafka" : "external_task",
+      ...(fromKafka ? {message_id: receipt.message_id} : {}),
+      ...(hasKafkaTiming ? {resume_delay_ms: resumed - recorded} : {}),
+    };
+    traceAttributes = {
+      [LangfuseOtelSpanAttributes.TRACE_NAME]: name,
+      [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: recorder.conversationId,
+      [LangfuseOtelSpanAttributes.TRACE_TAGS]: [...BASE_TAGS, "workflow-failure", ...(observationRunKind() === "scripted_test" ? ["scripted-test"] : [])],
+    };
+    ensureRuntime();
+    const root = startObservation(name, {metadata: lineage}, {asType: "span", startTime: startedAt});
+    const {traceId, spanId} = root.otelSpan.spanContext();
+    if (hasKafkaTiming) {
+      const stage = startObservation("Kafka callback persisted", {
+        metadata: {message_id: receipt.message_id, topic: "topic" in receipt ? receipt.topic : undefined},
+        output: {status: "persisted"},
+      }, {asType: "span", startTime: startedAt, parentSpanContext: root.otelSpan.spanContext()});
+      stage.end(new Date(recorded));
+    }
+    let diagnosisStatus: string | undefined;
+    return {
+      traceContext: {trace_id: traceId, parent_span_id: spanId},
+      async diagnose(role, work) {
+        const tool = root.startObservation("Workflow failure diagnosis", {
+          metadata: {subagent_role: role, task_id: details.task_id},
+        }, {asType: "tool"});
+        const diagnosisSpanId = tool.otelSpan.spanContext().spanId;
+        publishParentContext(tool, recorder.conversationId);
+        try {
+          const result = await work();
+          diagnosisStatus = result.status;
+          tool.update({
+            output: {status: result.status},
+            ...(result.status === "unavailable" ? {level: "WARNING", statusMessage: "Diagnosis unavailable"} : {}),
+          });
+          return result;
+        } catch (error) {
+          diagnosisStatus = "error";
+          tool.update({level: "ERROR", statusMessage: "Diagnosis interrupted"});
+          throw error;
+        } finally {
+          if (process.env[ENV_PARENT_SPAN_ID] === diagnosisSpanId) withdrawParentContext();
+          tool.end();
+        }
+      },
+      finish(status) {
+        root.update({
+          output: {status, diagnosis_status: diagnosisStatus},
+          ...(status === "failed" ? {level: "ERROR"} :
+            diagnosisStatus === "unavailable" ? {level: "WARNING"} : {}),
+        }).end();
+        void flush();
+      },
+    };
+  };
+
   pi.on("session_start", async (_event, ctx) => {
     debug("session_start");
     if (ctx.hasUI) ctx.ui.setStatus("langfuse", "langfuse ✓");
@@ -680,9 +752,10 @@ export default function (
     const isSubagent = Boolean(inheritedParent || subagent);
     const traceSessionId = inheritedParent?.sessionId
       ?? (recorder?.parentContext ? recorder.conversationId : subagent?.conversationId ?? sessionId);
+    const parentOwnsTrace = inheritedParent || (event.messageType !== "user" && recorder?.parentContext);
     traceAttributes = {
-      ...(inheritedParent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : TRACE_NAME }),
-      ...(inheritedParent ? {} : {
+      ...(parentOwnsTrace ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : TRACE_NAME }),
+      ...(parentOwnsTrace ? {} : {
         [LangfuseOtelSpanAttributes.TRACE_INPUT]: JSON.stringify({ role: event.messageType, content: userText }),
       }),
       [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: traceSessionId,

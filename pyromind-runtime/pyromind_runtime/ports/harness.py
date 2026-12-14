@@ -18,7 +18,10 @@ from pyromind_runtime.domain.snapshot import (
     OperationActivity,
     WorkflowState,
 )
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    TaskCorrelation,
+    WorkflowCallbackReceipt,
+)
 from pyromind_runtime.ports.storage import DatasetReplayReader, WorkflowStorageReader
 
 
@@ -120,6 +123,15 @@ class ExternalTaskNotification(ContractModel):
     status: str = Field(min_length=1)
     output_dir: str | None = None
     error_summary: str | None = None
+    diagnosis_role: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    callback_receipt: WorkflowCallbackReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    callback_recorded_at: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     visible_text: str | None = None
     hidden_text: str
     trigger_turn: bool = True

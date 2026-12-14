@@ -112,15 +112,20 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             )
             assert created.status_code == 201, created.text
             assert created.json()["conversation_id"]
-            assert ECHOMIND_PRODUCT_PROFILE.delegated_roles == ()
             session = adapter._sessions[created.json()["conversation_id"]]
+            assert adapter._delegated_definitions(session) == [
+                {
+                    "name": "workflow_failure_diagnosis",
+                    "tools": ["inspect_workflow_task"],
+                    "skills": [],
+                }
+            ]
             assert created.json()["preparation"]["phase"] == "collecting"
             assert {"read", "find", "grep", "write", "edit", "terminal"} <= set(
                 session.config["tool_allowlist"]
             )
             assert not {
                 "ls",
-                "subagent",
                 "propose_runtime_resources",
             }.intersection(session.config["tool_allowlist"])
             ensure = AsyncMock(return_value={"sandbox_id": "preparation-sandbox"})
@@ -139,7 +144,16 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
                     user_id="42", profile_id=ECHOMIND_PRODUCT_PROFILE.profile_id
                 ),
             )
-            native = {"read", "find", "grep", "write", "edit", "terminal", "ask_user"}
+            native = {
+                "read",
+                "find",
+                "grep",
+                "write",
+                "edit",
+                "terminal",
+                "ask_user",
+                "subagent",
+            }
             assert set(session.config["tool_allowlist"]) == set(
                 ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
             )
@@ -154,7 +168,13 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             assert {item["name"] for item in adapter._tool_specs(session)} == (
                 expected_tools - echo_sdk_tools
             )
-            assert not (session.workspace_root / "pi" / "subagents").exists()
+            assert (
+                session.workspace_root
+                / "pi"
+                / "agent"
+                / "agents"
+                / "workflow_failure_diagnosis.md"
+            ).is_file()
 
             execute = AsyncMock(
                 return_value={

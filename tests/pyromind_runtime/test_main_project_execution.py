@@ -455,7 +455,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                     development_tool_allowlist=profile.development_tool_allowlist,
                     development_skill_allowlist=profile.development_skill_allowlist,
                     development_product_instructions=profile.development_product_instructions,
-                    delegated_roles=(),
+                    delegated_roles=profile.delegated_roles,
                     command_allowlist=profile.command_allowlist,
                     product_instructions=profile.instructions,
                     model_configuration={
@@ -504,7 +504,10 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                 assert ECHOMIND_PRODUCT_PROFILE.instructions not in preparation_prompt
                 assert preparation_prompt.count("[[echomind:reply]]") == 1
                 assert "update_plan" not in preparation_prompt
-            assert set(re.findall(r"<name>([^<]+)</name>", preparation_prompt)) == set(
+            preparation_skills = preparation_prompt.split("<available_skills>")[
+                1
+            ].split("</available_skills>")[0]
+            assert set(re.findall(r"<name>([^<]+)</name>", preparation_skills)) == set(
                 profile.skill_allowlist
             )
             assert "frozen-reward-evaluation" not in preparation_prompt
@@ -660,7 +663,10 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                     profile.development_product_instructions
                     in requests[-1]["messages"][0]["content"]
                 )
-            assert set(re.findall(r"<name>([^<]+)</name>", execution_prompt)) == set(
+            execution_skills = execution_prompt.split("<available_skills>")[1].split(
+                "</available_skills>"
+            )[0]
+            assert set(re.findall(r"<name>([^<]+)</name>", execution_skills)) == set(
                 profile.development_skill_allowlist
             )
             (training,) = (
@@ -697,7 +703,14 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             )
             assert replay["id"] == legacy["id"]
             assert len(studio.submissions) == 1 and len(jobs) == 2
-            assert not (root / scope / "pi" / "subagents").exists()
+            assert (
+                root
+                / scope
+                / "pi"
+                / "agent"
+                / "agents"
+                / "workflow_failure_diagnosis.md"
+            ).is_file()
             for presentation in presentation_requests:
                 assert {tool["function"]["name"] for tool in presentation["tools"]} == {
                     "inspect_dashboard",
@@ -706,7 +719,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             for model_request in requests:
                 names = {tool["function"]["name"] for tool in model_request["tools"]}
                 assert {"find", "grep", "terminal"} <= names
-                assert {"subagent", "ls", "bash"}.isdisjoint(names)
+                assert {"inspect_workflow_task", "ls", "bash"}.isdisjoint(names)
             assert all(e.payload.get("category") != "subagent" for e in events)
             queued = EnqueueTaskCommand(
                 command_id="additional", instruction="Review the reports"
@@ -867,7 +880,9 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
         assert "Stage Report Agent owns RSI HTML dashboards" in (
             adapter.session_policies[-1][1].product_instructions or ""
         )
-        assert store.access_policy()["delegated_roles"] == ()
+        assert store.access_policy()["delegated_roles"] == (
+            "workflow_failure_diagnosis",
+        )
         snapshot = await runtime.get_snapshot(scope, context)
         assert snapshot.project is not None
         assert snapshot.project.plan == ready_request.plan

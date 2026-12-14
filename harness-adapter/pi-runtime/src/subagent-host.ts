@@ -36,7 +36,8 @@ export function prepareSubagentEnvironment(workspace: string, definitions?: Suba
   process.env.PYROMIND_SUBAGENT_SOCKET = `/tmp/pyromind-pi-${createHash("sha256").update(workspace).digest("hex").slice(0, 24)}.sock`;
   for (const role of Object.keys(ROLE_TOOLS)) {
     const extension = subagentModule(role === "search" ? "subagent-search-extension" : "subagent-general-extension");
-    writeFileSync(join(agentDir, "agents", `${role}.md`), readBundledSubagentRole(role).replace("{{extension}}", extension), { mode: 0o600 });
+    const prompt = readBundledSubagentRole(role).replace("{{extension}}", extension);
+    writeFileSync(join(agentDir, "agents", `${role}.md`), definitions ? prompt.replace("advertise: true", "advertise: false") : prompt, { mode: 0o600 });
   }
   if (definitions) writeSubagentRoles(agentDir, definitions, subagentModule("subagent-child-extension"));
   writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ subagents: {
@@ -250,6 +251,28 @@ export class SubagentHost {
   async notifyRecipient(params: JsonObject): Promise<JsonObject> {
     if (!this.recipients) return { accepted: false, reason: "subagents_not_ready" };
     return this.recipients.notify(params);
+  }
+
+  async runForeground(role: string, task: string, signal: AbortSignal): Promise<string> {
+    const session = this.session;
+    const tool = session?.getToolDefinition("subagent");
+    if (!session || !tool || !Object.hasOwn(this.roleTools, role)) {
+      throw new Error("Requested subagent is unavailable");
+    }
+    const callId = randomUUID();
+    const input = {agent: role, task, async: false};
+    this.observeCall(callId, input);
+    let result;
+    try {
+      result = await tool.execute(callId, input, signal,
+        update => this.observeProgress(update, callId), session.extensionRunner.createToolContext(callId, signal));
+    } catch (error) {
+      this.observeResult(undefined, callId, true);
+      throw error;
+    }
+    this.observeResult(result, callId);
+    if (isRecord(result) && result.isError === true) throw new Error("Subagent tool returned an error");
+    return redactSignedUrls(displayText(result)).slice(0, 16000);
   }
 
   filterCompletion = (message: CompletionMessage): CompletionMessage | undefined => {

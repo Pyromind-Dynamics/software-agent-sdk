@@ -10,6 +10,15 @@ from pydantic import Field, ValidationError, field_validator, model_validator
 from pyromind_runtime.domain.base import ContractModel
 
 
+WORKFLOW_FAILURE_DIAGNOSIS_ROLE = "workflow_failure_diagnosis"
+
+
+class WorkflowCallbackReceipt(ContractModel):
+    message_id: str
+    topic: str | None = None
+    received_at_ms: int
+
+
 class TaskOrigin(ContractModel):
     type: Literal["main", "subagent"] = "main"
     subagent_id: str | None = Field(default=None, min_length=1)

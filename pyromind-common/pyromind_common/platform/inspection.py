@@ -63,6 +63,23 @@ def workflow_execution_state(status: str | None) -> WorkflowExecutionState:
     return "unknown"
 
 
+def format_workflow_errors(value: object) -> str | None:
+    """Render recorded errors while preserving the platform's truncation flag."""
+    if isinstance(value, str):
+        return value.strip() or None
+    entries = value if isinstance(value, list) else [value]
+    messages = []
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(
+            message := entry.get("message"), str
+        ):
+            continue
+        if message.strip():
+            suffix = " [truncated]" if entry.get("truncated") is True else ""
+            messages.append(message.strip() + suffix)
+    return "\n".join(messages) or None
+
+
 class WorkflowNodeStatus(BaseModel):
     node_id: str
     node_code: str | None = None
@@ -70,12 +87,14 @@ class WorkflowNodeStatus(BaseModel):
     node_type: str | None = None
     raw_status: str | None = None
     state: WorkflowExecutionState = "unknown"
+    error: str | None = None
 
 
 class WorkflowTaskInspection(BaseModel):
     task_id: str
     task_status: str | None = None
     task_state: WorkflowExecutionState = "unknown"
+    error: str | None = None
     nodes: list[WorkflowNodeStatus] = Field(default_factory=list)
     node_status_available: bool = False
     failed_nodes: list[WorkflowNodeStatus] = Field(default_factory=list)
@@ -131,6 +150,7 @@ class _Node(_ResponseModel):
     )
     properties: _NodeProperties = Field(default_factory=_NodeProperties)
     data: _NodeData = Field(default_factory=_NodeData)
+    error: object = None
 
     def inspect(self, definition: _Node | None = None) -> WorkflowNodeStatus:
         raw = self.properties.dystatus or self.status or self.data.status
@@ -159,6 +179,7 @@ class _Node(_ResponseModel):
             ),
             raw_status=raw,
             state=workflow_execution_state(raw),
+            error=format_workflow_errors(self.error),
         )
 
 
@@ -171,6 +192,7 @@ class _Task(_ResponseModel):
     status: str | None = None
     nodes: list[_Node] | None = None
     workflow: _Workflow | None = None
+    error: object = None
 
     def inspect(self) -> WorkflowTaskInspection:
         definitions = self.workflow.nodes if self.workflow is not None else []
@@ -187,6 +209,7 @@ class _Task(_ResponseModel):
             task_id=self.task_id,
             task_status=self.status,
             task_state=workflow_execution_state(self.status),
+            error=format_workflow_errors(self.error),
             nodes=nodes,
             node_status_available=bool(nodes)
             and all(node.raw_status is not None for node in nodes),

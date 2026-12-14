@@ -60,10 +60,22 @@ export interface RecorderOptions {
   readFile?: (path: string, limit: number) => Promise<Buffer>;
 }
 
+export interface WorkflowDiagnosisResult {
+  status: "completed" | "reused" | "cancelled" | "unavailable";
+  result?: string;
+}
+
+export interface WorkflowCallbackObservation {
+  traceContext: {trace_id: string; parent_span_id: string};
+  diagnose(role: string, work: () => Promise<WorkflowDiagnosisResult>): Promise<WorkflowDiagnosisResult>;
+  finish(status: string): void;
+}
+
 export class ObservationRecorder {
   root?: LangfuseSpan;
   parentContext?: SpanContext;
   generation?: LangfuseGeneration;
+  startWorkflowCallback?: (notificationId: string, details: Record<string, unknown>) => WorkflowCallbackObservation;
   private readonly tools = new Map<string, LangfuseTool>();
   private readonly hookChecks = new Map<string, unknown[]>();
   private readonly blockedCalls = new Set<string>();

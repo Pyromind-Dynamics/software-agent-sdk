@@ -2,11 +2,15 @@ import base64
 import json
 import zlib
 from enum import StrEnum
+from time import time_ns
 
 from pyromind_sdk.client.models import StudioTaskStatus
 
 from pyromind_agent_server.kafka_bus.evaluation_events import (
+    MAX_DECODED_FIELD_BYTES,
+    MAX_WORKFLOW_ERROR_CHARS,
     record_evaluation_event,
+    summarize_workflow_errors,
     unpack_field,
 )
 from pyromind_agent_server.kafka_bus.kafka_handler import MessageHandler
@@ -15,10 +19,15 @@ from pyromind_agent_server.kafka_bus.message_event import MessageEvent
 from pyromind_agent_server.workflow_status import (
     dispatch_workflow_status as deliver_workflow_status,
 )
+from pyromind_common.platform.inspection import format_workflow_errors
 from pyromind_common.sdk.logger import get_logger
 from pyromind_common.sdk.utils import env_util
 from pyromind_common.sdk.utils.env_util import get_pod_name
-from pyromind_runtime.domain.task_correlation import parse_task_correlation
+from pyromind_common.sdk.utils.redact import redact_text_secrets
+from pyromind_runtime.domain.task_correlation import (
+    WorkflowCallbackReceipt,
+    parse_task_correlation,
+)
 
 
 logger = get_logger(__name__)
@@ -68,18 +77,12 @@ class StudioWorkflowNotifyHandler(MessageHandler):
         没有对应会话，``deliver_workflow_status`` 返回 ``unknown_conversation``，
         直接结束处理，不重试，也不进入死信队列。
 
-        ``event.data`` 的预期结构::
-
-            {
-                "task_id": ...,
-                "status": ...,
-                "out_id": "<序列化为 JSON 的 TaskCorrelation>",
-                "error_msg": ...,
-                ...
-            }
+        新版信封在顶层携带 task_id 和 out_id，状态和错误保存在 data。
+        旧版嵌套位置仍可用于重放。
 
         仅接受携带版本信息的 Agent JSON 回传地址。
         """
+        received_at_ms = time_ns() // 1_000_000
         if record_evaluation_event(event):
             return
         if event.event_type != TrainingTaskEventType.TRAINING_TASK_STATUS_CHANGED:
@@ -132,9 +135,23 @@ class StudioWorkflowNotifyHandler(MessageHandler):
         ):
             return
 
-        # error_msg 是 base64+zlib 压缩的 JSON，_decode_error_msg 会解压成可读文本
-        error_log = _decode_error_msg(
-            message_data.get("error_msg") or message_data.get("error")
+        error_log = summarize_workflow_errors(message_data) or _decode_error_msg(
+            message_data.get("error_msg")
+        )
+        receipt = (
+            WorkflowCallbackReceipt(
+                message_id=event.message_id,
+                topic=event.topic,
+                received_at_ms=received_at_ms,
+            )
+            if event.message_id
+            and status
+            in {
+                StudioTaskStatus.FAILED,
+                StudioTaskStatus.ERROR,
+                StudioTaskStatus.TERMINATED,
+            }
+            else None
         )
 
         result = await deliver_workflow_status(
@@ -150,6 +167,7 @@ class StudioWorkflowNotifyHandler(MessageHandler):
             from_workflow_debug=correlation.task_kind == "workflow_debug",
             correlation=correlation,
             trusted_platform=True,
+            **({"callback_receipt": receipt} if receipt else {}),
         )
 
         # Broadcast: other pods normally hit unknown_conversation — that is OK.
@@ -203,30 +221,26 @@ def _decode_error_msg(raw: object | None) -> str | None:
     Returns a human-readable string, or None if empty/undecodable.
     """
     if isinstance(raw, dict):
-        value = unpack_field(raw)
-        return value[:16000] if isinstance(value, str) else None
-    if raw is None:
+        text = format_workflow_errors(unpack_field(raw))
+        return redact_text_secrets(text)[:MAX_WORKFLOW_ERROR_CHARS] if text else None
+    if not isinstance(raw, str):
         return None
-    raw_str = str(raw).strip()
-    if not raw_str:
+    raw = raw.strip()
+    if not raw or len(raw) > MAX_DECODED_FIELD_BYTES:
         return None
 
-    # Try decompress (base64 → zlib → JSON)
     try:
-        decoded_bytes = base64.b64decode(raw_str)
-        decompressed = zlib.decompress(decoded_bytes)
-        data = json.loads(decompressed.decode("utf-8"))
-        if not data:
+        codec = zlib.decompressobj()
+        decoded = codec.decompress(base64.b64decode(raw), MAX_DECODED_FIELD_BYTES)
+        if not codec.eof or codec.unused_data:
             return None
-        # Format: {"node_code": ["line1", ...]} → readable text
-        parts: list[str] = []
-        for node_code, lines in data.items():
-            parts.append(f"--- {node_code} ---")
-            if isinstance(lines, list):
-                parts.extend(lines[-50:])  # last 50 lines per node
-            else:
-                parts.append(str(lines))
-        return "\n".join(parts)
-    except Exception:
-        # Not compressed or decode failed — return raw string as fallback
-        return raw_str
+        data = json.loads(decoded)
+    except (ValueError, zlib.error):
+        return redact_text_secrets(raw)[:MAX_WORKFLOW_ERROR_CHARS]
+    if not isinstance(data, dict) or not data:
+        return None
+    parts: list[str] = []
+    for node_code, lines in data.items():
+        parts.append(f"--- {node_code} ---")
+        parts.extend(map(str, lines[-50:] if isinstance(lines, list) else [lines]))
+    return redact_text_secrets("\n".join(parts))[:MAX_WORKFLOW_ERROR_CHARS]

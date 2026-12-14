@@ -25,7 +25,10 @@ from pyromind_runtime.domain.preparation import (
     ProjectView,
 )
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    TaskCorrelation,
+    WorkflowCallbackReceipt,
+)
 from pyromind_runtime.domain.user_input import PendingUserInput
 
 
@@ -252,6 +255,9 @@ class ExternalTaskState(ContractModel):
     completion_result: JsonObject = Field(default_factory=dict)
     resume_auto_run: bool = True
     error_summary: str | None = None
+    callback_receipt: WorkflowCallbackReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     def workflow_completion_text(self) -> str | None:
         labels = {

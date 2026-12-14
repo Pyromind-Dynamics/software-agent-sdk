@@ -539,7 +539,8 @@ def test_preparation_policy_is_trusted_profile_configuration():
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
     assert policy is not None
     roles = ECHOMIND_PRODUCT_PROFILE.delegated_roles
-    assert roles == policy.allowed_roles == ()
+    assert policy.allowed_roles == ()
+    assert [role.name for role in roles or ()] == ["workflow_failure_diagnosis"]
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
     assert policy is not None
     eval_tasks = {
@@ -604,7 +605,6 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert {"read", "find", "grep", "write", "edit", "terminal"} <= tools
     assert not {
         "ls",
-        "subagent",
         "sandbox_create",
         "df_submit_evaluation",
         "request_experiment_task",
@@ -621,6 +621,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "edit",
         "terminal",
         "ask_user",
+        "subagent",
         "get_storage_url",
         "propose_runtime_resources",
         "graph_repair_proposal",
@@ -631,7 +632,6 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "df_stop_task",
         "validate_workflow_dsl",
         "submit_workflow",
-        "inspect_workflow_task",
         "training_analysis",
         "product_versions",
     }
@@ -721,7 +721,9 @@ def test_execution_capabilities_are_profile_owned_and_cannot_be_model_supplied()
     roles = {role.name: role for role in ECHOMIND_PRODUCT_PROFILE.delegated_roles or ()}
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
     assert policy is not None
-    assert not roles and policy.allowed_roles == ()
+    assert set(roles) == {"workflow_failure_diagnosis"}
+    assert roles["workflow_failure_diagnosis"].tools == ("inspect_workflow_task",)
+    assert policy.allowed_roles == ()
     assert all(not node.roles for node in policy.workflow_nodes)
     assert {node.id for node in policy.workflow_nodes if node.tasks} == {
         "init",

@@ -368,9 +368,11 @@ from pyromind_runtime.domain.storage_paths import (
 )
 from pyromind_runtime.domain.task_correlation import (
     PLATFORM_TASK_KINDS,
+    WORKFLOW_FAILURE_DIAGNOSIS_ROLE,
     ProjectTaskReference,
     TaskCorrelation,
     TaskOrigin,
+    WorkflowCallbackReceipt,
     parse_task_correlation,
 )
 from pyromind_runtime.domain.training_evaluation import CheckpointArtifact
@@ -885,12 +887,17 @@ class ConversationRuntime:
                     for role in policy.delegated_roles or ()
                     if isinstance(name := role.get("name"), str)
                 }
+                diagnosis_role = roles.pop(WORKFLOW_FAILURE_DIAGNOSIS_ROLE, None)
+                saved_roles.discard(WORKFLOW_FAILURE_DIAGNOSIS_ROLE)
                 refreshed_roles = (
                     tuple(role for name, role in roles.items() if name in saved_roles)
                     if saved_roles and saved_roles <= roles.keys()
                     else None
                 )
-                retire_roles = policy.delegated_roles == ()
+                retire_roles = policy.delegated_roles is not None and not roles
+                next_roles = () if retire_roles else refreshed_roles
+                if diagnosis_role is not None:
+                    next_roles = (*(next_roles or ()), diagnosis_role)
                 if retire_roles and active and saved_roles:
                     legacy = await self._load_saved_snapshot(
                         conversation_id, store, context
@@ -915,7 +922,7 @@ class ConversationRuntime:
                         "product_instructions": instructions
                         if refreshed_roles or retire_roles
                         else None,
-                        "delegated_roles": () if retire_roles else refreshed_roles,
+                        "delegated_roles": next_roles,
                     }
                 )
             handle = SessionHandle(
@@ -3182,9 +3189,12 @@ class ConversationRuntime:
     ) -> dict[str, str]:
         store = await self._authorized_store(conversation_id, context)
         policy = store.preparation_policy()
-        if (policy and policy.allowed_roles) or store.access_policy()[
-            "delegated_roles"
-        ]:
+        roles = set(store.access_policy()["delegated_roles"] or ())
+        if (
+            (policy and policy.allowed_roles)
+            or roles - {WORKFLOW_FAILURE_DIAGNOSIS_ROLE}
+            or (context.task_origin is not None and context.task_origin.type != "main")
+        ):
             raise PermissionError("platform SDK context requires a single Main agent")
         if store.harness_id() not in self.adapters:
             raise PermissionError("retired conversations cannot create platform tasks")
@@ -7154,6 +7164,20 @@ class ConversationRuntime:
             "error_summary": error_summary,
             "artifact_ids": await asyncio.to_thread(references),
         }
+        diagnosis_role = None
+        if (
+            auto_run
+            and status in {"failed", "stopped", "terminated"}
+            and task.kind in PLATFORM_TASK_KINDS
+            and WORKFLOW_FAILURE_DIAGNOSIS_ROLE
+            in (store.access_policy()["delegated_roles"] or ())
+        ):
+            diagnosis_role = WORKFLOW_FAILURE_DIAGNOSIS_ROLE
+            facts["diagnosis_instruction"] = (
+                "Use the callback diagnosis returned by the workflow failure "
+                "subagent before deciding on a repair or retry. If diagnosis failed, "
+                "report the blocker or retry the same read-only diagnosis via subagent."
+            )
         if auto_run and status in _TERMINAL_EXTERNAL_TASK_STATUSES:
             facts["reporting_instruction"] = (
                 "Tell the user what you verified and what happened next in a public "
@@ -7212,6 +7236,11 @@ class ConversationRuntime:
             run_id=task.run_id,
             status=status,
             error_summary=error_summary,
+            diagnosis_role=diagnosis_role,
+            callback_receipt=task.callback_receipt if diagnosis_role else None,
+            callback_recorded_at=task.updated_at
+            if diagnosis_role and task.callback_receipt
+            else None,
             output_dir=task.output_dir,
             trigger_turn=auto_run,
             blocks_origin_turn=blocks_origin_turn,
@@ -12445,6 +12474,7 @@ class ConversationRuntime:
         completion_result: JsonObject | None = None,
         correlation: TaskCorrelation | None = None,
         trusted_platform: bool = False,
+        callback_receipt: WorkflowCallbackReceipt | None = None,
     ) -> ProductEvent:
         """Persist one callback and notify its owning harness at most once."""
         if correlation is not None:
@@ -12505,6 +12535,15 @@ class ConversationRuntime:
                             "error_summary": _controlled_error(error_summary),
                             "auto_run": auto_run,
                             "trusted_platform": trusted_platform,
+                            **(
+                                {
+                                    "callback_receipt": callback_receipt.model_dump(
+                                        mode="json"
+                                    )
+                                }
+                                if callback_receipt
+                                else {}
+                            ),
                         },
                     )
                 )
@@ -12599,6 +12638,11 @@ class ConversationRuntime:
             if completion_result is not None
             else task.completion_result,
             "error_summary": _controlled_error(error_summary),
+            **(
+                {"callback_receipt": callback_receipt.model_dump(mode="json")}
+                if callback_receipt and terminal
+                else {}
+            ),
         }
         event = ProductEvent(
             event_id=(
@@ -12798,6 +12842,7 @@ class ConversationRuntime:
                 and event.payload.get("trusted_platform") is not True
             ):
                 continue
+            receipt = event.payload.get("callback_receipt")
             try:
                 await self.deliver_external_task_status(
                     conversation_id,
@@ -12809,6 +12854,9 @@ class ConversationRuntime:
                     correlation=TaskCorrelation.model_validate(
                         event.payload["correlation"]
                     ),
+                    callback_receipt=WorkflowCallbackReceipt.model_validate(receipt)
+                    if receipt is not None
+                    else None,
                 )
             except PermissionError:
                 logger.warning("Rejected external task observation for %s", identity)
