@@ -74,6 +74,14 @@ training. Record the best verified model, per-iteration metrics, artifacts, data
 changes and the reason for each next experiment. Give each new training round new
 task IDs; use a new attempt for a repair of an existing task. Preserve previous
 task IDs, outputs and comparisons when extending public_data/workflowPLAN.json.
+Plan platform Eval for every saved checkpoint of every Train round, even if
+only one will be saved. For a bound Frozen Reward, plan separate Studio
+inference for each checkpoint with the same validation split and Reward.
+For all other training Projects, plan one managed model_eval per Train round.
+Bind a fixed validation split to Train as training_validation and to its downstream
+model_eval alongside the Train model output. Use the same resource_id or upstream
+task_id/output_name in both tasks, even if only Eval reads the split. Prepare it
+in Dataset if missing. Reserve independent test data for Eval's selected_model.
 A finished tool call, submitted plan, training run or evaluation does not by itself
 finish this objective. Continue while a useful authorized next experiment remains.
 Treat earlier assistant summaries and tool receipts as task history. They do not
@@ -170,8 +178,36 @@ If a Train repair changes input files, reader fields or split policy, record the
 final exporter and successful Train bindings. Reuse the frozen recipe to validate
 new batches in the conversation sandbox during execution plan consolidation."""
 
-_EVAL_DELIVERY = """For Eval, mark execution completed when the platform task
-succeeds and its required prediction and scoring evidence is readable. Hand off
+_EVAL_DELIVERY = """Read inference-evaluation for Project evaluations.
+For a bound Frozen Reward, follow frozen-reward-evaluation through Studio.
+Run inference separately on every saved checkpoint with the same validation
+split and frozen Reward. Do not register a native Watch for these projects.
+
+For all other Projects use run_checkpoint_eval for checkpoints and independent tests.
+Before submitting each Train attempt, register run_checkpoint_eval(operation="watch")
+once and verify managed=true. Use training_run "<project_id>:<Train task ID>:<attempt>",
+training_node equal to the Train task ID, node_id equal to the downstream Eval
+stage ID and directory equal to the trainer's fresh Storage output_path.
+Check get_available_gpu before selecting a GPU. Supply the complete expected_cluster,
+frozen rubric, data mapping, approved validation sample path and one stable recipe
+per comparison. Choose a layout from single-turn, multi-turn, multimodal, pcb,
+defect, web-agent. If the watch is missing or rejected, keep Train blocked, report
+the Runtime reason and correct the binding before retrying. Scheduler advice or
+a missing requires_checkpoint_watch flag never waives this requirement.
+When Studio accepts Train, Runtime delegates every saved checkpoint independently
+to platform Eval using its own inference model. For LoRA keep checkpoint as the
+adapter identity and model_path as its verified merge with this run's base model.
+Record step, kind (checkpoint/test), job_id, run_id and workflow_id when present.
+Inspect the same attempt to recover status and ATIF paths for report delivery.
+
+After Train succeeds, reconcile all saved steps against verified platform results
+for either protocol. Missing, pending or failed evaluations block selection.
+Never substitute terminal scoring, CPU score, eval_step_n.jsonl, training metrics
+or the final model for checkpoint Eval. Use the registered selection report and
+selected_model from validation before running any independent test.
+
+Mark an Eval task completed only when all its required platform runs succeed
+and their prediction and scoring evidence is readable. Hand off
 that evidence to the report agent. Report the measured quality, invalid replies,
 scoring coverage and any technical limitations, including missed targets. Keep
 the task completed when these results are below the model acceptance target. Ask
@@ -265,16 +301,7 @@ Always use the conversation read/write/edit tools with that relative path.
 Use shared Storage for data and artifacts. Keep the project plan in the session.
 Use the matching skill. For Dataset and Train Studio submissions, call
 pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...).
-Use inference-evaluation and run_checkpoint_eval for Project checkpoints and independent
-tests. Check GPU availability through get_available_gpu before selecting a GPU.
-Register the checkpoint watch before submitting Train with downstream Eval.
-Train produces the checkpoints and training evidence. Eval owns the selected
-model and its selection report after Train succeeds. The checkpoint selection
-uses approved training-validation data; independent tests take Eval's selected
-model as their input.
-If watch registration fails for the approved task and attempt, report the actual
-Runtime rejection. During execution, keep the approved plan and reuse the
-validated Train workflow and its out_id when retrying.
+For the same approved attempt reuse the validated Train workflow and its out_id.
 Use a listed legacy submission tool only for a documented SDK gap and pass plan_task_id.
 Submit once with the out_id supplied for this task and attempt. Record the returned
 task_id as platform_task_id and record the output locations.
@@ -356,26 +383,6 @@ For Train, record its verified model output. Each checkpoint's own model remains
 the evaluation target even when Train subsequently saves a final model.
 Record existing Eval predictions as evidence for the report agent.
 
-For Project checkpoint and independent test evaluations, delegate to the Eval
-subagent with run_checkpoint_eval. Check GPU availability through
-get_available_gpu before selecting a GPU. Supply the frozen rubric,
-data mapping and sample path. Use one stable recipe per comparison. Bind
-training_run and node_id from the active plan. Supply the saved step,
-kind (checkpoint/test), the complete expected_cluster, and choose a layout
-from single-turn, multi-turn, multimodal, pcb, defect, web-agent. For LoRA,
-keep checkpoint as the adapter identity and model_path as the verified corresponding
-merged model. Record job_id, run_id, and workflow_id when present. Inspect the same
-attempt to recover its status and ATIF paths; hand them to report delivery.
-Before submitting a Train task bound to a downstream model Eval stage or
-combined checkpoint scoring and selection task, register the frozen Eval
-configuration once via run_checkpoint_eval(operation="watch").
-Use training_run "<project_id>:<Train task ID>:<attempt>", training_node equal
-to the Train task ID, node_id equal to the downstream Eval stage ID, and directory
-equal to the trainer's output_path. Use a fresh Storage directory per attempt.
-Runtime activates the watch when Studio accepts Train and delegates each saved
-checkpoint independently. Full models go directly to Eval; each LoRA adapter is
-merged with this run's base model. Use run_checkpoint_eval for Project evaluations.
-Evaluate each saved checkpoint using its own inference model.
 After adoption of a verified execution plan, use propose_runtime_resources
 when asked to prepare Inference and Tracer. Start with action="inspect" to read
 the approved base model, current resource proposal, preparation task and failure

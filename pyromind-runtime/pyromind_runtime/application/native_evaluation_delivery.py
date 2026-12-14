@@ -2,7 +2,12 @@
 
 from pathlib import PurePosixPath
 
-from pyromind_runtime.application.checkpoint_summary import checkpoint_attempt_matches
+from pyromind_runtime.application.checkpoint_summary import (
+    checkpoint_attempt_matches,
+    checkpoint_comparison_error,
+    comparison_evidence,
+    verified_checkpoint_execution,
+)
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     evaluation_dataset_path,
@@ -18,6 +23,47 @@ from pyromind_runtime.domain.storage_paths import to_storage_api_path
 
 
 CheckpointModels = set[tuple[str, str, int | None]]
+
+
+def verified_checkpoint_selection(
+    watch: dict, attempts: list[dict], steps: set[int], summary: dict | None
+) -> dict | None:
+    """Only select a model from the current, complete platform comparison."""
+    if (
+        not summary
+        or not isinstance(summary.get("path"), str)
+        or not summary["path"]
+        or summary.get("error")
+        or summary.get("failed_steps")
+    ):
+        return None
+    # Historical comparisons can predate the ledger of observed steps.
+    if steps:
+        reports = comparison_evidence(watch, attempts, steps)
+        if (
+            reports is None
+            or checkpoint_comparison_error(watch, reports)
+            or [report["attempt_id"] for report in reports]
+            != summary.get("attempt_ids")
+        ):
+            return None
+    selected = [
+        row
+        for row in attempts
+        if row["training_run"] == watch["training_run"]
+        and checkpoint_attempt_matches(watch, row)
+        and row["kind"] == "checkpoint"
+        and row["step"] == summary.get("selected_step")
+        and row["id"] in summary.get("attempt_ids", [])
+        and row["status"] == "completed"
+    ]
+    if len(selected) != 1:
+        return None
+    [row] = selected
+    identity = verified_checkpoint_execution(row)
+    if identity is None or identity["model_path"] != summary.get("selected_model"):
+        return None
+    return row
 
 
 def watched_checkpoint_models(
@@ -131,7 +177,7 @@ def completed_model_evaluations(
         checkpoint = row["kind"] == "checkpoint"
         required = checkpoint_tasks if checkpoint else model_tasks
         task = tasks.get(row["node"])
-        if task is None:
+        if task is None or (checkpoint and task.id not in required):
             candidates = [
                 task
                 for task in tasks.values()
@@ -141,6 +187,8 @@ def completed_model_evaluations(
                 continue
             [task] = candidates
         if task is None or task.id not in required:
+            continue
+        if not checkpoint and watched_models is not None and task.id in watched_models:
             continue
         expected = evaluation_training_runs(project, task.id, runs)
         if config.get("training_run") not in expected:

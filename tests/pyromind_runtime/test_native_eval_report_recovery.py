@@ -328,7 +328,6 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
     await runtime._register_checkpoint_comparisons(store, context)
     valid = evidence in {
         "verified",
-        "failed_sibling",
         "partial_checkpoint",
         "stale_platform",
     }
@@ -502,7 +501,10 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
     runtime.checkpoint_evaluations = ledger
     checkpoint = "/workspace/train/checkpoint-98"
 
-    def record_test(node: str, run_id: int, studio_id: int, dataset: str, case: str):
+    def record_evaluation(
+        node: str, run_id: int, studio_id: int, dataset: str, case: str
+    ):
+        selecting = node == "eval"
         attempt_id, _ = ledger.register(
             owner=context.user_id,
             conversation=scope,
@@ -512,9 +514,16 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
             node=node,
             checkpoint=checkpoint,
             step=98,
-            kind="test",
+            kind="checkpoint" if selecting else "test",
             attempt=1,
-            config={"model_path": model_path, "sample_data": dataset},
+            config={
+                "model_path": model_path,
+                "sample_data": dataset,
+                "training_run": train.run_id,
+                "step": 98,
+                "checkpoint": checkpoint,
+                "node_id": node,
+            },
         )
         report_root = f"/evaluations/reports/run-{run_id}"
         digest = "a" * 64
@@ -545,10 +554,34 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
                 },
             },
         )
+        if selecting:
+            [watch] = ledger.watches(context.user_id, cluster)
+            ledger.remember_watch_steps(watch, {98})
+            ledger.record_summary(
+                watch,
+                {
+                    "path": "/evaluations/comparison.json",
+                    "attempt_ids": [attempt_id],
+                    "selected_step": 98,
+                    "selected_model": model_path,
+                },
+            )
         return f"/workspace{metrics}"
 
+    validation_path = "/workspace/eval/validation.jsonl"
+    ledger.watch(
+        context.user_id,
+        scope,
+        project.project_id,
+        cluster,
+        train.run_id,
+        "train",
+        "/workspace/train",
+        {"node_id": "eval", "managed": True, "sample_data": validation_path},
+    )
+    record_evaluation("eval", 257, 2429, validation_path, "verified")
     full_path = "/workspace/eval/full.jsonl"
-    subset_metrics = record_test(
+    subset_metrics = record_evaluation(
         "subset",
         258,
         2430,
@@ -581,7 +614,10 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
         assert [
             task.id
             for task, _, _ in independent_plan_steps(
-                project, saved, rows, completed_native_evaluations={subset.run_id}
+                project,
+                saved,
+                rows,
+                completed_native_evaluations={selection.run_id, subset.run_id},
             )
         ] == ["full"]
         await runtime._capture_plan_progress(active, store)
@@ -590,14 +626,14 @@ async def test_independent_test_receipt_updates_workplan_and_releases_next_eval(
         )
         full = runtime._ensure_plan_attempt(store, project, "full")
         assert full is not None
-        record_test("full", 260, 2433, full_path, "verified")
+        record_evaluation("full", 260, 2433, full_path, "verified")
         rows = await runtime._capture_plan_progress(active, store)
         assert rows is not None
         [(task, inputs, analysis)] = independent_plan_steps(
             project,
             store.load_snapshot(),
             rows,
-            completed_native_evaluations={subset.run_id, full.run_id},
+            completed_native_evaluations={selection.run_id, subset.run_id, full.run_id},
         )
         assert task.id == "final" and analysis is not None
         assert inputs == {

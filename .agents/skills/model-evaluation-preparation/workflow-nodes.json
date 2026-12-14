@@ -54,12 +54,12 @@
       "tasks": [
         {
           "id": "model_eval",
-          "description": "对计划绑定的模型和评测数据推理、评分。",
+          "description": "对计划绑定的模型和评测数据推理、评分。训练选模时逐 checkpoint 评测，独立测试使用选定模型。",
           "evaluation_target": "model"
         },
         {
           "id": "checkpoint_eval",
-          "description": "兼容已有候选评测计划。新计划评测模型选 model_eval，复用预测评分或选模选 analysis。",
+          "description": "兼容已有候选评测计划。新计划用 model_eval 评测模型和选模，用 analysis 汇总结果。",
           "evaluation_target": "model_or_predictions"
         },
         {

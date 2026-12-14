@@ -277,6 +277,8 @@ class CheckpointEvaluations:
             ).fetchall()
         for row in summaries:
             summary = json.loads(row["result"])
+            if summary.get("error"):
+                continue
             ranking = rank_checkpoint_reports(
                 summary.get("reports", []),
                 approved_order=(

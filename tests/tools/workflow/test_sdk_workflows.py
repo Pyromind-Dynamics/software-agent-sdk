@@ -44,7 +44,19 @@ PRIVATE_SUBMISSION_DETAILS = (
 )
 
 
-def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch):
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"nodeType": "ModelEvalApiNode"},
+        {
+            "nodeType": "CustomCommandCPUNode",
+            "config": {
+                "command": "python3 /workspace/eval/evaluate_predictions.py --run-id 1"
+            },
+        },
+    ],
+)
+def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch, data):
     monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
     client = MagicMock()
     with pytest.raises(PermissionError, match="run_checkpoint_eval"):
@@ -52,10 +64,46 @@ def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch):
             client,
             {
                 "name": "old-evaluation",
-                "nodes": [{"data": {"nodeType": "ModelEvalApiNode"}}],
+                "nodes": [{"data": data}],
                 "edges": [],
             },
             out_id="signed",
+        )
+    client.studio.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("trainer", "context", "out_id"),
+    [
+        ("ModelTrainSFTNode", "[]", "unknown"),
+        ("ModelTrainDPONode", "invalid", "unknown"),
+        ("ModelTrainGRPONode", None, "other-task"),
+        ("ModelTrainSFTNode", None, "wrong-kind"),
+    ],
+)
+def test_managed_training_requires_current_train_context(
+    monkeypatch, trainer, context, out_id
+):
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    if context is None:
+        context = json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "task",
+                    "attempt": 1,
+                    "out_ids": {"workflow_run": "other-task", "job": "wrong-kind"},
+                    "requires_checkpoint_watch": out_id == "wrong-kind",
+                }
+            ]
+        )
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", context)
+    client = MagicMock()
+    with pytest.raises(ValueError, match="current Train task"):
+        submit_workflow(
+            client,
+            {"nodes": [{"data": {"nodeType": trainer}}], "edges": []},
+            out_id=out_id,
         )
     client.studio.create.assert_not_called()
 
@@ -109,6 +157,7 @@ def test_managed_training_requires_a_matching_watch(monkeypatch, directory, erro
 def test_checkpoint_training_publishes_the_accepted_sdk_receipt(
     monkeypatch, tmp_path, direct_sdk, studio_http
 ):
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
     monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
     monkeypatch.setenv(
         "PYROMIND_PROJECT_EXECUTIONS",

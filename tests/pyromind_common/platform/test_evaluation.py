@@ -42,6 +42,40 @@ def test_report_runtime_check_preserves_the_failure_reason(tmp_path):
     assert "bundle is stale" not in str(caught.value)
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_managed_eval_rejects_staging_prediction_scores(monkeypatch, tmp_path, resume):
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    staging = StagingDirectory(tmp_path / "frozen", "/workspace/jobs/evaluation")
+    run_id = uuid4()
+    source = "/workspace/datasets/val.jsonl"
+    if resume:
+        staging.local.mkdir()
+        (staging.local / "evaluation-definition.json").write_text(
+            json.dumps(
+                {
+                    "kind": "prediction_evaluation",
+                    "input_path": "/datasets/val.jsonl",
+                    "run_id": str(run_id),
+                }
+            )
+        )
+        options = EvaluationOptions(
+            operation="resume", input_path=source, resume_run_id=run_id
+        )
+    else:
+        options = EvaluationOptions(
+            operation="score", input_path=source, source_manifest_path="sources.json"
+        )
+    with pytest.raises(PermissionError, match="run_checkpoint_eval"):
+        stage_evaluation(
+            options,
+            files=LocalFiles(tmp_path),
+            staging=staging,
+            runtime_dir=tmp_path,
+            run_id=run_id,
+        )
+
+
 def test_staging_rejects_custom_served_model_name_locally(tmp_path: Path):
     (tmp_path / "dataset.json").write_text('{"user_prompt_field": "prompt"}')
     (tmp_path / "evaluation.json").write_text(

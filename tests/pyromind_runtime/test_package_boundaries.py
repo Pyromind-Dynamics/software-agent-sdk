@@ -570,7 +570,13 @@ def test_preparation_policy_is_trusted_profile_configuration():
     for profile in (ECHOMIND_PRODUCT_PROFILE, selected):
         assert "get_available_gpu" in profile.instructions
         assert "Studio Init" in profile.instructions
-        assert "get_available_gpu" in (profile.development_product_instructions or "")
+        assert "training_validation" in profile.instructions
+        execution = profile.development_product_instructions
+        assert execution and "get_available_gpu" in execution
+        assert 'run_checkpoint_eval(operation="watch")' in execution
+        assert "managed=true" in execution
+        assert "every saved checkpoint" in execution
+        assert "Never substitute terminal scoring" in execution
     assert "set_preparation_plan" in selected.instructions
     assert "frozen-reward-evaluation" not in selected.instructions
     assert selected.development_product_instructions

@@ -18,11 +18,12 @@ eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
 `training_node_id` 明确目标。返回文件指纹、样例、字段和模型完整性；不能将
 不同 step 的 eval 与 checkpoint 配对。路径未解析或文件不可访问时按缺口处理。
 
-训练任务交付时保留工具返回的 `task_id`、`training_node_id`、checkpoint 和逐步预测摘要。成功返回后 Hook 用已核验的 step 登记血缘，工具回执 `lineage.status=registered` 表示完成。若返回 `pending`，可用同一任务 ID 重新发现补写，并在交付中说明仍缺的证据。
+训练任务交付时保留工具返回的 `task_id`、`training_node_id`、checkpoint 和逐步预测摘要。成功返回后 Hook 用已核验的 step 登记血缘，`lineage.status=registered` 仅表示训练血缘已登记。若返回 `pending`，可用同一任务 ID 重新发现补写，并在交付中说明仍缺的证据。
 
-已有 eval 交给 [inference-evaluation](../inference-evaluation/SKILL.md) 的
-已有预测评分入口：读取真实样例后生成一份评分脚本，计算所有 step，并复用基线预测。
-逐条预测的类别、格式和错误数量以该入口的固定评分结果为准；不能在本 Skill 中
+EchoMind 项目逐个核对本轮保存的 checkpoint 和平台 Eval 结果，只有一个 checkpoint 也要评测。已绑定 Frozen Reward 时逐个核对专用 Studio 推理回执，其余项目按 [inference-evaluation](../inference-evaluation/SKILL.md#echomind-平台评测) 检查托管 Watch。训练成功且全部结果核验通过后，才使用平台验证集选模结果。缺评时检查对应任务，不能用 `eval_step_n.jsonl`、loss、CPU 评分或终端计算代替。
+
+独立的已有预测评分任务交给 [Studio 评分入口](../inference-evaluation/references/saved-predictions.md)。
+逐条预测的类别、格式和错误数量以对应评测的固定评分结果为准；不能在本 Skill 中
 用 terminal 临时解析后报告全量统计。若只查看了部分样本，只能作为线索，不能
 推算全量比例；报告数量时核对分母及各分类数量之和。
 结合实际训练 step 的 W&B 序列解释选择；log_step 不等于 checkpoint step，未记录值不等于 NaN。
@@ -88,13 +89,7 @@ Gap，再进入 [合成范式](../data-processing/references/paradigms/gap-drive
 loss 只能提示问题，不能证明某个类别缺样，也不能直接据此决定扩增数量。
 主会话在 Train 成功回调后核验模型产物，将 task ID、模型和 checkpoint 的 Storage 路径记入计划。使用已确认的模型产物和评测集执行获批的 Eval。按需交付训练指标与报告，记录缺失的指标。
 
-执行训练的完成回调还需按原任务衔接 [inference-evaluation](../inference-evaluation/SKILL.md)：
-计划要求评测训练模型时，沿用该次训练已核验的输出和计划指定的评测集。常规研发流程验证
-使用 Train 实际登记的最终产物，例如 `final_model`。评测失败时在同一模型上排查。
-计划或用户明确要求比较或选模时，才用训练 eval 产物和验证集选择 checkpoint。
-仅对已有 train + val 预测评分时不新增模型推理；更换或扩大验证集时，旧预测不含
-新样本，需用已确认的模型对新验证集推理，再按同一规则评分。用户明确本轮
-不做新推理时，只说明后续所需步骤，不把旧预测重评说成新验证集评测。
+EchoMind 的训练完成回调按上文逐 checkpoint 核对。其他独立 Studio 任务用计划指定的模型和评测集，评测失败时在同一模型上排查。独立评分可复用匹配的已有预测；验证集变化后需要在新数据上推理，不能把旧预测重评说成新验证集评测。
 独立 test 在验证集选模后使用所选 checkpoint 推理评分，不参与选模；LoRA 合并所选 step。
 人工打标交给 [label-studio](../label-studio/SKILL.md)，用 `label_studio_project`
 导入已有 badcase；不以分布分析、重新评分或完整评测报告作为打标前置条件。

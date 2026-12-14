@@ -122,7 +122,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=77,
+    configuration_version=78,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -156,8 +156,8 @@ submit a compact review plan with set_preparation_plan(plan, entry_task_id).
 Record confirmed inputs, outputs and acceptance conditions in the plan. Bind
 external inputs by resource_id and upstream artifacts by task_id/output_name.
 For a Dataset/Train/Eval project use source_batch for the original Dataset input,
-base_model for the training base, training_validation for an independently
-fixed training validation file (when agreed), and eval_data for the independent
+base_model for the training base, training_validation for the fixed checkpoint
+validation split, and eval_data for the independent
 evaluation set. Reference intermediate manifests as separate resources. Capture
 the agreed label source and split policy in the Dataset task.
 When the required evidence and decisions are ready, submit the reviewed plan.

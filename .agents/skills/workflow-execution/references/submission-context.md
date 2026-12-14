@@ -17,8 +17,9 @@ out_id = project_task_out_id(
 )
 ```
 
-训练使用 `workflow_run`，评测使用 `evaluation`；独立任务从 `PYROMIND_TASK_CONTEXTS`
+训练使用 `workflow_run`，Studio 评测使用 `evaluation`；独立任务从 `PYROMIND_TASK_CONTEXTS`
 选对应关联值。保留返回的字符串，确保平台任务和回调记录归属正确，不拼造关联值。
+EchoMind 每次提交 Train 前先按[平台评测流程](../../inference-evaluation/SKILL.md#echomind-平台评测)登记托管 Watch。调度状态不影响此要求，逐 checkpoint 评测和独立测试走 `run_checkpoint_eval`。绑定 Frozen Reward 的项目按专用 Studio 协议执行。
 工作流准备好且属于用户已授权的任务范围时，校验后直接提交；无需等待 Runtime 将任务标为就绪。
 修复后将新 attempt 写入账本，在同一轮继续提交。下一次终端调用会同步最新账本；
 不要编写“未调度到当前轮”或“新 attempt 上下文尚未就绪就退出”的判断。

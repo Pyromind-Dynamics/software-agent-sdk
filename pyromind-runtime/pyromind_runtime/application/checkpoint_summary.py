@@ -65,30 +65,99 @@ def comparison_evidence(
         )
     ):
         return None
-    return [
-        {
-            "attempt_id": row["id"],
-            "step": step,
-            "checkpoint": row["checkpoint"],
-            "model_path": row["config"].get("model_path"),
-            "status": row["status"],
-            "report_path": row["receipt"].get("report_path"),
-            "platform_url": row["receipt"].get("platform_url"),
-            "script_sha256": row["receipt"].get("script_sha256"),
-            "verified_execution": row["receipt"].get("verified_execution"),
-            "verified_sample_ids_sha256": row["receipt"].get(
-                "verified_sample_ids_sha256"
-            ),
-            "predictions_path": row["receipt"].get("predictions_path"),
-            "metrics": bind_checkpoint_metric_step(
-                row["receipt"].get("aggregate_metrics") or {},
-                (row["receipt"].get("verified_execution") or {}).get("step"),
-            )
-            or row["receipt"].get("sample_metrics", []),
-            "error": row["receipt"].get("error"),
-        }
-        for step, row in sorted(latest.items())
-    ]
+    reports = []
+    for step, row in sorted(latest.items()):
+        receipt = row["receipt"]
+        identity = verified_checkpoint_execution(row)
+        reports.append(
+            {
+                "attempt_id": row["id"],
+                "step": step,
+                "checkpoint": row["checkpoint"],
+                "model_path": row["config"].get("model_path"),
+                "status": row["status"],
+                "report_path": receipt.get("report_path"),
+                "platform_url": receipt.get("platform_url"),
+                "script_sha256": receipt.get("script_sha256"),
+                "verified_execution": identity,
+                "verified_sample_ids_sha256": receipt.get("verified_sample_ids_sha256"),
+                "predictions_path": receipt.get("predictions_path"),
+                "metrics": bind_checkpoint_metric_step(
+                    receipt.get("aggregate_metrics") or {},
+                    step if identity else None,
+                )
+                or receipt.get("sample_metrics", []),
+                "error": receipt.get("error"),
+            }
+        )
+    return reports
+
+
+def verified_checkpoint_execution(row: dict) -> dict | None:
+    """Match a platform Eval receipt to the exact registered checkpoint request."""
+    receipt, config = row["receipt"], row["config"]
+    identity = receipt.get("verified_execution")
+    if (
+        receipt.get("phase") != "report_ready"
+        or not receipt.get("run_id")
+        or not isinstance(identity, dict)
+        or identity.get("run_id") != receipt["run_id"]
+        or identity.get("stage") != row["node"]
+        or config.get("node_id") != row["node"]
+        or not isinstance(config.get("model_path"), str)
+        or not config["model_path"]
+        or identity.get("model_path") != config["model_path"]
+        or any(
+            config.get(key) != row[key] or identity.get(key) != row[key]
+            for key in ("training_run", "step", "checkpoint")
+        )
+    ):
+        return None
+    return identity
+
+
+def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
+    """Validate the complete set of terminal attempts before ranking any of them."""
+    if not reports:
+        return "No checkpoint completed evaluation"
+    failed = [str(r.get("step", "?")) for r in reports if r["status"] != "completed"]
+    if failed:
+        return f"平台 Eval 未成功，请重试步骤 {', '.join(failed)} 后再选模。"
+    config = watch["config"]
+    if config.get("managed"):
+        runs = set()
+        nodes = {config["node_id"], *config.get("node_aliases", [])}
+        directory = watch.get("directory")
+        for report in reports:
+            step = report["step"]
+            identity = report.get("verified_execution")
+            run_id = identity.get("run_id") if isinstance(identity, dict) else None
+            if (
+                not isinstance(identity, dict)
+                or not run_id
+                or str(run_id) in runs
+                or not report.get("report_path")
+                or not report.get("model_path")
+                or identity.get("training_run") != watch["training_run"]
+                or identity.get("stage") not in nodes
+                or any(
+                    identity.get(key) != report[key]
+                    for key in ("step", "checkpoint", "model_path")
+                )
+                or (
+                    directory
+                    and report["checkpoint"] != f"{directory}/checkpoint-{step}"
+                )
+            ):
+                return f"步骤 {step} 的平台 Eval 回执未通过核验，请重试该步骤后再选模。"
+            runs.add(str(run_id))
+    for key, label in (
+        ("script_sha256", "评分脚本"),
+        ("verified_sample_ids_sha256", "评测样本"),
+    ):
+        if len({row.get(key) for row in reports}) > 1:
+            return f"各步骤的{label}不一致，请使用相同的{label}重试平台 Eval 后再选模。"
+    return None
 
 
 def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
@@ -135,6 +204,9 @@ def deliver_checkpoint_comparison(
     selection_criteria: str | None = None,
     baseline: dict | None = None,
 ) -> dict:
+    error = checkpoint_comparison_error(watch, reports)
+    if error:
+        raise ValueError(error)
     selected_step = result.get("selected_step")
     selected = next(
         (

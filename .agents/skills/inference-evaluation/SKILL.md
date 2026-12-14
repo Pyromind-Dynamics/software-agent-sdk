@@ -1,17 +1,24 @@
 ---
 name: inference-evaluation
-description: 模型效果评测的统一入口，包括基模 Benchmark、训后评测、GT 对比和评测报告。分析测试集并制定确定性 rubric，使用 Storage、中心仓或外部仓模型，通过平台推理和 CPU 评测生成指标与 HTML 报告。
+description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 平台 Eval、Studio Init、基模 Benchmark、GT 对比和评测报告。
 ---
 
 # 模型推理评测
 
-### EchoMind 平台评测
+## EchoMind 平台评测
 
-EchoMind 在项目启动前由 Main Agent 按下文生成、校验并提交 Studio Init 工作流，登记 Prepare 回执。项目内的 checkpoint 评测和训后独立评测交给 Eval 子 Agent，使用 `run_checkpoint_eval`。选卡前调用 `get_available_gpu`，已知集群时传完整 `expected_cluster`。使用已确认的训练 Run、工作台节点 ID、step、冻结 Rubric、样本来源和模型路径。首次生成并保存自定义脚本，后续沿用 recipe、Rubric 和同一验证集。LoRA 记录 adapter 的 checkpoint 路径和对应已验证的合并模型。资源等待、凭据错误和不确定回执均留在原任务记录，查询沿用相同的 attempt。
+Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind 项目每轮训练保存的**每个 checkpoint 都必须独立走平台 Eval**，只有一个也要评测。绑定 Frozen Reward 时按 `frozen-reward-evaluation` 逐个执行 Studio 推理，其余项目按以下步骤登记托管 Watch。
 
-Train 上下文含 `requires_checkpoint_watch=true` 时，在训练提交前用 `operation=watch` 登记冻结配置。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>` 和训练图的 `output_path` 作为 `directory`。每次训练尝试使用独立 Storage 目录。Runtime 在 Studio 接收训练后开始扫描，全参 checkpoint 直接核验完整权重，LoRA checkpoint 先与原始基模合并。对应模型可推理后登记 `checkpoint-ready.json`，再由 Eval 子 Agent 提交。没有此要求时，核验训练产物后用 `operation=submit` 执行计划中的独立评测。
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练图独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、固定的 recipe、Rubric 和数据映射，`sample_data` 绑定计划中本轮训练的验证集。
+2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch` 也不能跳过。
+3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。
+4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。独立 test 用已登记的 `selected_model` 和 `operation="submit"` 单独评测，不参与选模。
 
-下文的 Studio 提交说明适用于 Prepare Init 和其他常规 Studio 评测；EchoMind 项目内使用上述 Eval 入口。已提交的历史任务沿用原回执收尾。
+`eval_step_n.jsonl`、训练指标仅供诊断。不得用终端算分、CPU `operation="score"`、已有预测或只评最终模型替代上述流程。
+
+## 常规 Studio 评测
+
+下文的工作流仅适用于 Prepare Init 和常规 Studio 任务。已有预测评分仅适用于独立评分任务，不能用于 EchoMind 项目 checkpoint 评测或选模。已提交的历史任务沿用原回执收尾。
 
 当前 Agent 负责理解任务和制定 rubric；被测模型只生成 prediction，固定的评测脚本负责评分。
 业务效果评测统一走本 Skill，包括训练前后的独立评测；不通过 generate-workflow-dsl
@@ -20,17 +27,17 @@ Train 上下文含 `requires_checkpoint_watch=true` 时，在训练提交前用 
 `operation="inference"` 在计划指定的数据集上生成逐样本预测并评分。Train 登记的 LoRA
 输出用 `model_source.type="checkpoint"` 和 `kind="lora"` 在评测图内合并，已合并的模型用
 `model_source.type="storage"`。即使只有 train 和 val，也在指定的 val 上执行这项评测。
-训练期间的 eval_step 文件用于已有预测评分或验证集选模。复用前核对模型版本和样本范围；验证集更换或扩大时，使用目标模型在指定验证集上推理。独立 test 在验证集选模后推理和评分。
+验证集更换或扩大时，使用目标模型在指定验证集上推理。独立 test 在验证集选模后推理和评分。
 
 用 `pyromind_common.platform.evaluation_core.EvaluationOptions` 校验业务参数，
 由 `pyromind_common.platform.evaluation.stage_evaluation` 冻结输入和工作流，再用
 `validate_workflow_dsl` 校验并由 `pyromind_common.platform.workflows.submit_workflow` 提交。
 
-## 已有预测与训练产物
+## 独立 Studio 任务的已有预测评分
 
-有 eval_step_n.jsonl 或已有基线 prediction 时，先读真实样例并明确业务判分含义，
+独立任务明确要求复用预测时，先核对模型版本和样本范围，读真实样例并明确业务判分含义，
 按 [已有预测评分契约](references/saved-predictions.md) 生成本轮解析、评分脚本和说明，
-通过评测的 `operation="score"` 在 CPU 评分所有 step。此操作复用已保存的 Solver 预测；冻结 Reward 有视觉 Judge 时仍会调用 Judge。评分规则变化时复用原始预测，新建评分运行。
+用 `operation="score"` 对已有 Solver 预测评分。冻结 Reward 有视觉 Judge 时仍会调用 Judge。评分规则变化时复用原始预测，新建评分运行。
 任务允许本地 CPU 评分时，按同一参考中的「本地 CPU 评分交付」直接生成、校验并发布结构化 JSON，再回报 JSON 和报告路径。
 训练集与验证集标签分布随报告展示；优先查看所选 checkpoint 的 badcase。
 `iteration_context.json` 汇总目标、数据、step 对比、选模和人工反馈，供下一轮判断；
@@ -117,14 +124,14 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 ### 提交本次评测
 
 提交前按[任务关联与等待约定](../workflow-execution/references/submission-context.md)
-选择上下文并完成计划、脚本和配置修改。Project 评测使用匹配 project/task/attempt 的
+选择上下文并完成计划、脚本和配置修改。通过 Studio 提交的 Project 评测使用匹配 project/task/attempt 的
 `out_ids["evaluation"]` 关联回调和记录；实际工作流就绪后直接提交，调度字段不作为门槛。
 保存提交调用返回的任务 ID 和状态并简报进度。Runtime 在终态回调后自动恢复，
 核验结果、更新账本并继续原目标中的剩余工作，无需用户再次发消息。
 
 `validated_workflow_path` 是校验工具返回的实际图，`staging_directory` 是本次准备的运行目录。
 以下示例仅用于非 Project 评测，
-例如准备阶段独立基线；Project 评测使用上述约定中的选取示例替换 `out_id` 赋值。
+例如准备阶段独立基线；Studio Project 评测使用上述约定中的选取示例替换 `out_id` 赋值。
 
 ```python
 import json

@@ -721,6 +721,20 @@ def _check_cutover_recovery(
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+def test_native_selection_cannot_freeze_with_a_missing_checkpoint(native_setup):
+    case = native_setup
+    (selected,) = native_consolidation_evaluations(case.root, case.approved)
+    ledger = CheckpointEvaluations(case.root)
+    (watch,) = ledger.watches(selected.owner_user_id, selected.cluster)
+    step = selected.config.step
+    assert step is not None
+    ledger.remember_watch_steps(watch, {step})
+    assert native_consolidation_evaluations(case.root, case.approved) == (selected,)
+    ledger.remember_watch_steps(watch, {step + 1})
+    assert native_consolidation_evaluations(case.root, case.approved) == ()
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
 @pytest.mark.parametrize("evaluation_shape", ["explicit", "ambiguous"], indirect=True)
 def test_native_watch_requires_an_unambiguous_direct_task(native_setup):
     case = native_setup

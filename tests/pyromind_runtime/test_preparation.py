@@ -179,6 +179,38 @@ def test_submit_plan_exposes_review_state_without_checklist(
         assert conn.scalar(sa.select(sa.func.count()).select_from(projects)) == 0
 
 
+@pytest.mark.parametrize("validation", [True, False])
+def test_managed_train_plan_requires_validation_before_activation(
+    preparation_setup, ready_request, validation
+):
+    store, owner, _ = preparation_setup
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    policy = policy.model_copy(update={"baseline_required_for": ()})
+    body = ready_request.model_dump()
+    body["plan"]["stages"][0]["kind"] = "train"
+    task = body["plan"]["tasks"][0]
+    task["kind"] = "train_run"
+    task["outputs"] = [{"name": "checkpoints", "kind": "model"}]
+    if validation:
+        task["inputs"][0]["name"] = "training_validation"
+    request = SetPreparationPlan.model_validate(body)
+    preparations = Preparations(store)
+    if not validation:
+        with pytest.raises(ValueError, match="training_validation"):
+            preparations.set_plan(
+                owner, request, policy, 0, require_checkpoint_eval=True
+            )
+        assert store.get(owner).phase == "collecting"
+        return
+    saved = preparations.set_plan(
+        owner, request, policy, 0, require_checkpoint_eval=True
+    )
+    assert saved.plan is not None
+    assert [stage.kind for stage in saved.plan.stages] == ["train", "eval"]
+    assert saved.plan.tasks[-1].kind == "analysis"
+
+
 def test_checkpoint_evaluations_and_comparison_share_one_draft_stage(preparation_setup):
     store, owner, _ = preparation_setup
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy

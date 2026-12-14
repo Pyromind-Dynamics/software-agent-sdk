@@ -9,9 +9,12 @@ from pyromind_common.platform.evaluation_jobs import (
     checkpoint_evaluation_storage_root,
 )
 from pyromind_runtime.application.model_evaluation_plan import (
-    checkpoint_eval_stage_id,
+    checkpoint_comparison_task,
     checkpoint_eval_tasks,
-    checkpoint_evaluation_task,
+    checkpoint_watch_task,
+)
+from pyromind_runtime.application.native_evaluation_delivery import (
+    verified_checkpoint_selection,
 )
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
 from pyromind_runtime.domain.preparation import ProjectView
@@ -36,63 +39,39 @@ def native_consolidation_evaluations(
     attempts = ledger.attempts(
         owner, approved.conversation_id, approved.project_id, route
     )
-    bindings = checkpoint_eval_tasks(approved, store.preparation_policy())
+    policy = store.preparation_policy()
+    bindings = checkpoint_eval_tasks(approved, policy)
     result = []
     for watch in ledger.watches(owner, route, conversation=approved.conversation_id):
-        if watch["project"] != approved.project_id:
-            continue
-        stage = checkpoint_eval_stage_id(
-            approved,
-            store.preparation_policy(),
-            watch["training_node"],
-            watch["config"]["node_id"],
-        )
-        if stage is None:
-            continue
-        task = checkpoint_evaluation_task(
-            approved,
-            bindings,
-            stage,
-            watch["training_node"],
-            node_id=watch["config"]["node_id"],
-        )
-        if task is None:
-            continue
-        summary = ledger.summary(watch)
-        if summary is None:
-            continue
-        selected = [
-            row
-            for row in attempts
-            if row["training_run"] == watch["training_run"]
-            and row["node"] == watch["config"]["node_id"]
-            and row["step"] == summary.get("selected_step")
-            and row["id"] in summary.get("attempt_ids", [])
-            and row["status"] == "completed"
-        ]
-        if len(selected) != 1:
-            continue
-        row = selected[0]
-        config = CheckpointEvalRequest.model_validate(row["config"])
-        receipt = row["receipt"]
-        identity = receipt.get("verified_execution")
-        if (
-            config.inference_mode != "local"
-            or config.model_path != summary.get("selected_model")
-            or not isinstance(identity, dict)
-            or any(
-                identity.get(key) != value
-                for key, value in {
-                    "run_id": receipt.get("run_id"),
-                    "training_run": config.training_run,
-                    "stage": config.node_id,
-                    "step": config.step,
-                    "checkpoint": config.checkpoint,
-                    "model_path": config.model_path,
-                }.items()
-            )
+        if watch["project"] != approved.project_id or not watch["config"].get(
+            "managed"
         ):
             continue
+        task = checkpoint_watch_task(approved, policy, watch)
+        if task is None:
+            continue
+        watch = {
+            **watch,
+            "config": {**watch["config"], "node_aliases": [task.id]},
+        }
+        row = verified_checkpoint_selection(
+            watch,
+            attempts,
+            ledger.remember_watch_steps(watch, set()),
+            ledger.summary(watch),
+        )
+        if row is None:
+            continue
+        delivery = (
+            checkpoint_comparison_task(
+                approved, bindings, task.stage_id, watch["training_node"]
+            )
+            or task
+        )
+        config = CheckpointEvalRequest.model_validate(row["config"])
+        if config.inference_mode != "local":
+            continue
+        receipt = row["receipt"]
         checksum = receipt.get("script_sha256")
         if not isinstance(checksum, str):
             continue
@@ -109,7 +88,7 @@ def native_consolidation_evaluations(
                 project_id=approved.project_id,
                 cluster=route,
                 plan_sequence=approved.plan_sequence,
-                task_id=task.id,
+                task_id=delivery.id,
                 training_task_id=watch["training_node"],
                 training_attempt=int(config.training_run.rsplit(":", 1)[-1]),
                 config=config,
@@ -121,7 +100,7 @@ def native_consolidation_evaluations(
                 run_id=receipt["run_id"],
                 report_uri=from_storage_api_path(receipt["report_path"]),
                 metrics_uri=from_storage_api_path(receipt["metrics_path"]),
-                model_uri=summary["selected_model"],
+                model_uri=row["config"]["model_path"],
             )
         )
     return tuple(result)

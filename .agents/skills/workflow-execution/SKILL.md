@@ -12,7 +12,10 @@ actual `/workspace/.../workflow.py` Storage path.
    `validated_workflow_path`. If the graph is missing or `artifact_unavailable`
    is returned, recover or regenerate the DSL and validate again. Submit only
    an available validated graph; explain an unresolved artifact failure.
-2. In the current terminal, call
+2. For each EchoMind Train attempt, register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
+   before submission and confirm `managed=true`. Fix any rejected binding first.
+   Projects with a bound Frozen Reward follow their dedicated Studio protocol.
+3. In the current terminal, call
    `pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)`
    with `PyroMindAPIClient(max_retries=0)` and the current task's supplied out_id.
    Complete plan/configuration edits before submission. Print the returned task ID
@@ -69,10 +72,10 @@ On the terminal callback, use the submitted task ID:
   explain the blocker and the evidence in your reply.
 - Succeeded: verify the requested outputs. For authorized training follow-up,
   use [training-analysis](../training-analysis/SKILL.md) for artifacts and metrics,
-  or [inference-evaluation](../inference-evaluation/SKILL.md) with the verified
-  model and specified dataset. Select checkpoints only when requested, using
-  matching saved validation predictions. Identify the run analyzed when there
-  are several training stages.
+  and [inference-evaluation](../inference-evaluation/SKILL.md) for evaluation.
+  For an EchoMind Watch, verify platform Eval results for every saved checkpoint
+  before selection. Keep independent test data out of selection. Identify the
+  run analyzed when there are several training stages.
 - Stopped or terminated: establish the cause. Honor a user cancellation;
   otherwise repair recoverable technical failures and retry within the task's
   scope and budget. Explain a genuine external blocker with the evidence.

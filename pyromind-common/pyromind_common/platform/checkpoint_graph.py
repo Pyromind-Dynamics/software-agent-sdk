@@ -16,6 +16,13 @@ def train_submission_filename(training_run: str) -> str:
     return hashlib.sha256(training_run.encode()).hexdigest() + ".json"
 
 
+def has_checkpoint_trainer(workflow: dict) -> bool:
+    return any(
+        node.get("data", {}).get("nodeType") in _TRAINERS
+        for node in workflow.get("nodes", [])
+    )
+
+
 @dataclass(frozen=True)
 class CheckpointProducer:
     directory: str

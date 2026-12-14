@@ -1,6 +1,6 @@
 ---
 name: frozen-reward-evaluation
-description: 已激活的 rubric-RL Project 使用冻结 Reward 执行 Init 基线、候选重评分与独立测试。
+description: 已激活的 rubric-RL Project 使用冻结 Reward 执行 Init 基线、逐 checkpoint Studio 推理评测与独立测试。
 ---
 
 通过 `get_project_reward` 核对冻结版本；Studio 评分使用该版本的唯一 Reward 条目，权重为 1。按 [inference-evaluation](../inference-evaluation/SKILL.md)
@@ -50,7 +50,9 @@ print(task.task_id, task.status)
 worker 校验包摘要后调用 `reward.py`。
 
 - Project 绑定了 Prepare 基线且已完成冻结重评时，直接读取 baseline.scoring.output_dir 下的 batch_result.json 和 steps/0/predictions.jsonl。核对逐条样本 ID、预测文件摘要、reward_manifest_sha256 和零新增生成请求，再执行计划中的入口任务。旧 Project 计划内的 Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。
-- Eval 评测指定训练产物时，用 `operation="inference"` 加载该产物，在计划指定的数据集上按冻结 Reward 评分。对已有训练预测评分选模时用 `operation="score"`，提供源清单和预测文件摘要，省略 `scoring_spec_path`、`scoring_script_path`。选模只使用验证集。
+- 绑定 Frozen Reward 的项目不使用原生 `run_checkpoint_eval` Watch。按计划保留所有 checkpoint，用 [training-analysis](../training-analysis/SKILL.md) 核验本轮保存的 step 和产物。
+- 每个 checkpoint 单独提交一次 Studio `operation="inference"`，即使只保存了一个也要执行。每次用独立的 `run_id` 和 staging，`model_path` 指向该 step，`model_source.type="checkpoint"`，`kind` 取 `full` 或 `lora`。LoRA 同时指定本轮 `base_model`。所有候选使用同一验证集、生成配置和冻结 Reward。
+- Train 成功后按 step 核对 Studio 回执、验证集样本和 Reward 摘要，结果收齐后才按验证集指标选模。缺少绑定或结果时修正对应任务，禁止用训练预测、`operation="score"` 或终端算分代替候选评测。已有预测重评分仅用于基线或独立校准。
 - 独立测试用 `operation="inference"`，传 `selection_run_id`。从已授权 Project 的版本、
   训练产物和选模报告取得证据，构造 `evaluation_core.ValidationSelection` 作为准备函数的
   `selection`；其 train/validation/test 为 `FrozenDataset(path=..., sha256=...)`，

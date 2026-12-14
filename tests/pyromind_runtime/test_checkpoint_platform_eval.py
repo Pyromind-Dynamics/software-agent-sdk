@@ -41,6 +41,7 @@ from pyromind_runtime.application.checkpoint_ready import (
     refresh_watch,
 )
 from pyromind_runtime.application.checkpoint_summary import (
+    checkpoint_comparison_error,
     comparison_evidence,
     deliver_checkpoint_comparison,
     load_checkpoint_baseline,
@@ -1409,12 +1410,44 @@ def test_native_checkpoint_starts_each_evaluation_after_its_own_model_is_ready(
         for step in expected
     )
     for item in rows:
+        step = item["step"]
         store.record(
             item["id"],
-            {"phase": "report_ready", "report_path": f"/report/{item['step']}"},
+            {
+                "phase": "report_ready",
+                "run_id": step,
+                "report_path": f"/report/{step}",
+                "verified_execution": {
+                    "run_id": step,
+                    "training_run": watch["training_run"],
+                    "stage": item["node"],
+                    "step": step,
+                    "checkpoint": item["checkpoint"],
+                    "model_path": expected[step],
+                },
+            },
         )
-    reports = comparison_evidence(watch, store.attempts(**scope), {18, 36})
+    rows = store.attempts(**scope)
+    reports = comparison_evidence(watch, rows, {18, 36})
     assert reports is not None
+    assert checkpoint_comparison_error(watch, reports) is None
+    assert comparison_evidence(watch, rows, {18, 36, 54}) is None
+    for key in ("script_sha256", "verified_sample_ids_sha256"):
+        incomplete = [{**reports[0], key: "a" * 64}, reports[1]]
+        assert checkpoint_comparison_error(watch, incomplete)
+    for field, value, step in (("model_path", expected[36], 18), ("run_id", 36, 36)):
+        invalid = {**reports[0]["verified_execution"], field: value}
+        with pytest.raises(ValueError, match=rf"{step}.*重试"):
+            deliver_checkpoint_comparison(
+                storage,
+                watch,
+                [{**reports[0], "verified_execution": invalid}, reports[1]],
+                {"selected_step": 36, "summary": "Step 36", "findings": []},
+            )
+    next(row for row in rows if row["step"] == 18)["receipt"]["run_id"] = 999
+    mismatched = comparison_evidence(watch, rows, {18, 36})
+    assert mismatched is not None
+    assert "18" in (checkpoint_comparison_error(watch, mismatched) or "")
     result = deliver_checkpoint_comparison(
         storage,
         watch,

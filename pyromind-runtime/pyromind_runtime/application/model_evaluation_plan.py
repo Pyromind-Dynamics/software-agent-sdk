@@ -18,7 +18,9 @@ from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import (
     ExperimentContext,
+    ExperimentStage,
     ExperimentTask,
+    PlanEdge,
     PlanInput,
     PlanOutput,
 )
@@ -33,19 +35,23 @@ from pyromind_runtime.domain.storage_paths import (
 
 _MODEL_INPUTS = {"model", "merged_model", "checkpoint", "lora_adapter"}
 _TRAINING_VALIDATION_INPUTS = {
+    "dev",
+    "dev_data",
+    "dev_dataset",
+    "validation",
+    "val",
     "training_validation",
     "validation_data",
     "validation_dataset",
     "val_data",
     "val_dataset",
 }
-_CHECKPOINT_OUTPUTS = {
-    "checkpoint",
+_CHECKPOINT_OUTPUTS = (
     "checkpoints",
+    "checkpoint",
     "checkpoint_dir",
     "checkpoint_directory",
-}
-_POST_TRAIN_MODEL_OUTPUTS = {"best_model", "final_model"}
+)
 MODEL_EVALUATION_DATA_INPUTS = {
     "dataset",
     "test_dataset",
@@ -73,6 +79,12 @@ def evaluation_role(item: PlanInput) -> str | None:
 def model_evaluation_tasks(
     project: ProjectView, policy: PreparationPolicy | None
 ) -> set[str]:
+    return _model_evaluation_tasks(project.plan, policy)
+
+
+def _model_evaluation_tasks(
+    plan: ExperimentContext, policy: PreparationPolicy | None
+) -> set[str]:
     if policy is None:
         return set()
     targets = {
@@ -81,9 +93,9 @@ def model_evaluation_tasks(
         for task in node.tasks
         if task.evaluation_target
     }
-    stages = {stage.id: stage.kind for stage in project.plan.stages}
+    stages = {stage.id: stage.kind for stage in plan.stages}
     result = set()
-    for task in project.plan.tasks:
+    for task in plan.tasks:
         target = targets.get((stages[task.stage_id] or "", task.kind or ""))
         if target == "model" or (
             target == "model_or_predictions"
@@ -102,134 +114,208 @@ def checkpoint_selection_validation(selection: ExperimentTask) -> PlanInput | No
     return inputs[0] if len(inputs) == 1 else None
 
 
+def _binding(item: PlanInput) -> tuple[str | None, str | None, str | None]:
+    return item.resource_id, item.task_id, item.output_name
+
+
+def checkpoint_training_validation(
+    plan: ExperimentContext, train: ExperimentTask
+) -> PlanInput | None:
+    """Resolve an explicit validation input without guessing from Eval datasets."""
+    resources = {r.id: r.storage_path for r in plan.resources}
+    splits = {
+        role: from_storage_api_path(path)
+        for role, path in (
+            train.training_data.splits if train.training_data else {}
+        ).items()
+    }
+    inputs = [
+        item
+        for item in train.inputs
+        if item.name in _TRAINING_VALIDATION_INPUTS
+        or ("val" in splits and resources.get(item.resource_id or "") == splits["val"])
+    ]
+    if len(inputs) != 1:
+        return None
+    [validation] = inputs
+    path = resources.get(validation.resource_id or "")
+    if evaluation_role(validation) == "model" or (validation.resource_id and not path):
+        return None
+    if path and (
+        path != splits.get("val", path)
+        or path in (splits.get("train"), splits.get("test"))
+    ):
+        return None
+    if any(
+        item != validation
+        and (
+            _binding(item) == _binding(validation)
+            or (path and resources.get(item.resource_id or "") == path)
+        )
+        for item in train.inputs
+    ):
+        return None
+    return validation
+
+
+def _checkpoint_source(train: ExperimentTask) -> str | None:
+    outputs = {o.name for o in train.outputs if o.kind == "model"} - {"best_model"}
+    for name in (*_CHECKPOINT_OUTPUTS, "final_model"):
+        if name in outputs:
+            return name
+    return next(iter(outputs)) if len(outputs) == 1 else None
+
+
+def _new_selection(
+    train: ExperimentTask, stage_id: str, validation: PlanInput, source: str
+) -> ExperimentTask:
+    return ExperimentTask(
+        id=checkpoint_selection_id(train.id),
+        stage_id=stage_id,
+        kind="analysis",
+        name="Checkpoint 评测与选优",
+        description=(
+            "在已批准的训练验证集上评测各 checkpoint。"
+            "训练成功且评测收齐后选优，并登记选中模型。"
+            "独立测试使用选中的模型。"
+        ),
+        inputs=(
+            PlanInput(
+                name="checkpoint_source",
+                evaluation_role="model",
+                task_id=train.id,
+                output_name=source,
+            ),
+            validation.model_copy(
+                update={"name": "training_validation", "evaluation_role": "dataset"}
+            ),
+        ),
+        outputs=(
+            PlanOutput(name="selected_model", kind="model"),
+            PlanOutput(name="selection_report", kind="report"),
+        ),
+    )
+
+
+def _selection_model(selection: ExperimentTask) -> tuple[ExperimentTask, str] | None:
+    models = [o.name for o in selection.outputs if o.kind == "model"]
+    if len(models) == 1:
+        return selection, models[0]
+    if models or any(o.name == "selected_model" for o in selection.outputs):
+        return None
+    selected = PlanOutput(name="selected_model", kind="model")
+    return selection.model_copy(
+        update={"outputs": (*selection.outputs, selected)}
+    ), selected.name
+
+
 def with_checkpoint_selection(
     plan: ExperimentContext,
     *,
     preserved_tasks: frozenset[str] = frozenset(),
     ready_selections: frozenset[str] = frozenset(),
 ) -> ExperimentContext:
-    """Give each pair of post-training tests an Eval-owned selection dependency."""
-    stages = {
-        stage.id: stage.kind
-        for stage in plan.stages
-        if stage.enabled and not stage.placeholder
-    }
+    """Bind post-training tests to the model selected by the validation Watch."""
+    active = {stage.id: stage.kind for stage in plan.stages if stage.enabled}
+    eval_stages = [key for key, kind in active.items() if kind == "eval"]
     original = {task.id: task for task in plan.tasks}
     updated = original.copy()
+    new_stage_sources: dict[str, None] = {}
     for train in plan.tasks:
-        if stages.get(train.stage_id) != "train":
+        if active.get(train.stage_id) != "train":
             continue
-        validation = [
-            item for item in train.inputs if item.name in _TRAINING_VALIDATION_INPUTS
-        ]
-        if len(validation) != 1:
+        validation = checkpoint_training_validation(plan, train)
+        source = _checkpoint_source(train)
+        if validation is None or source is None:
             continue
-        candidates = [
+        consumers = [
             task
             for task in plan.tasks
-            if stages.get(task.stage_id) == "eval"
-            and task.kind == "model_eval"
+            if task.stage_id in eval_stages
+            and task.kind in {"model_eval", "checkpoint_eval", "analysis"}
             and any(
-                item.task_id == train.id
-                and evaluation_role(item) == "model"
-                and item.output_name in _POST_TRAIN_MODEL_OUTPUTS
+                item.task_id == train.id and evaluation_role(item) == "model"
                 for item in task.inputs
             )
         ]
-        datasets = {_evaluation_dataset_bindings(task) for task in candidates}
-        candidate_ids = {task.id for task in candidates}
-        stage_ids = {task.stage_id for task in candidates}
-        [val] = validation
-        binding = (val.resource_id, val.task_id, val.output_name)
-        selection_id = checkpoint_selection_id(train.id)
+        selections = [
+            task
+            for task in consumers
+            if _evaluation_dataset_bindings(task) == {_binding(validation)}
+        ]
+        tests = [
+            task
+            for task in consumers
+            if task.kind in {"model_eval", "checkpoint_eval"} and task not in selections
+        ]
+        test_ids = {task.id for task in tests}
+        selection_id = (
+            selections[0].id if selections else checkpoint_selection_id(train.id)
+        )
         if (
-            len(stage_ids) != 1
-            or len(datasets) < 2
-            or any(not data or binding in data for data in datasets)
-            or (
-                candidate_ids & preserved_tasks and selection_id not in ready_selections
-            )
-            or any(
-                item.task_id in candidate_ids
-                for task in candidates
-                for item in task.inputs
-            )
+            len(selections) > 1
+            or (selections and not tests)
+            or (test_ids & preserved_tasks and selection_id not in ready_selections)
+            or any(item.task_id in test_ids for item in train.inputs)
         ):
             continue
-        [stage_id] = stage_ids
-        if any(
-            task.stage_id == stage_id
-            and task.kind in {"model_eval", "checkpoint_eval", "analysis"}
-            and binding in _evaluation_dataset_bindings(task)
-            and any(item.task_id == train.id for item in task.inputs)
-            for task in plan.tasks
-        ):
-            continue
-        outputs = {output.name for output in train.outputs if output.kind == "model"}
-        source = next(
-            (
-                name
-                for name in ("checkpoints", "checkpoint", "final_model")
-                if name in outputs
-            ),
-            None,
-        )
-        if selection_id in updated or source is None:
-            continue
-        if any(
-            task.id not in candidate_ids
-            and any(
+        if selections:
+            [selection] = selections
+            if any(item.task_id in test_ids for item in selection.inputs):
+                continue
+            selected = _selection_model(selection)
+            if selected is None or (
+                selection.id in preserved_tasks and selected[0] != selection
+            ):
+                continue
+            selection, selected_name = selected
+        else:
+            if selection_id in updated or len(eval_stages) > 1:
+                continue
+            if not eval_stages:
+                reserved = set(updated) | {stage.id for stage in plan.stages}
+                available = [
+                    s for s in ("eval", "checkpoint_eval") if s not in reserved
+                ]
+                if not available:
+                    continue
+                eval_stages.append(available[0])
+            if eval_stages[0] not in active:
+                new_stage_sources[train.stage_id] = None
+            selection = _new_selection(train, eval_stages[0], validation, source)
+            selected_name = "selected_model"
+        updated[selection.id] = selection
+        if (
+            train.id not in preserved_tasks
+            and any(output.name == "best_model" for output in train.outputs)
+            and not any(
                 item.task_id == train.id and item.output_name == "best_model"
+                for task in plan.tasks
+                if task.id not in test_ids
                 for item in task.inputs
             )
-            for task in plan.tasks
         ):
-            continue
-        updated[train.id] = train.model_copy(
-            update={
-                "outputs": tuple(
-                    output for output in train.outputs if output.name != "best_model"
-                ),
-            }
-        )
-        updated[selection_id] = ExperimentTask(
-            id=selection_id,
-            stage_id=stage_id,
-            kind="analysis",
-            name="Checkpoint 评测与选优",
-            description=(
-                "在已批准的训练验证集上评测各 checkpoint。"
-                "训练成功且评测收齐后选优，并登记选中模型。"
-                "独立测试使用选中的模型。"
-            ),
-            inputs=(
-                PlanInput(
-                    name="checkpoint_source",
-                    evaluation_role="model",
-                    task_id=train.id,
-                    output_name=source,
-                ),
-                val.model_copy(update={"evaluation_role": "dataset"}),
-            ),
-            outputs=(
-                PlanOutput(name="selected_model", kind="model"),
-                PlanOutput(name="selection_report", kind="report"),
-            ),
-        )
-        for candidate in candidates:
+            updated[train.id] = train.model_copy(
+                update={
+                    "outputs": tuple(
+                        output
+                        for output in train.outputs
+                        if output.name != "best_model"
+                    ),
+                }
+            )
+        for candidate in tests:
             current = updated[candidate.id]
             updated[candidate.id] = current.model_copy(
                 update={
                     "inputs": tuple(
                         item.model_copy(
                             update={
-                                "task_id": selection_id,
-                                "output_name": "selected_model",
+                                "task_id": selection.id,
+                                "output_name": selected_name,
                             }
                         )
-                        if item.task_id == train.id
-                        and evaluation_role(item) == "model"
-                        and item.output_name in _POST_TRAIN_MODEL_OUTPUTS
+                        if item.task_id == train.id and evaluation_role(item) == "model"
                         else item
                         for item in current.inputs
                     ),
@@ -237,8 +323,18 @@ def with_checkpoint_selection(
             )
     if updated == original:
         return plan
+    stages, edges = plan.stages, plan.edges
+    if new_stage_sources:
+        [stage_id] = eval_stages
+        stages += (ExperimentStage(id=stage_id, kind="eval", name="Eval"),)
+        edges += tuple(PlanEdge(source=s, target=stage_id) for s in new_stage_sources)
     return ExperimentContext.model_validate(
-        {**plan.model_dump(), "tasks": tuple(updated.values())}
+        {
+            **plan.model_dump(),
+            "stages": stages,
+            "edges": edges,
+            "tasks": tuple(updated.values()),
+        }
     )
 
 
@@ -246,32 +342,33 @@ def checkpoint_eval_tasks(
     project: ProjectView, policy: PreparationPolicy | None
 ) -> dict[str, str]:
     """Bind checkpoint evaluations and combined scoring/selection tasks."""
+    return _checkpoint_eval_tasks(project.plan, policy)
+
+
+def _checkpoint_eval_tasks(
+    plan: ExperimentContext, policy: PreparationPolicy | None
+) -> dict[str, str]:
     if policy is None:
         return {}
-    model_tasks = model_evaluation_tasks(project, policy)
+    model_tasks = _model_evaluation_tasks(plan, policy)
     train_stages = {
-        stage.id
-        for stage in project.plan.stages
-        if stage.kind == "train" and stage.enabled
+        stage.id for stage in plan.stages if stage.kind == "train" and stage.enabled
     }
-    trainers = {
-        task.id: task for task in project.plan.tasks if task.stage_id in train_stages
-    }
+    trainers = {task.id: task for task in plan.tasks if task.stage_id in train_stages}
     eval_stages = {
         stage.id
-        for stage in project.plan.stages
+        for stage in plan.stages
         if stage.kind == "eval" and stage.enabled and not stage.placeholder
     }
     validations = {
-        task_id: frozenset(
-            (item.resource_id, item.task_id, item.output_name)
-            for item in task.inputs
-            if item.name in _TRAINING_VALIDATION_INPUTS
-        )
+        task_id: _binding(validation)
         for task_id, task in trainers.items()
+        if (validation := checkpoint_training_validation(plan, task)) is not None
     }
     groups: dict[tuple[str, str], list[ExperimentTask]] = {}
-    for task in project.plan.tasks:
+    for task in plan.tasks:
+        if task.stage_id not in eval_stages:
+            continue
         if task.id in model_tasks:
             upstream = {
                 item.task_id
@@ -279,18 +376,16 @@ def checkpoint_eval_tasks(
                 if item.task_id in trainers and evaluation_role(item) == "model"
             }
         elif (
-            task.stage_id in eval_stages
-            and task.kind == "analysis"
+            task.kind == "analysis"
             and task.report_output is not None
             and sum(output.kind == "model" for output in task.outputs) == 1
         ):
             # Some approved plans combine checkpoint inference, ranking and
             # delivery of the selected model in one analysis task.
-            dataset = _evaluation_dataset_bindings(task)
             upstream = {
                 item.task_id
                 for item in task.inputs
-                if item.task_id in trainers
+                if item.task_id in validations
                 and (
                     item.output_name in _CHECKPOINT_OUTPUTS
                     or (
@@ -302,21 +397,16 @@ def checkpoint_eval_tasks(
                     output.kind == "model" and output.name == item.output_name
                     for output in trainers[item.task_id].outputs
                 )
-                and dataset
-                and dataset == validations[item.task_id]
             }
         else:
             continue
         if len(upstream) == 1:
             [training_task] = upstream
-            train_inputs = {
-                (item.resource_id, item.task_id, item.output_name)
-                for item in trainers[training_task].inputs
-            }
-            dataset = _evaluation_dataset_bindings(task)
-            # Held-out tests must not become per-checkpoint validation Watches.
-            if train_inputs and dataset and not dataset.issubset(train_inputs):
-                continue
+            # Old plans without Train inputs retain their historical receipts.
+            if trainers[training_task].inputs:
+                data = checkpoint_selection_validation(task)
+                if data is None or _binding(data) != validations.get(training_task):
+                    continue
             groups.setdefault((training_task, task.stage_id), []).append(task)
     bindings = {}
     for (training_task, _), candidates in groups.items():
@@ -326,26 +416,41 @@ def checkpoint_eval_tasks(
             for task in candidates
             if not any(item.task_id in candidate_ids for item in task.inputs)
         ]
-        datasets = {_evaluation_dataset_bindings(task) for task in candidates}
-        if len(datasets) > 1:
-            validation = validations[training_task]
-            if validation and validation in datasets:
-                candidates = [
-                    task
-                    for task in candidates
-                    if _evaluation_dataset_bindings(task) == validation
-                ]
         bindings.update((task.id, training_task) for task in candidates)
     return bindings
+
+
+def validate_checkpoint_plan(
+    plan: ExperimentContext, policy: PreparationPolicy
+) -> None:
+    """New managed Train tasks must have exactly one eligible validation Watch."""
+    stages = {stage.id: stage.kind for stage in plan.stages if stage.enabled}
+    bindings = _checkpoint_eval_tasks(plan, policy)
+    for train in plan.tasks:
+        if stages.get(train.stage_id) != "train":
+            continue
+        if checkpoint_training_validation(plan, train) is None:
+            raise ValueError(
+                f"Train {train.id} requires one training_validation input for "
+                "platform checkpoint Eval, distinct from train and held-out test data"
+            )
+        if _checkpoint_source(train) is None:
+            raise ValueError(
+                f"Train {train.id} requires a model output such as checkpoints or "
+                "final_model for platform checkpoint Eval"
+            )
+        if list(bindings.values()).count(train.id) != 1:
+            raise ValueError(
+                f"Train {train.id} requires exactly one checkpoint Eval task bound "
+                "to its training_validation input"
+            )
 
 
 def _evaluation_dataset_bindings(
     task: ExperimentTask,
 ) -> frozenset[tuple[str | None, str | None, str | None]]:
     return frozenset(
-        (item.resource_id, item.task_id, item.output_name)
-        for item in task.inputs
-        if evaluation_role(item) == "dataset"
+        _binding(item) for item in task.inputs if evaluation_role(item) == "dataset"
     )
 
 
@@ -436,7 +541,9 @@ def checkpoint_evaluation_task(
         selected = next((task for task in candidates if task.id == node_id), None)
         if selected is not None:
             candidates = [selected]
-        elif any(task.id == node_id for task in project.plan.tasks):
+        elif node_id != stage_id and any(
+            task.id == node_id for task in project.plan.tasks
+        ):
             return None
     if sample_data is not None:
         sample_data = evaluation_dataset_path(sample_data)
@@ -491,11 +598,19 @@ def checkpoint_watch_task(
     project: ProjectView, policy: PreparationPolicy | None, watch: dict
 ) -> ExperimentTask | None:
     node = watch["config"]["node_id"]
-    named = next((task for task in project.plan.tasks if task.id == node), None)
+    bindings = checkpoint_eval_tasks(project, policy)
+    stage_id = next(
+        (
+            task.stage_id
+            for task in project.plan.tasks
+            if task.id == node and bindings.get(task.id) == watch["training_node"]
+        ),
+        node,
+    )
     return checkpoint_evaluation_task(
         project,
-        checkpoint_eval_tasks(project, policy),
-        named.stage_id if named else node,
+        bindings,
+        stage_id,
         watch["training_node"],
         node_id=node,
         sample_data=watch["config"].get("sample_data"),

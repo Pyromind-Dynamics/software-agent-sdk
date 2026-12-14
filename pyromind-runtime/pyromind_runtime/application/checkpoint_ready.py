@@ -252,7 +252,11 @@ def contains_saved_checkpoints(storage: EvaluationStorage, directory: str) -> bo
 
 
 def record_missing_checkpoints(
-    ledger: CheckpointEvaluationStore, watch: dict, steps: set[int]
+    ledger: CheckpointEvaluationStore,
+    watch: dict,
+    steps: set[int],
+    *,
+    error: str = "Saved checkpoint disappeared before Eval",
 ) -> None:
     if not steps:
         return
@@ -279,10 +283,7 @@ def record_missing_checkpoints(
             },
             directory=checkpoint,
         )
-        ledger.record(
-            attempt,
-            {"phase": "failed", "error": "Saved checkpoint disappeared before Eval"},
-        )
+        ledger.record(attempt, {"phase": "failed", "error": error})
 
 
 def refresh_watch(

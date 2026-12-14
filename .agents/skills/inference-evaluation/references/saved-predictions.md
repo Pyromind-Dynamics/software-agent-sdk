@@ -1,5 +1,7 @@
 # 已有预测评分契约
 
+仅适用于独立评分任务。EchoMind 项目的 checkpoint 评测和选模按[平台 Eval 流程](../SKILL.md#echomind-平台评测)执行，不能使用此契约替代逐个 checkpoint 推理与评分。
+
 输入来自 `training_analysis(operation="artifacts", task_id=...)`。读取各 eval
 的样例、训练/验证集样例和执行配置后生成以下三个工作区文件；原始文件只读。
 

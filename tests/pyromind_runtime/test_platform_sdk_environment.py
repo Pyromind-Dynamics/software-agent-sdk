@@ -1262,6 +1262,80 @@ async def watched_checkpoint(eval_session, watch_request):
     return watch, evidence, attempt
 
 
+async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
+    eval_session, watched_checkpoint, watch_request, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, evidence, first = watched_checkpoint
+    storage = Mock()
+    runner = AsyncMock(
+        return_value={
+            "selected_step": 10,
+            "ranking_order": ["accuracy"],
+            "summary": "Step 10",
+            "findings": [],
+        }
+    )
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    scope = {key: watch[key] for key in ("owner", "conversation", "route")}
+    steps = ledger.remember_watch_steps(watch, {10, 20})
+
+    def completed(step, node):
+        path = f"{watch['directory']}/checkpoint-{step}"
+        return {
+            "phase": "report_ready",
+            "run_id": step,
+            "report_path": f"/reports/{step}.html",
+            "verified_execution": {
+                "run_id": step,
+                "training_run": watch["training_run"],
+                "stage": node,
+                "step": step,
+                "checkpoint": path,
+                "model_path": path,
+            },
+            "aggregate_metrics": {"ranking_order": ["accuracy"], "accuracy": 0.8},
+        }
+
+    ledger.record(first, completed(10, "eval-stage"))
+    await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, steps)
+    assert ledger.summary(watch) is None
+    progress = await adapter._checkpoint_eval(session, watch_request)
+    assert progress["pending_steps"] == [20]
+    path = f"{watch['directory']}/checkpoint-20"
+    second = {**evidence, "step": 20, "checkpoint": path, "model_path": path}
+    adapter._checkpoint_training_task = AsyncMock(
+        side_effect=[("studio", "running"), ("studio", "succeeded")]
+    )
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=watch["directory"], kind="full")
+    )
+    storage.list.return_value = ["checkpoint-10", "checkpoint-20"]
+    storage.read.return_value = b"{}"
+    await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+    assert len(ledger.attempts(**scope, project=watch["project"])) == 1
+    await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+    summary = ledger.summary(watch)
+    assert summary and "20" in summary["error"] and "重试" in summary["error"]
+    assert "failed validation" in summary["reports"][1]["error"]
+    assert "selected_step" not in summary
+    runner.assert_not_awaited()
+    storage.write.assert_not_called()
+    assert not ledger.has_active_attempts(**scope)
+
+    retry_watch = {**watch, "config": {**watch["config"], "node_id": "eval"}}
+    retry, _ = register_ready(ledger, retry_watch, second, directory=path)
+    assert ledger.has_active_attempts(**scope)
+    ledger.record(retry, completed(20, "eval"))
+    await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, steps)
+    summary = ledger.summary(watch)
+    assert summary and summary["selected_step"] == 10
+    assert summary["attempt_ids"] == [first, retry]
+    assert not ledger.has_active_attempts(**scope)
+    runner.assert_awaited_once()
+    exchange.assert_not_awaited()
+
+
 async def test_eval_watch_reports_latest_attempt_and_safe_blocker(
     eval_session, watch_request, watched_checkpoint
 ):

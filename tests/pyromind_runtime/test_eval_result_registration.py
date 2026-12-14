@@ -1,15 +1,22 @@
+import json
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
-from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
+from pyromind_common.platform.evaluation_jobs import (
+    CheckpointEvalRequest,
+    CheckpointEvalWatch,
+)
 from pyromind_runtime.application.model_evaluation_plan import checkpoint_watch_task
 from pyromind_runtime.application.native_evaluation_delivery import (
     completed_model_evaluations,
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
 
 from .test_native_evaluation_delivery import _project
 from .test_preparation import (
@@ -206,12 +213,69 @@ async def test_submission_checks_dataset_before_any_platform_job(
         )
 
 
+@pytest.mark.parametrize("case", ["valid", "no_eval", "test", "unmanaged", "no_ledger"])
+async def test_train_context_requires_approved_validation_watch(
+    evaluation_project, case, tmp_path, monkeypatch
+):
+    runtime, context, project, store = evaluation_project
+    if case == "no_eval":
+        tasks = tuple(t for t in project.plan.tasks if t.id != "select")
+        plan = project.plan.model_copy(update={"tasks": tasks})
+        project = project.model_copy(update={"plan": plan})
+        monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    scope = project.conversation_id
+    train = runtime._plan_attempt(store.load_snapshot(), project, "train")
+    request = CheckpointEvalWatch(
+        operation="watch",
+        training_run=train.run_id,
+        training_node="train",
+        directory="/workspace/new-train",
+        node_id="eval",
+        recipe="exact",
+        rubric="Exact",
+        gpu_product="NVIDIA-H20",
+        sample_data="/workspace/test.jsonl"
+        if case == "test"
+        else "/workspace/val.jsonl",
+    )
+    if case in {"test", "no_eval"}:
+        with pytest.raises(ValueError, match="validation artifact|approved plan"):
+            await runtime.configure_checkpoint_watch(scope, context, request)
+    elif case == "valid":
+        assert (
+            await runtime.configure_checkpoint_watch(scope, context, request) == "eval"
+        )
+    if case != "no_ledger":
+        ledger = CheckpointEvaluations(tmp_path)
+        runtime.checkpoint_evaluations = ledger
+        ledger.watch(
+            context.user_id,
+            scope,
+            project.project_id,
+            project.cluster,
+            train.run_id,
+            "train",
+            request.directory,
+            {
+                "managed": case != "unmanaged",
+                "node_id": "eval",
+                "sample_data": request.sample_data,
+            },
+        )
+    environment = await runtime.platform_sdk_context(scope, context)
+    entries = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
+    entry = next(row for row in entries if row["task_id"] == "train")
+    assert environment["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
+    assert entry["requires_checkpoint_watch"] is True
+    assert entry["checkpoint_directory"] == (
+        request.directory if case == "valid" else None
+    )
+
+
 @pytest.mark.parametrize("changed", [False, True])
 async def test_plan_write_rejects_unreadable_goal_before_file_is_changed(
     evaluation_project, changed
 ):
-    import json
-
     runtime, context, project, _ = evaluation_project
     document = {
         "plan": {"goal": "rewritten goal" if changed else project.plan.goal},
@@ -228,14 +292,12 @@ async def test_plan_write_rejects_unreadable_goal_before_file_is_changed(
         )
 
 
-@pytest.mark.parametrize("changed", [None, "recipe", "rubric", "layout"])
+@pytest.mark.parametrize(
+    "changed", [None, "recipe", "rubric", "layout", "kind", "unmanaged"]
+)
 async def test_checkpoint_submit_rejects_protocol_drift_before_creation(
     evaluation_project, changed, tmp_path
 ):
-    from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
-        CheckpointEvaluations,
-    )
-
     runtime, context, project, store = evaluation_project
     train = runtime._plan_attempt(store.load_snapshot(), project, "train")
     assert train is not None
@@ -256,7 +318,7 @@ async def test_checkpoint_submit_rejects_protocol_drift_before_creation(
         train.run_id,
         "train",
         "/workspace/train",
-        frozen,
+        {**frozen, "managed": changed != "unmanaged"},
     )
     values = {
         **frozen,
@@ -269,21 +331,43 @@ async def test_checkpoint_submit_rejects_protocol_drift_before_creation(
         "step": 8,
         "gpu_product": "NVIDIA-H20",
     }
-    if changed:
+    if changed in {"recipe", "rubric", "layout"}:
         values[changed] = "single-turn" if changed == "layout" else "changed"
+    elif changed == "kind":
+        values["kind"] = "test"
     request = CheckpointEvalRequest.model_validate(values)
     if changed:
-        with pytest.raises(ValueError, match="frozen Watch"):
+        reason = {
+            "kind": "every checkpoint",
+            "unmanaged": "managed checkpoint Watch",
+        }.get(changed, "frozen Watch")
+        with pytest.raises(ValueError, match=reason):
             await runtime.validate_native_evaluation_submission(
                 project.conversation_id, context, request
             )
     else:
+        [watch] = ledger.watches(context.user_id, project.cluster)
+        ledger.remember_watch_steps(watch, {8})
+        ledger.register(
+            owner=context.user_id,
+            conversation=project.conversation_id,
+            project=project.project_id,
+            route=project.cluster,
+            training_run=train.run_id,
+            node="eval",
+            checkpoint=values["checkpoint"],
+            step=8,
+            kind="checkpoint",
+            attempt=1,
+            config={**values, "node_id": "eval"},
+        )
         await runtime.validate_native_evaluation_submission(
             project.conversation_id, context, request
         )
-    assert not ledger.attempts(
+    attempts = ledger.attempts(
         context.user_id, project.conversation_id, project.project_id, project.cluster
     )
+    assert len(attempts) == (0 if changed else 1)
 
 
 @pytest.mark.parametrize("combined", [False, True])

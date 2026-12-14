@@ -1,33 +1,42 @@
 """Storage paths used by platform workflow definitions."""
 
 import shlex
+from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 from pyromind_common.platform.paths import WORKSPACE_ROOT, to_agent_storage_path
 
 
-def inference_runtime_paths(nodes: object) -> tuple[str, ...]:
-    """Read the frozen file arguments of the built-in inference scorer."""
+def _scorer_commands(nodes: object, script: str) -> Iterator[list[str]]:
     if not isinstance(nodes, list):
-        return ()
-    required = ("--dataset-config", "--evaluation-config")
-    optional = ("--report-spec", "--frozen-reward", "--business-scoring")
-    paths = []
+        return
     for node in nodes:
         data = node.get("data") if isinstance(node, dict) else None
         if not isinstance(data, dict) or data.get("nodeType") != "CustomCommandCPUNode":
             continue
         config = data.get("config")
         command = config.get("command") if isinstance(config, dict) else None
-        if not isinstance(command, str) or "evaluate_inference.py" not in command:
+        if not isinstance(command, str) or script not in command:
             continue
         arguments = shlex.split(command)
         if (
-            len(arguments) < 2
-            or arguments[0] != "python3"
-            or PurePosixPath(arguments[1]).name != "evaluate_inference.py"
+            len(arguments) >= 2
+            and arguments[0] == "python3"
+            and PurePosixPath(arguments[1]).name == script
         ):
-            continue
+            yield arguments
+
+
+def has_prediction_scorer(nodes: object) -> bool:
+    return any(_scorer_commands(nodes, "evaluate_predictions.py"))
+
+
+def inference_runtime_paths(nodes: object) -> tuple[str, ...]:
+    """Read the frozen file arguments of the built-in inference scorer."""
+    required = ("--dataset-config", "--evaluation-config")
+    optional = ("--report-spec", "--frozen-reward", "--business-scoring")
+    paths = []
+    for arguments in _scorer_commands(nodes, "evaluate_inference.py"):
         paths.append(arguments[1])
         for flag in (*required, *optional):
             if flag in optional and flag not in arguments:

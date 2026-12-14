@@ -5,7 +5,10 @@ from pathlib import PurePosixPath
 
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.training_data import TrainingDataSpec
-from pyromind_runtime.application.model_evaluation_plan import with_checkpoint_selection
+from pyromind_runtime.application.model_evaluation_plan import (
+    validate_checkpoint_plan,
+    with_checkpoint_selection,
+)
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import (
     DelegatedTask,
@@ -203,6 +206,7 @@ class Preparations:
         expected_revision: int,
         *,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
+        require_checkpoint_eval: bool = False,
     ) -> PreparationState:
         current = self.store.get(owner)
         if current.project_id:
@@ -235,7 +239,12 @@ class Preparations:
         )
         plan = plan.model_copy(update={"tasks": tasks})
         plan = group_eval_tasks(plan)
-        if not policy.allowed_roles and training_method != "rubric_rl":
+        managed_eval = (
+            require_checkpoint_eval
+            and not policy.allowed_roles
+            and training_method != "rubric_rl"
+        )
+        if managed_eval:
             plan = with_checkpoint_selection(plan)
         task = next(
             (task for task in plan.tasks if task.id == request.entry_task_id),
@@ -331,6 +340,8 @@ class Preparations:
                     training_checks[planned.id] = training_verifier(spec)
                 except EvaluationStorageUnavailableError as exc:
                     raise ValueError(str(exc)) from exc
+        if managed_eval:
+            validate_checkpoint_plan(plan, policy)
         if request.reward_approval_id is not None and training_method != "rubric_rl":
             raise ValueError("reward_approval_id requires training_method rubric_rl")
         approval_id = request.reward_approval_id

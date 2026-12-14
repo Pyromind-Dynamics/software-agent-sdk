@@ -155,11 +155,14 @@ Train 绑定选定的 SFT 产物，LoRA 同时保留对应基模；Eval 使用�
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
 Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`；Train 使用 `train_run`，Eval 结果汇总使用 `analysis`。任务类型校验失败时按目录能力说明修正后重提，类型名不匹配不代表能力缺失。
-训练后的 checkpoint 评测和汇总共用一个 `kind: "eval"` 阶段。每个候选评测任务和汇总任务都引用同一个 `stage_id`，用 `tasks[].inputs` 表达汇总对候选结果的依赖。各 checkpoint 的平台评测运行由 Runtime 独立跟踪。
-训练前 Init 已在 Prepare 完成并留存。Eval 用于训练后候选评测。未实现节点不启用。
-每个 `model_eval` 对应一次推理提交。按模型和评测集的组合分别建任务，用
-`evaluation_role: "model"` 与 `evaluation_role: "dataset"` 标明两个输入的角色。
-输入名可以按项目命名，来源用 `resource_id` 或 `task_id`、`output_name` 绑定。例如：
+训练前 Init 已在 Prepare 留存。训练后的评测和汇总共用一个 `kind: "eval"` 阶段，下游任务用 `tasks[].inputs` 表达依赖。未实现节点不启用。
+每轮 Train 必须评测所有保存的 checkpoint，即使只有一个。已绑定 Frozen Reward 时按专用协议为每个 checkpoint 规划独立 Studio 推理任务，收齐同一验证集和冻结 Reward 的结果后选模。其余项目按以下方式规划：
+
+1. Train 的 `inputs` 用 `training_validation` 引用固定验证集，来源为 `resource_id` 或 Dataset 的 `task_id` 和 `output_name`。没有可用验证集时规划 Dataset 划分，独立 test 留到选模后。Train 输出声明 `kind: "model"` 的模型产物。
+2. 为该轮 Train 规划一个 `model_eval` 选模任务，绑定 Train 模型产物和同一验证集，输出 `selected_model`（model）和 `selection_report`（report）。执行时每次提交 Train 前登记 Watch，Runtime 逐 checkpoint 独立调用平台 Eval，收齐结果后按验证集选模。无需按 step 拆计划任务，也不能只列 `analysis`、已有预测评分或独立 test。
+3. 如需独立 test，另建 `model_eval`，引用选模任务的 `selected_model` 和独立测试集。测试分数不得参与选模。
+
+以下为选模任务的 `inputs` 示例，对应 Train 输入 `{"name":"training_validation","resource_id":"val_set"}`。引用 `final_model` 用于关联训练任务，每个 step 仍使用自身 checkpoint 推理。
 
 ```json
 [
@@ -180,7 +183,7 @@ Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；
 可选 `group_fields` 指定业务隔离组，多字段组成联合分组键；不声明时不额外按业务 ID 隔离。
 提示字段按实际读取器配置，可省略或留空，不补造问题。自定义 collator 使用独立图片列时，声明 `collator_entry` 与 `message_media="top_level"`，并在 Dataset 的 `run_pipeline_locally` / `prepare_pipeline` 中传相同 `message_media`。
 该配置核验结构和实际提交入口，不执行任意自定义 collator，也不替代模型 processor 的训练兼容性试跑。
-只声明实际使用的划分，val/test 可省略。已有数据由 Runtime 在 Prepare 只读校验；
+`training_data.splits` 只声明训练实际读取的划分，val/test 可省略。仅 Eval 读取验证集时，Train 仍在 `inputs` 引用 `training_validation`。已有数据由 Runtime 在 Prepare 只读校验；
 通过后可直接规划 Train → Eval。需要清洗、转换、标注或重切分时保留 Dataset，
 Train 声明处理后的文件，待上游产物就绪后在训练提交前校验。校验失败时依据错误修正数据或读取配置。
 无论是否经过 Dataset，提交时都会按实际训练输入重验；旧的校验记录不能替代它。

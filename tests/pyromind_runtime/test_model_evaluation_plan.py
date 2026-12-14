@@ -3,15 +3,20 @@ from uuid import uuid4
 import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_comparison_task,
     checkpoint_eval_stage_id,
     checkpoint_eval_tasks,
     checkpoint_evaluation_task,
     checkpoint_selection_id,
+    checkpoint_selection_validation,
+    checkpoint_training_validation,
+    checkpoint_watch_task,
     has_checkpoint_eval_stage,
     model_evaluation_tasks,
     submission_paths,
+    validate_checkpoint_plan,
     validate_evaluation_inputs,
     with_checkpoint_selection,
 )
@@ -31,8 +36,7 @@ from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 
 
-@pytest.mark.parametrize("model_output", ["best_model", "final_model"])
-def test_eval_selects_before_distinct_post_training_tests(model_output):
+def _post_training_project(model_output: str, sources: tuple[str, ...]) -> ProjectView:
     train = ExperimentTask(
         id="train",
         stage_id="train",
@@ -57,9 +61,9 @@ def test_eval_selects_before_distinct_post_training_tests(model_output):
                 PlanInput(name="dataset", resource_id=source),
             ),
         )
-        for source in ("subset", "holdout")
+        for source in sources
     )
-    project = ProjectView.model_validate(
+    return ProjectView.model_validate(
         {
             "project_id": "project",
             "conversation_id": "chat",
@@ -68,7 +72,7 @@ def test_eval_selects_before_distinct_post_training_tests(model_output):
             "plan": {
                 "stages": [
                     {"id": stage, "kind": stage, "name": stage}
-                    for stage in ("train", "eval")
+                    for stage in (("train", "eval") if sources else ("train",))
                 ],
                 "resources": [
                     {
@@ -82,9 +86,18 @@ def test_eval_selects_before_distinct_post_training_tests(model_output):
             },
         }
     )
+
+
+@pytest.mark.parametrize("model_output", ["best_model", "final_model"])
+@pytest.mark.parametrize("sources", [("subset",), ("subset", "holdout")])
+def test_eval_selects_before_distinct_post_training_tests(model_output, sources):
+    project = _post_training_project(model_output, sources)
+    train, *tests = project.plan.tasks
     policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
     assert not has_checkpoint_eval_stage(project, policy, "train", "eval")
     plan = with_checkpoint_selection(project.plan)
+    validate_checkpoint_plan(plan, policy)
     assert with_checkpoint_selection(plan) is plan
     assert (
         with_checkpoint_selection(project.plan, preserved_tasks=frozenset({"subset"}))
@@ -107,10 +120,107 @@ def test_eval_selects_before_distinct_post_training_tests(model_output):
     assert selection is not None
     assert selection.inputs[1].resource_id == "validation"
     assert plan.tasks[0].outputs == (PlanOutput(name="final_model", kind="model"),)
-    for before, after in zip(tests, plan.tasks[1:3]):
+    for before, after in zip(tests, plan.tasks[1:-1], strict=True):
         assert after.inputs[0].task_id == selection_id
         assert after.inputs[0].output_name == "selected_model"
         assert after.inputs[1] == before.inputs[1]
+
+
+def test_train_without_independent_tests_gets_a_managed_eval_stage():
+    project = _post_training_project("final_model", ())
+    train = project.plan.tasks[0]
+    dev = PlanInput(name="dev", resource_id="validation")
+    second = train.model_copy(update={"id": "second", "inputs": (dev,)})
+    plan = with_checkpoint_selection(
+        project.plan.model_copy(update={"tasks": (train, second)})
+    )
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    validate_checkpoint_plan(plan, policy)
+    assert [stage.kind for stage in plan.stages] == ["train", "eval"]
+    assert [(edge.source, edge.target) for edge in plan.edges] == [("train", "eval")]
+    assert checkpoint_eval_tasks(project.model_copy(update={"plan": plan}), policy) == {
+        checkpoint_selection_id(train.id): train.id,
+        checkpoint_selection_id(second.id): second.id,
+    }
+    assert with_checkpoint_selection(plan) is plan
+
+
+def test_validation_eval_is_reused_even_when_test_id_matches_eval_stage():
+    project = _post_training_project("final_model", ("validation", "holdout"))
+    train, dev, test = project.plan.tasks
+    test = test.model_copy(update={"id": "eval"})
+    plan = with_checkpoint_selection(
+        project.plan.model_copy(update={"tasks": (train, dev, test)})
+    )
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    validate_checkpoint_plan(plan, policy)
+    assert with_checkpoint_selection(plan) is plan
+    _, selection, independent = plan.tasks
+    assert selection.id == dev.id
+    assert checkpoint_selection_validation(selection) == dev.inputs[1]
+    assert independent.inputs[0].task_id == dev.id
+    assert independent.inputs[0].output_name == "selected_model"
+    watch = {
+        "training_node": train.id,
+        "config": {"node_id": "eval", "sample_data": "/workspace/validation.jsonl"},
+    }
+    assert (
+        checkpoint_watch_task(project.model_copy(update={"plan": plan}), policy, watch)
+        == selection
+    )
+
+
+@pytest.mark.parametrize("other", ["train_data", "test_dataset", "val_data"])
+def test_missing_or_ambiguous_validation_cannot_start_checkpoint_eval(other):
+    project = _post_training_project("final_model", ("holdout",))
+    train, test = project.plan.tasks
+    inputs = (PlanInput(name=other, resource_id="holdout"),)
+    if other == "val_data":
+        inputs += train.inputs
+    train = train.model_copy(update={"inputs": inputs})
+    plan = project.plan.model_copy(update={"tasks": (train, test)})
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    assert checkpoint_training_validation(plan, train) is None
+    assert with_checkpoint_selection(plan) is plan
+    assert not checkpoint_eval_tasks(project.model_copy(update={"plan": plan}), policy)
+    with pytest.raises(ValueError, match="training_validation"):
+        validate_checkpoint_plan(plan, policy)
+
+
+def test_explicit_validation_split_cannot_overlap_train_or_held_out_data():
+    plan = _post_training_project("final_model", ()).plan
+    data = PlanInput(name="custom_data", resource_id="validation")
+    spec = TrainingDataSpec(
+        splits={"train": "/train.jsonl", "val": "/validation.jsonl"},
+        train_fields={"messages_field": "messages"},
+        split_unit="record",
+    )
+    train = plan.tasks[0].model_copy(update={"inputs": (data,), "training_data": spec})
+    assert checkpoint_training_validation(plan, train) == data
+    for role in ("train", "test"):
+        overlap = spec.model_copy(
+            update={"splits": {**spec.splits, role: "/workspace/validation.jsonl"}}
+        )
+        invalid = train.model_copy(update={"training_data": overlap})
+        assert checkpoint_training_validation(plan, invalid) is None
+
+
+def test_checkpoint_plan_rejects_missing_source_and_ambiguous_validation_tasks():
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    plan = _post_training_project("final_model", ("validation",)).plan
+    train, dev = plan.tasks
+    missing = train.model_copy(update={"outputs": ()})
+    with pytest.raises(ValueError, match="model output"):
+        validate_checkpoint_plan(plan.model_copy(update={"tasks": (missing,)}), policy)
+    second = dev.model_copy(update={"id": "another_validation"})
+    ambiguous = plan.model_copy(update={"tasks": (train, dev, second)})
+    assert with_checkpoint_selection(ambiguous) is ambiguous
+    with pytest.raises(ValueError, match="exactly one checkpoint Eval"):
+        validate_checkpoint_plan(ambiguous, policy)
 
 
 @pytest.mark.parametrize(

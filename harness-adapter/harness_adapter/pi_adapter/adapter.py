@@ -138,6 +138,7 @@ from pyromind_runtime.application.checkpoint_ready import (
 )
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_attempt_matches,
+    checkpoint_comparison_error,
     checkpoint_submission_blocker,
     comparison_evidence,
     deliver_checkpoint_comparison,
@@ -1599,6 +1600,15 @@ class PiAdapter:
             await asyncio.to_thread(
                 record_missing_checkpoints, ledger, watch, observed_steps - steps
             )
+            if result:
+                invalid = {step for step in steps if f"checkpoint-{step}" in result}
+                await asyncio.to_thread(
+                    record_missing_checkpoints,
+                    ledger,
+                    watch,
+                    invalid,
+                    error="Saved checkpoint failed validation before platform Eval",
+                )
         if status == "succeeded":
             await self._summarize_checkpoint_watch(
                 session, ledger, watch, storage, observed_steps
@@ -1684,14 +1694,16 @@ class PiAdapter:
             )
         )
         reference = criteria.get("baseline") if criteria else None
-        completed = [row for row in reports if row["status"] == "completed"]
-        versions = {row["script_sha256"] for row in completed}
-        error = None
-        if len(versions) > 1:
-            error = "Checkpoint reports use different scoring script versions"
-        elif not completed:
-            error = "No checkpoint completed evaluation"
+        error = checkpoint_comparison_error(watch, reports)
         if error:
+            # Preserve a published historical comparison until a new attempt exists.
+            if (
+                previous
+                and previous.get("path")
+                and previous.get("attempt_ids") == attempt_ids
+            ):
+                record_reuse()
+                return
             if (
                 previous is not None
                 and previous.get("error") == error
@@ -2198,8 +2210,15 @@ class PiAdapter:
             rows = await asyncio.to_thread(self._checkpoint_store.attempts, **scope)
             if rows:
                 watch, _ = await self._checkpoint_watch_with_criteria(session, watch)
+            observed = (
+                await asyncio.to_thread(
+                    self._checkpoint_store.remember_watch_steps, watch, set()
+                )
+                if stage is not None
+                else set()
+            )
             return {
-                **_checkpoint_watch_progress(watch, rows),
+                **_checkpoint_watch_progress(watch, rows, observed),
                 "training_run": request.training_run,
                 "checkpoint_directory": request.directory,
                 "managed": stage is not None,
@@ -5342,7 +5361,9 @@ class PiAdapter:
         )
 
 
-def _checkpoint_watch_progress(watch: dict, rows: list[dict]) -> JsonObject:
+def _checkpoint_watch_progress(
+    watch: dict, rows: list[dict], observed: set[int]
+) -> JsonObject:
     latest = {
         row["step"]: row
         for row in rows
@@ -5351,8 +5372,15 @@ def _checkpoint_watch_progress(watch: dict, rows: list[dict]) -> JsonObject:
         and row["checkpoint"] == f"{watch['directory']}/checkpoint-{row['step']}"
         and checkpoint_attempt_matches(watch, row)
     }
+    progress: JsonObject = {}
+    if missing := sorted(observed.difference(latest)):
+        progress["pending_steps"] = [*missing]
     if not latest:
-        return {"status": "waiting", "reason": "checkpoint_manifest_pending"}
+        return {
+            **progress,
+            "status": "waiting",
+            "reason": "checkpoint_manifest_pending",
+        }
 
     attempts = []
     for step, row in sorted(latest.items()):
@@ -5371,6 +5399,7 @@ def _checkpoint_watch_progress(watch: dict, rows: list[dict]) -> JsonObject:
         item["status"] == "waiting" and "run_id" not in item for item in attempts
     )
     return {
+        **progress,
         "status": "waiting" if pending else "watching",
         "reason": (
             "checkpoint_submission_pending"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -226,6 +227,11 @@ def stage_evaluation(
     prediction = isinstance(request.options, PredictionEvaluationOptions) or (
         kind == "prediction_evaluation"
     )
+    if prediction and os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1":
+        raise PermissionError(
+            "Use run_checkpoint_eval for every saved checkpoint. "
+            "Training predictions cannot replace platform Eval."
+        )
     products = isinstance(request.options, EvaluationProductsOptions) or kind in {
         "badcase_review",
         "evaluation_products",

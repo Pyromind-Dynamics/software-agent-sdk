@@ -32,6 +32,7 @@ from requests.adapters import HTTPAdapter
 from pyromind_common.platform.checkpoint_graph import (
     TRAIN_SUBMISSION_ENVIRONMENT,
     checkpoint_producer,
+    has_checkpoint_trainer,
     retain_checkpoints_for_evaluation,
     train_submission_filename,
 )
@@ -55,6 +56,7 @@ from pyromind_common.platform.training_data import (
 )
 from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
+    has_prediction_scorer,
     inference_runtime_paths,
     validate_persistent_output_paths,
 )
@@ -594,6 +596,20 @@ def submit_workflow(
         (entry for entry in executions if out_id in entry.out_ids.values()),
         None,
     )
+    managed_eval = os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1"
+    if (
+        managed_eval
+        and has_checkpoint_trainer(workflow)
+        and (
+            execution is None
+            or not execution.requires_checkpoint_watch
+            or execution.out_ids.get("workflow_run") != out_id
+        )
+    ):
+        raise ValueError(
+            "Use the current Train task workflow_run and register its Eval "
+            "checkpoint watch before submitting training"
+        )
     if execution is not None and execution.requires_dataset_studio:
         _check_dataset_sample(workflow, dataset_sample_dir)
     if execution is not None and execution.requires_checkpoint_watch:
@@ -605,8 +621,9 @@ def submit_workflow(
             raise ValueError(
                 "The training graph output_path differs from the Eval watch"
             )
-    if os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1" and (
+    if managed_eval and (
         inference_runtime_paths(workflow.get("nodes"))
+        or has_prediction_scorer(workflow.get("nodes", []))
         or any(
             node.get("data", {}).get("nodeType") == "ModelEvalApiNode"
             for node in workflow.get("nodes", [])
