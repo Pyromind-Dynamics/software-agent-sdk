@@ -437,7 +437,7 @@ def _stage_trace_env_enabled() -> bool:
     )
 
 
-_PRE_ACTOR_ROUTER = "http://atenet-router.ate-system.svc.cluster.local"
+_PRE_ACTOR_ROUTER = "https://aliyun-atenet-router.pyromind-asia.cn"
 _PRE_ACTOR_TARGETS = {
     "10000020": "custom-user-1000002036/appv5",
     "10000633": "custom-user-1000063388/appv17",
