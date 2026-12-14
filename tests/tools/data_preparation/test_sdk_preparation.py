@@ -245,6 +245,9 @@ def test_pipeline_freezes_inputs_and_rejects_changed_resume(
         run_id=sdk_run_id,
     )
     command = workflow["nodes"][0]["data"]["config"]["command"]
+    dsl_path = sdk_staging.local / "workflow.py"
+    initial_dsl = DslConverter().from_python(dsl_path.read_text())
+    assert dataflow_command_node(initial_dsl)[1] == dataflow_command_node(workflow)[1]
     assert "/target-workspace/jobs/one/pipeline.py" in command
     assert (sdk_staging.local / "runtime/source_fingerprint.py").is_file()
     assert (sdk_staging.local / "pipeline.py").read_text() == "print('pipeline')\n"
@@ -259,6 +262,9 @@ def test_pipeline_freezes_inputs_and_rejects_changed_resume(
         run_id=sdk_run_id,
     )
     resumed_command = resumed["nodes"][0]["data"]["config"]["command"]
+    assert resumed_command != command
+    resumed_dsl = DslConverter().from_python(dsl_path.read_text())
+    assert dataflow_command_node(resumed_dsl)[1] == dataflow_command_node(resumed)[1]
     assert "DF_OUTPUT_SCHEMA=text" in resumed_command
     assert "/target-workspace/jobs/one/job-spec.json" in resumed_command
     changed = PipelineOptions(
@@ -653,7 +659,7 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
         "export",
         "verifier",
     } | ({"prepare"} if python_only else set())
-    dsl = DslConverter().to_python(graph)
+    dsl = (sdk_staging.local / "workflow.py").read_text()
     validated = prepare_workflow(sdk_validator, dsl=dsl, name=graph["name"])
     parsed = read_prepared_dataset_recipe(command)
     assert parsed and parsed.model_dump(mode="json") == recipe
@@ -783,6 +789,9 @@ def test_cleaning_preflight_freezes_script_without_implying_resume(
     command = graph["nodes"][0]["data"]["config"]["command"]
     assert "--resume" not in command
     assert "cp " not in command
+    dsl = (sdk_staging.local / "workflow.py").read_text()
+    node = DslConverter().from_python(dsl)["nodes"][0]
+    assert node["data"]["config"] == graph["nodes"][0]["data"]["config"]
     assert (sdk_staging.local / "clean_script.py").read_text() == "print('clean')\n"
     other_run = UUID("22222222-2222-2222-2222-222222222222")
     with pytest.raises(ValueError, match="Frozen input changed"):

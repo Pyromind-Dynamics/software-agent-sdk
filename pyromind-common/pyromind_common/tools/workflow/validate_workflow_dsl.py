@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from rich.text import Text
 
-from pyromind_common.platform.scene_core import prepare_debug_workflow
+from pyromind_common.platform.scene_core import prepare_debug_workflow, workflow_to_dsl
 from pyromind_common.sdk.tool.registry import register_tool
 from pyromind_common.sdk.tool.tool import (
     Action,
@@ -26,6 +26,7 @@ from pyromind_common.tools.utils.platform_env import (
 )
 from pyromind_common.tools.utils.workspace_files import read_workspace_text
 from pyromind_common.tools.workflow.constants import WORKFLOW_RELATIVE_PATH
+from pyromind_common.tools.workflow.dsl_to_xyflow import normalize_xyflow
 
 
 if TYPE_CHECKING:
@@ -134,8 +135,8 @@ class ValidateWorkflowDslAction(Action):
     dsl_path: str | None = Field(
         default=None,
         description=(
-            "Optional workspace-relative path to the Pyromind workflow Python DSL "
-            f"file. Defaults to `{WORKFLOW_RELATIVE_PATH}`, the canonical "
+            "Optional workspace-relative path to a Python workflow DSL file or "
+            f"xyflow JSON graph. Defaults to `{WORKFLOW_RELATIVE_PATH}`, the canonical "
             "conversation workflow, so omit it unless validating another file. "
             "Absolute paths, parent traversal, and symlinks are rejected."
         ),
@@ -255,6 +256,9 @@ class ValidateWorkflowDslObservation(Observation):
 
 TOOL_DESCRIPTION = """Validate Pyromind workflow DSL through the platform API.
 
+Pass a Python DSL file or an xyflow JSON graph with nodes and edges. JSON graphs
+are converted to Python DSL before the same platform validation.
+
 Use this tool when you need to check whether a workflow DSL is valid or inspect
 structured validation errors. The API validates DSL syntax first, converts DSL
 to xyflow, runs SDK workflow schema validation, then runs the platform
@@ -295,6 +299,30 @@ For an explicitly requested debug run, use test_mode=true. Validation prepares
 the fixed test graph and returns it in raw_response.data.workflow; this call
 does not create a platform task or consume the debug submission budget.
 """
+
+
+def _python_dsl(source: str, path: str | None) -> str:
+    # Remote workspaces can resolve the file to inline text before validation.
+    text = source.removeprefix("\ufeff").lstrip()
+    if not text.startswith(("{", "[")) and not (path or "").lower().endswith(".json"):
+        return source
+    try:
+        graph = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(
+            "Invalid workflow JSON. Pass a complete xyflow graph or workflow.py."
+        ) from exc
+    if (
+        not isinstance(graph, dict)
+        or not isinstance(graph.get("nodes"), list)
+        or not graph["nodes"]
+        or not isinstance(graph.get("edges"), list)
+    ):
+        raise ValueError(
+            "Expected an xyflow JSON object with a nonempty nodes list and an "
+            "edges list. Pass the graph itself or the generated workflow.py."
+        )
+    return workflow_to_dsl(normalize_xyflow(graph))
 
 
 class ValidateWorkflowDslExecutor(ToolExecutor):
@@ -423,7 +451,7 @@ class ValidateWorkflowDslExecutor(ToolExecutor):
         conversation: ToolConversation | None,
     ) -> str:
         if action.dsl is not None:
-            return action.dsl
+            return _python_dsl(action.dsl, None)
         dsl_path = action.dsl_path or WORKFLOW_RELATIVE_PATH
         if conversation is None:
             raise ValueError(
@@ -431,12 +459,13 @@ class ValidateWorkflowDslExecutor(ToolExecutor):
                 "workspace."
             )
 
-        return read_workspace_text(
+        source = read_workspace_text(
             cast(Any, conversation).workspace,
             dsl_path,
             max_bytes=_MAX_DSL_FILE_BYTES,
             reject_symlinks=True,
         )
+        return _python_dsl(source, dsl_path)
 
     def _resolve_secret_headers(
         self,

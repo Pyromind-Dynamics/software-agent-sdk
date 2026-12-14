@@ -75,6 +75,7 @@ from pyromind_common.platform.scene_core import (
     validate_cleaning_script,
     validate_managed_image_pipeline,
     validate_pipeline_topology,
+    workflow_to_dsl,
 )
 from pyromind_common.platform.scene_options import (
     AggregateOptions,
@@ -159,6 +160,20 @@ class StagingDirectory:
         return self.write(name or source.name, source.read_bytes())
 
 
+def _stage_dataset_dsl(staging: StagingDirectory, graph: dict[str, Any]) -> None:
+    # SDK variable names vary across conversions. Keep the generated DSL separate
+    # from the immutable input files and publish each complete revision atomically.
+    data = workflow_to_dsl(graph).encode("utf-8")
+    generated = tempfile.NamedTemporaryFile(dir=staging.local, delete=False)
+    temporary = Path(generated.name)
+    try:
+        with generated:
+            generated.write(data)
+        temporary.replace(staging.local / "workflow.py")
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def prepare_cleaning(
     options: CleaningOptions,
     *,
@@ -208,7 +223,9 @@ def prepare_cleaning(
         resumed=options.resume_run_id is not None,
         frozen_script_ready=True,
     )
-    return _build_cleaning_workflow(options, run_id, command)
+    workflow = _build_cleaning_workflow(options, run_id, command)
+    _stage_dataset_dsl(staging, workflow)
+    return workflow
 
 
 class _PipelineInputs(BaseModel):
@@ -535,6 +552,7 @@ def prepare_pipeline(
         else "pipeline-inputs.json",
         inputs.model_dump_json().encode(),
     )
+    _stage_dataset_dsl(staging, workflow)
     return workflow
 
 

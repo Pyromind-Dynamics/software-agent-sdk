@@ -351,9 +351,9 @@ function createSandboxLaneTools(
     spawnHook: ({ command }) => {
       if (writesProjectPlan(command)) {
         throw new Error(
-          `Command was blocked before execution. Use the conversation read/write/edit tools with relative path ${PROJECT_PLAN_PATH}. ` +
-          "If this was a platform submission, check for an existing receipt, then submit in a terminal command that does not write the plan. " +
-          "Record the returned task ID with the edit/write tool after the submission.",
+          "Command was blocked before execution. Prepare Init uses only prepare-init.json. " +
+          `Only active Project tasks use the conversation read/write/edit tools for ${PROJECT_PLAN_PATH}. ` +
+          "Check for an existing receipt. If no task was created, submit in a terminal command that does not write the plan.",
         );
       }
       return {
@@ -364,8 +364,9 @@ function createSandboxLaneTools(
     },
   });
   terminal.description +=
-    ` Execute tasks and platform submissions here, then use the conversation write/edit tools with relative path ${PROJECT_PLAN_PATH} to record the receipt. ` +
-    "Commands and scripts must not modify that ledger. If recording a returned task ID fails, retry the ledger update without resubmitting the job. " +
+    " Execute tasks and platform submissions here. Track Prepare Init only through the SDK receipt in prepare-init.json. " +
+    "Only active Project tasks require ledger updates. Use conversation write/edit tools for those updates, never terminal commands or scripts. " +
+    "If recording a task ID fails, retry the update without resubmitting the job. " +
     "Search for this conversation's scripts, configs, and outputs under public_data/ " +
     "or use an exact path from this conversation's recorded artifacts. " +
     "Never search the shared agent directory or another conversation's workspace for examples, settings, or credentials. " +

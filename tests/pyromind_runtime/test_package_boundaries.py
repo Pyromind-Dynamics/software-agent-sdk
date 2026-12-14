@@ -572,10 +572,15 @@ def test_preparation_policy_is_trusted_profile_configuration():
         assert "get_available_gpu" in profile.instructions
         assert "Studio Init" in profile.instructions
         assert 'dataflow_environment("vision")' in profile.instructions
-        assert "Verify the SDK Init receipt" in profile.instructions
+        assert (
+            "Verify the SDK Init receipt in prepare-init.json" in profile.instructions
+        )
+        assert "workflowPLAN.json" not in profile.instructions
         assert "training_validation" in profile.instructions
         execution = profile.development_product_instructions
         assert execution and "get_available_gpu" in execution
+        assert "public_data/workflowPLAN.json" in execution
+        assert "retry the ledger update without resubmitting" in execution
         assert 'run_checkpoint_eval(operation="watch")' in execution
         assert "managed=true" in execution
         assert "every saved checkpoint" in execution

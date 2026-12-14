@@ -226,14 +226,16 @@ staging = StagingDirectory.mounted(f"/workspace/runs/{run_id}")
 
 | 场景 | `runtime_dir` |
 |---|---|
-| Pipeline、清洗 | `.agents/skills/data-processing/scripts/preparation` |
+| Pipeline | `.agents/skills/data-processing/scripts/preparation` |
+| 清洗 | `.agents/skills/data-processing/scripts/cleaning` |
 | EDP 清单、分片、聚合 | `.agents/skills/data-processing/scripts/edp` |
 | 评测 | `.agents/skills/inference-evaluation/scripts` |
 
-除 `stage_evaluation` 自带 DSL 文件外，准备函数返回的图用
-`from pyromind_sdk.client.workflow import DslConverter` 导入后，调用
-`DslConverter().to_python(graph)` 得到 DSL 文本。保存后执行[工作流校验](#工作流校验)，
-提交校验结果，不能直接提交未做资源预检的原始图。
+`prepare_pipeline`、`prepare_cleaning` 和 `stage_evaluation` 自动生成
+`staging.local / "workflow.py"`。续跑时使用该目录最新生成的文件重新校验。
+其它只返回图对象的准备函数可用 `pyromind_sdk.client.workflow.DslConverter`
+的 `to_python(graph)` 保存 DSL。执行[工作流校验](#工作流校验)后，
+提交通过资源预检的校验结果。
 
 ## 数据处理
 

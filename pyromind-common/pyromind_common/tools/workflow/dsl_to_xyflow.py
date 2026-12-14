@@ -52,7 +52,7 @@ def convert_dsl_to_xyflow(
         raise TypeError(
             f"Workflow DSL converter returned {type(xyflow).__name__}; expected dict."
         )
-    return _normalize_xyflow(xyflow)
+    return normalize_xyflow(xyflow)
 
 
 def convert_xyflow_to_dsl(
@@ -61,7 +61,7 @@ def convert_xyflow_to_dsl(
     converter_factory: DslConverterFactory | None = None,
 ) -> str:
     converter = (converter_factory or create_dsl_converter)()
-    dsl = converter.to_python(_normalize_xyflow(xyflow))
+    dsl = converter.to_python(normalize_xyflow(xyflow))
     if not isinstance(dsl, str):
         raise TypeError(
             f"Workflow xyflow converter returned {type(dsl).__name__}; expected str."
@@ -70,7 +70,7 @@ def convert_xyflow_to_dsl(
     return dsl
 
 
-def _normalize_xyflow(xyflow: dict[str, Any]) -> dict[str, Any]:
+def normalize_xyflow(xyflow: dict[str, Any]) -> dict[str, Any]:
     normalized = deepcopy(xyflow)
     nodes = normalized.get("nodes")
     if not isinstance(nodes, list):

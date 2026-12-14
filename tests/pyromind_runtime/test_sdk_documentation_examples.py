@@ -17,6 +17,7 @@ import requests
 from pydantic import ValidationError
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.studio import StudioClient
+from pyromind_sdk.client.workflow import DslConverter
 from requests.adapters import HTTPAdapter
 
 from pyromind_common.platform import evaluation, preparation, progress, workflows
@@ -255,9 +256,7 @@ def test_dataset_preparation_example_saves_the_returned_graph_as_dsl(
     dsl_path = tmp_path / metadata["dsl_path"]
     assert dsl_path.is_file()
     graph = namespace["graph"]
-    converted = namespace["DslConverter"]().from_python(
-        dsl_path.read_text(), name=metadata["name"]
-    )
+    converted = DslConverter().from_python(dsl_path.read_text(), name=metadata["name"])
     assert converted["name"] == graph["name"]
     assert (
         converted["nodes"][0]["data"]["config"] == graph["nodes"][0]["data"]["config"]

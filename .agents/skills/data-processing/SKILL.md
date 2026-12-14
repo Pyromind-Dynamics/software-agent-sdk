@@ -148,12 +148,12 @@ files = LocalFiles(root)
 runtime_dir = root / ".agents/skills/data-processing/scripts/preparation"
 ```
 
-准备平台图时只冻结文件，不执行小样或提交任务。`prepare_pipeline` 返回图对象，
-不会自动生成 `workflow.py`；使用 SDK 转换器将返回的图保存为 DSL：
+准备平台图时只冻结文件，不执行小样或提交任务。`prepare_pipeline` 和
+`prepare_cleaning` 在返回图对象时自动将 Python DSL 保存到当前运行目录的
+`workflow.py`。校验时使用本次生成的文件，续跑后重新校验。
 
 ```python
 import json
-from pyromind_sdk.client.workflow import DslConverter
 from pyromind_common.platform.preparation import prepare_pipeline
 
 run_id = uuid4()
@@ -163,7 +163,7 @@ graph = prepare_pipeline(
     run_id=run_id, train_fields=train_fields, source_fields=source_fields,
     train_uses_validation=train_uses_validation,
 )
-dsl_path = staging.write("workflow.py", DslConverter().to_python(graph).encode("utf-8"))
+dsl_path = staging.local / "workflow.py"
 print(json.dumps({"dsl_path": str(dsl_path.relative_to(root)), "name": graph["name"]}))
 ```
 

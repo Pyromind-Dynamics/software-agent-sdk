@@ -8,8 +8,8 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
     DEEPSEEK_PROMPTS,
     ECHOMIND_MANAGER_PROFILE,
     MODEL_TRAINING_LOOP,
-    PLATFORM_SUBMISSION_HANDOFF,
     PREPARE_GPU_LOOKUP,
+    PREPARE_INIT_HANDOFF,
     WORKFLOW_FAILURE_DIAGNOSIS,
 )
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
@@ -125,7 +125,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=80,
+    configuration_version=81,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -169,14 +169,12 @@ For an authorized training request, set start_execution=true to start the plan.
 For planning-only requests, save the plan for the user to review.
 In Prepare, the Main Agent creates and submits a Studio Init workflow using
 inference-evaluation once the task, base model and representative inputs match.
-Verify the SDK Init receipt. Repair a missing receipt from the accepted task
-without resubmitting. Choose the training method after the terminal result and
-prediction verification.
+Choose the training method after verifying the predictions.
 Continue the authorized training loop after preparing and activating the plan."""
     + "\n\n"
     + PREPARE_GPU_LOOKUP
     + "\n\n"
-    + PLATFORM_SUBMISSION_HANDOFF
+    + PREPARE_INIT_HANDOFF
     + "\n\n"
     + WORKFLOW_FAILURE_DIAGNOSIS,
     development_product_instructions="""Read the plan in the Project notification.

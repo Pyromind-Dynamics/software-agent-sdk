@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from pyromind_sdk.client.base import ENV_CLUSTER
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform.llm_config import (
     dataflow_command_node,
@@ -656,6 +657,53 @@ def _build_dataflow_workflow(
 MODEL_PREPARATION_NODES = frozenset(
     {"CloneAndCacheModel", "DownloadAndCacheModel", "ModelMergeLoraNode"}
 )
+
+
+def _graph_content(
+    graph: dict[str, Any],
+) -> tuple[dict[str, Any], list[tuple[str, ...]]]:
+    nodes = {}
+    for node in graph["nodes"]:
+        node_id = str(node["id"])
+        if not node_id or node_id in nodes:
+            raise ValueError("Expected unique node IDs")
+        data = node["data"]
+        config = {
+            key: value
+            for key, value in data.get("config", {}).items()
+            if key != "controlMode" and value not in ("", None)
+        }
+        nodes[node_id] = (data.get("nodeType", node.get("type")), config)
+    fields = ("source", "sourceHandle", "target", "targetHandle")
+    edges = sorted(tuple(str(e[k]) for k in fields) for e in graph["edges"])
+    return nodes, edges
+
+
+def workflow_to_dsl(graph: dict[str, Any]) -> str:
+    """Convert a workflow without silently dropping execution parameters or edges."""
+    try:
+        expected = _graph_content(graph)
+        converter = DslConverter()
+        dsl = converter.to_python(graph)
+        actual = _graph_content(converter.from_python(dsl))
+    except (
+        AttributeError,
+        KeyError,
+        RuntimeError,
+        SyntaxError,
+        TypeError,
+        ValueError,
+    ) as exc:
+        raise ValueError(
+            "Cannot convert xyflow JSON to Python DSL. Check node IDs, types, "
+            "config and edge handles, or pass workflow.py."
+        ) from exc
+    if actual != expected:
+        raise ValueError(
+            "Converting xyflow JSON changed nodes, parameters or connections. "
+            "Supply a Python workflow.py that preserves the original graph."
+        )
+    return dsl
 
 
 def validate_pipeline_topology(

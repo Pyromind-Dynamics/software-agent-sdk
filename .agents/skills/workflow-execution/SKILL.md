@@ -21,7 +21,8 @@ actual `/workspace/.../workflow.py` Storage path.
    Complete plan/configuration edits before submission. Print the returned task ID
    and status in that submission call and record the receipt as progress.
    Runtime waits for the terminal callback and resumes execution automatically.
-   On callback, verify outputs, update the ledger and continue the user's goal.
+   On callback, verify outputs and continue the user's goal. Track Prepare Init
+   through `prepare-init.json`. Update the ledger only for active Project tasks.
    Reconcile an uncertain create result before another submission.
 
 For training, compare a record from each bound split with the selected loader’s

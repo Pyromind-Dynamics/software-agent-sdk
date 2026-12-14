@@ -124,10 +124,11 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 ### 提交本次评测
 
 提交前按[任务关联与等待约定](../workflow-execution/references/submission-context.md)
-选择上下文并完成计划、脚本和配置修改。通过 Studio 提交的 Project 评测使用匹配 project/task/attempt 的
+选择上下文并准备脚本和配置。Prepare Init 提交后只用 SDK 的 `prepare-init.json` 跟踪任务，回调时按回执核验产物。
+通过 Studio 提交的 Project 评测使用匹配 project/task/attempt 的
 `out_ids["evaluation"]` 关联回调和记录；实际工作流就绪后直接提交，调度字段不作为门槛。
 保存提交调用返回的任务 ID 和状态并简报进度。Runtime 在终态回调后自动恢复，
-核验结果、更新账本并继续原目标中的剩余工作，无需用户再次发消息。
+核验结果并继续原目标中的剩余工作。仅已启动的 Project 任务需要更新执行账本。
 
 `validated_workflow_path` 是校验工具返回的实际图，`staging_directory` 是本次准备的运行目录。
 以下示例仅用于非 Project 评测，

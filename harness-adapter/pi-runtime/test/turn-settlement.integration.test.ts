@@ -6,6 +6,65 @@ import { PiAgentRuntime, notificationSettled } from "../src/agent-runtime.js";
 import type { JsonObject } from "../src/protocol.js";
 import { eventually, fixture, frame, text } from "./fixtures/no-spin.js";
 
+async function verifyPreparationHandoff(t: TestContext, source: "prompt" | "notify") {
+  t.mock.method(process, "exit", () => undefined);
+  let submissions = 0;
+  const f = await fixture(t, (_body, response) => {
+    if (f.requests.length > 2) return text(response, '{"continue":false,"next_action":""}');
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    frame(response, { role: "assistant", tool_calls: [{
+      index: 0, id: `plan-${submissions}`, type: "function",
+      function: { name: "set_preparation_plan", arguments: '{"start_execution":true}' },
+    }] });
+    frame(response, {}, "tool_calls");
+    response.end("data: [DONE]\n\n");
+  });
+  t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+    if (method === "preparation.version") return submissions;
+    assert.equal(method, "tool.execute");
+    assert.equal(params.tool_name, "set_preparation_plan");
+    const details = ++submissions === 1
+      ? { phase: "ready", execution_status: "blocked" }
+      : { phase: "executing", project_id: "project" };
+    return { is_error: false, details, content: [{ type: "text", text: JSON.stringify(details) }] };
+  });
+  const runtime = new PiAgentRuntime(f.peer);
+  t.after(async () => {
+    await runtime.handle("close", {});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await rm(f.root, { recursive: true, force: true });
+  });
+  await runtime.handle("start", {
+    ...f.config, preparation_dialogue: true, tool_allowlist: ["set_preparation_plan"],
+    tools: [{ name: "set_preparation_plan", description: "Submit a plan", input_schema: {
+      type: "object", properties: { start_execution: { type: "boolean" } },
+    } }],
+  });
+  const notification = {
+    run_id: "callback:preparation-evidence:init:succeeded", content: "Baseline ready.",
+    details: { task_id: "preparation-evidence:init" }, resume_interrupted: true,
+  };
+  await runtime.handle(source, source === "notify" ? notification : {
+    run_id: "prepare", content: [{ type: "text", text: "Start the project." }],
+  });
+  await eventually(() => f.events.some(e => e.kind === "run.finished"));
+  if (source === "notify") {
+    assert.deepEqual(await runtime.handle("notify", notification),
+      { accepted: true, duplicate: true, completed: true, settled_status: "completed" });
+  }
+  assert.equal(submissions, 2);
+  assert.equal(f.requests.length, 2, "no tool continuation or completion review under preparation permissions");
+  assert.equal(f.events.filter(e => e.kind === "tool.completed").length, 2);
+  assert.deepEqual(f.events.find(e => e.kind === "run.finished")?.payload.outcome,
+    { status: "completed", stop_reason: "toolUse" });
+  assert.equal(await runtime.handle("session.has_pending_work", {}), false);
+}
+
+for (const source of ["prompt", "notify"] as const) {
+  test(`preparation ${source} yields to project_start only after activation succeeds`,
+    { timeout: 15_000 }, t => verifyPreparationHandoff(t, source));
+}
+
 async function setup(t: TestContext, submit = false) {
   t.mock.method(process, "exit", () => undefined);
   const state = { handedOff: false, queries: [] as JsonObject[] };

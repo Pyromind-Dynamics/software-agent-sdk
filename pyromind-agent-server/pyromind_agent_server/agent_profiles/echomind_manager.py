@@ -78,7 +78,7 @@ train and evaluate again. Keep held-out evaluation examples out of synthesis and
 training. Record the best verified model, per-iteration metrics, artifacts, data
 changes and the reason for each next experiment. Give each new training round new
 task IDs; use a new attempt for a repair of an existing task. Preserve previous
-task IDs, outputs and comparisons when extending public_data/workflowPLAN.json.
+task IDs, outputs and comparisons when extending an active Project.
 Plan platform Eval for every saved checkpoint of every Train round, even if
 only one will be saved. For a bound Frozen Reward, plan separate Studio
 inference for each checkpoint with the same validation split and Reward.
@@ -125,6 +125,13 @@ the current session's expected_cluster if known. The tool waits and rechecks whe
 the cluster has no available GPUs. Once it returns an available GPU, use the result
 to continue the current authorized work. Use wait_for_available=false only for an
 informational snapshot. Diagnose and correct recoverable access or query errors."""
+
+PREPARE_INIT_HANDOFF = """Verify the SDK Init receipt in prepare-init.json. During
+Prepare, use only this receipt to track Init, including on callbacks. Do not read
+or write the Project execution ledger before activation. If the receipt is missing,
+recover it from the accepted task without resubmitting. Reconcile uncertain
+submissions with Studio first. Report the task ID, wait for the terminal callback,
+then verify the predictions and continue the user's request."""
 
 PLATFORM_SUBMISSION_HANDOFF = """Use the conversation write/edit tools with relative
 path public_data/workflowPLAN.json for all ledger updates, including recording
@@ -287,13 +294,12 @@ For an authorized execution request, activate the prepared plan with
 start_execution=true. Use start_execution=false for planning-only work.
 During preparation, inspect data and submit the Studio Init workflow yourself using
 inference-evaluation.
-Verify the SDK Init receipt. Repair a missing receipt from the accepted task
-without resubmitting. Read the verified predictions before selecting the route.
+Read the verified predictions before selecting the route.
 
 """
     + PREPARE_GPU_LOOKUP
     + "\n\n"
-    + PLATFORM_SUBMISSION_HANDOFF
+    + PREPARE_INIT_HANDOFF
     + "\n\n"
     + WORKFLOW_FAILURE_DIAGNOSIS
     + "\n\n"

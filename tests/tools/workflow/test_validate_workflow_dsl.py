@@ -17,6 +17,7 @@ from pyromind_common.tools.workflow import (
     ValidateWorkflowDslObservation,
     ValidateWorkflowDslTool,
     WorkflowValidationIssue,
+    convert_dsl_to_xyflow,
 )
 from pyromind_common.tools.workflow.validate_workflow_dsl import (
     PRE_VALIDATE_URL,
@@ -275,6 +276,79 @@ def test_validate_workflow_dsl_reads_workflow_file_when_dsl_omitted(
         "name": "workflow",
         "dsl": "# workflow: from-file\n",
     }
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_validate_xyflow_converts_file_and_resolved_text(monkeypatch, tmp_path, inline):
+    config = {
+        "command": "python '/workspace/数据 batch/run.py' --input \"a b\"\necho done",
+        "cpu": 4,
+        "memory": 32,
+    }
+    edge = {
+        "source": "params",
+        "sourceHandle": "value",
+        "target": "1",
+        "targetHandle": "param",
+    }
+    graph = {
+        "nodes": [
+            {
+                "id": "1",
+                "type": "default",
+                "data": {"nodeType": "CustomCommandCPUNode", "config": config},
+            },
+            {"id": "params", "data": {"nodeType": "PrimitiveNode"}},
+        ],
+        "edges": [edge],
+    }
+    source = "\n" + jsonlib.dumps(graph)
+    path = tmp_path / "workflow.json"
+    path.write_text(source, encoding="utf-8")
+    requests = []
+
+    def post(url, *, json, **kwargs):
+        requests.append(json)
+        return _valid_response()
+
+    monkeypatch.setattr(httpx, "post", post)
+    action = (
+        ValidateWorkflowDslAction(dsl=source, name="dataset")
+        if inline
+        else ValidateWorkflowDslAction(dsl_path=path.name, name="dataset")
+    )
+    result = ValidateWorkflowDslExecutor()(
+        action, cast(Any, _fake_conversation(tmp_path))
+    )
+
+    assert result.valid, result.text
+    (request,) = requests
+    assert request["name"] == "dataset"
+    sent = convert_dsl_to_xyflow(request["dsl"])
+    assert sent["edges"] == [edge]
+    assert {n["id"]: n["data"]["nodeType"] for n in sent["nodes"]} == {
+        "1": "CustomCommandCPUNode",
+        "params": "PrimitiveNode",
+    }
+    assert sent["nodes"][-1]["data"]["config"] == config
+    assert path.read_text(encoding="utf-8") == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '{"nodes":',
+        "[]",
+        '{"nodes": [], "edges": []}',
+        '{"nodes": [{"id": "1"}], "edges": []}',
+        '{"nodes": [{"id": "01", "data": {"nodeType": "Node"}}], "edges": []}',
+    ],
+)
+def test_validate_xyflow_rejects_invalid_or_lossy_json(monkeypatch, source):
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: pytest.fail("unexpected POST"))
+    result = ValidateWorkflowDslExecutor()(ValidateWorkflowDslAction(dsl=source))
+    assert result.is_error
+    assert "workflow.py" in result.text
 
 
 def test_validate_workflow_dsl_defaults_to_canonical_workflow_path(
