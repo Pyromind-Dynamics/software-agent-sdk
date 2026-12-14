@@ -17,6 +17,7 @@ test("SDK environment is resolved from the private host RPC without caller ident
     LLM_MODEL: "session-model",
     WANDB_API_KEY: "W".repeat(40),
     PYROMIND_TRAIN_PROCESSOR_PYTHON: "/opt/processor/bin/python",
+    PYROMIND_PREPARATION_CONVERSATION_ID: "prepare-only",
   };
   const peer = { request: async (method: string, params: unknown) => {
     calls.push([method, params]);

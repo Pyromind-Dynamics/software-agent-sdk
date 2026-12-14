@@ -111,8 +111,9 @@ def test_four_independent_visual_judgments():
 
 
 @pytest.mark.parametrize("use_snapshots", [True, False])
+@pytest.mark.parametrize("judge_kind", ["code", "llm"])
 async def test_only_reviewed_candidate_can_be_frozen(
-    preparation_setup, tmp_path, use_snapshots, ready_request
+    preparation_setup, tmp_path, use_snapshots, judge_kind, ready_request
 ):
     store, owner, policy = preparation_setup
     context = RequestContext(
@@ -181,7 +182,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
             ),
             "rubric.json": json.dumps(
                 {
-                    "items": [{"criterion": "value", "evaluator": "code"}],
+                    "items": [{"criterion": "value", "evaluator": judge_kind}],
                     "levels": {"pass": 1, "fail": 0},
                     "aggregation": "mean",
                 }
@@ -197,6 +198,9 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 ]
             ),
         }
+        if judge_kind == "llm":
+            files["calibration.json"] = "[]"
+            files["task_prompt.md"] = "read\n"
         for name, content in files.items():
             (directory / name).write_text(content)
         html = "<!doctype html><p>原始证据</p>"
@@ -230,7 +234,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 batch_path=prefix + "/batch.json",
                 batch_sha256=hashlib.sha256(raw.encode()).hexdigest(),
                 candidate_directory="candidate",
-                judge_kind="code",
+                judge_kind=judge_kind,
             )
 
         async def review(tool, args, request_id):
@@ -241,18 +245,30 @@ async def test_only_reviewed_candidate_can_be_frozen(
         with pytest.raises(PermissionError, match="not enabled"):
             await review("request_reward_bundle_review", batch(), "freeze")
         calibration_path = directory / "calibration_review.json"
-        calibration_path.unlink()
+        required = "calibration.json" if judge_kind == "llm" else "reward.py"
+        (directory / required).unlink()
         initial = await review("review_reward_cases", batch(), "initial")
         assert initial.request and initial.request.presentation
         assert [q.id for q in initial.request.questions] == ["a"]
         assert initial.request.questions[0].evidence
         assert not initial.accepted_result
         assert store.get(owner).reward_review is None
-        calibration_path.write_text(files["calibration_review.json"])
+        (directory / required).write_text(files[required])
+        if judge_kind == "llm":
+            calibration_path.write_text("")
+            with pytest.raises(json.JSONDecodeError):
+                await review("review_reward_cases", batch(), "empty")
+            calibration_path.unlink()
+            for prompt in ("read something else", "read ", "read\n\n"):
+                (directory / "task_prompt.md").write_text(prompt)
+                with pytest.raises(ValueError, match="task prompt differs"):
+                    await review("review_reward_cases", batch(), "changed")
+            (directory / "task_prompt.md").write_text(files["task_prompt.md"])
         product = runtime._store(scope)
         for request_id, verdict in (("r1", "incorrect"), ("r2", "correct")):
             card = await review("review_reward_cases", batch(), request_id)
             assert card.request is not None
+            assert store.get(owner).approved_reward is None
             if request_id == "r2":
                 assert card.request.questions[0].previous_score == 0.3889
                 assert card.request.questions[0].review_fields[0].previous_level == "1"
@@ -372,7 +388,10 @@ async def test_only_reviewed_candidate_can_be_frozen(
                     )
                     with pytest.raises(ValueError, match=error):
                         await review("review_reward_cases", batch(), "mismatched")
-                calibration_path.write_text(files["calibration_review.json"])
+                if judge_kind == "llm":
+                    calibration_path.unlink()
+                else:
+                    calibration_path.write_text(files["calibration_review.json"])
         assert store.get(owner).case_review.previous_request_ids == ("initial", "r1")
         approved = store.get(owner).approved_reward
         assert approved and approved.approval_result() == card.accepted_result
@@ -380,12 +399,23 @@ async def test_only_reviewed_candidate_can_be_frozen(
         manifest = json.loads(
             snapshots.path(f"{frozen_dir}/manifest.json", context).read_text()
         )
-        assert manifest["calibration"][0]["score"] == case["overall_score"]
+        assert manifest["calibration"] == [
+            {
+                "case_id": "a",
+                "predictions_sha256": baseline.predictions_sha256,
+                "score": case["overall_score"],
+                "summary": "机器评分 · 数值（0）" if judge_kind == "llm" else "数值",
+            }
+        ]
+        assert calibration_path.exists() == (judge_kind == "code")
+        prompt_path = snapshots.path(f"{frozen_dir}/task_prompt.md", context)
+        assert prompt_path.read_text() == baseline.request.task_prompt
+        assert (directory / "task_prompt.md").read_text() == files["task_prompt.md"]
         rubric = json.loads(
             snapshots.path(f"{frozen_dir}/rubric.json", context).read_text()
         )
         assert rubric["levels"] == {"pass": 1, "fail": 0}
-        assert rubric["items"][0]["evaluator"] == "code"
+        assert rubric["items"][0]["evaluator"] == judge_kind
         assert rubric["items"][0]["id"]
         # A frozen bundle can be bound before a separate Studio scoring job.
         state = store.get(owner)

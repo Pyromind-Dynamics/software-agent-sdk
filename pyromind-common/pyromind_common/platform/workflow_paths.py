@@ -1,8 +1,11 @@
 """Storage paths used by platform workflow definitions."""
 
+import re
 import shlex
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import PurePosixPath
+from uuid import UUID
 
 from pyromind_common.platform.paths import WORKSPACE_ROOT, to_agent_storage_path
 
@@ -29,6 +32,87 @@ def _scorer_commands(nodes: object, script: str) -> Iterator[list[str]]:
 
 def has_prediction_scorer(nodes: object) -> bool:
     return any(_scorer_commands(nodes, "evaluate_predictions.py"))
+
+
+@dataclass(frozen=True)
+class InitInference:
+    run_id: str
+    output_dir: str
+    input_path: str
+
+    def receipt(
+        self,
+        definition: object,
+        task_id: str,
+        purpose: str = "training_plan",
+        *,
+        task_prompt: str | None = None,
+    ) -> dict[str, str]:
+        if not isinstance(definition, dict):
+            raise ValueError("Expected a staged Init definition")
+        config = definition.get("evaluation_config")
+        source = definition.get("input_path")
+        if (
+            definition.get("run_id") != self.run_id
+            or not isinstance(source, str)
+            or to_agent_storage_path(source) != self.input_path
+            or not isinstance(config, dict)
+            or config.get("mode") not in ("baseline_predictions", "agent_rubric")
+            or definition.get("frozen_reward") is not None
+            or purpose not in {"training_plan", "evaluation_only"}
+        ):
+            raise ValueError("Init definition differs from the submitted workflow")
+        # Scored Init stores the task description outside EvaluationConfig.
+        prompt = (
+            task_prompt
+            if config["mode"] == "agent_rubric"
+            else config.get("task_prompt")
+        )
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("Init requires the original task prompt")
+        return {
+            "run_id": self.run_id,
+            "task_id": task_id,
+            "output_dir": self.output_dir,
+            "source_path": self.input_path,
+            "task_prompt": prompt,
+            "purpose": purpose,
+        }
+
+
+def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
+    """Recognize one built-in Init command scoped to this conversation."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
+        return None
+    try:
+        (command,) = _scorer_commands(nodes, "evaluate_inference.py")
+        flags = command[2::2]
+        args = dict(zip(flags, command[3::2], strict=True))
+        run_id = str(UUID(args["--run-id"]))
+        output = args["--output-dir"]
+        source = to_agent_storage_path(args["--dataset-path"])
+    except (ValueError, KeyError):
+        return None
+    outputs = (
+        f"{WORKSPACE_ROOT}/.pyromind-agent/{conversation_id}/public_data/init/runs/{run_id}",
+        f"{WORKSPACE_ROOT}/agent-runs/{conversation_id}/baseline/{run_id}",
+    )
+    if (
+        len(args) != len(flags)
+        or args.get("--endpoint") != "$param"
+        or not args.get("--model-reference")
+        or "--frozen-reward" in args
+        or "--business-scoring" in args
+        or args["--run-id"] != run_id
+        or output not in outputs
+        or command[1] != f"{output}/evaluate_inference.py"
+        or args["--dataset-path"] != source
+        or args.get("--dataset-config") != f"{output}/dataset_config.json"
+        or args.get("--evaluation-config") != f"{output}/evaluation_config.json"
+        or args.get("--report-assets-dir", output) != output
+    ):
+        return None
+    return InitInference(run_id=run_id, output_dir=output, input_path=source)
 
 
 def inference_runtime_paths(nodes: object) -> tuple[str, ...]:

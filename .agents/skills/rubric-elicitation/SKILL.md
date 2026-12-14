@@ -24,7 +24,20 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 ```
 如果聚合或硬约束可纠正，把该判定也列入 criteria。Runtime 会为已提交的复核 HTML 保存快照。有可运行的候选时，从第一轮起就在 review_reward_cases 传相对于 public_data/rubric_work 的 candidate_directory、judge_kind 和 requirements，冻结分数取自该批次的 overall_score。一次提交本轮全部样本（最多12条），用户逐例核对机器评分。根据真实 corrections 区分修规则、修 Judge 或补证据；重评沿用同批预测，新版本文件保留前后差异。无 GT 时用获授权且能接收真实图片的视觉 Judge；缺少视觉能力应报告阻塞。首次校准只需批次和摘要；冻结材料未齐时先展示样本。复核卡打开失败时，修复证据读取并重发同批卡片；逐例结论来自用户看到证据后的选择。普通 ask_user 用于全局口径澄清。
 
-需要视觉语义时可复制 [视觉 Reward 候选模板](references/visual_reward.py) 到候选目录作为 reward.py。模板的 calibration.json 首项为 {"judge_model":"本轮已核验的精确模型标识"}，若同一模型有多个网关，可同时指定 judge_profile 为 text 或 vision，后续项是经复核的示例。模板读取原图、预测、任务指令、同版规则及确认示例，逐项选择 fail／partial／pass；按任务约定调整离散等级、权重、聚合和实际数据映射。分别验证 Prepare、Studio 训练和评测 worker 能读取原图和同一授权 Judge 配置，记录非空 scored_batch 和冻结摘要。
+### 视觉 Judge
+
+先在 Prepare 终端用 `"$PYROMIND_SDK_PYTHON"` 读取平台授权的视觉配置。终端的 `DF_*` 可为空，不能据此判定未配置 Judge。只记录模型标识，不输出配置字典、网关或密钥，不混用其他配置的凭据，不默认让待评模型自评。
+
+```python
+from pyromind_common.platform.credentials import dataflow_environment
+
+judge_model = dataflow_environment("vision")["DF_MODEL_NAME"]
+judge_config = {"judge_profile": "vision", "judge_model": judge_model}
+```
+
+将 [视觉 Reward 候选模板](references/visual_reward.py) 复制到候选目录作为 reward.py。把 `judge_config` 放在 calibration.json 数组首项，后续只添加已确认的示例。Prepare 从平台 vision 配置读取完整参数，独立 Studio worker 使用平台注入的同一模型的 `DF_*`。先用一条真实样本验证图片、问题、模型和结构化返回。配置缺失或请求失败时区分配置、权限与返回格式错误，修复后重试；确实没有可用的授权视觉模型再向用户说明阻塞。
+
+每条预测传完整行 `reward.score_case(row, row["prediction"])`，包含 `row["media"]` 原图和 `row["sample"]["prompt"]` 或等价的真实用户问题。按实际字段调整 parse_record，确认没有把参考答案传给 Judge。全局 task_prompt.md 不能代替逐条问题。训练用 `studio_reward(completions, images=images, prompts=prompts)` 或带齐问题和图片的 `cases`，保持样本顺序。只有确认任务本身无逐条问题时才在首项设 `"image_only": true`。如旧脚本遗漏了问题，保留原始预测和原图，用修正的脚本重新判分并生成新的复核卡和摘要，旧分数不得用于冻结。
 
 冻结前做轻量接口小样：复用本批真实预测和输入，按已知回调契约组织少量批次，比较 `studio_reward` 与 `score_case` 的分数、顺序和有限值。按契约构造的批次如实标记，不称为真实 reader 集成验证。
 图像任务统一处理图片路径、data URL 和 `PIL.Image.Image`，保留多图对应关系；Pillow 可用时用同一原图验证这些输入形式，依赖写入 requirements。
@@ -37,10 +50,10 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 
 候选子目录内准备：
 
-- `task_prompt.md`。
+- `task_prompt.md` 保存基线任务指令原文，用 `Path.write_text(task_prompt, encoding="utf-8")` 避免额外换行。
 - `rubric.json`，形如 `{"items":[{"criterion":"…","weight":1,"hard_constraint":false}],"aggregation":"…"}`。可为条目提供稳定的 id，用于跨措辞版本关联同一规则。省略时 Runtime 根据文字生成。评分脚本用到的等级、判分器等扩展字段会随规则一起冻结。
 - `reward.py`，提供 `parse_record(record)`、`score_case(case, response)` 和批量入口 `studio_reward`。`studio_reward` 按输入顺序批量调用同一个 `score_case`，卡片上的分项、依据和总分直接取自当前候选 score_case 的返回值。混合评分按同一份 rubric 中的条目标识分派给代码或 Judge；修改条目后，用一条能触发纠正的预测跑两个入口，检查修正项由预期判分器执行。输出不合规可记低分，缺输入、配置或运行失败应抛错。`parse_record` 返回字典，推理输入可没有 `response`。评分返回 0～1 的数值，或含 `overall_score` 和可选 `passed` 的字典。附件依赖仅使用包内文件。预览通过直接读取和执行源码运行，避免在冻结目录生成缓存。
-- `calibration_review.json`，数组元素 `{"case_id":"…","score":0.8,"summary":"结果与用户反馈"}`。有 Prepare 基线时，每条还须带 predictions_sha256，case_id 必须来自这批真实预测。task_prompt.md 字节与生成指令保持一致。
+- 逐例复核的 `calibration_review.json` 可省略，平台会用已核验批次的机器等级和分数生成校准摘要。如提供，使用数组 `[{"case_id":"…","score":0.8,"summary":"机器判分依据","predictions_sha256":"…"}]`，逐条对应本批预测。用户反馈和冻结批准仅来自真实复核操作。
 - LLM 或混合判分需要 `calibration.json`，保存经确认的判分示例，特别是用户纠正过的边界例和理由。模型与密钥通过环境配置，按固定 schema 验证响应，失败应明确报错。
 
 候选随逐例复核卡一起提交。有纠正或待补证据时，读取本轮反馈并修订。全部认可后，用户可在卡片末尾查看规则、权重并确认冻结。

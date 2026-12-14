@@ -169,6 +169,8 @@ from pyromind_runtime.application.preparation_baseline import (
     matches_validated_init,
     read_init_receipt,
     receipt_score,
+    recover_review_init,
+    review_init_submission,
     validated_init_graphs,
 )
 from pyromind_runtime.application.project_observations import (
@@ -190,6 +192,7 @@ from pyromind_runtime.application.reward_reviews import (
     combined_reward_review,
     load_reward_candidate,
     new_approval_id,
+    prepare_reviewed_candidate,
     prepare_reward_snapshot,
     read_case_html,
     reward_target,
@@ -482,9 +485,11 @@ _PREPARATION_INIT_INSTRUCTION = (
     "receipt in this conversation and resume it when present. Use the user's "
     "requested model and evaluation data. When references and scoring rules "
     "are available, run the scored Init. Use prediction-only Init when scoring "
-    "requires calibration. Write the training_plan receipt to "
-    "/workspace/agent-runs/<conversation_id>/prepare-init.json in the SDK "
-    "submission command. After the verified baseline returns, "
+    "requires calibration. Use the standard Init paths in model-evaluation-preparation "
+    "so submit_workflow saves the receipt to "
+    "/workspace/agent-runs/<conversation_id>/prepare-init.json. "
+    "Verify the receipt before returning. If missing, repair it from the accepted "
+    "task instead of resubmitting. After the verified baseline returns, "
     "save the plan and continue execution already authorized by the user. "
     "Keep planning-only requests for review; ask only for new scope."
 )
@@ -1193,7 +1198,9 @@ class ConversationRuntime:
 
         policy = store.preparation_policy()
         if policy and policy.baseline_required_for:
-            current = await self._import_init_receipt(owner, current, context)
+            current = await self._import_init_receipt(
+                owner, current, context, for_review=True
+            )
         batch = ReviewRewardCases.model_validate(arguments)
         baseline = current.baseline
         if (
@@ -1201,7 +1208,12 @@ class ConversationRuntime:
             or baseline.cluster != cluster
             or baseline.status != "completed"
         ):
-            raise ValueError("Review requires a completed baseline in this cluster")
+            raise ValueError(
+                "Review requires a completed baseline in this cluster. Check the "
+                "Studio Init status and this conversation's prepare-init.json. "
+                "For an accepted task, verify its run, output directory and "
+                "prediction digest and repair the receipt without resubmitting."
+            )
         raw = await read(batch.batch_path)
         if not raw:
             raise ValueError("Scored batch file missing")
@@ -1247,26 +1259,8 @@ class ConversationRuntime:
         assert card.request
         if candidate_files:
             candidate_digest = fingerprint(candidate_files)
-            calibration = json.loads(candidate_files["calibration_review.json"])
-            scores = {q.id: q.overall_score for q in card.request.questions}
-            if not isinstance(calibration, list) or not all(
-                isinstance(row, dict) and isinstance(row.get("case_id"), str)
-                for row in calibration
-            ):
-                raise ValueError("calibration_review.json requires rows with case_id")
-            if (
-                len(calibration) != len(scores)
-                or {row["case_id"] for row in calibration} != scores.keys()
-            ):
-                raise ValueError("Calibration cases differ from the reviewed batch")
-            for row in calibration:
-                if row.get("predictions_sha256") != baseline.predictions_sha256:
-                    raise ValueError(
-                        f"Calibration predictions differ for case {row['case_id']}"
-                    )
-                row["score"] = scores[row["case_id"]]
-            candidate_files["calibration_review.json"] = json.dumps(
-                calibration, ensure_ascii=False
+            candidate_files = prepare_reviewed_candidate(
+                candidate_files, card.request, baseline
             )
         if previous and previous.request_id == request_id:
             if (
@@ -1333,10 +1327,6 @@ class ConversationRuntime:
         )
         if request:
             assert card.request is not None
-            if candidate_files["task_prompt.md"] != baseline.request.task_prompt:
-                raise ValueError(
-                    "Candidate task prompt differs from the reviewed baseline"
-                )
             # The resolved input event under this receipt holds the actual verdicts.
             candidate_files["case_review.json"] = json.dumps(
                 {"review": receipt.model_dump()}, ensure_ascii=False
@@ -1759,6 +1749,8 @@ class ConversationRuntime:
         owner: PlanOwner,
         state: PreparationState,
         context: RequestContext,
+        *,
+        for_review: bool = False,
     ) -> PreparationState:
         if not self._evaluation_storage_factory or state.project_id:
             return state
@@ -1791,9 +1783,53 @@ class ConversationRuntime:
             else None
         )
         if receipt is None:
-            return await self._import_legacy_eval_baseline(
+            state = await self._import_legacy_eval_baseline(
                 owner, state, context, storage
             )
+            if (
+                not for_review
+                or state.baseline
+                or state.plan
+                or state.case_review
+                or state.reward_review
+                or state.approved_reward
+                or state.phase != "collecting"
+                or not self._accepted_workflow_reader
+                or not self._external_task_query
+            ):
+                return state
+            cluster = self._project_cluster(context)
+            submission = review_init_submission(snapshot, tasks, cluster)
+            if not submission or store.load_x_cluster() != cluster:
+                return state
+            task_id, validations = submission
+            if self.resolve_external_task_owner(task_id) not in (
+                None,
+                owner.conversation_id,
+            ):
+                return state
+            accepted = await self._accepted_workflow_reader(task_id, context)
+            if not matches_validated_init(accepted, validations):
+                return state
+            detail = await self._external_task_query.query(task_id, context)
+            if (
+                detail.get("name") != accepted["name"]
+                or str(detail.get("status")).lower() != "succeeded"
+            ):
+                return state
+            # Persist only together with the verified batch and review evidence.
+            try:
+                return await asyncio.to_thread(
+                    recover_review_init,
+                    owner.conversation_id,
+                    state,
+                    cluster,
+                    storage,
+                    task_id,
+                    accepted,
+                )
+            except EvaluationStorageMissingError:
+                return state
         try:
             updated = await asyncio.to_thread(
                 import_init_receipt,
@@ -3383,6 +3419,8 @@ class ConversationRuntime:
             "PYROMIND_TASK_ASSOCIATIONS": json.dumps(associations),
             **({"PYROMIND_EVAL_SUBAGENT_ONLY": "1"} if eval_only else {}),
         }
+        if preparing and policy and policy.baseline_required_for:
+            environment["PYROMIND_PREPARATION_CONVERSATION_ID"] = conversation_id
         if worb_key is not None and any(
             row.get("wandb_configured") for row in executions
         ):

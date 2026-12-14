@@ -22,7 +22,9 @@ from pyromind_common.platform.credentials import (
     materialize_runtime_environment,
     runtime_environment_prefix,
 )
+from pyromind_common.platform.evaluation_core import inference_command_template
 from pyromind_common.platform.reward_worker import bind_training_rewards
+from pyromind_common.platform.workflow_replay import render_workflow_template
 from pyromind_common.platform.workflows import (
     DebugBudget,
     DebugBudgetPersistenceError,
@@ -449,8 +451,7 @@ def test_sft_submission_uses_platform_wandb_autofill_without_local_key(
     assert graph["nodes"][0]["data"]["config"] == config
 
 
-def _inference_graph():
-    output = "/workspace/datasets/eval/run with spaces"
+def _inference_graph(output="/workspace/datasets/eval/run with spaces"):
     paths = (
         f"{output}/evaluate_inference.py",
         f"{output}/dataset_config.json",
@@ -485,6 +486,87 @@ def _inference_graph():
         "edges": [],
     }
     return graph, paths
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "training_plan",
+        "evaluation_only",
+        "other_context",
+        "other_run",
+        "prior_score",
+        "write_error",
+    ],
+)
+def test_sdk_saves_only_the_accepted_prepare_init(
+    scenario, tmp_path, studio_http, direct_sdk, monkeypatch, caplog
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_PREPARATION_CONVERSATION_ID", "conversation")
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"evaluation": "signed-init"}')
+    run = "a9b8474f-3279-4d90-8924-ad0283d9fda2"
+    output = f"/workspace/.pyromind-agent/conversation/public_data/init/runs/{run}"
+    graph, paths = _inference_graph(output)
+    prompt = "根据图中尺寸回答问题。"
+    scored = scenario == "evaluation_only"
+    definition = {
+        "run_id": run,
+        "input_path": "/samples/init set.jsonl",
+        "evaluation_config": (
+            {"mode": "agent_rubric"}
+            if scored
+            else {"mode": "baseline_predictions", "task_prompt": prompt}
+        ),
+        "inference": {"model_path": "/models/base", "served_model_name": "default"},
+    }
+    graph["nodes"][0]["data"]["config"]["command"] = render_workflow_template(
+        inference_command_template(definition, output),
+        values={
+            "candidate_model": "/workspace/models/base",
+            "graph_run_id": run if scenario != "other_run" else run[::-1],
+            "output_uri": output + "/report.json",
+        },
+    )
+    folder = tmp_path / output.removeprefix("/workspace/")
+    folder.mkdir(parents=True)
+    for path in paths:
+        (folder / Path(path).name).touch()
+    (folder / "evaluation-definition.json").write_text(json.dumps(definition))
+    receipt = tmp_path / "agent-runs/conversation/prepare-init.json"
+    if scenario == "prior_score":
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text('{"task_id":"19","score":{"task_id":"20"}}')
+    if scenario == "write_error":
+        receipt.parent.parent.touch()
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "2659", "name": "baseline", "status": "Pending"}})
+    )
+    task = submit_workflow(
+        direct_sdk,
+        graph,
+        out_id="other" if scenario == "other_context" else "signed-init",
+        init_purpose="evaluation_only" if scored else "training_plan",
+        init_task_prompt=prompt if scored else None,
+    )
+    assert task.task_id == "2659" and len(studio_http.requests) == 1
+    if scenario == "prior_score":
+        assert json.loads(receipt.read_bytes())["score"] == {"task_id": "20"}
+        return
+    if scenario in {"other_context", "other_run", "write_error"}:
+        assert not receipt.exists()
+        if scenario == "write_error":
+            assert "accepted Init task 2659" in caplog.text
+            assert "Do not resubmit" in caplog.text
+        return
+    assert json.loads(receipt.read_bytes()) == {
+        "task_id": "2659",
+        "run_id": run,
+        "source_path": "/workspace/samples/init set.jsonl",
+        "output_dir": output,
+        "task_prompt": prompt,
+        "purpose": scenario,
+    }
 
 
 @pytest.mark.parametrize("missing_index", [0, 2, None])

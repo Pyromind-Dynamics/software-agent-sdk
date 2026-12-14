@@ -10,6 +10,8 @@ from uuid import UUID
 
 from pyromind_common.platform.credentials import matches_bound_profile_command
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
+from pyromind_common.platform.workflow_paths import init_inference
+from pyromind_runtime.application.model_evaluation_plan import sdk_evaluation_node
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.preparation import (
@@ -31,6 +33,10 @@ from pyromind_runtime.ports.storage import (
 )
 
 
+def _model_reference(model: str) -> str:
+    return to_storage_api_path(model) if model.startswith("/") else model
+
+
 def verify_baseline(
     baseline: PreparationBaseline, storage: EvaluationStorage
 ) -> PreparationBaseline:
@@ -42,11 +48,7 @@ def verify_baseline(
         or report.get("run_id", baseline.run_id) != baseline.run_id
         or manifest.get("run_id") != baseline.run_id
         or manifest.get("model_reference")
-        != (
-            to_storage_api_path(baseline.request.model_path)
-            if baseline.request.model_path.startswith("/")
-            else baseline.request.model_path
-        )
+        != _model_reference(baseline.request.model_path)
         or manifest.get("dataset_sha256") != baseline.request.dataset_sha256
         or manifest.get("evaluation_config", {}).get(
             "task_prompt", baseline.request.task_prompt
@@ -415,12 +417,16 @@ def receipt_score(
     )
 
 
-def validated_init_graphs(snapshot: ConversationSnapshot) -> dict[str, JsonObject]:
+def validated_init_graphs(
+    snapshot: ConversationSnapshot, *, origin_run_id: str | None = None
+) -> dict[str, JsonObject]:
     """Index server-issued graph IDs from this conversation's completed validations."""
     graphs = {}
     for entry in snapshot.timeline:
         if not isinstance(entry, TimelineOperation) or (
-            entry.name != "validate_workflow_dsl" or entry.status != "completed"
+            entry.name != "validate_workflow_dsl"
+            or entry.status != "completed"
+            or (origin_run_id is not None and entry.run_id != origin_run_id)
         ):
             continue
         details = entry.details
@@ -433,6 +439,72 @@ def validated_init_graphs(snapshot: ConversationSnapshot) -> dict[str, JsonObjec
         if isinstance(key, str) and isinstance(graph, dict) and graph.get("id") == key:
             graphs[key] = graph
     return graphs
+
+
+def review_init_submission(
+    snapshot: ConversationSnapshot, verified_task_ids: set[str], cluster: str
+) -> tuple[str, dict[str, JsonObject]] | None:
+    """A missing receipt cannot distinguish retries or parallel evaluations."""
+    candidates = [
+        task
+        for task in snapshot.external_tasks
+        if task.correlation
+        and task.correlation.task_kind == "evaluation"
+        and task.correlation.type == "main"
+        and task.correlation.execution is None
+        and task.correlation.cluster == cluster
+    ]
+    if len(candidates) != 1:
+        return None
+    task = candidates[0]
+    if (
+        task.task_id not in verified_task_ids
+        or task.x_cluster != cluster
+        or not task.run_id
+        or not task.correlation
+        or task.run_id != task.correlation.origin_run_id
+    ):
+        return None
+    graphs = validated_init_graphs(snapshot, origin_run_id=task.run_id)
+    return (task.task_id, graphs) if graphs else None
+
+
+def _init_definition(storage: EvaluationStorage, output: str) -> dict:
+    definition = json.loads(storage.read(f"{output}/evaluation-definition.json"))
+    if not isinstance(definition, dict):
+        raise ValueError("Invalid Init evaluation definition")
+    return definition
+
+
+def recover_review_init(
+    conversation_id: str,
+    state: PreparationState,
+    cluster: str,
+    storage: EvaluationStorage,
+    task_id: str,
+    accepted: JsonObject,
+) -> PreparationState:
+    graph = portable_sdk_workflow(accepted)
+    init = init_inference(graph.get("nodes"), conversation_id)
+    node = sdk_evaluation_node(graph)
+    if not init or not node or node.output_dir != init.output_dir:
+        return state
+    output = to_storage_api_path(init.output_dir)
+    definition = _init_definition(storage, output)
+    config = definition.get("evaluation_config")
+    if not isinstance(config, dict) or config.get("mode") != "baseline_predictions":
+        return state
+    receipt = init.receipt(definition, task_id)
+    updated = import_init_receipt(
+        conversation_id, state, cluster, storage, receipt, definition=definition
+    )
+    assert updated.baseline
+    request = updated.baseline.request
+    if config.get("baseline_dataset_sha256") != request.dataset_sha256:
+        raise ValueError("Init dataset differs from the frozen evaluation definition")
+    if _model_reference(request.model_path) != _model_reference(node.model):
+        raise ValueError("Init model differs from the submitted evaluation")
+    return updated
 
 
 def matches_validated_init(
@@ -508,7 +580,7 @@ def _read_workspace_init_receipt(
             or to_storage_api_path(receipt["output_dir"]) != output
         ):
             return None
-        definition = json.loads(storage.read(f"{output}/evaluation-definition.json"))
+        definition = _init_definition(storage, output)
         if definition["run_id"] != run_id:
             return None
         prompt = definition["evaluation_config"]["task_prompt"]
@@ -566,6 +638,8 @@ def import_init_receipt(
     cluster: str,
     storage: EvaluationStorage,
     receipt: dict,
+    *,
+    definition: dict | None = None,
 ) -> PreparationState:
     """Adopt artifacts from ordinary inference-evaluation runs with owned receipts."""
     root = f"/agent-runs/{conversation_id}"
@@ -574,7 +648,8 @@ def import_init_receipt(
     output = _run_directory(receipt, f"{root}/baseline/{run_id}", conversation_id)
     baseline = state.baseline
     if not baseline or baseline.run_id != run_id or baseline.status != "completed":
-        definition = json.loads(storage.read(output + "/evaluation-definition.json"))
+        if definition is None:
+            definition = _init_definition(storage, output)
         manifest = json.loads(storage.read(output + "/run_manifest.json"))
         config = definition["evaluation_config"]
         if (

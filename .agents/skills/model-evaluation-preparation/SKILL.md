@@ -26,7 +26,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 给出数据和训练目标时，先核对任务、标签语义、输入输出和基模。目标与样本不一致时用选择题确认。选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `bind_evaluation_replay` → `pyromind_common.platform.workflows.submit_workflow`，在 Studio 创建 Init 任务并保存 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
+用户要审阅训练方案时，Prepare 先执行原 Init。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `bind_evaluation_replay` → `pyromind_common.platform.workflows.submit_workflow`，在 Studio 创建 Init 任务并核验 SDK 自动保存的 Prepare 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。未指定 Storage 基模时按中心仓标识 clone，缺少业务选择时给出选项。
 
 用户未指定基模时，先复用当前已核实的模型信息；不足时定向查询当前环境的 Clone Model
 候选，或检查 `/workspace/models/` 下可用的基模。已有可信候选不必重复探测两处。
@@ -39,7 +39,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 `get_available_gpu`；已知会话集群时传完整 `expected_cluster`。
 复用本轮预检结果。预检只查询资源，Prepare Init 仍由 Main Agent 按上述 Studio 流程执行。
 
-有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。视觉 Judge 可在原图上生成预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
+有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
 下面是 prediction-only Init 模板，保留上面的 GT 评分与冻结 Reward 分支。
@@ -112,11 +112,9 @@ with PyroMindAPIClient(max_retries=0) as client:
 print(task.task_id, task.status)
 ```
 
-在同一次 SDK 提交脚本中，将 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`
-保存到绝对路径 `/workspace/agent-runs/<conversation_id>/prepare-init.json`，再输出任务号和状态。
-产物目录为 `staging.storage`，训练准备使用 `purpose="training_plan"`，单独评测使用 `"evaluation_only"`。
-提交成功后保存任务回执并简报进度。Runtime 等待终态回调后自动恢复，继续核验基线和推进原训练目标。
-报告任务 ID，等待回调后读原目录的 report.json 和 predictions.jsonl。恢复先读回执，复用已完成的推理。Runtime 根据已验证产物接续规划。
+在 Prepare 阶段，用上面的标准目录和当前会话的 `evaluation` 上下文提交，SDK 会在 Studio 返回任务号后自动写入 `/workspace/agent-runs/<conversation_id>/prepare-init.json`。默认用于训练准备（`init_purpose="training_plan"`）。用户明确只要评测时，给 `submit_workflow` 传 `init_purpose="evaluation_only"`。带 GT 评分的 `agent_rubric` 配置不含任务指令，须给 `submit_workflow` 另传 `init_task_prompt=task_prompt`。预测型 Init 从已冻结的定义读取指令。
+
+同一次提交脚本中核对回执的 `run_id`、`task_id` 和实际任务一致，报告任务号后等待终态回调。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。旧版 SDK 或写入失败时，按本会话已验图且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。若任务身份有歧义先排查，不能凭文件名推断或重提任务。Runtime 核验基线后继续原训练目标。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 

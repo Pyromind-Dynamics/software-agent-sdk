@@ -13,7 +13,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import httpx
@@ -58,6 +58,7 @@ from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
     has_prediction_scorer,
     inference_runtime_paths,
+    init_inference,
     validate_persistent_output_paths,
 )
 from pyromind_common.platform.workflow_replay import (
@@ -575,6 +576,46 @@ def project_task_out_id(
     return out_id
 
 
+def _record_init_submission(
+    workflow: dict[str, Any],
+    out_id: str,
+    task_id: str,
+    purpose: str,
+    prompt: str | None,
+) -> None:
+    conversation = os.environ.get("PYROMIND_PREPARATION_CONVERSATION_ID")
+    if not conversation:
+        return
+    try:
+        contexts = json.loads(os.environ.get("PYROMIND_TASK_CONTEXTS", "{}"))
+        if not isinstance(contexts, dict) or contexts.get("evaluation") != out_id:
+            return
+        init = init_inference(workflow.get("nodes"), conversation)
+        if init is None:
+            return
+        root = Path(WORKSPACE_ROOT).resolve(strict=True)
+        run = root / to_storage_api_path(init.output_dir).lstrip("/")
+        definition = run / "evaluation-definition.json"
+        path = root / "agent-runs" / conversation / "prepare-init.json"
+        if definition.resolve(strict=True) != definition or path.resolve() != path:
+            raise ValueError("Unexpected Init path redirection")
+        receipt = init.receipt(
+            json.loads(definition.read_bytes()), task_id, purpose, task_prompt=prompt
+        )
+        if path.exists():
+            previous = json.loads(path.read_bytes())
+            if not isinstance(previous, dict) or previous.get("score"):
+                raise ValueError("Cannot replace an existing scored Init")
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _save_submission_receipt(path, receipt)
+    except (OSError, ValueError, RuntimeError):
+        logging.getLogger(__name__).warning(
+            "Studio accepted Init task %s. Check prepare-init.json and restore "
+            "the receipt from this task and its staged definition. Do not resubmit.",
+            task_id,
+        )
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -582,10 +623,14 @@ def submit_workflow(
     out_id: str,
     name: str | None = None,
     dataset_sample_dir: str | Path | None = None,
+    init_purpose: Literal["training_plan", "evaluation_only"] = "training_plan",
+    init_task_prompt: str | None = None,
 ) -> TrainingTaskCreateResponse:
-    """Call Studio once and retain a checkpoint producer's accepted task receipt."""
+    """Submit once and save the accepted Init, dataset or training receipt."""
     if not out_id.strip():
         raise ValueError("out_id must come from the current execution context")
+    if init_purpose not in ("training_plan", "evaluation_only"):
+        raise ValueError("Invalid Init purpose")
     try:
         executions = TypeAdapter(list[_ProjectTaskContext]).validate_json(
             os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]")
@@ -696,6 +741,10 @@ def submit_workflow(
         ) from None
     if not response.task_id:
         raise WorkflowSubmissionUncertain("Platform returned no task ID")
+    if execution is None:
+        _record_init_submission(
+            workflow, out_id, str(response.task_id), init_purpose, init_task_prompt
+        )
     directory = os.environ.get(TRAIN_SUBMISSION_ENVIRONMENT)
     if execution is not None and directory:
         run_id = f"{execution.project_id}:{execution.task_id}:{execution.attempt}"

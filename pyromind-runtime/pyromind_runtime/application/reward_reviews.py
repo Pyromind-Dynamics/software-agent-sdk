@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import secrets
 from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
@@ -203,18 +204,70 @@ async def load_reward_candidate(
         or "\x00" in request.candidate_directory
     ):
         raise ValueError("candidate must be a directory inside the rubric workspace")
-    names = ["task_prompt.md", "rubric.json", "reward.py", "calibration_review.json"]
+    names = ["task_prompt.md", "rubric.json", "reward.py"]
     if request.judge_kind != "code":
         names.append("calibration.json")
     files = {}
-    for name in names:
+    for name in (*names, "calibration_review.json"):
         text = await read(str(PurePosixPath(REWARD_WORKDIR) / directory / name))
         if text is None:
+            if name == "calibration_review.json":
+                continue
             return {}
         if len(text.encode("utf-8")) > MAX_REWARD_FILE_BYTES:
             raise ValueError(f"Reward candidate file exceeds 64 KiB: {name}")
         files[name] = text
     return files
+
+
+def _machine_summary(question: UserInputQuestion) -> str:
+    details = "；".join(
+        f"{field.label}（{field.machine_level}）" for field in question.review_fields
+    )
+    summary = f"机器评分 · {details}"
+    return summary if len(summary) <= 600 else summary[:599] + "…"
+
+
+def prepare_reviewed_candidate(
+    files: dict[str, str], cases: UserInputRequest, baseline: PreparationBaseline
+) -> dict[str, str]:
+    prompt = baseline.request.task_prompt
+    if files["task_prompt.md"] not in (prompt, prompt + "\n", prompt + "\r\n"):
+        raise ValueError("Candidate task prompt differs from the reviewed baseline")
+
+    if "calibration_review.json" in files:
+        calibration = json.loads(files["calibration_review.json"])
+    else:
+        calibration = [
+            {
+                "case_id": q.id,
+                "predictions_sha256": baseline.predictions_sha256,
+                "summary": _machine_summary(q),
+            }
+            for q in cases.questions
+        ]
+    scores = {q.id: q.overall_score for q in cases.questions}
+    if not isinstance(calibration, list) or not all(
+        isinstance(row, dict) and isinstance(row.get("case_id"), str)
+        for row in calibration
+    ):
+        raise ValueError("calibration_review.json requires rows with case_id")
+    if (
+        len(calibration) != len(scores)
+        or {row["case_id"] for row in calibration} != scores.keys()
+    ):
+        raise ValueError("Calibration cases differ from the reviewed batch")
+    for row in calibration:
+        if row.get("predictions_sha256") != baseline.predictions_sha256:
+            raise ValueError(
+                f"Calibration predictions differ for case {row['case_id']}"
+            )
+        row["score"] = scores[row["case_id"]]
+    return {
+        **files,
+        "task_prompt.md": prompt,
+        "calibration_review.json": json.dumps(calibration, ensure_ascii=False),
+    }
 
 
 def reward_confirmation(

@@ -570,6 +570,8 @@ def test_preparation_policy_is_trusted_profile_configuration():
     for profile in (ECHOMIND_PRODUCT_PROFILE, selected):
         assert "get_available_gpu" in profile.instructions
         assert "Studio Init" in profile.instructions
+        assert 'dataflow_environment("vision")' in profile.instructions
+        assert "Verify the SDK Init receipt" in profile.instructions
         assert "training_validation" in profile.instructions
         execution = profile.development_product_instructions
         assert execution and "get_available_gpu" in execution

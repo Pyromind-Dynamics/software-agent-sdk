@@ -1,7 +1,9 @@
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import replace
-from unittest.mock import Mock
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -10,6 +12,7 @@ from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation_baseline import (
     import_sdk_baseline,
+    matches_validated_init,
     read_init_receipt,
 )
 from pyromind_runtime.application.versions import Versions
@@ -18,7 +21,10 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import PREPARATION_TOOLS
 from pyromind_runtime.domain.reward_bundle import RewardBundle
-from pyromind_runtime.domain.task_correlation import parse_task_correlation
+from pyromind_runtime.domain.task_correlation import (
+    TaskCorrelation,
+    parse_task_correlation,
+)
 from pyromind_runtime.domain.versions import SnapshotSource
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
@@ -27,17 +33,19 @@ from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
 from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
-from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.harness import DelegatedRole, SessionSpec
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
 )
+from pyromind_runtime.ports.workflow_submission import ExternalTaskQueryPort
 
 from .fake_adapter import FakeAdapter
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
 )
+from .test_sdk_merge_evaluation_receipts import inference_graph as inference_graph
 from .test_workflow_execution import FakeSubmission
 
 
@@ -308,6 +316,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         assert "Studio" in instruction
 
         sdk_context = await runtime.platform_sdk_context(scope, ctx)
+        assert sdk_context["PYROMIND_PREPARATION_CONVERSATION_ID"] == scope
         assert "PYROMIND_EVAL_SUBAGENT_ONLY" not in sdk_context
         assert runtime._uses_checkpoint_eval(product)
         out_id = json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])["evaluation"]
@@ -695,6 +704,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         assert product.load_snapshot().project is None
         assert runtime._uses_checkpoint_eval(product) == (method != "rubric_rl")
         sdk_context = await runtime.platform_sdk_context(scope, ctx)
+        assert "PYROMIND_PREPARATION_CONVERSATION_ID" not in sdk_context
         if method == "rubric_rl":
             assert "PYROMIND_EVAL_SUBAGENT_ONLY" not in sdk_context
             assert "evaluation" in json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])
@@ -722,12 +732,224 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         await runtime.close()
 
 
+def _review_init_files(output: str, run: str, mode: str):
+    run_config = dict(
+        run_id=run,
+        dataset_config={"messages_field": "messages"},
+        evaluation_config={
+            "mode": mode,
+            "task_prompt": "Inspect the sample",
+            "baseline_dataset_sha256": "a" * 64,
+        },
+    )
+    predictions = b'{"id":"A","prediction":"ok"}\n'
+    digest = hashlib.sha256(predictions).hexdigest()
+    files = {
+        "evaluation-definition.json": json.dumps(
+            dict(
+                **run_config,
+                input_path="/val.jsonl",
+                inference={"model_path": "/workspace/models/merged"},
+            )
+        ).encode(),
+        "run_manifest.json": json.dumps(
+            dict(
+                **run_config,
+                dataset_sha256="a" * 64,
+                model_reference="/models/merged",
+            )
+        ).encode(),
+        "report.json": json.dumps(dict(status="succeeded", run_id=run)).encode(),
+        "predictions.jsonl": predictions,
+    }
+
+    def read(path: str) -> bytes:
+        if not path.startswith(output + "/"):
+            raise EvaluationStorageMissingError(path)
+        return files[path.removeprefix(output + "/")]
+
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.side_effect = read
+    return storage, digest
+
+
+def _review_batch(root: Path, run: str, digest: str) -> JsonObject:
+    prefix = "public_data/rubric_work"
+    folder = root / prefix
+    folder.mkdir(parents=True)
+    html = b"<p>Sample A</p>"
+    (folder / "a.html").write_bytes(html)
+    case = {
+        "case_id": "A",
+        "overall_score": 1,
+        "html_artifact": {
+            "path": f"{prefix}/a.html",
+            "sha256": hashlib.sha256(html).hexdigest(),
+        },
+        "criteria": [
+            dict(
+                id="value",
+                label="Value",
+                levels=["0", "1"],
+                machine_level="1",
+                reason="Match",
+            )
+        ],
+    }
+    raw = json.dumps(dict(baseline_run_id=run, predictions_sha256=digest, cases=[case]))
+    (folder / "batch.json").write_text(raw)
+    return {
+        "batch_path": f"{prefix}/batch.json",
+        "batch_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "other_turn",
+        "unsigned",
+        "wrong_cluster",
+        "duplicate",
+        "wrong_graph",
+        "pending",
+        "other_mode",
+        "wrong_predictions",
+    ],
+)
+async def test_review_recovers_only_verified_init_without_receipt(
+    preparation_setup, inference_graph, change, tmp_path
+):
+    store, owner, policy = preparation_setup
+    scope = owner.conversation_id
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    run = str(uuid4())
+    output = f"/.pyromind-agent/{scope}/public_data/init/runs/{run}"
+    path = "/workspace" + output
+    graph = inference_graph
+    graph["id"] = str(uuid4())
+    graph["nodes"][1]["data"]["config"]["command"] = (
+        f'python3 {path}/evaluate_inference.py --endpoint "$param" '
+        f"--run-id {run} --model-reference /models/merged "
+        f"--dataset-path /workspace/val.jsonl --output-dir {path} "
+        f"--dataset-config {path}/dataset_config.json "
+        f"--evaluation-config {path}/evaluation_config.json"
+    )
+    query = Mock(spec=ExternalTaskQueryPort)
+    query.query.return_value = {
+        "status": "Running" if change == "pending" else "Succeeded",
+        "name": graph["name"],
+    }
+    archive = deepcopy(graph)
+    archive["nodes"][1]["data"]["config"]["param"] = "resolved-studio-endpoint"
+    if change == "wrong_graph":
+        archive["edges"] = []
+    accepted = AsyncMock(return_value=archive)
+    mode = "agent_rubric" if change == "other_mode" else "baseline_predictions"
+    storage, digest = _review_init_files(output, run, mode)
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(
+        root,
+        FakeAdapter(),
+        preparation_store=store,
+        external_task_query=query,
+        accepted_workflow_reader=accepted,
+        evaluation_storage_factory=lambda _ctx: storage,
+        versions=Versions(
+            SQLiteVersionStore(tmp_path / "versions.db"),
+            FileArtifactSnapshots(tmp_path / "artifacts"),
+        ),
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(root / scope),
+                preparation_policy=policy.model_copy(
+                    update={"baseline_required_for": ("measure",)}
+                ),
+                delegated_roles=(DelegatedRole(name="eval"),),
+                tool_allowlist=("review_reward_cases",),
+            ),
+            context,
+        )
+        product = runtime._store(scope)
+        payload: JsonObject = {
+            "operation_id": "validate",
+            "name": "validate_workflow_dsl",
+        }
+        for kind in ("operation.started", "operation.completed"):
+            if kind == "operation.completed":
+                payload["details"] = {
+                    "valid": True,
+                    "workflow_id": graph["id"],
+                    "raw_response": {"data": {"workflow": graph}},
+                }
+            product.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    run_id="other" if change == "other_turn" else "origin",
+                    type=kind,
+                    payload=payload,
+                )
+            )
+        correlation = TaskCorrelation(
+            conversation_id=scope,
+            task_kind="evaluation",
+            cluster="test",
+            origin_run_id="origin",
+        )
+        if change != "unsigned":
+            correlation = product.issue_task_correlation(correlation)
+        for task_id in ["101", "102"] if change == "duplicate" else ["101"]:
+            runtime.register_external_task(
+                scope,
+                {
+                    "task_id": task_id,
+                    "run_id": "origin",
+                    "status": "succeeded",
+                    "x_cluster": "other" if change == "wrong_cluster" else "test",
+                    "kind": "data_preparation",
+                    "correlation": correlation.model_dump(mode="json"),
+                },
+            )
+        assert (await runtime.get_preparation(scope, context)).baseline is None
+        accepted.assert_not_awaited()
+        ref = "0" * 64 if change == "wrong_predictions" else digest
+        review = runtime.preparation_review(
+            scope,
+            "review_reward_cases",
+            _review_batch(root / scope, run, ref),
+            "review",
+            context,
+        )
+        if change:
+            expected = (
+                "reference this baseline"
+                if change == "wrong_predictions"
+                else "completed baseline"
+            )
+            with pytest.raises(ValueError, match=expected):
+                await review
+            assert store.get(owner).baseline is None
+            return
+        assert (await review).request
+        state = store.get(owner)
+        assert state.baseline and state.baseline.task_id == "101"
+        assert state.baseline.predictions_sha256 == digest
+        assert state.case_review and state.case_review.baseline_run_id == run
+        storage.write.assert_not_called()
+    finally:
+        await runtime.close()
+
+
 @pytest.mark.parametrize("change", [None, "name", "id", "nodes", "edges"])
 def test_init_graph_matching_allows_custom_names_but_rejects_mismatch(change):
-    from copy import deepcopy
-
-    from pyromind_runtime.application.preparation_baseline import matches_validated_init
-
     original = {
         "id": "verified-id",
         "name": "Business baseline",

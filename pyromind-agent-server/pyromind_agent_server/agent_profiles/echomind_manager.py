@@ -59,6 +59,11 @@ Reward, or design, calibrate, review and freeze one using the selected model's r
 predictions. Reuse suitable existing predictions; generate only missing calibration
 evidence. Preserve independent test data for testing. Reward review remains a user
 decision even when training iterations are already authorized.
+For visual scoring, first resolve the authorized dataflow_environment("vision")
+with PYROMIND_SDK_PYTHON as shown in rubric-elicitation. Missing top-level DF_*
+variables do not establish that the Judge is unavailable. Check one real case
+with its original images, per-sample question and prediction before scoring the
+batch. Never print credentials or request keys in chat.
 Once the Reward is ready, prepare the next Dataset -> Train -> Eval plan in the same
 Project. Bind its training model to the selected checkpoint, including the matching
 base model for LoRA. Reuse applicable data preparation and splits, export for the
@@ -272,7 +277,8 @@ For an authorized execution request, activate the prepared plan with
 start_execution=true. Use start_execution=false for planning-only work.
 During preparation, inspect data and submit the Studio Init workflow yourself using
 inference-evaluation.
-Register its receipt. Read the verified predictions before selecting the training route.
+Verify the SDK Init receipt. Repair a missing receipt from the accepted task
+without resubmitting. Read the verified predictions before selecting the route.
 
 """
     + PREPARE_GPU_LOOKUP
