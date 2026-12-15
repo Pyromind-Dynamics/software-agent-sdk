@@ -34,7 +34,16 @@ from pyromind_runtime.domain.storage_paths import (
 )
 
 
-_MODEL_INPUTS = {"model", "merged_model", "checkpoint", "lora_adapter"}
+_MODEL_INPUTS = {
+    "model",
+    "merged_model",
+    "checkpoint",
+    "lora_adapter",
+    "selected_model",
+    "candidate_model",
+    "best_model",
+    "final_model",
+}
 _TRAINING_VALIDATION_INPUTS = {
     "dev",
     "dev_data",
@@ -75,6 +84,52 @@ def evaluation_role(item: PlanInput) -> str | None:
     if item.task_id and item.output_name in _CHECKPOINT_OUTPUTS:
         return "model"
     return None
+
+
+def validate_evaluation_task_bindings(
+    tasks: tuple[ExperimentTask, ...],
+    *,
+    known_tasks: tuple[ExperimentTask, ...] | None = None,
+) -> None:
+    producers = {task.id: task for task in known_tasks or tasks}
+    for task in tasks:
+        if task.kind not in {"model_eval", "checkpoint_eval"}:
+            continue
+        for item in task.inputs:
+            if evaluation_role(item) != "model" or item.task_id not in producers:
+                continue
+            output = next(
+                (
+                    output
+                    for output in producers[item.task_id].outputs
+                    if output.name == item.output_name
+                ),
+                None,
+            )
+            if (
+                output is not None
+                and output.kind is not None
+                and output.kind != "model"
+            ):
+                raise ValueError(
+                    f"{task.id} model input references "
+                    f"{item.task_id}.{item.output_name} "
+                    f"of kind {output.kind}; bind a model output, and keep evaluation "
+                    "reports as evidence for an analysis task."
+                )
+        for role in ("model", "dataset"):
+            bindings = {
+                (item.resource_id, item.task_id, item.output_name)
+                for item in task.inputs
+                if evaluation_role(item) == role
+            }
+            if len(bindings) > 1:
+                raise ValueError(
+                    f"{task.id} has multiple {role} inputs. Each evaluation task "
+                    "must evaluate one model on one dataset. Use separate tasks "
+                    "for validation selection and independent testing, and an "
+                    "analysis task to compare existing evaluation reports."
+                )
 
 
 def model_evaluation_tasks(

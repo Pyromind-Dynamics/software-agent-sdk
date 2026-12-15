@@ -617,6 +617,94 @@ def test_replay_limit_reports_actual_prepared_manifest_count(tmp_path):
     assert "got 6" in str(error)
 
 
+def test_local_dataset_failure_surfaces_report_validation_error(tmp_path):
+    (tmp_path / "report.json").write_text(
+        json.dumps(
+            {
+                "status": "failed",
+                "validation": {
+                    "status": "failed",
+                    "schema": "vision",
+                    "error": "line 1: vision messages must contain 3 items",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = subprocess.CompletedProcess(
+        args=["sh"],
+        returncode=1,
+        stdout="",
+        stderr="PYROMIND_DATASET_FAILURE stage=processing exit=1\n",
+    )
+    error = _local_dataset_failure(result, tmp_path, {}, "processing")
+    assert "schema=vision: line 1: vision messages must contain 3 items" in str(error)
+
+
+def test_allow_train_oversampling_permits_train_duplicates_but_keeps_val_isolated(
+    tmp_path,
+):
+    from pyromind_common.platform.dataset_replay import DatasetReplayPaths
+
+    source = tmp_path / "source.jsonl"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    r1 = {"question": "Is A left of B?", "answer": "True"}
+    r2 = {"question": "Is C above D?", "answer": "False"}
+    source.write_text(json.dumps(r1) + "\n" + json.dumps(r2) + "\n", encoding="utf-8")
+    (out_dir / "train_messages.jsonl").write_text(
+        json.dumps(r1) + "\n" + json.dumps(r1) + "\n", encoding="utf-8"
+    )
+    (out_dir / "val_messages.jsonl").write_text(json.dumps(r2) + "\n", encoding="utf-8")
+    fields = json.dumps(
+        {"user_prompt_field": "question", "assistant_response_field": "answer"}
+    )
+    base_cmd = [
+        sys.executable,
+        str(VERIFIER),
+        "--source-batch",
+        str(source),
+        "--output-dir",
+        str(out_dir),
+        "--train-fields",
+        fields,
+    ]
+    strict = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+    assert strict.returncode == 1
+    assert "Sample duplicated across training or validation" in strict.stderr
+
+    allowed = subprocess.run(
+        [*base_cmd, "--allow-train-oversampling"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert allowed.returncode == 0, allowed.stderr
+    receipt = json.loads((out_dir / "verification.json").read_text(encoding="utf-8"))
+    assert receipt["train_rows"] == 2
+    assert receipt["val_rows"] == 1
+
+    # Train/val overlap must still be rejected even when allow_train_oversampling=True.
+    (out_dir / "val_messages.jsonl").write_text(json.dumps(r1) + "\n", encoding="utf-8")
+    overlap = subprocess.run(
+        [*base_cmd, "--allow-train-oversampling"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert overlap.returncode == 1
+    assert "Sample duplicated across training or validation" in overlap.stderr
+
+    cmd = DatasetReplayPaths(
+        approved_source="/s.jsonl",
+        source_batch="/s.jsonl",
+        output_dir="/out",
+        probe_train_reader=False,
+        allow_train_oversampling=True,
+    ).verification_command("/workspace")
+    assert "--allow-train-oversampling" in cmd
+
+
 def test_training_media_type_error_identifies_field_without_dumping_record(tmp_path):
     training = tmp_path / "train.jsonl"
     training.write_text(

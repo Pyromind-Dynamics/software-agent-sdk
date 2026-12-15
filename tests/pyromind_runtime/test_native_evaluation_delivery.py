@@ -12,7 +12,10 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     checkpoint_watch_task,
 )
-from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
+from pyromind_runtime.application.plan_execution import (
+    CHECKPOINT_SELECTION_PENDING,
+    report_input_paths,
+)
 from pyromind_runtime.application.project_observations import project_observations
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
@@ -733,6 +736,18 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
         return
     assert saved.state == "succeeded" and saved.report_state == "ready"
     assert saved.waiting_reason is None and saved.registered_report_ids
+    expected_paths = (
+        "/workspace/native/predictions.jsonl",
+        "/workspace/native/metrics.json",
+        "/workspace/test.jsonl",
+    )
+    assert saved.report_input_paths == expected_paths
+    assert report_input_paths(
+        project,
+        project.plan.tasks[1],
+        {"baseline": "/workspace/native/report.html"},
+        store.load_snapshot().experiment_executions or (),
+    ) == ("/workspace/native/report.html", *expected_paths)
     assert (
         saved.delivery_outputs["predictions"] == "/workspace/native/predictions.jsonl"
     )
@@ -744,6 +759,13 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
     )
     await runtime._register_native_evaluation_reports(store, context)
     assert runtime._plan_attempt(store.load_snapshot(), project, "baseline") == saved
+    runtime._record_execution(
+        store, saved.model_copy(update={"report_input_paths": ()})
+    )
+    await runtime._register_native_evaluation_reports(store, context)
+    restored = runtime._plan_attempt(store.load_snapshot(), project, "baseline")
+    assert restored == saved
+    assert restored.registered_report_ids == saved.registered_report_ids
     # A stale workspace record must not overwrite the verified delivery.
     path = store.conversation_dir / "public_data/workflowPLAN.json"
     path.parent.mkdir(parents=True, exist_ok=True)

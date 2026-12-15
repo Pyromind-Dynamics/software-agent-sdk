@@ -795,6 +795,7 @@ def verify(
     train_fields: dict[str, str] | None = None,
     source_fields: dict[str, str] | None = None,
     train_only: bool = False,
+    allow_train_oversampling: bool = False,
     message_media: str = "inline",
 ) -> dict:
     if train_only and fixed_validation is not None:
@@ -834,7 +835,8 @@ def verify(
     if not train_only:
         assigned["val"] = []
     fingerprints: dict[str, str] = {}
-    seen: set[str] = set()
+    seen_train: set[str] = set()
+    seen_val: set[str] = set()
     fixed_records: list[tuple[str, str]] | None = None
     for split in assigned:
         path = output / f"{split}_messages.jsonl"
@@ -939,11 +941,21 @@ def verify(
                         "with source_fields.user_prompt_template using {value}. "
                         "Matching IDs alone is insufficient."
                     )
-                if identity in seen:
+                if split == "train":
+                    if identity in seen_val or (
+                        not allow_train_oversampling and identity in seen_train
+                    ):
+                        raise ValueError(
+                            "Sample duplicated across training or validation"
+                        )
+                elif identity in seen_train or identity in seen_val:
                     raise ValueError("Sample duplicated across training or validation")
             except (OSError, ValueError) as exc:
                 raise ValueError(f"{path.name} line {number}: {exc}") from exc
-            seen.add(identity)
+            if split == "train":
+                seen_train.add(identity)
+            else:
+                seen_val.add(identity)
             assigned[split].append(identity)
     if fixed_records is not None and len(assigned.get("val", [])) != len(fixed_records):
         raise ValueError("Fixed train-time validation has changed: row count differs")
@@ -963,7 +975,7 @@ def verify(
     print(
         f"PYROMIND_DATASET_COUNTS source={len(required)} retained={len(consumed)} "
         f"train={len(assigned['train'])} val={len(validation_rows)} "
-        f"unconsumed={len(required) - len(consumed)}",
+        f"unconsumed={len(required) - len(set(consumed))}",
         file=sys.stderr,
     )
     return {
@@ -1066,6 +1078,7 @@ def verify_existing_splits(
     decode_images: bool = False,
     group_fields: tuple[str, ...] = (),
     message_media: str = "inline",
+    allow_train_oversampling: bool = False,
 ) -> dict:
     """Read existing training inputs without changing files or official splits.
 
@@ -1087,6 +1100,7 @@ def verify_existing_splits(
         validate_train_fields(train_fields)
     mount = mount.resolve(strict=True)
     seen_records: dict[str, tuple[str, int]] = {}
+    seen_answers: dict[str, str] = {}
     seen_media: dict[str, str] = {}
     seen_groups: dict[str, str] = {}
     media_fingerprints: dict[str, str] = {}
@@ -1132,8 +1146,25 @@ def verify_existing_splits(
                     message_media=message_media,
                 )
                 identity = record_identity(aliases, row, fields)
+                if allow_train_oversampling and split == "train":
+                    answer = (
+                        row[fields["assistant_response_field"]]
+                        if "assistant_response_field" in fields
+                        else [
+                            message
+                            for message in row[fields.get("messages_field", "messages")]
+                            if message.get("role") == "assistant"
+                        ]
+                    )
+                    signature = digest(answer)
+                    if seen_answers.setdefault(identity, signature) != signature:
+                        raise ValueError(
+                            "Repeated training input has conflicting supervision"
+                        )
                 previous = seen_records.get(identity)
-                if previous is not None:
+                if previous is not None and not (
+                    allow_train_oversampling and split == previous[0] == "train"
+                ):
                     raise ValueError(
                         f"Sample duplicated; also appears in {previous[0]} "
                         f"row {previous[1]}"
@@ -1187,6 +1218,7 @@ def _existing_splits_cli() -> None:
     parser.add_argument("--train-fields", type=json.loads)
     parser.add_argument("--split-unit", choices=("media", "record"), default="media")
     parser.add_argument("--decode-images", action="store_true")
+    parser.add_argument("--allow-train-oversampling", action="store_true")
     parser.add_argument("--group-fields", type=json.loads, default=[])
     parser.add_argument(
         "--message-media", choices=("inline", "top_level"), default="inline"
@@ -1203,6 +1235,7 @@ def _existing_splits_cli() -> None:
             args.prompt_field,
             args.answer_field,
             train_fields=args.train_fields,
+            allow_train_oversampling=args.allow_train_oversampling,
             split_unit=args.split_unit,
             decode_images=args.decode_images,
             group_fields=tuple(args.group_fields),
@@ -1226,6 +1259,7 @@ def main() -> None:
     parser.add_argument("--approved-source", type=Path)
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--train-only", action="store_true")
+    parser.add_argument("--allow-train-oversampling", action="store_true")
     parser.add_argument("--mount-root", type=Path)
     parser.add_argument("--train-fields", type=json.loads)
     parser.add_argument(
@@ -1273,6 +1307,7 @@ def main() -> None:
         train_fields=args.train_fields,
         source_fields=args.source_fields,
         train_only=args.train_only,
+        allow_train_oversampling=args.allow_train_oversampling,
         message_media=args.message_media,
     )
     if args.read_only:

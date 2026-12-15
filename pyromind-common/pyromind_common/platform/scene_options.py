@@ -80,6 +80,14 @@ class PipelineOptions(BaseModel):
         default=None,
         description="Optional fixed training-validation JSONL path in Storage.",
     )
+    allow_train_oversampling: bool = Field(
+        default=False,
+        description=(
+            "Allow intentional duplicate source samples within train_messages.jsonl "
+            "while still requiring unique source inputs, unique val rows, and zero "
+            "train/val overlap."
+        ),
+    )
     replay_of_task_id: str | None = Field(
         default=None,
         pattern=r"^[0-9]{1,64}$",

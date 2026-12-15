@@ -34,6 +34,14 @@ class TrainingDataSpec(BaseModel):
     splits: dict[str, str]
     train_fields: dict[str, str]
     split_unit: Literal["record", "media"]
+    allow_train_oversampling: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Permit repeated training records for reviewed oversampling; "
+            "validation and test remain unique and isolated."
+        ),
+    )
     group_fields: tuple[str, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
@@ -100,6 +108,8 @@ class TrainingDataSpec(BaseModel):
         arguments = ["-I", "-c", VERIFIER.read_text(), "existing-splits"]
         for split, path in self.mounted_splits(mount).items():
             arguments.extend(["--" + split, str(path)])
+        if self.allow_train_oversampling:
+            arguments.append("--allow-train-oversampling")
         return [
             *arguments,
             "--mount-root",
@@ -125,4 +135,5 @@ def verify_training_data(spec: TrainingDataSpec, mount: str) -> dict:
         decode_images=True,
         group_fields=spec.group_fields,
         message_media=spec.message_media,
+        allow_train_oversampling=spec.allow_train_oversampling,
     )

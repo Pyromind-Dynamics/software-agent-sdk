@@ -238,6 +238,17 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def evaluation_capacity_rejected(receipt: dict) -> bool:
+    """A terminal quota rejection with no accepted Studio task is safe to retry."""
+    return (
+        receipt.get("phase") == "failed"
+        and str(receipt.get("task_status")).lower() == "error"
+        and not receipt.get("live")
+        and not receipt.get("task_id")
+        and str(receipt.get("error", "")).startswith("Instance quota exceeded:")
+    )
+
+
 def is_checkpoint_tokenizer_load_error(error: str) -> bool:
     return (
         "self._set_model_specific_special_tokens" in error
@@ -267,6 +278,7 @@ def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool
         and (
             str(receipt.get("task_status")).lower() == "failed"
             or receipt.get("result_validation_failed") is True
+            or evaluation_capacity_rejected(receipt)
         )
         and bool(receipt.get("error"))
     )
@@ -441,6 +453,27 @@ def read_run_metrics(
     except EvaluationStorageMissingError:
         return None
     return metrics if isinstance(metrics, dict) else None
+
+
+def validate_inference_metrics(metrics: dict | None, request: CheckpointEvalRequest):
+    if not metrics:
+        return
+    if (
+        metrics.get("prediction_source") == "reused"
+        or metrics.get("reuse_source")
+        or metrics.get("model_id") == "reused-prior-predictions"
+    ):
+        raise ValueError(
+            "Inference evaluation reused prior predictions instead of generating "
+            "with the bound model. Reuse a verified existing evaluation through "
+            "inspect, or repair the scoring script."
+        )
+    for field, expected in (
+        ("served_model_path", request.model_path),
+        ("checkpoint_path", request.checkpoint),
+    ):
+        if metrics.get(field) is not None and metrics[field] != expected:
+            raise ValueError("Evaluation predictions declare a different model")
 
 
 def bind_checkpoint_metric_step(metrics: dict, step: int | None) -> dict:
@@ -974,6 +1007,18 @@ class CheckpointEvaluation:
     ) -> dict:
         state = self.read()
         if state.get("phase") == "report_ready":
+            try:
+                manifest = read_run_output_manifest(self.storage, state["run_id"])
+                validate_inference_metrics(
+                    read_run_metrics(self.storage, state["run_id"], manifest),
+                    self.request,
+                )
+            except ValueError as exc:
+                state.update(
+                    phase="failed", result_validation_failed=True, error=str(exc)
+                )
+                state.pop("verified_execution", None)
+                write_receipt(self.receipt, state)
             return state
         if not state.get("run_id"):
             return state
@@ -1140,13 +1185,15 @@ class CheckpointEvaluation:
                 identity = verified_run_identity(
                     self.storage, state["run_id"], self.request
                 )
+                aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
+                validate_inference_metrics(aggregate, self.request)
             except ValueError as exc:
                 result.update(
                     phase="failed", result_validation_failed=True, error=str(exc)
                 )
+                result.pop("verified_execution", None)
                 write_receipt(self.receipt, result)
                 return result
-            aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
             if identity:
                 result["verified_execution"] = identity
                 if aggregate:
@@ -1375,6 +1422,7 @@ def stage_report_assets(
 ) -> tuple[dict[str, str], int]:
     targets: dict[str, str] = {}
     references: dict[str, str] = {}
+    run_assets: dict[str, str] = {}
     for record in records:
         atif_path = PurePosixPath(str(record.get("path") or ""))
         for asset in sorted(report_media_paths([record])):
@@ -1390,6 +1438,8 @@ def stage_report_assets(
                 else reference
             )
             targets[source] = target
+            if not PurePosixPath(asset).is_absolute() and asset.startswith("assets/"):
+                run_assets[source] = f"/evaluations/output/runs/{run_id}/{asset}"
             key = (
                 reference
                 if PurePosixPath(reference).is_absolute()
@@ -1410,6 +1460,16 @@ def stage_report_assets(
             and source.removeprefix("/workspace") in copied
         ):
             continue
+        if run_source := run_assets.get(source):
+            destination = f"{output}/{target}"
+            if copy_assets and run_source in copy_assets({run_source: destination}):
+                continue
+            try:
+                storage.write(destination, storage.read(run_source))
+            except (EvaluationStorageMissingError, EvaluationStorageUnavailableError):
+                pass
+            else:
+                continue
         try:
             payload = client.evaluations.read_asset(run_id, source).content
         except (PyroMindAPIError, TokenError):

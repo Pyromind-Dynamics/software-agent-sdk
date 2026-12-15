@@ -29,6 +29,7 @@ from pyromind_common.platform.evaluation_jobs import (
     rank_checkpoint_reports,
     report_media_paths,
     restore_default_atif_manifest,
+    sample_ids_digest,
     source_sample_examples,
     source_sample_identity,
     stage_report_assets,
@@ -249,6 +250,14 @@ def test_scoring_examples_preserve_ground_truth_shape_and_full_dataset_identity(
     assert source_sample_examples(storage, "/workspace/missing.jsonl") == []
 
 
+def test_sample_identity_digest_is_sorted_utf8_json_not_an_ordered_digest():
+    rows = [{"id": "样本乙"}, {"id": "a"}]
+    expected = "f23bd9d86d7460268cf4c5dd0d5a77411898299657e49ab2d60a30abb2d610e2"
+    assert sample_ids_digest(rows) == expected
+    assert sample_ids_digest(rows[::-1]) == expected
+    assert sample_ids_digest([rows[0], rows[0]]) is None
+
+
 def test_missing_dataset_loader_is_rejected_before_creating_platform_job(environment):
     request, _, create, client = environment
     work = create(request)
@@ -402,6 +411,109 @@ def test_platform_runner_identity_controls_checkpoint_report(environment, model_
     assert metrics["step"] == request.step
     assert metrics["earlier_step"] == -request.step
     assert metrics["identity"] == {"served_model": "default", **identity}
+
+
+@pytest.mark.parametrize(
+    "evidence,accepted",
+    [
+        ({"prediction_source": "inference"}, True),
+        (
+            {"prediction_source": "reused", "reuse_source": "/runs/previous"},
+            False,
+        ),
+        ({"reuse_source": "/runs/previous"}, False),
+        ({"model_id": "reused-prior-predictions"}, False),
+        ({"served_model_path": "/workspace/other-model"}, False),
+        ({"checkpoint_path": "/workspace/other-checkpoint"}, False),
+    ],
+)
+def test_inference_report_rejects_substituted_predictions(
+    environment, evidence, accepted
+):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {"task_status": "Succeeded"}
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    storage["/evaluations/output/runs/8/.runner/config.json"] = json.dumps(
+        {"run_id": 8, "extra_params": {"model_path": request.model_path}}
+    ).encode()
+    storage["/evaluations/output/runs/8/metrics.json"] = json.dumps(
+        {"accuracy": 0.6, "served_model_path": request.model_path, **evidence}
+    ).encode()
+
+    result = work.inspect(client)
+
+    if accepted:
+        assert result["phase"] == "report_ready"
+        assert result["verified_execution"]["model_path"] == request.model_path
+        # Reusing the same verified task never submits or infers again.
+        client.evaluations.get_run.reset_mock()
+        assert work.inspect(client) == result
+        client.evaluations.get_run.assert_not_called()
+        client.evaluations.create_run.assert_called_once()
+    else:
+        assert result["phase"] == "failed" and result["result_validation_failed"]
+        assert "verified_execution" not in result
+        assert "/evaluations/reports/run-8/report.html" not in storage
+        client.evaluations.update_job.assert_not_called()
+
+
+def test_cached_report_is_rechecked_for_prediction_reuse(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    work.receipt.write_text(
+        json.dumps(
+            {
+                **work.read(),
+                "phase": "report_ready",
+                "verified_execution": {"model_path": request.model_path},
+            }
+        )
+    )
+    storage["/evaluations/output/runs/8/metrics.json"] = (
+        b'{"prediction_source":"reused","reuse_source":"/runs/previous"}'
+    )
+
+    result = work.inspect(client)
+
+    assert result["phase"] == "failed" and result["result_validation_failed"]
+    assert "verified_execution" not in result
+    assert "reused prior predictions" in result["error"]
+    client.evaluations.get_run.assert_not_called()
+
+
+@pytest.mark.parametrize("validation_failed", [False, True])
+def test_completed_attempt_changes_only_after_result_revalidation(
+    tmp_path, validation_failed
+):
+    store = CheckpointEvaluations(tmp_path)
+    scope = dict(owner="user", conversation="chat", project="project", route="pre2")
+    key, _ = store.register(
+        **scope,
+        training_run="train",
+        node="test",
+        checkpoint="/workspace/model",
+        step=1,
+        kind="test",
+        attempt=1,
+        config={},
+    )
+    store.record(key, {"phase": "report_ready", "run_id": 8})
+    store.record(
+        key,
+        {
+            "phase": "failed",
+            "run_id": 8,
+            "error": "Inference evaluation reused prior predictions",
+            "result_validation_failed": validation_failed,
+        },
+    )
+
+    [row] = store.attempts(**scope)
+    assert row["status"] == ("failed" if validation_failed else "completed")
+    assert can_repair_evaluation(row) is validation_failed
 
 
 def test_failed_evaluation_can_publish_new_script_version_for_later_steps(environment):
@@ -1032,6 +1144,79 @@ def test_report_assets_copy_from_the_owner_mount_before_sdk_download(
     copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
     client.evaluations.read_asset.assert_not_called()
     assert missing == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/workspace/evaluations/output/runs/8/atif/sample/atif.json",
+        "/evaluations/output/runs/8/atif/sample/atif.json",
+        "atif/sample/atif.json",
+    ],
+)
+@pytest.mark.parametrize("mounted_copy", [False, True])
+def test_report_assets_resolve_platform_rewritten_run_root_references(
+    environment, path, mounted_copy
+):
+    _, storage, _, client = environment
+    asset = "assets/image.jpg"
+    source = "/evaluations/output/runs/8/assets/image.jpg"
+    storage[source] = b"original-image"
+    client.evaluations.read_asset.side_effect = PyroMindAPIError(
+        "not found", status_code=404
+    )
+    records = [{"path": path, "atif": {"extra": {"image": asset}}}]
+    first_mount = path.startswith("/workspace/")
+    copier = (
+        Mock(side_effect=[set(), {source}] if first_mount else [{source}])
+        if mounted_copy
+        else None
+    )
+    result, missing = stage_report_assets(
+        client, storage, 8, "/reports/run-8", records, copy_assets=copier
+    )
+    target = result[f"{path}:{asset}"]
+    assert missing == 0
+    if copier:
+        assert copier.call_count == (2 if first_mount else 1)
+        assert copier.call_args.args == ({source: f"/reports/run-8/{target}"},)
+        client.evaluations.read_asset.assert_not_called()
+    else:
+        assert storage[f"/reports/run-8/{target}"] == b"original-image"
+
+
+def test_shared_run_asset_is_written_for_every_report_target(environment):
+    _, storage, _, client = environment
+    source = "/evaluations/output/runs/8/assets/shared.jpg"
+    storage[source] = b"shared-image"
+    client.evaluations.read_asset.side_effect = PyroMindAPIError(
+        "not found", status_code=404
+    )
+    records = [
+        {
+            "path": f"/workspace/evaluations/output/runs/8/atif/{index}/atif.json",
+            "atif": {"extra": {"image": "assets/shared.jpg"}},
+        }
+        for index in range(2)
+    ]
+
+    def copy_assets(files):
+        copied = set()
+        for src, target in files.items():
+            if src in storage:
+                storage[target] = storage[src]
+                copied.add(src)
+        return copied
+
+    assets, missing = stage_report_assets(
+        client, storage, 8, "/reports/run-8", records, copy_assets=copy_assets
+    )
+    assert missing == 0
+    assert len(assets) == 2
+    assert all(
+        storage[f"/reports/run-8/{target}"] == b"shared-image"
+        for target in assets.values()
+    )
 
 
 def test_extensionless_images_require_explicit_image_context():
@@ -1917,3 +2102,39 @@ def test_lora_merge_requires_authoritative_schema_before_submission(
             gpu_product="test-gpu",
         )
     client.studio.create.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change,repair",
+    [
+        ({}, True),
+        ({"task_id": 123}, False),
+        ({"live": True}, False),
+        ({"task_status": "Running"}, False),
+        ({"error": "unknown creation result"}, False),
+    ],
+)
+def test_only_confirmed_quota_rejection_without_a_task_is_repairable(change, repair):
+    receipt = {
+        "phase": "failed",
+        "run_id": 9,
+        "task_status": "Error",
+        "live": False,
+        "error": "Instance quota exceeded: studio allows 5 instances, already have 5",
+        **change,
+    }
+    assert (
+        can_repair_evaluation({"attempt": 1, "status": "failed", "receipt": receipt})
+        is repair
+    )
+
+
+def test_quota_retry_reuses_validated_scoring_script(environment):
+    request, storage, create, client = environment
+    first = create(request)
+    submitted = first.submit(client, "print('verified scorer')")
+    client.evaluations.create_run.return_value = {"id": 9}
+    retry = create(request.model_copy(update={"attempt": 2}))
+    assert retry.restore_script()
+    result = retry.submit(client, None)
+    assert result["script_sha256"] == submitted["script_sha256"]

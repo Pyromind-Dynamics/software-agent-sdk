@@ -7,6 +7,7 @@ from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     validate_checkpoint_plan,
+    validate_evaluation_task_bindings,
     with_checkpoint_selection,
 )
 from pyromind_runtime.domain.content import JsonObject
@@ -242,12 +243,15 @@ class Preparations:
             raise ValueError("an iteration requires an activated Project")
         if current.revision != expected_revision:
             raise PlanConflictError("Project plan changed; refresh before continuing")
-        previous = ProjectPlanRevision(
-            plan_sequence=current.revision,
-            plan=current.plan,
-            entry_task=current.entry_task,
-        )
-        history = (*current.plan_history, previous)
+        if current.phase == "ready" and current.plan_history:
+            history = current.plan_history
+        else:
+            previous = ProjectPlanRevision(
+                plan_sequence=current.revision,
+                plan=current.plan,
+                entry_task=current.entry_task,
+            )
+            history = (*current.plan_history, previous)
         used = {task.id for revision in history for task in revision.plan.tasks}
         if used.intersection(task.id for task in request.plan.tasks):
             raise ValueError("use new task IDs for a new iteration")
@@ -257,7 +261,12 @@ class Preparations:
             policy,
             training_verifier=training_verifier,
             require_checkpoint_eval=require_checkpoint_eval,
-        ).model_copy(update={"phase": "active", "plan_history": history})
+        ).model_copy(
+            update={
+                "phase": "ready",
+                "plan_history": history,
+            }
+        )
         return self.store.save_iteration(owner, updated, expected_revision)
 
     @staticmethod
@@ -292,6 +301,7 @@ class Preparations:
         )
         plan = plan.model_copy(update={"tasks": tasks})
         plan = group_eval_tasks(plan)
+        validate_evaluation_task_bindings(plan.tasks)
         managed_eval = (
             require_checkpoint_eval
             and not policy.allowed_roles

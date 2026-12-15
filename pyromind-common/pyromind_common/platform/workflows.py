@@ -7,12 +7,14 @@ import json
 import logging
 import os
 import re
+import sys
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -68,6 +70,26 @@ from pyromind_common.platform.workflow_replay import (
 
 
 WORKFLOW_ATTEMPT_STATE_KEY = "pyromind_workflow_attempts"
+
+
+@contextmanager
+def _submission_phase(name: str) -> Iterator[None]:
+    started = monotonic()
+    print(f"Workflow submission: {name} started", file=sys.stderr, flush=True)
+    try:
+        yield
+    except BaseException:
+        print(
+            f"Workflow submission: {name} failed after {monotonic() - started:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    print(
+        f"Workflow submission: {name} completed in {monotonic() - started:.1f}s",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 class _SubmissionLogFilter(logging.Filter):
@@ -703,8 +725,17 @@ def submit_workflow(
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
-    _check_sft_training_data(workflow, execution.training_data if execution else None)
-    _check_inference_storage(client, workflow)
+    is_dataset_studio = execution is not None and (
+        execution.requires_dataset_studio
+        or out_id == execution.out_ids.get("data_preparation")
+    )
+    with _submission_phase("training_data_validation"):
+        if not is_dataset_studio:
+            _check_sft_training_data(
+                workflow, execution.training_data if execution else None
+            )
+    with _submission_phase("inference_storage_validation"):
+        _check_inference_storage(client, workflow)
     _, declaration = detach_replay_declaration(workflow)
     if declaration is None:
         declaration = training_replay_declaration(workflow)
@@ -718,7 +749,7 @@ def submit_workflow(
         name=workflow_name, workflow=prepared, out_id=out_id
     )
     try:
-        with sdk_request_logging():
+        with _submission_phase("platform_create"), sdk_request_logging():
             response = client.studio.create(request)
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:

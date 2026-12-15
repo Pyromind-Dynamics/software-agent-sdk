@@ -848,6 +848,21 @@ def test_preparation_and_sdk_use_server_graph_without_product_registration(
     }
 
 
+def test_training_validation_failure_identifies_phase_before_create(
+    direct_sdk, studio_http, monkeypatch, capsys
+):
+    def fail_validation(*args):
+        raise ValueError("invalid dataset")
+
+    monkeypatch.setattr(sdk_workflows, "_check_sft_training_data", fail_validation)
+    with pytest.raises(ValueError, match="invalid dataset"):
+        submit_workflow(direct_sdk, {"name": "one", "nodes": []}, out_id="ctx")
+    output = capsys.readouterr().err
+    assert "training_data_validation failed after" in output
+    assert "platform_create" not in output
+    assert not studio_http.requests
+
+
 @pytest.mark.parametrize("status", [403, 503])
 def test_create_failure_does_not_retry(studio_http, direct_sdk, status, caplog, capsys):
     studio_http.responses.append((status, {"message": PRIVATE_SUBMISSION_DETAILS}))
@@ -871,6 +886,8 @@ def test_create_failure_does_not_retry(studio_http, direct_sdk, status, caplog, 
         assert "status_code=unknown" in message
         assert "host=127.0.0.1" in message
     captured = capsys.readouterr()
+    assert "training_data_validation completed" in captured.err
+    assert "platform_create failed after" in captured.err
     public = message + caplog.text + captured.out + captured.err
     for private in (
         "fakeKey",

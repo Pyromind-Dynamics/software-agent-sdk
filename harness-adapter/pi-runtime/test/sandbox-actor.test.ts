@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { runActorCommand } from "../src/sandbox-actor.js";
 
 import {
   createSandboxFileOperations,
@@ -33,6 +38,86 @@ function actorUrl(input: RequestInfo | URL, init?: RequestInit): URL {
   assert.equal(init?.redirect, "error");
   return url;
 }
+
+test("large execution context is staged privately while each exec stays below the request limit", async (t) => {
+  const env = { PYROMIND_PROJECT_EXECUTIONS: "任务'\"$()".repeat(12_000) };
+  const argv = ["/bin/bash", "-c", "printf done"];
+  const commands: string[][] = [];
+  let staged: unknown;
+  let stagedPath = "";
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/files") {
+      assert.equal(init.method, "PUT");
+      stagedPath = url.searchParams.get("path")!;
+      staged = JSON.parse(Buffer.from(init.body as Uint8Array).toString());
+      return new Response(null, {status: 204});
+    }
+    assert.equal(Buffer.byteLength(String(init.body)) < 64 * 1024, true);
+    const request = JSON.parse(String(init.body));
+    commands.push(request.command);
+    return runState(request.run_id, "succeeded",
+      Buffer.from(request.command[0] === "python3" ? "done" : ""));
+  });
+  const output: Buffer[] = [];
+  const result = await runActorCommand(endpoint, argv, endpoint.workspacePath, {
+    env, timeout: 20, onData: chunk => output.push(chunk),
+  });
+  assert.equal(result.exitCode, 0);
+  assert.deepEqual(staged, {argv, env});
+  assert.match(stagedPath, /\/\.actor-exec-[\w-]+\/request\.json$/);
+  assert.deepEqual(commands[0], ["mkdir", "-m", "700", "--", stagedPath.slice(0, -13)]);
+  assert.equal(commands.filter(command => command[0] === "python3").length, 1);
+  assert.equal(commands[1].at(-1), stagedPath);
+  assert.match(commands[1][2], /os\.execvpe/);
+  assert.deepEqual(commands.slice(2), [["rm", "-f", "--", stagedPath], ["rmdir", "--", stagedPath.slice(0, -13)]]);
+  assert.equal(Buffer.concat(output).toString(), "done");
+});
+
+test("failed context upload cleans staged files and never launches the original command", async (t) => {
+  const commands: string[][] = [];
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/files") return new Response(null, {status: 413});
+    const request = JSON.parse(String(init.body));
+    commands.push(request.command);
+    return runState(request.run_id, "succeeded");
+  });
+  await assert.rejects(runActorCommand(endpoint, ["/bin/bash", "-c", "submit"], endpoint.workspacePath, {
+    env: {CONTEXT: "x".repeat(70_000)}, onData() {},
+  }), /HTTP 413/);
+  assert.deepEqual(commands.map(command => command[0]), ["mkdir", "rm", "rmdir"]);
+});
+
+test("staged launcher actually executes with the complete Unicode environment and removes its files", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "actor-context-"));
+  const value = "测试'\"$()".repeat(8000);
+  t.mock.method(globalThis, "fetch", async (input: URL, init: RequestInit) => {
+    const url = actorUrl(input, init);
+    if (url.pathname === "/proxy/files") {
+      await writeFile(url.searchParams.get("path")!, Buffer.from(init.body as Uint8Array));
+      return new Response(null, {status: 204});
+    }
+    assert.ok(Buffer.byteLength(String(init.body)) < 64 * 1024);
+    const request = JSON.parse(String(init.body));
+    const result = spawnSync(request.command[0], request.command.slice(1), {cwd: request.cwd});
+    assert.ifError(result.error);
+    return Response.json({run_id: request.run_id, status: result.status === 0 ? "succeeded" : "failed",
+      exit_code: result.status, stdout: result.stdout.toString("base64"), stdout_offset: result.stdout.length,
+      stderr: result.stderr.toString("base64"), stderr_offset: result.stderr.length});
+  });
+  try {
+    const output: Buffer[] = [];
+    const result = await runActorCommand(endpoint, ["python3", "-c", "import os; print(os.environ['TEST_CONTEXT'], end='')"], cwd, {
+      env: {TEST_CONTEXT: value}, timeout: 20, onData: chunk => output.push(chunk),
+    });
+    assert.equal(result.exitCode, 0);
+    assert.equal(Buffer.concat(output).toString(), value);
+    assert.deepEqual(await readdir(cwd), []);
+  } finally {
+    await rm(cwd, {recursive: true, force: true});
+  }
+});
 
 test("terminal passes SDK env as data, reads all final pages and preserves nonzero exit", async (t) => {
   const page = Buffer.alloc(64 * 1024, "a");

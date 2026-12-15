@@ -243,6 +243,7 @@ def recheck_dataset_replay(
         source_fields=recipe.source_fields,
         message_media=recipe.message_media,
         train_uses_validation=recipe.train_uses_validation,
+        allow_train_oversampling=recipe.allow_train_oversampling,
     )
     if isinstance(storage, DatasetReplayReader):
         code, output, error = storage.verify_splits(paths)

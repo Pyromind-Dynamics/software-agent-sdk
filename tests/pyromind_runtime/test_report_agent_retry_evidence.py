@@ -3,13 +3,146 @@ from unittest.mock import Mock
 
 import pytest
 
+from pyromind_runtime.application.plan_execution import report_input_paths
 from pyromind_runtime.application.report_agent import prepare_report_outputs
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import ExperimentTask
+from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.ports.harness import ProjectReportAgent, SessionHandle
 from pyromind_runtime.ports.storage import EvaluationStorage
+
+
+async def test_comparison_report_can_read_verified_metrics_and_ground_truth():
+    project = ProjectView.model_validate(
+        {
+            "project_id": "p",
+            "conversation_id": "c",
+            "plan_sequence": 2,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [{"id": "eval", "kind": "eval", "name": "Eval"}],
+                "tasks": [
+                    {
+                        "id": name,
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "name": name,
+                        "outputs": [{"name": "predictions", "kind": "evaluation"}],
+                    }
+                    for name in ["base", "candidate"]
+                ]
+                + [
+                    {
+                        "id": "compare",
+                        "stage_id": "eval",
+                        "kind": "analysis",
+                        "name": "Compare",
+                        "inputs": [
+                            {
+                                "name": name,
+                                "task_id": name,
+                                "output_name": "predictions",
+                            }
+                            for name in ["base", "candidate"]
+                        ],
+                        "outputs": [{"name": "report", "kind": "report"}],
+                    }
+                ],
+            },
+        }
+    )
+
+    def execution(name, attempt=1, **updates):
+        return ExperimentExecutionView.model_validate(
+            {
+                "run_id": f"p:{name}:{attempt}",
+                "project_id": "p",
+                "plan_sequence": 2,
+                "task_id": name,
+                "task_name": name,
+                "stage_id": "eval",
+                "stage_snapshot": {"kind": "eval"},
+                "role_id": "main",
+                "plan_attempt": attempt,
+                "state": "succeeded",
+                "report_state": "ready",
+                "report_input_paths": [
+                    f"/workspace/{name}/metrics.json",
+                    "/workspace/test.jsonl",
+                ],
+                **updates,
+            }
+        )
+
+    task = project.plan.tasks[-1]
+    inputs = {
+        name: f"/workspace/{name}/predictions.jsonl" for name in ["base", "candidate"]
+    }
+    base, candidate = execution("base"), execution("candidate")
+    unrelated = execution("unrelated", report_input_paths=["/workspace/private.json"])
+    wrong_project = execution(
+        "candidate",
+        8,
+        project_id="other",
+        report_input_paths=["/workspace/private.json"],
+    )
+    old = execution("candidate", report_input_paths=["/workspace/stale.json"])
+    candidate = execution("candidate", 2)
+    paths = report_input_paths(
+        project, task, inputs, (base, old, unrelated, wrong_project, candidate)
+    )
+    assert set(paths) == {
+        *inputs.values(),
+        "/workspace/base/metrics.json",
+        "/workspace/candidate/metrics.json",
+        "/workspace/test.jsonl",
+    }
+    failed = candidate.model_copy(update={"state": "failed"})
+    assert "/workspace/stale.json" not in report_input_paths(
+        project, task, inputs, (old, failed)
+    )
+    assert "/workspace/candidate/metrics.json" not in report_input_paths(
+        project, task, inputs, (old, failed)
+    )
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.return_value = b'{"accuracy":0.8,"label":"A"}'
+
+    async def prepare(handle, role, evidence, context, tool):
+        assert set(evidence["evidence_paths"]) == set(paths)
+        assert evidence["output_directories"] == []
+        for path in paths:
+            assert "text" in await tool("read_evidence", {"path": path})
+        assert "error" in await tool(
+            "read_evidence", {"path": "/workspace/private.json"}
+        )
+        result = await tool(
+            "submit_report",
+            {
+                "report": {
+                    "schema_version": 1,
+                    "summary": "Compared existing metrics against test labels",
+                    "metrics": [{"label": "accuracy", "value": 0.8}],
+                }
+            },
+        )
+        assert result == {"accepted": True}
+
+    result = await prepare_report_outputs(
+        Mock(spec=ProjectReportAgent, prepare_project_report=prepare),
+        SessionHandle(
+            session_id="c", adapter_session_ref="c", capabilities=HarnessCapabilities()
+        ),
+        RequestContext(user_id="owner"),
+        storage,
+        task,
+        execution("compare"),
+        {"evidence_paths": list(paths)},
+        (),
+        lambda _: None,
+    )
+    assert result is not None and "report" in result
 
 
 @pytest.mark.parametrize("superseded", [False, True])
