@@ -25,6 +25,7 @@ from pyromind_common.sdk.utils import env_util
 from pyromind_common.sdk.utils.env_util import get_pod_name
 from pyromind_common.sdk.utils.redact import redact_text_secrets
 from pyromind_runtime.domain.task_correlation import (
+    TaskCorrelation,
     WorkflowCallbackReceipt,
     parse_task_correlation,
     task_correlation_reference_signature,
@@ -81,7 +82,7 @@ class StudioWorkflowNotifyHandler(MessageHandler):
         新版信封在顶层携带 task_id 和 out_id，状态和错误保存在 data。
         旧版嵌套位置仍可用于重放。
 
-        接受带版本信息的 Agent JSON 回传地址及其短引用。
+        只处理 Agent 的任务地址和签名引用。
         """
         received_at_ms = time_ns() // 1_000_000
         if record_evaluation_event(event):
@@ -126,7 +127,7 @@ class StudioWorkflowNotifyHandler(MessageHandler):
             )
             return
         if (
-            correlation is not None
+            isinstance(correlation, TaskCorrelation)
             and status not in _TERMINAL_STUDIO_STATUSES
             and correlation.signature is None
             and not (

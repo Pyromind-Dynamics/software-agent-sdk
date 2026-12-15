@@ -27,6 +27,12 @@ class FrozenNativeEvaluation(ContractModel):
     report_uri: str
     metrics_uri: str
     model_uri: str
+    dataset_sha256: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda value: value is None
+    )
+    ranking_order: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
 
     @field_validator("script_uri", "report_uri", "metrics_uri", "model_uri")
     @classmethod
@@ -43,6 +49,14 @@ class FrozenNativeEvaluation(ContractModel):
             raise ValueError("Native evaluation belongs to a different Train attempt")
         if self.config.expected_cluster not in (None, self.cluster):
             raise ValueError("Native evaluation belongs to a different cluster")
+        if self.config.frozen_reward is not None and (
+            self.config.kind != "checkpoint"
+            or not self.dataset_sha256
+            or not self.ranking_order
+        ):
+            raise ValueError(
+                "Frozen Reward requires checkpoint validation evidence and ranking"
+            )
         if self.config.inference_mode == "local" and (
             self.config.model_path != self.model_uri
         ):

@@ -52,6 +52,7 @@ from pyromind_common.platform.credentials import (
     WORB_API_KEY_ENV,
     is_dataset_key_parameter,
 )
+from pyromind_common.platform.workflows import parse_validation_receipt
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
 from pyromind_common.sdk.tool import ToolDefinition
@@ -108,6 +109,7 @@ from pyromind_common.tools.utils.platform_env import (
     platform_cluster_target,
 )
 from pyromind_common.tools.utils.pyromind_api_client import AccessKeyExchangeError
+from pyromind_common.tools.utils.workspace_files import read_workspace_text
 from pyromind_common.tools.workflow.inspect_workflow_task import InspectWorkflowTaskTool
 from pyromind_common.tools.workflow.task_submission import (
     PYROMIND_WORKFLOW_AUTH_TOKEN_SECRET,
@@ -180,7 +182,7 @@ def _publication_failure(
     *,
     artifact_path: str | None = None,
     digest: str | None = None,
-    message: str = "Validation passed, but its graph could not be published; "
+    message: str = "Validation passed, but the receipt could not be published. "
     "SDK submission must stop.",
 ) -> dict[str, Any]:
     diagnostic: dict[str, str | int | None] = {
@@ -622,6 +624,34 @@ def _validate_persisted_execution(
         raise ValueError("Request credentials cannot be persisted")
 
 
+def _execution_metadata_arguments(
+    arguments: dict[str, Any], context: ToolExecutionContext
+) -> dict[str, Any]:
+    metadata = arguments.copy()
+    path = metadata.pop("validated_workflow_path", None)
+    if (
+        "workflow" in metadata
+        or not isinstance(path, str)
+        or not re.fullmatch(r"public_data/workflow-validation/[a-f0-9]{64}\.json", path)
+    ):
+        raise ValueError("Invalid validated_workflow_path")
+    try:
+        text = read_workspace_text(
+            context.workspace or LocalWorkspace(working_dir=context.workspace_root),
+            path,
+            max_bytes=4 * 1024 * 1024,
+            reject_symlinks=True,
+        )
+        workflow = parse_validation_receipt(Path(path), text.encode())
+        _validate_persisted_execution(workflow, context, metadata=metadata)
+    except (KeyError, OSError, TypeError, ValueError):
+        raise ValueError(
+            "Execution metadata cannot contain credentials "
+            "or an invalid validated_workflow_path"
+        ) from None
+    return {**metadata, "workflow": workflow}
+
+
 ToolFactory = Callable[[ToolExecutionContext], ToolDefinition[Any, Any]]
 RuntimeResourceProposer = Callable[
     [str, JsonObject, RequestContext], Awaitable[JsonObject]
@@ -913,9 +943,9 @@ class PyromindBusinessToolHost:
                     "workflow DSL and validate it with validate_workflow_dsl. "
                     "Pass model_preparation.workflow_path as its returned "
                     "validated_workflow_path and output_model_path as the fresh "
-                    "complete-model directory produced by that graph. The proposal "
-                    "freezes the validated graph; the engine executes it after "
-                    "confirmation. Inspect failures, revise and validate the graph "
+                    "complete-model directory produced by this workflow. The proposal "
+                    "freezes the validated workflow for execution after "
+                    "confirmation. Inspect failures, revise and validate the DSL "
                     "before proposing again. "
                     "To attach an existing "
                     "Tracer, also provide its current Inference ID. "
@@ -1024,30 +1054,14 @@ class PyromindBusinessToolHost:
                 raise ValueError("version management is unavailable")
             try:
                 action = ProductVersionsAction.model_validate(arguments)
+                params = action.arguments
                 if action.action == "bind_execution_metadata":
-                    try:
-                        workflow = action.arguments.get("workflow")
-                        if not isinstance(workflow, dict):
-                            raise ValueError("Invalid execution workflow")
-                        _validate_persisted_execution(
-                            workflow,
-                            context,
-                            metadata={
-                                key: value
-                                for key, value in action.arguments.items()
-                                if key != "workflow"
-                            },
-                        )
-                    except (KeyError, TypeError, ValueError):
-                        raise ValueError(
-                            "Execution metadata cannot contain credentials "
-                            "or invalid workflow data"
-                        ) from None
+                    params = await asyncio.to_thread(
+                        _execution_metadata_arguments, params, context
+                    )
                 result = await self.version_call(
                     context.conversation_id,
-                    VersionToolRequest(
-                        action=action.action, arguments=action.arguments
-                    ),
+                    VersionToolRequest(action=action.action, arguments=params),
                     action.command_id,
                     context.request_context,
                 )
@@ -1433,7 +1447,7 @@ class PyromindBusinessToolHost:
         ):
             return _publication_failure(
                 ValueError(),
-                message="No validated graph is available; SDK submission must stop.",
+                message="Missing validation receipt. SDK submission must stop.",
             )
         try:
             if context.sdk_secrets and (
@@ -1456,7 +1470,7 @@ class PyromindBusinessToolHost:
             details.pop("raw_response", None)
             return _publication_failure(
                 error,
-                message="The graph cannot be safely persisted; "
+                message="The definition cannot be safely persisted. "
                 "SDK submission must stop.",
             )
         digest = hashlib.sha256(document.encode()).hexdigest()

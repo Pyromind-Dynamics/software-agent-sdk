@@ -1,15 +1,16 @@
 ---
 title: 安装
-description: 通过 PyPI 安装 pyromind-sdk，配置 API Key 与客户端参数。
+description: 通过 TestPyPI 安装 pyromind-sdk，配置 API Key 与客户端参数。
 ---
 
-## 通过 PyPI 安装
+## 通过 TestPyPI 安装
 
 ```bash
-pip install pyromind-sdk==0.1.17
+pip install --index-url https://test.pypi.org/simple/ \
+  --extra-index-url https://pypi.org/simple/ pyromind-sdk==0.1.23.dev0
 ```
 
-本工程锁定 `0.1.17`，该版本包元数据声明需要 Python >= 3.8。
+本工程锁定 `0.1.23.dev0`，该版本包元数据声明需要 Python >= 3.8。
 
 ## 初始化客户端
 

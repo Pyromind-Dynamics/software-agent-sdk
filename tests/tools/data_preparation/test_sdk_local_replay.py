@@ -16,12 +16,17 @@ import pytest
 import yaml
 from PIL import Image
 from pyromind_sdk.client.studio import StudioClient
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform import (
     preparation as platform_preparation,
     workflows as platform_workflows,
 )
-from pyromind_common.platform.llm_config import LLMConfigOptions, dataflow_llm_config
+from pyromind_common.platform.llm_config import (
+    LLMConfigOptions,
+    dataflow_command_node,
+    dataflow_llm_config,
+)
 from pyromind_common.platform.preparation import (
     LocalDatasetExecutionError,
     LocalFiles,
@@ -347,7 +352,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
 
             def full_graph(fields, *, mounted=True):
                 full_id = uuid4()
-                return prepare_pipeline(
+                staged = prepare_pipeline(
                     options.model_copy(update={"input_path": "/workspace/full.jsonl"}),
                     files=LocalFiles(root),
                     staging=StagingDirectory(
@@ -359,6 +364,8 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
                     train_uses_validation=uses_validation,
                     train_fields=fields,
                 )
+
+                return DslConverter().from_python(staged.dsl, name=staged.name)
 
             workflow = full_graph(train_fields)
             platform_workflows._check_dataset_sample(workflow, outcome["output_dir"])
@@ -372,7 +379,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
                 platform_workflows._check_dataset_sample(
                     detached, outcome["output_dir"]
                 )
-            command = workflow["nodes"][0]["data"]["config"]["command"]
+            command = dataflow_command_node(workflow)[1]["command"]
             receipt = read_prepared_dataset_recipe(command)
             assert receipt is not None
             assert '--prepared-manifest "$recipe_input"' in command
@@ -403,8 +410,13 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         persisted = marker.read_text()
     assert sdk_model_profiles["text"]["DF_API_KEY"] not in persisted
     result = json.loads(persisted)
-    config = result["workflow"]["nodes"][0]["data"]["config"]
-    builder = dataflow_llm_config(result["workflow"])
+    if original_task:
+        workflow = result["workflow"]
+    else:
+        assert result["workflow_path"] == str(staging.local / "workflow.py")
+        workflow = DslConverter().from_python(Path(result["workflow_path"]).read_text())
+    config = dataflow_command_node(workflow)[1]
+    builder = dataflow_llm_config(workflow)
     assert builder is not None
     if original_task:
         assert result["schema_version"] == 1
@@ -436,7 +448,7 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
     proof = json.loads((staging.local / "verification.json").read_text())
     assert proof["train_rows"] == 1 and proof["val_rows"] == sample_count - 1
     _verify_replay_command(
-        result["workflow"], DatasetRecipeReceipt.model_validate(result["recipe"])
+        workflow, DatasetRecipeReceipt.model_validate(result["recipe"])
     )
     with pytest.raises(FileExistsError):
         execute()

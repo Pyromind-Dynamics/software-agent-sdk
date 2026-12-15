@@ -128,7 +128,7 @@ SFT 的 `wandb_config` 必填，连接 `PyroMindWandbConfigBuilderNode.wandb_con
 `PyroMindWandbConfigBuilderNode.wandb_api_key` 默认显式填写 `"Auto-fill"`，
 平台在提交 Argo 前按执行用户填充其账号的 WORB Key，不要求用户提供 Key。
 用户明确指定实际 Key 时保留该选择；经项目 SDK 提交也可使用已授权的 `WANDB_API_KEY` 绑定，
-SDK 在发送 Studio 图前填入实际 Key。平台节点本身不解析环境变量名。
+SDK 在提交给 Studio 前填入实际 Key。平台节点本身不解析环境变量名。
 `wandb_project` 必填，`wandb_name` 可选。`accelerate_config` 同样按必填连接，缺省会被校验拦截。
 DSL 静态校验只证明结构与参数类型合法，不代表 W&B 已认证成功；`Auto-fill` 依赖平台账号已有 WORB Key。
 当前平台 SFT 节点会初始化 W&B，空 API Key 会导致训练启动失败。计划要求关闭 W&B 时，
@@ -198,7 +198,7 @@ Inference 与 VLLMInference 的 startup_probe_max_duration 默认 1200 秒，可
 - Merge LoRA 的 `model_path`、`gpu_count`、`gpu_product` 同为必填；gpu_count 仅允许 1。
 - 训练、合并、推理及 GPU 命令节点的 `gpu_product` 以当前集群查询结果及节点校验为准。
 - 训练和推理 `gpu_count` 为 1～8（推理节点端口标 `gpu_count`、`gpu_product` 均必填）。
-- WORB 默认使用 `Auto-fill`，固化图保留该标记，后续执行由平台按账号填充。用户另行授权的真实 Key 仅用于执行配置，回复、日志、报告和固化快照不回显；归档中的 `WANDB_API_KEY` 绑定由 SDK 在提交时恢复。
+- WORB 默认使用 `Auto-fill`，固化工作流保留该标记，后续执行由平台按账号填充。用户另行授权的真实 Key 仅用于执行配置，回复、日志、报告和固化快照不回显；归档中的 `WANDB_API_KEY` 绑定由 SDK 在提交时恢复。
 - DatasetValidator、DatasetToJsonl、DataPreprocess 不是训练生成默认阶段；格式不合规时停止，
   不自动插入清洗节点。
 - GPU 枚举随平台迭代漂移；生成后按 `validate_workflow_dsl` 的 `ENUM_VALUE_INVALID` 修正当前 DSL。

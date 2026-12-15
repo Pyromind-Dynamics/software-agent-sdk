@@ -38,7 +38,6 @@ from pyromind_runtime.domain.preparation import ProjectView, SetPreparationPlan
 from pyromind_runtime.domain.versions import VersionToolRequest
 
 from . import test_preparation
-from .fake_adapter import sdk_task_correlation
 from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
 from .test_version_integration import version_runtime as version_runtime
 from .test_workflow_execution import _runtime
@@ -381,7 +380,9 @@ async def test_sdk_frozen_inference_is_accepted_without_a_legacy_pipeline(
     scope = project.conversation_id
     environment = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = sdk_task_correlation(runtime, entry["out_ids"]["evaluation"])
+    address = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["evaluation"]
+    )
     await runtime.deliver_external_task_status(
         scope,
         task_id="sdk-evaluation",
@@ -464,9 +465,8 @@ async def test_late_sdk_callback_keeps_the_signed_originating_chat_turn(tmp_path
                 )
             )
             environment = await runtime.platform_sdk_context(scope, context)
-            correlation = sdk_task_correlation(
-                runtime,
-                json.loads(environment["PYROMIND_TASK_CONTEXTS"])["workflow_run"],
+            correlation = runtime._store(scope).resolve_task_correlation(
+                json.loads(environment["PYROMIND_TASK_CONTEXTS"])["workflow_run"]
             )
             assert correlation.origin_run_id == run
             if run == "run-first":
@@ -529,7 +529,9 @@ async def test_sdk_evaluation_plan_capture_checks_frozen_paths(
     )
     environment = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = sdk_task_correlation(runtime, entry["out_ids"][receipt_kind])
+    address = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"][receipt_kind]
+    )
     await runtime.deliver_external_task_status(
         scope,
         task_id="sdk-evaluation",
@@ -604,7 +606,9 @@ async def test_sdk_second_shard_matches_its_registered_plan_attempt(
     scope = project.conversation_id
     environment = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = sdk_task_correlation(runtime, entry["out_ids"]["evaluation"])
+    address = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["evaluation"]
+    )
     for identity in ("shard-first", "shard-second"):
         await runtime.deliver_external_task_status(
             scope,
@@ -657,7 +661,9 @@ async def test_selected_eval_submission_requires_its_own_inference_receipt(
     scope = project.conversation_id
     environment = await runtime.platform_sdk_context(scope, context)
     (entry,) = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
-    address = sdk_task_correlation(runtime, entry["out_ids"]["workflow_run"])
+    address = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["workflow_run"]
+    )
     task = project.plan.tasks[0]
     store = runtime._store(scope)
     active = runtime._active[scope]
@@ -765,7 +771,9 @@ async def test_explicit_replay_eval_preserves_project_input_validation(
             "PYROMIND_PROJECT_EXECUTIONS"
         ]
     )
-    address = sdk_task_correlation(runtime, entry["out_ids"]["workflow_run"])
+    address = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["workflow_run"]
+    )
     await runtime.deliver_external_task_status(
         scope,
         task_id="explicit-eval",
@@ -844,8 +852,12 @@ async def test_blocked_model_eval_projects_a_new_signed_retry(
             "PYROMIND_PROJECT_EXECUTIONS"
         ]
     )
-    evaluation = sdk_task_correlation(runtime, entry["out_ids"]["evaluation"])
-    preparation = sdk_task_correlation(runtime, entry["out_ids"]["data_preparation"])
+    evaluation = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["evaluation"]
+    )
+    preparation = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["data_preparation"]
+    )
     store = runtime._store(scope)
 
     async def current_run():

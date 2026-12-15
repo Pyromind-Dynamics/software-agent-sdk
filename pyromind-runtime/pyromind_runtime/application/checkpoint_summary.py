@@ -75,6 +75,14 @@ def comparison_evidence(
                 "report_path": receipt.get("report_path"),
                 "platform_url": receipt.get("platform_url"),
                 "script_sha256": receipt.get("script_sha256"),
+                **(
+                    {
+                        "reward_manifest_sha256": receipt.get("reward_manifest_sha256"),
+                        "dataset_sha256": receipt.get("dataset_sha256"),
+                    }
+                    if watch["config"].get("frozen_reward")
+                    else {}
+                ),
                 "verified_execution": identity,
                 "verified_sample_ids_sha256": receipt.get("verified_sample_ids_sha256"),
                 "predictions_path": receipt.get("predictions_path"),
@@ -120,6 +128,19 @@ def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
     if failed:
         return f"平台 Eval 未成功，请重试步骤 {', '.join(failed)} 后再选模。"
     config = watch["config"]
+    if reward := config.get("frozen_reward"):
+        if any(
+            row.get("reward_manifest_sha256") != reward["manifest_sha256"]
+            or not row.get("dataset_sha256")
+            or not row.get("verified_sample_ids_sha256")
+            or not row.get("script_sha256")
+            for row in reports
+        ):
+            return "缺少一致的冻结 Reward、验证集或评分脚本回执。"
+        if len({row["dataset_sha256"] for row in reports}) != 1:
+            return "各 checkpoint 的固定验证集内容不一致。"
+        if rank_checkpoint_reports(reports) is None:
+            return "缺少可比较的冻结 Reward 选模指标。"
     if config.get("managed"):
         runs = set()
         nodes = {config["node_id"], *config.get("node_aliases", [])}
@@ -162,6 +183,8 @@ def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
     nodes = {config["node_id"], *config.get("node_aliases", [])}
     if row["node"] not in nodes:
         return False
+    if row["config"].get("frozen_reward") != config.get("frozen_reward"):
+        return False
     return all(
         row["config"].get(key) == config.get(key)
         for key in ("sample_data", "recipe", "rubric", "layout")
@@ -184,10 +207,54 @@ def load_checkpoint_baseline(
         data = json.loads(storage.read(reference["metrics_path"]))
     except (EvaluationStorageMissingError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("total") != reference["num_samples"]:
+    if not isinstance(data, dict):
+        return None
+    if reward := reference.get("reward_manifest_sha256"):
+        steps = data.get("steps")
+        if (
+            data.get("run_id") != reference["scoring_run_id"]
+            or data.get("reward_manifest_sha256") != reward
+            or not isinstance(steps, list)
+            or len(steps) != 1
+            or not isinstance(steps[0], dict)
+            or steps[0].get("role") != "baseline"
+            or any(
+                row.get("dataset_sha256") != reference["dataset_sha256"]
+                or row.get("reward_manifest_sha256") != reward
+                for row in completed
+            )
+        ):
+            return None
+        data = steps[0].get("metrics")
+        if (
+            not isinstance(data, dict)
+            or data.get("request_count") != 0
+            or data.get("source_sha256") != reference["predictions_sha256"]
+            or data.get("mean_overall_score") is None
+            or data.get("pass_rate") is None
+        ):
+            return None
+    if data.get("total") != reference["num_samples"]:
         return None
     metrics = baseline_evaluation_metrics(data)
-    return {**reference, "metrics": [item.model_dump(mode="json") for item in metrics]}
+    values = [item.model_dump(mode="json") for item in metrics]
+    if reward:
+        values.append(
+            {"label": "pass_rate", "value": data["pass_rate"], "unit": "ratio"}
+        )
+    return {**reference, "metrics": values}
+
+
+def checkpoint_selection_ranking(
+    watch: dict, reports: list[dict], *, approved_order: list[str] | None = None
+) -> dict | None:
+    if not watch["config"].get("frozen_reward"):
+        return rank_checkpoint_reports(reports, approved_order=approved_order)
+    ranking = rank_checkpoint_reports(reports)
+    if not ranking or (approved_order and approved_order != ranking["order"]):
+        return None
+    # Keep identical scores deterministic when replaying the same comparison.
+    return {**ranking, "eligible_steps": ranking["eligible_steps"][:1]}
 
 
 def deliver_checkpoint_comparison(
@@ -214,7 +281,9 @@ def deliver_checkpoint_comparison(
     )
     if type(selected_step) is not int or selected is None:
         raise ValueError("Eval summary must select a completed checkpoint")
-    ranking = rank_checkpoint_reports(reports, approved_order=approved_order)
+    ranking = checkpoint_selection_ranking(
+        watch, reports, approved_order=approved_order
+    )
     if approved_order is not None and ranking is None:
         raise ValueError("Approved ranking requires a numeric value for each metric")
     if ranking is not None and selected_step not in ranking["eligible_steps"]:

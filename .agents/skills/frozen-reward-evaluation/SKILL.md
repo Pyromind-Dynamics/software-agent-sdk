@@ -1,10 +1,27 @@
 ---
 name: frozen-reward-evaluation
-description: 已激活的 rubric-RL Project 使用冻结 Reward 执行 Init 基线、逐 checkpoint Studio 推理评测与独立测试。
+description: 已激活的 rubric-RL Project 使用冻结 Reward 对比基模与逐 checkpoint 平台 Eval 结果，保留已批准的历史 Studio 计划。
 ---
 
-通过 `get_project_reward` 核对冻结版本；Studio 评分使用该版本的唯一 Reward 条目，权重为 1。按 [inference-evaluation](../inference-evaluation/SKILL.md)
-保留预测、评分、报告与冻结版本的准备契约。
+## 托管选模
+
+新计划和新一轮训练按 [EchoMind 平台评测](../inference-evaluation/SKILL.md#echomind-平台评测) 执行。
+通过 `get_project_reward` 核对批准版本。Prepare 已完成基线重评时，读取 `baseline.scoring.output_dir` 下的
+`batch_result.json` 和 `steps/0/predictions.jsonl`，核对样本 ID、预测摘要、`reward_manifest_sha256` 与原始基模预测，直接复用已验证的分数。
+
+1. 每次提交 Train 前调用 `run_checkpoint_eval(operation="watch")`，确认 `managed=true`。
+   选模任务为带 `checkpoint_source` 的 `analysis`，`sample_data` 绑定基模 Init 与 Train 的 `training_validation` 共用的固定数据集。
+   Watch 自动绑定批准的 Reward 目录与清单摘要。保留固定的 recipe 和 rubric，不手工传入评分脚本或 `frozen_reward`。
+2. Runtime 为每个保存的 checkpoint 独立发起平台推理与评分，所有结果归入同一个选模任务。
+   训练成功后按 [training-analysis](../training-analysis/SKILL.md) 核对全部 step、样本和 Reward 版本，收齐有效结果后使用平台选出的模型及报告。
+   Watch 拒绝、缺评或失败时修正原绑定或对应 step，禁止改走 SDK 手动提交候选、使用训练预测、CPU 评分或终端选模。
+3. 默认到验证集选模与基模对比为止。仅已批准计划明确要求独立测试时，用 `selected_model` 与单独测试集调用
+   `run_checkpoint_eval(operation="submit", kind="test")`，测试分数不参与选模。
+
+## 历史 Studio 计划
+
+以下步骤只用于已批准、以 `model_eval` 或 `checkpoint_eval` 直接消费 Train 模型与验证集的历史 Frozen Reward 计划。
+保留原任务、尝试和已有 Studio 回执。Studio 评分使用已批准版本的唯一 Reward 条目，权重为 1。
 已授权执行时，`options` 使用本次已校验的 `EvaluationOptions`。
 `reward_lookup` 是 `get_project_reward` 返回内容解析后的 JSON，可直接传入 `frozen_reward`，
 也可传其中的 `reward_bundle`。SDK 统一转换冻结目录和 manifest 摘要；Agent 不需要手工拼接
@@ -27,33 +44,32 @@ print(staged.replay_declaration_path)
 ```
 
 将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。
-出现 `artifact_unavailable` 时核对冻结资产与实际图，修复并重新校验；仍不可用时说明具体缺口。
-使用校验返回的 `validated_workflow_path`，`workflow_name` 取 `staged.name`。
+出现 `artifact_unavailable` 时核对冻结资产与 DSL，修复并重新校验；仍不可用时说明具体缺口。
+使用校验返回的 `validated_workflow_path`。
 从 `PYROMIND_PROJECT_EXECUTIONS` 选择当前任务和尝试提供的 `out_ids["evaluation"]` 作为 `out_id`。
 记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
-先为实际校验图附加绑定再提交，不重新 staging。
+交给提交函数自动绑定，无需重新 staging。
 
 ```python
-import json
-from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.evaluation import bind_evaluation_replay
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
-workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id,
+        replay_declaration_path=replay_declaration_path,
+    )
 print(task.task_id, task.status)
 ```
 
 worker 校验包摘要后调用 `reward.py`。
 
-- Project 绑定了 Prepare 基线且已完成冻结重评时，直接读取 baseline.scoring.output_dir 下的 batch_result.json 和 steps/0/predictions.jsonl。核对逐条样本 ID、预测文件摘要、reward_manifest_sha256 和零新增生成请求，再执行计划中的入口任务。旧 Project 计划内的 Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。
-- 绑定 Frozen Reward 的项目不使用原生 `run_checkpoint_eval` Watch。按计划保留所有 checkpoint，用 [training-analysis](../training-analysis/SKILL.md) 核验本轮保存的 step 和产物。
+- 已完成冻结重评的 Prepare 基线按上文复用。旧 Project 计划内未完成的 Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。
+- 按计划保留所有 checkpoint，用 [training-analysis](../training-analysis/SKILL.md) 核验本轮保存的 step 和产物。
 - 每个 checkpoint 单独提交一次 Studio `operation="inference"`，即使只保存了一个也要执行。每次用独立的 `run_id` 和 staging，`model_path` 指向该 step，`model_source.type="checkpoint"`，`kind` 取 `full` 或 `lora`。LoRA 同时指定本轮 `base_model`。所有候选使用同一验证集、生成配置和冻结 Reward。
 - Train 成功后按 step 核对 Studio 回执、验证集样本和 Reward 摘要，结果收齐后才按验证集指标选模。缺少绑定或结果时修正对应任务，禁止用训练预测、`operation="score"` 或终端算分代替候选评测。已有预测重评分仅用于基线或独立校准。
-- 独立测试用 `operation="inference"`，传 `selection_run_id`。从已授权 Project 的版本、
+- 将所有候选的评测绑定到同一选模任务、同一 attempt。收齐结果后更新 `public_data/workflowPLAN.json`，用 `platform_task_id` 指向胜出模型的评测任务，在 `verified_outputs` 里按计划的模型输出名（如 `selected_model`）填写该 checkpoint 路径，`evidence_paths` 列出各候选的指标、预测和选模依据，最后将 `business_status` 设为 `completed`。阶段报告 Agent 负责生成和登记选模报告。Main Agent 不填写报告输出或调用 `product_versions` 登记报告。等待选模报告就绪后再做独立测试。
+- 历史计划中已批准的独立测试用 `operation="inference"`，传 `selection_run_id`。从已授权 Project 的版本、
   训练产物和选模报告取得证据，构造 `evaluation_core.ValidationSelection` 作为准备函数的
   `selection`；其 train/validation/test 为 `FrozenDataset(path=..., sha256=...)`，
   model 取选模记录中的实际产物路径，使用 `ValidationCheckpoint(path=..., kind=..., base_model=...)`，

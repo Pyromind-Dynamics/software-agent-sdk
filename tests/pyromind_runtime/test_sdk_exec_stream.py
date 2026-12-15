@@ -18,7 +18,7 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
 ):
     requests = []
     key = "native-sdk-websocket-key"
-    sandbox_id = "sb-000000000001"
+    sandbox_id = "sb-123456789abc"
     output = b"binary-stdout\xff\n" + b"x" * (256 * 1024)
 
     async def execute(request: web.Request) -> web.WebSocketResponse:

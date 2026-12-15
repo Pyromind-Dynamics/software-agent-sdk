@@ -29,8 +29,7 @@ from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.task_correlation import (
-    STUDIO_OUT_ID_MAX_LENGTH,
-    TASK_CORRELATION_REFERENCE_PREFIX,
+    SignedTaskReference,
     TaskCorrelation,
     parse_task_correlation,
     task_correlation_reference_signature,
@@ -308,7 +307,80 @@ class FileProductStore:
             if not key_path.exists():
                 self._atomic_write(key_path, os.urandom(32).hex())
             signature = self._task_signature(correlation, key_path.read_text())
+            # Task kinds share one context. Publish it before an early SDK callback.
+            path = self.directory / "task-correlations" / correlation.context_id()
+            if not path.exists():
+                path.parent.mkdir(mode=_DIR_MODE, exist_ok=True)
+                self._atomic_write(path, correlation.context_json())
         return correlation.model_copy(update={"signature": signature})
+
+    def issue_task_out_id(self, correlation: TaskCorrelation) -> str:
+        return self.issue_task_correlation(correlation).to_out_id()
+
+    @staticmethod
+    def _read_task_address(
+        conversation_root: Path, out_id: object
+    ) -> SignedTaskReference | TaskCorrelation | None:
+        signature = task_correlation_reference_signature(out_id)
+        if signature is None:
+            return parse_task_correlation(out_id)
+        path = conversation_root / _TASK_CORRELATION_REFERENCE_DIR / signature
+        try:
+            address = parse_task_correlation(path.read_text())
+        except (FileNotFoundError, UnicodeError):
+            return None
+        if isinstance(address, TaskCorrelation) and address.signature == signature:
+            return address
+        return None
+
+    @classmethod
+    def resolve_task_out_id(
+        cls, conversation_root: Path, out_id: object
+    ) -> TaskCorrelation | None:
+        address = cls._read_task_address(conversation_root, out_id)
+        if address is None or address.signature is None:
+            return address
+        store = cls(conversation_root / address.conversation_id)
+        if not store.metadata_path.is_file():
+            return None
+        try:
+            return store.resolve_task_correlation(address)
+        except ValueError:
+            return None
+
+    def resolve_task_correlation(self, out_id: object) -> TaskCorrelation:
+        reference = (
+            out_id
+            if isinstance(out_id, SignedTaskReference | TaskCorrelation)
+            else self._read_task_address(self.conversation_dir.parent, out_id)
+        )
+        if isinstance(reference, TaskCorrelation):
+            if self.verify_task_correlation(reference):
+                return reference
+            raise ValueError("Invalid Studio task signature")
+        if reference is None:
+            raise ValueError("Expected a signed Studio task reference")
+        path = self.directory / "task-correlations" / reference.ref
+        try:
+            context = json.loads(path.read_bytes())
+        except FileNotFoundError:
+            raise ValueError("Unknown Studio task reference") from None
+        if not isinstance(context, dict):
+            raise ValueError("Invalid Studio task context")
+        correlation = TaskCorrelation.model_validate(
+            {
+                **context,
+                "task_kind": reference.task_kind,
+                "signature": reference.signature,
+            }
+        )
+        if (
+            correlation.conversation_id != reference.conversation_id
+            or correlation.context_id() != reference.ref
+            or not self.verify_task_correlation(correlation)
+        ):
+            raise ValueError("Invalid Studio task reference")
+        return correlation
 
     def verify_task_correlation(self, correlation: TaskCorrelation) -> bool:
         if correlation.signature is None:
@@ -318,45 +390,6 @@ class FileProductStore:
             return False
         expected = self._task_signature(correlation, key_path.read_text())
         return hmac.compare_digest(correlation.signature, expected)
-
-    def issue_task_out_id(self, correlation: TaskCorrelation) -> str:
-        signed = self.issue_task_correlation(correlation)
-        serialized = signed.to_out_id()
-        if len(serialized) <= STUDIO_OUT_ID_MAX_LENGTH:
-            return serialized
-        signature = signed.signature
-        assert signature is not None
-        directory = self.conversation_dir.parent / _TASK_CORRELATION_REFERENCE_DIR
-        path = directory / signature
-        with self._lock():
-            directory.mkdir(mode=_DIR_MODE, exist_ok=True)
-            if not path.is_file():
-                self._atomic_write(path, serialized)
-        return TASK_CORRELATION_REFERENCE_PREFIX + signature
-
-    @classmethod
-    def resolve_task_out_id(
-        cls, conversation_root: Path, out_id: object
-    ) -> TaskCorrelation | None:
-        signature = task_correlation_reference_signature(out_id)
-        if signature is None:
-            return parse_task_correlation(out_id)
-        path = conversation_root / _TASK_CORRELATION_REFERENCE_DIR / signature
-        try:
-            correlation = parse_task_correlation(path.read_text())
-            if correlation is None or correlation.signature != signature:
-                return None
-            scope = correlation.conversation_id
-            if scope in {".", ".."} or any(char in scope for char in "/\\\0"):
-                return None
-            store = cls(conversation_root / scope)
-            if store.metadata_path.is_file() and store.verify_task_correlation(
-                correlation
-            ):
-                return correlation
-        except (FileNotFoundError, UnicodeError):
-            return None
-        return None
 
     def _task_correlation_key_path(self) -> Path:
         identity = hashlib.sha256(

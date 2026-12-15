@@ -261,7 +261,8 @@ def test_submit_workflow_task_applies_shanghai_pip_index(
         assert source_code == "source workflow"
         client.studio.create.assert_not_called()
     else:
-        submitted = client.studio.create.call_args.args[0].workflow
+        submitted = client.studio.create.call_args.args[0].workflow.copy()
+        submitted.pop("execution_argos")
 
     mirror = "http://mirrors.cloud.aliyuncs.com/pypi/simple/"
     trusted_host = "mirrors.cloud.aliyuncs.com"
@@ -347,7 +348,7 @@ async def test_concurrent_submission_scopes_keep_the_origin_and_task_kind():
             )
 
     first, second = await asyncio.gather(submit("worker-1"), submit("worker-2"))
-    assert first is not None and second is not None
+    assert isinstance(first, TaskCorrelation) and isinstance(second, TaskCorrelation)
     assert first.subagent_id == "worker-1" and second.subagent_id == "worker-2"
     assert first.task_kind == second.task_kind == "data_preparation"
     assert sorted(admitted) == [("worker-1", "worker-1"), ("worker-2", "worker-2")]
@@ -356,10 +357,11 @@ async def test_concurrent_submission_scopes_keep_the_origin_and_task_kind():
     main = parse_task_correlation(
         requests["main"].workflow["execution_argos"][0]["out_id"]
     )
-    assert main is not None and main.type == "main" and main.subagent_id is None
+    assert isinstance(main, TaskCorrelation)
+    assert main.type == "main" and main.subagent_id is None
 
 
-def test_studio_receives_the_full_runtime_return_address():
+def test_studio_receives_the_signed_runtime_reference():
     client = MagicMock()
     client.studio.create.return_value = SimpleNamespace(task_id="receipt")
     correlation = TaskCorrelation(
@@ -380,7 +382,6 @@ def test_studio_receives_the_full_runtime_return_address():
         submit(conversation_id="other")
     client.studio.create.assert_not_called()
     submit(conversation_id="c")
-    assert (
-        client.studio.create.call_args.args[0].workflow["execution_argos"][0]["out_id"]
-        == correlation.to_out_id()
-    )
+    assert client.studio.create.call_args.args[0].workflow["execution_argos"] == [
+        {"out_id": correlation.to_out_id()}
+    ]

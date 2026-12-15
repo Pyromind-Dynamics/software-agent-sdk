@@ -66,6 +66,10 @@ from pyromind_runtime.domain.preparation import (
     ProjectView,
 )
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.domain.workflow_execution import (
     DatasetRecipeReceipt,
     WorkflowExecutionRequest,
@@ -222,6 +226,57 @@ def test_eval_accepts_approved_dataset_input(
     evaluation.config["tasks"][0]["inputs"][0]["name"] = input_name
     assert consolidation_context(project, tmp_path).validation_dataset == (
         context.validation_dataset
+    )
+
+
+@pytest.mark.parametrize("chosen", ["holdout", "validation"])
+def test_selected_sdk_eval_uses_only_its_approved_dataset(
+    project,
+    context,
+    tmp_path,
+    dataset_receipts,
+    chosen,
+):
+    evaluation = next(node for node in project.graph.nodes if node.type == "evaluator")
+    evaluation.config["resources"].append(
+        {"id": "validation", "uri": "/workspace/data/validation.jsonl"}
+    )
+    evaluation.config["tasks"] = [
+        {"id": split, "inputs": [{"name": "eval_dataset", "resource_id": split}]}
+        for split in ("validation", "holdout")
+    ]
+    approved = ProjectView(
+        project_id=project.project.project_id,
+        conversation_id=project.project.conversation_id,
+        plan_sequence=1,
+        plan=ExperimentContext(),
+        creation_command_id="create",
+    )
+    dataset_receipts["sdk:1107"] = WorkflowExecutionRequest(
+        request_id="sdk:1107",
+        task_id="1107",
+        status="submitted",
+        conversation_id=approved.conversation_id,
+        workflow_path="public_data/eval.py",
+        fingerprint="eval",
+        workflow={},
+        summary={},
+        correlation=TaskCorrelation(
+            conversation_id=approved.conversation_id,
+            task_kind="evaluation",
+            execution=ProjectTaskReference(
+                project_id=approved.project_id,
+                plan_sequence=1,
+                task_id=chosen,
+                attempt=1,
+            ),
+        ),
+    )
+    bound = consolidation_context(project, tmp_path, approved_project=approved)
+    assert bound.validation_dataset == (
+        context.validation_dataset
+        if chosen == "holdout"
+        else "/workspace/data/validation.jsonl"
     )
 
 

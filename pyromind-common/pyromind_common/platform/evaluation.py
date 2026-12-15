@@ -8,7 +8,6 @@ import os
 import subprocess
 import sys
 import tempfile
-from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -45,9 +44,13 @@ from pyromind_common.platform.evaluation_core import (
     storage_path,
 )
 from pyromind_common.platform.paths import to_agent_storage_path
-from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
+from pyromind_common.platform.preparation import (
+    LocalFiles,
+    StagedWorkflow,
+    StagingDirectory,
+)
 from pyromind_common.platform.scene_core import validate_pipeline_topology
-from pyromind_common.platform.workflow_replay import attach_replay_declaration
+from pyromind_common.platform.workflow_replay import bind_node_replay
 from pyromind_common.platform.workflows import prepare_workflow
 
 
@@ -81,10 +84,7 @@ def _scoring_preflight(definition: dict[str, Any], runtime_dir: Path) -> None:
 
 
 @dataclass(frozen=True)
-class StagedEvaluation:
-    name: str
-    dsl: str
-    workflow_path: Path
+class StagedEvaluation(StagedWorkflow):
     frozen_files: tuple[Path, ...]
     requires_inference: bool
     replay_declaration: dict[str, Any] = field(default_factory=dict)
@@ -98,33 +98,9 @@ def bind_evaluation_replay(
     declaration = (
         json.loads(prepared.read_text(encoding="utf-8"))
         if isinstance(prepared, Path)
-        else deepcopy(prepared.replay_declaration)
+        else prepared.replay_declaration
     )
-    if not isinstance(declaration, dict):
-        raise ValueError("Evaluation replay declaration must be an object")
-    if not declaration:
-        return deepcopy(workflow)
-    positions = {}
-    for index, node in enumerate(workflow["nodes"]):
-        node_id = str(node["id"])
-        if node_id in positions:
-            raise ValueError("Evaluation workflow has duplicate node IDs")
-        positions[node_id] = index
-    for source, target in (
-        ("node_bindings", "workflow_bindings"),
-        ("node_templates", "workflow_templates"),
-    ):
-        fields = declaration.pop(source, {})
-        if fields.keys() - positions.keys():
-            raise ValueError(
-                "Evaluation replay node is missing from the validated graph"
-            )
-        declaration[target] = {
-            f"nodes[{positions[node_id]}].data.config.{parameter}": value
-            for node_id, parameters in fields.items()
-            for parameter, value in parameters.items()
-        }
-    return attach_replay_declaration(workflow, declaration)
+    return bind_node_replay(workflow, declaration)
 
 
 def _evaluation_replay_declaration(
@@ -423,20 +399,10 @@ def stage_evaluation(
             f"workflows/{hashlib.sha256(dsl.encode()).hexdigest()}.py", dsl.encode()
         )
     )
-    workflow_path = staging.local / "workflow.py"
-    with tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=staging.local, delete=False
-    ) as generated:
-        generated.write(dsl)
-        temporary = Path(generated.name)
-    try:
-        temporary.replace(workflow_path)
-    finally:
-        temporary.unlink(missing_ok=True)
     return StagedEvaluation(
         name=f"agent-evaluation-{str(run_id)[:8]}",
         dsl=dsl,
-        workflow_path=workflow_path,
+        workflow_path=staging.write_workflow(dsl),
         frozen_files=tuple(frozen_files),
         requires_inference=not (prediction or products),
         replay_declaration=replay_declaration,

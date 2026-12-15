@@ -2,9 +2,11 @@ import json
 import re
 import subprocess
 import sys
+from pathlib import Path
 from uuid import uuid4
 
 from PIL import Image
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform import preparation
 from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
@@ -133,5 +135,6 @@ def test_complete_conversion_with_wrapped_prompt_fixed_split_and_directory_sourc
         assert (receipt["train_rows"], receipt["val_rows"]) == (3, 2)
         recipe = DatasetRecipeReceipt.model_validate(result["recipe"])
         assert recipe.source_fields == source_fields
-        _verify_replay_command(result["workflow"], recipe)
+        dsl = Path(result["workflow_path"]).read_text()
+        _verify_replay_command(DslConverter().from_python(dsl), recipe)
     assert all(path.read_bytes() == content for path, content in original.items())

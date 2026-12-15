@@ -19,7 +19,7 @@ from pyromind_runtime.domain.preparation import SetIterationPlan
 from pyromind_runtime.domain.snapshot import TaskRunProgress, TimelineOperation
 from pyromind_runtime.ports.harness import SessionSpec
 
-from .fake_adapter import FakeAdapter, sdk_task_correlation
+from .fake_adapter import FakeAdapter
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -169,7 +169,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         (current,) = json.loads(sdk["PYROMIND_PROJECT_EXECUTIONS"])
         assert current["is_current_turn"] is True
         address = current["out_ids"]["data_preparation"]
-        assert sdk_task_correlation(runtime, address).execution == reference
+        assert product.resolve_task_correlation(address).execution == reference
 
         # A signed SDK receipt must recover even before the entry turn writes a ledger.
         task = project.plan.tasks[0].model_copy(

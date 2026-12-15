@@ -27,7 +27,7 @@ dependencies = [
     "func-timeout>=4.3.5",
     "openpyxl>=3.1",
     "py-landlock>=0.1.1; sys_platform == 'linux'",
-    "pyromind-sdk==0.1.22; python_full_version < '3.14'",
+    "pyromind-sdk==0.1.23.dev0; python_full_version < '3.14'",
     "python-socks>=1.0.0",
     "huggingface_hub>=0.25",
     "pyarrow>=17.0",

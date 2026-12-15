@@ -1,0 +1,305 @@
+"""Build a self-contained platform Eval worker from trusted inference sources."""
+
+from __future__ import annotations
+
+import ast
+import json
+import sys
+from pathlib import Path
+
+
+def frozen_checkpoint_script(binding: dict[str, str]) -> str:
+    root = vars(sys).get("_MEIPASS") or Path(__file__).resolve().parents[3]
+    scripts = Path(root) / ".agents/skills/inference-evaluation/scripts"
+    loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
+    inference = (scripts / "evaluate_inference.py").read_text(encoding="utf-8")
+    # Only include the same input adapter used for baseline inference. In
+    # particular, the platform worker has no generic or local rubric scorer.
+    helpers = {
+        "_required_field",
+        "_optional_field",
+        "_media_values",
+        "_input_media",
+        "_media_path",
+        "_media_url",
+        "_normalize_content",
+        "_generation_input",
+        "_default_request",
+    }
+    lines = inference.splitlines(keepends=True)
+    definitions = [
+        "".join(lines[node.lineno - 1 : node.end_lineno])
+        for node in ast.parse(inference).body
+        if isinstance(node, ast.FunctionDef) and node.name in helpers
+    ]
+    if len(definitions) != len(helpers):
+        raise ValueError("Missing frozen evaluation inference adapter")
+    return "\n\n".join(
+        [
+            loader,
+            _WORKER,
+            *definitions,
+            'if __name__ == "__main__":\n'
+            f"    main({json.dumps(binding, sort_keys=True)})\n",
+        ]
+    )
+
+
+_WORKER = r"""
+import argparse
+import base64
+import mimetypes
+import os
+import shutil
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
+
+
+def configure_judge(binding, mount):
+    directory = mount / binding["directory"].lstrip("/")
+    raw = (directory / "manifest.json").read_bytes()
+    if _digest(raw) != binding["manifest_sha256"]:
+        raise ValueError("frozen Reward manifest digest changed")
+    manifest = json.loads(raw)
+    if manifest["judge_kind"] == "code":
+        return
+    raw = (directory / "calibration.json").read_bytes()
+    if _digest(raw) != manifest["files"]["calibration.json"]:
+        raise ValueError("frozen Reward calibration digest changed")
+    calibration = json.loads(raw)
+    config = calibration[0] if calibration else {}
+    requested = config.get("judge_profile")
+    model = config.get("judge_model")
+    profiles = json.loads(os.environ.get("PYROMIND_DATAFLOW_PROFILES", "{}"))
+    names = (requested,) if requested else (("vision", "text") if model else ())
+    candidates = [profiles[name] for name in names if name in profiles]
+    if not requested or model or not profiles:
+        candidates.append(os.environ)
+    for values in candidates:
+        if "DF_API_KEY" in manifest.get("requirements", "") and not values.get(
+            "DF_API_KEY"
+        ):
+            continue
+        name = values.get("DF_MODEL_NAME")
+        if not name or not values.get("DF_API_URL"):
+            continue
+        if model and name.rsplit("/", 1)[-1] != model.rsplit("/", 1)[-1]:
+            continue
+        for field in ("DF_MODEL_NAME", "DF_API_URL", "DF_API_BASE_URL", "DF_API_KEY"):
+            os.environ[field] = values.get(field, "")
+        return
+    raise ValueError(
+        "Platform Eval worker has no matching frozen Judge profile "
+        "(DF_API_URL and DF_MODEL_NAME, plus DF_API_KEY when required)"
+    )
+
+
+def api(base, route, controls, payload=None):
+    headers = {"Content-Type": "application/json"}
+    if key := os.environ.get("EVAL_API_KEY"):
+        headers["Authorization"] = "Bearer " + key
+    request = urllib.request.Request(
+        base + route,
+        headers=headers,
+        data=json.dumps(payload).encode() if payload is not None else None,
+    )
+    retries = controls.get("max_retries", 3)
+    for attempt in range(retries + 1):
+        try:
+            with urllib.request.urlopen(
+                request, timeout=controls.get("timeout_seconds", 240)
+            ) as response:
+                return json.load(response)
+        except (OSError, urllib.error.URLError):
+            if attempt == retries:
+                raise RuntimeError("Platform checkpoint inference failed") from None
+            time.sleep(min(2**attempt, 10))
+
+
+def save(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+
+
+def trajectory(path, row, messages):
+    steps = []
+    extra = {"eval": {"overall_score": row["overall_score"], "passed": row["passed"]}}
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, list):
+            for index, part in enumerate(content):
+                if part.get("type") != "image_url":
+                    continue
+                header, encoded = part["image_url"]["url"].split(",", 1)
+                if not header.startswith("data:image/") or not header.endswith(
+                    ";base64"
+                ):
+                    raise ValueError("Frozen Eval expects images in mounted Storage")
+                ext = mimetypes.guess_extension(header[5:-7]) or ".png"
+                image = f"image-{len(steps)}-{index}{ext}"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                (path.parent / image).write_bytes(
+                    base64.b64decode(encoded, validate=True)
+                )
+                content[index] = {"type": "image", "path": image}
+                extra.setdefault("image", image)
+        steps.append({"index": len(steps), "role": "user", "content": content})
+    steps.append(
+        {"index": len(steps), "role": "assistant", "content": row["prediction"]}
+    )
+    save(
+        path,
+        {
+            "schema_version": "ATIF-v1.2",
+            "trajectory_id": row["id"],
+            "steps": steps,
+            "extra": extra,
+        },
+    )
+
+
+def run(config, binding, mount=Path("/workspace")):
+    configure_judge(binding, mount)
+    reward, spec, prompt = load_reward(binding, mount)
+    sample_data = config["sample_data"]
+    dataset = Path(evaluation_sample_source(sample_data))
+    if not dataset.is_relative_to(mount) or ".." in dataset.parts:
+        raise ValueError("Frozen Eval requires a dataset in mounted Storage")
+    raw = dataset.read_bytes()
+    samples = echomind_load_samples(raw.decode("utf-8-sig"))
+    if not samples:
+        raise ValueError("Frozen Eval dataset is empty")
+    mapping = sample_data.get("dataset_mapping", {})
+    if not mapping:
+        first = samples[0]
+        if "messages" in first:
+            mapping = {"messages_field": "messages"}
+        else:
+            field = next(
+                (
+                    f
+                    for f in ("user_prompt", "prompt", "question", "input")
+                    if f in first
+                ),
+                None,
+            )
+            mapping = {"user_prompt_field": field}
+        mapping["media_field"] = "images" if "images" in first else "image"
+    params, controls = echomind_split_generation(sample_data.get("generation", {}))
+    if controls.get("limit") or params.keys() - {"temperature", "max_tokens"}:
+        raise ValueError("Frozen Eval needs complete data and bound options")
+    base = echomind_openai_endpoint(config)
+    model = api(base, "/models", controls)["data"][0]["id"]
+    if not isinstance(model, str) or not model:
+        raise ValueError("Platform inference advertised no model")
+    out = Path(config["output_path"])
+    out.mkdir(parents=True, exist_ok=True)
+
+    def infer(index):
+        sample = samples[index]
+        inputs = _generation_input(sample, mapping)
+        for media in _input_media(inputs, mapping):
+            if media.startswith("data:image/"):
+                continue
+            path = _media_path(media, dataset, mapping)
+            if "://" in media or not path.resolve().is_relative_to(mount.resolve()):
+                raise ValueError("Frozen Eval expects media in mounted Storage")
+        request = _default_request(inputs, dataset, model, mapping)
+        user = [
+            {"role": "user", "content": m["content"]}
+            for m in request["messages"]
+            if m["role"] == "user"
+        ]
+        if not user:
+            raise ValueError("Frozen evaluation needs user input")
+        if mapping.get("messages_field") and _media_values(inputs, mapping):
+            if not any(
+                part.get("type") == "image_url"
+                for message in user if isinstance(message["content"], list)
+                for part in message["content"]
+            ):
+                raise ValueError("Visual messages need inline media references")
+        request["messages"] = [{"role": "system", "content": prompt}, *user]
+        request.update({"temperature": 0, "max_tokens": 1024, **params})
+        response = api(base, "/chat/completions", controls, request)
+        prediction = response["choices"][0]["message"]["content"]
+        if not isinstance(prediction, str):
+            raise ValueError("Platform inference produced no text")
+        try:
+            case = reward.parse_record(sample, {})
+            case["prediction"] = prediction
+            score = reward.score_case(case, spec)
+        except Exception:
+            raise RuntimeError(f"Frozen Reward failed on sample {index}") from None
+        if not isinstance(score["passed"], bool):
+            raise ValueError("Frozen Reward passed must be boolean")
+        row = {
+            "id": sample.get("id", sample.get("sample_id")),
+            "prediction": prediction,
+            "overall_score": score["overall_score"],
+            "passed": score["passed"],
+        }
+        path = out / f"atif/sample-{index:06d}/atif.json"
+        trajectory(path, row, user)
+        return row, path
+
+    with ThreadPoolExecutor(max_workers=controls.get("workers", 4)) as executor:
+        rows, paths = zip(*executor.map(infer, range(len(samples))))
+    count = len(rows)
+    with (out / "predictions.jsonl").open("w", encoding="utf-8") as file:
+        for row in rows:
+            file.write(json.dumps(row, ensure_ascii=False) + "\n")
+    save(
+        out / "metrics.json",
+        {
+            "num_samples": count,
+            "ranking_order": ["mean_overall_score", "pass_rate"],
+            "mean_overall_score": sum(r["overall_score"] for r in rows) / count,
+            "pass_rate": sum(r["passed"] for r in rows) / count,
+            "reward_manifest_sha256": binding["manifest_sha256"],
+            "dataset_sha256": _digest(raw),
+            "prediction_source": "inference",
+            "model_id": model,
+            "model_path": config.get("model_path"),
+            "checkpoint_path": config.get("checkpoint_path"),
+        },
+    )
+    selected = []
+    remaining = 50_000_000
+    for i in range(min(50, count)):
+        path = paths[round(i * (count - 1) / max(1, min(50, count) - 1))]
+        size = path.stat().st_size
+        if size <= min(20_000_000, remaining):
+            selected.append(path)
+            remaining -= size
+    if not selected:
+        raise ValueError("ATIF files exceed platform limits")
+    atif = Path(config["atif_output_path"])
+    if len(selected) == 1:
+        atif.parent.mkdir(parents=True, exist_ok=True)
+        for image in selected[0].parent.glob("image-*"):
+            shutil.copyfile(image, atif.parent / image.name)
+        save(atif, json.loads(selected[0].read_bytes()))
+    else:
+        save(atif, {"atif_files": [str(path) for path in selected]})
+    save(
+        Path(config["runner_result_path"]),
+        {
+            "num_samples": count,
+            "result_display_type": "custom_html",
+            "result_atif_paths": [str(path.relative_to(out)) for path in selected],
+            "predictions_path": "predictions.jsonl",
+            "metrics_path": "metrics.json",
+        },
+    )
+
+
+def main(binding):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", required=True)
+    args = parser.parse_args()
+    run(echomind_read_runner_config(args.config), binding)
+"""

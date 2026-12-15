@@ -54,4 +54,4 @@ def test_test_mode_validation_rejects_missing_actual_graph(monkeypatch):
     )
     assert result.is_error
     assert result.valid is False
-    assert "no graph" in result.text
+    assert "no definition" in result.text

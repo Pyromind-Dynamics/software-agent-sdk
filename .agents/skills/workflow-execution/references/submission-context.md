@@ -19,12 +19,17 @@ out_id = project_task_out_id(
 
 训练使用 `workflow_run`，Studio 评测使用 `evaluation`；独立任务从 `PYROMIND_TASK_CONTEXTS`
 选对应关联值。保留返回的字符串，确保平台任务和回调记录归属正确，不拼造关联值。
-EchoMind 每次提交 Train 前先按[平台评测流程](../../inference-evaluation/SKILL.md#echomind-平台评测)登记托管 Watch。调度状态不影响此要求，逐 checkpoint 评测和独立测试走 `run_checkpoint_eval`。绑定 Frozen Reward 的项目按专用 Studio 协议执行。
+EchoMind 每次提交 Train 前先按[平台评测流程](../../inference-evaluation/SKILL.md#echomind-平台评测)登记托管 Watch，确认 `managed=true`。调度状态不影响此要求。
+Frozen Reward 同样由 Watch 自动绑定。所有 checkpoint 在同一 Eval 选模任务中使用基模 Init 的固定验证集，禁止重复提交 SDK 推理。
+仅当计划明确包含独立测试时，选模完成后再用 `run_checkpoint_eval` 评测选中模型。
+仅已批准的历史 Frozen Reward 计划可沿用原有的 [Studio 选模任务](../../frozen-reward-evaluation/SKILL.md)。
 工作流准备好且属于用户已授权的任务范围时，校验后直接提交；无需等待 Runtime 将任务标为就绪。
 已启动的 Project 任务修复后将新 attempt 写入账本，在同一轮继续提交。下一次终端调用会同步最新账本；
 不要编写“未调度到当前轮”或“新 attempt 上下文尚未就绪就退出”的判断。
 
 提交前保存脚本、配置和已知产物目录。返回真实 task_id 后保存回执并简报进度，
 终态回调后核验结果并继续原目标。Prepare Init 只核验 `prepare-init.json` 和对应产物，只有已启动的 Project 任务更新执行账本。
-创建结果不确定时先用 `client.studio.list()` 核对已有任务，找到就复用；确认未创建后修复重试。
+遇到 `WorkflowSubmissionUncertain` 时，用 `client.studio.list_tasks_by_out_id(out_id)`
+分页核对当前关联下的任务和回调。多个分片或尝试可能共用同一关联值，需核对本次任务与已知 ID。
+查到多条或暂未查到时不要选首条或自动重投。确认未创建后再修复重试。
 正常等待依赖回调，避免轮询或读取未完成产物。

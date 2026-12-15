@@ -9,8 +9,8 @@
 
 用以下参数构造 `pyromind_common.platform.evaluation_core.EvaluationOptions`，
 由 `pyromind_common.platform.evaluation.stage_evaluation` 冻结输入、脚本和运行时。
-调用 `validate_workflow_dsl` 校验返回的工作流，从 `validated_workflow_path` 读取实际图，
-再由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+调用 `validate_workflow_dsl` 校验返回的工作流，将回执 `validated_workflow_path`
+和本次声明路径 `replay_declaration_path` 交给 `pyromind_common.platform.workflows.submit_validated_workflow`。
 
 ```json
 {

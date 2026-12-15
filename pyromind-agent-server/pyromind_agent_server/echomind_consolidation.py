@@ -25,6 +25,7 @@ from pyromind_agent_server.echomind_graph_runs import GraphRunStore
 from pyromind_agent_server.echomind_native_evaluation import (
     native_consolidation_evaluations,
     native_evaluation_runtime,
+    native_validation_dataset,
 )
 from pyromind_agent_server.echomind_projects import (
     ProjectGraph,
@@ -349,8 +350,17 @@ def consolidation_context(
             conversations_root, approved_project
         ),
     )
-    dataset_receipt = store.load_workflow_execution_requests().get(
-        "sdk:" + evidence.dataset.task_id
+    receipts = store.load_workflow_execution_requests()
+    dataset_receipt = receipts.get("sdk:" + evidence.dataset.task_id)
+    native = evidence.eval.native_evaluation
+    eval_receipt = receipts.get("sdk:" + evidence.eval.task_id)
+    eval_reference = (
+        eval_receipt.correlation.execution
+        if approved_project
+        and evidence.eval.source == "workflow_execution_request"
+        and eval_receipt
+        and eval_receipt.correlation
+        else None
     )
     if dataset_receipt and dataset_receipt.dataset_recipe:
         dataset_source = normalize_workspace_path(
@@ -368,15 +378,16 @@ def consolidation_context(
         "source_graph_sha256": _source_graph_digest(project.graph),
         "source_batch": _approved_path(by_type["dataset"], source_path=dataset_source),
         "base_model": _approved_path(by_type["train"], names={"base_model"}),
-        "validation_dataset": _approved_path(
+        "validation_dataset": native_validation_dataset(native)
+        if native is not None and native.config.frozen_reward is not None
+        else _approved_path(
             by_type["evaluator"],
             names=MODEL_EVALUATION_DATA_INPUTS,
             evaluation_role="dataset",
+            plan_task_id=eval_reference.task_id if eval_reference else None,
         ),
     }
-    train_receipt = store.load_workflow_execution_requests().get(
-        "sdk:" + evidence.train.task_id
-    )
+    train_receipt = receipts.get("sdk:" + evidence.train.task_id)
     reader = sft_reader(train_receipt.workflow) if train_receipt else None
     validation_path = reader.paths.get("val_data_path") if reader else None
     declaration = train_receipt.replay_binding if train_receipt else None
@@ -461,6 +472,7 @@ def _approved_path(
     names: set[str] | None = None,
     optional: bool = False,
     evaluation_role: str | None = None,
+    plan_task_id: str | None = None,
     source_path: str | None = None,
 ) -> str | None:
     resources = {
@@ -469,9 +481,16 @@ def _approved_path(
         if isinstance(resource, dict) and isinstance(resource.get("id"), str)
     }
     source_resources = {key for key, value in resources.items() if value == source_path}
+    tasks = node.config.get("tasks") or ()
+    if plan_task_id and len(tasks) > 1:
+        tasks = [
+            task
+            for task in tasks
+            if isinstance(task, dict) and task.get("id") == plan_task_id
+        ]
     inputs = [
         item
-        for task in (node.config.get("tasks") or ())
+        for task in tasks
         if isinstance(task, dict)
         for item in (task.get("inputs") or ())
         if isinstance(item, dict)

@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from rich.text import Text
 
-from pyromind_common.platform.scene_core import prepare_debug_workflow, workflow_to_dsl
+from pyromind_common.platform.scene_core import prepare_debug_workflow
 from pyromind_common.sdk.tool.registry import register_tool
 from pyromind_common.sdk.tool.tool import (
     Action,
@@ -26,7 +26,6 @@ from pyromind_common.tools.utils.platform_env import (
 )
 from pyromind_common.tools.utils.workspace_files import read_workspace_text
 from pyromind_common.tools.workflow.constants import WORKFLOW_RELATIVE_PATH
-from pyromind_common.tools.workflow.dsl_to_xyflow import normalize_xyflow
 
 
 if TYPE_CHECKING:
@@ -56,7 +55,7 @@ _ISSUE_DETAIL_DESCRIPTION = (
     "Additional backend metadata for locating or debugging the issue. "
     "DSL parse details can include line, column, and raw_error. "
     "Workflow location details can include location, raw_message, source, "
-    "and target. DSL-to-xyflow source mapping can include target_node_line "
+    "and target. DSL source mapping can include target_node_line "
     "and source_node_line as 1-based line numbers in the original DSL. "
     "node_code is the DSL statement for issue.node_id. target_node_code is "
     "the DSL statement for the affected target node, usually the same as "
@@ -109,10 +108,7 @@ class WorkflowValidationIssue(BaseModel):
     )
     field: str | None = Field(
         default=None,
-        description=(
-            "Affected field or location path, such as nodeType, source, target, "
-            "nodes[1], or a parameter name."
-        ),
+        description="Affected parameter or location in the workflow.",
     )
     message: str | None = Field(
         default=None,
@@ -120,10 +116,7 @@ class WorkflowValidationIssue(BaseModel):
     )
     source: str | None = Field(
         default=None,
-        description=(
-            "Validation layer that produced the issue. Backend values are dsl, "
-            "xyflow, or k8s."
-        ),
+        description="Validation layer, such as dsl, platform, or k8s.",
     )
     detail: dict[str, Any] = Field(
         default_factory=dict,
@@ -135,29 +128,27 @@ class ValidateWorkflowDslAction(Action):
     dsl_path: str | None = Field(
         default=None,
         description=(
-            "Optional workspace-relative path to a Python workflow DSL file or "
-            f"xyflow JSON graph. Defaults to `{WORKFLOW_RELATIVE_PATH}`, the canonical "
+            "Optional workspace-relative path to a Python workflow DSL file. "
+            f"Defaults to `{WORKFLOW_RELATIVE_PATH}`, the canonical "
             "conversation workflow, so omit it unless validating another file. "
             "Absolute paths, parent traversal, and symlinks are rejected."
         ),
     )
-    # Kept out of the generated tool schema. This only allows persisted legacy
-    # actions and old executor tests to deserialize while agents see dsl_path as
-    # the sole DSL input.
+    # Remote workspaces may resolve the source before invoking the executor.
     dsl: SkipJsonSchema[str | None] = Field(default=None, exclude=True)
     name: str = Field(default="workflow", description="Workflow name.")
     test_mode: bool = Field(
         default=False,
         description=(
-            "Prepare a fixed test-mode graph for debugging without submitting it. "
-            "The returned raw_response.data.workflow is the graph to submit."
+            "Validate for debugging without submitting or consuming a debug attempt. "
+            "Use the resulting receipt only with a debug budget."
         ),
     )
 
     @model_validator(mode="after")
     def validate_source(self) -> ValidateWorkflowDslAction:
         if self.dsl_path is not None and self.dsl is not None:
-            raise ValueError("pass at most one of dsl_path or legacy dsl")
+            raise ValueError("pass at most one of dsl_path or dsl")
         return self
 
     @property
@@ -254,75 +245,22 @@ class ValidateWorkflowDslObservation(Observation):
         return content
 
 
-TOOL_DESCRIPTION = """Validate Pyromind workflow DSL through the platform API.
-
-Pass a Python DSL file or an xyflow JSON graph with nodes and edges. JSON graphs
-are converted to Python DSL before the same platform validation.
-
-Use this tool when you need to check whether a workflow DSL is valid or inspect
-structured validation errors. The API validates DSL syntax first, converts DSL
-to xyflow, runs SDK workflow schema validation, then runs the platform
-XyflowParser/XyflowValidator.
-
-The tool returns platform issue codes such as DSL_PARSE_FAILED,
-SDK_NOT_AVAILABLE, WORKFLOW_SCHEMA_INVALID, NODE_TYPE_UNKNOWN, NODE_NOT_FOUND,
-EDGE_SOURCE_NOT_FOUND, EDGE_TARGET_NOT_FOUND, EDGE_HANDLE_INVALID,
-TYPE_INCOMPATIBLE, MISSING_REQUIRED_INPUT, EMPTY_REQUIRED_INPUT,
-ENUM_VALUE_INVALID, PARAMETER_OUT_OF_RANGE, DAG_CYCLE_DETECTED,
-PRIMITIVE_NODE_INVALID, and NODE_DEFINITION_UNRESOLVED.
-
-The API response is a BizResponse wrapper: success, data, message, and
-error_code. On success, data is a WorkflowValidationResult with valid,
-workflow_id, errors, and warnings. Each issue includes code, level, workflow_id,
-node_id, node_type, node_name, edge_id, field, message, source, and detail.
-The issue detail object preserves backend location metadata such as location,
-target_node_line, node_code, target_node_code, source_node_id, target_node_id,
-available_inputs, available_outputs, source_types, and target_types.
-For DSL source mapping, target_node_line/source_node_line are 1-based line
-numbers in the original DSL; node_code is the DSL statement for node_id;
-target_node_code is the DSL statement for the affected target node; and
-source_node_code is the DSL statement for the source node in edge/type errors.
-When fixing invalid DSL, prefer detail.node_code, detail.target_node_code, and
-detail.source_node_code over xyflow-only fields because they point back to the
-original DSL statements.
-
-retryable describes repeating the same request. For transport failures, stop
-when retryable=false (including HTTP 401) and do not use terminal commands to
-probe credentials. For DSL or parameter errors, fix the workflow and validate
-the revised DSL.
-
-Note: a successful tool call can still return valid=false. In that case, use
-the returned node_id, node_type, edge_id, field, and detail line information to
-fix the workflow DSL.
-
-For an explicitly requested debug run, use test_mode=true. Validation prepares
-the fixed test graph and returns it in raw_response.data.workflow; this call
-does not create a platform task or consume the debug submission budget.
+TOOL_DESCRIPTION = """Validate a Python workflow DSL file without starting a task.
+Use the default workflow.py or pass dsl_path and the workflow name. Check valid
+even when the call succeeds. Fix the indicated DSL line, variable or parameter
+and validate again after editing. For transport failures, stop when retryable=false
+and do not use terminal commands to probe credentials.
+For an explicitly requested debug run set test_mode=true. Validation consumes no
+debug attempts. For SDK submission pass validated_workflow_path unchanged to
+submit_validated_workflow. Do not open or edit this receipt.
 """
 
 
 def _python_dsl(source: str, path: str | None) -> str:
-    # Remote workspaces can resolve the file to inline text before validation.
-    text = source.removeprefix("\ufeff").lstrip()
-    if not text.startswith(("{", "[")) and not (path or "").lower().endswith(".json"):
-        return source
-    try:
-        graph = json.loads(text)
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(
-            "Invalid workflow JSON. Pass a complete xyflow graph or workflow.py."
-        ) from exc
-    if (
-        not isinstance(graph, dict)
-        or not isinstance(graph.get("nodes"), list)
-        or not graph["nodes"]
-        or not isinstance(graph.get("edges"), list)
-    ):
-        raise ValueError(
-            "Expected an xyflow JSON object with a nonempty nodes list and an "
-            "edges list. Pass the graph itself or the generated workflow.py."
-        )
-    return workflow_to_dsl(normalize_xyflow(graph))
+    text = source.removeprefix("\ufeff")
+    if text.lstrip().startswith(("{", "[")) or (path or "").lower().endswith(".json"):
+        raise ValueError("Provide Python workflow DSL in workflow.py.")
+    return text
 
 
 class ValidateWorkflowDslExecutor(ToolExecutor):
@@ -428,7 +366,7 @@ class ValidateWorkflowDslExecutor(ToolExecutor):
         workflow = data.get("workflow") if isinstance(data, dict) else None
         if not isinstance(workflow, dict):
             return ValidateWorkflowDslObservation.from_text(
-                text="Validation returned no graph for test-mode preparation.",
+                text="Validation returned no definition for test-mode preparation.",
                 valid=False,
                 is_error=True,
                 failure_stage="platform_schema",
@@ -661,6 +599,8 @@ def _observation_from_payload(
     errors = _parse_issues(data.get("errors"))
     warnings = _parse_issues(data.get("warnings"))
     workflow = data.get("workflow")
+    if errors:
+        valid = False
     if valid is True and isinstance(workflow, dict):
         batch_issues = _grpo_batch_issues(workflow)
         if batch_issues:
@@ -750,7 +690,9 @@ def _format_issue(issue: WorkflowValidationIssue) -> str:
     )
     source_line = issue.detail.get("source_node_line")
     target_line = issue.detail.get("target_node_line")
-    line_location = _format_line_location(source_line, target_line)
+    line_location = _format_line_location(
+        source_line, target_line or issue.detail.get("line")
+    )
     if line_location:
         location = f"{location}, {line_location}" if location else line_location
     code = issue.code or "UNKNOWN"

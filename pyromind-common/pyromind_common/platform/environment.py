@@ -17,8 +17,7 @@ from pyromind_common.platform.paths import (
     to_agent_storage_path,
     to_storage_api_path,
 )
-from pyromind_common.platform.preparation import StagingDirectory
-from pyromind_common.platform.scene_core import build_edp_workflow
+from pyromind_common.platform.preparation import StagedWorkflow, StagingDirectory
 
 
 SHARDS_INDEX_MAX_BYTES = 4 * 1024 * 1024
@@ -70,8 +69,7 @@ class _FrozenInputs(BaseModel):
 
 
 @dataclass(frozen=True)
-class PreparedEdpShard:
-    workflow: dict[str, Any]
+class PreparedEdpShard(StagedWorkflow):
     manifest: str
     run_id: UUID
     output_dir: str
@@ -222,7 +220,7 @@ def prepare_edp_shard(
     platform_env: str,
     cluster: str,
 ) -> PreparedEdpShard:
-    """Freeze a shard runner; submit the resource-validated graph using the SDK.
+    """Freeze a shard runner and stage its DSL for resource validation.
 
     The caller publishes staging files before submission. Each run directory stays
     beside its shard manifest, and the frozen runtime is reused on resume.
@@ -272,10 +270,16 @@ def prepare_edp_shard(
         platform_env=platform_env,
         cluster=cluster,
     )
+    staged = staging.stage_command(
+        f"agent-edp-{uuid4().hex[:8]}",
+        command=command,
+        cpu=options.cpu,
+        memory=options.memory,
+    )
     return PreparedEdpShard(
-        workflow=build_edp_workflow(
-            run_id=uuid4(), command=command, cpu=options.cpu, memory=options.memory
-        ),
+        name=staged.name,
+        dsl=staged.dsl,
+        workflow_path=staged.workflow_path,
         manifest=to_agent_storage_path(manifest),
         run_id=run_id,
         output_dir=to_agent_storage_path(staging.storage_path()),

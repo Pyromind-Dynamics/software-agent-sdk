@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -34,7 +35,6 @@ from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
 from .conftest import register_sdk_ticket_exchange
-from .fake_adapter import sdk_task_correlation
 from .test_native_preparation import stream
 
 
@@ -53,6 +53,12 @@ MIGRATED_SUBMISSIONS = {
     "df_submit_pipeline",
     "edp_submit",
 }
+
+
+def _validation_receipt(workflow: dict) -> tuple[str, bytes]:
+    document = json.dumps(workflow).encode()
+    digest = hashlib.sha256(document).hexdigest()
+    return f"public_data/workflow-validation/{digest}.json", document
 
 
 @pytest.mark.parametrize("profile", ["pyromind", "echomind"])
@@ -75,18 +81,22 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
     )
     monkeypatch.setattr(adapter._business_tools, "execute", forbidden_gateway)
     adapter.set_workflow_preparer(forbidden_gateway)
+    source = 'run = CustomCommandCPUNode(id="echo", command="echo hello")'
+    validated = DslConverter().from_python(source, name="sdk-direct-e2e")
+    workspace = root / conversation_id
+    receipt, document = _validation_receipt({**validated, "id": "validation-id"})
     script = "\n".join(
         (
             "import importlib.metadata, json, os",
             "from pyromind_sdk import PyroMindAPIClient",
-            "from pyromind_common.platform.workflows import submit_workflow",
+            "from pyromind_common.platform.workflows import submit_validated_workflow",
             "print('SDK-VERSION:' + importlib.metadata.version('pyromind-sdk'))",
             "print('HELPER-VERSION:' + "
             "importlib.metadata.version('pyromind-platform-helpers'))",
             "print('SDK-PROCESS:' + str(os.getpid()))",
             "client = PyroMindAPIClient(max_retries=0)",
-            "response = submit_workflow(client, "
-            "{'name': 'sdk-direct-e2e', 'nodes': [], 'edges': []}, "
+            f"response = submit_validated_workflow(client, {receipt!r}, "
+            "dsl_path='public_data/workflow.py', "
             "out_id=json.loads(os.environ['PYROMIND_TASK_CONTEXTS'])['workflow_run'])",
             "print('SDK-TASK:' + response.task_id)",
             "print(os.environ['PYROMIND_API_KEY'])",
@@ -120,8 +130,8 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
             )
         )
         assert store.load_snapshot().external_tasks == ()
-        address = sdk_task_correlation(
-            runtime, payload["workflow"]["execution_argos"][0]["out_id"]
+        address = store.resolve_task_correlation(
+            payload["workflow"]["execution_argos"][0]["out_id"]
         )
         assert address.signature is not None
         assert address.execution is None
@@ -192,6 +202,9 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
                 ),
                 context,
             )
+            (workspace / receipt).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / receipt).write_bytes(document)
+            (workspace / "public_data/workflow.py").write_text(source)
             await runtime.submit_command(
                 conversation_id,
                 UserMessageCommand(
@@ -228,13 +241,12 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
                 CLUSTER,
                 None,
             )
+            workflow_id = payload["workflow"]["id"]
+            assert workflow_id and workflow_id != "validation-id"
             assert payload["workflow"] == {
-                "name": "sdk-direct-e2e",
-                "nodes": [],
-                "edges": [],
-                "execution_argos": [
-                    {"out_id": store.issue_task_out_id(correlations[0])}
-                ],
+                **validated,
+                "id": workflow_id,
+                "execution_argos": [{"out_id": correlations[0].to_out_id()}],
             }
             assert len(snapshot.external_tasks) == 1
             assert snapshot.external_tasks[0].task_id == "native-sdk-task"
@@ -320,23 +332,25 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
     adapter.set_workflow_preparer(AsyncMock())
     model_requests = []
     create_requests = []
+    source = "workflow = InputNode()\n"
+    workflow = DslConverter().from_python(source, name="sdk-debug-e2e")
+    workflow["execution_argos"] = [{"execution_mode": "test"}]
+    receipt, document = _validation_receipt(workflow)
     script = "\n".join(
         (
             "import json, os",
             "from pathlib import Path",
             "from pyromind_sdk import PyroMindAPIClient",
             "from pyromind_common.platform.workflows import "
-            "DebugBudget, submit_debug_workflow",
+            "DebugBudget, submit_validated_workflow",
             "budget = DebugBudget.load(Path(os.environ['PYROMIND_DEBUG_STATE_PATH']))",
             "print('DEBUG-PROCESS:' + str(os.getpid()), flush=True)",
             "print('DEBUG-BEFORE:' + str(budget.accepted), flush=True)",
             "client = PyroMindAPIClient(max_retries=0)",
-            "response = submit_debug_workflow(client, "
-            "{'name': 'sdk-debug-e2e', 'nodes': [], 'edges': [], "
-            "'execution_argos': [{'execution_mode': 'test'}]}, "
+            f"response = submit_validated_workflow(client, {receipt!r}, "
             "out_id=json.loads(os.environ['PYROMIND_TASK_CONTEXTS'])"
             "['workflow_debug'], "
-            "budget=budget, validated=True)",
+            "budget=budget)",
             "print('DEBUG-AFTER:' + str(budget.accepted))",
             "print('DEBUG-TASK:' + response.task_id)",
             "client.close()",
@@ -365,11 +379,10 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
         assert request.headers.get("authorization") == f"Bearer {sdk_ticket}"
         assert request.headers.get("x-cluster") == CLUSTER
         assert request.headers.get("cookie") is None
-        assert payload["workflow"]["execution_argos"][1:] == [
-            {"execution_mode": "test"}
-        ]
-        address = sdk_task_correlation(
-            runtime, payload["workflow"]["execution_argos"][0]["out_id"]
+        routing, mode = payload["workflow"]["execution_argos"]
+        assert mode == {"execution_mode": "test"}
+        address = FileProductStore(workspace).resolve_task_correlation(
+            routing["out_id"]
         )
         assert address.task_kind == "workflow_debug"
         assert FileProductStore(workspace).verify_task_correlation(address)
@@ -415,10 +428,12 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
                 context,
             )
             files = PiSessionFiles(workspace)
+            (workspace / receipt).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / receipt).write_bytes(document)
             files.save_business_state({"pyromind_workflow_attempts": 9})
             workflow_path = workspace / "public_data/workflow_canvas/workflow.py"
             workflow_path.parent.mkdir(parents=True, exist_ok=True)
-            workflow_path.write_text("workflow = InputNode()\n")
+            workflow_path.write_text(source)
             await runtime.submit_command(
                 conversation_id,
                 UserMessageCommand(
@@ -604,11 +619,10 @@ async def test_staged_evaluation_validates_with_host_identity_then_submits_sdk_g
                         "from pathlib import Path",
                         "from pyromind_sdk import PyroMindAPIClient",
                         "from pyromind_common.platform.workflows "
-                        "import submit_workflow",
+                        "import submit_validated_workflow",
                         "assert not any('COOKIE' in key.upper() for key in os.environ)",
-                        f"workflow = json.loads(Path({path!r}).read_text())",
                         "client = PyroMindAPIClient(max_retries=0)",
-                        "result = submit_workflow(client, workflow, "
+                        f"result = submit_validated_workflow(client, {path!r}, "
                         "out_id=json.loads(os.environ['PYROMIND_TASK_CONTEXTS'])"
                         "['evaluation'])",
                         "print('EVAL-SDK-TASK:' + result.task_id)",
@@ -650,18 +664,10 @@ async def test_staged_evaluation_validates_with_host_identity_then_submits_sdk_g
         assert request.headers.get("cookie") is None
         assert request.headers.get("x-cluster") == CLUSTER
         assert store.load_snapshot().external_tasks == ()
-        assert (
-            {
-                key: value
-                for key, value in payload["workflow"].items()
-                if key != "execution_argos"
-            }
-            == validated_graphs[0]
-            == resource_graphs[0]
-        )
-        address = sdk_task_correlation(
-            runtime, payload["workflow"]["execution_argos"][0]["out_id"]
-        )
+        workflow = payload["workflow"].copy()
+        [routing] = workflow.pop("execution_argos")
+        assert workflow == validated_graphs[0] == resource_graphs[0]
+        address = store.resolve_task_correlation(routing["out_id"])
         assert address.task_kind == "evaluation"
         assert store.verify_task_correlation(address)
         await dispatcher.dispatch(

@@ -21,10 +21,15 @@ from pyromind_common.platform.evaluation_core import (
     EvaluationOptions,
     ValidationSelection,
 )
-from pyromind_common.platform.llm_config import LLMConfigOptions, dataflow_command_node
+from pyromind_common.platform.llm_config import (
+    LLMConfigOptions,
+    dataflow_command_node,
+    dataflow_llm_config,
+)
 from pyromind_common.platform.paths import StoragePathError, to_storage_api_path
 from pyromind_common.platform.preparation import (
     LocalFiles,
+    StagedWorkflow,
     StagingDirectory,
     prepare_cleaning,
     prepare_edp_aggregate,
@@ -43,6 +48,12 @@ from pyromind_common.platform.scene_options import (
 from pyromind_common.platform.workflow_replay import detach_replay_declaration
 from pyromind_common.platform.workflows import prepare_workflow
 from pyromind_runtime.domain import storage_paths as product_paths
+
+
+def _staged_config(staged: StagedWorkflow) -> dict:
+    assert staged.workflow_path.read_text() == staged.dsl
+    definition = DslConverter().from_python(staged.dsl, name=staged.name)
+    return dataflow_command_node(definition)[1]
 
 
 MANAGED_IMAGE_PIPELINE = (
@@ -164,14 +175,14 @@ def test_new_pipeline_run_needs_a_new_local_freeze_directory(
     new_local = StagingDirectory(
         sdk_staging.local.parent / str(next_run), reused_local.storage
     )
-    graph = prepare_pipeline(
+    staged = prepare_pipeline(
         options,
         files=sdk_files,
         staging=new_local,
         runtime_dir=processing_scripts / "preparation",
         run_id=next_run,
     )
-    assert graph["nodes"]
+    assert _staged_config(staged)["command"]
     assert (new_local.local / "pipeline-inputs.json").is_file()
 
 
@@ -237,17 +248,15 @@ def test_pipeline_freezes_inputs_and_rejects_changed_resume(
         output_schema="text",
         support_file_path="support.json",
     )
-    workflow = prepare_pipeline(
+    staged = prepare_pipeline(
         options,
         files=sdk_files,
         staging=sdk_staging,
         runtime_dir=processing_scripts / "preparation",
         run_id=sdk_run_id,
     )
-    command = workflow["nodes"][0]["data"]["config"]["command"]
-    dsl_path = sdk_staging.local / "workflow.py"
-    initial_dsl = DslConverter().from_python(dsl_path.read_text())
-    assert dataflow_command_node(initial_dsl)[1] == dataflow_command_node(workflow)[1]
+    assert staged.workflow_path == sdk_staging.local / "workflow.py"
+    command = _staged_config(staged)["command"]
     assert "/target-workspace/jobs/one/pipeline.py" in command
     assert (sdk_staging.local / "runtime/source_fingerprint.py").is_file()
     assert (sdk_staging.local / "pipeline.py").read_text() == "print('pipeline')\n"
@@ -261,10 +270,9 @@ def test_pipeline_freezes_inputs_and_rejects_changed_resume(
         runtime_dir=processing_scripts / "preparation",
         run_id=sdk_run_id,
     )
-    resumed_command = resumed["nodes"][0]["data"]["config"]["command"]
+    assert resumed.workflow_path == staged.workflow_path
+    resumed_command = _staged_config(resumed)["command"]
     assert resumed_command != command
-    resumed_dsl = DslConverter().from_python(dsl_path.read_text())
-    assert dataflow_command_node(resumed_dsl)[1] == dataflow_command_node(resumed)[1]
     assert "DF_OUTPUT_SCHEMA=text" in resumed_command
     assert "/target-workspace/jobs/one/job-spec.json" in resumed_command
     changed = PipelineOptions(
@@ -329,7 +337,7 @@ def test_pipeline_llm_builder_keeps_credentials_out_of_commands(
     (sdk_files.root / "pipeline.py").write_text(
         MANAGED_IMAGE_PIPELINE if profile == "vision" else "print('model pipeline')\n"
     )
-    graph = prepare_pipeline(
+    staged = prepare_pipeline(
         PipelineOptions(
             script_path="pipeline.py",
             input_path="/workspace/input.jsonl",
@@ -342,15 +350,17 @@ def test_pipeline_llm_builder_keeps_credentials_out_of_commands(
         run_id=sdk_run_id,
     )
     key = sdk_model_profiles[profile]["DF_API_KEY"]
-    assert key not in json.dumps(graph)
+    graph = DslConverter().from_python(staged.dsl, name=staged.name)
+    assert key not in staged.dsl
     assert all(
         key.encode() not in path.read_bytes()
         for path in sdk_staging.local.rglob("*")
         if path.is_file()
     )
     transported = materialize_runtime_environment(graph)
-    command = transported["nodes"][0]["data"]["config"]["command"]
-    builder = transported["nodes"][1]["data"]["config"]
+    command = dataflow_command_node(transported)[1]["command"]
+    builder = dataflow_llm_config(transported)
+    assert builder is not None
     assert builder["source"] == source
     assert builder["api_key"] == ("Auto-fill" if source == "TokenPlan" else key)
     assert builder["model"] == sdk_model_profiles[profile]["DF_MODEL_NAME"]
@@ -358,10 +368,10 @@ def test_pipeline_llm_builder_keeps_credentials_out_of_commands(
     assert key not in command
     assert graph["edges"][0]["sourceHandle"] == "llm_config"
     assert graph["edges"][0]["targetHandle"] == "anything"
-    assert graph["nodes"][2]["data"]["nodeType"] == "AnythingToString"
+    assert graph["nodes"][1]["data"]["nodeType"] == "AnythingToString"
     assert graph["edges"][1]["sourceHandle"] == "string"
     assert graph["edges"][1]["targetHandle"] == "param"
-    assert key not in graph["nodes"][0]["data"]["config"]["command"]
+    assert key not in _staged_config(staged)["command"]
 
 
 @pytest.mark.parametrize("profile", ["none", "text", "vision"])
@@ -387,14 +397,14 @@ def test_structured_output_only_uses_managed_image_rules_for_vision(
                 run_id=sdk_run_id,
             )
         return
-    graph = prepare_pipeline(
+    staged = prepare_pipeline(
         options,
         files=sdk_files,
         staging=sdk_staging,
         runtime_dir=processing_scripts / "preparation",
         run_id=sdk_run_id,
     )
-    assert graph["nodes"][0]["data"]["config"]["command"]
+    assert _staged_config(staged)["command"]
 
 
 @pytest.mark.parametrize(
@@ -481,14 +491,14 @@ def test_pipeline_compatible_resume_requires_evidence_and_keeps_prior_assets(
             },
         }
     )
-    graph = prepare_pipeline(
+    staged = prepare_pipeline(
         assessed,
         files=sdk_files,
         staging=sdk_staging,
         runtime_dir=runtime,
         run_id=sdk_run_id,
     )
-    command = graph["nodes"][0]["data"]["config"]["command"]
+    command = _staged_config(staged)["command"]
     assert "DF_EXECUTION_REVISION=2" in command
     assert "DF_REUSE_ASSESSMENT_JSON=" in command
     assert (sdk_staging.local / "pipeline-inputs.json").read_bytes() == first_manifest
@@ -507,7 +517,7 @@ def test_pipeline_compatible_resume_requires_evidence_and_keeps_prior_assets(
         runtime_dir=runtime,
         run_id=sdk_run_id,
     )
-    assert "DF_EXECUTION_REVISION=3" in third["nodes"][0]["data"]["config"]["command"]
+    assert "DF_EXECUTION_REVISION=3" in _staged_config(third)["command"]
 
 
 def test_pipeline_strict_resume_uses_frozen_script_and_runtime(
@@ -541,7 +551,7 @@ def test_pipeline_strict_resume_uses_frozen_script_and_runtime(
         runtime_dir=runtime,
         run_id=sdk_run_id,
     )
-    command = resumed["nodes"][0]["data"]["config"]["command"]
+    command = _staged_config(resumed)["command"]
     assert "/target-workspace/jobs/one/pipeline.py" in command
     assert "runtime-r2" not in command
     assert (sdk_staging.local / "pipeline.py").read_text() == "print('original')\n"
@@ -631,14 +641,14 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
         replay_of_task_id=parent,
         python_only=python_only,
     )
-    graph = prepare_pipeline(
+    staged = prepare_pipeline(
         options,
         files=sdk_files,
         staging=sdk_staging,
         runtime_dir=processing_scripts / "preparation",
         run_id=sdk_run_id,
     )
-    command = graph["nodes"][0]["data"]["config"]["command"]
+    command = _staged_config(staged)["command"]
     if python_only:
         platform_command = command.split("\n", 1)[1]
         assert platform_command.count("Pillow==12.1.1") == 1
@@ -660,10 +670,10 @@ def test_pipeline_recipe_reuses_frozen_business_builders(
         "verifier",
     } | ({"prepare"} if python_only else set())
     dsl = (sdk_staging.local / "workflow.py").read_text()
-    validated = prepare_workflow(sdk_validator, dsl=dsl, name=graph["name"])
+    validated = prepare_workflow(sdk_validator, dsl=dsl, name=staged.name)
     parsed = read_prepared_dataset_recipe(command)
     assert parsed and parsed.model_dump(mode="json") == recipe
-    assert dataflow_command_node(validated)[1] == dataflow_command_node(graph)[1]
+    assert dataflow_command_node(validated)[1] == _staged_config(staged)
     with pytest.raises(ValueError, match="does not match"):
         read_prepared_dataset_recipe(command + "\necho changed")
     assert read_prepared_dataset_recipe("echo legacy") is None
@@ -779,19 +789,17 @@ def test_cleaning_preflight_freezes_script_without_implying_resume(
     options = CleaningOptions(
         script_path="clean.py", input_path="/workspace/input.jsonl"
     )
-    graph = prepare_cleaning(
+    staged = prepare_cleaning(
         options,
         files=sdk_files,
         staging=sdk_staging,
         runtime_dir=processing_scripts / "cleaning",
         run_id=sdk_run_id,
     )
-    command = graph["nodes"][0]["data"]["config"]["command"]
+    command = _staged_config(staged)["command"]
     assert "--resume" not in command
     assert "cp " not in command
-    dsl = (sdk_staging.local / "workflow.py").read_text()
-    node = DslConverter().from_python(dsl)["nodes"][0]
-    assert node["data"]["config"] == graph["nodes"][0]["data"]["config"]
+    assert staged.name == f"agent-data-clean-{sdk_run_id.hex[:8]}"
     assert (sdk_staging.local / "clean_script.py").read_text() == "print('clean')\n"
     other_run = UUID("22222222-2222-2222-2222-222222222222")
     with pytest.raises(ValueError, match="Frozen input changed"):
@@ -824,24 +832,24 @@ def test_edp_render_and_aggregate_prepare_without_auth_tokens(
     render = RenderOptions(
         template_path="template.json", data_source="/workspace/input.parquet"
     )
-    graph = prepare_edp_render(
+    staged = prepare_edp_render(
         render,
         files=sdk_files,
         staging=sdk_staging,
         runtime_dir=processing_scripts / "edp",
         run_id=sdk_run_id,
     )
-    assert "render_manifest.py" in graph["nodes"][0]["data"]["config"]["command"]
+    assert "render_manifest.py" in _staged_config(staged)["command"]
     aggregate = AggregateOptions(
         run_dirs=["/workspace/jobs/shard-1"], out_dir=sdk_staging.storage
     )
-    graph = prepare_edp_aggregate(
+    staged = prepare_edp_aggregate(
         aggregate,
         staging=sdk_staging,
         runtime_dir=processing_scripts / "edp",
         run_id=sdk_run_id,
     )
-    command = graph["nodes"][0]["data"]["config"]["command"]
+    command = _staged_config(staged)["command"]
     assert "/target-workspace/jobs/shard-1" in command
     assert "AUTH_TOKEN" not in command
 
@@ -1198,7 +1206,7 @@ def test_prepared_cpu_scenes_preserve_business_parameters_through_sdk_dsl(
 ):
     if scene == "cleaning":
         (sdk_files.root / "clean.py").write_text("print('clean')\n")
-        graph = prepare_cleaning(
+        staged = prepare_cleaning(
             CleaningOptions(
                 script_path="clean.py",
                 input_path="/workspace/input.jsonl",
@@ -1212,7 +1220,7 @@ def test_prepared_cpu_scenes_preserve_business_parameters_through_sdk_dsl(
         )
     elif scene == "render":
         (sdk_files.root / "template.json").write_text('{"fields": {"task_id": "id"}}')
-        graph = prepare_edp_render(
+        staged = prepare_edp_render(
             RenderOptions(
                 template_path="template.json",
                 data_source="/workspace/source.parquet",
@@ -1225,7 +1233,7 @@ def test_prepared_cpu_scenes_preserve_business_parameters_through_sdk_dsl(
             run_id=sdk_run_id,
         )
     else:
-        graph = prepare_edp_aggregate(
+        staged = prepare_edp_aggregate(
             AggregateOptions(
                 run_dirs=["/workspace/shards/one"],
                 out_dir=sdk_staging.storage,
@@ -1236,11 +1244,8 @@ def test_prepared_cpu_scenes_preserve_business_parameters_through_sdk_dsl(
             runtime_dir=processing_scripts / "edp",
             run_id=sdk_run_id,
         )
-    converter = DslConverter()
-    dsl = converter.to_python(graph)
-    round_trip = converter.from_python(dsl, name=graph["name"])
-    assert f"# workflow: {graph['name']}" in dsl
-    assert round_trip["name"] == graph["name"]
-    assert (
-        round_trip["nodes"][0]["data"]["config"] == graph["nodes"][0]["data"]["config"]
-    )
+    assert staged.workflow_path == sdk_staging.local / "workflow.py"
+    config = _staged_config(staged)
+    assert config["cpu"] == 7
+    assert config["memory"] == 24
+    assert config["command"]

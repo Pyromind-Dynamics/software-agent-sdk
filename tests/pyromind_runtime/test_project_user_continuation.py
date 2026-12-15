@@ -45,7 +45,7 @@ from pyromind_runtime.domain.user_input import PendingUserInput, UserInputQuesti
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
-from .fake_adapter import FakeAdapter, sdk_task_correlation
+from .fake_adapter import FakeAdapter
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -171,8 +171,8 @@ async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
     (entry,) = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
     assert entry["attempt"] == 3
     assert not entry["is_current_turn"]
-    association = sdk_task_correlation(
-        case.runtime, entry["out_ids"]["data_preparation"]
+    association = case.store.resolve_task_correlation(
+        entry["out_ids"]["data_preparation"]
     )
     assert association.execution is not None
     assert association.execution.attempt == 3
@@ -229,8 +229,8 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
     env = await case.runtime.platform_sdk_context(scope, case.context)
     (entry,) = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
     assert entry["attempt"] == 2 and entry["is_current_turn"]
-    correlation = sdk_task_correlation(
-        case.runtime, entry["out_ids"]["data_preparation"]
+    correlation = case.store.resolve_task_correlation(
+        entry["out_ids"]["data_preparation"]
     )
     assert correlation.execution == first.model_copy(update={"attempt": 2})
     assert correlation.origin_run_id == origin
@@ -482,8 +482,8 @@ async def test_first_sdk_context_keeps_admitted_scope_before_running_is_persiste
         [target] = [entry for entry in entries if entry["is_current_turn"]]
         assert (target["task_id"], target["attempt"]) == (case.task.id, 2)
         assert target["out_ids"]["data_preparation"]
-        address = sdk_task_correlation(
-            case.runtime, target["out_ids"]["data_preparation"]
+        address = case.store.resolve_task_correlation(
+            target["out_ids"]["data_preparation"]
         )
         assert address.origin_run_id == command.command_id
         assert address.execution
@@ -644,25 +644,25 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
             },
         )
         address = case.store.issue_task_correlation(
-            sdk_task_correlation(case.runtime, address).model_copy(
+            case.store.resolve_task_correlation(address).model_copy(
                 update={"origin_run_id": "callback:430:failed:repair-turn"}
             )
-        ).model_dump_json()
+        ).to_out_id()
     if receipt_origin == "validated_request":
         address = case.store.issue_task_correlation(
-            sdk_task_correlation(case.runtime, address).model_copy(
+            case.store.resolve_task_correlation(address).model_copy(
                 update={"origin_run_id": "callback:requirement:repair:succeeded:turn"}
             )
-        ).model_dump_json()
+        ).to_out_id()
     request_origin = "callback:requirement:chat:follow-up:succeeded:turn"
     if receipt_origin.startswith(
         ("known_request", "unknown_request", "known_message", "unknown_message")
     ):
         address = case.store.issue_task_correlation(
-            sdk_task_correlation(case.runtime, address).model_copy(
+            case.store.resolve_task_correlation(address).model_copy(
                 update={"origin_run_id": request_origin}
             )
-        ).model_dump_json()
+        ).to_out_id()
     receipt = {
         "task_id": "431",
         "workflow_id": "approved-workflow",
@@ -676,7 +676,7 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         name="validate_workflow_dsl",
         details={"workflow_id": receipt["workflow_id"]},
         run_id=(
-            sdk_task_correlation(case.runtime, address).origin_run_id
+            case.store.resolve_task_correlation(address).origin_run_id
             if receipt_origin == "validated_request"
             else command.command_id
         ),
@@ -1183,8 +1183,8 @@ async def test_explicit_continue_can_retry_the_blocked_dataset_after_reopening_l
         )
         [entry] = json.loads(sdk["PYROMIND_PROJECT_EXECUTIONS"])
         assert entry["is_current_turn"]
-        correlation = sdk_task_correlation(
-            case.runtime, entry["out_ids"]["data_preparation"]
+        correlation = case.store.resolve_task_correlation(
+            entry["out_ids"]["data_preparation"]
         )
         assert correlation.origin_run_id == command.command_id
         assert correlation.execution == ProjectTaskReference(
@@ -1298,10 +1298,9 @@ async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
     out_id = entry["out_ids"].get("data_preparation", "")
     submit_workflow(client, workflow, out_id=out_id)
     client.studio.create.assert_called_once()
-    assert (
-        client.studio.create.call_args.args[0].workflow["execution_argos"][0]["out_id"]
-        == out_id
-    )
+    assert client.studio.create.call_args.args[0].workflow["execution_argos"] == [
+        {"out_id": out_id}
+    ]
 
 
 @pytest.mark.parametrize("waiting", ["input", "permission", "terminal", "submitted"])
@@ -1351,8 +1350,10 @@ async def test_sdk_context_keeps_associations_for_waiting_or_submitted_attempts(
         case.project.conversation_id, case.context
     )
     [blocked] = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
-    current = sdk_task_correlation(case.runtime, blocked["out_ids"]["data_preparation"])
-    assert current == sdk_task_correlation(case.runtime, address)
+    current = case.store.resolve_task_correlation(
+        blocked["out_ids"]["data_preparation"]
+    )
+    assert current == case.store.resolve_task_correlation(address)
     assert case.store.verify_task_correlation(current)
 
 

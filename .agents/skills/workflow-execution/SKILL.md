@@ -8,22 +8,28 @@ description: Formally run an existing Pyromind Storage workflow and follow its t
 Use `public_data/workflow_canvas/workflow.py` for the generated canvas, or the
 actual `/workspace/.../workflow.py` Storage path.
 
-1. Call `validate_workflow_dsl` and read the graph from its visible
-   `validated_workflow_path`. If the graph is missing or `artifact_unavailable`
-   is returned, recover or regenerate the DSL and validate again. Submit only
-   an available validated graph; explain an unresolved artifact failure.
+1. Call `validate_workflow_dsl` on the intended DSL. Keep the same `dsl_path`
+   and pass the returned `validated_workflow_path` unchanged as a receipt.
+   Leave the receipt unopened. If it is missing or `artifact_unavailable` is
+   returned, fix the issue and revalidate before submission. Revalidate edits.
 2. For each EchoMind Train attempt, register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
    before submission and confirm `managed=true`. Fix any rejected binding first.
-   Projects with a bound Frozen Reward follow their dedicated Studio protocol.
+   This includes Frozen Reward. Use the same validation dataset as Prepare Init.
+   The Watch binds the approved Reward and evaluates all checkpoints in one plan task.
+   Only previously approved Frozen Reward plans with a Studio selection task
+   retain their [original protocol](../frozen-reward-evaluation/SKILL.md).
+   A rejected Watch does not authorize a switch to Studio.
 3. In the current terminal, call
-   `pyromind_common.platform.workflows.submit_workflow(client, workflow, out_id=...)`
+   `pyromind_common.platform.workflows.submit_validated_workflow`
    with `PyroMindAPIClient(max_retries=0)` and the current task's supplied out_id.
    Complete plan/configuration edits before submission. Print the returned task ID
    and status in that submission call and record the receipt as progress.
    Runtime waits for the terminal callback and resumes execution automatically.
    On callback, verify outputs and continue the user's goal. Track Prepare Init
    through `prepare-init.json`. Update the ledger only for active Project tasks.
-   Reconcile an uncertain create result before another submission.
+   On `WorkflowSubmissionUncertain`, use `client.studio.list_tasks_by_out_id(out_id)`
+   and callbacks to reconcile the exact task. Multiple tasks can share an out_id.
+   Never pick the first result or repeat an unconfirmed submission.
 
 For training, compare a record from each bound split with the selected loader’s
 configured fields, including any reference field it reads. For flat Vision
@@ -32,7 +38,7 @@ manifests using the training mount before submission.
 
 ## Submit the validated workflow
 
-For a frozen model-based Reward, `submit_workflow` automatically binds the
+For a frozen model-based Reward, `submit_validated_workflow` automatically binds the
 reviewed Judge through Custom Reward factory kwargs. Existing workflows may
 keep the frozen `studio_reward` entry. The terminal's configured model profiles
 supply the Judge values. Studio currently persists the resolved API key as
@@ -41,26 +47,31 @@ plaintext. See [Reward assets](../generate-workflow-dsl/references/custom-python
 Before submission, follow [submission context and waiting](references/submission-context.md).
 For a Project, use its task and attempt's out_id for callback attribution.
 Scheduler fields are advisory; submit a prepared workflow within the authorized
-scope when its actual inputs are ready. For a standalone workflow, select
+scope when its actual inputs are ready. Use the validated DSL path (default
+`public_data/workflow_canvas/workflow.py`). For a standalone workflow, select
 `workflow_run` from `PYROMIND_TASK_CONTEXTS`.
 
 ```python
 import json
-from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
+from pyromind_common.platform.workflows import project_task_out_id, submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text())
 out_id = project_task_out_id(
     project_id=project_id, task_id=plan_task_id, attempt=attempt, task_kind="workflow_run"
 )
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id)
+    task = submit_validated_workflow(
+        client, validated_workflow_path, dsl_path=dsl_path, out_id=out_id,
+    )
 print(json.dumps({"task_id": task.task_id, "status": task.status}))
 ```
 
 ## Follow the callback
+
+When an SDK task requires `bind_execution_metadata` after a trusted callback,
+pass its task ID and the same `validated_workflow_path` to `product_versions`.
+Keep credentials out of metadata. If binding fails, retry only the binding.
 
 On the terminal callback, use the submitted task ID:
 

@@ -13,6 +13,7 @@ from pyromind_agent_server.echomind_native_evaluation import (
     native_consolidation_evaluations,
     native_evaluation_runtime,
     verify_native_evaluation_script,
+    verify_native_reward_inputs,
 )
 from pyromind_agent_server.echomind_train_backend import (
     _WANDB_KEY_MARKER,
@@ -324,6 +325,7 @@ def consolidation_evaluation_reference(
         if read_asset is None:
             return {"runtime_blocker": "需要读取已验证 Eval 的冻结评分脚本。"}
         verify_native_evaluation_script(native, read_asset(native.script_uri))
+        verify_native_reward_inputs(native, read_asset)
         return {
             "runtime_candidate": native_evaluation_runtime(native),
             "assets": {

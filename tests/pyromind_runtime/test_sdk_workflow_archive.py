@@ -24,7 +24,6 @@ from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.versions import VersionToolRequest, canonical, fingerprint
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
-from .fake_adapter import sdk_task_correlation
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -115,7 +114,7 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     )
     env = await runtime.platform_sdk_context(scope, context)
     token = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]["out_ids"]["workflow_run"]
-    correlation = sdk_task_correlation(runtime, token)
+    correlation = runtime._store(scope).resolve_task_correlation(token)
     runtime._task_contexts[scope] = (
         replace(context, cookie=None) if mode == "restore" else context
     )
@@ -214,7 +213,9 @@ async def test_evaluation_archive_registers_output_directory_before_notification
     context = replace(context, x_cluster=project.cluster, cookie="session=owner")
     environment = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    correlation = sdk_task_correlation(runtime, entry["out_ids"]["evaluation"])
+    correlation = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["evaluation"]
+    )
     await runtime.deliver_external_task_status(
         scope,
         task_id="sdk-evaluation",
@@ -339,7 +340,9 @@ async def test_concurrent_platform_archive_rejects_unsafe_graph_and_reuses_confi
         status="Succeeded",
         auto_run=False,
         trusted_platform=True,
-        correlation=sdk_task_correlation(runtime, entry["out_ids"]["workflow_run"]),
+        correlation=runtime._store(scope).resolve_task_correlation(
+            entry["out_ids"]["workflow_run"]
+        ),
     )
     store = runtime._store(scope)
 
@@ -396,7 +399,9 @@ async def test_platform_archive_enriches_manual_receipt_once(
     context = replace(context, x_cluster=project.cluster, cookie="session=owner")
     environment = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    correlation = sdk_task_correlation(runtime, entry["out_ids"]["workflow_run"])
+    correlation = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["workflow_run"]
+    )
     await runtime.deliver_external_task_status(
         scope,
         task_id="21",
@@ -513,7 +518,9 @@ async def test_legacy_dataset_archive_recovers_only_equivalent_validated_graph(
     )
     env = await runtime.platform_sdk_context(scope, context)
     entry = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = sdk_task_correlation(runtime, entry["out_ids"]["data_preparation"])
+    address = runtime._store(scope).resolve_task_correlation(
+        entry["out_ids"]["data_preparation"]
+    )
     store = runtime._store(scope)
     task_id = "1504"
     run_id = "run:dataset"
@@ -665,3 +672,13 @@ def test_bound_reward_archive_preserves_frozen_identity_without_transport_key():
     assert "private-transport-key" not in json.dumps(portable)
     config["weight"] = 0.5
     assert portable_sdk_workflow(bound) != portable
+
+
+def test_archived_workflow_drops_callback_address_only(platform_graph):
+    platform_graph["execution_argos"] = [
+        {"out_id": "run-1"},
+        {"execution_mode": "test"},
+    ]
+    archived = portable_sdk_workflow(platform_graph)
+    assert archived["execution_argos"] == [{"execution_mode": "test"}]
+    assert platform_graph["execution_argos"][0] == {"out_id": "run-1"}

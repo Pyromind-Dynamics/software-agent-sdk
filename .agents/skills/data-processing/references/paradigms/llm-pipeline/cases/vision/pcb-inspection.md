@@ -20,15 +20,15 @@ CLI 的 `gateway` 配置只写 endpoint、model 和宿主密钥环境变量名�
 平台按 [playbook](../../playbook.md)准备并提交 DataFlow 全量任务：设置
 `model_profile="vision"`，在准备和提交 Python 进程的内存中整体替换
 `PYROMIND_DATAFLOW_PROFILES` 的 `vision` 项；端点、模型及密钥都来自同一用户网关。
-密钥只从该已授权变量取值，不写入脚本、冻结图或落盘配置。经校验 Tool 后的新进程须
+密钥只从该已授权变量取值，不写入脚本、冻结 DSL或落盘配置。经校验 Tool 后的新进程须
 重新构造相同配置，公开配置指纹不一致时停止提交。
 用户说没有、或明确用平台默认时不替换 profile，沿用执行环境的视觉模型配置。
 
 用户网关与平台配置不混用，缺少网关密钥时不能拿平台 key 顶替。
 本地试跑和平台全量必须用同一个网关；换了网关或模型先重做小样，按复用评估决定
-兼容续跑或新 run，不自动复用旧结果。带环境声明的图通过
-`pyromind_common.platform.workflows.submit_workflow`
-提交，最终 Studio 请求可能保存 command 环境；不保存或打印绑定后的图。
+兼容续跑或新 run，不自动复用旧结果。带环境声明的工作流通过
+`pyromind_common.platform.workflows.submit_validated_workflow`
+提交，最终 Studio 请求可能保存 command 环境；不保存或打印绑定后的请求。
 
 ## 完成标准
 

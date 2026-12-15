@@ -38,7 +38,7 @@ from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 from pyromind_runtime.ports.storage import EvaluationStorage
 
-from .fake_adapter import FakeAdapter, sdk_task_correlation
+from .fake_adapter import FakeAdapter
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -80,9 +80,9 @@ async def sdk_project_runtime(preparation_setup, ready_request, tmp_path):
         await runtime.close()
 
 
-def correlation(runtime, environment, kind="workflow_run"):
-    return sdk_task_correlation(
-        runtime, json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
+def correlation(store, environment, kind="workflow_run"):
+    return store.resolve_task_correlation(
+        json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
     )
 
 
@@ -349,7 +349,7 @@ async def test_chat_resume_scopes_sdk_submission_to_dataset_prepared_in_turn(
     rows = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
     selected = [row for row in rows if row["is_current_turn"]]
     assert [row["task_id"] for row in selected] == ["label"]
-    address = sdk_task_correlation(runtime, selected[0]["out_ids"]["data_preparation"])
+    address = store.resolve_task_correlation(selected[0]["out_ids"]["data_preparation"])
     assert address.execution == ProjectTaskReference(
         project_id=project.project_id,
         task_id="label",
@@ -501,7 +501,7 @@ async def test_failed_baseline_retry_is_projected_signed_and_dispatched_once(
     assert queued[0]["task_id"] != prior_command
     sdk = await execution_context()
     assert sdk["attempt"] == 2
-    address = sdk_task_correlation(runtime, sdk["out_ids"]["evaluation"])
+    address = store.resolve_task_correlation(sdk["out_ids"]["evaluation"])
     assert address.execution and address.execution.attempt == 2
     assert store.verify_task_correlation(address)
 
@@ -586,7 +586,7 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
 
     allowed = (await contexts())["sft"]
     assert "blocked_by" not in allowed
-    address = sdk_task_correlation(runtime, allowed["out_ids"]["workflow_run"])
+    address = store.resolve_task_correlation(allowed["out_ids"]["workflow_run"])
     assert address.execution and address.execution.task_id == "sft"
     assert store.verify_task_correlation(address)
     assert await runtime.bind_plan_submission(scope, "sft", 1, context) is None
@@ -622,8 +622,8 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
     runtime._record_execution(store, retry)
     retry_contexts = await contexts()
     assert retry_contexts["sft"]["blocked_by"] == ["bench"]
-    retry_address = sdk_task_correlation(
-        runtime, retry_contexts["bench"]["out_ids"]["workflow_run"]
+    retry_address = store.resolve_task_correlation(
+        retry_contexts["bench"]["out_ids"]["workflow_run"]
     )
     assert retry_address.execution and retry_address.execution.attempt == 2
 
@@ -1337,7 +1337,7 @@ async def test_sdk_context_is_stable_without_a_submission_ledger_and_survives_re
     runtime._external_tasks = registry
     before = store.load_snapshot().through_seq
     environment = await runtime.platform_sdk_context(scope, context)
-    address = correlation(runtime, environment)
+    address = correlation(store, environment)
     assert address.signature is not None and address.execution is None
     assert json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"]) == []
     assert store.load_snapshot().through_seq == before
@@ -1403,7 +1403,9 @@ async def test_untrusted_early_observation_cannot_win_over_the_platform_result(
 ):
     runtime, adapter, _, context = await _runtime(tmp_path)
     scope = "workflow-conversation"
-    address = correlation(runtime, await runtime.platform_sdk_context(scope, context))
+    address = correlation(
+        runtime._store(scope), await runtime.platform_sdk_context(scope, context)
+    )
     try:
         observed = await runtime.deliver_external_task_status(
             scope, task_id="sdk-task", status="Succeeded", correlation=address
@@ -1441,7 +1443,7 @@ async def test_kafka_receipt_is_persisted_for_failure_diagnosis(tmp_path):
     )
     try:
         address = correlation(
-            runtime, await runtime.platform_sdk_context(scope, context)
+            runtime._store(scope), await runtime.platform_sdk_context(scope, context)
         )
         receipt = WorkflowCallbackReceipt(
             message_id="msg-42", topic="workflow_monitor_topic", received_at_ms=42
@@ -1470,7 +1472,9 @@ async def test_kafka_receipt_is_persisted_for_failure_diagnosis(tmp_path):
 async def test_tampered_sdk_addresses_cannot_adopt_unknown_tasks(tmp_path, change):
     runtime, _, _, context = await _runtime(tmp_path)
     scope = "workflow-conversation"
-    address = correlation(runtime, await runtime.platform_sdk_context(scope, context))
+    address = correlation(
+        runtime._store(scope), await runtime.platform_sdk_context(scope, context)
+    )
     try:
         with pytest.raises(PermissionError, match="signature"):
             await runtime.deliver_external_task_status(
@@ -1529,7 +1533,7 @@ async def test_consolidation_turn_keeps_task_associations(
             assert json.loads(current["PYROMIND_TASK_CONTEXTS"])
             assert all(entry["out_ids"] for entry in entries)
         else:
-            assert correlation(runtime, current).origin_run_id == run_id
+            assert correlation(store, current).origin_run_id == run_id
             assert any(entry["out_ids"] for entry in entries)
 
 
@@ -1546,7 +1550,7 @@ async def test_project_callbacks_bind_all_shards_and_preserve_a_newer_attempt(
         scope,
         task_id="unscoped-failure",
         status="Failed",
-        correlation=correlation(runtime, environment, "data_preparation"),
+        correlation=correlation(store, environment, "data_preparation"),
         trusted_platform=True,
         auto_run=False,
     )
@@ -1557,14 +1561,13 @@ async def test_project_callbacks_bind_all_shards_and_preserve_a_newer_attempt(
     monkeypatch.setenv(
         "PYROMIND_PROJECT_EXECUTIONS", environment["PYROMIND_PROJECT_EXECUTIONS"]
     )
-    first = sdk_task_correlation(
-        runtime,
+    first = store.resolve_task_correlation(
         project_task_out_id(
             project_id=project.project_id,
             task_id=execution["task_id"],
             attempt=execution["attempt"],
             task_kind="data_preparation",
-        ),
+        )
     )
     assert first.cluster == "test-cluster"
     assert first.execution is not None and first.execution.attempt == 1
@@ -1590,14 +1593,13 @@ async def test_project_callbacks_bind_all_shards_and_preserve_a_newer_attempt(
             attempt=execution["attempt"],
             task_kind="data_preparation",
         )
-    second = sdk_task_correlation(
-        runtime,
+    second = store.resolve_task_correlation(
         project_task_out_id(
             project_id=project.project_id,
             task_id=second_execution["task_id"],
             attempt=second_execution["attempt"],
             task_kind="data_preparation",
-        ),
+        )
     )
     assert second.execution is not None and second.execution.attempt == 2
     await runtime.deliver_external_task_status(
@@ -1680,7 +1682,7 @@ async def test_sdk_retry_clears_only_the_submission_block(sdk_project_runtime):
     runtime._record_execution(store, ready)
     environment = await runtime.platform_sdk_context(scope, context)
     execution = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = sdk_task_correlation(runtime, execution["out_ids"]["data_preparation"])
+    address = store.resolve_task_correlation(execution["out_ids"]["data_preparation"])
     assert address.execution is not None and address.execution.attempt == 2
     runtime._record_execution(store, blocked)
     blocked_environment = await runtime.platform_sdk_context(scope, context)
@@ -1688,7 +1690,7 @@ async def test_sdk_retry_clears_only_the_submission_block(sdk_project_runtime):
         json.loads(blocked_environment["PYROMIND_PROJECT_EXECUTIONS"])[0]["out_ids"][
             "data_preparation"
         ]
-        == execution["out_ids"]["data_preparation"]
+        == address.to_out_id()
     )
     await runtime.deliver_external_task_status(
         scope,
@@ -1755,7 +1757,9 @@ async def test_rejected_project_fork_cannot_change_the_sdk_execution_cluster(
             context=replace(context, x_cluster="foreign-cluster"),
         )
     assert runtime._active[scope].context == before
-    signed = correlation(runtime, await runtime.platform_sdk_context(scope, before))
+    signed = correlation(
+        runtime._store(scope), await runtime.platform_sdk_context(scope, before)
+    )
     assert signed.cluster == before.x_cluster
 
 
@@ -1771,7 +1775,7 @@ async def test_all_issued_sdk_task_kinds_can_join_the_persisted_task_contract(tm
                 scope,
                 task_id="sdk-" + kind,
                 status="Pending",
-                correlation=sdk_task_correlation(runtime, address),
+                correlation=runtime._store(scope).resolve_task_correlation(address),
                 trusted_platform=True,
             )
         tasks = FileProductStore(tmp_path / scope).load_snapshot().external_tasks

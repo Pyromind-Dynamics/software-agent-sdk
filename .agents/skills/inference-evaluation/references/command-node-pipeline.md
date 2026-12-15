@@ -2,7 +2,7 @@
 
 用 `pyromind_common.platform.evaluation_core.EvaluationOptions.model_validate(...)` 校验业务参数，
 再传给 `pyromind_common.platform.evaluation.stage_evaluation(...)`。
-以下为 EvaluationOptions 的业务参数示例，不是 `studio.create()` 的直接参数。
+以下示例只用于配置 `EvaluationOptions`。
 `gpu_product`、`gpu_count` 使用当前节点定义及本轮资源核验的结果，不从示例猜测卡型；
 先取得当前节点的允许值，再准备工作流。
 
@@ -80,25 +80,23 @@ print(staged.replay_declaration_path)
 
 将 `staging.local` 放在当前工作区内，用工作区相对路径调用
 `validate_workflow_dsl(dsl_path=staged.workflow_path.relative_to(root), name=staged.name)`。
-校验未提供实际图时停止。从返回的 `validated_workflow_path` 读取实际图，客户端从
-`pyromind_sdk` 导入；Init 和 Eval 使用本次 `evaluation` 关联值。Project 任务使用对应
-task/attempt 提供的完整关联值。提交前通过原 `replay_declaration_path` 为实际校验图附加
-声明；跨 terminal 沿用准备时打印的 manifest 路径，不重新 stage，也不改节点、边或冻结资产。
+缺少校验回执时停止。将工具返回的 `validated_workflow_path` 和准备阶段的
+`replay_declaration_path` 原样交给提交函数，沿用原冻结资产。Init 和 Eval 使用本次
+`evaluation` 关联值。Project 任务使用对应 task/attempt 提供的完整关联值。
 
 ```python
 import json
 import os
-from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.evaluation import bind_evaluation_replay
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text())
-workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id)
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id,
+        replay_declaration_path=replay_declaration_path,
+    )
 print(json.dumps({"task_id": task.task_id, "status": task.status}))
 ```
 
@@ -111,7 +109,7 @@ checkpoint 的 lora 适配器使用 ModelMergeLoraNode → Inference → CPU。
 LoRA 评测的合并模型写入本轮评测目录，评分回执记录原适配器路径。
 服务端连接 Inference.endpoint 与 CustomCommandCPUNode.param，CPU 通过
 直接的小写 `$param` 请求内部服务。CPU 不启动或安装 vLLM，不需要外部部署 API Key。
-需要同步画布时使用同一份冻结 DSL，提交的是校验 Tool 保存到返回路径的实际图。
+需要同步画布时使用同一份冻结 DSL。
 
 输出包括 progress.json、processed.jsonl、report.json、predictions.jsonl、metrics.json 和
 独立 evaluation_report.html。request_count 是累计请求尝试数，current_request_count 是本次尝试数，

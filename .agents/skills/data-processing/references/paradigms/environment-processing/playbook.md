@@ -3,7 +3,7 @@
 渲染用 `pyromind_common.platform.preparation.prepare_edp_render`，分片执行用
 `pyromind_common.platform.environment.prepare_edp_shard`，聚合用
 `pyromind_common.platform.preparation.prepare_edp_aggregate`。
-各阶段通过 `validate_workflow_dsl` 校验后，由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+各阶段通过 `validate_workflow_dsl` 校验后，由 `pyromind_common.platform.workflows.submit_validated_workflow` 提交。
 保留每片回执，部分成功后不整批重投。
 
 - **定位**:编排类的具体场景数据处理——单条数据的处理要在数据自带的
@@ -50,10 +50,10 @@ runner,改用模式 B 对话组装。
   Worker 使用 `--api-key` 创建原生 SDK client，不传当前请求 Cookie/JWT。
 - 解题 profile 按需使用当前环境的 `LLM_BASE_URL` / `LLM_AUTH_TOKEN` / `LLM_MODEL`，
   runner 通过 `--set` 接收，与 profile 的 `{secret:...}` 声明对应；纯环境 profile
-  不要求 LLM。不要把明文密钥写进对话、manifest、脚本或冻结图。
-- 含 runtime 环境声明的图必须通过普通 `submit_workflow` / `submit_workflow_batch`：
-  helper 只在 SDK POST 前复制图并绑定必要环境值，最终 Studio 任务定义可能保存这些
-  command 环境。这不是 Secret 服务，不保存、打印或回传绑定后的请求图。
+  不要求 LLM。不要把明文密钥写进对话、manifest、脚本或冻结 DSL。
+- 含 runtime 环境声明的工作流必须通过普通 `submit_validated_workflow` / `submit_validated_workflows`：
+  helper 只在 SDK POST 前绑定必要环境值，最终 Studio 任务定义可能保存这些
+  command 环境。这不是 Secret 服务，不保存、打印或回传绑定后的请求。
 
 ---
 
@@ -181,9 +181,8 @@ EDP 分片任务的业务参数：
 使用 `StagingDirectory(local, storage=<manifest父目录>/<run UUID>)`，再调用
 `pyromind_common.platform.environment.prepare_edp_shard(options, manifest=..., staging=..., runtime_dir=..., run_id=...,
 platform_env=..., cluster=...)`。`runtime_dir` 指向 `scripts/edp`。
-冻结文件发布到对应 Storage 位置后，将图转 DSL 交给保留的 `validate_workflow_dsl`，
-读取实际校验图，再用 `pyromind_common.platform.workflows.submit_workflow` 创建一次；不要把含环境声明的图直接交给
-`studio.create`。
+冻结文件发布到对应 Storage 位置后，用返回的 `workflow_path` 和 `name` 调用 `validate_workflow_dsl`。
+将校验回执 `validated_workflow_path` 原样交给 `pyromind_common.platform.workflows.submit_validated_workflow` 创建一次。
 
 - Kafka 终态回调自动唤醒会话(Succeeded/Failed),随后查看
   `<output_dir>/run/verdicts.jsonl`(task_id / verdict / exit_code /
@@ -217,7 +216,7 @@ EDP 分片任务的业务参数（片数按样本结果和已授权资源选择�
   `pyromind_common.platform.environment.select_edp_manifests(options, shard_index=bytes)`，按选定路径逐片准备和校验。
   每片独立 workflow/output_dir/终态回调；`shard_count` 省略 = 1，
   资源和任务配额允许时可传 2–5，输入模型拒绝超过 5 片。
-- 可以使用 `pyromind_common.platform.workflows.submit_workflow_batch` 依次提交实际校验图。首次提交失败后立即停止，
+- 可以使用 `pyromind_common.platform.workflows.submit_validated_workflows` 按顺序传入各分片的校验回执。首次提交失败后立即停止，
   `WorkflowBatchSubmissionError.accepted` 保留已受理的响应；按顺序对应准备结果，
   保存每片真实 task ID、run ID、manifest、输出目录。后续未提交的片不要记为运行中，
   部分成功后不整批重投。

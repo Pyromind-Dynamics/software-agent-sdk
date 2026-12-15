@@ -36,6 +36,7 @@ from pyromind_agent_server.echomind_publication import (
     PublicationValidationError,
     PublishedGraph,
     compile_working_graph,
+    validate_for_publication,
 )
 from pyromind_agent_server.echomind_runtime_slots import (
     RuntimeHealth,
@@ -54,8 +55,13 @@ from pyromind_common.platform.workflow_replay import (
     prepare_replay_binding,
     replay_runtime_config,
 )
+from pyromind_runtime.application.checkpoint_summary import comparison_evidence
 from pyromind_runtime.application.consolidation_evidence import (
     select_consolidation_evidence,
+)
+from pyromind_runtime.application.model_evaluation_plan import (
+    uses_managed_checkpoint_eval,
+    with_checkpoint_selection,
 )
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.dashboards import DashboardContext, DashboardTemplate
@@ -81,6 +87,11 @@ from ..pyromind_runtime.test_native_evaluation_evidence import (
 )
 
 
+_REWARD = b'{"judge_kind":"code"}'
+_VALIDATION = b'{"id":"case","answer":"yes"}'
+_ORDER = ["mean_overall_score", "pass_rate"]
+
+
 @pytest.fixture(params=["comparison"])
 def evaluation_shape(request):
     return request.param
@@ -91,6 +102,14 @@ def native_setup(
     native_evidence, project, tmp_path, monkeypatch, request, evaluation_shape
 ):
     store, approved, original = native_evidence
+    if evaluation_shape == "reward":
+        evaluator = next(n for n in project.graph.nodes if n.type == "evaluator")
+        evaluator.config["resources"].append(
+            {"id": "test", "uri": "/workspace/data/test.jsonl"}
+        )
+        evaluator.config["tasks"].append(
+            {"id": "test", "inputs": [{"name": "eval_data", "resource_id": "test"}]}
+        )
     project = ProjectStore(tmp_path).save(
         project.model_copy(
             update={
@@ -117,6 +136,15 @@ def native_setup(
     approved_data["plan"]["resources"][1]["storage_path"] = (
         "/workspace/data/fixed.jsonl"
     )
+    if evaluation_shape == "reward":
+        train = next(t for t in approved_data["plan"]["tasks"] if t["id"] == "train")
+        train["inputs"] = [{"name": "training_validation", "resource_id": "data"}]
+        approved_data["reward_bundle"] = {
+            "approval_id": "approved",
+            "manifest_digest": sha256(_REWARD).hexdigest(),
+            "snapshot": {"storage_ref": "/reward"},
+            "cluster": scope["route"],
+        }
     if evaluation_shape != "comparison":
         approved_data["plan"]["tasks"] = [
             task
@@ -148,6 +176,10 @@ def native_setup(
         if evaluation_shape in {"explicit", "ambiguous"}:
             approved_data["plan"]["tasks"].append({**direct, "id": "eval_other"})
     approved = ProjectView.model_validate(approved_data)
+    if approved.reward_bundle:
+        plan = with_checkpoint_selection(approved.plan, frozen_reward=True)
+        approved = approved.model_copy(update={"plan": plan})
+        assert uses_managed_checkpoint_eval(approved)
     snapshot = store.load_snapshot.return_value
     tasks = tuple(
         task.model_copy(
@@ -228,11 +260,18 @@ def native_setup(
         preparation_policy=store.preparation_policy(),
     )
     monkeypatch.setattr(echomind_consolidation, "FileProductStore", lambda _: store)
+    reward = approved.reward_bundle
+    binding = (
+        {"frozen_reward": reward.approval_result()["frozen_reward"]} if reward else {}
+    )
     config = original.config.model_copy(
         update={
+            **binding,
             "training_run": f"{scope['project']}:train:1",
             "sample_data": "/workspace/data/fixed.jsonl",
-            "node_id": "eval_final" if evaluation_shape == "explicit" else "eval",
+            "node_id": "eval_final"
+            if evaluation_shape in {"explicit", "reward"}
+            else "eval",
         }
     )
     script = b"print('score the frozen dataset')\n"
@@ -245,7 +284,7 @@ def native_setup(
         training_run=config.training_run,
         training_node="train",
         directory="/workspace/train",
-        config={"node_id": config.node_id, "managed": True},
+        config={"node_id": config.node_id, "managed": True, **binding},
     )
     attempt, _ = ledger.register(
         **ledger_scope,
@@ -266,6 +305,20 @@ def native_setup(
             "script_sha256": sha256(script).hexdigest(),
             "report_path": "/evaluations/reports/run-20/report.html",
             "metrics_path": "/evaluations/reports/run-20/metrics.json",
+            **(
+                {
+                    "reward_manifest_sha256": reward.manifest_digest,
+                    "dataset_sha256": sha256(_VALIDATION).hexdigest(),
+                    "verified_sample_ids_sha256": sha256(b'["case"]').hexdigest(),
+                    "aggregate_metrics": {
+                        "mean_overall_score": 0.9,
+                        "pass_rate": 1,
+                        "ranking_order": _ORDER,
+                    },
+                }
+                if reward
+                else {}
+            ),
             "verified_execution": {
                 "run_id": 20,
                 "training_run": config.training_run,
@@ -277,6 +330,16 @@ def native_setup(
         },
     )
     (watch,) = ledger.watches(ledger_scope["owner"], ledger_scope["route"])
+    comparison = {}
+    if reward:
+        rows = ledger.attempts(**ledger_scope)
+        steps = ledger.remember_watch_steps(watch, {config.step})
+        comparison = {
+            "reports": comparison_evidence(watch, rows, steps),
+            "ranking_order": _ORDER,
+        }
+    elif evaluation_shape == "direct":
+        comparison = {"ranking_order": ["-loss", "accuracy"]}
     ledger.record_summary(
         watch,
         {
@@ -284,6 +347,7 @@ def native_setup(
             "selected_model": config.model_path,
             "attempt_ids": [attempt],
             "path": "/evaluations/reports/comparison.json",
+            **comparison,
         },
     )
     return SimpleNamespace(
@@ -306,7 +370,9 @@ def context(native_setup):
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
-@pytest.mark.parametrize("evaluation_shape", ["comparison", "direct"], indirect=True)
+@pytest.mark.parametrize(
+    "evaluation_shape", ["comparison", "direct", "reward"], indirect=True
+)
 def test_native_recipe_compiles_adopts_and_passes_production_validation(
     native_setup,
     context,
@@ -321,17 +387,22 @@ def test_native_recipe_compiles_adopts_and_passes_production_validation(
     assert context.evidence == evidence
     assert evidence.eval.native_evaluation == native
     assert native.task_id == (
-        "eval_final" if case.evaluation_shape == "direct" else "comparison"
+        "comparison" if case.evaluation_shape == "comparison" else "eval_final"
     )
     assert evidence.eval.task_id == "20" and "sdk:30" not in (
         case.store.load_workflow_execution_requests()
     )
+    files = {
+        native.script_uri: case.script,
+        "/workspace/reward/manifest.json": _REWARD,
+        "/workspace/data/fixed.jsonl": _VALIDATION,
+    }
     reference = consolidation_evaluation_reference(
         None,
         evidence,
         case.context,
         store=case.store,
-        read_asset=lambda _: case.script,
+        read_asset=files.__getitem__,
     )
     runtime = native_evaluation_runtime(native)
     assert reference["runtime_candidate"] == runtime
@@ -371,6 +442,50 @@ def test_native_recipe_compiles_adopts_and_passes_production_validation(
     evaluator = next(node for node in published.nodes if node.type == "evaluator")
     assert evaluator.config["evaluator_runtime"] == runtime
     assert runtime["checkpoint_mode"] == "all_saved"
+    if case.evaluation_shape == "direct":
+        assert runtime["native_evaluation"]["ranking_order"] == ["-loss", "accuracy"]
+    if reward := case.approved.reward_bundle:
+        snapshot = runtime["native_evaluation"]
+        assert (
+            snapshot["config"]["frozen_reward"]
+            == reward.approval_result()["frozen_reward"]
+        )
+        assert snapshot["dataset_sha256"] == sha256(_VALIDATION).hexdigest()
+        assert snapshot["ranking_order"] == _ORDER
+        assert evaluator.inputs["validation_dataset"].binding.value == (
+            "/workspace/data/fixed.jsonl"
+        )
+        for removed in ("checkpoint_mode", "development_evidence", "frozen_reward"):
+            changed = adopted.model_copy(deep=True)
+            node = next(n for n in changed.graph.nodes if n.type == "evaluator")
+            runtime_config = node.config["evaluator_runtime"]
+            if removed == "frozen_reward":
+                runtime_config["native_evaluation"]["config"].pop(removed)
+            elif removed == "checkpoint_mode":
+                runtime_config.pop(removed)
+            else:
+                node.config.pop(removed)
+            assert any(
+                issue.code == "frozen_evaluation_invalid"
+                for issue in validate_for_publication(
+                    changed, publication_mode="production"
+                )
+            )
+        assert (
+            native_consolidation_evaluations(
+                case.root, case.approved.model_copy(update={"reward_bundle": None})
+            )
+            == ()
+        )
+        files["/workspace/data/fixed.jsonl"] = b"changed"
+        with pytest.raises(ValueError, match="validation dataset"):
+            consolidation_evaluation_reference(
+                None,
+                evidence,
+                case.context,
+                store=case.store,
+                read_asset=files.__getitem__,
+            )
     train = next(node for node in published.nodes if node.type == "train")
     assert train.config["train_runtime"]["checkpoint_evaluation"] is True
 

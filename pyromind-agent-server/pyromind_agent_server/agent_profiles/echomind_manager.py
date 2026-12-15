@@ -102,7 +102,8 @@ PREPARE_INIT_HANDOFF = """Verify the SDK Init receipt in prepare-init.json. Duri
 Prepare, use only this receipt to track Init, including on callbacks. Do not read
 or write the Project execution ledger before activation. If the receipt is missing,
 recover it from the accepted task without resubmitting. Reconcile uncertain
-submissions with Studio first. Report the task ID, wait for the terminal callback,
+submissions with client.studio.list_tasks_by_out_id(out_id) and callbacks.
+Report the task ID, wait for the terminal callback,
 then verify the predictions and continue the user's request."""
 
 PLATFORM_SUBMISSION_HANDOFF = """Use the conversation write/edit tools with relative
@@ -124,7 +125,8 @@ the validated workflow in the same turn. The next terminal call reads the latest
 ledger for task attribution. out_id and is_current_turn describe records, not
 submission permission. Do not add a stop condition that waits for a scheduled
 turn or a new submission credential. If a create result is uncertain,
-check Studio for the earlier job. Reuse a matching job, or submit in this turn
+check client.studio.list_tasks_by_out_id(out_id) and callbacks. Multiple jobs
+can share an out_id. Reuse a verified match, or submit in this turn
 once reconciliation confirms the job was not created. If the result remains
 ambiguous, explain what could not be verified. Inspect status when needed to
 reconcile a missing or conflicting receipt or callback. Rely on callbacks for
@@ -163,11 +165,13 @@ final exporter and successful Train bindings. Reuse the frozen recipe to validat
 new batches in the conversation sandbox during execution plan consolidation."""
 
 _EVAL_DELIVERY = """Read inference-evaluation for Project evaluations.
-For a bound Frozen Reward, follow frozen-reward-evaluation through Studio.
-Run inference separately on every saved checkpoint with the same validation
-split and frozen Reward. Do not register a native Watch for these projects.
-
-For all other Projects use run_checkpoint_eval for checkpoints and independent tests.
+Use one managed Watch per Train attempt, including Projects with a frozen Reward.
+Use the same fixed evaluation file as the baseline for checkpoint comparison.
+Runtime binds the approved Reward snapshot to each platform inference job.
+Do not submit separate Studio inference jobs for watched checkpoints.
+For historical Frozen Reward plans already approved with standalone Studio
+selection and no managed Watch, follow their existing frozen-reward-evaluation
+receipts without starting a second evaluation path.
 Before submitting each Train attempt, register run_checkpoint_eval(operation="watch")
 once and verify managed=true. Use training_run "<project_id>:<Train task ID>:<attempt>",
 training_node equal to the Train task ID, node_id equal to the downstream Eval
@@ -184,8 +188,9 @@ adapter identity and model_path as its verified merge with this run's base model
 Record step, kind (checkpoint/test), job_id, run_id and workflow_id when present.
 Inspect the same attempt to recover status and ATIF paths for report delivery.
 
-After Train succeeds, reconcile all saved steps against verified platform results
-for either protocol. Missing, pending or failed evaluations block selection.
+After Train succeeds, reconcile all saved steps against verified platform results.
+Missing, pending or failed evaluations block selection. Use one comparison report
+and its selected model. Only run an independent test if explicitly approved.
 Never substitute terminal scoring, CPU score, eval_step_n.jsonl, training metrics
 or the final model for checkpoint Eval. Use the registered selection report and
 selected_model from validation before running any independent test.
@@ -212,11 +217,11 @@ Respect sample reviews. Use ask_user for
 decisions outside the approved scope. For a bound Reward use get_project_reward,
 its Studio entry alone at weight 1, and frozen-reward-evaluation.
 
-For Dataset and Train platform submissions use
-pyromind_common.platform.workflows.submit_workflow
+For Dataset and Train, validate workflow.py with validate_workflow_dsl.
+Pass the returned validated_workflow_path unopened to
+pyromind_common.platform.workflows.submit_validated_workflow
 from the main terminal with the matching PYROMIND_PROJECT_EXECUTIONS entry.
-Use a listed legacy submission tool only for a documented SDK gap and pass
-plan_task_id. Continue independent work when its inputs are ready. For each
+Continue independent work when its inputs are ready. For each
 attempt record business_status, decision, next_action, verified_outputs by
 declared name and raw evidence_paths as absolute /workspace paths. Preserve
 actual platform IDs, sample counts and output locations. Bind Train to the
@@ -286,9 +291,9 @@ base model; use another model or Train checkpoint only when the user selected it
 If that selection needs preparation, generate the model preparation workflow DSL
 yourself and call validate_workflow_dsl. Choose a fresh, isolated complete-model
 output directory. Propose with model_preparation={"workflow_path": the returned
-validated_workflow_path, "output_model_path": that directory}. Preserve the exact
-validated graph and its approved inputs; the engine freezes and executes the
-reviewed graph, follows its task and verifies the complete model before deployment.
+validated_workflow_path, "output_model_path": that directory}. Keep the validation
+receipt and approved inputs unchanged. The engine freezes and runs the approved
+workflow, follows its task and verifies the complete model before deployment.
 On preparation failure, inspect the structured receipt, revise and validate a new
 workflow, then propose the corrected resource plan. Keep unknown submissions on
 their existing task until reconciled. The user reviews and confirms every new
@@ -332,8 +337,9 @@ Submit the smallest plan meeting the goal via set_preparation_plan(plan,
 entry_task_id). Capture confirmed inputs, scope, acceptance conditions and
 outputs. Reference external resources by resource_id and upstream artifacts
 by task_id/output_name. Use source_batch for original data, base_model for
-the training base, training_validation for a fixed training validation file
-when agreed, and eval_data for independent evaluation. Record label source
+the training base, training_validation for the fixed validation file used
+by Init and every checkpoint, and eval_data only for an explicitly requested
+independent test. Keep training examples separate. Record label source
 and split policy. Keep optional extensions in notes. Defer checks requiring
 the training runtime until execution when they do not affect the decision.
 Use start_execution=true for an authorized run, false for planning only.

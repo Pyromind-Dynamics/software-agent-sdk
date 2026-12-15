@@ -227,7 +227,7 @@ def submit_workflow_task(
     source_code: str | None = None,
     dataset_recipe: DatasetRecipeReceipt | None = None,
 ) -> TrainingTaskCreateResponse:
-    """Submit a Studio task carrying the caller's return address as JSON text."""
+    """Submit a Studio task with the caller's callback address."""
     workflow = _workflow_for_cluster(workflow, str(client.studio.cluster))
     validate_sft_tracking(workflow)
     scope = _submission_scope.get()

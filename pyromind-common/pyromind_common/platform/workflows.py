@@ -19,13 +19,18 @@ from urllib.parse import urlsplit
 import httpx
 from filelock import FileLock
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
-from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk import (
+    DslSubmissionUnknownError,
+    DslSubmissionValidationError,
+    PyroMindAPIClient,
+)
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import (
     TrainingTaskCreateRequest,
     TrainingTaskCreateResponse,
 )
 from pyromind_sdk.client.storage import StorageClient
+from pyromind_sdk.client.workflow import DslConverter
 from requests import RequestException
 from requests.adapters import HTTPAdapter
 
@@ -63,8 +68,10 @@ from pyromind_common.platform.workflow_paths import (
 )
 from pyromind_common.platform.workflow_replay import (
     attach_replay_declaration,
+    bind_node_replay,
     detach_replay_declaration,
     strip_studio_out_id,
+    workflow_sha256,
 )
 
 
@@ -100,7 +107,17 @@ class WorkflowPreparationError(ValueError):
 
 
 class WorkflowSubmissionUncertain(RuntimeError):
-    """The create response did not establish whether the platform accepted it."""
+    """Studio may have accepted the submission. Reconcile before resubmitting."""
+
+    def __init__(
+        self, message: str, *, out_id: str, trace_id: str | None = None
+    ) -> None:
+        self.out_id = out_id
+        self.trace_id = trace_id
+        super().__init__(
+            f"{message}. Check client.studio.list_tasks_by_out_id(out_id) "
+            "before submitting again."
+        )
 
 
 _SUBMISSION_ERROR_CATEGORIES = {
@@ -620,6 +637,8 @@ def _record_init_submission(
 def studio_task_request(
     *, name: str, workflow: dict[str, Any], out_id: str
 ) -> TrainingTaskCreateRequest:
+    if not out_id.strip() or len(out_id) > 255:
+        raise ValueError("Studio out_id must contain 1 to 255 characters")
     graph = strip_studio_out_id(workflow)
     execution_argos = graph.get("execution_argos")
     if execution_argos is None:
@@ -634,10 +653,19 @@ def studio_task_request(
 
 
 def create_studio_task(
-    client: PyroMindAPIClient, request: TrainingTaskCreateRequest
+    client: PyroMindAPIClient,
+    request: TrainingTaskCreateRequest,
+    *,
+    dsl: str | None = None,
 ) -> TrainingTaskCreateResponse:
     """Submit through the SDK, with compatibility for older Studio deployments."""
     try:
+        if dsl is not None:
+            return client.studio.submit_dsl(
+                dsl,
+                name=request.name,
+                out_id=request.workflow["execution_argos"][0]["out_id"],
+            )
         return client.studio.create(request)
     except PyroMindAPIError as exc:
         if (
@@ -671,6 +699,22 @@ def _studio_requires_top_level_out_id(client: PyroMindAPIClient) -> bool:
     return isinstance(required, list) and "out_id" in required
 
 
+def _matches_validated_dsl(
+    dsl: str, name: str, prepared: dict[str, Any], *, standalone_run: bool
+) -> bool:
+    # submit_dsl generates a fresh workflow ID and normalizes numeric node IDs.
+    # Project, Dataset and Init receipts can depend on the ID from validation.
+    expected = prepared.copy()
+    if standalone_run:
+        expected.pop("id", None)
+    if expected.keys() != {"name", "nodes", "edges"}:
+        return False
+    source = DslConverter().from_python(dsl, name=name)
+    if any(re.fullmatch(r"0\d+", node["id"]) for node in source["nodes"]):
+        return False
+    return workflow_sha256(source) == workflow_sha256(expected)
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -680,6 +724,7 @@ def submit_workflow(
     dataset_sample_dir: str | Path | None = None,
     init_purpose: Literal["training_plan", "evaluation_only"] = "training_plan",
     init_task_prompt: str | None = None,
+    dsl: str | None = None,
 ) -> TrainingTaskCreateResponse:
     """Submit once and save the accepted Init, dataset or training receipt."""
     if not out_id.strip():
@@ -696,6 +741,20 @@ def submit_workflow(
         (entry for entry in executions if out_id in entry.out_ids.values()),
         None,
     )
+    addresses = (
+        execution.out_ids
+        if execution is not None
+        else TypeAdapter(dict[str, str]).validate_json(
+            os.environ.get("PYROMIND_TASK_CONTEXTS", "{}")
+        )
+    )
+    if "workflow_debug" in addresses:
+        test_mode = any(
+            isinstance(item, dict) and item.get("execution_mode") == "test"
+            for item in workflow.get("execution_argos") or []
+        )
+        if test_mode != (addresses["workflow_debug"] == out_id):
+            raise ValueError("Test mode requires the workflow_debug callback address")
     managed_eval = os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1"
     if (
         managed_eval
@@ -785,9 +844,27 @@ def submit_workflow(
     if execution is not None and execution.requires_checkpoint_watch:
         retain_checkpoints_for_evaluation(prepared)
     request = studio_task_request(name=workflow_name, workflow=prepared, out_id=out_id)
+    if execution is not None or (
+        dsl is not None
+        and not _matches_validated_dsl(
+            dsl,
+            workflow_name,
+            prepared,
+            standalone_run=addresses.get("workflow_run") == out_id,
+        )
+    ):
+        dsl = None
     try:
         with sdk_request_logging():
-            response = create_studio_task(client, request)
+            response = create_studio_task(client, request, dsl=dsl)
+    except DslSubmissionValidationError:
+        raise
+    except DslSubmissionUnknownError as exc:
+        raise WorkflowSubmissionUncertain(
+            "DSL submission result is unconfirmed",
+            out_id=exc.out_id,
+            trace_id=exc.trace_id,
+        ) from None
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             raise PyroMindAPIError(
@@ -796,19 +873,15 @@ def submit_workflow(
             ) from None
         diagnostic = _submission_diagnostic(exc, client.studio.base_url)
         raise WorkflowSubmissionUncertain(
-            "Submission result is unconfirmed; check the platform or callback "
-            f"before submitting again ({diagnostic}). Use client.studio.list() "
-            "to check the submitted name and time, then verify the matching workflow."
+            f"Submission result is unconfirmed ({diagnostic})", out_id=out_id
         ) from None
     except (RequestException, ValidationError, ValueError) as exc:
         diagnostic = _submission_diagnostic(exc, client.studio.base_url)
         raise WorkflowSubmissionUncertain(
-            "Submission result is unconfirmed; check the platform or callback "
-            f"before submitting again ({diagnostic}). Use client.studio.list() "
-            "to check the submitted name and time, then verify the matching workflow."
+            f"Submission result is unconfirmed ({diagnostic})", out_id=out_id
         ) from None
     if not response.task_id:
-        raise WorkflowSubmissionUncertain("Platform returned no task ID")
+        raise WorkflowSubmissionUncertain("Platform returned no task ID", out_id=out_id)
     if execution is None:
         _record_init_submission(
             workflow, out_id, str(response.task_id), init_purpose, init_task_prompt
@@ -1019,3 +1092,89 @@ def submit_debug_workflow(
             except (OSError, ValueError) as exc:
                 raise DebugBudgetPersistenceError(response) from exc
         return response
+
+
+def parse_validation_receipt(
+    receipt: Path, document: bytes, *, debug: bool = False
+) -> dict[str, Any]:
+    """Verify the issued content digest before loading execution parameters."""
+    if (
+        receipt.suffix != ".json"
+        or hashlib.sha256(document).hexdigest() != receipt.stem
+    ):
+        raise ValueError("The validation receipt changed. Revalidate workflow.py.")
+    workflow = json.loads(document)
+    if (
+        not isinstance(workflow, dict)
+        or not isinstance(workflow.get("nodes"), list)
+        or not isinstance(workflow.get("edges"), list)
+    ):
+        raise ValueError("Invalid validation receipt. Revalidate workflow.py.")
+    modes = [
+        item["execution_mode"]
+        for item in workflow.get("execution_argos") or []
+        if isinstance(item, dict) and "execution_mode" in item
+    ]
+    if (debug and modes != ["test"]) or (not debug and "test" in modes):
+        raise ValueError(
+            "Debug requires both a test_mode=True receipt and a debug budget."
+        )
+    return workflow
+
+
+def submit_validated_workflow(
+    client: PyroMindAPIClient,
+    validated_workflow_path: str | Path,
+    *,
+    out_id: str,
+    dsl_path: str | Path | None = None,
+    budget: DebugBudget | None = None,
+    replay_declaration_path: str | Path | None = None,
+    dataset_sample_dir: str | Path | None = None,
+    init_purpose: Literal["training_plan", "evaluation_only"] = "training_plan",
+    init_task_prompt: str | None = None,
+) -> TrainingTaskCreateResponse:
+    """Submit the exact validated definition once, with its execution context."""
+    path = Path(validated_workflow_path)
+    workflow = parse_validation_receipt(
+        path, path.read_bytes(), debug=budget is not None
+    )
+    if budget is not None:
+        if replay_declaration_path is not None or dataset_sample_dir is not None:
+            raise ValueError(
+                "Debug does not accept production replay or dataset inputs"
+            )
+        return submit_debug_workflow(
+            client, workflow, out_id=out_id, budget=budget, validated=True
+        )
+    if replay_declaration_path is not None:
+        workflow = bind_node_replay(
+            workflow, json.loads(Path(replay_declaration_path).read_bytes())
+        )
+    return submit_workflow(
+        client,
+        workflow,
+        out_id=out_id,
+        dsl=Path(dsl_path).read_text(encoding="utf-8-sig")
+        if dsl_path is not None
+        else None,
+        dataset_sample_dir=dataset_sample_dir,
+        init_purpose=init_purpose,
+        init_task_prompt=init_task_prompt,
+    )
+
+
+def submit_validated_workflows(
+    client: PyroMindAPIClient,
+    validated_workflow_paths: Iterable[str | Path],
+    *,
+    out_id: str,
+) -> list[TrainingTaskCreateResponse]:
+    return submit_workflow_batch(
+        client,
+        (
+            parse_validation_receipt(path, path.read_bytes())
+            for path in map(Path, validated_workflow_paths)
+        ),
+        out_id=out_id,
+    )

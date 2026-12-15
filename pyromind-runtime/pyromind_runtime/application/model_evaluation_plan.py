@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 from collections.abc import Mapping
 from pathlib import PurePosixPath
@@ -159,6 +160,61 @@ def checkpoint_training_validation(
     return validation
 
 
+def _selection_training(
+    plan: ExperimentContext, task: ExperimentTask
+) -> ExperimentTask | None:
+    if task.report_output is None or sum(o.kind == "model" for o in task.outputs) != 1:
+        return None
+    models = [item for item in task.inputs if evaluation_role(item) == "model"]
+    dataset = checkpoint_selection_validation(task)
+    if len(models) != 1 or dataset is None:
+        return None
+    [model] = models
+    stages = {
+        stage.id: stage.kind
+        for stage in plan.stages
+        if stage.enabled and not stage.placeholder
+    }
+    train = next((t for t in plan.tasks if t.id == model.task_id), None)
+    if (
+        train is None
+        or stages.get(train.stage_id) != "train"
+        or stages.get(task.stage_id) != "eval"
+        or not any(
+            out.kind == "model" and out.name == model.output_name
+            for out in train.outputs
+        )
+    ):
+        return None
+    validation = checkpoint_training_validation(plan, train)
+    return train if validation and _binding(validation) == _binding(dataset) else None
+
+
+def frozen_checkpoint_training(
+    project: ProjectView, task: ExperimentTask
+) -> ExperimentTask | None:
+    """Identify an approved Studio selection by its Train and validation bindings."""
+    if project.reward_bundle is None or task.kind not in {
+        "model_eval",
+        "checkpoint_eval",
+    }:
+        return None
+    return _selection_training(project.plan, task)
+
+
+def uses_managed_checkpoint_eval(project: ProjectView) -> bool:
+    """Keep approved Frozen Reward Studio plans on their original execution path."""
+    return project.reward_bundle is None or any(
+        task.kind == "analysis"
+        and any(
+            item.name == "checkpoint_source" and item.evaluation_role == "model"
+            for item in task.inputs
+        )
+        and _selection_training(project.plan, task) is not None
+        for task in project.plan.tasks
+    )
+
+
 def _checkpoint_source(train: ExperimentTask) -> str | None:
     outputs = {o.name for o in train.outputs if o.kind == "model"} - {"best_model"}
     for name in (*_CHECKPOINT_OUTPUTS, "final_model"):
@@ -178,7 +234,6 @@ def _new_selection(
         description=(
             "在已批准的训练验证集上评测各 checkpoint。"
             "训练成功且评测收齐后选优，并登记选中模型。"
-            "独立测试使用选中的模型。"
         ),
         inputs=(
             PlanInput(
@@ -210,9 +265,41 @@ def _selection_model(selection: ExperimentTask) -> tuple[ExperimentTask, str] | 
     ), selected.name
 
 
+def _managed_selection(
+    selection: ExperimentTask, train: ExperimentTask, validation: PlanInput
+) -> ExperimentTask:
+    models = [item for item in selection.inputs if evaluation_role(item) == "model"]
+    dataset = checkpoint_selection_validation(selection)
+    if len(models) != 1 or models[0].task_id != train.id or dataset is None:
+        raise ValueError(
+            f"Checkpoint Eval {selection.id} requires one Train model and one "
+            "training_validation input"
+        )
+    [model] = models
+    bindings = {
+        model.name: model.model_copy(
+            update={"name": "checkpoint_source", "evaluation_role": "model"}
+        ),
+        dataset.name: dataset.model_copy(
+            update={"resource_id": validation.resource_id}
+        ),
+    }
+    outputs = selection.outputs
+    if selection.report_output is None:
+        outputs += (PlanOutput(name="selection_report", kind="report"),)
+    return selection.model_copy(
+        update={
+            "kind": "analysis",
+            "inputs": tuple(bindings.get(item.name, item) for item in selection.inputs),
+            "outputs": outputs,
+        }
+    )
+
+
 def with_checkpoint_selection(
     plan: ExperimentContext,
     *,
+    frozen_reward: bool = False,
     preserved_tasks: frozenset[str] = frozenset(),
     ready_selections: frozenset[str] = frozenset(),
 ) -> ExperimentContext:
@@ -239,11 +326,25 @@ def with_checkpoint_selection(
                 for item in task.inputs
             )
         ]
+        validation_refs = {_binding(validation)}
+        if frozen_reward and validation.resource_id:
+            paths = {r.id: r.storage_path for r in plan.resources}
+            validation_refs.update(
+                (key, None, None)
+                for key, path in paths.items()
+                if path == paths[validation.resource_id]
+            )
         selections = [
             task
             for task in consumers
-            if _evaluation_dataset_bindings(task) == {_binding(validation)}
+            if len(data := _evaluation_dataset_bindings(task)) == 1
+            and data <= validation_refs
         ]
+        if frozen_reward and len(selections) > 1:
+            raise ValueError(
+                f"Train {train.id} requires exactly one checkpoint Eval task "
+                "for the fixed validation dataset"
+            )
         tests = [
             task
             for task in consumers
@@ -255,7 +356,7 @@ def with_checkpoint_selection(
         )
         if (
             len(selections) > 1
-            or (selections and not tests)
+            or (selections and not tests and not frozen_reward)
             or (test_ids & preserved_tasks and selection_id not in ready_selections)
             or any(item.task_id in test_ids for item in train.inputs)
         ):
@@ -263,13 +364,23 @@ def with_checkpoint_selection(
         if selections:
             [selection] = selections
             if any(item.task_id in test_ids for item in selection.inputs):
+                if frozen_reward:
+                    raise ValueError(
+                        f"Checkpoint Eval {selection.id} cannot depend on test results"
+                    )
                 continue
             selected = _selection_model(selection)
+            if frozen_reward and selected is None:
+                raise ValueError(
+                    f"Checkpoint Eval {selection.id} requires one selected model output"
+                )
             if selected is None or (
                 selection.id in preserved_tasks and selected[0] != selection
             ):
                 continue
             selection, selected_name = selected
+            if frozen_reward:
+                selection = _managed_selection(selection, train, validation)
         else:
             if selection_id in updated or len(eval_stages) > 1:
                 continue
@@ -391,7 +502,10 @@ def _checkpoint_eval_tasks(
                     item.output_name in _CHECKPOINT_OUTPUTS
                     or (
                         item.name == "checkpoint_source"
-                        and task.id == checkpoint_selection_id(item.task_id)
+                        and (
+                            item.evaluation_role == "model"
+                            or task.id == checkpoint_selection_id(item.task_id)
+                        )
                     )
                 )
                 and any(
@@ -422,7 +536,10 @@ def _checkpoint_eval_tasks(
 
 
 def validate_checkpoint_plan(
-    plan: ExperimentContext, policy: PreparationPolicy
+    plan: ExperimentContext,
+    policy: PreparationPolicy,
+    *,
+    baseline_dataset: str | None = None,
 ) -> None:
     """New managed Train tasks must have exactly one eligible validation Watch."""
     stages = {stage.id: stage.kind for stage in plan.stages if stage.enabled}
@@ -430,11 +547,22 @@ def validate_checkpoint_plan(
     for train in plan.tasks:
         if stages.get(train.stage_id) != "train":
             continue
-        if checkpoint_training_validation(plan, train) is None:
+        validation = checkpoint_training_validation(plan, train)
+        if validation is None:
             raise ValueError(
                 f"Train {train.id} requires one training_validation input for "
                 "platform checkpoint Eval, distinct from train and held-out test data"
             )
+        if baseline_dataset is not None:
+            expected = from_storage_api_path(baseline_dataset)
+            if not any(
+                r.id == validation.resource_id and r.storage_path == expected
+                for r in plan.resources
+            ):
+                raise ValueError(
+                    f"Train {train.id} training_validation must reference the fixed "
+                    f"baseline dataset {expected} via resource_id"
+                )
         if _checkpoint_source(train) is None:
             raise ValueError(
                 f"Train {train.id} requires a model output such as checkpoints or "
@@ -598,7 +726,13 @@ def inference_paths(pipeline: PipelineRun | None) -> tuple[str, str] | None:
 def checkpoint_watch_task(
     project: ProjectView, policy: PreparationPolicy | None, watch: dict
 ) -> ExperimentTask | None:
-    node = watch["config"]["node_id"]
+    config = watch["config"]
+    if config.get("managed"):
+        reward = project.reward_bundle
+        expected = reward.approval_result()["frozen_reward"] if reward else None
+        if config.get("frozen_reward") != expected:
+            return None
+    node = config["node_id"]
     bindings = checkpoint_eval_tasks(project, policy)
     stage_id = next(
         (
@@ -614,7 +748,7 @@ def checkpoint_watch_task(
         stage_id,
         watch["training_node"],
         node_id=node,
-        sample_data=watch["config"].get("sample_data"),
+        sample_data=config.get("sample_data"),
     )
 
 
@@ -644,6 +778,7 @@ def validate_evaluation_inputs(
     *,
     require_bindings: bool = False,
     model_copies: frozenset[tuple[str, str]] = frozenset(),
+    checkpoint_directory: str | None = None,
 ) -> None:
     if require_bindings:
         roles = {evaluation_role(item) for item in task.inputs}
@@ -658,6 +793,18 @@ def validate_evaluation_inputs(
     for item in task.inputs:
         if evaluation_role(item) == "model":
             actual = model
+            if checkpoint_directory is not None:
+                candidate = PurePosixPath(to_storage_api_path(actual))
+                if (
+                    frozen_checkpoint_training(project, task) is None
+                    or candidate.parent.as_posix()
+                    != to_storage_api_path(checkpoint_directory)
+                    or not re.fullmatch(r"checkpoint-(0|[1-9][0-9]*)", candidate.name)
+                ):
+                    raise ValueError(
+                        f"{task.id} requires a checkpoint from this Train attempt"
+                    )
+                continue
         elif evaluation_role(item) == "dataset":
             actual = dataset
         else:

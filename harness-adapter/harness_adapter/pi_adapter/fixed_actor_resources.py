@@ -191,7 +191,12 @@ def prepare_actor_sdk(workspace: ActorWorkspace) -> str:
         sdk = distribution("pyromind-sdk")
         if sdk.version != PLATFORM_SDK_VERSION or not sdk.files:
             raise RuntimeError("Host SDK does not match the Actor SDK version")
-        archive = Path(directory) / f"actor-sdk-{sdk.version}-{bundle.version}.zip"
+        protobuf = distribution("protobuf")
+        protobuf_files = protobuf.files
+        if not protobuf_files:
+            raise RuntimeError("Missing protobuf sources for the Actor SDK")
+        version = f"{sdk.version}-{bundle.version}-{protobuf.version}"
+        archive = Path(directory) / f"actor-sdk-{version}.zip"
 
         def content() -> bytes:
             with ZipFile(archive, "w", ZIP_DEFLATED) as target:
@@ -209,15 +214,23 @@ def prepare_actor_sdk(workspace: ActorWorkspace) -> str:
                         and entry.name not in {"direct_url.json", "uv_cache.json"}
                     ):
                         target.write(str(sdk.locate_file(entry)), str(entry))
+                # The Actor can run on a different architecture from the host.
+                for entry in protobuf_files:
+                    if (
+                        entry.parts[:2] == ("google", "protobuf")
+                        and entry.suffix == ".py"
+                    ) or (
+                        entry.parts[0] == f"protobuf-{protobuf.version}.dist-info"
+                        and entry.name in {"METADATA", "LICENSE"}
+                    ):
+                        target.write(str(protobuf.locate_file(entry)), str(entry))
             return archive.read_bytes()
 
         remote = (
             PurePosixPath(workspace.storage_path + PYROMIND_AGENT_RESOURCES_ROOT)
             / archive.name
         )
-        sdk_dir = (
-            f"/tmp/pyromind-actor-sdk-bundle-{PLATFORM_SDK_VERSION}-{bundle.version}"
-        )
+        sdk_dir = f"/tmp/pyromind-actor-sdk-bundle-{version}"
         _prepare_cached_file(
             workspace,
             remote,

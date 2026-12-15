@@ -67,7 +67,7 @@ write_split(output_dir / "val.jsonl", val_rows, val_image_root)
 需要平台 run 目录、`report.json` 或冻结运行时时才走这里：
 
 用 `pyromind_common.platform.preparation.prepare_cleaning` 冻结脚本和工作流，
-调用 `validate_workflow_dsl` 校验，再由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+调用 `validate_workflow_dsl` 校验，再由 `pyromind_common.platform.workflows.submit_validated_workflow` 提交。
 
 1. [cleaning-utils-api.md](cleaning-utils-api.md) 是正常清洗任务中唯一的
    Utils 契约。读取它和 [example_clean_script.py](example_clean_script.py)
@@ -89,7 +89,7 @@ write_split(output_dir / "val.jsonl", val_rows, val_image_root)
 5. 只有平台或进程中断且脚本逻辑正确时，才传原 `input_path` 和
    `resume_run_id` 恢复；恢复时不传新脚本。Pending/Running 时等待 callback，
    不重复提交。
-6. 提交返回不透明 400 时，核对实际图、输入、冻结资产及平台错误，修复后重试。
+6. 提交返回不透明 400 时，核对 DSL、输入、冻结资产及平台错误，修复后重试。
    平台确实不可用且原任务允许本地交付时，按默认沙箱路径完成转换并说明限制；
    原目标需要 Studio 回执时保留真实阻塞，不以本地成功代替平台完成。
 

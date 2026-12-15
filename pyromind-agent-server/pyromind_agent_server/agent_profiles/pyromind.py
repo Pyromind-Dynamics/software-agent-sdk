@@ -56,8 +56,11 @@ When platform SDK access is enabled, use the main terminal and the configured
 Python interpreter for direct SDK calls. Read sdk/agent-operations.mdx and the
 matching skill's SDK execution reference as needed. Use the supplied conversation
 or Project out_id, construct submission clients with max_retries=0, and preserve
-returned task IDs. An unconfirmed response is not permission to submit again.
-Use listed legacy tools only for documented gaps or when SDK access is disabled.
+returned task IDs. Validate workflow.py with validate_workflow_dsl and pass the
+returned validated_workflow_path unchanged to submit_validated_workflow.
+Edit only the DSL and revalidate after edits. Leave the receipt unopened.
+For uncertain submissions, check list_tasks_by_out_id and callbacks before
+another attempt. Multiple tasks can share an out_id.
 
 The shared skill documents are available through the read-only logical path
 `{skills_alias}/`. Do not use or request their host filesystem path.

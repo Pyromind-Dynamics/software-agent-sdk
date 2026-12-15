@@ -4,7 +4,7 @@
 
 ## 1.1 功能概述
 
-生成训练节点使用的 `wandb_config`。新建工作流的 DSL 构造器和 XYFlow 的 `data.nodeType` 均使用 `PyroMindWandbConfigBuilderNode`。
+生成训练节点使用的 `wandb_config`。新建工作流的 DSL 构造器使用 `PyroMindWandbConfigBuilderNode`。
 
 此节点对应上海 WORB 实例。查询训练 run、loss 曲线和报告时，使用实例地址 [上海 WORB](https://worb-cn-east-1.pyromind-asia.cn/)。
 

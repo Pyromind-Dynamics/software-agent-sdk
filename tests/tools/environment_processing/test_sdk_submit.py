@@ -5,10 +5,12 @@ from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 import pytest
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform.credentials import materialize_runtime_environment
 from pyromind_common.platform.environment import (
     EdpSubmitOptions,
+    PreparedEdpShard,
     prepare_edp_shard,
     select_edp_manifests,
 )
@@ -19,6 +21,11 @@ from pyromind_common.platform.workflows import (
     submit_workflow,
     submit_workflow_batch,
 )
+
+
+def _shard_workflow(prepared: PreparedEdpShard) -> dict:
+    assert prepared.workflow_path.read_text() == prepared.dsl
+    return DslConverter().from_python(prepared.dsl, name=prepared.name)
 
 
 def test_solver_shard_freezes_runner_without_credentials(
@@ -35,7 +42,7 @@ def test_solver_shard_freezes_runner_without_credentials(
         platform_env="pre",
         cluster="us-west-1#pre",
     )
-    command = prepared.workflow["nodes"][0]["data"]["config"]["command"]
+    command = _shard_workflow(prepared)["nodes"][0]["data"]["config"]["command"]
     assert prepared.output_dir == f"/workspace/edp/batch-001/{edp_run_id}"
     assert prepared.run_id == edp_run_id
     assert prepared.resumed is False
@@ -49,7 +56,7 @@ def test_solver_shard_freezes_runner_without_credentials(
     assert frozen_inputs["manifest"] == "/edp/batch-001/manifest.jsonl"
     assert "pyromind_common/__init__.py" in frozen_inputs["assets"]
     assert (edp_staging.local / "sandbox_runner.py").is_file()
-    persisted = json.dumps(prepared.workflow) + "".join(
+    persisted = prepared.dsl + "".join(
         path.read_text() for path in edp_staging.local.rglob("*") if path.is_file()
     )
     assert "test-platform-key" not in persisted
@@ -76,7 +83,7 @@ def test_environment_only_shard_needs_no_model_credentials(
         cluster="us-west-1",
     )
     bound = materialize_runtime_environment(
-        prepared.workflow,
+        _shard_workflow(prepared),
         {
             "PYROMIND_API_KEY": "platform-key",
             "PYROMIND_BASE_URL": "https://platform.example/api",
@@ -86,7 +93,7 @@ def test_environment_only_shard_needs_no_model_credentials(
     assert "LLM_" not in command
     assert "export PYROMIND_API_KEY=platform-key" in command
     assert "--dedup-by-image" in command
-    assert "platform-key" not in json.dumps(prepared.workflow)
+    assert "platform-key" not in prepared.dsl
 
 
 def test_resume_uses_frozen_runtime_and_rejects_tampering(
@@ -108,7 +115,7 @@ def test_resume_uses_frozen_runtime_and_rejects_tampering(
     )
     assert resumed.run_id == original.run_id
     assert resumed.output_dir == original.output_dir
-    assert resumed.workflow["id"] != original.workflow["id"]
+    assert resumed.name != original.name
     assert resumed.resumed is True
     assert (edp_staging.local / "sandbox_runner.py").read_text() == (
         "print('frozen runner')\n"
@@ -271,7 +278,7 @@ def test_prepared_shard_reaches_native_sdk_http_with_api_key_only(
     )
 
     response = submit_workflow(
-        direct_sdk, prepared.workflow, out_id="signed-edp-context"
+        direct_sdk, _shard_workflow(prepared), out_id="signed-edp-context"
     )
 
     assert response.task_id == "edp-native-101"
@@ -283,7 +290,7 @@ def test_prepared_shard_reaches_native_sdk_http_with_api_key_only(
     assert headers["authorization"] == "Bearer test-ticket"
     assert len(studio_http.token_requests) == 1
     assert "cookie" not in headers
-    assert payload["workflow"]["execution_argos"][0]["out_id"] == "signed-edp-context"
+    assert payload["workflow"]["execution_argos"] == [{"out_id": "signed-edp-context"}]
     command = payload["workflow"]["nodes"][0]["data"]["config"]["command"]
     assert "export PYROMIND_API_KEY=worker-api-key" in command
     assert '--api-key "$PYROMIND_API_KEY"' in command
@@ -294,8 +301,8 @@ def test_prepared_shard_reaches_native_sdk_http_with_api_key_only(
         assert "export LLM_AUTH_TOKEN=worker-model-key" in command
     else:
         assert "LLM_" not in command
-    assert "worker-api-key" not in json.dumps(prepared.workflow)
-    assert "worker-model-key" not in json.dumps(prepared.workflow)
+    assert "worker-api-key" not in prepared.dsl
+    assert "worker-model-key" not in prepared.dsl
 
 
 def test_native_sdk_shard_batch_stops_after_failure_and_keeps_first_task(
@@ -349,7 +356,7 @@ def test_native_sdk_shard_batch_stops_after_failure_and_keeps_first_task(
     with pytest.raises(WorkflowBatchSubmissionError) as error:
         submit_workflow_batch(
             direct_sdk,
-            (shard.workflow for shard in prepared),
+            (_shard_workflow(shard) for shard in prepared),
             out_id="signed-edp-context",
         )
 
@@ -357,6 +364,6 @@ def test_native_sdk_shard_batch_stops_after_failure_and_keeps_first_task(
     assert isinstance(error.value.error, WorkflowSubmissionUncertain)
     assert len(studio_http.requests) == 2
     assert [payload["name"] for _, payload in studio_http.requests] == [
-        shard.workflow["name"] for shard in prepared[:2]
+        shard.name for shard in prepared[:2]
     ]
-    assert all("worker-api-key" not in json.dumps(shard.workflow) for shard in prepared)
+    assert all("worker-api-key" not in shard.dsl for shard in prepared)

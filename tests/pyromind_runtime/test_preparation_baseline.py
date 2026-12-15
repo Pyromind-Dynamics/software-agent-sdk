@@ -39,7 +39,7 @@ from pyromind_runtime.ports.storage import (
 )
 from pyromind_runtime.ports.workflow_submission import ExternalTaskQueryPort
 
-from .fake_adapter import FakeAdapter, sdk_task_correlation
+from .fake_adapter import FakeAdapter
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -319,7 +319,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         assert "PYROMIND_EVAL_SUBAGENT_ONLY" not in sdk_context
         assert runtime._uses_checkpoint_eval(product)
         out_id = json.loads(sdk_context["PYROMIND_TASK_CONTEXTS"])["evaluation"]
-        correlation = sdk_task_correlation(runtime, out_id)
+        correlation = product.resolve_task_correlation(out_id)
         assert correlation and correlation.task_kind == "evaluation"
         assert correlation.cluster == ctx.x_cluster
 

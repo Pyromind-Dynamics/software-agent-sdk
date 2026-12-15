@@ -9,6 +9,9 @@ from pyromind_runtime.application.model_evaluation_plan import (
     validate_checkpoint_plan,
     with_checkpoint_selection,
 )
+from pyromind_runtime.application.preparation_baseline import (
+    require_frozen_baseline_score,
+)
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import (
     DelegatedTask,
@@ -148,10 +151,12 @@ def validate_baseline_route(
     plan: ExperimentContext,
     method: TrainingMethod | None,
     baseline_run_id: str | None,
+    *,
+    managed_eval: bool = False,
 ) -> None:
     enabled = {s.kind for s in plan.stages if s.enabled and not s.placeholder}
+    baseline = current.baseline
     if enabled.intersection(policy.baseline_required_for) or baseline_run_id:
-        baseline = current.baseline
         if (
             not baseline
             or baseline.status != "completed"
@@ -162,6 +167,18 @@ def validate_baseline_route(
             )
         if not method:
             raise ValueError("Select a training method for the plan")
+    if (
+        managed_eval
+        and "train" in enabled
+        and method == "rubric_rl"
+        and current.approved_reward
+        and baseline
+        and baseline.status == "completed"
+        and baseline.task_id
+        and baseline.predictions_sha256
+        and baseline.sample_ids
+    ):
+        require_frozen_baseline_score(baseline, current.approved_reward)
 
 
 class Preparations:
@@ -292,13 +309,10 @@ class Preparations:
         )
         plan = plan.model_copy(update={"tasks": tasks})
         plan = group_eval_tasks(plan)
-        managed_eval = (
-            require_checkpoint_eval
-            and not policy.allowed_roles
-            and training_method != "rubric_rl"
-        )
+        managed_eval = require_checkpoint_eval and not policy.allowed_roles
+        frozen_reward = training_method == "rubric_rl"
         if managed_eval:
-            plan = with_checkpoint_selection(plan)
+            plan = with_checkpoint_selection(plan, frozen_reward=frozen_reward)
         task = next(
             (task for task in plan.tasks if task.id == request.entry_task_id),
             None,
@@ -343,6 +357,7 @@ class Preparations:
             plan,
             training_method,
             request.baseline_run_id,
+            managed_eval=managed_eval,
         )
         training_checks = {}
         if training_method == "sft":
@@ -394,7 +409,13 @@ class Preparations:
                 except EvaluationStorageUnavailableError as exc:
                     raise ValueError(str(exc)) from exc
         if managed_eval:
-            validate_checkpoint_plan(plan, policy)
+            validate_checkpoint_plan(
+                plan,
+                policy,
+                baseline_dataset=current.baseline.request.dataset_path
+                if current.baseline
+                else None,
+            )
         if request.reward_approval_id is not None and training_method != "rubric_rl":
             raise ValueError("reward_approval_id requires training_method rubric_rl")
         approval_id = request.reward_approval_id

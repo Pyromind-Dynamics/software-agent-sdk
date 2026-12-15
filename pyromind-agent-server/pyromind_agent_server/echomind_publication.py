@@ -21,6 +21,10 @@ from pyromind_agent_server.echomind_graph_runs import (
     GraphRun,
     GraphRunStore,
 )
+from pyromind_agent_server.echomind_native_evaluation import (
+    native_evaluation_runtime,
+    native_validation_dataset,
+)
 from pyromind_agent_server.echomind_projects import (
     SERVING_MODEL_INPUT,
     ProjectEdge,
@@ -55,6 +59,9 @@ from pyromind_agent_server.echomind_train_runtime import (
 from pyromind_common.platform.checkpoint_graph import (
     checkpoint_producer,
     training_base_model_binding,
+)
+from pyromind_runtime.application.consolidation_evidence import (
+    ConsolidationStageEvidence,
 )
 from pyromind_runtime.domain.graph_repair import (
     GraphRepairDraft,
@@ -2623,6 +2630,22 @@ def _validate_evaluator_policies(
     evaluator = _single_node(nodes_by_type, "evaluator")
     if evaluator is None:
         return
+    if any(
+        _uses_frozen_reward(evaluator.config.get(key))
+        for key in ("development_evidence", "evaluator_runtime")
+    ):
+        try:
+            _validate_frozen_reward_eval(
+                evaluator, _single_node(nodes_by_type, "train")
+            )
+        except ValueError as exc:
+            issues.append(
+                PublicationIssue(
+                    code="frozen_evaluation_invalid",
+                    message=_validation_detail(exc),
+                    node_id=evaluator.id,
+                )
+            )
     candidate_policy = evaluator.policies.get("candidate_inference")
     if not isinstance(candidate_policy, dict) or not all(
         candidate_policy.get(key) for key in ("create", "health_check", "cleanup")
@@ -2646,6 +2669,43 @@ def _validate_evaluator_policies(
                 message=f"Evaluator promotion policy is invalid: {exc}",
                 node_id=evaluator.id,
             )
+        )
+
+
+def _uses_frozen_reward(source: object) -> bool:
+    native = source.get("native_evaluation") if isinstance(source, dict) else None
+    config = native.get("config") if isinstance(native, dict) else None
+    return isinstance(config, dict) and config.get("frozen_reward") is not None
+
+
+def _validate_frozen_reward_eval(
+    evaluator: ProjectNode, train: ProjectNode | None
+) -> None:
+    native = ConsolidationStageEvidence.model_validate(
+        evaluator.config.get("development_evidence")
+    ).native_evaluation
+    dataset = evaluator.inputs.get("validation_dataset")
+    candidate = evaluator.inputs.get("candidate_model")
+    trainer = train.config.get("train_runtime") if train else None
+    if (
+        native is None
+        or native.config.frozen_reward is None
+        or evaluator.config.get("evaluator_runtime")
+        != native_evaluation_runtime(native)
+        or dataset is None
+        or dataset.binding.kind != "literal"
+        or dataset.binding.value != native_validation_dataset(native)
+        or train is None
+        or not isinstance(trainer, dict)
+        or trainer.get("checkpoint_evaluation") is not True
+        or candidate is None
+        or candidate.binding.kind != "node_output"
+        or candidate.binding.node_id != train.id
+        or candidate.binding.port != "trained_model"
+    ):
+        raise ValueError(
+            "Frozen Reward Eval must retain the validated recipe, dataset "
+            "and all saved checkpoints from Train."
         )
 
 

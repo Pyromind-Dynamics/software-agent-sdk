@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -17,7 +17,7 @@ exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
 litellm = "2026-08-17T00:00:00Z"
-pyromind-sdk = "2026-12-14T11:45:00Z"
+pyromind-sdk = "2026-12-15T04:00:00Z"
 
 [manifest]
 members = [
@@ -34,7 +34,7 @@ constraints = [
     { name = "orjson", specifier = ">=3.11.7" },
     { name = "pillow", specifier = ">=12.1.1" },
     { name = "protobuf", specifier = ">=6.33.5" },
-    { name = "pyromind-sdk", specifier = "==0.1.22", index = "https://test.pypi.org/simple/" },
+    { name = "pyromind-sdk", specifier = "==0.1.23.dev0", index = "https://test.pypi.org/simple/" },
     { name = "rich", specifier = ">=14.3.3" },
     { name = "starlette", specifier = ">=0.49.1" },
     { name = "urllib3", specifier = ">=2.6.3" },
@@ -2671,7 +2671,7 @@ requires-dist = [
     { name = "pyflakes", specifier = ">=3.4,<4" },
     { name = "pyjwt", specifier = ">=2" },
     { name = "pyromind-runtime", editable = "pyromind-runtime" },
-    { name = "pyromind-sdk", marker = "python_full_version < '3.14'", specifier = "==0.1.22", index = "https://test.pypi.org/simple/" },
+    { name = "pyromind-sdk", marker = "python_full_version < '3.14'", specifier = "==0.1.23.dev0", index = "https://test.pypi.org/simple/" },
     { name = "python-json-logger", specifier = ">=3.3.0" },
     { name = "python-socks", specifier = ">=1.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -2724,7 +2724,7 @@ provides-extras = ["database"]
 
 [[package]]
 name = "pyromind-sdk"
-version = "0.1.22"
+version = "0.1.23.dev0"
 source = { registry = "https://test.pypi.org/simple/" }
 dependencies = [
     { name = "aiohttp" },
@@ -2739,9 +2739,9 @@ dependencies = [
     { name = "urllib3" },
     { name = "uvicorn", extra = ["standard"] },
 ]
-sdist = { url = "https://test-files.pythonhosted.org/packages/5e/35/2c1448fc1954113e69e92d50938a00e914c70aadbd0c62adf04dfaab4408/pyromind_sdk-0.1.22.tar.gz", hash = "sha256:bfe8655cbd37c165d16cb4397134cca1d743e706da6e03dd86c687f765f06bf8", size = 621696, upload-time = "2026-12-14T11:44:27.587Z" }
+sdist = { url = "https://test-files.pythonhosted.org/packages/b1/9c/b6eaaa11a76331ce396b3e1d3d83a681a5e1bee40be87664ba37e5e107e1/pyromind_sdk-0.1.23.dev0.tar.gz", hash = "sha256:7d85c36dbedeaa2ddf894a984bc501d0481c500fa19ba2e49c9ac2d6e73e734f", size = 629172, upload-time = "2026-12-15T03:35:36.096Z" }
 wheels = [
-    { url = "https://test-files.pythonhosted.org/packages/dc/de/ed4e6251c0fe9f9fd6f3e4ff0aed6e033e285afcc1ae0d7b1e6c43d3d349/pyromind_sdk-0.1.22-py3-none-any.whl", hash = "sha256:85ce90be1b51bf3c4ecef1328fd6d9c7bde9c4dd8464990397491a2403a2d00b", size = 681028, upload-time = "2026-12-14T11:44:25.286Z" },
+    { url = "https://test-files.pythonhosted.org/packages/4e/88/97cca5dda5c5b71ffacc12cfc32889bd0e4cbb74023fcf2f1ad779034c80/pyromind_sdk-0.1.23.dev0-py3-none-any.whl", hash = "sha256:5039fc5031f6f75db80aea820f663f412b4a193170777b6c51c0d051634f3f80", size = 688312, upload-time = "2026-12-15T03:35:32.957Z" },
 ]
 
 [[package]]

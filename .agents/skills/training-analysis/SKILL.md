@@ -20,7 +20,9 @@ eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
 
 训练任务交付时保留工具返回的 `task_id`、`training_node_id`、checkpoint 和逐步预测摘要。成功返回后 Hook 用已核验的 step 登记血缘，`lineage.status=registered` 仅表示训练血缘已登记。若返回 `pending`，可用同一任务 ID 重新发现补写，并在交付中说明仍缺的证据。
 
-EchoMind 项目逐个核对本轮保存的 checkpoint 和平台 Eval 结果，只有一个 checkpoint 也要评测。已绑定 Frozen Reward 时逐个核对专用 Studio 推理回执，其余项目按 [inference-evaluation](../inference-evaluation/SKILL.md#echomind-平台评测) 检查托管 Watch。训练成功且全部结果核验通过后，才使用平台验证集选模结果。缺评时检查对应任务，不能用 `eval_step_n.jsonl`、loss、CPU 评分或终端计算代替。
+EchoMind 项目按 [inference-evaluation](../inference-evaluation/SKILL.md#echomind-平台评测) 核对托管 Watch 的平台 Eval 结果，每个保存的 checkpoint 都要评测，即使只有一个。
+Frozen Reward 项目核对各 step 与基模 Init 的样本 ID、数据摘要和 Reward 版本，比较相同验证集上的指标与变化。仅已批准的历史 Studio 选模计划沿用原回执。
+训练成功且全部结果核验通过后，才使用平台验证集选模结果。缺评时检查对应任务，不能用 `eval_step_n.jsonl`、loss、CPU 评分或终端计算代替。
 
 独立的已有预测评分任务交给 [Studio 评分入口](../inference-evaluation/references/saved-predictions.md)。
 逐条预测的类别、格式和错误数量以对应评测的固定评分结果为准；不能在本 Skill 中
@@ -90,7 +92,7 @@ loss 只能提示问题，不能证明某个类别缺样，也不能直接据此
 主会话在 Train 成功回调后核验模型产物，将 task ID、模型和 checkpoint 的 Storage 路径记入计划。使用已确认的模型产物和评测集执行获批的 Eval。按需交付训练指标与报告，记录缺失的指标。
 
 EchoMind 的训练完成回调按上文逐 checkpoint 核对。其他独立 Studio 任务用计划指定的模型和评测集，评测失败时在同一模型上排查。独立评分可复用匹配的已有预测；验证集变化后需要在新数据上推理，不能把旧预测重评说成新验证集评测。
-独立 test 在验证集选模后使用所选 checkpoint 推理评分，不参与选模；LoRA 合并所选 step。
+仅计划明确要求时，在验证集选模后用所选 checkpoint 做独立 test。测试结果不参与选模。LoRA 合并所选 step。
 人工打标交给 [label-studio](../label-studio/SKILL.md)，用 `label_studio_project`
 导入已有 badcase；不以分布分析、重新评分或完整评测报告作为打标前置条件。
 已有可比基线直接复用。只分析已有 run 或明确不评测时不新增任务；缺少验证集、GT 或可用产物时

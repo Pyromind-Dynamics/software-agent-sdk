@@ -521,10 +521,11 @@ async def test_delegated_submission_checks_once_before_receipt(
     assert response.task_id == "platform-task"
     assert len(checked) == 1
     assert client.studio.create.call_count == 1
-    sent = client.studio.create.call_args.args[0].workflow
-    (address,) = sent["execution_argos"]
-    assert json.loads(address["out_id"])["conversation_id"] == "c"
-    assert sent == {**checked[0], "execution_argos": [address]}
+    correlation = TaskCorrelation(conversation_id="c", task_kind="workflow_run")
+    assert client.studio.create.call_args.args[0].workflow == {
+        **checked[0],
+        "execution_argos": [{"out_id": correlation.to_out_id()}],
+    }
 
 
 async def test_dataset_receipt_is_available_for_consolidation_after_callback(

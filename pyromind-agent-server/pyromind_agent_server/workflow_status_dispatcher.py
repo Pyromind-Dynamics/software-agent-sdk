@@ -10,10 +10,10 @@ from pyromind_agent_server.workflow_status import (
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.task_correlation import (
+    SignedTaskReference,
     TaskCorrelation,
     WorkflowCallbackReceipt,
 )
-from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 
 class GraphTaskHandler(Protocol):
@@ -48,7 +48,7 @@ class WorkflowStatusDispatcher:
         conversation_id: str | None = None,
         auto_run: bool = True,
         from_workflow_debug: bool = False,  # noqa: ARG002
-        correlation: TaskCorrelation | None = None,
+        correlation: TaskCorrelation | SignedTaskReference | None = None,
         out_id: str | None = None,
         trusted_platform: bool = False,
         callback_receipt: WorkflowCallbackReceipt | None = None,
@@ -73,8 +73,10 @@ class WorkflowStatusDispatcher:
             ):
                 raise PermissionError("callback conversation does not match out_id")
             conversation_id = correlation.conversation_id
-        graph_correlation = correlation is not None and (
-            correlation.type == "main" and correlation.task_kind.startswith("echomind_")
+        graph_correlation = isinstance(correlation, TaskCorrelation) and (
+            correlation.signature is None
+            and correlation.type == "main"
+            and correlation.task_kind.startswith("echomind_")
         )
         if (
             self._graph_task_handler is not None
@@ -137,12 +139,17 @@ class WorkflowStatusDispatcher:
                 normalized_status=normalized,
                 conversation_id=None,
             )
-        store = FileProductStore(
-            self._runtime.conversation_root / resolved_conversation_id
-        )
-        if not store.metadata_path.is_file():
+        try:
+            correlation = await asyncio.to_thread(
+                self._runtime.resolve_callback_correlation,
+                resolved_conversation_id,
+                correlation,
+            )
+        except (FileNotFoundError, ValueError) as exc:
             return WorkflowCallbackResult(
-                outcome="unknown_conversation",
+                outcome="unknown_conversation"
+                if isinstance(exc, FileNotFoundError)
+                else "unknown_task",
                 task_id=task_id,
                 normalized_status=normalized,
                 conversation_id=resolved_conversation_id,

@@ -2,8 +2,7 @@
 
 ## 1.1 功能概述
 
-生成供下游节点使用的 LLM 配置 YAML 文本。DSL 构造器与 XYFlow 的
-`data.nodeType` 均为 `LLMConfigBuilderNode`。
+生成供下游节点使用的 LLM 配置 YAML 文本。DSL 构造器为 `LLMConfigBuilderNode`。
 
 Agent 新建需要网关的工作流时，显式设置 `source="TokenPlan"`、
 `api_key="Auto-fill"`；`endpoint`、`model` 分别采用当前 DataFlow profile 的

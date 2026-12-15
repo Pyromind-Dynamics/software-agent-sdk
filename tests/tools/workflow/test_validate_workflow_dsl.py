@@ -17,7 +17,6 @@ from pyromind_common.tools.workflow import (
     ValidateWorkflowDslObservation,
     ValidateWorkflowDslTool,
     WorkflowValidationIssue,
-    convert_dsl_to_xyflow,
 )
 from pyromind_common.tools.workflow.validate_workflow_dsl import (
     PRE_VALIDATE_URL,
@@ -279,74 +278,21 @@ def test_validate_workflow_dsl_reads_workflow_file_when_dsl_omitted(
 
 
 @pytest.mark.parametrize("inline", [False, True])
-def test_validate_xyflow_converts_file_and_resolved_text(monkeypatch, tmp_path, inline):
-    config = {
-        "command": "python '/workspace/数据 batch/run.py' --input \"a b\"\necho done",
-        "cpu": 4,
-        "memory": 32,
-    }
-    edge = {
-        "source": "params",
-        "sourceHandle": "value",
-        "target": "1",
-        "targetHandle": "param",
-    }
-    graph = {
-        "nodes": [
-            {
-                "id": "1",
-                "type": "default",
-                "data": {"nodeType": "CustomCommandCPUNode", "config": config},
-            },
-            {"id": "params", "data": {"nodeType": "PrimitiveNode"}},
-        ],
-        "edges": [edge],
-    }
-    source = "\n" + jsonlib.dumps(graph)
+def test_validation_rejects_json_before_contacting_platform(
+    monkeypatch, tmp_path, inline
+):
+    source = '{"nodes": [{"id": "1"}], "edges": []}'
     path = tmp_path / "workflow.json"
     path.write_text(source, encoding="utf-8")
-    requests = []
-
-    def post(url, *, json, **kwargs):
-        requests.append(json)
-        return _valid_response()
-
-    monkeypatch.setattr(httpx, "post", post)
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: pytest.fail("unexpected POST"))
     action = (
-        ValidateWorkflowDslAction(dsl=source, name="dataset")
+        ValidateWorkflowDslAction(dsl=source)
         if inline
-        else ValidateWorkflowDslAction(dsl_path=path.name, name="dataset")
+        else ValidateWorkflowDslAction(dsl_path=path.name)
     )
     result = ValidateWorkflowDslExecutor()(
         action, cast(Any, _fake_conversation(tmp_path))
     )
-
-    assert result.valid, result.text
-    (request,) = requests
-    assert request["name"] == "dataset"
-    sent = convert_dsl_to_xyflow(request["dsl"])
-    assert sent["edges"] == [edge]
-    assert {n["id"]: n["data"]["nodeType"] for n in sent["nodes"]} == {
-        "1": "CustomCommandCPUNode",
-        "params": "PrimitiveNode",
-    }
-    assert sent["nodes"][-1]["data"]["config"] == config
-    assert path.read_text(encoding="utf-8") == source
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        '{"nodes":',
-        "[]",
-        '{"nodes": [], "edges": []}',
-        '{"nodes": [{"id": "1"}], "edges": []}',
-        '{"nodes": [{"id": "01", "data": {"nodeType": "Node"}}], "edges": []}',
-    ],
-)
-def test_validate_xyflow_rejects_invalid_or_lossy_json(monkeypatch, source):
-    monkeypatch.setattr(httpx, "post", lambda *a, **kw: pytest.fail("unexpected POST"))
-    result = ValidateWorkflowDslExecutor()(ValidateWorkflowDslAction(dsl=source))
     assert result.is_error
     assert "workflow.py" in result.text
 
@@ -658,6 +604,9 @@ def test_validate_workflow_dsl_tool_is_explicitly_available() -> None:
     assert tool.annotations.readOnlyHint is True
     assert tool.annotations.openWorldHint is True
     assert "when retryable=false" in tool.description
+    assert "xyflow" not in tool.description.lower()
+    assert "xyflow" not in jsonlib.dumps(tool.to_mcp_tool()["inputSchema"]).lower()
+    assert "validated_workflow_path" in tool.description
     assert "do not use terminal commands" in tool.description
     assert "headers" not in tool.action_type.model_fields
     assert "secret_headers" not in tool.action_type.model_fields
@@ -700,7 +649,7 @@ def test_validate_workflow_dsl_output_schema_describes_api_fields() -> None:
     assert "available_inputs" in detail_description
     assert source_description is not None
     assert "dsl" in source_description
-    assert "xyflow" in source_description
+    assert "platform" in source_description
     assert "k8s" in source_description
     assert retryable_description is not None
     assert "408/429/5xx" in retryable_description

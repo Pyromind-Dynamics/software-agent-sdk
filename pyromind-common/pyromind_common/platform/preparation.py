@@ -1,4 +1,4 @@
-"""Freeze business inputs and build Studio graphs without executing a Tool."""
+"""Freeze business inputs and generate Studio DSL without executing a Tool."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from uuid import UUID
 
 import yaml
 from pydantic import BaseModel, Field
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform.credentials import (
     dataflow_environment,
@@ -30,6 +31,7 @@ from pyromind_common.platform.credentials import (
 )
 from pyromind_common.platform.llm_config import (
     LLMConfigOptions,
+    dataflow_command_node,
     dataflow_llm_config,
     llm_config_profile,
 )
@@ -61,21 +63,17 @@ from pyromind_common.platform.scene_core import (
     SFT_CONVERTER_FILENAME,
     SLIME_CONVERTER_FILENAME,
     _build_cleaning_command,
-    _build_cleaning_workflow,
     _build_dataflow_command,
-    _build_dataflow_workflow,
     _check_column_refs,
     _collect_column_refs,
     build_aggregate_command,
-    build_edp_workflow,
+    build_command_dsl,
     build_render_command,
     prepare_pillow_runtime,
     runtime_bundle_fingerprint,
     runtime_public_names,
     validate_cleaning_script,
     validate_managed_image_pipeline,
-    validate_pipeline_topology,
-    workflow_to_dsl,
 )
 from pyromind_common.platform.scene_options import (
     AggregateOptions,
@@ -102,6 +100,13 @@ class LocalFiles:
 
     def read_text(self, path: str) -> str:
         return self.resolve(path)[0].read_text(encoding="utf-8")
+
+
+@dataclass(frozen=True)
+class StagedWorkflow:
+    name: str
+    dsl: str
+    workflow_path: Path
 
 
 @dataclass(frozen=True)
@@ -159,19 +164,34 @@ class StagingDirectory:
     def freeze(self, source: Path, name: str | None = None) -> Path:
         return self.write(name or source.name, source.read_bytes())
 
+    def write_workflow(self, dsl: str) -> Path:
+        # Resuming can change a command without changing the frozen inputs.
+        path = self.local / "workflow.py"
+        generated = tempfile.NamedTemporaryFile(dir=self.local, delete=False)
+        temporary = Path(generated.name)
+        try:
+            with generated:
+                generated.write(dsl.encode("utf-8"))
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return path
 
-def _stage_dataset_dsl(staging: StagingDirectory, graph: dict[str, Any]) -> None:
-    # SDK variable names vary across conversions. Keep the generated DSL separate
-    # from the immutable input files and publish each complete revision atomically.
-    data = workflow_to_dsl(graph).encode("utf-8")
-    generated = tempfile.NamedTemporaryFile(dir=staging.local, delete=False)
-    temporary = Path(generated.name)
-    try:
-        with generated:
-            generated.write(data)
-        temporary.replace(staging.local / "workflow.py")
-    finally:
-        temporary.unlink(missing_ok=True)
+    def stage_command(
+        self,
+        name: str,
+        *,
+        command: str,
+        cpu: int,
+        memory: int,
+        llm_config: dict[str, str] | None = None,
+    ) -> StagedWorkflow:
+        dsl = build_command_dsl(
+            command=command, cpu=cpu, memory=memory, llm_config=llm_config
+        )
+        return StagedWorkflow(
+            name=name, dsl=dsl, workflow_path=self.write_workflow(dsl)
+        )
 
 
 def prepare_cleaning(
@@ -181,7 +201,7 @@ def prepare_cleaning(
     staging: StagingDirectory,
     runtime_dir: Path,
     run_id: UUID,
-) -> dict[str, Any]:
+) -> StagedWorkflow:
     """Preflight and freeze a cleaning script; never create or register a task."""
     if options.resume_run_id is not None:
         if options.resume_run_id != run_id:
@@ -223,9 +243,12 @@ def prepare_cleaning(
         resumed=options.resume_run_id is not None,
         frozen_script_ready=True,
     )
-    workflow = _build_cleaning_workflow(options, run_id, command)
-    _stage_dataset_dsl(staging, workflow)
-    return workflow
+    return staging.stage_command(
+        f"agent-data-clean-{run_id.hex[:8]}",
+        command=command,
+        cpu=options.cpu,
+        memory=options.memory,
+    )
 
 
 class _PipelineInputs(BaseModel):
@@ -337,7 +360,7 @@ def prepare_pipeline(
     source_fields: Mapping[str, str] | None = None,
     message_media: Literal["inline", "top_level"] = "inline",
     train_uses_validation: bool = True,
-) -> dict[str, Any]:
+) -> StagedWorkflow:
     """Freeze a pipeline revision; bind worker credentials only during submission."""
     if options.fixed_validation_path and not train_uses_validation:
         raise ValueError("A Train run without validation cannot bind fixed validation")
@@ -544,16 +567,19 @@ def prepare_pipeline(
             if settings.source == "TokenPlan"
             else dataset_key_parameter(model_profile, base_profile),
         }
-    workflow = _build_dataflow_workflow(options, run_id, command, llm_config=builder)
-    validate_pipeline_topology(workflow)
     staging.write(
         f"pipeline-revisions/{revision:08d}.json"
         if resumed
         else "pipeline-inputs.json",
         inputs.model_dump_json().encode(),
     )
-    _stage_dataset_dsl(staging, workflow)
-    return workflow
+    return staging.stage_command(
+        f"agent-data-prep-{run_id.hex[:8]}",
+        command=command,
+        cpu=options.cpu,
+        memory=options.memory,
+        llm_config=builder,
+    )
 
 
 def _verify_local_train_splits(
@@ -611,7 +637,7 @@ class LocalDatasetRun(TypedDict):
     train_path: str
     validation_path: str | None
     recipe: dict[str, Any]
-    workflow: dict[str, Any]
+    workflow_path: str
 
 
 LOCAL_DATASET_STAGE_TIMEOUT = 900
@@ -904,6 +930,32 @@ def run_pipeline_locally(
     message_media: Literal["inline", "top_level"] = "inline",
 ) -> LocalDatasetRun:
     """Execute a bounded, frozen Dataset sample in the mounted sandbox."""
+    result, _ = _run_pipeline_locally(
+        options,
+        files=files,
+        staging=staging,
+        runtime_dir=runtime_dir,
+        run_id=run_id,
+        train_uses_validation=train_uses_validation,
+        train_fields=train_fields,
+        source_fields=source_fields,
+        message_media=message_media,
+    )
+    return result
+
+
+def _run_pipeline_locally(
+    options: PipelineOptions,
+    *,
+    files: LocalFiles,
+    staging: StagingDirectory,
+    runtime_dir: Path,
+    run_id: UUID,
+    train_uses_validation: bool,
+    train_fields: Mapping[str, str] | None,
+    source_fields: Mapping[str, str] | None,
+    message_media: Literal["inline", "top_level"],
+) -> tuple[LocalDatasetRun, dict[str, Any]]:
     if options.mode != "full" or not options.sft_export_script_path:
         raise ValueError("Local Dataset execution requires full mode and an exporter")
     if options.fixed_validation_path and not train_uses_validation:
@@ -921,7 +973,7 @@ def run_pipeline_locally(
     staging.local.mkdir(parents=True)
     started = time.monotonic()
     _local_dataset_progress("recipe_preparation", started, staging.local)
-    graph = prepare_pipeline(
+    staged = prepare_pipeline(
         options,
         files=files,
         staging=staging,
@@ -932,7 +984,9 @@ def run_pipeline_locally(
         message_media=message_media,
         train_uses_validation=train_uses_validation,
     )
-    config = graph["nodes"][0]["data"]["config"]
+    graph = DslConverter().from_python(staged.dsl, name=staged.name)
+    graph["id"] = str(run_id)
+    _, config = dataflow_command_node(graph)
     recipe = read_prepared_dataset_recipe(config["command"])
     raw_recipe = (staging.local / "dataset-recipe.json").read_bytes()
     if recipe is None or recipe.model_dump(mode="json") != json.loads(raw_recipe):
@@ -1044,8 +1098,8 @@ def run_pipeline_locally(
             str(staging.local / "val_messages.jsonl") if train_uses_validation else None
         ),
         "recipe": recipe.model_dump(mode="json"),
-        "workflow": graph,
-    }
+        "workflow_path": str(staged.workflow_path),
+    }, graph
 
 
 def verify_pipeline_locally(
@@ -1069,7 +1123,7 @@ def verify_pipeline_locally(
         raise ValueError(
             "Local Dataset verification requires an original task and exporter"
         )
-    result = run_pipeline_locally(
+    result, graph = _run_pipeline_locally(
         options,
         files=files,
         staging=staging,
@@ -1080,7 +1134,7 @@ def verify_pipeline_locally(
         source_fields=source_fields,
         message_media=message_media,
     )
-    recipe, graph = result["recipe"], result["workflow"]
+    recipe = result["recipe"]
     builder = dataflow_llm_config(graph)
     if builder is not None and builder.get("source") == "Custom":
         builder.pop("api_key", None)
@@ -1110,7 +1164,7 @@ def prepare_edp_render(
     runtime_dir: Path,
     run_id: UUID,
     source_schema: Any = None,
-) -> dict[str, Any]:
+) -> StagedWorkflow:
     """Freeze a render template and preserve the existing column preflight."""
     template = files.resolve(options.template_path)[0]
     document = json.loads(template.read_text(encoding="utf-8"))
@@ -1143,8 +1197,11 @@ def prepare_edp_render(
         shard_size=options.shard_size,
         limit=options.limit,
     )
-    return build_edp_workflow(
-        run_id=run_id, command=command, cpu=options.cpu, memory=options.memory
+    return staging.stage_command(
+        f"agent-edp-render-{run_id.hex[:8]}",
+        command=command,
+        cpu=options.cpu,
+        memory=options.memory,
     )
 
 
@@ -1154,7 +1211,7 @@ def prepare_edp_aggregate(
     staging: StagingDirectory,
     runtime_dir: Path,
     run_id: UUID,
-) -> dict[str, Any]:
+) -> StagedWorkflow:
     """Freeze aggregation code; finished-shard selection remains caller-owned."""
     if to_storage_api_path(options.out_dir) != staging.storage_path():
         raise ValueError("Aggregate out_dir must match its staging Storage directory")
@@ -1168,6 +1225,9 @@ def prepare_edp_aggregate(
         system_prompt=options.system_prompt,
         limit=options.limit,
     )
-    return build_edp_workflow(
-        run_id=run_id, command=command, cpu=options.cpu, memory=options.memory
+    return staging.stage_command(
+        f"agent-edp-aggregate-{run_id.hex[:8]}",
+        command=command,
+        cpu=options.cpu,
+        memory=options.memory,
     )

@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Sequence
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self, cast
 
@@ -22,6 +21,7 @@ from rich.text import Text
 
 from pyromind_common.platform.scene_core import (
     build_aggregate_command as build_aggregate_command,
+    build_edp_workflow,
 )
 from pyromind_common.platform.scene_options import AggregateOptions
 from pyromind_common.sdk.conversation.state import ActiveLongTask
@@ -59,7 +59,6 @@ if TYPE_CHECKING:
     from pyromind_common.sdk.conversation.state import ToolState
 
 
-DATAFLOW_NODE_TYPE = "CustomCommandCPUNode"
 AGGREGATE_TASK_KIND = "environment_processing_aggregate"
 AGGREGATE_FILENAME = "aggregate_results.py"
 SLIME_CONVERTER_FILENAME = "convert_to_slime.py"
@@ -259,29 +258,13 @@ class EdpAggregateRunner:
                 system_prompt=action.system_prompt,
                 limit=action.limit,
             )
-            workflow = {
-                "id": str(run_id),
-                "name": f"agent-edp-aggregate-{str(run_id)[:8]}",
-                "nodes": [
-                    {
-                        "id": "1",
-                        "type": "default",
-                        "position": {"x": 0, "y": 0},
-                        "data": {
-                            "display_name": "Aggregate Results",
-                            "nodeType": DATAFLOW_NODE_TYPE,
-                            "config": {
-                                "command": command,
-                                "cpu": action.cpu,
-                                "memory": action.memory,
-                            },
-                        },
-                    }
-                ],
-                "edges": [],
-                "viewport": {"x": 0, "y": 0, "zoom": 1},
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
+            workflow = build_edp_workflow(
+                run_id=run_id,
+                command=command,
+                cpu=action.cpu,
+                memory=action.memory,
+                name_prefix="agent-edp-aggregate",
+            )
 
             client = create_workflow_api_client(
                 env=platform_env,

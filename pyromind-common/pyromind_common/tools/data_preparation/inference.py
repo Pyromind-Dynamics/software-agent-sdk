@@ -7,6 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
+from pyromind_sdk.client.workflow import DslConverter
+
 from pyromind_common.platform.evaluation_core import (
     INFERENCE_RUNTIME_FILENAMES as INFERENCE_RUNTIME_FILENAMES,
     CheckpointModelSource as CheckpointModelSource,
@@ -32,7 +34,6 @@ from pyromind_common.sdk.logger import get_logger
 from pyromind_common.tools.data_preparation.runner import runtime_bundle_fingerprint
 from pyromind_common.tools.utils.workspace_staging import publish_workspace_path
 from pyromind_common.tools.workflow.constants import WORKFLOW_RELATIVE_PATH
-from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 from pyromind_common.tools.workflow.task_submission import (
     WorkflowResourceValidationError,
     submit_workflow_task,
@@ -349,7 +350,9 @@ class InferencePipelineHandler:
                 )
             else:
                 dsl = build_inference_dsl(definition, output_dir, run_id, files)
-            workflow = convert_dsl_to_xyflow(dsl, name=f"agent-evaluation-{run_id[:8]}")
+            workflow = DslConverter().from_python(
+                dsl, name=f"agent-evaluation-{run_id[:8]}"
+            )
             validate_pipeline_topology(workflow, require_inference=not cpu_only)
             self._publish_canvas(conversation, dsl)
             validation = self._validate(
@@ -363,7 +366,7 @@ class InferencePipelineHandler:
             )
             if effective_dsl != dsl:
                 dsl = effective_dsl
-                if convert_dsl_to_xyflow(dsl, name=workflow["name"]) != workflow:
+                if DslConverter().from_python(dsl, name=workflow["name"]) != workflow:
                     raise ValueError("frozen evaluation DSL and workflow differ")
                 validate_pipeline_topology(workflow, require_inference=not cpu_only)
                 self._publish_canvas(conversation, dsl)

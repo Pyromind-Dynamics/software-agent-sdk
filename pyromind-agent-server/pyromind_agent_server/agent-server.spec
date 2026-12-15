@@ -36,6 +36,7 @@ def get_platform_helper_datas():
     return result
 
 datas = get_pi_skill_datas() + get_platform_helper_datas()
+datas.extend(collect_data_files("google.protobuf", include_py_files=True, includes=["**/*.py"]))
 datas.append((str(files("pyromind_runtime.domain").joinpath("lineage_evidence.py")), "pyromind_runtime/domain"))
 
 binaries = []
@@ -45,7 +46,7 @@ for package in packages:
     datas.extend(package_datas)
     binaries.extend(package_binaries)
     hiddenimports.extend(package_imports)
-for dist in ["pyromind-agent-server", "pyromind-common", "pyromind-runtime", "harness-adapter", "pyromind-sdk"]:
+for dist in ["pyromind-agent-server", "pyromind-common", "pyromind-runtime", "harness-adapter", "pyromind-sdk", "protobuf"]:
     datas.extend(copy_metadata(dist))
 a = Analysis([str(project_root / "pyromind-agent-server/pyromind_agent_server/__main__.py")], pathex=[str(project_root / root) for root in ["pyromind-common", "pyromind-runtime", "harness-adapter", "pyromind-agent-server"]], binaries=binaries, datas=datas, hiddenimports=hiddenimports + ["tiktoken_ext.openai_public","uvicorn.logging", "uvicorn.loops.auto", "uvicorn.protocols.http.auto", "uvicorn.protocols.websockets.wsproto_impl", "uvicorn.lifespan.on"], hookspath=[], hooksconfig={}, runtime_hooks=[], excludes=[], noarchive=False)
 pyz = PYZ(a.pure)

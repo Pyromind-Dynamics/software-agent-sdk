@@ -325,6 +325,38 @@ def detach_replay_declaration(
     return graph, declaration
 
 
+def bind_node_replay(
+    workflow: dict[str, Any], declaration: dict[str, Any]
+) -> dict[str, Any]:
+    """Resolve node IDs against the exact definition returned by validation."""
+    if not isinstance(declaration, dict):
+        raise ValueError("Evaluation replay declaration must be an object")
+    if not declaration:
+        return deepcopy(workflow)
+    declaration = declaration.copy()
+    positions = {}
+    for index, node in enumerate(workflow["nodes"]):
+        node_id = str(node["id"])
+        if node_id in positions:
+            raise ValueError("Evaluation workflow has duplicate node IDs")
+        positions[node_id] = index
+    for source, target in (
+        ("node_bindings", "workflow_bindings"),
+        ("node_templates", "workflow_templates"),
+    ):
+        fields = declaration.pop(source, {})
+        if fields.keys() - positions.keys():
+            raise ValueError(
+                "Evaluation replay node is missing from the validated graph"
+            )
+        declaration[target] = {
+            f"nodes[{positions[node_id]}].data.config.{parameter}": value
+            for node_id, parameters in fields.items()
+            for parameter, value in parameters.items()
+        }
+    return attach_replay_declaration(workflow, declaration)
+
+
 def attach_replay_declaration(
     workflow: Mapping[str, Any], declaration: Mapping[str, Any]
 ) -> dict[str, Any]:

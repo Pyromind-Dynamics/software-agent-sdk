@@ -20,7 +20,6 @@ import tempfile
 import uuid
 from collections.abc import Sequence
 from contextlib import ExitStack
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Self, cast
 
@@ -31,6 +30,7 @@ from pyromind_common.platform.scene_core import (
     _check_column_refs as _check_column_refs,
     _collect_column_refs as _collect_column_refs,
     _spec_column_refs as _spec_column_refs,
+    build_edp_workflow,
     build_render_command as build_render_command,
 )
 from pyromind_common.platform.scene_options import RenderOptions
@@ -75,7 +75,6 @@ if TYPE_CHECKING:
     from pyromind_common.sdk.conversation.state import ToolState
 
 
-DATAFLOW_NODE_TYPE = "CustomCommandCPUNode"
 RENDER_FILENAME = "render_manifest.py"
 RENDER_TEMPLATE_FILENAME = "render_template.json"
 RENDER_REQUIREMENTS = "render_requirements.txt"
@@ -485,29 +484,13 @@ class EdpRenderRunner:
                 shard_size=action.shard_size,
                 limit=action.limit,
             )
-            workflow = {
-                "id": str(run_id),
-                "name": f"agent-edp-render-{str(run_id)[:8]}",
-                "nodes": [
-                    {
-                        "id": "1",
-                        "type": "default",
-                        "position": {"x": 0, "y": 0},
-                        "data": {
-                            "display_name": "Manifest Render",
-                            "nodeType": DATAFLOW_NODE_TYPE,
-                            "config": {
-                                "command": command,
-                                "cpu": action.cpu,
-                                "memory": action.memory,
-                            },
-                        },
-                    }
-                ],
-                "edges": [],
-                "viewport": {"x": 0, "y": 0, "zoom": 1},
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
+            workflow = build_edp_workflow(
+                run_id=run_id,
+                command=command,
+                cpu=action.cpu,
+                memory=action.memory,
+                name_prefix="agent-edp-render",
+            )
 
             client = create_workflow_api_client(
                 env=platform_env,

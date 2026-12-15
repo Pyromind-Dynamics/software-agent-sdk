@@ -5,7 +5,7 @@ description: >-
   用于修改画布、检查 workflow.py、SFT/DPO/GRPO 或其他平台节点工作流；
   基模 Benchmark、训后效果评测、GT 对比和报告统一使用 inference-evaluation。
   负责读取节点契约、绑定产物并校验 DSL。已授权的执行衔接 workflow-execution，
-  测试衔接 debug-workflow；仅生成请求交付 DSL。不在训练生成场景自动清洗数据。
+  测试衔接 debug-workflow；仅生成请求交付 DSL，不执行正式工作流。不在训练生成场景自动清洗数据。
 ---
 
 # 生成 Pyromind 工作流
@@ -17,7 +17,7 @@ description: >-
 
 ## 数据与训练决策
 
-已有数据、字段映射和有效配置足以落图时，直接生成。需要了解数据时按信息缺口查看样本、目录或统计，复用仍适用的读取结果。完整数据画像、processor/collator 实测和依赖安装不是生成 DSL 的前置条件；用户要求精确分析或实际兼容性问题需要时再做。
+已有数据、字段映射和有效配置足够时，直接生成 DSL。需要了解数据时按信息缺口查看样本、目录或统计，复用仍适用的读取结果。完整数据画像、processor/collator 实测和依赖安装不是生成 DSL 的前置条件；用户要求精确分析或实际兼容性问题需要时再做。
 
 数据形态和 Builder 映射见 `references/workflow-contracts.md`，来源及挂载路径见 `references/data-routing.md`。训练节点支持的原始数据直接映射字段；合并文件或转换格式应有实际输入约束或用户需求作为依据。缺少数据源、必要监督信号或节点契约时指出具体缺口，不用占位数据或猜测补齐。
 
@@ -38,10 +38,10 @@ description: >-
 - 节点写入用户 Storage 的持久化输出路径统一使用 `/workspace/...`；不要把 `/models/...`、`/tmp/...` 或其他容器目录当作持久化产物目录。
 - 自定义命令需要 LLM 网关时，连接 `LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，再由 `AnythingToString.string` → `CustomCommandCPUNode.param` 满足平台严格类型校验，不在命令中明文注入 Key。默认显式 `source="TokenPlan", api_key="Auto-fill"`，端点和模型取 `DF_API_BASE_URL`、`DF_MODEL_NAME` 的实际公开值；用户指定时按该端点的授权配置覆盖。转换后仍是 YAML 文本，消费方式和最小 DSL 见 `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
 - SFT 的 `wandb_config` 必填；DPO/GRPO 的该输入可选，保留用户已有有效配置，需记录训练曲线时连接。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
-- 新建 `PyroMindWandbConfigBuilderNode` 默认显式 `wandb_api_key="Auto-fill"`，平台在提交 Argo 前按当前执行用户填入账号的 WORB Key，无需询问 Key 或检查终端 `WANDB_API_KEY`。填写 `wandb_project`，将 `wandb_config` 输出连接到训练节点；固化图保留 `Auto-fill`。
+- 新建 `PyroMindWandbConfigBuilderNode` 默认显式 `wandb_api_key="Auto-fill"`，平台在提交 Argo 前按当前执行用户填入账号的 WORB Key，无需询问 Key 或检查终端 `WANDB_API_KEY`。填写 `wandb_project`，将 `wandb_config` 输出连接到训练节点；固化工作流保留 `Auto-fill`。
 - 用户明确指定其他 W&B/WORB Key 时，按授权保留该选择；项目 SDK 仍支持 `"WANDB_API_KEY"` 绑定并在提交前填入获批的终端值。普通 Builder 不解析环境变量名。回复、日志、报告和固化快照不回显真实 Key。
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败时根据错误修复并重试，不伪造路径；确实无法上传时说明具体阻塞。
-- 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接落图。
+- 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接写入 DSL。
 
 缺少目标节点定义时，在当前会话 terminal 用 `"$PYROMIND_SDK_PYTHON"` 只读查询。
 `names` 仅填本次需要的节点，不为生成 DSL 扫描全部定义：
@@ -53,19 +53,6 @@ from pyromind_sdk import PyroMindAPIClient
 with PyroMindAPIClient(max_retries=0) as client:
     nodes = client.studio.get_node_info(names="ModelTrainSFTNode")
     print(json.dumps(nodes["ModelTrainSFTNode"], ensure_ascii=False))
-```
-
-已有实际图 `graph` 时，用单独的准备脚本转换并写入 DSL，再调用校验工具。
-此脚本在当前会话目录执行，生成的 DSL 文件仍只含节点声明，不执行或提交工作流：
-
-```python
-from pathlib import Path
-from pyromind_sdk.client.workflow import DslConverter
-
-target = Path("public_data/workflow_canvas/workflow.py")
-target.parent.mkdir(parents=True, exist_ok=True)
-target.write_text(DslConverter().to_python(graph), encoding="utf-8")
-print(target)
 ```
 
 ## 资料索引
@@ -85,13 +72,13 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 每次写入后调用 `validate_workflow_dsl()`，缺省校验工作区 `workflow.py`，不传 DSL 全文：
 
 1. `valid=true`：完成；最终回复简述 warnings。
-2. `valid=false`：按 `code`、`node_id`、`field` 和 `detail.*_node_code` 最小修复。`DSL_PARSE_FAILED` 未给位置时，先检查并内联模块级字面量常量。平台契约漂移以返回结果为准；生成任务只修改当前 DSL，不编辑 Skill 或知识库。
+2. `valid=false`：按返回的错误码、DSL 变量、行号和参数定位并做最小修复。`DSL_PARSE_FAILED` 未给位置时，先检查并内联模块级字面量常量。平台契约漂移以返回结果为准；生成任务只修改当前 DSL，不编辑 Skill 或知识库。
 3. DSL 或参数有误时，修正后重新校验。`retryable` 只表示原请求能否原样重试。传输故障按该标记处理，`retryable=false` 时不原样重发，遇到 401 不探测凭据。
-4. 同一错误持续出现时，核对节点契约或用最小依赖图定位原因。可继续修复就继续；需要平台侧处理时，向用户说明阻塞和依据。
+4. 同一错误持续出现时，核对节点契约或用最小 DSL定位原因。可继续修复就继续；需要平台侧处理时，向用户说明阻塞和依据。
 
 生成任务不提交平台任务，也不执行数据清洗。
 无配置修改的独立调试请求使用 `debug-workflow`；后续独立运行请求转入 `workflow-execution`，
-使用校验 Tool content 提供的 `validated_workflow_path` 实际图文件调用 SDK。
+将 `validated_workflow_path` 作为校验回执原样交给提交函数，无需打开或修改。
 
 最终简述所选节点、关键输入、参数依据和校验结果；说明影响执行的假设及未验证项，不复述完整 DSL。训练效果由独立评测报告判断。
 
@@ -99,8 +86,8 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 
 通过 SDK 提交单个标准 LoRA `ModelTrainSFTNode`，且数据和 LoRA 配置来自对应 Builder 时，
 SDK 自动登记训练文件和 Train 输出目录的重放声明。训练文件支持直接路径或固定
-`/workspace` 根、未共享的 `PathJoinNode`；固定验证集、基模和其余配置沿用成功图。
+`/workspace` 根、未共享的 `PathJoinNode`；固定验证集、基模和其余配置沿用成功任务。
 
 用户进入执行方案生成时，已有声明直接复用。含 Merge、自定义处理或不明确的路径绑定时，
-按[可重放绑定](../workflow-execution/references/replay-bindings.md)补充成功图的显式声明；
+按[可重放绑定](../workflow-execution/references/replay-bindings.md)核对归档声明，
 保留完整节点、连线和脚本，不为适配自动识别而删除 Merge 或重新设计流程。

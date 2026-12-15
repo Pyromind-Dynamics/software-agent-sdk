@@ -41,7 +41,9 @@ from pyromind_common.platform.evaluation_html import (
     Layout,
     render_evaluation,
 )
+from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
 from pyromind_common.platform.inspection import workflow_execution_state
+from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageAuthenticationError,
@@ -188,6 +190,9 @@ class CheckpointEvalRequest(BaseModel):
     gpu_count: int = Field(default=1, ge=1, le=8)
     attempt: int = Field(default=1, ge=1)
     operation: Literal["submit", "inspect"] = "submit"
+    frozen_reward: dict[str, str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -204,6 +209,17 @@ class CheckpointEvalRequest(BaseModel):
 
     @model_validator(mode="after")
     def verify_model_paths(self):
+        binding = self.frozen_reward
+        if binding is not None:
+            if (
+                self.kind == "baseline"
+                or self.inference_mode != "local"
+                or binding.keys() != {"directory", "manifest_sha256"}
+                or not re.fullmatch("[a-f0-9]{64}", binding["manifest_sha256"])
+                or to_storage_api_path(binding["directory"]) != binding["directory"]
+            ):
+                raise ValueError("Invalid frozen Reward checkpoint binding")
+            self.frozen_reward = dict(sorted(binding.items()))
         if self.kind == "checkpoint" and self.step is None:
             raise ValueError("A checkpoint evaluation requires the saved step")
         if self.inference_mode == "local" and (
@@ -336,41 +352,65 @@ def sample_ids_digest(rows: list[dict]) -> str | None:
     return digest(json.dumps(sorted(ids), ensure_ascii=False))
 
 
-def _mounted_evaluation_rows(
+def _mounted_evaluation_dataset(
     storage: EvaluationStorage, sample_data: str
-) -> list[dict]:
+) -> tuple[list[dict], bytes]:
     source = evaluation_sample_source(sample_envelope(sample_data))
     if not isinstance(source, str) or not source.startswith("/workspace/"):
-        return []
+        return [], b""
     path = PurePosixPath(source)
     if ".." in path.parts or path.suffix.lower() not in (".json", ".jsonl", ".ndjson"):
-        return []
+        return [], b""
     try:
         raw = storage.read("/" + str(path.relative_to("/workspace")))
     except (EvaluationStorageMissingError, EvaluationStorageTooLargeError):
-        return []
+        return [], b""
     rows = echomind_load_samples(raw.decode("utf-8-sig"))
     if not rows or not all(isinstance(row, dict) for row in rows):
         raise ValueError(
             "The bound evaluation dataset contains no usable sample objects"
         )
-    return rows
+    return rows, raw
 
 
-def source_sample_identity(storage: EvaluationStorage, sample_data: str) -> dict:
-    rows = _mounted_evaluation_rows(storage, sample_data)
+def source_sample_identity(
+    storage: EvaluationStorage,
+    sample_data: str,
+    *,
+    frozen_reward: dict[str, str] | None = None,
+) -> dict:
+    try:
+        rows, raw = _mounted_evaluation_dataset(storage, sample_data)
+    except ValueError as error:
+        if frozen_reward is not None:
+            raise InvalidEvaluationScript(
+                "Frozen Eval could not parse the bound dataset"
+            ) from error
+        raise
+    ids = sample_ids_digest(rows)
+    binding = {}
+    if frozen_reward is not None:
+        if not rows or not ids:
+            raise InvalidEvaluationScript(
+                "Frozen Eval requires a readable mounted dataset with unique IDs"
+            )
+        binding = {
+            "dataset_sha256": hashlib.sha256(raw).hexdigest(),
+            "reward_manifest_sha256": frozen_reward["manifest_sha256"],
+        }
     if not rows:
         return {}
     return {
         "expected_sample_count": len(rows),
-        "expected_sample_ids_sha256": sample_ids_digest(rows),
+        "expected_sample_ids_sha256": ids,
+        **binding,
     }
 
 
 def source_sample_examples(storage: EvaluationStorage, sample_data: str) -> list[str]:
     """Provide bounded examples of the mounted data to the scoring-script author."""
     try:
-        rows = _mounted_evaluation_rows(storage, sample_data)
+        rows, _ = _mounted_evaluation_dataset(storage, sample_data)
     except (EvaluationStorageUnavailableError, ValueError):
         return []
     examples = []
@@ -407,6 +447,11 @@ def verified_run_identity(
     field = "model_path" if request.inference_mode == "local" else "model"
     if options.get(field) != getattr(request, field):
         raise ValueError("Platform Eval runner configuration uses a different model")
+    if request.frozen_reward and (
+        options.get("checkpoint_step") != request.step
+        or options.get("checkpoint_path") != request.checkpoint
+    ):
+        raise ValueError("Frozen Eval runner uses a different checkpoint")
     return {
         "run_id": run_id,
         "training_run": request.training_run,
@@ -441,6 +486,47 @@ def read_run_metrics(
     except EvaluationStorageMissingError:
         return None
     return metrics if isinstance(metrics, dict) else None
+
+
+def verify_frozen_metrics(
+    binding: dict[str, str],
+    receipt: dict,
+    identity: dict,
+    rows: list[dict],
+    metrics: dict | None,
+) -> None:
+    if (
+        not identity
+        or not rows
+        or not metrics
+        or metrics.get("prediction_source") != "inference"
+        or metrics.get("num_samples") != len(rows)
+        or metrics.get("model_path") != identity.get("model_path")
+        or metrics.get("checkpoint_path") != identity.get("checkpoint")
+        or metrics.get("reward_manifest_sha256") != binding["manifest_sha256"]
+        or receipt.get("reward_manifest_sha256") != binding["manifest_sha256"]
+        or not receipt.get("dataset_sha256")
+        or metrics.get("dataset_sha256") != receipt["dataset_sha256"]
+    ):
+        raise ValueError("Frozen Eval results do not match the bound run or inputs")
+    if any(
+        not isinstance(row.get("prediction"), str)
+        or type(row.get("overall_score")) not in (int, float)
+        or not 0 <= row["overall_score"] <= 1
+        or not isinstance(row.get("passed"), bool)
+        for row in rows
+    ):
+        raise ValueError("Frozen Eval predictions lack valid scores")
+    expected = {
+        "mean_overall_score": sum(row["overall_score"] for row in rows) / len(rows),
+        "pass_rate": sum(row["passed"] for row in rows) / len(rows),
+    }
+    if metrics.get("ranking_order") != list(expected) or any(
+        type(metrics.get(name)) not in (int, float)
+        or not math.isclose(metrics[name], value, abs_tol=1e-12)
+        for name, value in expected.items()
+    ):
+        raise ValueError("Frozen Eval aggregate does not match per-sample scores")
 
 
 def bind_checkpoint_metric_step(metrics: dict, step: int | None) -> dict:
@@ -676,6 +762,7 @@ def checkpoint_evaluation_storage_root(
                 request.recipe,
                 request.rubric,
                 request.sample_data,
+                *([request.frozen_reward] if request.frozen_reward else []),
             ]
         )
     )
@@ -718,7 +805,7 @@ class CheckpointEvaluation:
                 "model": self.request.model,
                 "openai_endpoint": self.request.openai_endpoint,
             }
-        if self.request.kind == "checkpoint":
+        if self.request.kind == "checkpoint" or self.request.frozen_reward is not None:
             params["checkpoint_path"] = self.request.checkpoint
         return {
             **params,
@@ -733,6 +820,9 @@ class CheckpointEvaluation:
     def restore_script(self, *, exclude_sha256: str | None = None) -> bool:
         with FileLock(str(self.root / "script.lock")):
             original = self._read_script()
+            if self.request.frozen_reward is not None:
+                self._ensure_frozen_script(original)
+                return True
             try:
                 content = executable_evaluation_script(original)
             except InvalidEvaluationScript:
@@ -742,6 +832,24 @@ class CheckpointEvaluation:
             if content != original or not self.script.is_file():
                 self._store_script(content, upload=content != original)
             return True
+
+    def _ensure_frozen_script(self, original: str) -> str:
+        binding = self.request.frozen_reward
+        assert binding is not None
+        try:
+            source = frozen_checkpoint_script(binding)
+        except (OSError, SyntaxError, ValueError) as error:
+            raise InvalidEvaluationScript(
+                "The frozen Reward inference adapter is unavailable"
+            ) from error
+        content = executable_evaluation_script(source, require_sample_loader=True)
+        if (original or self.script.is_file()) and content != original:
+            raise InvalidEvaluationScript(
+                "The stored script does not match the frozen Reward worker"
+            )
+        if not original or not self.script.is_file():
+            self._store_script(content, upload=not original)
+        return content
 
     def _read_script(self) -> str:
         if self.script.is_file():
@@ -803,7 +911,15 @@ class CheckpointEvaluation:
         with FileLock(str(self.root / "script.lock")):
             original = self._read_script()
             checksum = state.get("script_sha256")
-            if checksum and state.get("phase") != "waiting_submission":
+            if self.request.frozen_reward is not None:
+                if script is not None:
+                    raise InvalidEvaluationScript(
+                        "Frozen Reward evaluation does not accept custom scripts"
+                    )
+                content = self._ensure_frozen_script(original)
+                if checksum and checksum != digest(content):
+                    raise InvalidEvaluationScript("Frozen Reward worker changed")
+            elif checksum and state.get("phase") != "waiting_submission":
                 content = self.previous_script(checksum)
                 if not content and not state.get("job_id"):
                     raise InvalidEvaluationScript(
@@ -860,9 +976,11 @@ class CheckpointEvaluation:
                     try:
                         dataset_identity = (
                             source_sample_identity(
-                                self.storage, self.request.sample_data
+                                self.storage,
+                                self.request.sample_data,
+                                frozen_reward=self.request.frozen_reward,
                             )
-                            if require_sample_loader
+                            if require_sample_loader or self.request.frozen_reward
                             else {}
                         )
                         placeholder = render_evaluation(
@@ -1100,6 +1218,7 @@ class CheckpointEvaluation:
             )
             measured = manifest.get("num_samples")
             error = None
+            rows: list[dict] = []
             if expected is not None and (
                 type(measured) is not int or measured != expected
             ):
@@ -1146,13 +1265,17 @@ class CheckpointEvaluation:
                 identity = verified_run_identity(
                     self.storage, state["run_id"], self.request
                 )
+                aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
+                if self.request.frozen_reward is not None:
+                    verify_frozen_metrics(
+                        self.request.frozen_reward, state, identity, rows, aggregate
+                    )
             except ValueError as exc:
                 result.update(
                     phase="failed", result_validation_failed=True, error=str(exc)
                 )
                 write_receipt(self.receipt, result)
                 return result
-            aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
             if identity:
                 result["verified_execution"] = identity
                 if aggregate:

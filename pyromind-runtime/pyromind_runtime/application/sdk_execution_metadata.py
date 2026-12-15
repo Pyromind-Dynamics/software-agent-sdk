@@ -15,6 +15,10 @@ from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from pyromind_common.platform.checkpoint_graph import (
+    CheckpointProducer,
+    checkpoint_producer,
+)
 from pyromind_common.platform.credentials import (
     is_dataset_key_parameter,
     matches_bound_profile_command,
@@ -40,6 +44,7 @@ from pyromind_common.platform.workflow_replay import (
 from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.application.model_evaluation_plan import (
     SDKInferenceNode,
+    frozen_checkpoint_training,
     planned_lora_bases,
     requires_lora_merge,
     sdk_evaluation_node,
@@ -1421,6 +1426,55 @@ def _training_data_paths(workflow: JsonObject) -> dict[str, str]:
     return paths
 
 
+def studio_checkpoint_producer(
+    store: FileProductStore,
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    training_id: str,
+    requests: Mapping[str, WorkflowExecutionRequest],
+) -> CheckpointProducer | None:
+    """Use only the latest successful attempt's signed Studio training graph."""
+    train = max(
+        (
+            run
+            for run in snapshot.experiment_executions or ()
+            if run.project_id == project.project_id
+            and run.plan_sequence == project.plan_sequence
+            and run.role_id == "main"
+            and run.task_id == training_id
+        ),
+        key=lambda run: run.plan_attempt or 1,
+        default=None,
+    )
+    if train is None or train.state != "succeeded" or not train.platform_task_id:
+        return None
+    task = next(
+        (t for t in snapshot.external_tasks if t.task_id == train.platform_task_id),
+        None,
+    )
+    if task is None or task.status != "succeeded":
+        return None
+    receipt = _verified_sdk_receipt(
+        task,
+        requests.get("sdk:" + task.task_id),
+        store,
+        project,
+        ProjectTaskReference(
+            project_id=project.project_id,
+            task_id=training_id,
+            plan_sequence=project.plan_sequence,
+            attempt=train.plan_attempt or 1,
+        ),
+        "train",
+    )
+    if receipt is None:
+        return None
+    try:
+        return checkpoint_producer(receipt.workflow)
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
 def verified_sdk_inference_paths(
     store: FileProductStore,
     project: ProjectView | None = None,
@@ -1476,7 +1530,8 @@ def sdk_inference_receipts(
         else {}
     )
     rows = None
-    for receipt in store.load_workflow_execution_requests().values():
+    requests = store.load_workflow_execution_requests()
+    for receipt in requests.values():
         correlation = receipt.correlation
         if correlation is None:
             continue
@@ -1525,16 +1580,39 @@ def sdk_inference_receipts(
                 or task.status != "succeeded"
             ):
                 continue
+        train = (
+            frozen_checkpoint_training(project, planned)
+            if project is not None and planned is not None
+            else None
+        )
+        producer = None
+        if train is not None and project is not None:
+            producer = studio_checkpoint_producer(
+                store, project, snapshot, train.id, requests
+            )
+            if (
+                producer is None
+                or receipt.request_id != "sdk:" + task.task_id
+                or receipt.summary.get("metadata_source") != "studio_task"
+                or (project.cluster and correlation.cluster != project.cluster)
+            ):
+                paths[task.task_id] = None
+                continue
         inference = sdk_inference_paths(
             receipt.workflow,
-            require_lora_merge=planned is not None and requires_lora_merge(planned),
-            expected_lora_bases=planned_lora_bases(project, planned)
+            require_lora_merge=producer.kind == "lora"
+            if producer
+            else planned is not None and requires_lora_merge(planned),
+            expected_lora_bases=frozenset({to_storage_api_path(producer.base_model)})
+            if producer and producer.base_model
+            else planned_lora_bases(project, planned)
             if project is not None and planned is not None
             else frozenset(),
         )
         bound_inference = False
         if (
             inference is None
+            and producer is None
             and project is not None
             and planned is not None
             and receipt.request_id == "sdk:" + task.task_id
@@ -1543,7 +1621,9 @@ def sdk_inference_receipts(
             inference = _replay_inference_paths(receipt)
             bound_inference = inference is not None
         if (
-            correlation.task_kind == "workflow_run" or bound_inference
+            producer is not None
+            or correlation.task_kind == "workflow_run"
+            or bound_inference
         ) and inference is not None:
             assert project is not None and planned is not None
             if rows is None:
@@ -1556,7 +1636,12 @@ def sdk_inference_receipts(
                 )
             try:
                 validate_evaluation_inputs(
-                    project, planned, rows, *inference, require_bindings=True
+                    project,
+                    planned,
+                    rows,
+                    *inference,
+                    require_bindings=True,
+                    checkpoint_directory=producer.directory if producer else None,
                 )
             except ValueError:
                 inference = None

@@ -54,12 +54,12 @@
       "id": "eval",
       "name": "Eval",
       "max_instances": 1,
-      "description": "同一个 Eval 阶段承载各 checkpoint 的评测任务和结果汇总。",
+      "description": "每轮训练用一个 Eval 选模任务汇总所有 checkpoint 在固定验证集上的平台评测结果。",
       "roles": [],
       "tasks": [
         {
           "id": "model_eval",
-          "description": "对计划绑定的模型和评测数据推理、评分。训练选模时逐 checkpoint 评测，独立测试使用选定模型。",
+          "description": "绑定模型与评测集。训练选模时逐 checkpoint 评测，沿用基模 Init 的固定验证集。仅按用户要求对选定模型另做独立测试。",
           "evaluation_target": "model"
         },
         {
@@ -69,7 +69,7 @@
         },
         {
           "id": "analysis",
-          "description": "基于已有评测或导入结果进行统计、badcase 分析与报告。"
+          "description": "汇总已有结果、分析 badcase 并交付报告。绑定 checkpoint_source 和训练验证集时，由 Watch 托管逐 checkpoint 评测与选模。"
         }
       ]
     },

@@ -69,7 +69,7 @@ def business_reward(
 - 返回长度必须与 completions 一致；处理嵌套 completion 前先规范化结构。
 - `entry` 使用已落位并核对的 Storage 路径；`kwargs` 非空时代表 factory 参数 YAML。
 - 多个 reward 通过 `RewardConfigBuilderNode.reward_item_1...reward_item_5` 组合。
-- 冻结 Reward 使用模型 Judge 时，`submit_workflow` 会自动将原冻结入口包装为 factory，
+- 冻结 Reward 使用模型 Judge 时，`submit_validated_workflow` 会自动将原冻结入口包装为 factory，
   通过 `kwargs` 传入已复核的 Judge 配置。平台当前把这些参数明文保存到任务配置，
   包括 API key。单独准备或本地复现 factory 时可调用以下 helper，不要打印返回的 `kwargs`。
 

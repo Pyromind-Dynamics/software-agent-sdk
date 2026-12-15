@@ -5,6 +5,7 @@ from pathlib import PurePosixPath
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_attempt_matches,
     checkpoint_comparison_error,
+    checkpoint_selection_ranking,
     comparison_evidence,
     verified_checkpoint_execution,
 )
@@ -43,6 +44,9 @@ def verified_checkpoint_selection(
     ):
         return None
     # Historical comparisons can predate the ledger of observed steps.
+    frozen = watch["config"].get("frozen_reward")
+    if frozen and not steps:
+        return None
     if steps:
         reports = comparison_evidence(watch, attempts, steps)
         if (
@@ -52,6 +56,15 @@ def verified_checkpoint_selection(
             != summary.get("attempt_ids")
         ):
             return None
+        if frozen:
+            ranking = checkpoint_selection_ranking(watch, reports)
+            if (
+                ranking is None
+                or summary.get("ranking_order") != ranking["order"]
+                or summary.get("selected_step") not in ranking["eligible_steps"]
+                or summary.get("reports") != reports
+            ):
+                return None
     selected = [
         row
         for row in attempts
@@ -304,6 +317,14 @@ def completed_model_evaluations(
             continue
         config = row["config"]
         checkpoint = row["kind"] == "checkpoint"
+        if row["kind"] != "baseline" and project.reward_bundle:
+            if (
+                config.get("frozen_reward")
+                != project.reward_bundle.approval_result()["frozen_reward"]
+                or row["receipt"].get("reward_manifest_sha256")
+                != project.reward_bundle.manifest_digest
+            ):
+                continue
         required = checkpoint_tasks if checkpoint else model_tasks
         standalone = model_tasks - checkpoint_tasks.keys()
         task = evaluation_task(project, model_tasks, row["node"])

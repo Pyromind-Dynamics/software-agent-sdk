@@ -44,77 +44,80 @@ out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_run"]
 
 ## 提交工作流
 
-`validated_workflow_path` 使用校验工具返回的实际路径。以下例子选择 `workflow_run`
-关联值；执行已批准的 Project 任务时，使用该任务及 attempt 提供的完整 `out_id`。
+先[校验 DSL](#工作流校验)。`validated_workflow_path` 是工具返回的校验回执，原样传给提交函数，
+无需打开或修改。`dsl_path` 使用同一次校验的源文件路径，默认是
+`public_data/workflow_canvas/workflow.py`。以下示例用于独立工作流。执行 Project
+任务时，使用该任务及 attempt 的完整 `out_id`。
 
 ```python
 import json
 import os
-from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text())
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_run"]
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id)
+    task = submit_validated_workflow(
+        client, validated_workflow_path, dsl_path=dsl_path, out_id=out_id,
+    )
 print(json.dumps({"task_id": task.task_id, "status": task.status}))
 ```
 
-`submit_workflow(client, workflow, *, out_id, name=None)` 接收实际校验图，返回原生
-`TrainingTaskCreateResponse`，主要字段为 `task_id`、`name`、`status`。
-`name` 省略时使用图的 `name`。该函数只创建一次，不替调用方等待任务完成。
-
-原生方法为 `client.studio.create(TrainingTaskCreateRequest(name=..., workflow=...))`，
-从 SDK 0.1.21.dev1 起，把 `out_id` 放在 `workflow.execution_argos` 的关联项中。请求模型从
-`pyromind_sdk.client.models` 导入，返回同一类型。含
-`{{pyromind.runtime:...}}` 环境声明的图必须使用上述 helper：它复制图，在 POST 前绑定
-当前环境值；原生 `create` 不解析这些声明。不要输出或保存绑定了凭据的请求图。
+`submit_validated_workflow` 使用校验时的名称，核对回执摘要和执行模式，按需绑定
+运行环境与训练参数，返回 `TrainingTaskCreateResponse`。它只创建一次，不等待终态。
+不要输出或保存绑定凭据后的请求。评测传入本次准备返回的 `replay_declaration_path`，
+Project Dataset 传入本轮小样的 `dataset_sample_dir`。
 
 新建 DataFlow 网关工作流使用
 [LLMConfigBuilderNode](../nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md)
 输出先接 `AnythingToString.anything`，再由其 `string` 输出接到
 `CustomCommandCPUNode.param`，满足平台严格类型校验。默认 `TokenPlan` + `Auto-fill` 由平台按
 执行用户取 Key，消费端解析 YAML，不在命令中展开实际 Key；`prepare_pipeline`
-负责生成该拓扑，提交仍走已校验图和上述 helper。
+生成上述 DSL。使用校验回执提交。
 
-helper 要求 `max_retries=0`，并核对训练答案字段与内置推理文件。明确的参数、鉴权拒绝
-可按错误修正；`WorkflowSubmissionUncertain` 表示创建结果未确认，须核对平台或回调，
-不能直接重投。取得真实 `task_id` 后保留它，后续查询复用该 ID。
+- `DslSubmissionValidationError` 表示校验失败。查看 `exc.report.stage` 和 `errors`，
+  按 `dsl_variable`、`dsl_line`、`field` 定位。平台可能已创建失败记录，保留返回的
+  `task_id`。更改 DSL 后重新校验。
+- `WorkflowSubmissionUncertain` 表示结果未知。用
+  `client.studio.list_tasks_by_out_id(exc.out_id)` 查询 `items`，有 `next_cursor` 时
+  传给下一次查询的 `cursor`。结合回调、任务名称和已知 ID 核对本次提交。多个任务可共享
+  关联值，不取首条代替核对，也不因结果为空自动重投。
+- 返回真实任务 ID 后保留它，后续查询复用该 ID。
 
 ## 批量提交
 
-`validated_workflow_paths` 收集各工作流校验返回的实际路径；批量提交沿用本次
-`workflow_run` 关联值。Project 任务使用对应 task/attempt 提供的关联值。
+先逐项校验，再依次传入回执路径。Project 使用对应 task/attempt 的关联值。
+独立工作流可使用当前 `workflow_run` 关联值。
 
 ```python
 import json
 import os
-from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_common.platform.workflows import (
     WorkflowBatchSubmissionError,
-    submit_workflow_batch,
+    submit_validated_workflows,
 )
 
-workflows = [json.loads(Path(path).read_text()) for path in validated_workflow_paths]
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_run"]
 with PyroMindAPIClient(max_retries=0) as client:
     try:
-        tasks = submit_workflow_batch(client, workflows, out_id=out_id)
+        tasks = submit_validated_workflows(client, validated_workflow_paths, out_id=out_id)
     except WorkflowBatchSubmissionError as error:
         print([task.task_id for task in error.accepted])
         raise
 print([(task.task_id, task.status) for task in tasks])
 ```
 
-`submit_workflow_batch(client, workflows, *, out_id)` 按输入顺序逐项创建，返回响应列表；
-首个异常后停止。异常的 `accepted` 保存已受理响应，`error` 保存原异常。
-保留每个 ID 与输入的顺序关系，不重投已受理项；失败项结果未确认时先核对。
+函数按输入顺序逐项创建，返回响应列表。首个异常后停止。
+异常的 `accepted` 保存已受理响应，`error` 保存原异常。
+保留每个 ID 与输入的顺序关系，不重投已受理项。失败项结果未确认时先核对。
 
 ## 调试工作流
+
+先用 `validate_workflow_dsl(test_mode=True)` 取得测试回执。
+必须使用 `workflow_debug` 关联值和本轮预算，正式提交不传预算。
 
 ```python
 import json
@@ -122,27 +125,20 @@ import os
 from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import DebugBudget, submit_debug_workflow
+from pyromind_common.platform.workflows import DebugBudget, submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text())
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_debug"]
 budget = DebugBudget.load(Path(os.environ["PYROMIND_DEBUG_STATE_PATH"]))
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_debug_workflow(
-        client, workflow, out_id=out_id, budget=budget, validated=True
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id, budget=budget,
     )
 print(task.task_id, task.status)
 ```
 
-`workflow` 必须是 `validate_workflow_dsl(test_mode=True)` 返回路径中的实际测试图。
-`submit_debug_workflow(client, workflow, *, out_id, budget, validator=None, validated=False, name=None)`
-返回 `TrainingTaskCreateResponse`。已有独立鉴权的 HTTP validator 时可传 `validator`；
-否则 `validated=True` 只用于已经校验、固定为测试模式的图。
-
 `DebugBudget.load(path, maximum=10)` 读取预算，`accepted` 是已受理次数。
 提交函数在锁内重读、受理后递增并保存。`DebugBudgetPersistenceError.response` 含已创建
 任务，预算保存失败不能重建任务。缺失预算路径或损坏的已有记录须修复，不另建记录归零。
-同模块的 `prepare_debug_workflow(workflow)` 只复制图并固定测试模式，不执行资源校验。
 
 ## 查询任务
 
@@ -161,8 +157,7 @@ print(result.model_dump_json())
 `node_status_available`，以及可选 `selected_node` 和日志。查询失败抛出
 `WorkflowInspectionError`。
 
-SDK 0.1.17 的 `get_task()` 节点模型会丢弃未声明的状态字段，helper 读取原始 SDK 响应
-保留它们。节点含 `node_id`、可选 `node_code`、`raw_status`、归一化 `state`。
+检查结果的节点含 `node_id`、可选 `node_code`、`raw_status`、归一化 `state`。
 缺失或无法识别的状态为 `unknown`；`node_status_available` 只表示字段是否齐全。
 不得按时间、任务整体状态或退出码补造节点状态，`failed_nodes=[]` 不证明全部成功。
 
@@ -206,7 +201,7 @@ definitions = client.studio.get_node_info(names="CustomCommandCPUNode,VLLMInfere
 
 ## 准备目录
 
-以下准备函数只冻结文件和生成图，不创建平台任务。共同参数：`files` 是输入文件根，
+以下准备函数只冻结文件和生成 DSL，不创建平台任务。共同参数：`files` 是输入文件根，
 `staging` 配对本地输出目录与 Storage 路径，`runtime_dir` 是对应场景运行库，
 `run_id` 是本次运行的 `uuid.UUID`。
 
@@ -232,11 +227,8 @@ staging = StagingDirectory.mounted(f"/workspace/runs/{run_id}")
 | EDP 清单、分片、聚合 | `.agents/skills/data-processing/scripts/edp` |
 | 评测 | `.agents/skills/inference-evaluation/scripts` |
 
-`prepare_pipeline`、`prepare_cleaning` 和 `stage_evaluation` 自动生成
-`staging.local / "workflow.py"`。续跑时使用该目录最新生成的文件重新校验。
-其它只返回图对象的准备函数可用 `pyromind_sdk.client.workflow.DslConverter`
-的 `to_python(graph)` 保存 DSL。执行[工作流校验](#工作流校验)后，
-提交通过资源预检的校验结果。
+数据处理、清洗、EDP 和评测的准备函数自动生成 `staging.local / "workflow.py"`。
+用返回的 `workflow_path` 和 `name` 进行[工作流校验](#工作流校验)。续跑时重新校验最新文件。
 
 ## 数据处理
 
@@ -248,13 +240,13 @@ options = PipelineOptions(
     input_path="/workspace/datasets/input.jsonl",
     script_path="public_data/pipeline.py", model_profile="none", output_schema="text",
 )
-graph = prepare_pipeline(
+staged = prepare_pipeline(
     options, files=files, staging=staging, runtime_dir=runtime_dir, run_id=run_id
 )
 ```
 
 `prepare_pipeline(options, *, files, staging, runtime_dir, run_id)` 返回含
-`name`、`nodes`、`edges` 的图。`PipelineOptions` 关键可选字段：
+`name`、`dsl`、`workflow_path` 的 `StagedWorkflow`。`PipelineOptions` 关键可选字段：
 
 | 字段 | 含义 |
 |---|---|
@@ -270,7 +262,7 @@ graph = prepare_pipeline(
 
 | 函数 | 返回值与限制 |
 |---|---|
-| `run_pipeline_locally(options, *, files, staging, runtime_dir, run_id, train_uses_validation=True, train_fields=None)` | 本地执行小样，返回 `output_dir`、`train_path`、`validation_path`、`recipe`、`workflow`。要求 full 模式、导出脚本及新的挂载运行目录。 |
+| `run_pipeline_locally(options, *, files, staging, runtime_dir, run_id, train_uses_validation=True, train_fields=None)` | 本地执行小样，返回 `output_dir`、`train_path`、`validation_path`、`recipe`、`workflow_path`。要求 full 模式、导出脚本及新的挂载运行目录。 |
 | `verify_pipeline_locally(options, *, files, staging, runtime_dir, run_id, train_uses_validation=True, train_fields=None)` | 本地回放，返回 `local-replay.json` 路径；另须 `options.replay_of_task_id`。 |
 
 完整小样和回放使用当前 SDK 解释器前台运行，终端工具传 `timeout=1860`，为 SDK 的
@@ -287,7 +279,7 @@ graph = prepare_pipeline(
 从 `pyromind_common.platform.preparation` 导入 `prepare_cleaning`，从
 `pyromind_common.platform.scene_options` 导入 `CleaningOptions`。
 
-`prepare_cleaning(options, *, files, staging, runtime_dir, run_id)` 返回工作流图。
+`prepare_cleaning(options, *, files, staging, runtime_dir, run_id)` 返回 `StagedWorkflow`。
 `CleaningOptions(input_path=..., script_path=..., limit=None, resume_run_id=None, cpu=4, memory=32)`
 接收 Storage 输入与清洗脚本路径；续跑须复用原 UUID、目录及冻结脚本。
 
@@ -297,7 +289,7 @@ graph = prepare_pipeline(
 `pyromind_common.platform.scene_options` 导入 `RenderOptions`。
 
 `prepare_edp_render(options, *, files, staging, runtime_dir, run_id, source_schema=None)`
-返回生成清单的图。关键参数：
+返回用于生成清单的 `StagedWorkflow`。关键参数：
 `RenderOptions(template_path=..., data_source=..., shard_size=500, limit=None, cpu=4, memory=16)`。
 `template_path` 是字段映射 JSON，`data_source` 是 Storage 数据路径；传
 `source_schema` 时会检查模板列引用。实际运行输出由 `staging` 指定。
@@ -319,7 +311,7 @@ manifest 路径元组。索引最多 4 MiB；`shard_offset=0`、`shard_count=1`�
 其他字段为 `profile_name`、`run_id`、`limit`、`dedup_by_image`、`cpu=4`、`memory=16`。
 
 `prepare_edp_shard(options, *, manifest, staging, runtime_dir, run_id, platform_env, cluster)`
-返回 `PreparedEdpShard(workflow, manifest, run_id, output_dir, resumed)`。
+返回 `PreparedEdpShard`，包含 `workflow_path`、`name`、`dsl`、`manifest`、`run_id`、`output_dir` 和 `resumed`。
 每个 `staging` 必须位于对应 manifest 的父目录，目录名为其 UUID。
 `platform_env`、`cluster` 使用当前执行环境值。续跑将原 UUID 传给 `options.run_id`，
 并保留原冻结 runner、profile、runtime 和 wheels；helper 会核对文件摘要。
@@ -329,7 +321,7 @@ manifest 路径元组。索引最多 4 MiB；`shard_offset=0`、`shard_count=1`�
 从 `pyromind_common.platform.preparation` 导入 `prepare_edp_aggregate`，从
 `pyromind_common.platform.scene_options` 导入 `AggregateOptions`。
 
-`prepare_edp_aggregate(options, *, staging, runtime_dir, run_id)` 返回聚合图。
+`prepare_edp_aggregate(options, *, staging, runtime_dir, run_id)` 返回聚合步骤的 `StagedWorkflow`。
 关键参数：`AggregateOptions(run_dirs=[...], out_dir=..., protocol="tmax", min_reward=1.0)`；
 可选 `system_prompt`、`limit`、`cpu=4`、`memory=16`。`run_dirs` 是已完成分片的实际
 输出目录，包含 `run/verdicts.jsonl`；`out_dir` 必须等于 staging 的 Storage 目录。
@@ -341,7 +333,7 @@ manifest 路径元组。索引最多 4 MiB；`shard_offset=0`、`shard_count=1`�
 
 `stage_evaluation(options, *, files, staging, runtime_dir, run_id, frozen_reward=None, selection=None)`
 冻结文件、生成 DSL，返回 `StagedEvaluation`：`name`、`dsl`、`workflow_path`、
-`frozen_files`、`requires_inference`。它不调用 HTTP，不创建平台任务。
+`frozen_files`、`requires_inference`、`replay_declaration_path`。它不调用 HTTP，不创建平台任务。
 
 | `EvaluationOptions.operation` | 必需字段（均另有 `input_path`） |
 |---|---|
@@ -357,11 +349,8 @@ Reward 对象；独立测试的 `selection` 使用 `ValidationSelection`，包�
 `ValidationCheckpoint(path, kind, base_model=None)` 及冻结评分约定，类型均从
 `evaluation_core` 导入。续跑复用已冻结的选择文件。
 
-以返回的 `workflow_path` 和 `name` 校验 DSL，再对实际图调用
-`from pyromind_common.platform.scene_core import validate_pipeline_topology`，
-`validate_pipeline_topology(workflow, require_inference=staged.requires_inference)`；成功返回
-`None`，不合规抛 `ValueError`。`prepare_evaluation(..., validator=...)` 从 evaluation
-导入，接收 stage 的同组参数和已独立鉴权的 `httpx.Client`，返回通过校验的图。
+用返回的 `workflow_path` 和 `name` 校验 DSL，再将校验回执和同一次准备的
+`replay_declaration_path` 一并传给 `submit_validated_workflow`，由它自动绑定评测声明。
 
 ## 业务进度
 
@@ -464,27 +453,15 @@ if returncode != 0:
 stdout/stderr 的 `data` 为 bytes 或 str；exit 带 `returncode`。
 `timeout=None` 不设总执行时限，应显式设定本次命令所需秒数。断流没有 exit 会抛
 `SandboxExecStreamError`，已有输出不代表成功，须核对副作用。
-该接口不提供持续交互 stdin。SDK 0.1.17 的 WebSocket 客户端不读取 OS 执行环境所需
+该接口不提供持续交互 stdin。SDK 的 WebSocket 客户端不读取 OS 执行环境所需
 代理；当前仍提供 `sandbox_terminal` 时使用该入口，不绕开网络隔离。
 
 ## 工作流校验
 
-`validate_workflow_dsl(dsl_path=..., name="workflow", test_mode=False)` 是保留的对话 Tool，
-执行服务端 DSL 与资源校验。SDK 提交直接读取其可见 content 中的
-`validated_workflow_path`；路径缺失或返回 `artifact_unavailable` 时不能提交，
-即使 `valid=true`。不从内部详情重建图。
-
-普通函数从 `pyromind_common.platform.workflows` 导入：
-
-| 函数 | 返回值与限制 |
-|---|---|
-| `prepare_workflow(validator, *, dsl, name="workflow")` | 服务端实际图，先校验 DSL 再校验资源。 |
-| `validate_resources(validator, workflow)` | 成功为 `None`，失败抛 `WorkflowPreparationError`。 |
-
-`validator` 是调用方已独立鉴权、base URL 指向平台 workflows API 的 `httpx.Client`；
-SDK Access Key 不等于该路由所需的 Cookie/登录身份，不自行另造 HTTP validator。
-`DslConverter` 的 `to_python(graph)` 返回 DSL 文本，`from_python(code, name="workflow")`
-返回本地图；转换和本地检查都不替代服务端资源校验。
+调用对话工具 `validate_workflow_dsl(dsl_path=..., name="workflow", test_mode=False)`，
+检查 DSL 和当前资源。校验本身不会创建平台任务或预留资源。只有 `valid=true` 且返回
+`validated_workflow_path` 时才可提交。回执缺失或返回 `artifact_unavailable` 时
+先解决问题，再重新校验。不要读取或修改回执。DSL、任务名称或执行模式变更后必须重新校验。
 
 ## Storage 客户端边界
 

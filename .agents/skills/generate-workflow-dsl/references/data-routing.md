@@ -25,9 +25,9 @@
 | 工作流准备函数或已有提交入口读取的 DSL 路径 | `public_data/workflow_canvas/workflow.py`, or an existing `/workspace/.../workflow.py` |
 
 `public_data/...` 是会话文件路径。正式执行时，用 `validate_workflow_dsl` 校验，
-读取返回的 `validated_workflow_path` 实际图，再调用
-`pyromind_common.platform.workflows.submit_workflow`。缺少路径或返回
-`artifact_unavailable` 时停止，不重建图绕过检查。
+将 `validated_workflow_path` 和已校验的 DSL 路径原样交给
+`pyromind_common.platform.workflows.submit_validated_workflow`。缺少回执或返回
+`artifact_unavailable` 时修复后重新校验。
 不要先上传或复制 `workflow.py`。已有 Storage 工作流直接使用 `/workspace/...`，
 正式的 Storage 输入和输出统一使用 `/workspace/...`。
 

@@ -33,7 +33,9 @@ def test_generate_workflow_skill_uses_progressive_reference_disclosure() -> None
     assert "<available_skills>" in skill_text
     assert "每次写入后调用 `validate_workflow_dsl()`" in skill_text
     assert "不写 import" in skill_text
-    assert "生成任务不调用 `workflow_debug`、`submit_workflow`" in skill_text
+    assert "生成任务不提交平台任务" in skill_text
+    assert "submit_validated_workflow(" not in skill_text
+    assert "DslConverter" not in skill_text
     assert "不执行正式工作流" in frontmatter
     assert "retryable=false" in skill_text
     assert "单节点工作流" in frontmatter
@@ -56,7 +58,9 @@ def test_generate_workflow_skill_uses_progressive_reference_disclosure() -> None
         repo_root / ".agents" / "skills" / "debug-workflow" / "SKILL.md"
     ).read_text(encoding="utf-8")
     assert "使用 generate-workflow-dsl" in debug_skill_text
-    assert "本轮不得调用 workflow_debug" in debug_skill_text
+    assert "validate_workflow_dsl(test_mode=True)" in debug_skill_text
+    assert "submit_validated_workflow(" in debug_skill_text
+    assert "budget=budget" in debug_skill_text
 
 
 def test_generate_workflow_skill_rejects_module_level_literal_constants() -> None:
@@ -87,7 +91,13 @@ def test_pyromind_instructions_enforce_workflow_skill_reference_order() -> None:
         "do not inspect\n  general `knowledge/` before invoking the skill" in rendered
     )
     assert "Treat any requested node, model, parameter" in rendered
-    assert "do not\n  invoke `debug-workflow` or `workflow_debug`" in rendered
+    assert "`debug-workflow` for an\n  authorized test/debug run" in rendered
+    assert "`workflow-execution` for a formal run" in rendered
+    assert (
+        "only to generate or edit a workflow ends with the validated workflow"
+        in rendered
+    )
+    assert "validated_workflow_path unchanged to submit_validated_workflow" in rendered
     assert "Pyromind platform nodes perform actual" in rendered
     assert "Use dedicated platform tools for preview/upload" in rendered
     assert "never use the local terminal as a substitute" in rendered

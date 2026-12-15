@@ -1,11 +1,11 @@
 """Prepare the pinned platform SDK in the sandbox execution plane."""
 
-PLATFORM_SDK_VERSION = "0.1.22"
+PLATFORM_SDK_VERSION = "0.1.23.dev0"
 PLATFORM_SDK_WHEEL = (
-    "https://test-files.pythonhosted.org/packages/dc/de/"
-    "ed4e6251c0fe9f9fd6f3e4ff0aed6e033e285afcc1ae0d7b1e6c43d3d349/"
+    "https://test-files.pythonhosted.org/packages/4e/88/"
+    "97cca5dda5c5b71ffacc12cfc32889bd0e4cbb74023fcf2f1ad779034c80/"
     f"pyromind_sdk-{PLATFORM_SDK_VERSION}-py3-none-any.whl"
-    "#sha256=85ce90be1b51bf3c4ecef1328fd6d9c7bde9c4dd8464990397491a2403a2d00b"
+    "#sha256=5039fc5031f6f75db80aea820f663f412b4a193170777b6c51c0d051634f3f80"
 )
 SANDBOX_SDK_DIRECTORY = f"/tmp/pyromind-platform-sdk-{PLATFORM_SDK_VERSION}"
 SANDBOX_SDK_PYTHON = f"{SANDBOX_SDK_DIRECTORY}/bin/python"
@@ -41,14 +41,16 @@ The SDK client and platform helpers use these imports:
 ```python
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_common.platform.preparation import run_pipeline_locally
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import submit_validated_workflow
 from pyromind_common.platform.evaluation_core import (
     EvaluationOptions, EvaluationConfig, DatasetMapping, GenerationOptions,
 )
 ```
-For Studio submissions, use PyroMindAPIClient(max_retries=0) and an unchanged out_id
-supplied for the current task. Do not automatically repeat create after an
-uncertain result; retain any returned task_id and reconcile before resubmission.
+Validate workflow.py with validate_workflow_dsl. Pass its validated_workflow_path
+directly to submit_validated_workflow with PyroMindAPIClient(max_retries=0)
+and the unchanged out_id supplied for this task. Do not open or edit the receipt.
+For uncertain submissions use client.studio.list_tasks_by_out_id(out_id).
+Keep all returned task IDs and reconcile the specific submission before retrying.
 Skills name the methods to call. For parameter details, consult only the relevant
 section of knowledge/sdk/agent-operations.mdx.
 For task and node status or bounded logs, call

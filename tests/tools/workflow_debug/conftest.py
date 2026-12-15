@@ -15,7 +15,7 @@ from pyromind_common.tools.workflow_debug import execution
 def debug_conversation(tmp_path):
     path = tmp_path / "public_data/workflow_canvas/workflow.py"
     path.parent.mkdir(parents=True)
-    path.write_text("workflow_dsl = 'test'\n")
+    path.write_text("test = CustomCommandCPUNode(id=1, command='echo test')\n")
     return cast(
         ToolConversation,
         SimpleNamespace(
@@ -42,17 +42,6 @@ def debug_client(monkeypatch):
     monkeypatch.setattr(client.studio, "create", create)
     monkeypatch.setattr(
         execution, "create_workflow_api_client", Mock(return_value=client)
-    )
-    monkeypatch.setattr(
-        execution,
-        "convert_dsl_to_xyflow",
-        Mock(
-            side_effect=lambda *args, **kwargs: {
-                "name": "debug-workflow",
-                "nodes": [],
-                "edges": [],
-            }
-        ),
     )
     yield client, create
     client.close()

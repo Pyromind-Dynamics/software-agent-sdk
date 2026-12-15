@@ -65,19 +65,21 @@ async def test_long_sdk_addresses_preserve_signature_and_attempt_across_reopen(
             origin_run_id="callback:" + "task-" * 80,
         )
         signed = store.issue_task_correlation(correlation)
-        assert len(signed.to_out_id()) > STUDIO_OUT_ID_MAX_LENGTH
+        original = signed.model_dump_json(exclude_none=True)
+        assert len(original) > STUDIO_OUT_ID_MAX_LENGTH
         out_id, repeated = await asyncio.gather(
             asyncio.to_thread(store.issue_task_out_id, correlation),
             asyncio.to_thread(runtime._store(scope).issue_task_out_id, correlation),
         )
-        assert out_id == repeated
+        assert out_id == repeated == signed.to_out_id()
         assert len(out_id) <= STUDIO_OUT_ID_MAX_LENGTH
-        assert runtime.resolve_task_out_id(signed.to_out_id()) == signed
+        assert runtime.resolve_task_out_id(original) == signed
+        forged = signed.model_copy(update={"task_kind": "workflow_debug"})
+        assert runtime.resolve_task_out_id(forged.model_dump_json()) is None
         reopened = FileProductStore(runtime.conversation_root / scope)
         assert reopened.resolve_task_out_id(runtime.conversation_root, out_id) == signed
         assert reopened.verify_task_correlation(signed)
-        forged = out_id[:-1] + ("0" if out_id[-1] != "0" else "1")
-        assert runtime.resolve_task_out_id(forged) is None
+        assert runtime.resolve_task_out_id(out_id[:-1]) is None
     finally:
         await runtime.close()
 

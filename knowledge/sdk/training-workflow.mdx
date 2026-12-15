@@ -1,58 +1,51 @@
 ---
 title: 执行训练工作流
-description: 使用 pyromind-sdk 0.1.22 提交真实工作流定义，查询任务和节点日志。
+description: 使用 pyromind-sdk 0.1.23.dev0 提交工作流 DSL，查询任务和节点日志。
 ---
 
-## 前置条件
-
-- 已安装 SDK 0.1.22，并配置 API Key 和目标集群。
-- 已准备真实的标准工作流 JSON 文件 `workflow.json`，含完整节点、边与配置。
-
-本页用于独立 SDK 脚本。Agent 执行环境中的提交方法见
-[SDK 方法手册](agent-operations.mdx#提交工作流)。
+本页演示独立 SDK 脚本。Agent 执行环境请先校验 DSL 并使用
+[提交工作流](agent-operations.mdx#提交工作流)中的函数，保留任务关联、训练准备与回执检查。
 
 ## 创建训练任务
 
+已配置 [SDK](installation.mdx) 和目标集群后，读取 `workflow.py` 的文本。
+节点声明由 SDK 解析，无需运行该源文件。独立脚本可通过示例中的
+`EXTERNAL_RUN_ID` 传入自己的关联值，也可省略这个环境变量。
+
 ```python
-import json
 import os
 from pathlib import Path
 
-from pyromind_sdk import PyroMindAPIClient
-from pyromind_sdk.client import validate_workflow
-from pyromind_sdk.client.models import TrainingTaskCreateRequest
+from pyromind_sdk import (
+    DslSubmissionUnknownError,
+    DslSubmissionValidationError,
+    PyroMindAPIClient,
+)
 
-workflow = json.loads(Path("workflow.json").read_text(encoding="utf-8"))
-with PyroMindAPIClient(
-    api_key=os.environ["PYROMIND_API_KEY"],
-    cluster=os.environ["PYROMIND_CLUSTER"],
-    max_retries=0,
-) as client:
-    valid, errors = validate_workflow(workflow, client=client)
-    if not valid:
-        raise ValueError("\n".join(errors))
-    task = client.studio.create(
-        TrainingTaskCreateRequest(
-            name="my-workflow",
-            workflow={
-                **workflow,
-                "execution_argos": [
-                    {"out_id": "my-external-run-id"},
-                    *(workflow.get("execution_argos") or []),
-                ],
-            },
-        )
-    )
-    print(f"Task ID: {task.task_id}")
+dsl = Path("workflow.py").read_text(encoding="utf-8")
+out_id = os.environ.get("EXTERNAL_RUN_ID")
+with PyroMindAPIClient(max_retries=0) as client:
+    try:
+        task = client.studio.submit_dsl(dsl, name="my-workflow", out_id=out_id)
+    except DslSubmissionValidationError as exc:
+        print(exc.report.stage, exc.report.task_id)
+        for issue in exc.report.errors:
+            print(issue.issue_code, issue.dsl_variable, issue.dsl_line, issue.field)
+        raise
+    except DslSubmissionUnknownError as exc:
+        page = client.studio.list_tasks_by_out_id(exc.out_id)
+        print([item.task_id for item in page.items])
+        raise
+    print(task.task_id, task.status)
 ```
 
-独立调用方将 `out_id` 替换为真实外部关联标识；Agent 使用
-[执行环境提供的关联值](agent-operations.mdx#任务关联)。
-使用 SDK 0.1.22 时在 `workflow.execution_argos` 提交 `out_id`，用于外部关联。
-示例关闭 SDK 自动重试；超时或连接中断后先核对平台是否已经创建任务，避免重复提交。
+`name` 必填。`out_id` 使用外部系统提供的关联字符串，最长 255 个字符。独立脚本省略时
+由 SDK 生成，Agent 必须使用[执行环境提供的关联值](agent-operations.mdx#任务关联)。
+同一关联值可匹配多个任务，不保证幂等。
 
-`validate_workflow` 默认返回 `(valid, errors)`，使用 `client` 可获取节点定义。
-它不替代服务端 DSL 校验、集群资源检查或对应场景的业务约束。
+`dsl_validation` 表示源码校验失败，`platform_validation` 表示平台拒绝。
+平台可能已建失败记录，返回的 `task_id` 可为空。
+超时、断连或 HTTP 5xx 时，核对查询结果、后续页和已有回调，避免重复创建任务。
 
 ## 查询任务和等待结果
 
@@ -82,52 +75,13 @@ Agent 执行环境中的节点状态检查和有界日志读取，见
 [inspect_workflow_task](agent-operations.mdx#查询任务) 与
 [节点日志](agent-operations.mdx#节点日志)。
 
-## 按已存储的工作流名称运行
-
-仅在确有可按名称运行的工作流时使用此入口；这是另一次任务创建。
-
-```python
-from pyromind_sdk.client.models import WorkflowRunRequest
-
-with PyroMindAPIClient(
-    api_key=os.environ["PYROMIND_API_KEY"],
-    cluster=os.environ["PYROMIND_CLUSTER"],
-    max_retries=0,
-) as client:
-    result = client.studio.run_with_params(
-        WorkflowRunRequest(
-            workflow_name="my-workflow",
-            primitive_node_map={},
-            execution_argos=None,
-        )
-    )
-    print(result.task_id)
-```
-
-## 请求参数
-
-### `TrainingTaskCreateRequest`
-
-| 参数 | 必填 | 类型 | 说明 |
-|------|------|------|------|
-| `name` | 是 | `str` | 任务名称 |
-| `workflow` | 是 | `Dict[str, Any]` | 包含节点定义的 workflow JSON |
-| `workflow.execution_argos[].out_id` | 外部关联时填写 | `str` | 外部系统关联标识 |
-
-### `WorkflowRunRequest`
-
-| 参数 | 必填 | 类型 | 说明 |
-|------|------|------|------|
-| `workflow_name` | 是 | `str` | 已存储的 workflow 名称 |
-| `primitive_node_map` | 否 | `Dict[str, Any]` | 注入的原始节点值（默认 `{}`） |
-| `execution_argos` | 否 | `Optional[list]` | 执行参数，可放外部关联标识与元数据 |
-
 ## API 速查
 
 | 方法 | 说明 |
 |------|------|
 | `list()` | 列出所有 Studio 任务 |
-| `create(request)` | 创建新训练任务 |
+| `submit_dsl(dsl, name=..., out_id=...)` | 提交工作流 DSL |
+| `list_tasks_by_out_id(out_id, limit=20, cursor=None)` | 分页查询关联任务 |
 | `get_job(task_id)` / `get_task(task_id)` | 获取任务详情 |
 | `delete(task_id, force=False)` | 删除任务 |
 | `stop(task_id)` | 停止运行中的任务 |
@@ -137,7 +91,6 @@ with PyroMindAPIClient(
 | `scroll_node_logs(task_id, node_id, ...)` | 按时间滚动读取节点日志 |
 | `run_with_params(request)` | 以参数运行已存储的 workflow |
 | `wait_for_task_completion(task_id, ...)` | 轮询直至终态 |
-| `create_and_wait(request, ...)` | 创建 + 轮询 + 可选导出输出 |
 
 ## 响应字段（`TrainingTaskResponse`）
 
@@ -147,12 +100,12 @@ with PyroMindAPIClient(
 | `name` | `str` | 任务名称 |
 | `status` | `str` | 当前状态（`running`、`completed`、`failed` 等） |
 | `metrics` | `Optional[Dict[str, Any]]` | 平台返回的任务指标 |
-| `nodes` | `Optional[List[TrainingTaskNodeInfo]]` | 节点信息，可能为 `None`；0.1.17 节点模型没有 `status` 字段 |
+| `nodes` | `Optional[List[TrainingTaskNodeInfo]]` | 节点信息，可能为 `None`，节点状态也可为空 |
 | `error_message` | `Optional[str]` | 失败时的错误信息 |
 | `created_at` | `str \| datetime \| None` | 创建时间 |
 | `started_at` / `completed_at` / `expires_at` | `str \| datetime \| None` | 启动、完成与过期时间 |
 
-`TrainingTaskResponse` 没有 `workflow` 字段；需要工作流图时保留提交时的真实定义。
+复查工作流时使用已保存的 DSL 和任务 ID。
 
 ## 下一步
 

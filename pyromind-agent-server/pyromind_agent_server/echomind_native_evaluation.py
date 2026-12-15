@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 
@@ -12,13 +13,17 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_comparison_task,
     checkpoint_eval_tasks,
     checkpoint_watch_task,
+    evaluation_dataset_path,
 )
 from pyromind_runtime.application.native_evaluation_delivery import (
     verified_checkpoint_selection,
 )
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
 from pyromind_runtime.domain.preparation import ProjectView
-from pyromind_runtime.domain.storage_paths import from_storage_api_path
+from pyromind_runtime.domain.storage_paths import (
+    from_storage_api_path,
+    normalize_workspace_path,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
@@ -34,6 +39,9 @@ def native_consolidation_evaluations(
     owner = store.owner_id()
     route = approved.cluster
     if not owner or not route:
+        return ()
+    reward = approved.reward_bundle
+    if reward is not None and reward.cluster != route:
         return ()
     ledger = CheckpointEvaluations(root)
     attempts = ledger.attempts(
@@ -54,13 +62,14 @@ def native_consolidation_evaluations(
             **watch,
             "config": {**watch["config"], "node_aliases": [task.id]},
         }
+        summary = ledger.summary(watch)
         row = verified_checkpoint_selection(
             watch,
             attempts,
             ledger.remember_watch_steps(watch, set()),
-            ledger.summary(watch),
+            summary,
         )
-        if row is None:
+        if row is None or not summary:
             continue
         delivery = (
             checkpoint_comparison_task(
@@ -101,6 +110,8 @@ def native_consolidation_evaluations(
                 report_uri=from_storage_api_path(receipt["report_path"]),
                 metrics_uri=from_storage_api_path(receipt["metrics_path"]),
                 model_uri=row["config"]["model_path"],
+                dataset_sha256=receipt["dataset_sha256"] if reward else None,
+                ranking_order=tuple(summary.get("ranking_order") or ()),
             )
         )
     return tuple(result)
@@ -112,6 +123,27 @@ def native_evaluation_runtime(evidence: FrozenNativeEvaluation) -> dict:
         "checkpoint_mode": "all_saved",
         "native_evaluation": evidence.model_dump(mode="json"),
     }
+
+
+def native_validation_dataset(evidence: FrozenNativeEvaluation) -> str:
+    path = evaluation_dataset_path(evidence.config.sample_data)
+    if path is None:
+        raise ValueError("Native Eval requires a fixed validation dataset")
+    return normalize_workspace_path(path)
+
+
+def verify_native_reward_inputs(
+    evidence: FrozenNativeEvaluation, read_asset: Callable[[str], bytes]
+) -> None:
+    reward = evidence.config.frozen_reward
+    if reward is None:
+        return
+    manifest = from_storage_api_path(reward["directory"]) + "/manifest.json"
+    if sha256(read_asset(manifest)).hexdigest() != reward["manifest_sha256"]:
+        raise ValueError("The frozen Reward manifest has changed.")
+    dataset = native_validation_dataset(evidence)
+    if sha256(read_asset(dataset)).hexdigest() != evidence.dataset_sha256:
+        raise ValueError("The frozen validation dataset has changed.")
 
 
 def verify_native_evaluation_script(

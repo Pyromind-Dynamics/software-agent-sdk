@@ -2,7 +2,6 @@ import json
 import os
 import subprocess
 import sys
-from uuid import uuid4
 
 import pytest
 import yaml
@@ -14,8 +13,7 @@ from pyromind_common.platform.llm_config import (
     llm_config_profile,
     llm_config_runner_command,
 )
-from pyromind_common.platform.scene_core import _build_dataflow_workflow
-from pyromind_common.platform.scene_options import PipelineOptions
+from pyromind_common.platform.scene_core import build_command_dsl
 from pyromind_common.platform.workflows import _check_dataset_sample
 
 
@@ -121,10 +119,11 @@ def test_builder_topology_requires_the_declared_output_and_existing_ids():
 
 
 def test_generated_workflow_preserves_platform_string_adapter_in_dsl():
-    workflow = _build_dataflow_workflow(
-        PipelineOptions(input_path="/workspace/input.jsonl", script_path="pipeline.py"),
-        uuid4(),
-        "echo prepared",
+    command = "echo 'prepared'\nprintf '%s' \"$param\""
+    dsl = build_command_dsl(
+        cpu=4,
+        memory=32,
+        command=command,
         llm_config={
             "source": "TokenPlan",
             "endpoint": "https://models.test/v1",
@@ -132,15 +131,14 @@ def test_generated_workflow_preserves_platform_string_adapter_in_dsl():
             "api_key": "Auto-fill",
         },
     )
-    converter = DslConverter()
-    restored = converter.from_python(converter.to_python(workflow))
+    restored = DslConverter().from_python(dsl)
     assert [node["data"]["nodeType"] for node in restored["nodes"]] == [
         "LLMConfigBuilderNode",
         "AnythingToString",
         "CustomCommandCPUNode",
     ]
     index, config = dataflow_command_node(restored)
-    assert index == 2 and config["command"] == "echo prepared"
+    assert index == 2 and config["command"] == command
     assert [
         (edge["sourceHandle"], edge["targetHandle"]) for edge in restored["edges"]
     ] == [

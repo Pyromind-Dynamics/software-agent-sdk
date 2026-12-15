@@ -5,6 +5,8 @@ from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
 
+from pyromind_sdk.client.workflow import DslConverter
+
 from harness_adapter.workflow_validation import (
     RESOURCE_TOOL_DESCRIPTION,
     ResourceValidatedWorkflowDslExecutor,
@@ -12,7 +14,6 @@ from harness_adapter.workflow_validation import (
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.workspace.base import BaseWorkspace
 from pyromind_common.tools.utils.platform_env import platform_cluster_route
-from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 from pyromind_common.tools.workflow.validate_workflow_dsl import (
     ValidateWorkflowDslAction,
     ValidateWorkflowDslObservation,
@@ -71,13 +72,13 @@ async def execute_validation_tool(
         if reward is not None:
             try:
                 dsl = executor._resolve_dsl(action, cast(Any, conversation))
-                workflow = convert_dsl_to_xyflow(dsl, name=action.name)
+                workflow = DslConverter().from_python(dsl, name=action.name)
                 if training_workflow(workflow):
                     validate_reward_workflow(workflow, reward)
                 action_to_validate = ValidateWorkflowDslAction(
-                    dsl=dsl, name=action.name
+                    dsl=dsl, name=action.name, test_mode=action.test_mode
                 )
-            except ValueError as exc:
+            except (SyntaxError, ValueError) as exc:
                 return ValidateWorkflowDslObservation.from_text(
                     text=str(exc), is_error=True, valid=False
                 )

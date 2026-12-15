@@ -17,7 +17,8 @@ description: >-
 ## 入口与准备
 
 先用 `validate_workflow_dsl(test_mode=True)` 校验，
-再从返回的 `validated_workflow_path` 读取实际测试图；实际图缺失时修复 DSL 或校验产物后重试。
+将返回的 `validated_workflow_path` 原样作为测试校验回执。缺少回执或出现
+`artifact_unavailable` 时，修复问题后重新校验。
 `dsl_path` 缺省为 `public_data/workflow_canvas/workflow.py`。
 
 先确认当前 DSL 已存在；测试提交前先用上述测试模式校验。不要用本地
@@ -33,14 +34,13 @@ import json
 import os
 from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import DebugBudget, submit_debug_workflow
+from pyromind_common.platform.workflows import DebugBudget, submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["workflow_debug"]
 budget = DebugBudget.load(Path(os.environ["PYROMIND_DEBUG_STATE_PATH"]))
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_debug_workflow(
-        client, workflow, out_id=out_id, budget=budget, validated=True,
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id, budget=budget,
     )
 print(task.task_id, task.status)
 ```
@@ -50,7 +50,8 @@ print(task.task_id, task.status)
 提交成功返回 `task_id` 和初始状态，保存回执并简报进度。Runtime 等待 Kafka/callback
 后自动接续原任务。Pending/Running 时不重复提交，也不在 terminal 轮询等待。
 
-超时、断连或未取得任务 ID 时，先核对回调和平台，复用已创建的任务；确认未创建后修复重试。
+出现 `WorkflowSubmissionUncertain` 时，先按[任务关联与等待约定](../workflow-execution/references/submission-context.md)
+核对回调和平台，复用已创建的任务，确认未创建后再修复重试。
 已终止的失败调试经修复后属于新尝试，继续消耗本轮预算。
 
 收到对应调试任务的终态后：
@@ -63,8 +64,8 @@ print(task.task_id, task.status)
 
 默认调试轮次最多接受 10 次任务，达到后重新分析原因和剩余任务预算。
 有已验证的新修复且原授权仍覆盖后续尝试时，可自行开始下一轮，无需重复请求授权。
-SDK 使用 `DebugBudget.load(path, maximum=...)` 设置本次上限并保留同一路径的累计 accepted；
-工具入口使用 `reset_round=true` 并在 note 记录改变的方案。用户明确的资源或停止限制仍需遵守。
+SDK 使用 `DebugBudget.load(path, maximum=...)` 设置本次上限并保留同一路径的累计 accepted。
+用户明确的资源或停止限制仍需遵守。
 同一报错连续两轮没有进展时，重新核对相关节点文档，避免机械重复。
 
 正式运行的终态按 workflow-execution 处理。单步测试成功只是长任务中的阶段结果。

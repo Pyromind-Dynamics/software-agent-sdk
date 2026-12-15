@@ -10,9 +10,13 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform.credentials import materialize_runtime_environment
-from pyromind_common.platform.llm_config import dataflow_llm_config
+from pyromind_common.platform.llm_config import (
+    dataflow_command_node,
+    dataflow_llm_config,
+)
 from pyromind_common.platform.preparation import (
     LocalFiles,
     StagingDirectory,
@@ -53,7 +57,6 @@ from pyromind_runtime.infrastructure.file_artifact_snapshots import (
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
-from .fake_adapter import sdk_task_correlation
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -89,7 +92,8 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
         source_fields: dict[str, str] | None = None,
     ):
         staging = StagingDirectory(tmp_path / task_id, f"{output_root}/{task_id}")
-        graph = prepare_pipeline(
+        run_id = uuid4()
+        staged = prepare_pipeline(
             PipelineOptions(
                 script_path="pipeline.py",
                 sft_export_script_path="export.py",
@@ -103,10 +107,12 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
                 Path(__file__).resolve().parents[2]
                 / ".agents/skills/data-processing/scripts/preparation"
             ),
-            run_id=uuid4(),
+            run_id=run_id,
             message_media=message_media,
             source_fields=source_fields,
         )
+        graph = DslConverter().from_python(staged.dsl, name=staged.name)
+        graph["id"] = str(run_id)
         recipe = json.loads((staging.local / "dataset-recipe.json").read_text())
         assert recipe["uses_labeling_gateway"] is True
         return {"task_id": task_id, "workflow": graph, "dataset_recipe": recipe}
@@ -279,7 +285,7 @@ async def test_dataset_registration_recovers_only_the_validated_studio_task(
                 )
             )
     wrong_graph = deepcopy(accepted)
-    wrong_graph["nodes"][0]["data"]["config"]["memory"] = 12345
+    dataflow_command_node(wrong_graph)[1]["memory"] = 12345
     reader = AsyncMock(side_effect=[wrong_graph, accepted])
     monkeypatch.setattr(runtime, "_accepted_workflow_reader", reader)
     context = replace(context, x_cluster=project.cluster)
@@ -423,7 +429,7 @@ async def test_recover_signed_dataset_retry_preserves_original_callback(
     )
     accepted = materialize_runtime_environment(graph)
     wrong = deepcopy(accepted)
-    wrong["nodes"][0]["data"]["config"]["memory"] = 12345
+    dataflow_command_node(wrong)[1]["memory"] = 12345
     reader = AsyncMock(side_effect=[wrong, accepted])
     monkeypatch.setattr(runtime, "_accepted_workflow_reader", reader)
     rows = [
@@ -469,8 +475,8 @@ async def test_recover_signed_dataset_retry_preserves_original_callback(
 
 async def _owned_task(runtime, context, kind="data_preparation"):
     environment = await runtime.platform_sdk_context("c", context)
-    address = sdk_task_correlation(
-        runtime, json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
+    address = runtime._store("c").resolve_task_correlation(
+        json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
     )
     await runtime.deliver_external_task_status(
         "c",
@@ -764,7 +770,7 @@ async def test_sdk_metadata_rejects_changes_credentials_and_foreign_recipe_evide
     if change == "facts":
         changed["workflow"]["name"] = "different-execution"
     elif change == "credentials":
-        changed["workflow"]["nodes"][0]["data"]["config"]["command"] = (
+        dataflow_command_node(changed["workflow"])[1]["command"] = (
             "export DF_API_KEY=must-not-persist"
         )
     elif change == "asset":
@@ -816,7 +822,9 @@ async def test_sdk_metadata_checks_signed_project_task_and_attempt(
     scope = project.conversation_id
     environment = await runtime.platform_sdk_context(scope, context)
     execution = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = sdk_task_correlation(runtime, execution["out_ids"]["data_preparation"])
+    address = runtime._store(scope).resolve_task_correlation(
+        execution["out_ids"]["data_preparation"]
+    )
     assert address.execution is not None
     if foreign:
         address = runtime._store(scope).issue_task_correlation(
@@ -919,7 +927,7 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
     tasks = {"120": first, "121": replay}
     legacy_parent = case != "normal"
     if legacy_parent:
-        first["workflow"]["nodes"][0]["data"]["config"] = {"command": "echo legacy"}
+        dataflow_command_node(first["workflow"])[1]["command"] = "echo legacy"
 
     only_prelabel = {
         "nodes": [
@@ -956,7 +964,9 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
             status="Succeeded",
             trusted_platform=True,
             auto_run=False,
-            correlation=sdk_task_correlation(runtime, origin["data_preparation"]),
+            correlation=runtime._store(scope).resolve_task_correlation(
+                origin["data_preparation"]
+            ),
         )
         await asyncio.gather(*tuple(archive._workers.values()))
     store = runtime._store(scope)
@@ -1008,9 +1018,9 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
     )
     assert not version_runtime[1].submissions
     foreign = store.issue_task_correlation(
-        sdk_task_correlation(runtime, unscoped["data_preparation"]).model_copy(
-            update={"cluster": "other"}
-        )
+        runtime._store(scope)
+        .resolve_task_correlation(unscoped["data_preparation"])
+        .model_copy(update={"cluster": "other"})
     )
     runtime._sdk_workflow_archive = None
     await runtime.deliver_external_task_status(

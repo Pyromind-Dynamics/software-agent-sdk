@@ -432,7 +432,6 @@ async def test_ineligible_checkpoint_reuses_only_unchanged_evidence(
     monkeypatch.setattr(pi, "_stage_trace_env_enabled", lambda: True)
     reports = [{"status": "failed", "attempt_id": "bad", "reason": "first error"}]
     monkeypatch.setattr(pi, "comparison_evidence", lambda *_: reports.copy())
-    monkeypatch.setattr(pi, "rank_checkpoint_reports", lambda *_, **__: None)
     adapter = pi.PiAdapter(tmp_path, terminal_backend="os-sandbox")
     adapter._checkpoint_comparison_criteria = AsyncMock(
         return_value={"baseline": {"version": "approved"}}

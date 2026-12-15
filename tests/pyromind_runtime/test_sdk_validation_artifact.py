@@ -311,6 +311,15 @@ async def test_metadata_binding_refuses_actual_credentials_before_runtime_call(
     else:
         payload[field] = f"print({secret!r})"
 
+    document = json.dumps(payload.pop("workflow"))
+    digest = hashlib.sha256(document.encode()).hexdigest()
+    payload["validated_workflow_path"] = (
+        f"public_data/workflow-validation/{digest}.json"
+    )
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.business_tool_host.read_workspace_text",
+        lambda *_args, **_kwargs: document,
+    )
     result = await host.execute(
         "product_versions",
         {
@@ -347,12 +356,20 @@ async def test_metadata_binding_preserves_runtime_credential_markers(
         "code": 'client = PyroMindAPIClient(api_key=os.environ["PYROMIND_API_KEY"])',
     }
 
+    receipt = await host._publish_validated_workflow(
+        {"raw_response": {"data": {"workflow": payload["workflow"]}}},
+        validation_context,
+    )
     result = await host.execute(
         "product_versions",
         {
             "action": "bind_execution_metadata",
             "command_id": "bind",
-            "arguments": payload,
+            "arguments": {
+                "task_id": payload["task_id"],
+                "code": payload["code"],
+                "validated_workflow_path": receipt["validated_workflow_path"],
+            },
         },
         validation_context,
     )

@@ -24,11 +24,16 @@ from pyromind_common.tools.pyromind_cleaning.task_store import (
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.echomind_chat import CHAT_PREFIX
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.task_correlation import (
+    PLATFORM_TASK_KINDS,
     STUDIO_OUT_ID_MAX_LENGTH,
+    ProjectTaskReference,
+    SignedTaskReference,
     TaskCorrelation,
+    parse_task_correlation,
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
@@ -63,7 +68,10 @@ class _ExternalTasks:
         return None
 
 
-async def test_studio_callbacks_adopt_a_task_by_short_sdk_out_id(tmp_path, monkeypatch):
+@pytest.mark.parametrize("format", ["compact", "full", "v1"])
+async def test_studio_callbacks_adopt_a_task_by_short_sdk_out_id(
+    tmp_path, monkeypatch, format
+):
     root = tmp_path / "conversations"
     conversation_id = "4207b60c642349f6b4c42a50598b1323"
     conversation = root / conversation_id
@@ -82,9 +90,19 @@ async def test_studio_callbacks_adopt_a_task_by_short_sdk_out_id(tmp_path, monke
         cluster="cn-east-1#pre2",
     )
     signed = store.issue_task_correlation(correlation)
-    assert len(signed.to_out_id()) == 283
-    out_id = store.issue_task_out_id(correlation)
-    assert len(out_id) <= STUDIO_OUT_ID_MAX_LENGTH
+    original = signed.model_dump_json(exclude_none=True)
+    assert len(original) == 283
+    if format == "compact":
+        out_id = store.issue_task_out_id(correlation)
+        assert len(out_id) <= STUDIO_OUT_ID_MAX_LENGTH
+    elif format == "v1":
+        assert signed.signature
+        directory = root / ".task-correlation-references"
+        directory.mkdir()
+        (directory / signed.signature).write_text(original)
+        out_id = f"echomind:v1:{signed.signature}"
+    else:
+        out_id = original
 
     runtime = ConversationRuntime(root, FakeAdapter())
     dispatcher = WorkflowStatusDispatcher(runtime)
@@ -268,6 +286,63 @@ async def test_dispatcher_routes_pi_callback_and_store_dedupes(tmp_path) -> None
         "external_task.submitted",
         "external_task.completed",
     ]
+
+
+async def test_signed_studio_references_survive_restart_and_reject_tampering(tmp_path):
+    scope = CHAT_PREFIX + "a" * 32
+    store = FileProductStore(tmp_path / scope)
+    store.conversation_dir.mkdir()
+    store.create(
+        ConversationSnapshot(conversation_id=scope, capabilities=HarnessCapabilities()),
+        user_id="42",
+        harness_id="pi",
+    )
+    execution = ProjectTaskReference(
+        project_id="p" * 256, task_id="t" * 256, attempt=3, plan_sequence=4
+    )
+    issued = [
+        store.issue_task_correlation(
+            TaskCorrelation(
+                conversation_id=scope,
+                cluster="us-west-2#pre",
+                task_kind=kind,
+                origin_run_id="r" * 256,
+                execution=execution,
+            )
+        )
+        for kind in PLATFORM_TASK_KINDS
+    ]
+    addresses = [item.to_out_id() for item in issued]
+    assert max(map(len, addresses)) <= 255
+    assert len(set(addresses)) == len(issued)
+    assert len(list((store.directory / "task-correlations").iterdir())) == 1
+    runtime = ConversationRuntime(tmp_path, FakeAdapter())
+    dispatcher = WorkflowStatusDispatcher(runtime)
+    reference = parse_task_correlation(addresses[0])
+    assert isinstance(reference, SignedTaskReference)
+    try:
+        for invalid in (
+            {"ref": "0" * 32},
+            {"signature": "0" * 64},
+            {"task_kind": "workflow_debug"},
+        ):
+            rejected = await dispatcher.dispatch(
+                task_id="early",
+                status="Running",
+                trusted_platform=True,
+                correlation=reference.model_copy(update=invalid),
+            )
+            assert rejected.outcome == "unknown_task"
+        assert store.load_snapshot().external_tasks == ()
+        await dispatcher.dispatch(
+            task_id="early",
+            status="Running",
+            correlation=reference,
+            trusted_platform=True,
+        )
+        assert store.load_snapshot().external_tasks[0].correlation == issued[0]
+    finally:
+        await runtime.close()
 
 
 async def test_only_trusted_platform_can_adopt_and_update_signed_sdk_tasks(tmp_path):

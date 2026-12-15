@@ -93,10 +93,10 @@ val/test 按实际存在的划分提供，无需补造。用 `--train-fields` �
 通过平台任务执行全量；确定性格式转换可以在会话沙箱执行并写回 Storage。
 
 按 playbook 保留脚本冻结、小样与产物约定。平台执行使用
-`pyromind_common.platform.workflows.submit_workflow`；
-多片任务使用 `pyromind_common.platform.workflows.submit_workflow_batch`。
+`pyromind_common.platform.workflows.submit_validated_workflow`；
+多片任务使用 `pyromind_common.platform.workflows.submit_validated_workflows`。
 
-使用网关 LLM 的平台数据处理图由 `prepare_pipeline` 连接
+使用网关 LLM 的平台数据处理工作流由 `prepare_pipeline` 连接
 `LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，再由
 `AnythingToString.string` → `CustomCommandCPUNode.param`。平台严格校验要求该显式
 字符串转换；转换后的配置仍是 YAML 文本。
@@ -148,8 +148,8 @@ files = LocalFiles(root)
 runtime_dir = root / ".agents/skills/data-processing/scripts/preparation"
 ```
 
-准备平台图时只冻结文件，不执行小样或提交任务。`prepare_pipeline` 和
-`prepare_cleaning` 在返回图对象时自动将 Python DSL 保存到当前运行目录的
+准备工作流时只冻结文件，不执行小样或提交任务。`prepare_pipeline` 和
+`prepare_cleaning` 将 Python DSL 保存到当前运行目录的
 `workflow.py`。校验时使用本次生成的文件，续跑后重新校验。
 
 ```python
@@ -158,36 +158,35 @@ from pyromind_common.platform.preparation import prepare_pipeline
 
 run_id = uuid4()
 staging = StagingDirectory.mounted(root / "public_data/data-preparation/full" / str(run_id))
-graph = prepare_pipeline(
+staged = prepare_pipeline(
     options, files=files, staging=staging, runtime_dir=runtime_dir,
     run_id=run_id, train_fields=train_fields, source_fields=source_fields,
     train_uses_validation=train_uses_validation,
 )
-dsl_path = staging.local / "workflow.py"
-print(json.dumps({"dsl_path": str(dsl_path.relative_to(root)), "name": graph["name"]}))
+print(json.dumps({"dsl_path": str(staged.workflow_path.relative_to(root)), "name": staged.name}))
 ```
 
 随后调用工具 `validate_workflow_dsl(dsl_path=上面返回的相对路径, name=上面返回的名称)`。
 这不是终端里的 Python 函数；只在校验成功并返回 `validated_workflow_path` 后提交。
-打印 DSL 路径、名称和必要的产物摘要即可，不打印完整图或其中的执行命令。
+打印 DSL 路径、名称和必要的产物摘要即可，不打印完整 DSL 或其中的执行命令。
 
-如果验证集用于独立 Eval，且本轮 Train 没有绑训练内验证，正式图和小样均传
+如果验证集用于独立 Eval，且本轮 Train 没有绑训练内验证，正式工作流和小样均传
 `train_uses_validation=False`，不传 `fixed_validation_path`。导出器只需生成
 `train_messages.jsonl`。训练内验证启用时，按批准配置导出验证文件。
 `fixed_validation_path` 绑定训练格式文件时保持原文件不变；绑定原始验证集且需要转换时，
 显式声明 `source_fields` 的输入、模板与答案映射。转换后逐条核对图片、上下文、标签、顺序及条数，
 保持官方划分与原始文件不变；导出器通过第三个位置参数读取该固定来源，不写死另一个验证集路径。
-对于只用 Python 标准库和 Pillow 的确定性转换，在小样和正式图的 `PipelineOptions`
+对于只用 Python 标准库和 Pillow 的确定性转换，在小样和正式工作流的 `PipelineOptions`
 中都设置 `model_profile="none", python_only=True`，Studio 会安装运行时固定版本的
 Pillow。脚本使用 DataFlow 或其他第三方库时，沿用默认运行环境。
 
-从正式工作流批准的原始输入抽取 1–5 条小样，保持原始字段和输入结构，并使用正式图的 prepare、处理和导出脚本。
+从正式工作流批准的原始输入抽取 1–5 条小样，保持原始字段和输入结构，并使用正式工作流的 prepare、处理和导出脚本。
 已有训练导出只作为核验材料，不能替代原始小样输入。复制 JSONL 到新目录时，将相对媒体路径
 在小样输入清单中转换为原始媒体的绝对 `/workspace/` 路径。以平铺 Vision 图片列为例，
 先运行 `training_image_paths.py <小样输入> --image-field images --source-root <原始清单所在目录> --output <转换后小样清单>`，
 再把转换后的清单传入 `sample_options.input_path`。验证器会读取小样输入清单核对来源，
 只在 prepare 或 export 阶段修正图片路径时，输入清单仍会校验失败。
-正式图继续使用已批准的原始清单。若中间产物保留业务字段，省略
+正式工作流继续使用已批准的原始清单。若中间产物保留业务字段，省略
 `output_schema`，由 SFT 导出校验实际 Train 读取字段。小样使用本批的
 `sample_id` 和新目录 `sample_staging`：
 
@@ -239,7 +238,7 @@ structured 小样还会按已记录的响应 Schema，在独立目录检查可�
 默认 `python` 或 `python3` 的导入错误不能证明 SDK 环境缺依赖。
 `Platform SDK setup failed` 表示终端前置准备失败，不据此修改业务脚本或重装 DataFlow。
 
-获准执行 Project Dataset 后，读取校验工具返回的实际图路径，并遵循
+获准执行 Project Dataset 后，原样传入校验回执路径，无需读取其内容，并遵循
 [任务关联与等待约定](../workflow-execution/references/submission-context.md)。
 `project_id`、`plan_task_id`、`attempt` 来自当前授权的 Project 任务上下文；
 `plan_task_id` 是计划任务 ID，不是平台任务号，`attempt` 不默认填 1。
@@ -248,28 +247,26 @@ structured 小样还会按已记录的响应 Schema，在独立目录检查可�
 如终端在执行前拦截混写命令，先确认是否已有回执，然后拆开两步，继续当前尝试。
 
 ```python
-import json
-from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.workflows import project_task_out_id, submit_workflow
-workflow = json.loads(Path(validated_workflow_path).read_text())
+from pyromind_common.platform.workflows import project_task_out_id, submit_validated_workflow
+
 out_id = project_task_out_id(
     project_id=project_id, task_id=plan_task_id, attempt=attempt,
     task_kind="data_preparation",
 )
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(
-        client, workflow, out_id=out_id, dataset_sample_dir=sample_output_dir,
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id, dataset_sample_dir=sample_output_dir,
     )
     print(task.task_id, task.status)
 ```
 
 `sample_output_dir` 使用 `run_pipeline_locally` 成功返回的 `output_dir`。
-小样和正式图可以使用各自的输入、输出目录，其余流水线配置、脚本及 Train 读取契约一致。
-在已挂载 Storage 的沙箱中，对正式图使用 `StagingDirectory.mounted(正式输出绝对路径)`，让冻结脚本和运行时文件直接写入平台会读取的位置。`StagingDirectory(local=..., storage=...)` 需要调用方先发布文件，SDK 会在提交前核对正式图的冻结脚本。
+小样和正式工作流可以使用各自的输入、输出目录，其余流水线配置、脚本及 Train 读取契约一致。
+在已挂载 Storage 的沙箱中，对正式工作流使用 `StagingDirectory.mounted(正式输出绝对路径)`，让冻结脚本和运行时文件直接写入平台会读取的位置。`StagingDirectory(local=..., storage=...)` 需要调用方先发布文件，SDK 会在提交前核对正式工作流的冻结脚本。
 如果 `workflow.py` 写在会话工作区之外，将这个 DSL 文件原样复制到会话的
 `public_data/` 下，并用副本的会话相对路径调用 `validate_workflow_dsl`。
-冻结脚本、图中的 Storage 路径和独立输出目录沿用正式任务配置。
+冻结脚本、DSL 中的 Storage 路径和独立输出目录沿用正式任务配置。
 
 ## 范式路由（先做这一步）
 
@@ -328,7 +325,7 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    site-packages 反查算子签名。
 4. **小样验证**：流水线小样验证通过后，推进已授权范围内的全量处理。训练适用性按需另做[分布分析](references/paradigms/distribution-analysis.md)，使用正式训练数据。
    已有标签的确定性全量统计不设人工门禁，且模型调用必须为零。
-5. **全量**：需要平台执行时，按范式准备实际图并通过 SDK 提交。提交前先按
+5. **全量**：需要平台执行时，按范式准备 DSL并通过 SDK 提交。提交前先按
    llm-pipeline playbook 的「平台全量输入」确认 `input_path` 已指向 Storage 输入，
    工作区文件直接写入 `/workspace/<dir>/` 落位（Storage 已挂载且可写）。
    EchoMind 研发可在会话沙箱分步探索和验证。新 Project Dataset 研发主任务提交 Studio 前，

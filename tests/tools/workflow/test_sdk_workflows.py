@@ -12,8 +12,9 @@ from unittest.mock import MagicMock
 import httpx
 import pytest
 from PIL import Image
-from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk import DslSubmissionValidationError, PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.workflow import DslConverter
 from requests import HTTPError, Response
 from requests.exceptions import ConnectTimeout, ReadTimeout, SSLError
 
@@ -35,6 +36,8 @@ from pyromind_common.platform.workflows import (
     prepare_workflow,
     project_task_out_id,
     submit_debug_workflow,
+    submit_validated_workflow,
+    submit_validated_workflows,
     submit_workflow,
     submit_workflow_batch,
 )
@@ -380,9 +383,30 @@ def test_submission_preserves_out_id_without_scheduler_gates(
         == "111"
     )
     assert len(studio_http.requests) == 1
-    assert (
-        studio_http.requests[0][1]["workflow"]["execution_argos"][0]["out_id"] == out_id
+    assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+        {"out_id": out_id}
+    ]
+
+
+def test_replayed_workflow_replaces_only_the_callback_address(direct_sdk, studio_http):
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "123", "name": "replay", "status": "Pending"}})
     )
+    graph = {
+        "name": "replay",
+        "execution_argos": [
+            {"out_id": "original"},
+            {"metadata": {"attempt": 1}, "out_id": "stale"},
+            None,
+        ],
+    }
+    submit_workflow(direct_sdk, graph, out_id="current")
+    assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+        {"out_id": "current"},
+        {"metadata": {"attempt": 1}},
+        None,
+    ]
+    assert graph["execution_argos"][1]["out_id"] == "stale"
 
 
 @pytest.mark.parametrize("legacy_schema", [False, True])
@@ -792,21 +816,7 @@ def test_missing_worker_environment_fails_before_sdk_create(
 
 
 def test_sdk_submits_project_prelabel_before_sft_export(studio_http, direct_sdk):
-    out_id = json.dumps(
-        {
-            "type": "main",
-            "version": 1,
-            "source": "agent",
-            "conversation_id": "conversation",
-            "task_kind": "data_preparation",
-            "execution": {
-                "project_id": "project",
-                "task_id": "prepare_sft_dataset",
-                "attempt": 1,
-                "plan_sequence": 5,
-            },
-        }
-    )
+    out_id = "signed-prelabel"
     graph = {
         "name": "prelabel",
         "nodes": [
@@ -1880,3 +1890,143 @@ def test_replay_workflow_name_is_preserved_before_submission(
         )
         task = submit_workflow(direct_sdk, workflow, out_id="ctx", name=supplied_name)
         assert str(task.task_id) == "991"
+
+
+@pytest.fixture
+def validated_dsl(tmp_path):
+    source = tmp_path / "workflow.py"
+    source.write_text('run = CustomCommandCPUNode(id="echo", command="echo hi")')
+    workflow = DslConverter().from_python(source.read_text(), name="demo")
+    document = json.dumps(workflow).encode()
+    receipt = tmp_path / f"{hashlib.sha256(document).hexdigest()}.json"
+    receipt.write_bytes(document)
+    return receipt, source
+
+
+@pytest.mark.parametrize("status", [200, 400, 503])
+def test_validated_dsl_submission_is_single_shot(
+    studio_http, direct_sdk, validated_dsl, status
+):
+    receipt, source = validated_dsl
+    error = {
+        "code": "WORKFLOW_VALIDATION_FAILED",
+        "details": {
+            "task_id": "1679",
+            "validation_result": {
+                "errors": [{"node_id": "echo", "message": "Invalid input"}]
+            },
+        },
+    }
+    studio_http.responses.append(
+        (
+            status,
+            {"data": {"task_id": "42", "name": "demo", "status": "Pending"}}
+            if status == 200
+            else {"error": error},
+        )
+    )
+
+    def submit():
+        return submit_validated_workflow(
+            direct_sdk, receipt, dsl_path=source, out_id="signed"
+        )
+
+    if status == 200:
+        assert submit().task_id == "42"
+    elif status == 400:
+        with pytest.raises(DslSubmissionValidationError) as validation:
+            submit()
+        report = validation.value.report
+        assert report.task_id == "1679"
+        assert report.errors[0].dsl_variable == "run"
+        assert report.errors[0].dsl_line == 1
+    else:
+        with pytest.raises(WorkflowSubmissionUncertain) as uncertain:
+            submit()
+        assert uncertain.value.out_id == "signed"
+    [(path, request)] = studio_http.requests
+    assert path == "/studio/tasks"
+    assert request["workflow"]["id"]
+    assert request["workflow"]["execution_argos"] == [{"out_id": "signed"}]
+
+
+def test_server_adjustments_survive_source_submission(
+    studio_http, direct_sdk, validated_dsl, monkeypatch
+):
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"workflow_run":"signed"}')
+    receipt, source = validated_dsl
+    workflow = json.loads(receipt.read_bytes())
+    workflow["id"] = "server-id"
+    workflow["nodes"][0]["data"]["config"]["cpu"] = 4
+    document = json.dumps(workflow).encode()
+    adjusted = receipt.with_name(f"{hashlib.sha256(document).hexdigest()}.json")
+    adjusted.write_bytes(document)
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "42", "name": "demo", "status": "Pending"}})
+    )
+
+    submit_validated_workflow(direct_sdk, adjusted, dsl_path=source, out_id="signed")
+    [(_, request)] = studio_http.requests
+    assert request["workflow"] == {
+        **workflow,
+        "execution_argos": [{"out_id": "signed"}],
+    }
+
+
+def test_sdk_local_dsl_rejection_never_submits_the_receipt(
+    studio_http, direct_sdk, validated_dsl
+):
+    receipt, source = validated_dsl
+    source.write_text("import os\n" + source.read_text())
+    with pytest.raises(DslSubmissionValidationError) as rejected:
+        submit_validated_workflow(direct_sdk, receipt, dsl_path=source, out_id="signed")
+    assert rejected.value.report.stage == "dsl_validation"
+    assert rejected.value.report.errors[0].dsl_line == 1
+    assert not studio_http.requests
+
+
+def test_receipt_integrity_and_debug_are_checked_before_create(
+    studio_http, direct_sdk, validated_dsl, monkeypatch
+):
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"workflow_debug":"test"}')
+    receipt, _ = validated_dsl
+    budget = DebugBudget()
+    with pytest.raises(ValueError, match="test_mode"):
+        submit_validated_workflow(direct_sdk, receipt, out_id="test", budget=budget)
+    document = json.dumps(
+        prepare_debug_workflow(json.loads(receipt.read_bytes()))
+    ).encode()
+    debug = receipt.with_name(f"{hashlib.sha256(document).hexdigest()}.json")
+    debug.write_bytes(document)
+    with pytest.raises(ValueError, match="budget"):
+        submit_validated_workflow(direct_sdk, debug, out_id="test")
+    with pytest.raises(ValueError, match="workflow_debug"):
+        submit_validated_workflow(direct_sdk, receipt, out_id="test")
+    with pytest.raises(ValueError, match="workflow_debug"):
+        submit_validated_workflow(direct_sdk, debug, out_id="run", budget=budget)
+    receipt.write_bytes(document)
+    with pytest.raises(ValueError, match="receipt changed"):
+        submit_validated_workflow(direct_sdk, receipt, out_id="test", budget=budget)
+    assert not studio_http.requests
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "42", "name": "demo", "status": "Pending"}})
+    )
+    submit_validated_workflow(direct_sdk, debug, out_id="test", budget=budget)
+    assert budget.accepted == 1
+    assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+        {"out_id": "test"},
+        {"execution_mode": "test"},
+    ]
+
+
+def test_receipt_batch_stops_before_invalid_receipt(
+    studio_http, direct_sdk, validated_dsl
+):
+    receipt, source = validated_dsl
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "42", "name": "demo", "status": "Pending"}})
+    )
+    with pytest.raises(WorkflowBatchSubmissionError) as failure:
+        submit_validated_workflows(direct_sdk, [receipt, source, receipt], out_id="ctx")
+    assert [task.task_id for task in failure.value.accepted] == ["42"]
+    assert len(studio_http.requests) == 1

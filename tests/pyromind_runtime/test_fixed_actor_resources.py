@@ -1,10 +1,47 @@
 import subprocess
+import sys
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
 
 from harness_adapter.pi_adapter import fixed_actor_resources
 from harness_adapter.pi_adapter.actor_workspace import ActorTransport, ActorWorkspace
 from harness_adapter.pi_adapter.fixed_actor_resources import prepare_actor_resources
 from harness_adapter.pi_adapter.sandbox_runtime import resource_files
+
+
+def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
+    def unpack(workspace, remote, content, command):
+        with ZipFile(BytesIO(content())) as archive:
+            assert not any(
+                name.endswith((".so", ".pyd", ".dylib")) for name in archive.namelist()
+            )
+            archive.extractall(tmp_path)
+
+    workspace = ActorWorkspace(
+        working_dir="/workspace/test",
+        transport=ActorTransport("http://localhost", "test"),
+    )
+    monkeypatch.setattr(fixed_actor_resources, "_prepare_cached_file", unpack)
+    fixed_actor_resources.prepare_actor_sdk(workspace)
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            """
+from pathlib import Path
+import google.protobuf
+import pyromind_sdk
+from pyromind_sdk import PyroMindAPIClient
+assert Path(google.protobuf.__file__).is_relative_to(Path.cwd())
+assert Path(pyromind_sdk.__file__).is_relative_to(Path.cwd())
+""",
+        ],
+        cwd=tmp_path,
+        env={"PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": "python"},
+        check=True,
+    )
 
 
 def test_actor_resources_follow_working_tree_and_reuse_mount_cache(

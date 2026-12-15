@@ -61,7 +61,10 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 已有适用的冻结 Reward 可直接复用；规则、权重或聚合需要改变时，保留旧版本并复核新版本。
 从 SFT 转入 RL 时，奖励就绪后接续同一 Project 的下一轮 Dataset → Train → Eval 规划，
 训练起点绑定本轮选定 checkpoint，起点与 RL 候选使用同版 Reward 和同一评测集比较。
-用户批准后即可提交计划，Train 和 Eval 共用这个冻结版本。若需要对照冻结前后的评分，`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
+用户批准后，Train 和 Eval 共用这个冻结版本。Prepare 已有完整基模预测时，先核对基线重评分是否已完成且 `reward_manifest_sha256` 与本次批准版本一致。符合条件就直接复用并提交计划。否则在提交训练计划前按下文用批准的快照重评原始 Init 预测，不重复基模推理。
+
+以下步骤仅用于基线重评分。每个训练 checkpoint 仍由托管 Watch 逐个提交平台推理和评分。
+`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
 
 ```python
 from pyromind_common.platform.evaluation import stage_evaluation
@@ -75,20 +78,19 @@ print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.stora
 print(staged.replay_declaration_path)
 ```
 
-将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`workflow_name` 为 `staged.name`，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+将 `staged.workflow_path.relative_to(root)` 和 `staged.name` 传给 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
 记录打印的声明文件路径为 `replay_declaration_path`，后续 terminal 沿用该文件，
-先为实际校验图附加绑定再提交，不重新 staging。
+交给提交函数自动绑定，无需重新 staging。
 
 ```python
-import json
-from pathlib import Path
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.evaluation import bind_evaluation_replay
-from pyromind_common.platform.workflows import submit_workflow
-workflow = json.loads(Path(validated_workflow_path).read_text(encoding="utf-8"))
-workflow = bind_evaluation_replay(workflow, Path(replay_declaration_path))
+from pyromind_common.platform.workflows import submit_validated_workflow
+
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id, name=workflow_name)
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id,
+        replay_declaration_path=replay_declaration_path,
+    )
 print(task.task_id, task.status)
 ```
 

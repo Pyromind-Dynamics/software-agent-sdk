@@ -15,7 +15,9 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_stage_id,
     checkpoint_eval_tasks,
     evaluation_role,
+    frozen_checkpoint_training,
     model_evaluation_tasks,
+    uses_managed_checkpoint_eval,
     validate_evaluation_inputs,
     verified_input_path,
 )
@@ -220,11 +222,18 @@ def select_consolidation_evidence(
 
     dataset = _select_stage("dataset", candidates["dataset"], selected.get("dataset"))
     train = _select_stage("train", candidates["train"], selected.get("train"))
-    candidates["eval"].extend(
-        _native_evaluation_candidates(
-            store, snapshot, approved_project, train, native_evaluations
-        )
+    native = _native_evaluation_candidates(
+        store, snapshot, approved_project, train, native_evaluations
     )
+    if (
+        approved_project
+        and approved_project.reward_bundle
+        and uses_managed_checkpoint_eval(approved_project)
+    ):
+        # A separate test of the winner cannot replay all saved checkpoints.
+        candidates["eval"] = native
+    else:
+        candidates["eval"].extend(native)
     evaluation = _select_stage("eval", candidates["eval"], selected.get("eval"))
     studio_ids = [
         item.task_id
@@ -261,6 +270,12 @@ def _native_evaluation_candidates(
             or native.project_id != project.project_id
             or native.plan_sequence != project.plan_sequence
             or native.cluster != project.cluster
+            or native.config.frozen_reward
+            != (
+                project.reward_bundle.approval_result()["frozen_reward"]
+                if project.reward_bundle
+                else None
+            )
         ):
             continue
         stage_id = checkpoint_eval_stage_id(
@@ -475,6 +490,20 @@ def _approved_sdk_tasks(
             assert correlation is not None and correlation.execution is not None
             task = planned[correlation.execution.task_id]
             if task.id not in required:
+                continue
+            if frozen_checkpoint_training(approved_project, task) is not None:
+                run = latest[task.id]
+                name = next(o.name for o in task.outputs if o.kind == "model")
+                selected = run.delivery_outputs.get(name) or run.execution_outputs.get(
+                    name
+                )
+                if (
+                    run.state == "succeeded"
+                    and run.report_state == "ready"
+                    and selected
+                    and to_storage_api_path(selected) == to_storage_api_path(paths[0])
+                ):
+                    eval_ids.add(identifier)
                 continue
             try:
                 validate_evaluation_inputs(

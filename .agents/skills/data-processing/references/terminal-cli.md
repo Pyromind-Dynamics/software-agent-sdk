@@ -76,7 +76,7 @@ SDK 在执行环境中注入配置。配置缺失时报告具体缺项，不读�
 终端中断会停止进程；断线重连恢复日志观察，不再次启动脚本。产物仍用 get_storage_url 获取 Markdown 链接。
 平台全量用 `pyromind_common.platform.preparation.prepare_pipeline`，支持
 `none`、`text`、`vision` 和带 `reuse_assessment` 的兼容续跑。
-通过 `validate_workflow_dsl` 校验后，由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+通过 `validate_workflow_dsl` 校验后，由 `pyromind_common.platform.workflows.submit_validated_workflow` 提交。
 小样 CLI 只负责本地验证。
 
 小样指定 `gateway` 时，全量脚本也从同一已授权环境构造完整 vision profile：整体替换
@@ -84,6 +84,5 @@ SDK 在执行环境中注入配置。配置缺失时报告具体缺项，不读�
 平台 key。修改只存在于当前 Python 进程内存；跨校验 Tool 后，新提交进程须重建相同公开
 配置，不能假定之前 terminal 的环境修改自动保留。准备时的指纹会阻止公开配置漂移。
 
-本地冻结脚本、图和报告不保存密钥。含 runtime 环境声明的图必须经过普通提交函数，
-不能直接 `studio.create`；helper 只在 SDK POST 前将必要值绑定到内存请求。
-平台仍可能保存最终任务定义，不要打印或保存绑定后的图。
+冻结脚本、DSL 和报告不保存密钥。提交函数只在 SDK POST 前将必要值绑定到内存请求。
+平台仍可能保存最终任务定义，不要打印或保存绑定后的请求。

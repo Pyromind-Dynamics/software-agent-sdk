@@ -1,4 +1,4 @@
-"""Pure business validation and graph builders shared by Tools and SDK scripts."""
+"""Pure business validation and DSL builders shared by Tools and SDK scripts."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ import shlex
 import uuid
 from collections.abc import Iterable, Sequence
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -25,7 +24,6 @@ from pyromind_common.platform.paths import to_tool_storage_path
 from pyromind_common.platform.scene_options import CleaningOptions, PipelineOptions
 
 
-UTC = timezone(timedelta(0))
 CLEANING_RUNTIME_FILENAMES = ("cleaning_utils.py", "validate_format.py")
 ENV_DF_API_KEY = "DF_API_KEY"
 ENV_DF_API_URL = "DF_API_URL"
@@ -558,6 +556,30 @@ print(root)
     )
 
 
+def build_command_dsl(
+    *,
+    command: str,
+    cpu: int,
+    memory: int,
+    llm_config: dict[str, str] | None = None,
+) -> str:
+    setup = ""
+    param = ""
+    if llm_config is not None:
+        setup = (
+            "settings = LLMConfigBuilderNode(id='llm-config', "
+            f"source={llm_config['source']!r}, endpoint={llm_config['endpoint']!r}, "
+            f"model={llm_config['model']!r}, api_key={llm_config['api_key']!r})\n"
+            "text = AnythingToString(id='llm-config-text', "
+            "anything=settings.llm_config)\n"
+        )
+        param = ", param=text.string"
+    return (
+        f"{setup}run = {DATAFLOW_NODE_TYPE}(id=1, command={command!r}, "
+        f"cpu={cpu!r}, memory={memory!r}{param})\n"
+    )
+
+
 def _build_dataflow_workflow(
     action: PipelineOptions,
     run_id: uuid.UUID,
@@ -565,145 +587,17 @@ def _build_dataflow_workflow(
     *,
     llm_config: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    workflow = {
-        "id": str(run_id),
-        "name": f"agent-data-prep-{str(run_id)[:8]}",
-        "nodes": [
-            {
-                "id": "1",
-                "type": "default",
-                "position": {"x": 0, "y": 0},
-                "data": {
-                    "display_name": "Data Processing Pipeline",
-                    "nodeType": DATAFLOW_NODE_TYPE,
-                    "config": {
-                        "command": command,
-                        "cpu": action.cpu,
-                        "memory": action.memory,
-                    },
-                },
-            }
-        ],
-        "edges": [],
-        "viewport": {"x": 0, "y": 0, "zoom": 1},
-        "timestamp": datetime.now(UTC).isoformat(),
-    }
-    if llm_config is not None:
-        workflow["nodes"][0]["data"]["nodeDefinition"] = {
-            "input": {
-                "required": {
-                    "command": ["STRING", {}],
-                    "cpu": ["INT", {}],
-                    "memory": ["INT", {}],
-                },
-                "optional": {"param": ["STRING", {}]},
-            },
-            "output_name": ["result"],
-        }
-        workflow["nodes"].append(
-            {
-                "id": "llm-config",
-                "type": "default",
-                "position": {"x": -500, "y": 0},
-                "data": {
-                    "display_name": "LLM Config",
-                    "nodeType": "LLMConfigBuilderNode",
-                    "config": llm_config,
-                    "nodeDefinition": {
-                        "output_name": ["llm_config"],
-                        "output": ["STRING|LLM_CONFIG"],
-                    },
-                },
-            }
-        )
-        workflow["nodes"].append(
-            {
-                "id": "llm-config-text",
-                "type": "default",
-                "position": {"x": -250, "y": 0},
-                "data": {
-                    "display_name": "LLM Config Text",
-                    "nodeType": "AnythingToString",
-                    "config": {},
-                    "nodeDefinition": {
-                        "input": {"required": {"anything": ["*", {}]}},
-                        "output_name": ["string"],
-                        "output": ["STRING"],
-                    },
-                },
-            }
-        )
-        workflow["edges"].append(
-            {
-                "id": "llm-config-to-text",
-                "source": "llm-config",
-                "target": "llm-config-text",
-                "sourceHandle": "llm_config",
-                "targetHandle": "anything",
-            }
-        )
-        workflow["edges"].append(
-            {
-                "id": "llm-config-text-to-pipeline",
-                "source": "llm-config-text",
-                "target": "1",
-                "sourceHandle": "string",
-                "targetHandle": "param",
-            }
-        )
+    dsl = build_command_dsl(
+        command=command, cpu=action.cpu, memory=action.memory, llm_config=llm_config
+    )
+    workflow = DslConverter().from_python(dsl, name=f"agent-data-prep-{run_id.hex[:8]}")
+    workflow["id"] = str(run_id)
     return workflow
 
 
 MODEL_PREPARATION_NODES = frozenset(
     {"CloneAndCacheModel", "DownloadAndCacheModel", "ModelMergeLoraNode"}
 )
-
-
-def _graph_content(
-    graph: dict[str, Any],
-) -> tuple[dict[str, Any], list[tuple[str, ...]]]:
-    nodes = {}
-    for node in graph["nodes"]:
-        node_id = str(node["id"])
-        if not node_id or node_id in nodes:
-            raise ValueError("Expected unique node IDs")
-        data = node["data"]
-        config = {
-            key: value
-            for key, value in data.get("config", {}).items()
-            if key != "controlMode" and value not in ("", None)
-        }
-        nodes[node_id] = (data.get("nodeType", node.get("type")), config)
-    fields = ("source", "sourceHandle", "target", "targetHandle")
-    edges = sorted(tuple(str(e[k]) for k in fields) for e in graph["edges"])
-    return nodes, edges
-
-
-def workflow_to_dsl(graph: dict[str, Any]) -> str:
-    """Convert a workflow without silently dropping execution parameters or edges."""
-    try:
-        expected = _graph_content(graph)
-        converter = DslConverter()
-        dsl = converter.to_python(graph)
-        actual = _graph_content(converter.from_python(dsl))
-    except (
-        AttributeError,
-        KeyError,
-        RuntimeError,
-        SyntaxError,
-        TypeError,
-        ValueError,
-    ) as exc:
-        raise ValueError(
-            "Cannot convert xyflow JSON to Python DSL. Check node IDs, types, "
-            "config and edge handles, or pass workflow.py."
-        ) from exc
-    if actual != expected:
-        raise ValueError(
-            "Converting xyflow JSON changed nodes, parameters or connections. "
-            "Supply a Python workflow.py that preserves the original graph."
-        )
-    return dsl
 
 
 def validate_pipeline_topology(
@@ -901,29 +795,12 @@ def _build_cleaning_workflow(
     run_id: uuid.UUID,
     command: str,
 ) -> dict[str, Any]:
-    return {
-        "id": str(run_id),
-        "name": f"agent-data-clean-{str(run_id)[:8]}",
-        "nodes": [
-            {
-                "id": "1",
-                "type": "default",
-                "position": {"x": 0, "y": 0},
-                "data": {
-                    "display_name": "Custom Command",
-                    "nodeType": "CustomCommandCPUNode",
-                    "config": {
-                        "command": command,
-                        "cpu": action.cpu,
-                        "memory": action.memory,
-                    },
-                },
-            }
-        ],
-        "edges": [],
-        "viewport": {"x": 0, "y": 0, "zoom": 1},
-        "timestamp": datetime.now(UTC).isoformat(),
-    }
+    dsl = build_command_dsl(command=command, cpu=action.cpu, memory=action.memory)
+    workflow = DslConverter().from_python(
+        dsl, name=f"agent-data-clean-{run_id.hex[:8]}"
+    )
+    workflow["id"] = str(run_id)
+    return workflow
 
 
 def build_edp_workflow(
@@ -932,26 +809,12 @@ def build_edp_workflow(
     command: str,
     cpu: int,
     memory: int,
+    name_prefix: str = "agent-edp",
 ) -> dict[str, Any]:
-    return {
-        "id": str(run_id),
-        "name": f"agent-edp-{str(run_id)[:8]}",
-        "nodes": [
-            {
-                "id": "1",
-                "type": "default",
-                "position": {"x": 0, "y": 0},
-                "data": {
-                    "display_name": "Env Validation Batch",
-                    "nodeType": DATAFLOW_NODE_TYPE,
-                    "config": {"command": command, "cpu": cpu, "memory": memory},
-                },
-            }
-        ],
-        "edges": [],
-        "viewport": {"x": 0, "y": 0, "zoom": 1},
-        "timestamp": datetime.now(UTC).isoformat(),
-    }
+    dsl = build_command_dsl(command=command, cpu=cpu, memory=memory)
+    workflow = DslConverter().from_python(dsl, name=f"{name_prefix}-{run_id.hex[:8]}")
+    workflow["id"] = str(run_id)
+    return workflow
 
 
 RENDER_FILENAME = "render_manifest.py"

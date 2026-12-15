@@ -1,4 +1,6 @@
+import hashlib
 import json
+from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -1956,3 +1958,156 @@ def test_lora_merge_requires_authoritative_schema_before_submission(
             gpu_product="test-gpu",
         )
     client.studio.create.assert_not_called()
+
+
+@pytest.fixture
+def frozen_eval(environment, tmp_path):
+    request, storage, create, client = environment
+    directory = tmp_path / "frozen"
+    directory.mkdir()
+    files = {
+        "reward.py": (
+            "def parse_record(row): return {'answer': row['gt']}\n"
+            "def score_case(case, prediction):\n"
+            "    return 0.75 if prediction == case['answer'] else 0.25\n"
+        ),
+        "rubric.json": '{"aggregation":"from project"}',
+        "task_prompt.md": "Approved task",
+    }
+    for name, value in files.items():
+        (directory / name).write_text(value)
+    manifest = {
+        "schema_version": 1,
+        "judge_kind": "code",
+        "files": {
+            name: hashlib.sha256(value.encode()).hexdigest()
+            for name, value in files.items()
+        },
+    }
+    raw = json.dumps(manifest).encode()
+    (directory / "manifest.json").write_bytes(raw)
+    binding = {
+        "directory": "/frozen",
+        "manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+    request = CheckpointEvalRequest.model_validate(
+        {**request.model_dump(), "frozen_reward": binding}
+    )
+    dataset = tmp_path / "valid.jsonl"
+    storage["/data/valid.jsonl"] = (
+        b'{"id":"1","user_prompt":"Check","images":["a.png"],"gt":" one "}\n'
+        b'{"id":"2","user_prompt":"Verify","images":["a.png"],"gt":"two"}\n'
+    )
+    dataset.write_bytes(storage["/data/valid.jsonl"])
+    (tmp_path / "a.png").write_bytes(b"test media")
+    work = create(request)
+    assert work.restore_script()
+    state = work.submit(client, None)
+    script = client.evaluations.create_job.call_args.args[0].script_content
+    worker: dict[str, Any] = {"__name__": "test_worker"}
+    exec(script, worker)
+    return work, worker, state, binding
+
+
+@pytest.mark.parametrize("tamper", [None, "dataset_sha256", "mean_overall_score"])
+def test_frozen_eval_platform_inference_and_report(
+    frozen_eval, environment, tmp_path, monkeypatch, tamper
+):
+    work, worker, state, binding = frozen_eval
+    _, storage, _, client = environment
+    job = client.evaluations.create_job.call_args.args[0]
+    root = tmp_path / "run"
+    config = {
+        "run_id": 8,
+        "output_path": str(root),
+        "atif_output_path": str(root / "trajectory.atif.json"),
+        "runner_result_path": str(root / ".runner" / "result.json"),
+        "extra_params": job.extra_params,
+        "sample_data": {"dataset": {"path": str(tmp_path / "valid.jsonl")}},
+        "openai_endpoint": "http://eval.invalid/v1",
+    }
+
+    def inference(request, timeout):
+        if request.full_url == "http://eval.invalid/v1/models":
+            return BytesIO(b'{"data":[{"id":"served-model"}]}')
+        assert request.full_url == "http://eval.invalid/v1/chat/completions"
+        payload = json.loads(request.data)
+        assert payload["model"] == "served-model"
+        system, user = payload["messages"]
+        assert system == {"role": "system", "content": "Approved task"}
+        assert user["content"][0]["image_url"]["url"].startswith("data:image/png")
+        assert "gt" not in user
+        return BytesIO(b'{"choices":[{"message":{"content":" one "}}]}')
+
+    monkeypatch.setattr("urllib.request.urlopen", inference)
+    (root / ".runner").mkdir(parents=True)
+    config_path = root / ".runner" / "config.json"
+    config_path.write_text(json.dumps(config))
+    worker["run"](worker["echomind_read_runner_config"](config_path), binding, tmp_path)
+    for artifact in root.rglob("*"):
+        if artifact.is_file():
+            storage[f"/evaluations/output/runs/8/{artifact.relative_to(root)}"] = (
+                artifact.read_bytes()
+            )
+    metrics_key = "/evaluations/output/runs/8/metrics.json"
+    metrics = json.loads(storage[metrics_key])
+    assert metrics["mean_overall_score"] == 0.5
+    assert metrics["pass_rate"] == 0
+    assert metrics["reward_manifest_sha256"] == binding["manifest_sha256"]
+    assert metrics["dataset_sha256"] == state["dataset_sha256"]
+    if tamper:
+        metrics[tamper] = 1
+        storage[metrics_key] = json.dumps(metrics).encode()
+    client.evaluations.get_run.return_value = {"task_status": "Succeeded"}
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    result = work.inspect(client)
+    if tamper:
+        assert result["phase"] == "failed" and result["result_validation_failed"]
+        client.evaluations.update_job.assert_not_called()
+    else:
+        assert result["phase"] == "report_ready"
+        assert result["aggregate_metrics"]["mean_overall_score"] == 0.5
+        assert result["verified_sample_ids_sha256"]
+
+
+def test_frozen_eval_reuses_only_the_trusted_worker(frozen_eval, environment):
+    work, _, state, _ = frozen_eval
+    _, _, create, client = environment
+    request = work.request.model_copy(
+        update={
+            "step": 2,
+            "checkpoint": "/workspace/ck-2",
+            "model_path": "/workspace/m2",
+        }
+    )
+    retry = create(request)
+    with pytest.raises(InvalidEvaluationScript, match="custom scripts"):
+        retry.submit(client, "pass")
+    assert retry.submit(client, None)["script_sha256"] == state["script_sha256"]
+    work.script.write_text("pass")
+    with pytest.raises(InvalidEvaluationScript, match="stored script"):
+        create(request.model_copy(update={"attempt": 2})).submit(client, None)
+    assert work.script.read_text() == "pass"
+
+
+def test_frozen_eval_rejects_changed_member_and_missing_judge(
+    frozen_eval, tmp_path, monkeypatch
+):
+    _, worker, _, binding = frozen_eval
+    directory = tmp_path / "frozen"
+    (directory / "reward.py").write_text("raise AssertionError()")
+    with pytest.raises(ValueError, match="member digest"):
+        worker["run"]({}, binding, tmp_path)
+    for key in ("PYROMIND_DATAFLOW_PROFILES", "DF_API_URL", "DF_MODEL_NAME"):
+        monkeypatch.delenv(key, raising=False)
+    calibration = b'[{"judge_model":"test-judge","judge_profile":"vision"}]'
+    (directory / "calibration.json").write_bytes(calibration)
+    manifest = {
+        "judge_kind": "llm",
+        "files": {"calibration.json": hashlib.sha256(calibration).hexdigest()},
+    }
+    raw = json.dumps(manifest).encode()
+    (directory / "manifest.json").write_bytes(raw)
+    binding = {**binding, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
+    with pytest.raises(ValueError, match="no matching frozen Judge"):
+        worker["run"]({}, binding, tmp_path)

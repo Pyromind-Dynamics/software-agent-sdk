@@ -36,7 +36,7 @@ from pyromind_sdk import PyroMindAsyncAPIClient
 
 async with PyroMindAsyncAPIClient(api_key="your-api-key") as client:
     tasks = await client.studio.list()
-    task = await client.studio.create(request)
+    task = await client.studio.submit_dsl(dsl, name=name, out_id=out_id)
 ```
 
 异步客户端对照：
@@ -50,7 +50,7 @@ async with PyroMindAsyncAPIClient(api_key="your-api-key") as client:
 
 ## 错误处理
 
-所有 API 调用失败时抛出 `PyroMindAPIError`（同步）或 `PyroMindAsyncAPIError`（异步）：
+一般请求失败时抛出 `PyroMindAPIError`（同步）或 `PyroMindAsyncAPIError`（异步）：
 
 ```python
 from pyromind_sdk.client.base import PyroMindAPIError
@@ -78,7 +78,7 @@ except PyroMindAPIError as e:
 | `task_id` | `str` | 任务唯一 ID |
 | `name` | `str` | 任务名称 |
 | `status` | `str` | 当前状态 |
-| `workflow` | `Dict` | Workflow 配置 |
+| `out_id` | `Optional[str]` | 外部任务关联值 |
 | `nodes` | `List[TrainingTaskNodeInfo]` | 节点执行详情 |
 | `error_message` | `Optional[str]` | 失败时的错误信息 |
 | `created_at` | `datetime` | 创建时间 |
@@ -116,15 +116,10 @@ except PyroMindAPIError as e:
 
 推理实例 API 详见 [推理实例](/zh/docs/sdk/inference) 指南。
 
-## Workflow 校验与转换
+## 工作流 DSL
 
-`client/workflow/` 模块提供 workflow 校验与格式转换：
-
-| 工具 | 说明 |
-|------|------|
-| `validate_workflow(workflow)` | 校验 workflow JSON 结构 |
-| `ValidationError` | 无效 workflow 时抛出 |
-| `converter.py` | 在不同 workflow 格式间转换 |
+Agent 使用[工作流校验](agent-operations.mdx#工作流校验)和[校验回执提交](agent-operations.mdx#提交工作流)。
+独立脚本使用 [submit_dsl](training-workflow.mdx#创建训练任务)，区分校验失败和提交结果未知。
 
 ## CLI 工具
 

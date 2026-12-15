@@ -17,13 +17,11 @@ import requests
 from pydantic import ValidationError
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.studio import StudioClient
-from pyromind_sdk.client.workflow import DslConverter
 from requests.adapters import HTTPAdapter
 
 from pyromind_common.platform import evaluation, preparation, progress, workflows
 from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
 from pyromind_common.platform.scene_options import PipelineOptions
-from pyromind_common.platform.workflow_replay import detach_replay_declaration
 from pyromind_runtime.application.plan_execution import independent_plan_steps
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
@@ -51,28 +49,34 @@ def _example(path: str, heading: str, block_index: int | None = None) -> str:
 @pytest.mark.parametrize(
     ("path", "heading", "method", "kind"),
     [
-        (MANUAL, "提交工作流", "submit_workflow", "workflow_run"),
-        (MANUAL, "批量提交", "submit_workflow_batch", "workflow_run"),
-        (MANUAL, "调试工作流", "submit_debug_workflow", "workflow_debug"),
+        (MANUAL, "提交工作流", "submit_validated_workflow", "workflow_run"),
+        (MANUAL, "批量提交", "submit_validated_workflows", "workflow_run"),
+        (MANUAL, "调试工作流", "submit_validated_workflow", "workflow_debug"),
+        (
+            ".agents/skills/debug-workflow/SKILL.md",
+            "提交与回调",
+            "submit_validated_workflow",
+            "workflow_debug",
+        ),
         (
             ".agents/skills/data-processing/SKILL.md",
             "SDK 最小示例",
-            "submit_workflow",
+            "submit_validated_workflow",
             "data_preparation",
         ),
         (
             ".agents/skills/workflow-execution/SKILL.md",
             "Submit the validated workflow",
-            "submit_workflow",
+            "submit_validated_workflow",
             "workflow_run",
         ),
         (
             ".agents/skills/inference-evaluation/references/command-node-pipeline.md",
             "提交已校验评测",
-            "submit_workflow",
+            "submit_validated_workflow",
             "evaluation",
         ),
-        (EVALUATION, "提交本次评测", "submit_workflow", "evaluation"),
+        (EVALUATION, "提交本次评测", "submit_validated_workflow", "evaluation"),
         (EVALUATION, "读取一次进度", "read_progress", None),
         (EVALUATION, "停止本次任务", "stop", None),
     ],
@@ -108,50 +112,12 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
     monkeypatch.setenv("PYROMIND_DEBUG_STATE_PATH", str(tmp_path / "budget.json"))
     network = Mock(side_effect=AssertionError("Documentation must not send requests"))
     monkeypatch.setattr(requests.Session, "request", network)
-    workflow = {"name": "validated-example", "nodes": [], "edges": []}
-    declaration_path = tmp_path / "replay-declaration.json"
-    if kind == "evaluation":
-        workflow["nodes"] = [
-            {
-                "id": "1",
-                "data": {"config": {"model_path": "/workspace/models/base"}},
-            },
-            {
-                "id": "2",
-                "data": {
-                    "config": {
-                        "command": "python score.py --output-dir /workspace/eval"
-                    }
-                },
-            },
-        ]
-        declaration_path.write_text(
-            json.dumps(
-                {
-                    "node_bindings": {"1": {"model_path": "candidate_model"}},
-                    "node_templates": {
-                        "2": {
-                            "command": (
-                                "python score.py --output-dir {output_uri.parent}"
-                            )
-                        }
-                    },
-                    "original_inputs": {
-                        "candidate_model": "/workspace/models/base",
-                        "output_uri": "/workspace/eval/report.json",
-                    },
-                    "output_uri": "/workspace/eval/{stage_run_id}/report.json",
-                    "artifact_selection": "evaluation_report",
-                }
-            )
-        )
-    workflow_path = tmp_path / "workflow.json"
-    workflow_path.write_text(json.dumps(workflow))
+    receipt = str(tmp_path / "unopened-receipt")
     namespace = {
-        "validated_workflow_path": str(workflow_path),
-        "validated_workflow_paths": [str(workflow_path)],
-        "staging_directory": str(tmp_path),
-        "replay_declaration_path": str(declaration_path),
+        "validated_workflow_path": receipt,
+        "validated_workflow_paths": [receipt, str(tmp_path / "second-receipt")],
+        "dsl_path": "public_data/workflow_canvas/workflow.py",
+        "replay_declaration_path": str(tmp_path / "replay-declaration.json"),
         "task_id": "existing-task",
         "output_dir": "/workspace/agent-runs/example/output",
         "sample_output_dir": "/workspace/agent-runs/example/local-sample",
@@ -171,7 +137,7 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
         if method == "read_progress":
             return progress.ProgressSnapshot(output_dir=bound["output_dir"])
         result = SimpleNamespace(task_id="created-task", status="pending")
-        return [result] if method == "submit_workflow_batch" else result
+        return [result] if method == "submit_validated_workflows" else result
 
     monkeypatch.setattr(module, method, invoke)
     block_index = 5 if kind == "data_preparation" else None
@@ -202,25 +168,30 @@ def test_sdk_documentation_examples_use_real_clients_and_supplied_context(
                 assert call["out_id"] == (
                     project_out_id if kind == "data_preparation" else contexts[kind]
                 )
-            key = "workflows" if method == "submit_workflow_batch" else "workflow"
-            if kind == "evaluation":
-                graph, declaration = detach_replay_declaration(call[key])
-                assert graph == workflow
-                assert declaration and declaration["original_inputs"] == {
-                    "candidate_model": "/workspace/models/base",
-                    "output_uri": "/workspace/eval/report.json",
-                }
+            if method == "submit_validated_workflows":
+                assert (
+                    call["validated_workflow_paths"]
+                    == namespace["validated_workflow_paths"]
+                )
             else:
-                assert call[key] == ([workflow] if key == "workflows" else workflow)
-            if method == "submit_debug_workflow":
-                assert call["validated"] is True
+                assert call["validated_workflow_path"] == receipt
+                if kind == "workflow_run":
+                    assert call["dsl_path"] == namespace["dsl_path"]
+            if kind == "evaluation":
+                assert (
+                    call["replay_declaration_path"]
+                    == namespace["replay_declaration_path"]
+                )
+            if kind == "workflow_debug":
                 assert call["budget"].state_path == tmp_path / "budget.json"
+            else:
+                assert "budget" not in call
             if kind == "data_preparation":
                 assert call["dataset_sample_dir"] == namespace["sample_output_dir"]
     network.assert_not_called()
 
 
-def test_dataset_preparation_example_saves_the_returned_graph_as_dsl(
+def test_dataset_preparation_example_reports_the_staged_dsl(
     tmp_path, monkeypatch, capsys
 ):
     (tmp_path / ".agents").symlink_to(ROOT / ".agents", target_is_directory=True)
@@ -260,12 +231,11 @@ def test_dataset_preparation_example_saves_the_returned_graph_as_dsl(
     metadata = json.loads(capsys.readouterr().out)
     dsl_path = tmp_path / metadata["dsl_path"]
     assert dsl_path.is_file()
-    graph = namespace["graph"]
-    converted = DslConverter().from_python(dsl_path.read_text(), name=metadata["name"])
-    assert converted["name"] == graph["name"]
-    assert (
-        converted["nodes"][0]["data"]["config"] == graph["nodes"][0]["data"]["config"]
-    )
+    staged = namespace["staged"]
+    assert dsl_path == staged.workflow_path
+    assert dsl_path.read_text() == staged.dsl
+    assert metadata["name"] == staged.name
+    assert "CustomCommandCPUNode(" in staged.dsl
     assert set(metadata) == {"dsl_path", "name"}
     network.assert_not_called()
 

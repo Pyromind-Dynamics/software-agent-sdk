@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import time
 from typing import TYPE_CHECKING, Literal, cast
 
 from pydantic import Field
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.workflow import DslConverter
 
 from pyromind_common.platform.workflows import (
     WORKFLOW_ATTEMPT_STATE_KEY as WORKFLOW_ATTEMPT_STATE_KEY,
@@ -18,9 +18,6 @@ from pyromind_common.sdk.tool.tool import (
     Action,
     Observation,
     ToolExecutor,
-)
-from pyromind_common.tools.workflow.dsl_to_xyflow import (
-    convert_dsl_to_xyflow,
 )
 from pyromind_common.tools.workflow.task_submission import (
     PYROMIND_WORKFLOW_AUTH_TOKEN_SECRET,
@@ -156,7 +153,7 @@ class WorkflowDebugSubmissionRunner:
             if conversation.id is None:
                 raise ValueError("conversation.id is blank")
             dsl_t0 = time.monotonic()
-            workflow_json = self._resolve_dsl(action)
+            workflow = self._resolve_dsl(action)
             dsl_ms = (time.monotonic() - dsl_t0) * 1000
             state = cast("ToolState", conversation.state)
             auth_token = state.secret_registry.get_secret_value(
@@ -171,7 +168,7 @@ class WorkflowDebugSubmissionRunner:
             submit_t0 = time.monotonic()
             observation = self._execute_run(
                 client=client,
-                workflow_json=workflow_json,
+                workflow=workflow,
                 workflow_name=action.name,
                 attempt=attempt_number,
                 conversation_id=str(conversation.id),
@@ -219,21 +216,12 @@ class WorkflowDebugSubmissionRunner:
         self,
         *,
         client: PyroMindAPIClient,
-        workflow_json: dict,
+        workflow: dict,
         workflow_name: str,
         attempt: int,
         conversation_id: str,
         source_code: str | None = None,
     ) -> WorkflowDebugSubmissionObservation:
-        if workflow_json is None:
-            return WorkflowDebugSubmissionObservation.from_text(
-                text="Workflow xyflow is empty.",
-                status="Failed",
-                attempt=attempt,
-                max_attempts=self._max_attempts,
-                is_error=True,
-                error_log="Workflow xyflow is empty.",
-            )
         if not client:
             return WorkflowDebugSubmissionObservation.from_text(
                 text="PyroMindAPIClient can not init.",
@@ -244,11 +232,11 @@ class WorkflowDebugSubmissionRunner:
                 error_log="PyroMindAPIClient can not init.",
             )
         try:
-            workflow_xyflow = self._resolve_add_test_mode(workflow_json)
-            _workflow_name = str(workflow_xyflow.get("name", workflow_name))
+            prepared = prepare_debug_workflow(workflow)
+            _workflow_name = str(prepared.get("name", workflow_name))
             response = submit_workflow_task(
                 client=client,
-                workflow=workflow_xyflow,
+                workflow=prepared,
                 name=_workflow_name,
                 conversation_id=conversation_id,
                 test_mode=True,
@@ -281,11 +269,6 @@ class WorkflowDebugSubmissionRunner:
                 error_log=str(exc),
             )
 
-    def _resolve_add_test_mode(self, workflow_json: dict) -> dict:
-        if not isinstance(workflow_json, dict):
-            raise ValueError("Workflow JSON must be a JSON object.")
-        return prepare_debug_workflow(workflow_json)
-
     def _resolve_workflow_dsl_source(
         self, action: WorkflowDebugSubmissionAction
     ) -> str:
@@ -303,18 +286,9 @@ class WorkflowDebugSubmissionRunner:
         dsl_source = self._resolve_workflow_dsl_source(action)
         if not action.name.strip():
             raise ValueError("Workflow name must be a non-empty string.")
-        try:
-            workflow = convert_dsl_to_xyflow(dsl_source, name=action.name)
-        except Exception as exc:
-            raise ValueError(
-                f"Failed to convert workflow DSL to xyflow: {type(exc).__name__}: {exc}"
-            ) from exc
-        try:
-            json.dumps(workflow)
-        except TypeError as exc:
-            raise ValueError(
-                f"Workflow DSL converter returned non-JSON data: {exc}"
-            ) from exc
+        workflow = DslConverter().from_python(dsl_source, name=action.name)
+        if not workflow["nodes"]:
+            raise ValueError("Workflow DSL must declare at least one node.")
         return workflow
 
 

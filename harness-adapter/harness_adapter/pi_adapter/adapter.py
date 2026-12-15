@@ -104,7 +104,6 @@ from pyromind_common.platform.evaluation_jobs import (
     can_repair_evaluation,
     check_evaluation_routes,
     digest,
-    rank_checkpoint_reports,
     source_sample_examples,
     validate_evaluation_sample_data,
 )
@@ -148,6 +147,7 @@ from pyromind_runtime.application.checkpoint_ready import (
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_attempt_matches,
     checkpoint_comparison_error,
+    checkpoint_selection_ranking,
     checkpoint_submission_blocker,
     comparison_evidence,
     deliver_checkpoint_comparison,
@@ -1688,14 +1688,14 @@ class PiAdapter:
                 lookup_key,
             )
 
-        fallback_ranking = rank_checkpoint_reports(reports)
+        fallback_ranking = checkpoint_selection_ranking(watch, reports)
         previous_order = (
             previous.get("ranking_order")
             if previous and criteria_hash and previous.get("selection_criteria_sha256")
             else None
         )
-        previous_ranking = rank_checkpoint_reports(
-            reports, approved_order=previous_order
+        previous_ranking = checkpoint_selection_ranking(
+            watch, reports, approved_order=previous_order
         )
         has_current_comparison = (
             previous is not None
@@ -1710,6 +1710,14 @@ class PiAdapter:
         )
         reference = criteria.get("baseline") if criteria else None
         error = checkpoint_comparison_error(watch, reports)
+        frozen_reward = watch["config"].get("frozen_reward")
+        baseline = None
+        if not error and isinstance(reference, dict):
+            baseline = await asyncio.to_thread(
+                load_checkpoint_baseline, storage, reference, reports
+            )
+            if frozen_reward and baseline is None:
+                error = "基模与 checkpoint 的固定验证集或冻结 Reward 不一致，请复核。"
         if error:
             # Preserve a published historical comparison until a new attempt exists.
             if (
@@ -1794,17 +1802,12 @@ class PiAdapter:
                 "ranking": fallback_ranking,
             },
         )
-        baseline = None
         if criteria:
             evidence["approved_comparison"] = {
                 key: value for key, value in criteria.items() if key != "baseline"
             }
-            if isinstance(reference, dict):
-                baseline = await asyncio.to_thread(
-                    load_checkpoint_baseline, storage, reference, reports
-                )
-                if baseline is not None:
-                    evidence["baseline"] = baseline
+            if baseline is not None:
+                evidence["baseline"] = baseline
         observation_key = digest(
             json.dumps(evidence, sort_keys=True, ensure_ascii=False)
         )
@@ -1928,6 +1931,8 @@ class PiAdapter:
 
                 validation_started = StageTimestamp.now()
                 requested = result.get("ranking_order") if criteria else []
+                if frozen_reward and fallback_ranking:
+                    requested = fallback_ranking["order"]
                 if not isinstance(requested, list) or any(
                     not isinstance(path, str) or not path for path in requested
                 ):
@@ -1937,8 +1942,8 @@ class PiAdapter:
                     )
                 else:
                     order = cast(list[str], requested)
-                    ranking = rank_checkpoint_reports(
-                        reports, approved_order=order or None
+                    ranking = checkpoint_selection_ranking(
+                        watch, reports, approved_order=order or None
                     )
                     if order and ranking is None:
                         retry_reason = "missing_rank_metric"
@@ -2154,6 +2159,28 @@ class PiAdapter:
                 and request.kind != "baseline"
             ):
                 await self._validate_eval(session.session_id, session.context, request)
+        reward = None
+        if self._business_tools.evaluation_reward is not None and (
+            isinstance(request, CheckpointEvalWatch)
+            or (
+                isinstance(request, CheckpointEvalRequest)
+                and request.operation == "submit"
+                and request.kind != "baseline"
+                and request.frozen_reward is None
+            )
+        ):
+            binding = await self._business_tools.evaluation_reward(
+                session.session_id, session.context
+            )
+            if binding is not None:
+                reward = {
+                    "directory": binding["directory"],
+                    "manifest_sha256": binding["manifest_sha256"],
+                }
+                if isinstance(request, CheckpointEvalRequest):
+                    request = CheckpointEvalRequest.model_validate(
+                        {**request.model_dump(), "frozen_reward": reward}
+                    )
         saved = None
         if request.operation == "inspect":
             if not route or self._checkpoint_store is None:
@@ -2212,6 +2239,10 @@ class PiAdapter:
             )
             if stage is not None:
                 config.update(node_id=stage, managed=True)
+            if reward is not None:
+                if stage is None:
+                    raise ValueError("Frozen Reward requires an approved managed Watch")
+                config["frozen_reward"] = reward
             scope = {
                 "owner": session.context.user_id,
                 "conversation": session.session_id,
@@ -2442,6 +2473,7 @@ class PiAdapter:
             failed_script_sha256 = (
                 str(repair_from.get("script_sha256") or "")
                 if repair_from
+                and not request.frozen_reward
                 and not (
                     managed_watch
                     and is_checkpoint_tokenizer_load_error(
@@ -2467,12 +2499,20 @@ class PiAdapter:
                         require_sample_loader=True,
                     )
                 except InvalidEvaluationScript as error:
+                    if request.frozen_reward:
+                        failure: JsonObject = {
+                            "phase": "failed",
+                            "failure_category": "frozen_reward",
+                            "error": str(error),
+                        }
+                        ledger.record(attempt_id, failure)
+                        return failure
                     return {"phase": "script_validation_failed", "error": str(error)}
                 result.update(attempt_id=attempt_id, worker_session_id=worker)
                 ledger.record(attempt_id, result)
                 return result
 
-            if recorded.get("phase") in {
+            if request.frozen_reward or recorded.get("phase") in {
                 "creating_job",
                 "job_created",
                 "creating_run",
@@ -2542,6 +2582,7 @@ class PiAdapter:
             )
         if self._checkpoint_eval_enabled(session):
             submit_fields = CheckpointEvalRequest.model_json_schema()["properties"]
+            submit_fields.pop("frozen_reward", None)
             watch_fields = CheckpointEvalWatch.model_json_schema()["properties"]
             for name in submit_fields.keys() - watch_fields.keys():
                 submit_fields[name]["description"] = "Submit only. Omit for watch."
@@ -2565,7 +2606,8 @@ class PiAdapter:
                         "Use training_run=<project_id>:<Train task ID>:<attempt>, "
                         "training_node, node_id (Eval stage or bound task), directory, "
                         "recipe, rubric, sample_data and gpu_product. Runtime tracks "
-                        "saved models. New Prepare baselines use Studio Init."
+                        "saved models and binds the Project's frozen Reward. "
+                        "New Prepare baselines use Studio Init."
                     ),
                     "input_schema": {
                         "type": "object",
@@ -4495,6 +4537,8 @@ class PiAdapter:
                 if tool_name == "get_available_gpu":
                     result = await self._cluster_preflight(session, arguments)
                 else:
+                    if "frozen_reward" in arguments:
+                        raise ValueError("The Project controls the frozen Reward")
                     async with session.eval_lock, self._eval_slots:
                         result = await self._checkpoint_eval(session, arguments)
                     if (

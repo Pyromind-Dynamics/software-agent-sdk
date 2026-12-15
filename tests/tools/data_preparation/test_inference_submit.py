@@ -13,6 +13,7 @@ from uuid import UUID
 import httpx
 import pytest
 from pyromind_sdk.client.models import TrainingTaskResponse
+from pyromind_sdk.client.workflow import DslConverter
 
 from harness_adapter.pi_adapter import business_tool_host
 from harness_adapter.pi_adapter.business_tool_host import (
@@ -42,7 +43,6 @@ from pyromind_common.tools.data_preparation.stop_task import (
     DfStopTaskTool,
 )
 from pyromind_common.tools.data_preparation.submission import SubmissionConfig
-from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 from pyromind_common.tools.workflow.task_submission import (
     WorkflowResourceValidationError,
 )
@@ -411,7 +411,7 @@ def test_bbox_evaluation_preserves_frozen_type_parameters_on_resume(
 
 
 def test_processing_cpu_topology_is_not_accepted_as_inference_evaluation():
-    workflow = convert_dsl_to_xyflow(
+    workflow = DslConverter().from_python(
         "processing = CustomCommandCPUNode(id=1, command='echo ok', cpu=2, memory=8)",
         name="processing",
     )
@@ -441,7 +441,7 @@ def test_versioned_canvas_matches_submitted_workflow(
     workflow = ctx.submit.call_args.kwargs["workflow"]
     canvas = (ctx.workspace / "public_data/workflow_canvas/workflow.py").read_text()
     assert canvas == ctx.validator.call_args.args[0].dsl
-    assert convert_dsl_to_xyflow(canvas, name=workflow["name"]) == workflow
+    assert DslConverter().from_python(canvas, name=workflow["name"]) == workflow
     assert "/versions/" in canvas
     assert ctx.validator.call_count == 2
     project = versions.store.bound_project(ctx.conversation.id)
@@ -474,7 +474,7 @@ def test_model_sources_generate_bound_workflows_and_frozen_resume(
     validate_pipeline_topology(workflow, require_inference=True)
     canvas = (ctx.workspace / "public_data/workflow_canvas/workflow.py").read_text()
     assert canvas == ctx.validator.call_args.args[0].dsl
-    assert convert_dsl_to_xyflow(canvas, name=workflow["name"]) == workflow
+    assert DslConverter().from_python(canvas, name=workflow["name"]) == workflow
     nodes = {node["data"]["nodeType"]: node for node in workflow["nodes"]}
     assert len(nodes) == (3 if preparation_type else 2)
     if preparation_type:
@@ -656,7 +656,7 @@ def test_final_dsl_validation_failure_does_not_submit(
 
     def prepare_execution(run_id, workflow, dsl, script):
         final_dsl = dsl.replace("/workspace/models/v1", "/workspace/versions/model")
-        return convert_dsl_to_xyflow(final_dsl, name=workflow["name"]), final_dsl
+        return DslConverter().from_python(final_dsl, name=workflow["name"]), final_dsl
 
     monkeypatch.setattr(ctx.runs, "prepare_execution", prepare_execution)
     ctx.validator.side_effect = [

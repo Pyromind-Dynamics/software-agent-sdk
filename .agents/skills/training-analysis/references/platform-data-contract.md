@@ -16,7 +16,7 @@
 3. **PyroMindWandbConfigBuilderNode 输出接口**: config 未含已解析凭证时查
    `internal/output/node/raw?node_code={node_id}&task_id={task_id}`,输出文本含
    `wandb_config:` 块。平台执行时已按执行账号填充真实 Key，查询使用此输出，
-   不要求用户重新提供 Key；解析出的真实 Key 不回显或写入报告与固化图。
+   不要求用户重新提供 Key；解析出的真实 Key 不回显或写入报告与固化工作流。
 4. **用户 run URL**：从 `/{entity}/{project}/runs/{run_id}` 提取 run 标识。新节点对应 [上海 WORB](https://worb-cn-east-1.pyromind-asia.cn/)，历史公有云链接使用 `wandb.ai`。
 5. **DSL 匹配**: `wandb_project`(project 名)+ `wandb_name`(display_name)过滤。
 6. **时间窗口**: 按任务执行时间匹配最近 finished runs。
@@ -47,10 +47,8 @@ entity 由 wandb API `viewer()` 推断(如 `pengtao-shi-pyromind`),或 `--entity
 
 ## 响应形状(真实校准, task 7710)
 
-- **task_workflow_result**: 顶层 `{path, workflow, task_status}`;节点在
-  `workflow.nodes[]`,节点字段为 `id`(字符串或整数,分析工具统一转为字符串)、`data.nodeType`
-  (如 `ModelTrainSFTNode`/`WandbConfigBuilderNode`)、`data.config`
-  (含 `wandb_config` 文本块或 `wandb_api_key` 等结构化字段)。
+- **task_workflow_result** 由分析脚本读取。结合任务状态、训练节点标识及其实际训练参数核对结果。
+  不输出含凭据的原始响应。
 - **节点日志/输出**: `{size: {cols, row}, entries: [{t, m}]}`,
   文本在 `entries[].m` 逐段拼接。
 

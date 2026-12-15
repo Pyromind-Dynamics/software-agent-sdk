@@ -30,7 +30,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SDK_REMOTE_STORAGE_TOOL_NAMES,
 )
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import submit_validated_workflow
 from pyromind_common.tools.data_preparation.platform_submit import (
     TASK_ASSOCIATION_DIRNAME,
     DataPreparationTaskAssociation,
@@ -83,7 +83,9 @@ def test_sdk_instructions_provide_executable_client_and_submission_imports():
     for example in examples:
         exec(compile(example, "<platform-sdk-instructions>", "exec"), namespace)
     assert namespace["PyroMindAPIClient"] is PyroMindAPIClient
-    assert namespace["submit_workflow"] is submit_workflow
+    assert namespace["submit_validated_workflow"] is submit_validated_workflow
+    assert "validated_workflow_path" in PLATFORM_SDK_INSTRUCTIONS
+    assert "list_tasks_by_out_id" in PLATFORM_SDK_INSTRUCTIONS
 
 
 @pytest.fixture

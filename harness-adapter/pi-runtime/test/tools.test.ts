@@ -339,6 +339,7 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
   const mainTerminal = sandbox.main.tools.find((tool) => tool.name === "terminal");
   assert(mainTerminal);
   assert.match(mainTerminal.description, /Prepare Init only through the SDK receipt in prepare-init\.json/);
+  assert.match(mainTerminal.description, /validated_workflow_path from validate_workflow_dsl unchanged to submit_validated_workflow/);
   assert.doesNotMatch(mainTerminal.description, /workflowPLAN\.json/);
   const misplaced = await mainTerminal.execute("misplaced-plan", {
     command: "cd /workspace && cp /tmp/plan.json public_data/workflowPLAN.json",
@@ -350,7 +351,7 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
   assert.deepEqual(environments.map((environment) => environment?.PYROMIND_API_KEY),
     ["main-sdk-key", undefined, undefined]);
   const mixedSubmission = await mainTerminal.execute("submit-and-write-plan", {
-    command: "python3 - <<'PY'\np = Path('public_data/workflowPLAN.json'); submit_workflow(); p.write_text('{}')\nPY",
+    command: "python3 - <<'PY'\np = Path('public_data/workflowPLAN.json'); submit_validated_workflow(); p.write_text('{}')\nPY",
   });
   assert.equal(mixedSubmission.details.resultCategory, "failure");
   assert.match(JSON.stringify(mixedSubmission.content), /Command was blocked before execution/);

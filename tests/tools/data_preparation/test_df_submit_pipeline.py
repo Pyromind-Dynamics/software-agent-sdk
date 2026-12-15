@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from pydantic import SecretStr
 
-from pyromind_common.platform.llm_config import LLMConfigOptions
+from pyromind_common.platform.llm_config import LLMConfigOptions, dataflow_command_node
 from pyromind_common.sdk.workspace.workspace import LocalWorkspace
 from pyromind_common.tools.data_preparation.platform_submit import (
     RUNTIME_FILENAMES,
@@ -1072,9 +1072,7 @@ def test_reusable_submission_freezes_real_steps_and_redacts_the_template(
     assert receipt.uses_labeling_gateway
     assert ("batch_label_source" in receipt.model_dump()) == (label_source is not None)
     assert "private-test-value" not in receipt.model_dump_json()
-    command = submit.call_args.kwargs["workflow"]["nodes"][0]["data"]["config"][
-        "command"
-    ]
+    command = dataflow_command_node(submit.call_args.kwargs["workflow"])[1]["command"]
     assert "private-test-value" not in command and "'/workspace/source 2'" in command
     assert "yaml.safe_load" in command
     [builder] = [
@@ -1117,7 +1115,7 @@ def test_delegated_custom_llm_requires_the_sdk_submission_path(tmp_path, monkeyp
     )
 
     assert result.is_error and result.status == "Failed"
-    assert "prepare_pipeline and submit_workflow" in result.text
+    assert "prepare_pipeline and submit_validated_workflow" in result.text
     handler.assert_not_called()
     stage.assert_not_called()
     client.assert_not_called()

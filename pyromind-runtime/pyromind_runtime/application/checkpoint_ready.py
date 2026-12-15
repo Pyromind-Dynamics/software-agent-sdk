@@ -37,7 +37,7 @@ class CheckpointMergeFailed(ValueError):
     """Studio rejected the merge or returned a terminal failure."""
 
 
-def _read_json(storage: EvaluationStorage, path: str, limit: int) -> dict:
+def read_checkpoint_json(storage: EvaluationStorage, path: str, limit: int) -> dict:
     content = (
         storage.read_bounded(path, limit)
         if isinstance(storage, BoundedStorageReader)
@@ -58,7 +58,9 @@ def complete_model(storage: EvaluationStorage, directory: str) -> bool:
         "model.safetensors.index.json",
         "pytorch_model.bin.index.json",
     } & files:
-        mapping = _read_json(storage, f"{directory}/{index}", 2 << 20).get("weight_map")
+        mapping = read_checkpoint_json(storage, f"{directory}/{index}", 2 << 20).get(
+            "weight_map"
+        )
         if (
             isinstance(mapping, dict)
             and mapping
@@ -86,7 +88,7 @@ def prepare_full_checkpoint_for_inference(
         return
     path = to_storage_api_path(request.checkpoint)
     ready = CheckpointReady.model_validate(
-        _read_json(storage, f"{path}/checkpoint-ready.json", 64 << 10)
+        read_checkpoint_json(storage, f"{path}/checkpoint-ready.json", 64 << 10)
     )
     if (
         ready.training_run,
@@ -103,7 +105,7 @@ def prepare_full_checkpoint_for_inference(
     ):
         raise ValueError("Inference metadata requires the matching checkpoint receipt")
 
-    model = _read_json(storage, f"{path}/config.json", 2 << 20)
+    model = read_checkpoint_json(storage, f"{path}/config.json", 2 << 20)
     model_type = model.get("model_type")
     if model_type not in ("qwen3", "qwen3_vl") or not str(
         model.get("transformers_version", "")
@@ -111,7 +113,7 @@ def prepare_full_checkpoint_for_inference(
         return
 
     tokenizer_path = f"{path}/tokenizer_config.json"
-    tokenizer = _read_json(storage, tokenizer_path, 2 << 20)
+    tokenizer = read_checkpoint_json(storage, tokenizer_path, 2 << 20)
     tokens = tokenizer.get("extra_special_tokens")
     additional = tokenizer.get("additional_special_tokens", [])
     if isinstance(tokens, list) and isinstance(additional, list):
@@ -133,7 +135,9 @@ def prepare_full_checkpoint_for_inference(
     }
     missing = components.keys() - files
     if missing and "processor_config.json" in files:
-        processor = _read_json(storage, f"{path}/processor_config.json", 2 << 20)
+        processor = read_checkpoint_json(
+            storage, f"{path}/processor_config.json", 2 << 20
+        )
         for filename in sorted(missing):
             component = processor.get(components[filename])
             if isinstance(component, dict):
@@ -152,7 +156,7 @@ def _native_checkpoint(
     step: int,
     prepare_adapter: Callable[[str, int], str | None] | None,
 ) -> dict | None:
-    state = _read_json(storage, f"{path}/trainer_state.json", 16 << 20)
+    state = read_checkpoint_json(storage, f"{path}/trainer_state.json", 16 << 20)
     if type(state.get("global_step")) is not int or state["global_step"] != step:
         return None
     checkpoint = f"/workspace{path}"
@@ -301,7 +305,7 @@ def refresh_watch(
         manifest = f"{path}/checkpoint-ready.json"
         try:
             try:
-                evidence = _read_json(storage, manifest, 64 * 1024)
+                evidence = read_checkpoint_json(storage, manifest, 64 * 1024)
             except EvaluationStorageMissingError:
                 if producer is None:
                     continue

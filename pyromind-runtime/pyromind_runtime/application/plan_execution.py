@@ -12,6 +12,7 @@ from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
     checkpoint_training_validation,
+    frozen_checkpoint_training,
     inference_paths,
     verified_input_path,
     with_checkpoint_selection,
@@ -59,6 +60,12 @@ _BUSINESS_STATES = {
 }
 
 
+def plan_continuation_id(project: ProjectView, task_id: str, attempt: int) -> str:
+    # Keep first-attempt IDs stable for persisted queues and histories.
+    prefix = "project-continue:" if attempt == 1 else f"project-continue:{attempt}:"
+    return f"{prefix}{project.project_id}:{task_id}"
+
+
 def resumable_plan_execution(
     project: ProjectView,
     snapshot: ConversationSnapshot,
@@ -101,11 +108,29 @@ def resumable_plan_execution(
         previous = current.get(run.task_id)
         if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
             current[run.task_id] = run
+    last_turn = {}
+    for turn in (snapshot.task_runs or {}).values():
+        prior = last_turn.get(turn.task_id)
+        if prior is None or prior.seq < turn.seq:
+            last_turn[turn.task_id] = turn
     candidates = [
         run
         for run in current.values()
         if (
             run.state == "preparing"
+            or (
+                run.state == "queued"
+                and not run.blockers
+                and (
+                    turn := last_turn.get(
+                        plan_continuation_id(
+                            project, run.task_id, run.plan_attempt or 1
+                        )
+                    )
+                )
+                is not None
+                and turn.status == "paused"
+            )
             or (
                 run.state == "needs_input"
                 and (not run.blockers or run.blockers == (UNSUBMITTED_TURN_PAUSED,))
@@ -613,6 +638,35 @@ class DatasetRetrySource:
         return selected
 
 
+def _checkpoint_retries(
+    identities: tuple[str, ...],
+    receipts: Mapping[str, tuple[str, str]],
+    statuses: Mapping[str, str],
+) -> dict[str, str]:
+    """Only a later success on the same model and split supersedes a failure."""
+    successes: dict[tuple[str, str], str] = {}
+    replaced: dict[str, str] = {}
+    for identity in reversed(identities):
+        paths = receipts.get(identity)
+        if not paths:
+            continue
+        try:
+            key = to_storage_api_path(paths[0]), to_storage_api_path(paths[1])
+        except StoragePathError:
+            continue
+        status = statuses.get(identity)
+        if status == "succeeded":
+            successes.setdefault(key, identity)
+        elif key in successes and status in {
+            "failed",
+            "cancelled",
+            "terminated",
+            "stopped",
+        }:
+            replaced[identity] = successes[key]
+    return replaced
+
+
 def plan_delivery_source(
     run: ExperimentExecutionView,
     sdk_receipts: dict[str, tuple[str, str]] | None,
@@ -620,11 +674,30 @@ def plan_delivery_source(
     task: ExperimentTask | None = None,
     statuses: Mapping[str, str] | None = None,
     dataset_retry: DatasetRetrySource | None = None,
+    checkpoint_candidates: bool = False,
 ) -> ExperimentExecutionView:
     """Scope a report to receipts relevant to the current result."""
     identities = run.platform_task_ids
     if len(identities) < 2:
         return run
+    if checkpoint_candidates:
+        replaced = _checkpoint_retries(identities, sdk_receipts or {}, statuses or {})
+        if not replaced:
+            return run
+        primary = run.platform_task_id
+        source = run.model_copy(
+            update={
+                "platform_task_id": replaced.get(primary, primary) if primary else None,
+                "platform_task_ids": tuple(i for i in identities if i not in replaced),
+            }
+        )
+        if run.state in {"failed", "cancelled"} and platform_results_ready(
+            source, statuses or {}
+        ):
+            return source.model_copy(
+                update={"state": "waiting_analysis", "waiting_reason": None}
+            )
+        return source
     if dataset_retry is not None and dataset_retry.task_ids == identities:
         return dataset_retry.scope(run)
     latest = identities[-1]
@@ -658,7 +731,7 @@ def plan_delivery_source(
 
 
 def platform_results_ready(
-    run: ExperimentExecutionView, statuses: dict[str, str]
+    run: ExperimentExecutionView, statuses: Mapping[str, str]
 ) -> bool:
     return all(
         statuses.get(task_id) == "succeeded" for task_id in _platform_task_ids(run)
@@ -1652,7 +1725,10 @@ def independent_plan_steps(
                 report = declaration.report_output
                 if (
                     report
-                    and report.name == item.output_name
+                    and (
+                        report.name == item.output_name
+                        or frozen_checkpoint_training(project, declaration) is not None
+                    )
                     and not has_plan_report(producer, report.name)
                 ):
                     break
@@ -1832,6 +1908,8 @@ def model_evaluation_retry(
     tasks: Mapping[str, ExternalTaskState],
     pipelines: Mapping[str, PipelineRun],
     sdk_receipts: dict[str, tuple[str, str]] | None,
+    *,
+    checkpoint_candidates: bool = False,
 ) -> ExternalTaskState | None:
     identities = run.platform_task_ids
     selected = run.platform_task_id
@@ -1849,6 +1927,14 @@ def model_evaluation_retry(
         or run.registered_report_ids
     ):
         return None
+    if checkpoint_candidates:
+        replacements = _checkpoint_retries(
+            identities,
+            sdk_receipts or {},
+            {key: task.status for key, task in tasks.items()},
+        )
+        replacement = replacements.get(selected)
+        return tasks.get(replacement) if replacement else None
     for identity in reversed(identities[identities.index(selected) + 1 :]):
         task = tasks.get(identity)
         if task is None:
@@ -1914,12 +2000,20 @@ def with_platform_states(
             and run.task_id in model_evals
             and run.run_id not in (verified_native_evaluations or ())
         )
+        task = plan_tasks.get(run.task_id) if run.role_id == "main" else None
+        candidates = bool(
+            model_eval
+            and snapshot.project
+            and task
+            and frozen_checkpoint_training(snapshot.project, task)
+        )
         source = plan_delivery_source(
             run,
             sdk_paths if model_eval else None,
-            task=plan_tasks.get(run.task_id) if run.role_id == "main" else None,
+            task=task,
             statuses=statuses,
             dataset_retry=dataset_retries.get(run.run_id) if dataset_retries else None,
+            checkpoint_candidates=candidates,
         )
         identities = source.platform_task_ids or (
             (source.platform_task_id,) if source.platform_task_id else ()
@@ -1928,7 +2022,7 @@ def with_platform_states(
             run = source.model_copy(update={"platform_task_ids": run.platform_task_ids})
         retry = (
             model_evaluation_retry(run, tasks, receipts, sdk_paths)
-            if model_eval
+            if model_eval and not candidates
             else None
         )
         if retry is not None:
@@ -1960,7 +2054,26 @@ def with_platform_states(
                 "waiting_platform",
             }:
                 run = run.model_copy(update={"state": "waiting_analysis"})
+        if (
+            candidates
+            and len(platform) != len(identities)
+            and run.state not in {"failed", "cancelled", "needs_input"}
+        ):
+            run = run.model_copy(update={"state": "waiting_platform"})
         if model_eval and (retry is None or retry.status == "succeeded"):
+            primary = run.platform_task_id
+            if candidates and run.state != "waiting_platform":
+                missing = next(
+                    (
+                        identity
+                        for identity in identities
+                        if identity not in sdk_paths
+                        and not inference_paths(receipts.get(identity))
+                    ),
+                    None,
+                )
+                if missing:
+                    run = run.model_copy(update={"platform_task_id": missing})
             run = check_inference_receipt(
                 run,
                 receipts,
@@ -1970,6 +2083,8 @@ def with_platform_states(
                     and statuses.get(run.platform_task_id) == "succeeded"
                 ),
             )
+            if run.platform_task_id != primary:
+                run = run.model_copy(update={"platform_task_id": primary})
         runs.append(run)
     return (
         snapshot.model_copy(update={"experiment_executions": tuple(runs)})

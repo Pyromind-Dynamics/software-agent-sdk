@@ -46,14 +46,12 @@ def test_plain_debug_runner_reads_workspace_and_submits_sdk_test_without_tools(
     factory.assert_called_once_with(
         env="pre2", cluster="cn-east-1", auth_token="request-token", headers={}
     )
-    converter = execution.convert_dsl_to_xyflow
-    assert isinstance(converter, Mock)
-    converter.assert_called_once_with("workflow_dsl = 'test'", name="debug")
     request = create.call_args.args[0]
-    assert request.workflow["execution_argos"][1:] == [{"execution_mode": "test"}]
-    correlation = parse_task_correlation(
-        request.workflow["execution_argos"][0]["out_id"]
-    )
+    assert request.name == "debug"
+    assert request.workflow["nodes"][0]["data"]["config"]["command"] == "echo test"
+    routing, mode = request.workflow["execution_argos"]
+    assert mode == {"execution_mode": "test"}
+    correlation = parse_task_correlation(routing["out_id"])
     assert correlation is not None
     assert correlation.conversation_id == debug_conversation.id
     assert correlation.task_kind == "workflow_debug"
@@ -93,8 +91,8 @@ def test_debug_failures_do_not_consume_budget_or_retry_create(
     debug_conversation.state.agent_state[WORKFLOW_ATTEMPT_STATE_KEY] = 3
     if failure == "conversion":
         monkeypatch.setattr(
-            execution,
-            "convert_dsl_to_xyflow",
+            execution.DslConverter,
+            "from_python",
             Mock(side_effect=ValueError("invalid DSL")),
         )
     else:

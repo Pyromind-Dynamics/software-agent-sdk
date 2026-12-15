@@ -28,6 +28,8 @@ from pyromind_agent_server.echomind_runtime_credentials import RuntimeCredential
 from pyromind_agent_server.echomind_runtime_scheduler import RuntimeGraphScheduler
 from pyromind_agent_server.echomind_storage import canonical_sha256
 from pyromind_agent_server.echomind_train_runtime import checkpoint_training_spec
+from pyromind_common.platform.evaluation_jobs import executable_evaluation_script
+from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.tools.utils import pyromind_api_client
 
@@ -196,6 +198,101 @@ def training_complete(case):
             }
         }
     )
+
+
+@pytest.mark.parametrize("ranked", [True, False])
+def test_checkpoint_replay_uses_registered_order_or_legacy_last_step(
+    checkpoint_evaluator, ranked
+):
+    case = checkpoint_evaluator
+    frozen = case.context.node.config["evaluator_runtime"]["native_evaluation"]
+    if ranked:
+        frozen["ranking_order"] = ["-loss", "accuracy"]
+    save_checkpoint(case, 10)
+    save_checkpoint(case, 20)
+    task = submitted(case)
+    for run_id, loss, accuracy in [(200, 0.1, 0.8), (201, 0.5, 0.9)]:
+        case.files[f"/evaluations/output/runs/{run_id}/metrics.json"] = json.dumps(
+            {"loss": loss, "accuracy": accuracy, "ranking_order": ["accuracy"]}
+        ).encode()
+    training_complete(case)
+    result = case.executor.poll(case.context, task)
+    assert result.status == "completed"
+    report = result.artifacts[0].payload.content
+    if ranked:
+        assert report["ranking_order"] == ["-loss", "accuracy"]
+        assert report["selected_step"] == 10
+        assert report["model_uri"].endswith("checkpoint-10")
+    else:
+        assert report["model_uri"].endswith("checkpoint-20")
+        assert "selected_step" not in report
+
+
+@pytest.mark.parametrize("second_score", [0.5, 0.9, None])
+def test_frozen_reward_compares_all_saved_checkpoints(
+    checkpoint_evaluator, second_score
+):
+    case = checkpoint_evaluator
+    case.files["/reward/manifest.json"] = b'{"judge_kind":"code"}'
+    binding = {
+        "directory": "/reward",
+        "manifest_sha256": hashlib.sha256(
+            case.files["/reward/manifest.json"]
+        ).hexdigest(),
+    }
+    script = executable_evaluation_script(
+        frozen_checkpoint_script(binding), require_sample_loader=True
+    )
+    case.files["/frozen/score.py"] = script.encode()
+    dataset = "/data/validation.jsonl"
+    case.context = case.context.model_copy(
+        update={"inputs": {"validation_dataset": "/workspace" + dataset}}
+    )
+    frozen = case.context.node.config["evaluator_runtime"]["native_evaluation"]
+    frozen["config"]["frozen_reward"] = binding
+    frozen["script_sha256"] = hashlib.sha256(script.encode()).hexdigest()
+    frozen["dataset_sha256"] = hashlib.sha256(case.files[dataset]).hexdigest()
+    frozen["ranking_order"] = ["mean_overall_score", "pass_rate"]
+    save_checkpoint(case, 10)
+    save_checkpoint(case, 20)
+    assert case.executor.prepare(case.context).status == "waiting_external"
+    task = submitted(case)
+    for run_id, score in enumerate((0.9, second_score), 200):
+        prefix = f"/evaluations/output/runs/{run_id}"
+        config = json.loads(case.files[f"{prefix}/.runner/config.json"])["extra_params"]
+        case.files[f"{prefix}/predictions.jsonl"] = json.dumps(
+            {"id": "one", "prediction": "ok", "overall_score": score, "passed": True}
+        ).encode()
+        case.files[f"{prefix}/metrics.json"] = json.dumps(
+            {
+                "num_samples": 1,
+                "prediction_source": "inference",
+                "model_path": config["model_path"],
+                "checkpoint_path": config["checkpoint_path"],
+                "dataset_sha256": frozen["dataset_sha256"],
+                "reward_manifest_sha256": binding["manifest_sha256"],
+                "ranking_order": frozen["ranking_order"],
+                "mean_overall_score": score,
+                "pass_rate": 1,
+            }
+        ).encode()
+    training_complete(case)
+    result = case.executor.poll(case.context, task)
+    report = result.artifacts[0].payload.content
+    assert len(report["checkpoint_reports"]) == 2
+    if second_score is None:
+        assert result.status == "failed"
+        assert result.failure_category == "validation"
+        assert report["model_uri"] is None and "selected_step" not in report
+        return
+    assert result.status == "completed"
+    assert report["ranking_order"] == frozen["ranking_order"]
+    assert report["eligible_steps"] == ([10, 20] if second_score == 0.9 else [10])
+    assert report["selected_step"] == 10
+    assert report["selected_model"] == report["model_uri"]
+    assert report["selected_checkpoint"].endswith("checkpoint-10")
+    case.files[dataset] += b"\n"
+    assert case.executor.prepare(case.context).status == "failed"
 
 
 def test_native_checkpoint_partial_failure_retries_without_recomputing_siblings(

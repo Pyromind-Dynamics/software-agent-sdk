@@ -12,12 +12,14 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 ## EchoMind 平台评测
 
-Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind 项目每轮训练保存的**每个 checkpoint 都必须独立走平台 Eval**，只有一个也要评测。绑定 Frozen Reward 时按 `frozen-reward-evaluation` 逐个执行 Studio 推理，其余项目按以下步骤登记托管 Watch。
+Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind 项目每轮训练保存的**每个 checkpoint 都必须独立走平台 Eval**，只有一个也要评测。新建计划和新一轮计划均按下列步骤登记托管 Watch，所有 step 共用计划中的同一个选模任务。
 
-1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练图独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、固定的 recipe、Rubric 和数据映射，`sample_data` 绑定计划中本轮训练的验证集。
-2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过。
+有 Prepare 基线时，各 checkpoint 使用基模 Init 的固定验证清单、输入映射和任务指令。已绑定 Frozen Reward 时，用 `get_project_reward` 核对版本，Watch 自动绑定已批准的 Reward，不额外传 `frozen_reward`，不自行改写评分器。只有已批准、保留 Studio 选模任务的历史计划依照[原有回执](../frozen-reward-evaluation/SKILL.md#历史-studio-计划)执行。
+
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、固定的 recipe、Rubric 和数据映射，`sample_data` 绑定计划中本轮训练的验证集。
+2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。
-4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。独立 test 用已登记的 `selected_model` 和 `operation="submit"` 单独评测，不参与选模。
+4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。对比基模与各 checkpoint 时核对样本、评分依据及覆盖率。只有计划明确要求独立 test 时，使用已登记的 `selected_model` 和 `operation="submit"` 单独评测，测试结果不参与选模。
 
 `eval_step_n.jsonl`、训练指标仅供诊断。不得用终端算分、CPU `operation="score"`、已有预测或只评最终模型替代上述流程。
 
@@ -26,6 +28,7 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 
 ### 评分与恢复
 
+Frozen Reward 的托管评测沿用已批准快照与平台评分脚本，缺评时检查原 Watch 和对应 step 的回执。以下脚本调整与重计分仅适用于独立评分或其他允许调整评分器的任务。
 复用脚本先核对实际入口、参数和输出。区分负责推理的完整程序与只读预测的计分函数或 CLI。
 将已确认的调用方式和独立标签来源写入 Rubric。可在隔离环境用小样验证计分，包括无效输出。
 
@@ -49,7 +52,7 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 下列工作流参数适用于 Studio Init 和常规 SDK 评测。使用
 `pyromind_common.platform.evaluation_core.EvaluationOptions` 校验业务参数，
 通过 `pyromind_common.platform.evaluation.stage_evaluation` 冻结输入与工作流，
-再用 `validate_workflow_dsl` 校验，由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+再用 `validate_workflow_dsl` 校验，由 `pyromind_common.platform.workflows.submit_validated_workflow` 提交。
 独立 test 需要选模时传 selection_run_id 及已授权的 `ValidationSelection`，核对选中 checkpoint、
 测试来源和训练、验证数据的隔离。parse_record 应支持 context.source=test，标识与 dataset_config 一致。
 
@@ -108,11 +111,10 @@ download_source 支持 huggingface（默认）和 modelscope。
 中心仓不支持时说明原因并给出 download 选择，不静默切换来源，不维护固定模型名单。
 
 `stage_evaluation` 冻结运行目录内的 workflow.py、脚本和配置，返回 `StagedEvaluation`。
-保留的校验 Tool 将服务端实际图保存为文件并返回路径；需要同步画布时使用同一份冻结 DSL，
-提交时读取返回路径下的实际图。
-标准 Storage/checkpoint 评测同时保存 `replay-declaration.json`，记录模型、输出和冻结资产的绑定。
-提交前调用 `bind_evaluation_replay` 将该声明附加到实际图；跨 terminal 使用原 staging 目录中的
-声明文件，不重新 staging，不重写节点、连边或固定评测集。
+用返回的 `workflow_path` 和 `name` 校验 DSL。需要同步画布时使用同一份冻结 DSL。
+准备函数同时保存 `replay-declaration.json`，记录模型、输出和冻结资产的绑定。
+将 `staged.replay_declaration_path` 与校验回执一起传给提交函数，由它绑定声明。
+跨 terminal 沿用本轮的路径，不重新 staging，不重写 DSL 或固定评测集。
 storage 使用 Inference → CPU；clone/download 在 Inference 前增加对应模型准备节点，
 其 model_path 输出绑定 Inference.model_path，再连接 Inference.endpoint → CPU.param。
 将已确认的 LoRA 适配器原路径填入 model_path，例如 Train 登记的 final_model，
@@ -120,7 +122,7 @@ storage 使用 Inference → CPU；clone/download 在 Inference 前增加对应�
 `{"type":"checkpoint","kind":"lora","base_model":"/workspace/models/实际基模"}`。
 已核验的 Train 工作流有明确 loader 时，填合并节点支持的同一 `model_type`。
 准备函数将合并节点的输出连到 Inference，评分回执引用 Train 登记的原 adapter 路径。
-不要手写评测 workflow.py 或通过另一入口重复提交；准备流程生成的最终校验图只提交一次。
+不要手写评测 workflow.py 或通过另一入口重复提交；使用校验回执只提交一次。
 无需在本机运行 GPU 推理；按 staging 契约发布冻结文件，不修改内置脚本，不传 script_path、model_profile、
 output_schema 或 convert_format。不另提交工作流调试或正式工作流场景。
 验证集选中的完整模型使用 `model_source.type="checkpoint"` 和 `kind="full"` 直接推理，
@@ -135,26 +137,24 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 保存提交调用返回的任务 ID 和状态并简报进度。Runtime 在终态回调后自动恢复，
 核验结果并继续原目标中的剩余工作。仅已启动的 Project 任务需要更新执行账本。
 
-`validated_workflow_path` 是校验工具返回的实际图，`staging_directory` 是本次准备的运行目录。
+`validated_workflow_path` 是校验工具返回的回执路径，原样传入。
+`replay_declaration_path` 为准备阶段保存的声明文件路径。
 以下示例仅用于非 Project 评测，
 例如准备阶段独立基线；Studio Project 评测使用上述约定中的选取示例替换 `out_id` 赋值。
 
 ```python
 import json
 import os
-from pathlib import Path
 
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.evaluation import bind_evaluation_replay
-from pyromind_common.platform.workflows import submit_workflow
+from pyromind_common.platform.workflows import submit_validated_workflow
 
-workflow = json.loads(Path(validated_workflow_path).read_text())
-workflow = bind_evaluation_replay(
-    workflow, Path(staging_directory) / "replay-declaration.json"
-)
 out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
 with PyroMindAPIClient(max_retries=0) as client:
-    task = submit_workflow(client, workflow, out_id=out_id)
+    task = submit_validated_workflow(
+        client, validated_workflow_path, out_id=out_id,
+        replay_declaration_path=replay_declaration_path,
+    )
 print(json.dumps({"task_id": task.task_id, "status": task.status}))
 ```
 
@@ -235,7 +235,7 @@ rubric 变化后新建评分版本，保留旧结果和人工标注。
 
 ## 研发成果固化
 
-标准 Storage/checkpoint 评测随成功图自动归档重放声明；执行方案生成时直接复用已有
+标准 Storage/checkpoint 评测在任务成功后自动归档重放声明；执行方案生成时直接复用已有
 `runtime_candidate`。缺少生成声明的工作流按
-[可重放绑定](../workflow-execution/references/replay-bindings.md)补充替换位置；
+[可重放绑定](../workflow-execution/references/replay-bindings.md)核对归档情况；
 保留固定验证集、完整节点与脚本，不重新设计流程。

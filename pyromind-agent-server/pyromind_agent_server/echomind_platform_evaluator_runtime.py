@@ -14,6 +14,10 @@ from requests.exceptions import RequestException
 
 from harness_adapter.checkpoint_merge import prepare_checkpoint_adapter
 from pyromind_agent_server.echomind_graph_runs import TaskRun
+from pyromind_agent_server.echomind_native_evaluation import (
+    native_validation_dataset,
+    verify_native_reward_inputs,
+)
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_runtime_access import platform_request_token
 from pyromind_agent_server.echomind_runtime_contracts import (
@@ -49,6 +53,7 @@ from pyromind_common.platform.checkpoint_graph import CheckpointProducer
 from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalRequest,
     CheckpointEvaluation,
+    rank_checkpoint_reports,
     write_receipt,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
@@ -65,6 +70,10 @@ from pyromind_runtime.application.checkpoint_ready import (
     CheckpointMergeFailed,
     checkpoint_steps,
     complete_model,
+)
+from pyromind_runtime.application.checkpoint_summary import (
+    checkpoint_comparison_error,
+    comparison_evidence,
 )
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
@@ -108,7 +117,11 @@ class PlatformEvaluatorRuntimeExecutor:
     def prepare(self, context: RuntimeStageContext) -> StagePreparationResult:
         try:
             frozen, request = self._scope(context)
-            self._script(frozen, self._storage(context, frozen, request))
+            storage = self._storage(context, frozen, request)
+            self._script(frozen, storage)
+            verify_native_reward_inputs(
+                frozen, lambda path: storage.read(to_storage_api_path(path))
+            )
             if self._all_saved(context):
                 checkpoint_training_spec(
                     projects_root=str(self.projects_root),
@@ -421,12 +434,20 @@ class PlatformEvaluatorRuntimeExecutor:
         return CheckpointEvaluationCoordinator(ledger, watch, storage), producer
 
     def _checkpoint_work(self, context, frozen, row, storage):
+        request = CheckpointEvalRequest.model_validate(row["config"])
+        if (
+            request.frozen_reward != frozen.config.frozen_reward
+            or request.sample_data != frozen.config.sample_data
+        ):
+            raise ValueError(
+                "Checkpoint Eval differs from the frozen Reward or dataset"
+            )
         return CheckpointEvaluation(
             project_directory(self.projects_root, context.project_id)
             / "checkpoint-evaluations"
             / "work",
             json.dumps([context.project_id, frozen.cluster, context.node.id]),
-            CheckpointEvalRequest.model_validate(row["config"]),
+            request,
             storage=storage,
             conversation_id=frozen.conversation_id,
         )
@@ -502,7 +523,7 @@ class PlatformEvaluatorRuntimeExecutor:
                     if inspect and receipt.get("run_id"):
                         work.storage = self._run_storage(storage, receipt["run_id"])
                         receipt = self._inspect_work(work, client)
-                    return self._checkpoint_receipt(row, receipt)
+                    return self._checkpoint_receipt(row, receipt, frozen)
 
                 progress = coordinator.advance(
                     producer=producer,
@@ -545,6 +566,7 @@ class PlatformEvaluatorRuntimeExecutor:
                 frozen,
                 storage,
                 progress.rows,
+                watch=coordinator.watch,
                 phase="failed" if failed else "report_ready",
                 error=f"Checkpoint evaluation failed for steps {failed}."
                 if failed
@@ -552,18 +574,44 @@ class PlatformEvaluatorRuntimeExecutor:
             )
 
     def _checkpoint_summary(
-        self, context, task_run, frozen, storage, rows, *, phase, error=None
+        self, context, task_run, frozen, storage, rows, *, watch, phase, error=None
     ):
         reports = [self._checkpoint_report(row) for row in rows]
         completed = [row for row in reports if row["status"] == "completed"]
-        selected = max(completed, key=lambda row: row["step"], default=None)
+        selected = None
+        selection = {}
+        if not frozen.ranking_order:
+            selected = max(completed, key=lambda row: row["step"], default=None)
+        elif phase == "report_ready":
+            evidence = comparison_evidence(watch, rows, {r["step"] for r in rows}) or []
+            error = checkpoint_comparison_error(watch, evidence)
+            order = list(frozen.ranking_order)
+            ranking = rank_checkpoint_reports(
+                evidence, approved_order=None if frozen.config.frozen_reward else order
+            )
+            if error or not ranking or ranking["order"] != order:
+                phase = "failed"
+                error = error or "Checkpoint reports lack the frozen ranking metrics"
+                selection = {"result_validation_failed": True}
+            else:
+                step = ranking["eligible_steps"][0]
+                selected = next(row for row in completed if row["step"] == step)
+                selection = {
+                    "ranking_order": ranking["order"],
+                    "eligible_steps": ranking["eligible_steps"],
+                    "selected_step": step,
+                    "selected_checkpoint": selected["checkpoint_uri"],
+                    "selected_model": selected["model_uri"],
+                }
         output = (
             "/.pyromind-agent/"
             + frozen.conversation_id
             + "/graph-evaluations/"
             + self._operation_id(context, task_run).split(":")[1]
         )
-        digest = canonical_sha256([phase, reports]).split(":")[1]
+        digest = canonical_sha256(
+            [phase, reports, selection] if selection else [phase, reports]
+        ).split(":")[1]
         comparison = output + f"/comparison-{digest}.json"
         summary = {
             "schema_version": 1,
@@ -571,6 +619,7 @@ class PlatformEvaluatorRuntimeExecutor:
             "phase": phase,
             "training_run": rows[0]["training_run"] if rows else None,
             "checkpoint_reports": reports,
+            **selection,
             "failed_steps": [
                 r["step"] for r in reports if r["status"] in {"failed", "canceled"}
             ],
@@ -589,9 +638,21 @@ class PlatformEvaluatorRuntimeExecutor:
         return summary
 
     @staticmethod
-    def _checkpoint_receipt(row, receipt):
+    def _checkpoint_receipt(row, receipt, frozen):
         if receipt.get("phase") != "report_ready":
             return receipt
+        reward = frozen.config.frozen_reward
+        if reward is not None and (
+            receipt.get("reward_manifest_sha256") != reward["manifest_sha256"]
+            or receipt.get("dataset_sha256") != frozen.dataset_sha256
+            or receipt.get("script_sha256") != frozen.script_sha256
+        ):
+            return {
+                **receipt,
+                "phase": "failed",
+                "result_validation_failed": True,
+                "error": "Checkpoint report differs from frozen Eval inputs.",
+            }
         identity = receipt.get("verified_execution")
         expected = {
             "run_id": receipt.get("run_id"),
@@ -695,7 +756,8 @@ class PlatformEvaluatorRuntimeExecutor:
             message=result.get("error", message),
             artifacts=artifacts,
             failure_category="validation"
-            if any(
+            if result.get("result_validation_failed")
+            or any(
                 row["platform_receipt"].get("result_validation_failed")
                 for row in reports
             )
@@ -757,7 +819,7 @@ class PlatformEvaluatorRuntimeExecutor:
                         write_receipt(work.receipt, receipt)
                         work.storage = self._run_storage(storage, run_id)
                         receipt = self._checkpoint_receipt(
-                            row, self._inspect_work(work, client)
+                            row, self._inspect_work(work, client), frozen
                         )
                         if receipt.get("phase") in {"report_ready", "failed"}:
                             coordinator.ledger.record(row["id"], receipt)
@@ -828,6 +890,7 @@ class PlatformEvaluatorRuntimeExecutor:
                     frozen,
                     storage,
                     rows,
+                    watch=coordinator.watch,
                     phase="canceled" if confirmed else "failed",
                 )
                 artifacts = self._checkpoint_artifacts(context, task_run, summary)
@@ -846,6 +909,15 @@ class PlatformEvaluatorRuntimeExecutor:
         if not isinstance(config, dict) or config.get("provider") != PROVIDER:
             raise ValueError("Native platform evaluator configuration is required")
         frozen = FrozenNativeEvaluation.model_validate(config.get("native_evaluation"))
+        if frozen.config.frozen_reward is not None and (
+            not self._all_saved(context)
+            or self._input_path(context, "validation_dataset")
+            != native_validation_dataset(frozen)
+        ):
+            raise ValueError(
+                "Frozen Reward requires all saved checkpoints on the approved "
+                "validation dataset"
+            )
         project = ProjectStore(self.projects_root).load(
             context.project_id, owner_user_id=frozen.owner_user_id
         )

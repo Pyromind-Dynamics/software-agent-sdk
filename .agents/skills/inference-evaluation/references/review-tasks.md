@@ -7,8 +7,8 @@
 这些远端产物各自使用单个 CPU 作业。用
 `pyromind_common.platform.evaluation_core.EvaluationOptions` 校验下述业务参数，
 由 `pyromind_common.platform.evaluation.stage_evaluation` 冻结清单、脚本与工作流。
-调用 `validate_workflow_dsl` 校验，从 `validated_workflow_path` 读取实际图，
-再由 `pyromind_common.platform.workflows.submit_workflow` 提交。
+调用 `validate_workflow_dsl` 校验，将回执 `validated_workflow_path`
+和本次声明路径 `replay_declaration_path` 交给 `pyromind_common.platform.workflows.submit_validated_workflow`。
 以下示例直接填写 operation、input_path 和下述字段，不使用 products 外层对象。
 平台 task_id 与业务 run_id、output_dir 分别保存。
 复核 run_id 同时是独立 review_id。远端按

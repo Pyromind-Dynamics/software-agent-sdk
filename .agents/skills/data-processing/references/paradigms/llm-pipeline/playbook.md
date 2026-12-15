@@ -14,7 +14,7 @@
 本页字段是 `pyromind_common.platform.scene_options.PipelineOptions` 的业务参数。
 `pyromind_common.platform.preparation.prepare_pipeline` 支持 `model_profile="none"`、`"text"`、`"vision"`。
 冻结脚本和运行库后，用 `validate_workflow_dsl` 校验，再由
-`pyromind_common.platform.workflows.submit_workflow` 提交。
+`pyromind_common.platform.workflows.submit_validated_workflow` 提交。
 
 ## 强制边界
 
@@ -38,7 +38,7 @@
   当前 profile 的 `DF_API_BASE_URL`、`DF_MODEL_NAME` 实际值。下游解析 YAML 后设置
   DataFlow 环境，Key 不写进命令。节点契约见
   `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
-- 用户指定打标网关时，本地 CLI 使用 `gateway`（密钥只引用 `api_key_env`），平台图
+- 用户指定打标网关时，本地 CLI 使用 `gateway`（密钥只引用 `api_key_env`），平台工作流
   使用同一端点、模型和授权来源。外部网关使用 `source="Custom"` 和该网关的授权 Key，
   不将新端点与 Token Plan Key 混用。沙箱小样继续使用当前进程的完整 profile；
   不把实际 Key 写进小样记录、脚本和报告。
@@ -69,7 +69,7 @@ options = PipelineOptions(
 
 示例端点、模型须替换为用户确认值。外部网关将 `source` 设为 `Custom`，
 其 Key 从同一 profile 已授权的 `DF_API_KEY` 在提交时绑定，不传给
-`LLMConfigOptions`，也不写进准备图。沙箱小样使用该 profile 的实际 Key，
+`LLMConfigOptions`，也不写进 DSL。沙箱小样使用该 profile 的实际 Key，
 在进程内构造相同 YAML；Agent 不主动查询或落盘 Token Plan Key。
 
 ## 平台全量输入
@@ -112,8 +112,8 @@ Dataset 成功后核验正式产物，Train 直接读取这些文件，无需从
 
 EchoMind 完整 Dataset 小样使用主 Skill 的 `run_pipeline_locally` 示例，一次运行准备、
 处理、导出和校验；不再额外运行下面的独立 `sandbox_sample.py` 小样。
-正式图用 `prepare_pipeline` 返回值，经 `DslConverter.to_python` 落盘后调用校验工具，
-完整衔接见主 Skill 的「SDK 最小示例」，不要假定准备函数已生成 `workflow.py`。
+正式工作流使用 `prepare_pipeline` 返回的 `workflow_path` 和 `name` 调用校验工具，
+将返回的校验回执交给提交函数。完整衔接见主 Skill 的「SDK 最小示例」。
 
 1. 先确认结构：直接查看 `/workspace/<input_path>`（目录先 `ls`，再看 schema 和
    最多 3 条样例），`sandbox_sample.py` 直接以 `/workspace/<input_path>` 作为输入。
@@ -138,7 +138,7 @@ EchoMind 完整 Dataset 小样使用主 Skill 的 `run_pipeline_locally` 示例�
 6. 记录符合预期的 Sample 结果；在现有执行授权内继续，缺少业务判断依据或需要扩大范围时再澄清。
 7. 确认输入已按[平台全量输入](#平台全量输入)落到 Storage 后，提交
    DataFlow 全量任务，业务参数使用 `mode="full"`；先准备并发布冻结资产，通过保留的
-   `validate_workflow_dsl` 取得实际图，再调用 `pyromind_common.platform.workflows.submit_workflow`。
+   `validate_workflow_dsl` 取得校验回执，再调用 `pyromind_common.platform.workflows.submit_validated_workflow`。
    保存真实任务 ID 和回执，Runtime 等待 Kafka callback 后自动接续，直接读取
    `/workspace/<output_dir>/report.json`；如失败，再查看同目录的
    `failure.json`、`validation.json` 和必要的

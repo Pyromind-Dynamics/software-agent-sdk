@@ -303,6 +303,23 @@ def import_sdk_baseline(
     )
 
 
+def require_frozen_baseline_score(
+    baseline: PreparationBaseline, reward: RewardBundle
+) -> BaselineScore:
+    score = baseline.scoring
+    if (
+        score is None
+        or score.status != "completed"
+        or score.reward_manifest_sha256 != reward.manifest_digest
+    ):
+        raise ValueError(
+            "Missing verified baseline scores for the frozen Reward. "
+            "Score the existing Init predictions with the approved Reward "
+            "before planning checkpoint evaluation."
+        )
+    return score
+
+
 def verify_baseline_score(
     baseline: PreparationBaseline, score: BaselineScore, storage: EvaluationStorage
 ) -> BaselineScore:

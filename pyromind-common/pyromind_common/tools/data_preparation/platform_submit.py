@@ -26,6 +26,7 @@ from pyromind_common.platform.credentials import (
 from pyromind_common.platform.llm_config import LLMConfigOptions, llm_config_profile
 from pyromind_common.platform.recipe import dataset_public_profile
 from pyromind_common.platform.scene_core import (
+    DATAFLOW_NODE_TYPE,
     _build_dataflow_command as _build_dataflow_command,
     _build_dataflow_workflow as _build_dataflow_workflow,
 )
@@ -100,7 +101,6 @@ if TYPE_CHECKING:
 
 RUNTIME_FILENAMES = DATAFLOW_RUNTIME_FILENAMES
 IMAGE_UTILS_API_VERSION = "4"
-DATAFLOW_NODE_TYPE = "CustomCommandCPUNode"
 OutputSchema = Literal[
     "text",
     "dpo",
@@ -133,7 +133,7 @@ for new standard runs. When the user supplies their own labeling gateway, pass
 it as labeling_gateway with model_profile='vision'; it replaces the managed
 vision model for this run.
 Delegated Custom gateways use the current conversation's SDK prepare_pipeline
-and submit_workflow path, which can bind the authorized model profile.
+and submit_validated_workflow path, which can bind the authorized model profile.
 
 The tool connects LLMConfigBuilderNode to CustomCommandCPUNode for model access,
 using TokenPlan + Auto-fill by default. A user-supplied labeling gateway uses
@@ -702,8 +702,9 @@ class PipelineSubmissionRunner:
                 ):
                     raise ValueError(
                         "Delegated df_submit_pipeline cannot bind Custom LLM "
-                        "credentials. Use prepare_pipeline and submit_workflow "
-                        "in the current conversation's SDK terminal."
+                        "credentials. Use prepare_pipeline and "
+                        "submit_validated_workflow in the current SDK terminal, "
+                        "validating workflow.py before submission."
                     )
                 if llm_options.source == "Custom" and not llm_env.get("DF_API_KEY"):
                     raise ValueError("Required Custom LLM credential is unavailable")
@@ -781,7 +782,9 @@ class PipelineSubmissionRunner:
         submit_started = False
         try:
             client = submission_client(self._submission_config, conversation)
-            required_nodes = {node["data"]["nodeType"] for node in workflow["nodes"]}
+            required_nodes = {DATAFLOW_NODE_TYPE}
+            if llm_config is not None:
+                required_nodes.update({"LLMConfigBuilderNode", "AnythingToString"})
             node_available = self._node_capability_available(client, required_nodes)
             if node_available is False:
                 return DfSubmitPipelineObservation.from_text(

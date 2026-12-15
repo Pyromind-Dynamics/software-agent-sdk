@@ -36,10 +36,10 @@ select (slot, version_id, expected_revision, optional reason);
 new_iteration (goal, expected_revision); recover (retry unfinished snapshots).
 For save, put the artifact kind in arguments.kind, such as "code" or "report".
 Retry an unfinished snapshot unchanged only when its error is retryable.
-bind_execution_metadata (task_id, workflow, optional code, output_dir and
-dataset_recipe): record an SDK task's versions after a trusted callback confirms
-ownership. Supply the safe validated graph, never the graph containing worker
-credentials. A binding failure only requires retrying metadata, never SDK create.
+Use bind_execution_metadata after a trusted callback confirms an SDK task.
+Pass task_id and the unchanged validated_workflow_path from validate_workflow_dsl.
+Optional fields are code, output_dir and dataset_recipe. Keep credentials out of
+metadata. If binding fails, retry only the binding. Never repeat the submission.
 Use the revision returned by list for selections and new iterations. Reuse the
 same command_id when retrying the same operation. A reference_only record is not
 a restorable snapshot. Selection affects future executions, not running tasks.

@@ -72,7 +72,7 @@ Pipeline。来源为执行环境的视觉 profile，或用户指定的打标网�
 `PYROMIND_DATAFLOW_PROFILES` 的 `vision` 项，密钥只取同一网关的已授权环境变量，
 不与平台 key 混用。跨校验 Tool 后的新进程须按相同公开配置重建；指纹变化会拒绝提交。
 Pipeline 只读 `DF_*`，不关心来源；本地试跑和平台全量用同一个网关。
-含环境声明的图用 `pyromind_common.platform.workflows.submit_workflow` 提交。
+含环境声明的工作流用 `pyromind_common.platform.workflows.submit_validated_workflow` 提交。
 
 ## 执行入口
 

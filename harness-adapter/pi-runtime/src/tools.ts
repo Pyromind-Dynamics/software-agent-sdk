@@ -365,7 +365,7 @@ function createSandboxLaneTools(
   });
   terminal.description +=
     " Execute tasks and platform submissions here. Track Prepare Init only through the SDK receipt in prepare-init.json. " +
-    ` For approved plan tasks, record submission receipts with conversation write/edit at ${PROJECT_PLAN_PATH} using the plan task ID. ` +
+    "For active Project tasks, record submission receipts in the plan ledger with conversation write/edit using the plan task ID. " +
     "Commands and scripts must not modify that ledger. If recording a returned task ID fails, retry the ledger update without resubmitting the job. " +
     "Search for this conversation's scripts, configs, and outputs under public_data/ " +
     "or use an exact path from this conversation's recorded artifacts. " +
@@ -375,6 +375,7 @@ function createSandboxLaneTools(
     "Use documented secret references or configured credentials without printing their values.";
   if (options.platformSdkEnvironment) {
     terminal.description +=
+      " For Studio workflows, pass validated_workflow_path from validate_workflow_dsl unchanged to submit_validated_workflow." +
       " When checking a model processor or multimodal token lengths, use the separate " +
       "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
       "PYROMIND_SDK_PYTHON is for platform operations and data pipelines.";

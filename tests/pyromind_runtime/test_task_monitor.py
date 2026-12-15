@@ -11,7 +11,6 @@ from pyromind_runtime.infrastructure.sqlite_task_monitor_store import (
 )
 from pyromind_runtime.ports.task_monitor import TaskStatus
 
-from .fake_adapter import sdk_task_correlation
 from .test_workflow_execution import _runtime
 
 
@@ -23,8 +22,8 @@ async def test_monitor_accepts_owned_sdk_tasks_and_releases_the_check(
     runtime, adapter, _, context = await _runtime(tmp_path)
     scope = "workflow-conversation"
     environment = await runtime.platform_sdk_context(scope, context)
-    correlation = sdk_task_correlation(
-        runtime, json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
+    correlation = runtime._store(scope).resolve_task_correlation(
+        json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
     )
     checks = SQLiteTaskMonitorStore(tmp_path / "task-checks.sqlite3")
     query = Mock()
