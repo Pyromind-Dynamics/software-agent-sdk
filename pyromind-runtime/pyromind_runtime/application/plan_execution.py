@@ -8,7 +8,6 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
     inference_paths,
@@ -1191,14 +1190,7 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
     defined_tasks = definition.get("tasks")
     task_map = records if "tasks" not in definition else defined_tasks
     if isinstance(defined_tasks, list):
-        tasks = list(defined_tasks)
-        if project is not None and isinstance(records, dict):
-            defined_ids = {task.get("id") for task in tasks if isinstance(task, dict)}
-            tasks.extend(
-                task.model_dump(mode="json")
-                for task in project.plan.tasks
-                if task.id not in defined_ids and task.id in records
-            )
+        tasks = defined_tasks
     elif project is not None and isinstance(task_map, dict):
         if plan.get("project_id", project.project_id) != project.project_id:
             raise ValueError("workflow plan does not match the approved project ID")
@@ -1424,95 +1416,6 @@ def accepts_pending_retry(
             bool(outcomes)
             and previous.state == "succeeded"
             and (previous.stage_snapshot or {}).get("kind") in {"train", "eval"}
-        )
-    )
-
-
-def resolved_training_data(
-    project: ProjectView,
-    task: ExperimentTask,
-    registered: tuple[ExperimentExecutionView, ...],
-) -> TrainingDataSpec | None:
-    """Use registered Dataset output paths while preserving reviewed reader policy."""
-    spec = task.training_data
-    if spec is None:
-        return None
-    splits = dict(spec.splits)
-    names = {
-        "train_data": "train",
-        "train_dataset": "train",
-        "training_data": "train",
-        "training_validation": "val",
-        "validation_data": "val",
-        "validation_dataset": "val",
-        "val_data": "val",
-        "val_dataset": "val",
-        "test_data": "test",
-        "test_dataset": "test",
-    }
-    datasets = {
-        item.id
-        for item in project.plan.tasks
-        if any(
-            stage.id == item.stage_id and stage.kind == "dataset"
-            for stage in project.plan.stages
-        )
-    }
-    for item in task.inputs:
-        split = names.get(item.name)
-        if split not in splits or item.task_id not in datasets:
-            continue
-        runs = [
-            run
-            for run in registered
-            if run.task_id == item.task_id
-            and run.project_id == project.project_id
-            and run.plan_sequence == project.plan_sequence
-            and run.role_id == "main"
-        ]
-        latest = max(runs, key=lambda run: run.plan_attempt or 1, default=None)
-        if (
-            latest is None
-            or latest.state != "succeeded"
-            or latest.report_state != "ready"
-        ):
-            continue
-        outputs = {**latest.execution_outputs, **latest.delivery_outputs}
-        if path := outputs.get(item.output_name or ""):
-            splits[split] = path
-    return spec.model_copy(update={"splits": splits})
-
-
-def report_input_paths(
-    project: ProjectView,
-    task: ExperimentTask,
-    inputs: Mapping[str, str],
-    registered: tuple[ExperimentExecutionView, ...],
-) -> tuple[str, ...]:
-    latest: dict[str, ExperimentExecutionView] = {}
-    sources = {item.task_id for item in task.inputs if item.task_id}
-    for run in registered:
-        if (
-            run.task_id not in sources
-            or run.project_id != project.project_id
-            or run.plan_sequence != project.plan_sequence
-            or run.role_id != "main"
-        ):
-            continue
-        previous = latest.get(run.task_id)
-        if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
-            latest[run.task_id] = run
-    return tuple(
-        dict.fromkeys(
-            [
-                *inputs.values(),
-                *(
-                    path
-                    for run in latest.values()
-                    if run.state == "succeeded" and run.report_state == "ready"
-                    for path in run.report_input_paths
-                ),
-            ]
         )
     )
 

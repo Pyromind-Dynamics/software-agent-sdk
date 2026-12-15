@@ -12,18 +12,12 @@ from pyromind_agent_server.profiles import (
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import Preparations
-from pyromind_runtime.domain.commands import CreateProjectCommand
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import PlanConflictError
-from pyromind_runtime.domain.preparation import (
-    PREPARATION_TOOLS,
-    PlanExtensionRecord,
-    SetIterationPlan,
-)
+from pyromind_runtime.domain.preparation import SetIterationPlan
 from pyromind_runtime.domain.snapshot import TaskRunProgress, TimelineOperation
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
-from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
 from pyromind_runtime.ports.harness import SessionSpec
 
 from .fake_adapter import FakeAdapter
@@ -53,11 +47,7 @@ def test_next_plan_preserves_project_and_previous_plan(
     updated = service.set_iteration_plan(
         owner, next_request(ready_request), policy, first.revision
     )
-    assert updated.phase == "ready"
-    assert store.project(owner) == original
-    with pytest.raises(PlanConflictError):
-        store.activate(owner, first.revision, "stale-confirmation")
-    second = store.activate(owner, updated.revision, "second-start")
+    second = store.project(owner)
     assert second is not None
     assert second.project_id == original.project_id
     assert second.plan_sequence == original.plan_sequence + 1
@@ -65,7 +55,7 @@ def test_next_plan_preserves_project_and_previous_plan(
     assert updated.plan_history[0].plan == original.plan
     assert updated.plan_history[0].plan_sequence == original.plan_sequence
     assert updated.plan_history[0].entry_task == first.entry_task
-    assert store.get(owner) == updated.model_copy(update={"phase": "active"})
+    assert store.get(owner) == updated
     with pytest.raises(PlanConflictError):
         service.set_iteration_plan(
             owner, next_request(ready_request), policy, first.revision
@@ -92,7 +82,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         }
     )
     first = Preparations(store).set_plan(owner, ready_request, policy, 0)
-    original = store.activate(owner, first.revision, "first-start", cluster="test")
+    original = store.activate(owner, first.revision, "first-start")
     context = RequestContext(
         user_id=owner.user_id,
         profile_id=owner.profile_id,
@@ -140,36 +130,13 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         result = await runtime.preparation_call(
             owner.conversation_id, "set_iteration_plan", body, context
         )
-        assert result["phase"] == "ready"
-        assert result["approval_required"] is True
+        assert result["phase"] == "executing"
         assert result["project_id"] == original.project_id
-        assert result["revision"] == original.plan_sequence + 1
-        assert store.project(owner) == original
-        assert not product.load_snapshot().experiment_queue
-        before = json.loads(
-            (await runtime.platform_sdk_context(owner.conversation_id, context))[
-                "PYROMIND_PROJECT_EXECUTIONS"
-            ]
-        )
-        assert all(row["task_id"] != "second" for row in before)
-        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
-        assert isinstance(result["revision"], int)
-        confirmation = CreateProjectCommand(
-            command_id="confirm-next-plan",
-            expected_preparation_revision=result["revision"],
-        )
-        receipt = await runtime._create_project(
-            owner.conversation_id, confirmation, context
-        )
-        assert receipt.status == "completed"
-        assert receipt == await runtime._create_project(
-            owner.conversation_id, confirmation, context
-        )
-        assert store.get(owner).phase == "active"
+        assert result["plan_sequence"] == original.plan_sequence + 1
         snapshot = product.load_snapshot()
         assert old in (snapshot.experiment_executions or ())
         assert any(
-            r.task_id == "second" and r.plan_sequence == result["revision"]
+            r.task_id == "second" and r.plan_sequence == result["plan_sequence"]
             for r in snapshot.experiment_executions or ()
         )
         assert len(snapshot.experiment_queue or ()) == 1
@@ -355,69 +322,3 @@ def test_previous_preparation_with_verified_retry(changes, external, expected):
     ):
         snapshot.experiment_executions = (old, retry.model_copy(update=patch))
         assert not check(snapshot, project, old)
-
-
-def test_revising_pending_iteration_keeps_the_approved_plan(
-    preparation_setup, ready_request
-):
-    store, owner, policy = preparation_setup
-    service = Preparations(store)
-    first = service.set_plan(owner, ready_request, policy, 0)
-    original = store.activate(owner, first.revision, "first-start")
-    pending = service.set_iteration_plan(
-        owner, next_request(ready_request), policy, first.revision
-    )
-    body = next_request(ready_request).model_dump(mode="json")
-    body["plan"]["goal"] = "Revised experiment"
-    revised = service.set_iteration_plan(
-        owner, SetIterationPlan.model_validate(body), policy, pending.revision
-    )
-    assert len(revised.plan_history) == 1
-    assert revised.plan_history[0].plan == original.plan
-    assert store.project(owner) == original
-    with pytest.raises(PlanConflictError):
-        store.activate(owner, pending.revision, "old-draft")
-    assert (
-        store.activate(owner, revised.revision, "revised-start").plan.goal
-        == "Revised experiment"
-    )
-
-
-def test_legacy_extensions_remain_readable_and_confirmable(
-    preparation_setup, ready_request
-):
-    store, owner, policy = preparation_setup
-    first = Preparations(store).set_plan(owner, ready_request, policy, 0)
-    legacy = store.save(
-        owner,
-        first.model_copy(
-            update={
-                "plan_extension_version": 1,
-                "plan_extensions": (
-                    PlanExtensionRecord(
-                        approved=False,
-                        request_id="old-round",
-                        extension_version=1,
-                        payload_sha256="a" * 64,
-                        added_task_ids=("first",),
-                        reason="Existing draft",
-                    ),
-                ),
-            }
-        ),
-        first.revision,
-    )
-    original = store.activate(owner, legacy.revision, "old-start")
-    restarted = SQLPreparationStore(store.engine)
-    assert restarted.get(owner).plan_extensions == legacy.plan_extensions
-    assert restarted.project(owner) == original
-    assert original.pending_task_ids == {"first"}
-    with pytest.raises(PlanConflictError):
-        restarted.approve_project_extension(owner, 2)
-    restarted.approve_project_extension(owner, 1)
-    project = restarted.project(owner)
-    assert project is not None
-    assert not project.pending_task_ids
-    assert project.plan == original.plan
-    assert project.plan_sequence == original.plan_sequence
-    assert "extend_project_plan" not in PREPARATION_TOOLS

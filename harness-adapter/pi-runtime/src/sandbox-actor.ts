@@ -157,32 +157,7 @@ export async function runActorCommand(
     run_id: id, command: env.length ? ["/usr/bin/env", ...env, ...argv] : argv, cwd, timeout_seconds: timeout,
   });
   if (Buffer.byteLength(body) > MAX_EXEC_REQUEST_BYTES) {
-    const directory = `${cwd}/.actor-exec-${id}`;
-    const path = `${directory}/request.json`;
-    const created = await runActorCommand(endpoint, ["mkdir", "-m", "700", "--", directory], cwd, {
-      signal: options.signal, onData: () => undefined,
-    });
-    if (created.exitCode !== 0) throw new Error("Could not stage Actor execution context");
-    try {
-      await actorRequest(endpoint, actorFileUrl(endpoint, path), {
-        method: "PUT", body: Buffer.from(JSON.stringify({argv, env: options.env ?? {}})),
-        signal: options.signal, headers: {"content-type": "application/octet-stream"},
-      });
-      const launcher = "import json,os,sys; p=sys.argv[1]; " +
-        "r=json.load(open(p)); os.unlink(p); os.rmdir(os.path.dirname(p)); " +
-        "e=os.environ.copy(); e.update({k:v for k,v in r['env'].items() if v is not None}); " +
-        "os.execvpe(r['argv'][0],r['argv'],e)";
-      return await runActorCommand(endpoint, ["python3", "-c", launcher, path], cwd, {
-        ...options, env: undefined,
-      });
-    } finally {
-      await runActorCommand(endpoint, ["rm", "-f", "--", path], cwd, {
-        timeout: 10, onData: () => undefined,
-      }).catch(() => undefined);
-      await runActorCommand(endpoint, ["rmdir", "--", directory], cwd, {
-        timeout: 10, onData: () => undefined,
-      }).catch(() => undefined);
-    }
+    throw new Error("Actor command exceeds the 64 KiB request limit. Write the script to a workspace file and execute it by path.");
   }
   let deadline: AbortSignal | undefined;
   let signal = options.signal ?? new AbortController().signal;

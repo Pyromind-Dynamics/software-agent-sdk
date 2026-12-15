@@ -222,8 +222,7 @@ declared name and raw evidence_paths as absolute /workspace paths. Preserve
 actual platform IDs, sample counts and output locations. Bind Train to the
 verified Dataset files, reader and split. For an authorized new round after
 current work settles, use set_iteration_plan with new task IDs, entry_task_id
-and verified prior artifacts in the same Project. Present this new plan and wait
-for UI confirmation before submitting its tasks. Preserve the selected model
+and verified prior artifacts in the same Project. Preserve the selected model
 and its matching base for LoRA. Version records alone do not start a round.
 
 Use inference-evaluation for Project evaluations. Use get_available_gpu before

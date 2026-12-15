@@ -369,7 +369,6 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             source_fields=recipe.source_fields,
             message_media=recipe.message_media,
             train_uses_validation=recipe.train_uses_validation,
-            allow_train_oversampling=recipe.allow_train_oversampling,
             runtime_setup=recipe.runtime_setup,
             llm_config_binding=builder is not None,
             verify_prepared_manifest=' --prepared-manifest "$recipe_input"'

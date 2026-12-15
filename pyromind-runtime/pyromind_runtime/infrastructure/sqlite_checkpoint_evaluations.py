@@ -213,15 +213,12 @@ class CheckpointEvaluations:
                 "UPDATE eval_attempt SET receipt=?, status=?, "
                 "workflow_id=coalesce(?,workflow_id), "
                 "updated_at=unixepoch() WHERE id=? "
-                "AND (status NOT IN ('completed','failed') "
-                "OR (status='completed' AND ?))",
+                "AND status NOT IN ('completed','failed')",
                 (
                     json.dumps(receipt, ensure_ascii=False),
                     status,
                     receipt.get("workflow_id"),
                     key,
-                    phase == "failed"
-                    and receipt.get("result_validation_failed") is True,
                 ),
             )
 

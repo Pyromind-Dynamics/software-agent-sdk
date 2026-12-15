@@ -143,26 +143,12 @@ def project_observations(
         and task.kind == "workflow_run"
     )
     nodes = []
-    superseded = set(project.superseded_task_ids)
     for stage in stages.values():
         stage_runs = [
             (task, current_runs.get(task.id))
             for task in project.plan.tasks
-            if task.stage_id == stage.id and task.id not in superseded
+            if task.stage_id == stage.id
         ]
-        if not stage_runs and any(
-            task.stage_id == stage.id and task.id in superseded
-            for task in project.plan.tasks
-        ):
-            nodes.append(
-                ObservationNode(
-                    id=stage.id,
-                    title=stage.name,
-                    type=stage.kind or "",
-                    business_status="superseded",
-                )
-            )
-            continue
         states = {run.state if run else "queued" for _, run in stage_runs}
         execution_states = {
             run.state if run else "queued"
@@ -708,68 +694,13 @@ def observation_report_details(
                 read_errors.append(text)
                 issues.append(ReportIssue(field=field, code="unreadable_report"))
                 continue
-            source_run = source_runs.get(artifact.id)
-            comparison = (
-                (source_run.metrics or {}).get("checkpoint_comparison")
-                if source_run
-                else None
-            )
-            html_evaluation = (
-                node.type == "eval"
-                and source_run is not None
-                and snapshot_result(artifact).storage_ref.endswith(".html")
-            )
-            if len(text.encode()) > (
-                2 * 1024 * 1024 if comparison or html_evaluation else 48 * 1024
-            ):
+            if len(text.encode()) > 48 * 1024:
                 issues.append(ReportIssue(field=field, code="invalid_report"))
                 continue
             try:
                 body = json.loads(text)
             except ValueError:
                 body = None
-            if body is None and html_evaluation and source_run and load_dataset_source:
-                paths = [
-                    path
-                    for path in source_run.report_input_paths
-                    if PurePosixPath(path).name == "metrics.json"
-                ]
-                if len(paths) == 1:
-                    try:
-                        raw = load_dataset_source(to_storage_api_path(paths[0]))
-                        if len(raw) <= 2 * 1024 * 1024:
-                            aggregate = json.loads(raw)
-                            values = (
-                                report_metrics(aggregate)
-                                or _selected_checkpoint_metrics(
-                                    {
-                                        "selected_step": 0,
-                                        "reports": [
-                                            {
-                                                "step": 0,
-                                                "status": "completed",
-                                                "metrics": aggregate,
-                                            }
-                                        ],
-                                    }
-                                )
-                                or baseline_evaluation_metrics(aggregate)
-                            )
-                            if values:
-                                body = {
-                                    "metrics": [
-                                        value.model_dump(mode="json")
-                                        for value in values
-                                    ]
-                                }
-                    except EvaluationStorageUnavailableError as exc:
-                        read_errors.append(exc)
-                        issues.append(
-                            ReportIssue(field=field, code="unreadable_report")
-                        )
-                        continue
-                    except (OSError, ValueError, LookupError, RuntimeError):
-                        pass
             if not isinstance(body, dict):
                 issues.append(ReportIssue(field=field, code="invalid_report"))
                 continue

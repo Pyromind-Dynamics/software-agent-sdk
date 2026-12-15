@@ -75,7 +75,6 @@ class InputResponseCommand(ContractModel):
 
 
 class CreateProjectCommand(ContractModel):
-    expected_extension_version: int | None = Field(default=None, ge=1)
     type: Literal["create_project"] = "create_project"
     command_id: str = Field(min_length=1, max_length=128)
     expected_preparation_revision: int = Field(ge=0)

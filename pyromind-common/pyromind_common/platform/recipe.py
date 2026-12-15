@@ -35,9 +35,6 @@ class RecipeReceipt(BaseModel):
     replay_of_task_id: str | None = None
     uses_labeling_gateway: bool
     train_uses_validation: bool = Field(default=True, exclude_if=lambda value: value)
-    allow_train_oversampling: bool = Field(
-        default=False, exclude_if=lambda value: not value
-    )
     source_fields: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -224,7 +221,6 @@ def compose_recipe(
     source_fields: Mapping[str, str] | None = None,
     message_media: Literal["inline", "top_level"] = "inline",
     train_uses_validation: bool = True,
-    allow_train_oversampling: bool = False,
     runtime_setup: str | None = None,
     verify_prepared_manifest: bool = True,
     llm_config_binding: bool = False,
@@ -346,7 +342,6 @@ def compose_recipe(
         )
         + (f" --fixed-validation {fixed}" if fixed else "")
         + ("" if train_uses_validation else " --train-only")
-        + (" --allow-train-oversampling" if allow_train_oversampling else "")
         + (" --message-media top_level" if message_media == "top_level" else "")
         + (
             " --source-fields "
@@ -381,7 +376,6 @@ def compose_recipe(
         uses_labeling_gateway=gateway,
         replay_of_task_id=replay_of_task_id,
         train_uses_validation=train_uses_validation,
-        allow_train_oversampling=allow_train_oversampling,
         train_fields=dict(train_fields) if train_fields else None,
         source_fields=dict(source_fields) if source_fields is not None else None,
         message_media=message_media,

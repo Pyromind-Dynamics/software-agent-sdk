@@ -1430,20 +1430,11 @@ async def test_eval_watch_reports_latest_attempt_and_safe_blocker(
     exchange.assert_not_awaited()
 
 
-@pytest.mark.parametrize("existing_blocker", [False, True])
 async def test_watch_reports_rejected_automatic_submission_without_private_details(
-    eval_session, watch_request, watched_checkpoint, existing_blocker
+    eval_session, watch_request, watched_checkpoint
 ):
     adapter, session, ledger, exchange = eval_session
     _, _, attempt = watched_checkpoint
-    if existing_blocker:
-        ledger.record(
-            attempt,
-            {
-                "phase": "waiting_submission",
-                "reason": "evaluation_input_binding_mismatch",
-            },
-        )
     changed = asyncio.Event()
     adapter._checkpoint_eval_changed = lambda *_: changed.set()
     adapter._validate_checkpoint_submission = AsyncMock(
@@ -1462,17 +1453,6 @@ async def test_watch_reports_rejected_automatic_submission_without_private_detai
     assert registered["phase"] == "waiting_submission"
     assert "评测尚未提交" in registered["submission_blocker"]
     assert "private path" not in str(result)
-    saved = next(
-        row
-        for row in ledger.attempts(
-            session.context.user_id,
-            session.session_id,
-            str(session.config.get("resource_scope") or session.session_id),
-            session.context.x_cluster or "",
-        )
-        if row["id"] == attempt
-    )
-    assert saved["receipt"]["error"] == "unverified private path"
     assert ledger.terminal_receipt(attempt) is None
     exchange.assert_not_awaited()
 
@@ -1572,18 +1552,6 @@ async def test_inspect_cannot_register_or_supersede_an_attempt(
     monkeypatch.setattr(ledger, "register", Mock(side_effect=AssertionError))
     await adapter._checkpoint_eval(session, lookup)
     assert ledger.terminal_receipt(attempt) == work.inspect.return_value
-    work.submit.assert_not_called()
-
-    work.inspect.return_value = {
-        "phase": "failed",
-        "run_id": 82,
-        "result_validation_failed": True,
-        "error": "Inference evaluation reused prior predictions",
-    }
-    rechecked = await adapter._checkpoint_eval(session, lookup)
-    assert rechecked["phase"] == "failed"
-    assert ledger.terminal_receipt(attempt) == work.inspect.return_value
-    assert ledger.attempts(*scope)[0]["status"] == "failed"
     work.submit.assert_not_called()
 
 

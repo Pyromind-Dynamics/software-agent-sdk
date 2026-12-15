@@ -6,10 +6,10 @@ from pydantic import Field, GetJsonSchemaHandler, field_validator, model_validat
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from pyromind_runtime.domain.base import AwareDatetime, ContractModel, utc_now
+from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import DelegateExperimentTask
-from pyromind_runtime.domain.experiment_plans import ExperimentContext, ExperimentTask
+from pyromind_runtime.domain.experiment_plans import ExperimentContext
 from pyromind_runtime.domain.reward_bundle import (
     RewardBundle,
     RewardReview,
@@ -140,26 +140,6 @@ class CaseReviewReceipt(ContractModel):
     previous_request_ids: tuple[str, ...] = ()
 
 
-class PlanExtensionRecord(ContractModel):
-    approved: bool = True
-    request_id: str = Field(min_length=1, max_length=128)
-    extension_version: int = Field(ge=1)
-    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    added_stage_ids: tuple[str, ...] = ()
-    added_task_ids: tuple[str, ...] = ()
-    updated_task_ids: tuple[str, ...] = ()
-    previous_tasks: tuple[ExperimentTask, ...] = ()
-    added_resource_ids: tuple[str, ...] = ()
-    source_task_id: str | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
-    supersedes_task_ids: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
-    reason: str = Field(min_length=1)
-    created_at: AwareDatetime = Field(default_factory=utc_now)
-
-
 class ProjectPlanRevision(ContractModel):
     plan_sequence: int
     plan: ExperimentContext
@@ -171,12 +151,6 @@ class PreparationState(ContractModel):
 
     training_data_checks: dict[str, JsonObject] = Field(
         default_factory=dict, exclude_if=lambda value: not value
-    )
-    plan_extension_version: int = Field(
-        default=0, ge=0, exclude_if=lambda value: value == 0
-    )
-    plan_extensions: tuple[PlanExtensionRecord, ...] = Field(
-        default=(), exclude_if=lambda value: not value
     )
     revision: int = 0
     phase: Literal["collecting", "planning", "ready", "active"] = "collecting"
@@ -311,15 +285,6 @@ class ProjectIdentity(ContractModel):
 
 class ProjectView(ContractModel):
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    plan_extension_version: int = Field(
-        default=0, ge=0, exclude_if=lambda value: value == 0
-    )
-    plan_extensions: tuple[PlanExtensionRecord, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
-    superseded_task_ids: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda value: not value
-    )
     project_id: str
     conversation_id: str
     plan_sequence: int
@@ -336,27 +301,21 @@ class ProjectView(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
 
-    @property
-    def pending_task_ids(self) -> frozenset[str]:
-        return frozenset(
-            task
-            for record in self.plan_extensions
-            if not record.approved
-            for task in (*record.added_task_ids, *record.updated_task_ids)
-        )
-
 
 class SetIterationPlan(SetPreparationPlan):
-    """Prepare the next plan for user confirmation after current work settles.
+    """Start an authorized next plan in this Project after current work settles.
 
     Use new stage and task IDs. Previous plans, executions and artifacts remain
     available; this changes neither their definitions nor their task attempts.
     """
 
-    start_execution: bool = Field(
-        default=False,
-        description="Save the next plan for user confirmation before execution.",
-    )
+    start_execution: bool = True
+
+    @model_validator(mode="after")
+    def requires_execution(self):
+        if not self.start_execution:
+            raise ValueError("set_iteration_plan starts an authorized execution plan")
+        return self
 
 
 PREPARATION_TOOLS = {

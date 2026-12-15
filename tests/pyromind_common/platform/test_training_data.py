@@ -2,7 +2,6 @@ import json
 import subprocess
 import sys
 
-import pytest
 from PIL import Image
 
 from pyromind_common.platform.training_data import (
@@ -10,49 +9,6 @@ from pyromind_common.platform.training_data import (
     TrainingDataSpec,
     verify_training_data,
 )
-
-
-@pytest.mark.parametrize("validation_first", [False, True])
-def test_reviewed_oversampling_only_allows_repeats_inside_train(
-    tmp_path, validation_first
-):
-    train = {"question": "training question", "answer": "True"}
-    validation = {"question": "validation question", "answer": "False"}
-    (tmp_path / "train.jsonl").write_text("\n".join([json.dumps(train)] * 2))
-    (tmp_path / "val.jsonl").write_text(json.dumps(validation))
-    splits = {"train": "/workspace/train.jsonl", "val": "/workspace/val.jsonl"}
-    if validation_first:
-        splits = dict(reversed(list(splits.items())))
-    spec = TrainingDataSpec(
-        splits=splits,
-        train_fields={
-            "user_prompt_field": "question",
-            "assistant_response_field": "answer",
-        },
-        split_unit="record",
-    )
-    with pytest.raises(ValueError, match="duplicated"):
-        verify_training_data(spec, str(tmp_path))
-    approved = spec.model_copy(update={"allow_train_oversampling": True})
-    report = verify_training_data(approved, str(tmp_path))
-    assert report["splits"]["train"]["n_records"] == 2
-    result = subprocess.run(
-        [sys.executable, *approved.verification_command(str(tmp_path))],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    assert json.loads(result.stdout) == report
-    (tmp_path / "train.jsonl").write_text(
-        json.dumps(train) + "\n" + json.dumps({**train, "answer": "False"})
-    )
-    with pytest.raises(ValueError, match="conflicting supervision"):
-        verify_training_data(approved, str(tmp_path))
-    (tmp_path / "train.jsonl").write_text("\n".join([json.dumps(train)] * 2))
-    for rows in ([validation, validation], [train]):
-        (tmp_path / "val.jsonl").write_text("\n".join(json.dumps(row) for row in rows))
-        with pytest.raises(ValueError, match="duplicated"):
-            verify_training_data(approved, str(tmp_path))
 
 
 def test_frozen_training_and_replay_use_bundled_verifier(tmp_path):
