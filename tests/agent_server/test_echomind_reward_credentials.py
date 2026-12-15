@@ -20,7 +20,10 @@ from pyromind_agent_server.echomind_train_runtime import (
     TrainRuntimeExecutor,
     TrainWorkflowSpec,
 )
-from pyromind_common.platform.reward_worker import REWARD_FACTORY_FILENAME
+from pyromind_common.platform.reward_worker import (
+    REWARD_FACTORY_FILENAME,
+    REWARD_FACTORY_SOURCE,
+)
 from pyromind_common.platform.workflow_replay import prepare_replay_binding
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.context import RequestContext
@@ -221,6 +224,33 @@ def test_verified_code_reward_does_not_require_credentials(reward_runtime):
         "config"
     ]
     assert config["entry"] == case.entry and config["kwargs"] == ""
+
+
+def test_replay_restores_pinned_code_reward_adapter_without_judge(reward_runtime):
+    case = reward_runtime
+    factory = f"/workspace/frozen/training-runtime/{REWARD_FACTORY_FILENAME}"
+    case.assets["/workspace/frozen/content/manifest.json"] = b'{"judge_kind":"code"}'
+    case.assets[factory] = REWARD_FACTORY_SOURCE.encode()
+    spec = case.spec.model_copy(
+        update={
+            "reward_credential_task_id": None,
+            "asset_sha256": {
+                path: sha256(data).hexdigest() for path, data in case.assets.items()
+            },
+        }
+    )
+    assert case.backend.submit_workflow(spec=spec, request_context=None) == "42"
+    case.reader.assert_not_awaited()
+    graph = case.client.studio.create.call_args.args[0].workflow
+    config = graph["nodes"][0]["data"]["config"]
+    assert config["entry"] == f"{factory}:build_reward"
+    assert json.loads(config["kwargs"]) == {"entry": case.entry, "environment": {}}
+    nodes = portable_sdk_workflow(graph)["nodes"]
+    assert isinstance(nodes, list) and nodes[0] == case.portable["nodes"][0]
+    case.assets[factory] = b"changed"
+    with pytest.raises(RuntimeSubmissionNotAttemptedError, match="asset changed"):
+        case.backend.submit_workflow(spec=spec, request_context=None)
+    assert case.client.studio.create.call_count == 1
 
 
 def test_reward_failure_status_cannot_echo_transport_secrets(reward_runtime, caplog):

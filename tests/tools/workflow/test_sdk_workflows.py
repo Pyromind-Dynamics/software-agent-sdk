@@ -1356,6 +1356,90 @@ def test_sft_messages_rejects_mixed_arrow_content_before_submission(
     assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
 
 
+@pytest.mark.parametrize("variadic", [False, True])
+def test_submit_adapts_legacy_frozen_grpo_reward(
+    tmp_path, direct_sdk, studio_http, variadic
+):
+    content = tmp_path / "content"
+    content.mkdir()
+    script = content / "studio_entry.py"
+    script.write_text(
+        f"def _SCORE(completions, *, cases{', **kwargs' if variadic else ''}):\n"
+        "    return [float(c == row['sample']['gt'])\n"
+        "            for c, row in zip(completions, cases)]\n"
+        "def studio_reward(completions, *args, **kwargs):\n"
+        "    scores = _SCORE(completions, *args, **kwargs)\n"
+        "    if len(scores) != len(completions): raise ValueError('wrong size')\n"
+        "    return scores\n"
+    )
+    (content / "manifest.json").write_text(
+        json.dumps(
+            {
+                "judge_kind": "code",
+                "files": {script.name: hashlib.sha256(script.read_bytes()).hexdigest()},
+            }
+        )
+    )
+    entry = f"{script}:studio_reward"
+    graph = {
+        "name": "frozen-code-training",
+        "extra": {
+            "pyromind_replay": {
+                "output_node_id": "train",
+                "original_inputs": {"output_uri": "/workspace/train"},
+                "output_uri": "/workspace/runtime/{stage_run_id}/train",
+            }
+        },
+        "nodes": [
+            {
+                "id": "reward",
+                "data": {
+                    "nodeType": "RewardItemBuilderCustomNode",
+                    "config": {"entry": entry, "weight": 1.0},
+                },
+            },
+            {
+                "id": "train",
+                "data": {
+                    "nodeType": "ModelTrainGRPONode",
+                    "config": {"output_path": "/workspace/train"},
+                },
+            },
+        ],
+        "edges": [],
+    }
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "2141", "name": graph["name"], "status": "Pending"}})
+    )
+    submit_workflow(direct_sdk, graph, out_id="signed")
+    [(_, request)] = studio_http.requests
+    bound = request["workflow"]["nodes"][0]["data"]["config"]
+    assert graph["nodes"][0]["data"]["config"]["entry"] == entry
+    assert json.loads(bound["kwargs"]) == {"entry": entry, "environment": {}}
+    path, name = bound["entry"].rsplit(":", 1)
+    assets = request["workflow"]["extra"]["pyromind_replay"]["assets"]
+    assert set(assets) == {str(content / "manifest.json"), path}
+    assert "assets" not in graph["extra"]["pyromind_replay"]
+    reward = runpy.run_path(path)[name](**json.loads(bound["kwargs"]))
+    batch = [[{"role": "assistant", "content": "A"}], "B"]
+    metadata = {"completion_ids": [[1], [2]], "trainer_state": object()}
+    assert reward(completions=batch, ground_truth=["A", "A"], **metadata) == [1, 0]
+    assert reward(batch, gt=["B", "B"], **metadata) == [0, 1]
+    cases = [{"sample": {"gt": "A"}}, {"sample": {"gt": "B"}}]
+    assert reward(batch, cases=cases, gt=["B", "A"], **metadata) == [1, 1]
+    with pytest.raises(ValueError, match="one .* per completion"):
+        reward(batch, gt=["A"], **metadata)
+    with pytest.raises(ValueError, match="one case per completion"):
+        reward(batch, cases=cases[:1], **metadata)
+    with pytest.raises(TypeError, match="cases"):
+        reward(batch, **metadata)
+
+    script.write_text("raise RuntimeError('must not execute during submission')")
+    with pytest.raises(ValueError, match="digest"):
+        submit_workflow(direct_sdk, graph, out_id="signed")
+    assert len(studio_http.requests) == 1
+
+
 @pytest.mark.parametrize("legacy_kwargs", [None, ""])
 def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
     tmp_path, monkeypatch, direct_sdk, studio_http, legacy_kwargs

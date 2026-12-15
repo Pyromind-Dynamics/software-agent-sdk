@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 
+from pyromind_common.platform.reward_worker import REWARD_CALLBACK_SOURCE
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
@@ -224,6 +225,7 @@ import math
 import types
 from pathlib import Path
 
+{REWARD_CALLBACK_SOURCE}
 _DIRECTORY = Path(__file__).resolve().parent
 _MEMBERS = {members!r}
 
@@ -248,7 +250,7 @@ if any(_DECLARED.get(name) != digest for name, digest in _MEMBERS.items()):
 _ENTRY_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 if _ENTRY_DIGEST != _DECLARED.get("studio_entry.py"):
     raise ValueError("frozen Studio Reward entry digest changed")
-_SCORE = _load()
+_SCORE = _training_callback(_load())
 
 
 def studio_reward(completions, *args, **kwargs):

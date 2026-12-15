@@ -2490,7 +2490,12 @@ def studio_reward(completions, *, cases):
     with pytest.raises(ValueError, match="finite scores"):
         studio["studio_reward"](["invalid numeric score"], cases=cases[:1])
     assert "scored_batch" not in capsys.readouterr().out
-    train_scores = studio["studio_reward"](predictions, cases=cases)
+    train_scores = studio["studio_reward"](
+        [[{"role": "assistant", "content": text}] for text in predictions],
+        cases=cases,
+        completion_ids=[[1], [2]],
+        trainer_state=object(),
+    )
     assert train_scores == [0.75, 0.25]
     assert (
         f"manifest_sha256={binding['manifest_sha256']} scored_batch=2"

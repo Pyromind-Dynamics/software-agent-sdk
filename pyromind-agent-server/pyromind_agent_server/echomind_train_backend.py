@@ -42,7 +42,10 @@ from pyromind_agent_server.echomind_workflow_storage import (
     build_runtime_storage,
 )
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
-from pyromind_common.platform.reward_worker import REWARD_FACTORY_FILENAME
+from pyromind_common.platform.reward_worker import (
+    REWARD_FACTORY_FILENAME,
+    bind_replay_code_reward,
+)
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
@@ -372,6 +375,9 @@ class PlatformTrainWorkflowBackend:
     ) -> tuple[str, ...]:
         task_id = spec.reward_credential_task_id
         if task_id is None:
+            if spec.asset_sha256:
+                for config in _reward_builder_configs(workflow).values():
+                    bind_replay_code_reward(config, spec.asset_sha256)
             return ()
         archived = self._archived_credential_receipt(
             spec, request_context, task_id=task_id
