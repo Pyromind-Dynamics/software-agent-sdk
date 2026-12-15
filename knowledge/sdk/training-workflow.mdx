@@ -1,11 +1,11 @@
 ---
 title: 执行训练工作流
-description: 使用 pyromind-sdk 0.1.17 提交真实工作流定义，查询任务和节点日志。
+description: 使用 pyromind-sdk 0.1.22 提交真实工作流定义，查询任务和节点日志。
 ---
 
 ## 前置条件
 
-- 已完成 [SDK 安装与配置](installation.mdx)，明确配置 API Key 和目标集群。
+- 已安装 SDK 0.1.22，并配置 API Key 和目标集群。
 - 已准备真实的标准工作流 JSON 文件 `workflow.json`，含完整节点、边与配置。
 
 本页用于独立 SDK 脚本。Agent 执行环境中的提交方法见
@@ -34,8 +34,13 @@ with PyroMindAPIClient(
     task = client.studio.create(
         TrainingTaskCreateRequest(
             name="my-workflow",
-            workflow=workflow,
-            out_id="my-external-run-id",
+            workflow={
+                **workflow,
+                "execution_argos": [
+                    {"out_id": "my-external-run-id"},
+                    *(workflow.get("execution_argos") or []),
+                ],
+            },
         )
     )
     print(f"Task ID: {task.task_id}")
@@ -43,7 +48,7 @@ with PyroMindAPIClient(
 
 独立调用方将 `out_id` 替换为真实外部关联标识；Agent 使用
 [执行环境提供的关联值](agent-operations.mdx#任务关联)。
-`out_id` 是必填字段，不承诺服务端幂等或重复提交去重。
+使用 SDK 0.1.22 时在 `workflow.execution_argos` 提交 `out_id`，用于外部关联。
 示例关闭 SDK 自动重试；超时或连接中断后先核对平台是否已经创建任务，避免重复提交。
 
 `validate_workflow` 默认返回 `(valid, errors)`，使用 `client` 可获取节点定义。
@@ -107,7 +112,7 @@ with PyroMindAPIClient(
 |------|------|------|------|
 | `name` | 是 | `str` | 任务名称 |
 | `workflow` | 是 | `Dict[str, Any]` | 包含节点定义的 workflow JSON |
-| `out_id` | 是 | `str` | 外部系统关联标识；不承诺幂等 |
+| `workflow.execution_argos[].out_id` | 外部关联时填写 | `str` | 外部系统关联标识 |
 
 ### `WorkflowRunRequest`
 
@@ -115,7 +120,7 @@ with PyroMindAPIClient(
 |------|------|------|------|
 | `workflow_name` | 是 | `str` | 已存储的 workflow 名称 |
 | `primitive_node_map` | 否 | `Dict[str, Any]` | 注入的原始节点值（默认 `{}`） |
-| `execution_argos` | 是 | `Optional[list]` | 0.1.17 模型要求显式提供；无需额外参数时传 `None` |
+| `execution_argos` | 否 | `Optional[list]` | 执行参数，可放外部关联标识与元数据 |
 
 ## API 速查
 

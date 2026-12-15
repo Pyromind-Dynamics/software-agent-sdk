@@ -34,6 +34,7 @@ from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
 from .conftest import register_sdk_ticket_exchange
+from .fake_adapter import sdk_task_correlation
 from .test_native_preparation import stream
 
 
@@ -119,7 +120,9 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
             )
         )
         assert store.load_snapshot().external_tasks == ()
-        address = TaskCorrelation.model_validate_json(payload["out_id"])
+        address = sdk_task_correlation(
+            runtime, payload["workflow"]["execution_argos"][0]["out_id"]
+        )
         assert address.signature is not None
         assert address.execution is None
         assert address.conversation_id == conversation_id
@@ -229,6 +232,9 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
                 "name": "sdk-direct-e2e",
                 "nodes": [],
                 "edges": [],
+                "execution_argos": [
+                    {"out_id": store.issue_task_out_id(correlations[0])}
+                ],
             }
             assert len(snapshot.external_tasks) == 1
             assert snapshot.external_tasks[0].task_id == "native-sdk-task"
@@ -359,8 +365,12 @@ async def test_sdk_debug_budget_survives_new_processes_and_legacy_rollback(
         assert request.headers.get("authorization") == f"Bearer {sdk_ticket}"
         assert request.headers.get("x-cluster") == CLUSTER
         assert request.headers.get("cookie") is None
-        assert payload["workflow"]["execution_argos"] == [{"execution_mode": "test"}]
-        address = TaskCorrelation.model_validate_json(payload["out_id"])
+        assert payload["workflow"]["execution_argos"][1:] == [
+            {"execution_mode": "test"}
+        ]
+        address = sdk_task_correlation(
+            runtime, payload["workflow"]["execution_argos"][0]["out_id"]
+        )
         assert address.task_kind == "workflow_debug"
         assert FileProductStore(workspace).verify_task_correlation(address)
         return web.json_response(
@@ -640,8 +650,18 @@ async def test_staged_evaluation_validates_with_host_identity_then_submits_sdk_g
         assert request.headers.get("cookie") is None
         assert request.headers.get("x-cluster") == CLUSTER
         assert store.load_snapshot().external_tasks == ()
-        assert payload["workflow"] == validated_graphs[0] == resource_graphs[0]
-        address = TaskCorrelation.model_validate_json(payload["out_id"])
+        assert (
+            {
+                key: value
+                for key, value in payload["workflow"].items()
+                if key != "execution_argos"
+            }
+            == validated_graphs[0]
+            == resource_graphs[0]
+        )
+        address = sdk_task_correlation(
+            runtime, payload["workflow"]["execution_argos"][0]["out_id"]
+        )
         assert address.task_kind == "evaluation"
         assert store.verify_task_correlation(address)
         await dispatcher.dispatch(

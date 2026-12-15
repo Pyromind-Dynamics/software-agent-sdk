@@ -1,11 +1,11 @@
 """Prepare the pinned platform SDK in the sandbox execution plane."""
 
-PLATFORM_SDK_VERSION = "0.1.19.dev3"
+PLATFORM_SDK_VERSION = "0.1.22"
 PLATFORM_SDK_WHEEL = (
-    "https://test-files.pythonhosted.org/packages/13/6b/"
-    "ac9a7768da44a218db7185446a4579d29dc1af83d739a4e966809fa0b519/"
+    "https://test-files.pythonhosted.org/packages/dc/de/"
+    "ed4e6251c0fe9f9fd6f3e4ff0aed6e033e285afcc1ae0d7b1e6c43d3d349/"
     f"pyromind_sdk-{PLATFORM_SDK_VERSION}-py3-none-any.whl"
-    "#sha256=28cbbc89238de4e2b50380ccba5c493066eda75a143ce98f4fa1c593e802f674"
+    "#sha256=85ce90be1b51bf3c4ecef1328fd6d9c7bde9c4dd8464990397491a2403a2d00b"
 )
 SANDBOX_SDK_DIRECTORY = f"/tmp/pyromind-platform-sdk-{PLATFORM_SDK_VERSION}"
 SANDBOX_SDK_PYTHON = f"{SANDBOX_SDK_DIRECTORY}/bin/python"

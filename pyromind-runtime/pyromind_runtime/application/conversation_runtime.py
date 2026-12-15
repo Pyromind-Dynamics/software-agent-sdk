@@ -94,7 +94,6 @@ from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_comparison_task,
     checkpoint_eval_stage_id,
     checkpoint_eval_tasks,
-    checkpoint_selection_id,
     checkpoint_selection_validation,
     checkpoint_test_execution,
     checkpoint_training_validation,
@@ -158,6 +157,7 @@ from pyromind_runtime.application.plan_execution import (
     read_plan_tasks,
     recover_plan_delivery_rows,
     resolve_plan_output_paths,
+    resolved_training_data,
     restore_saved_data_status,
     resumable_plan_execution,
     runtime_task_records,
@@ -381,7 +381,6 @@ from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
     TaskOrigin,
     WorkflowCallbackReceipt,
-    parse_task_correlation,
 )
 from pyromind_runtime.domain.training_evaluation import CheckpointArtifact
 from pyromind_runtime.domain.user_input import (
@@ -2926,6 +2925,34 @@ class ConversationRuntime:
         )
 
     @staticmethod
+    def _dataset_retry_parent(
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        reference: ProjectTaskReference,
+        correlation: TaskCorrelation,
+    ) -> ExternalTaskState | None:
+        if reference.attempt <= 1 or not correlation.origin_run_id:
+            return None
+        parent = reference.model_copy(update={"attempt": reference.attempt - 1})
+        return next(
+            (
+                item
+                for item in snapshot.external_tasks
+                if item.kind == "data_preparation"
+                and item.status in {"failed", "error", "terminated"}
+                and correlation.origin_run_id.startswith(
+                    f"callback:{item.task_id}:{item.status}:"
+                )
+                and item.correlation
+                and item.correlation.type == "main"
+                and item.correlation.cluster == correlation.cluster
+                and item.correlation.execution == parent
+                and store.verify_task_correlation(item.correlation)
+            ),
+            None,
+        )
+
+    @staticmethod
     def _dataset_studio_task(
         store: FileProductStore,
         snapshot: ConversationSnapshot,
@@ -2948,8 +2975,17 @@ class ConversationRuntime:
                 and item.correlation
                 and item.correlation.type == "main"
                 and item.correlation.cluster == project.cluster
-                and item.correlation.execution == reference
                 and store.verify_task_correlation(item.correlation)
+                and (
+                    item.correlation.execution == reference
+                    or (
+                        item.correlation.execution is None
+                        and ConversationRuntime._dataset_retry_parent(
+                            store, snapshot, reference, item.correlation
+                        )
+                        is not None
+                    )
+                )
             ),
             None,
         )
@@ -3476,10 +3512,40 @@ class ConversationRuntime:
             submission_target = await self._project_turn_reference(
                 project, snapshot, turn_task_id, context
             )
+            if origin_run_id and origin_run_id.startswith("callback:"):
+                correlation = TaskCorrelation(
+                    conversation_id=conversation_id,
+                    task_kind="data_preparation",
+                    cluster=cluster,
+                    origin_run_id=origin_run_id,
+                )
+                for task in project.plan.tasks:
+                    if not task.requires_dataset_studio:
+                        continue
+                    retry = self._plan_attempt(snapshot, project, task.id)
+                    if (
+                        retry is None
+                        or not retry.plan_attempt
+                        or retry.state not in {"queued", "preparing"}
+                        or retry.platform_task_id
+                        or retry.platform_task_ids
+                    ):
+                        continue
+                    reference = ProjectTaskReference(
+                        project_id=project.project_id,
+                        plan_sequence=project.plan_sequence,
+                        task_id=task.id,
+                        attempt=retry.plan_attempt,
+                    )
+                    if self._dataset_retry_parent(
+                        store, snapshot, reference, correlation
+                    ):
+                        submission_target = reference
+                        break
 
         def out_ids(execution: ProjectTaskReference | None = None) -> dict[str, str]:
             return {
-                kind: store.issue_task_correlation(
+                kind: store.issue_task_out_id(
                     TaskCorrelation(
                         conversation_id=conversation_id,
                         task_kind=kind,
@@ -3487,7 +3553,7 @@ class ConversationRuntime:
                         execution=execution,
                         origin_run_id=origin_run_id,
                     )
-                ).to_out_id()
+                )
                 for kind in PLATFORM_TASK_KINDS
                 if not eval_only or kind != "evaluation"
             }
@@ -3614,8 +3680,11 @@ class ConversationRuntime:
                 }
                 if stage.kind == "train" and worb_key:
                     entry["wandb_configured"] = True
-                if task.training_data is not None:
-                    entry["training_data"] = task.training_data.model_dump()
+                spec = resolved_training_data(
+                    project, task, snapshot.experiment_executions or ()
+                )
+                if spec is not None:
+                    entry["training_data"] = spec.model_dump()
                 if task.requires_dataset_studio:
                     entry["requires_dataset_studio"] = True
                 if eval_only and stage.kind == "train":
@@ -3680,6 +3749,9 @@ class ConversationRuntime:
         ):
             environment[WORB_API_KEY_ENV] = worb_key
         return environment
+
+    def resolve_task_out_id(self, out_id: object) -> TaskCorrelation | None:
+        return FileProductStore.resolve_task_out_id(self.conversation_root, out_id)
 
     async def validate_plan_content(
         self,
@@ -3920,7 +3992,10 @@ class ConversationRuntime:
         dataset = to_storage_api_path(supplied)
         if not expected or to_storage_api_path(expected) != dataset:
             return False
-        splits = train.training_data.splits if train.training_data else {}
+        spec = resolved_training_data(
+            project, train, snapshot.experiment_executions or ()
+        )
+        splits = spec.splits if spec else {}
         if "val" in splits and dataset != to_storage_api_path(splits["val"]):
             return False
         return dataset not in {
@@ -4074,7 +4149,7 @@ class ConversationRuntime:
         )
         if receipt:
             data = json.loads(receipt)
-            correlation = parse_task_correlation(data.get("out_id"))
+            correlation = self.resolve_task_out_id(data.get("out_id"))
             task_id = str(data.get("task_id") or "")
             if (
                 not task_id.isascii()
@@ -4761,9 +4836,13 @@ class ConversationRuntime:
                 for row in candidates
             ):
                 candidates.append({"id": task.id, "attempt": attempt})
+        restored = await self._recover_unbound_dataset_retry(
+            store, snapshot, project, candidates, context
+        )
+        if restored:
+            snapshot = store.load_snapshot()
         known = {task.task_id for task in snapshot.external_tasks}
         active = self._active.get(project.conversation_id)
-        restored = False
         graphs = None
         for row in candidates:
             task_id = str(row.get("platform_task_id") or "")
@@ -4837,7 +4916,7 @@ class ConversationRuntime:
                 except (OSError, ProductRuntimeError, ValueError):
                     receipt = None
                 if isinstance(receipt, dict):
-                    signed = parse_task_correlation(receipt.get("out_id"))
+                    signed = self.resolve_task_out_id(receipt.get("out_id"))
                     if (
                         signed
                         and signed.conversation_id == project.conversation_id
@@ -5016,6 +5095,119 @@ class ConversationRuntime:
             )
             await self._bind_sdk_project_task(store, task_id, correlation)
             known.add(task_id)
+            restored = True
+        return restored
+
+    async def _recover_unbound_dataset_retry(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        rows: list[dict],
+        context: RequestContext,
+    ) -> bool:
+        """Recover a signed Dataset retry without a plan ID."""
+        reader = self._accepted_workflow_reader
+        if reader is None:
+            return False
+        tasks = {
+            task.id: task for task in project.plan.tasks if task.requires_dataset_studio
+        }
+        restored = False
+        for row in rows:
+            plan_task_id = row.get("id")
+            if not isinstance(plan_task_id, str):
+                continue
+            task = tasks.get(plan_task_id)
+            task_id = str(row.get("platform_task_id") or "")
+            attempt = row.get("plan_attempt", row.get("attempt"))
+            if task is None or type(attempt) is not int or attempt < 2:
+                continue
+            current = self._plan_attempt(snapshot, project, task.id)
+            if current is None:
+                continue
+            external = next(
+                (item for item in snapshot.external_tasks if item.task_id == task_id),
+                None,
+            )
+            if (
+                external is None
+                or external.kind != "data_preparation"
+                or external.status != "succeeded"
+                or external.graph_run_id is not None
+                or (signed := external.correlation) is None
+                or signed.type != "main"
+                or signed.execution is not None
+                or signed.cluster != project.cluster
+                or not store.verify_task_correlation(signed)
+                or any(
+                    task_id in (run.platform_task_id, *run.platform_task_ids)
+                    for run in snapshot.experiment_executions or ()
+                )
+            ):
+                continue
+            reference = ProjectTaskReference(
+                project_id=project.project_id,
+                plan_sequence=project.plan_sequence,
+                task_id=task.id,
+                attempt=attempt,
+            )
+            parent = self._dataset_retry_parent(store, snapshot, reference, signed)
+            if parent is None:
+                continue
+            current_attempt = current.plan_attempt or 1
+            if current_attempt == attempt:
+                available = (
+                    current.state in {"queued", "preparing", "needs_input"}
+                    and not current.platform_task_id
+                    and not current.platform_task_ids
+                )
+            else:
+                available = (
+                    current_attempt == attempt - 1
+                    and current.state == "failed"
+                    and (current.platform_task_ids or (current.platform_task_id,))
+                    == (parent.task_id,)
+                )
+            if not available:
+                continue
+            graphs = validated_init_graphs(snapshot, origin_run_id=signed.origin_run_id)
+            if not graphs:
+                continue
+            try:
+                accepted = await reader(task_id, context)
+                workflow_id = accepted.get("id")
+                validated = (
+                    graphs.get(workflow_id) if isinstance(workflow_id, str) else None
+                )
+                recipe = (
+                    matching_dataset_recipe(validated, accepted) if validated else None
+                )
+                if (
+                    recipe is None
+                    or recipe.replay_of_task_id
+                    or not PurePosixPath(recipe.output_directory).is_relative_to(
+                        resolve_conversation_storage_path(
+                            project.conversation_id, "public_data"
+                        )
+                    )
+                    or external.output_dir not in (None, recipe.output_directory)
+                ):
+                    continue
+            except (EvaluationStorageUnavailableError, OSError, ValueError):
+                continue
+            self.register_external_task(
+                project.conversation_id,
+                {"task_id": task_id, "output_dir": recipe.output_directory},
+            )
+            await self._bind_sdk_project_task(
+                store,
+                task_id,
+                store.issue_task_correlation(
+                    signed.model_copy(update={"execution": reference})
+                ),
+            )
+            snapshot = store.load_snapshot()
             restored = True
         return restored
 
@@ -11657,17 +11849,19 @@ class ConversationRuntime:
         }:
             return False
         project = await self.get_project(active.handle.session_id, active.context)
-        if project is None or not (run := resumable_plan_execution(project, snapshot)):
+        if (
+            project is None
+            or project.reward_bundle is not None
+            or self.checkpoint_evaluations is None
+            or not store.permits_tool("run_checkpoint_eval")
+        ):
             return False
-        selection = next(
-            (
-                task
-                for task in project.plan.tasks
-                if task.id == checkpoint_selection_id(run.task_id)
-            ),
-            None,
+        policy = store.preparation_policy()
+        bindings = checkpoint_eval_tasks(project, policy)
+        run = resumable_plan_execution(
+            project, snapshot, task_ids=set(bindings.values())
         )
-        if selection is None or run.state != "needs_input" or run.blockers:
+        if run is None or run.state != "needs_input" or run.blockers:
             return False
         retry = (
             self._continuation_id(project, run.task_id, run.plan_attempt or 1)
@@ -11686,6 +11880,8 @@ class ConversationRuntime:
                 and (
                     "compatible dataset inputs in the approved plan" in part.text
                     or "downstream Eval stage with shared dataset inputs" in part.text
+                    or "Checkpoint selection requires the approved Train validation"
+                    in part.text
                 )
                 for part in item.output
             )
@@ -11693,9 +11889,21 @@ class ConversationRuntime:
         ):
             return False
         train = next(task for task in project.plan.tasks if task.id == run.task_id)
-        validation_path = self._checkpoint_validation_path(snapshot, project, selection)
-        if not validation_path or self._submission_prerequisites(
+        candidates = [
+            task for task in project.plan.tasks if bindings.get(task.id) == train.id
+        ]
+        if len(candidates) != 1 or self._submission_prerequisites(
             store, snapshot, project, train
+        ):
+            return False
+        [selection] = candidates
+        validation_path = self._checkpoint_validation_path(snapshot, project, selection)
+        if not validation_path or not self._approved_checkpoint_watch(
+            snapshot,
+            project,
+            policy,
+            train,
+            {"node_id": selection.id, "sample_data": validation_path},
         ):
             return False
         self._queue_task(

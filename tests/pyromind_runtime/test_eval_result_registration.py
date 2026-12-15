@@ -9,6 +9,7 @@ from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalRequest,
     CheckpointEvalWatch,
 )
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import checkpoint_watch_task
 from pyromind_runtime.application.native_evaluation_delivery import (
     completed_model_evaluations,
@@ -270,6 +271,94 @@ async def test_train_context_requires_approved_validation_watch(
     assert entry["checkpoint_directory"] == (
         request.directory if case == "valid" else None
     )
+
+
+@pytest.mark.parametrize(
+    ("sample_data", "accepted"),
+    [
+        ("/workspace/actual/val.jsonl", True),
+        ("/workspace/planned/val.jsonl", False),
+        ("/workspace/test.jsonl", False),
+    ],
+)
+async def test_watch_and_train_share_resolved_dataset_outputs(
+    evaluation_project, sample_data, accepted, tmp_path, monkeypatch
+):
+    runtime, context, project, store = evaluation_project
+    tasks = tuple(
+        task.model_copy(
+            update={
+                "training_data": TrainingDataSpec(
+                    splits={
+                        "train": "/workspace/train.jsonl",
+                        "val": "/workspace/planned/val.jsonl",
+                        "test": "/workspace/test.jsonl",
+                    },
+                    train_fields={"messages_field": "messages"},
+                    split_unit="record",
+                )
+            }
+        )
+        if task.id == "train"
+        else task
+        for task in project.plan.tasks
+    )
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": tasks})}
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    scope = project.conversation_id
+    snapshot = store.load_snapshot()
+    data = runtime._plan_attempt(snapshot, project, "data")
+    runtime._record_execution(
+        store,
+        data.model_copy(
+            update={
+                "report_state": "registering",
+                "execution_outputs": {"val": "/workspace/actual/val.jsonl"},
+            }
+        ),
+    )
+    train = runtime._plan_attempt(snapshot, project, "train")
+    request = CheckpointEvalWatch(
+        operation="watch",
+        training_run=train.run_id,
+        training_node="train",
+        node_id="eval",
+        directory="/workspace/train-attempt",
+        recipe="exact",
+        rubric="Exact",
+        gpu_product="NVIDIA-H20",
+        sample_data=sample_data,
+    )
+    if accepted:
+        assert (
+            await runtime.configure_checkpoint_watch(scope, context, request) == "eval"
+        )
+    else:
+        with pytest.raises(ValueError, match="approved Train validation artifact"):
+            await runtime.configure_checkpoint_watch(scope, context, request)
+
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+    ledger.watch(
+        context.user_id,
+        scope,
+        project.project_id,
+        project.cluster,
+        train.run_id,
+        "train",
+        request.directory,
+        {"managed": True, "node_id": "eval", "sample_data": sample_data},
+    )
+    entries = json.loads(
+        (await runtime.platform_sdk_context(scope, context))[
+            "PYROMIND_PROJECT_EXECUTIONS"
+        ]
+    )
+    entry = next(row for row in entries if row["task_id"] == "train")
+    assert entry["training_data"]["splits"]["val"] == "/workspace/actual/val.jsonl"
+    assert entry["checkpoint_directory"] == (request.directory if accepted else None)
 
 
 @pytest.mark.parametrize("changed", [False, True])

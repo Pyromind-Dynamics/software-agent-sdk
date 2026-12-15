@@ -64,6 +64,7 @@ from pyromind_common.platform.workflow_paths import (
 from pyromind_common.platform.workflow_replay import (
     attach_replay_declaration,
     detach_replay_declaration,
+    strip_studio_out_id,
 )
 
 
@@ -616,6 +617,60 @@ def _record_init_submission(
         )
 
 
+def studio_task_request(
+    *, name: str, workflow: dict[str, Any], out_id: str
+) -> TrainingTaskCreateRequest:
+    graph = strip_studio_out_id(workflow)
+    execution_argos = graph.get("execution_argos")
+    if execution_argos is None:
+        execution_argos = []
+    if not isinstance(execution_argos, list):
+        raise ValueError("execution_argos must be a list")
+    graph["execution_argos"] = [{"out_id": out_id}, *execution_argos]
+    return TrainingTaskCreateRequest(
+        name=name,
+        workflow=graph,
+    )
+
+
+def create_studio_task(
+    client: PyroMindAPIClient, request: TrainingTaskCreateRequest
+) -> TrainingTaskCreateResponse:
+    """Submit through the SDK, with compatibility for older Studio deployments."""
+    try:
+        return client.studio.create(request)
+    except PyroMindAPIError as exc:
+        if (
+            exc.status_code != 422
+            or exc.response != {"detail": "Invalid request parameters"}
+            or not _studio_requires_top_level_out_id(client)
+        ):
+            raise
+
+    # The request was rejected during body validation, before task creation.
+    response = client.studio.post(
+        "/studio/tasks",
+        json_data={
+            "name": request.name,
+            "workflow": strip_studio_out_id(request.workflow),
+            "out_id": request.workflow["execution_argos"][0]["out_id"],
+        },
+    )
+    return TrainingTaskCreateResponse.model_validate(response.get("data", response))
+
+
+def _studio_requires_top_level_out_id(client: PyroMindAPIClient) -> bool:
+    try:
+        spec = client.studio.get("/openapi.json")
+        body = spec["paths"]["/api/v1/studio/tasks"]["post"]["requestBody"]
+        schema = body["content"]["application/json"]["schema"]
+        name = schema["$ref"].removeprefix("#/components/schemas/")
+        required = spec["components"]["schemas"][name]["required"]
+    except (PyroMindAPIError, RequestException, KeyError, TypeError, AttributeError):
+        return False
+    return isinstance(required, list) and "out_id" in required
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -654,6 +709,18 @@ def submit_workflow(
         raise ValueError(
             "Use the current Train task workflow_run and register its Eval "
             "checkpoint watch before submitting training"
+        )
+    if (
+        dataset_sample_dir is not None
+        and any(entry.requires_dataset_studio for entry in executions)
+        and (
+            execution is None
+            or not execution.requires_dataset_studio
+            or out_id != execution.out_ids.get("data_preparation")
+        )
+    ):
+        raise ValueError(
+            "Use the current Dataset task data_preparation out_id before submitting"
         )
     if execution is not None and execution.requires_dataset_studio:
         _check_dataset_sample(workflow, dataset_sample_dir)
@@ -703,7 +770,10 @@ def submit_workflow(
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
-    _check_sft_training_data(workflow, execution.training_data if execution else None)
+    if execution is None or not execution.requires_dataset_studio:
+        _check_sft_training_data(
+            workflow, execution.training_data if execution else None
+        )
     _check_inference_storage(client, workflow)
     _, declaration = detach_replay_declaration(workflow)
     if declaration is None:
@@ -714,12 +784,10 @@ def submit_workflow(
     bind_training_rewards(prepared)
     if execution is not None and execution.requires_checkpoint_watch:
         retain_checkpoints_for_evaluation(prepared)
-    request = TrainingTaskCreateRequest(
-        name=workflow_name, workflow=prepared, out_id=out_id
-    )
+    request = studio_task_request(name=workflow_name, workflow=prepared, out_id=out_id)
     try:
         with sdk_request_logging():
-            response = client.studio.create(request)
+            response = create_studio_task(client, request)
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             raise PyroMindAPIError(

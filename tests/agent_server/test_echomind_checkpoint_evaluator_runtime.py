@@ -151,7 +151,7 @@ def checkpoint_evaluator(native_evaluator):
         )
         case.files[f"{prefix}/predictions.jsonl"] = b'{"id":"one"}\n'
         case.files[f"{prefix}/.runner/config.json"] = json.dumps(
-            {"run_id": run_id, "extra_params": jobs[job_id]["extra_params"]}
+            {"run_id": run_id, "extra_params": jobs[job_id].extra_params}
         ).encode()
         return {"id": run_id, "task_id": str(3000 + run_id)}
 
@@ -410,7 +410,7 @@ def test_native_failed_lora_merge_retries_before_any_eval_submission(
     assert case.client.studio.create.call_count == 2
     case.client.evaluations.create_run.assert_called_once()
     job = case.client.evaluations.create_job.call_args.args[0]
-    assert job["extra_params"]["model_path"] == merged
+    assert job.extra_params["model_path"] == merged
 
 
 def test_native_checkpoint_scheduler_overlaps_and_recovers_real_eval_engine(

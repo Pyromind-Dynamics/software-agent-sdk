@@ -3,7 +3,10 @@ from datetime import UTC, datetime
 
 import pytest
 from pydantic import ValidationError
+
 from pyromind_runtime.domain.task_correlation import (
+    STUDIO_OUT_ID_MAX_LENGTH,
+    ProjectTaskReference,
     TaskCorrelation,
     TaskOrigin,
     parse_task_correlation,
@@ -40,6 +43,43 @@ def test_json_return_address_is_flat_and_versioned(origin):
 )
 def test_legacy_foreign_and_incomplete_return_addresses_are_rejected(value):
     assert parse_task_correlation(value) is None
+
+
+async def test_long_sdk_addresses_preserve_signature_and_attempt_across_reopen(
+    tmp_path,
+):
+    runtime, _, _, _ = await _runtime(tmp_path)
+    try:
+        scope = "workflow-conversation"
+        store = runtime._store(scope)
+        correlation = TaskCorrelation(
+            conversation_id=scope,
+            task_kind="evaluation",
+            cluster="cn-east-1#pre2",
+            execution=ProjectTaskReference(
+                project_id="project-id",
+                task_id="validation-attempt",
+                attempt=2,
+                plan_sequence=4,
+            ),
+            origin_run_id="callback:" + "task-" * 80,
+        )
+        signed = store.issue_task_correlation(correlation)
+        assert len(signed.to_out_id()) > STUDIO_OUT_ID_MAX_LENGTH
+        out_id, repeated = await asyncio.gather(
+            asyncio.to_thread(store.issue_task_out_id, correlation),
+            asyncio.to_thread(runtime._store(scope).issue_task_out_id, correlation),
+        )
+        assert out_id == repeated
+        assert len(out_id) <= STUDIO_OUT_ID_MAX_LENGTH
+        assert runtime.resolve_task_out_id(signed.to_out_id()) == signed
+        reopened = FileProductStore(runtime.conversation_root / scope)
+        assert reopened.resolve_task_out_id(runtime.conversation_root, out_id) == signed
+        assert reopened.verify_task_correlation(signed)
+        forged = out_id[:-1] + ("0" if out_id[-1] != "0" else "1")
+        assert runtime.resolve_task_out_id(forged) is None
+    finally:
+        await runtime.close()
 
 
 def test_only_child_origins_have_instance_ids():

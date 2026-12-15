@@ -8,8 +8,10 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     check_inference_receipt,
+    checkpoint_training_validation,
     inference_paths,
     verified_input_path,
     with_checkpoint_selection,
@@ -58,7 +60,10 @@ _BUSINESS_STATES = {
 
 
 def resumable_plan_execution(
-    project: ProjectView, snapshot: ConversationSnapshot
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    *,
+    task_ids: set[str] | None = None,
 ) -> ExperimentExecutionView | None:
     if (
         snapshot.status not in {"idle", "finished", "paused", "error"}
@@ -80,7 +85,9 @@ def resumable_plan_execution(
     tasks = {
         task.id
         for task in project.plan.tasks
-        if task.stage_id in stages and task.kind != "analysis"
+        if task.stage_id in stages
+        and task.kind != "analysis"
+        and (task_ids is None or task.id in task_ids)
     }
     current: dict[str, ExperimentExecutionView] = {}
     for run in snapshot.experiment_executions or ():
@@ -175,6 +182,10 @@ def _plan_run_id(
         row[key]
         for key in ("platform_task_id", "actual_platform_task_id")
         if row.get(key) is not None
+        and not (
+            row[key] == "pending_submission"
+            and _business_status(row) in ("pending", "in_progress")
+        )
     ]
     if receipts:
         if any(not isinstance(ref, str) or ref != receipts[0] for ref in receipts):
@@ -1418,6 +1429,64 @@ def accepts_pending_retry(
             and (previous.stage_snapshot or {}).get("kind") in {"train", "eval"}
         )
     )
+
+
+def resolved_training_data(
+    project: ProjectView,
+    task: ExperimentTask,
+    registered: tuple[ExperimentExecutionView, ...],
+) -> TrainingDataSpec | None:
+    """Use registered Dataset output paths while preserving reviewed reader policy."""
+    spec = task.training_data
+    if spec is None:
+        return None
+    splits = dict(spec.splits)
+    names = {
+        "train_data": "train",
+        "train_dataset": "train",
+        "training_data": "train",
+        "training_validation": "val",
+        "validation_data": "val",
+        "validation_dataset": "val",
+        "val_data": "val",
+        "val_dataset": "val",
+        "test_data": "test",
+        "test_dataset": "test",
+    }
+    datasets = {
+        item.id
+        for item in project.plan.tasks
+        if any(
+            stage.id == item.stage_id and stage.kind == "dataset"
+            for stage in project.plan.stages
+        )
+    }
+    validation = checkpoint_training_validation(project.plan, task)
+    for item in task.inputs:
+        split = (
+            "val"
+            if item == validation
+            else names.get(item.name, names.get(item.output_name or ""))
+        )
+        if split not in splits or item.task_id not in datasets:
+            continue
+        runs = [
+            run
+            for run in registered
+            if run.task_id == item.task_id
+            and run.project_id == project.project_id
+            and run.plan_sequence == project.plan_sequence
+            and run.role_id == "main"
+        ]
+        latest = max(runs, key=lambda run: run.plan_attempt or 1, default=None)
+        if latest is None or latest.state != "succeeded":
+            continue
+        outputs = latest.execution_outputs
+        if latest.report_state == "ready":
+            outputs = {**outputs, **latest.delivery_outputs}
+        if path := outputs.get(item.output_name or ""):
+            splits[split] = path
+    return spec.model_copy(update={"splits": splits})
 
 
 def independent_plan_steps(

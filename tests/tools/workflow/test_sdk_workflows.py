@@ -380,7 +380,65 @@ def test_submission_preserves_out_id_without_scheduler_gates(
         == "111"
     )
     assert len(studio_http.requests) == 1
-    assert studio_http.requests[0][1]["out_id"] == out_id
+    assert (
+        studio_http.requests[0][1]["workflow"]["execution_argos"][0]["out_id"] == out_id
+    )
+
+
+@pytest.mark.parametrize("legacy_schema", [False, True])
+def test_studio_422_checks_deployed_schema_before_retrying(
+    legacy_schema, direct_sdk, studio_http
+):
+    required = ["name", "workflow"]
+    if legacy_schema:
+        required.append("out_id")
+    studio_http.responses.extend(
+        [
+            (422, {"detail": "Invalid request parameters"}),
+            (
+                200,
+                {
+                    "paths": {
+                        "/api/v1/studio/tasks": {
+                            "post": {
+                                "requestBody": {
+                                    "content": {
+                                        "application/json": {
+                                            "schema": {
+                                                "$ref": "#/components/schemas/Create"
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "components": {"schemas": {"Create": {"required": required}}},
+                },
+            ),
+        ]
+    )
+    graph = {"name": "baseline", "execution_argos": [{"execution_mode": "test"}]}
+    if legacy_schema:
+        studio_http.responses.append(
+            (200, {"data": {"task_id": "123", "name": "baseline", "status": "Pending"}})
+        )
+        task = submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert task.task_id == "123"
+        assert studio_http.requests[-1] == (
+            "/studio/tasks",
+            {"name": "baseline", "workflow": graph, "out_id": "signed-context"},
+        )
+    else:
+        with pytest.raises(PyroMindAPIError) as rejected:
+            submit_workflow(direct_sdk, graph, out_id="signed-context")
+        assert rejected.value.status_code == 422
+    assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+        {"out_id": "signed-context"},
+        {"execution_mode": "test"},
+    ]
+    assert studio_http.requests[1] == ("/openapi.json", {})
+    assert len(studio_http.requests) == (3 if legacy_schema else 2)
 
 
 @pytest.mark.parametrize(
@@ -447,7 +505,10 @@ def test_sft_submission_uses_platform_wandb_autofill_without_local_key(
     )
 
     assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
-    assert studio_http.requests[0][1]["workflow"] == graph
+    assert studio_http.requests[0][1]["workflow"] == {
+        **graph,
+        "execution_argos": [{"out_id": "signed-context"}],
+    }
     assert graph["nodes"][0]["data"]["config"] == config
 
 
@@ -766,7 +827,13 @@ def test_sdk_submits_project_prelabel_before_sft_export(studio_http, direct_sdk)
 
     assert response.task_id == "101"
     assert studio_http.requests == [
-        ("/studio/tasks", {"name": "prelabel", "workflow": graph, "out_id": out_id})
+        (
+            "/studio/tasks",
+            {
+                "name": "prelabel",
+                "workflow": {**graph, "execution_argos": [{"out_id": out_id}]},
+            },
+        )
     ]
 
 
@@ -843,8 +910,7 @@ def test_preparation_and_sdk_use_server_graph_without_product_registration(
     assert studio_http.requests[1][1] == {"workflow": graph}
     assert studio_http.requests[2][1] == {
         "name": "server-graph",
-        "workflow": graph,
-        "out_id": "signed-context",
+        "workflow": {**graph, "execution_argos": [{"out_id": "signed-context"}]},
     }
 
 

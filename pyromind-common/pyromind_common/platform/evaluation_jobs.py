@@ -23,7 +23,7 @@ from pyflakes.messages import (
     UndefinedLocal,
     UndefinedName,
 )
-from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk import EvaluationJobCreateRequest, PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.token import TokenError
 
@@ -703,6 +703,7 @@ class CheckpointEvaluation:
         self.key = digest(recipe + request.model_dump_json(exclude={"operation"}))
         self.receipt = self.root / (self.key + ".json")
         self.script = self.root / "score.py"
+        self.job_name = "echomind-eval-" + self.key[:32]
 
     def inference_params(self) -> dict:
         params: dict[str, str | int] = {
@@ -778,6 +779,15 @@ class CheckpointEvaluation:
     def repair_source(self, checksum: str) -> str:
         return authored_scoring_script(self.previous_script(checksum))
 
+    def find_submitted_job(
+        self, client: PyroMindAPIClient, receipt: dict
+    ) -> int | None:
+        jobs = client.evaluations.list_jobs(
+            out_id=receipt.get("out_id"), search_key=self.job_name
+        )["items"]
+        matches = [job for job in jobs if job["name"] == self.job_name]
+        return matches[0]["id"] if len(matches) == 1 else None
+
     def submit(
         self,
         client: PyroMindAPIClient,
@@ -824,17 +834,12 @@ class CheckpointEvaluation:
             if state.get("run_id"):
                 return state
             placeholder_path = f"{self.storage_root}/{self.key}/report.html"
-            name = "echomind-eval-" + self.key[:32]
             if state.get("phase") == "creating_job":
-                matches = [
-                    v
-                    for v in api.list_jobs(search_key=name)["items"]
-                    if v["name"] == name
-                ]
-                if len(matches) != 1:
+                job_id = self.find_submitted_job(client, state)
+                if job_id is None:
                     return {**state, "reason": "Job submission awaits reconciliation"}
                 state.pop("submission_failure", None)
-                state.update(job_id=matches[0]["id"], phase="job_created")
+                state.update(job_id=job_id, phase="job_created")
                 write_receipt(self.receipt, state)
             if state.get("phase") == "creating_run":
                 runs = api.list_runs(state["job_id"])["items"]
@@ -886,8 +891,10 @@ class CheckpointEvaluation:
                         write_receipt(self.receipt, state)
                         return state
                     self.storage.write(placeholder_path, placeholder.encode())
+                    out_id = "echomind-eval-" + self.key
                     state = {
                         "phase": "creating_job",
+                        "out_id": out_id,
                         "script_sha256": digest(content),
                         "placeholder_report_path": placeholder_path,
                         "hosted_template_sha256": digest(placeholder),
@@ -900,20 +907,19 @@ class CheckpointEvaluation:
                     write_receipt(self.receipt, state)
                     try:
                         job = api.create_job(
-                            {
-                                "name": name,
-                                "display_type": "custom_html",
-                                "workflow_name": "builtin/custom_html",
-                                "script_source": "custom",
-                                "script_id": None,
-                                "script_name": self.script.name,
-                                "script_content": content,
-                                "sample_data": self.request.sample_data,
-                                "html_template_name": "report.html",
-                                "html_template": placeholder,
-                                "write_mode": "overwrite",
-                                "extra_params": self.inference_params(),
-                            }
+                            EvaluationJobCreateRequest(
+                                name=self.job_name,
+                                out_id=out_id,
+                                display_type="custom_html",
+                                workflow_name="builtin/custom_html",
+                                script_source="custom",
+                                script_name=self.script.name,
+                                script_content=content,
+                                sample_data=self.request.sample_data,
+                                html_template_name="report.html",
+                                html_template=placeholder,
+                                extra_params=self.inference_params(),
+                            )
                         )
                     except TokenError as error:
                         # The SDK only enters token exchange before the POST or

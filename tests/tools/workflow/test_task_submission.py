@@ -296,7 +296,13 @@ def test_submit_workflow_task_applies_shanghai_pip_index(
             name="test",
             conversation_id="conversation-1",
         )
-        assert client.studio.create.call_args.args[0].workflow == submitted
+        repeated = client.studio.create.call_args.args[0].workflow
+        (address,) = repeated["execution_argos"]
+        assert (
+            TaskCorrelation.model_validate_json(address["out_id"]).conversation_id
+            == "conversation-1"
+        )
+        assert repeated == {**submitted, "execution_argos": [address]}
 
 
 @pytest.mark.asyncio
@@ -336,7 +342,9 @@ async def test_concurrent_submission_scopes_keep_the_origin_and_task_kind():
                 task_kind="data_preparation",
             )
             assert scope.submissions[identity].origin == origin
-            return parse_task_correlation(requests[identity].out_id)
+            return parse_task_correlation(
+                requests[identity].workflow["execution_argos"][0]["out_id"]
+            )
 
     first, second = await asyncio.gather(submit("worker-1"), submit("worker-2"))
     assert first is not None and second is not None
@@ -345,7 +353,9 @@ async def test_concurrent_submission_scopes_keep_the_origin_and_task_kind():
     assert sorted(admitted) == [("worker-1", "worker-1"), ("worker-2", "worker-2")]
     submit_workflow_task(client=client, workflow={}, name="main", conversation_id="c")
     assert len(admitted) == 2
-    main = parse_task_correlation(requests["main"].out_id)
+    main = parse_task_correlation(
+        requests["main"].workflow["execution_argos"][0]["out_id"]
+    )
     assert main is not None and main.type == "main" and main.subagent_id is None
 
 
@@ -370,4 +380,7 @@ def test_studio_receives_the_full_runtime_return_address():
         submit(conversation_id="other")
     client.studio.create.assert_not_called()
     submit(conversation_id="c")
-    assert client.studio.create.call_args.args[0].out_id == correlation.to_out_id()
+    assert (
+        client.studio.create.call_args.args[0].workflow["execution_argos"][0]["out_id"]
+        == correlation.to_out_id()
+    )

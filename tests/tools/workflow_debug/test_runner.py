@@ -50,8 +50,10 @@ def test_plain_debug_runner_reads_workspace_and_submits_sdk_test_without_tools(
     assert isinstance(converter, Mock)
     converter.assert_called_once_with("workflow_dsl = 'test'", name="debug")
     request = create.call_args.args[0]
-    assert request.workflow["execution_argos"] == [{"execution_mode": "test"}]
-    correlation = parse_task_correlation(request.out_id)
+    assert request.workflow["execution_argos"][1:] == [{"execution_mode": "test"}]
+    correlation = parse_task_correlation(
+        request.workflow["execution_argos"][0]["out_id"]
+    )
     assert correlation is not None
     assert correlation.conversation_id == debug_conversation.id
     assert correlation.task_kind == "workflow_debug"

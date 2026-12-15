@@ -5,6 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.evaluation import EvaluationClient
 from pyromind_sdk.token import TokenError
 from requests.exceptions import SSLError
 
@@ -33,6 +34,7 @@ from pyromind_common.platform.evaluation_jobs import (
     source_sample_identity,
     stage_report_assets,
     validate_evaluation_sample_data,
+    write_receipt,
 )
 from pyromind_runtime.application.checkpoint_ready import (
     CheckpointMergeFailed,
@@ -110,14 +112,29 @@ def environment(tmp_path):
 def test_script_scope_and_submission_recovery(environment):
     request, storage, create, client = environment
     work = create(request)
+    sdk = object.__new__(EvaluationClient)
+    sdk.post = Mock(return_value={"data": {"id": 31}})
+    client.evaluations.create_job.side_effect = sdk.create_job
     assert not work.restore_script()
     state = work.submit(client, "print('score')")
     assert state["job_id"] == 31
     assert state["run_id"] == 8 and state["workflow_id"] is None
     assert work.submit(client, None) == state
     client.evaluations.create_run.assert_called_once()
-    job = client.evaluations.create_job.call_args.args[0]
-    assert job["script_id"] is None and job["script_source"] == "custom"
+    assert sdk.post.call_args.args == ("/evaluations/jobs",)
+    job = sdk.post.call_args.kwargs["json_data"]
+    assert job["script_source"] == "custom"
+    assert job["out_id"] == state["out_id"]
+    removed_fields = {
+        "script_id",
+        "render_script_name",
+        "render_script",
+        "output_path",
+        "atif_output_path",
+        "project_id",
+        "write_mode",
+    }
+    assert removed_fields.isdisjoint(job)
     assert storage[state["placeholder_report_path"]] == job["html_template"].encode()
     assert "report_path" not in state
     second = create(
@@ -129,11 +146,9 @@ def test_script_scope_and_submission_recovery(environment):
         )
     )
     second.script.unlink()
-    second.submit(client, None)
-    assert (
-        client.evaluations.create_job.call_args.args[0]["script_content"]
-        == "print('score')"
-    )
+    second_state = second.submit(client, None)
+    assert second_state["out_id"] != state["out_id"]
+    assert sdk.post.call_args.kwargs["json_data"]["script_content"] == "print('score')"
 
 
 def test_prepare_baseline_has_a_runtime_address_without_a_training_plan(environment):
@@ -375,8 +390,8 @@ def test_platform_runner_identity_controls_checkpoint_report(environment, model_
     work = create(request)
     work.submit(client, "pass")
     job = client.evaluations.create_job.call_args.args[0]
-    assert job["extra_params"]["checkpoint_step"] == request.step
-    assert job["extra_params"]["checkpoint_path"] == request.checkpoint
+    assert job.extra_params["checkpoint_step"] == request.step
+    assert job.extra_params["checkpoint_path"] == request.checkpoint
     client.evaluations.get_run.return_value = {"task_status": "Succeeded"}
     client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
     storage["/evaluations/output/runs/8/.runner/config.json"] = json.dumps(
@@ -460,7 +475,7 @@ def test_restore_recovers_an_escaped_multiline_scoring_script(environment):
     assert work.script.read_text() == script
     assert storage[path] == script.encode()
     work.submit(client, None)
-    assert client.evaluations.create_job.call_args.args[0]["script_content"] == script
+    assert client.evaluations.create_job.call_args.args[0].script_content == script
 
 
 def test_comment_only_script_is_not_submitted(environment):
@@ -612,7 +627,7 @@ def test_terminal_run_needs_readable_atif(environment):
     assert asset.removeprefix(output + "/").encode() in storage[result["report_path"]]
     assert b"/workspace/data/board.jpg" in storage[output + "/atifs.json"]
     assert b"trajectory.atif.json" in storage[output + "/report.html"]
-    template = client.evaluations.create_job.call_args.args[0]["html_template"]
+    template = client.evaluations.create_job.call_args.args[0].html_template
     assert '"hosted": true' in template
     assert '"placeholder": true' in template
     assert "pyromind-asset-request" in template
@@ -746,7 +761,7 @@ def test_sandbox_browser_receipt_precedes_eval_submission_and_report_delivery(
     assert not candidate.records and candidate.local is None
     assert (
         candidate.hosted
-        == client.evaluations.create_job.call_args.args[0]["html_template"]
+        == client.evaluations.create_job.call_args.args[0].html_template
     )
 
     client.evaluations.get_run.return_value = {
@@ -1112,7 +1127,7 @@ def test_external_model_skips_gpu_and_still_returns_run_id(environment):
     result = create(request).submit(client, "pass")
     client.get_gpu_info.assert_not_called()
     assert result["run_id"] == 8
-    assert client.evaluations.create_job.call_args.args[0]["extra_params"] == {
+    assert client.evaluations.create_job.call_args.args[0].extra_params == {
         "inference_mode": "external",
         "output_path_mode": "auto",
         "openai_endpoint": "https://model.example/v1",
@@ -1170,6 +1185,30 @@ def test_create_job_failure_remains_visible_while_reconciling(environment):
     assert pending["submission_failure"]["http_status"] == 503
     assert pending["submission_failure"]["stage"] == "create_job"
     client.evaluations.create_job.assert_called_once()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_resume_uncertain_job_reuses_the_existing_platform_job(environment, legacy):
+    request, _, create, client = environment
+    work = create(request)
+    client.evaluations.create_job.side_effect = PyroMindAPIError(
+        "gateway response", status_code=503
+    )
+    work.submit(client, "pass")
+    receipt = work.read()
+    if legacy:
+        receipt.pop("out_id")
+        write_receipt(work.receipt, receipt)
+    client.evaluations.list_jobs.return_value = {
+        "items": [{"name": work.job_name, "id": 31}, {"name": "another", "id": 32}]
+    }
+
+    assert create(request).submit(client, None)["run_id"] == 8
+    client.evaluations.list_jobs.assert_called_once_with(
+        search_key=work.job_name, out_id=receipt.get("out_id")
+    )
+    client.evaluations.create_job.assert_called_once()
+    client.evaluations.create_run.assert_called_once_with(31)
 
 
 def test_sdk_task_id_reconciles_kafka_with_owner_and_route(environment, tmp_path):

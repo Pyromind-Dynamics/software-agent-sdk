@@ -6,6 +6,10 @@ from datetime import UTC, datetime
 import pytest
 
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
+from pyromind_agent_server.kafka_bus.handlers import (
+    studio_workflow_notify_handler as studio_notifications,
+)
+from pyromind_agent_server.kafka_bus.message_event import MessageEvent
 from pyromind_agent_server.workflow_status_dispatcher import WorkflowStatusDispatcher
 from pyromind_common.tools.data_preparation.platform_submit import (
     TASK_ASSOCIATION_DIRNAME as PREPARATION_TASK_DIR,
@@ -22,7 +26,10 @@ from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    STUDIO_OUT_ID_MAX_LENGTH,
+    TaskCorrelation,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 from .fake_adapter import FakeAdapter
@@ -54,6 +61,56 @@ class _ExternalTasks:
 
     def register(self, conversation_id: str, payload) -> None:
         return None
+
+
+async def test_studio_callbacks_adopt_a_task_by_short_sdk_out_id(tmp_path, monkeypatch):
+    root = tmp_path / "conversations"
+    conversation_id = "4207b60c642349f6b4c42a50598b1323"
+    conversation = root / conversation_id
+    conversation.mkdir(parents=True)
+    store = FileProductStore(conversation)
+    store.create(
+        ConversationSnapshot(
+            conversation_id=conversation_id, capabilities=HarnessCapabilities()
+        ),
+        user_id="42",
+    )
+    correlation = TaskCorrelation(
+        conversation_id=conversation_id,
+        task_kind="evaluation",
+        origin_run_id="4207b60c-6423-49f6-b4c4-2a50598b1324",
+        cluster="cn-east-1#pre2",
+    )
+    signed = store.issue_task_correlation(correlation)
+    assert len(signed.to_out_id()) == 283
+    out_id = store.issue_task_out_id(correlation)
+    assert len(out_id) <= STUDIO_OUT_ID_MAX_LENGTH
+
+    runtime = ConversationRuntime(root, FakeAdapter())
+    dispatcher = WorkflowStatusDispatcher(runtime)
+    monkeypatch.setattr(
+        studio_notifications, "deliver_workflow_status", dispatcher.dispatch
+    )
+    handler = studio_notifications.StudioWorkflowNotifyHandler()
+    try:
+        for status in ("Running", "Failed"):
+            await handler.handle(
+                MessageEvent(
+                    event_type="training_task_status_changed",
+                    task_id=2703,
+                    out_id=out_id,
+                    message_id=f"callback-{status}",
+                    data={"status": status},
+                )
+            )
+        (task,) = store.load_snapshot().external_tasks
+        assert task.task_id == "2703"
+        assert task.status == "failed"
+        assert task.correlation == signed
+        assert task.callback_receipt is not None
+        assert task.callback_receipt.message_id == "callback-Failed"
+    finally:
+        await runtime.close()
 
 
 def test_external_task_registry_resolves_and_updates_owned_task(tmp_path) -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.utils.workspace_files import (
@@ -16,6 +17,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import HarnessEvent, HarnessEventType
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import WorkflowState
+from pyromind_runtime.domain.task_correlation import TaskCorrelation
 from pyromind_runtime.ports.harness import (
     AttachRecovery,
     ExternalTaskNotification,
@@ -26,6 +28,18 @@ from pyromind_runtime.ports.harness import (
     SessionHandle,
     SessionSpec,
 )
+
+
+if TYPE_CHECKING:
+    from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+
+
+def sdk_task_correlation(
+    runtime: ConversationRuntime, out_id: object
+) -> TaskCorrelation:
+    correlation = runtime.resolve_task_out_id(out_id)
+    assert correlation is not None
+    return correlation
 
 
 class FakeAdapter:

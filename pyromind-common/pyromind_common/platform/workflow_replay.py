@@ -170,6 +170,25 @@ def workflow_sha256(workflow: Mapping[str, Any]) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
+def strip_studio_out_id(workflow: Mapping[str, Any]) -> dict[str, Any]:
+    graph = dict(workflow)
+    execution_argos = graph.get("execution_argos")
+    if not isinstance(execution_argos, list):
+        return graph
+    arguments = []
+    for item in execution_argos:
+        if isinstance(item, dict) and "out_id" in item:
+            item = {key: value for key, value in item.items() if key != "out_id"}
+            if not item:
+                continue
+        arguments.append(item)
+    if arguments:
+        graph["execution_argos"] = arguments
+    else:
+        graph.pop("execution_argos")
+    return graph
+
+
 def _output_path(workflow: Mapping[str, Any], binding: ReplayBinding) -> str | None:
     if binding.output_node_id is None:
         return None

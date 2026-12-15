@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Protocol
 from uuid import UUID
 
@@ -48,9 +49,22 @@ class WorkflowStatusDispatcher:
         auto_run: bool = True,
         from_workflow_debug: bool = False,  # noqa: ARG002
         correlation: TaskCorrelation | None = None,
+        out_id: str | None = None,
         trusted_platform: bool = False,
         callback_receipt: WorkflowCallbackReceipt | None = None,
     ) -> WorkflowCallbackResult:
+        normalized = normalize_platform_status(status)
+        if out_id is not None:
+            correlation = await asyncio.to_thread(
+                self._runtime.resolve_task_out_id, out_id
+            )
+            if correlation is None:
+                return WorkflowCallbackResult(
+                    outcome="unknown_task",
+                    task_id=task_id,
+                    normalized_status=normalized,
+                    conversation_id=None,
+                )
         if correlation is not None:
             if (
                 conversation_id is not None
@@ -59,7 +73,6 @@ class WorkflowStatusDispatcher:
             ):
                 raise PermissionError("callback conversation does not match out_id")
             conversation_id = correlation.conversation_id
-        normalized = normalize_platform_status(status)
         graph_correlation = correlation is not None and (
             correlation.type == "main" and correlation.task_kind.startswith("echomind_")
         )

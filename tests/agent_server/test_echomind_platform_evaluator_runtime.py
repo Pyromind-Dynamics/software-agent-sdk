@@ -230,9 +230,9 @@ def test_native_evaluation_uses_frozen_script_and_real_platform_report(
     case.client.evaluations.create_job.assert_called_once()
     case.client.evaluations.create_run.assert_called_once()
     job = case.client.evaluations.create_job.call_args.args[0]
-    assert digest(job["script_content"]) == case.frozen.script_sha256
-    assert job["sample_data"] == case.frozen.config.sample_data
-    assert job["extra_params"]["model_path"] == "/workspace/candidate"
+    assert digest(job.script_content) == case.frozen.script_sha256
+    assert job.sample_data == case.frozen.config.sample_data
+    assert job.extra_params["model_path"] == "/workspace/candidate"
     completed = restarted.poll(case.context, resumed)
     assert completed.status == "completed"
     report = completed.artifacts[0].payload.content
@@ -314,7 +314,7 @@ def test_native_lora_prepares_model_before_evaluation(native_evaluator, monkeypa
     }
     assert case.executor.poll(case.context, resumed).status == "running"
     job = case.client.evaluations.create_job.call_args.args[0]
-    assert job["extra_params"]["model_path"] == merged
+    assert job.extra_params["model_path"] == merged
     producer = merge.call_args.args[4]
     assert producer.base_model == "/workspace/base"
     assert merge.call_args.kwargs["checkpoint"] == "/workspace/candidate"

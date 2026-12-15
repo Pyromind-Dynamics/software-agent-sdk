@@ -7,7 +7,6 @@ from uuid import NAMESPACE_URL, uuid5
 from filelock import FileLock
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
-from pyromind_sdk.client.models import TrainingTaskCreateRequest
 from pyromind_sdk.client.workflow import DslConverter, validate_workflow
 
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
@@ -15,7 +14,11 @@ from pyromind_common.platform.evaluation_core import lora_merge_model_type
 from pyromind_common.platform.evaluation_jobs import digest, write_receipt
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
-from pyromind_common.platform.workflows import sdk_request_logging
+from pyromind_common.platform.workflows import (
+    create_studio_task,
+    sdk_request_logging,
+    studio_task_request,
+)
 from pyromind_runtime.application.checkpoint_ready import (
     CheckpointMergeFailed,
     complete_model,
@@ -98,11 +101,10 @@ def prepare_checkpoint_adapter(
             write_receipt(receipt, {"creating": True})
             try:
                 with sdk_request_logging():
-                    task = client.studio.create(
-                        TrainingTaskCreateRequest(
-                            name=name, workflow=workflow, out_id=name
-                        )
+                    request = studio_task_request(
+                        name=name, workflow=workflow, out_id=name
                     )
+                    task = create_studio_task(client, request)
             except PyroMindAPIError as error:
                 if error.status_code is not None and 400 <= error.status_code < 500:
                     write_receipt(

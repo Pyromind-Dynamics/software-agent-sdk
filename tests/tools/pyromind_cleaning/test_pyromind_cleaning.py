@@ -180,7 +180,7 @@ def test_cleaning_runner_submits_fixed_workflow_and_persists_task(
     )
 
     request = mock_client.studio.create.call_args.args[0]
-    assert json.loads(request.out_id) == {
+    assert json.loads(request.workflow["execution_argos"][0]["out_id"]) == {
         "version": 1,
         "source": "agent",
         "conversation_id": _CONVERSATION_ID.hex,
@@ -273,7 +273,7 @@ def test_cleaning_runner_resume_uses_frozen_script(monkeypatch, tmp_path):
     assert observation.run_id == str(run_id)
     assert observation.resumed is True
     request = mock_client.studio.create.call_args.args[0]
-    assert json.loads(request.out_id) == {
+    assert json.loads(request.workflow["execution_argos"][0]["out_id"]) == {
         "version": 1,
         "source": "agent",
         "conversation_id": _CONVERSATION_ID.hex,

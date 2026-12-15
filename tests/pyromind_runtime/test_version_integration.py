@@ -521,7 +521,10 @@ async def test_delegated_submission_checks_once_before_receipt(
     assert response.task_id == "platform-task"
     assert len(checked) == 1
     assert client.studio.create.call_count == 1
-    assert client.studio.create.call_args.args[0].workflow == checked[0]
+    sent = client.studio.create.call_args.args[0].workflow
+    (address,) = sent["execution_argos"]
+    assert json.loads(address["out_id"])["conversation_id"] == "c"
+    assert sent == {**checked[0], "execution_argos": [address]}
 
 
 async def test_dataset_receipt_is_available_for_consolidation_after_callback(

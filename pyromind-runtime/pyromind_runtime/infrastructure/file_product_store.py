@@ -28,13 +28,20 @@ from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
-from pyromind_runtime.domain.task_correlation import TaskCorrelation
+from pyromind_runtime.domain.task_correlation import (
+    STUDIO_OUT_ID_MAX_LENGTH,
+    TASK_CORRELATION_REFERENCE_PREFIX,
+    TaskCorrelation,
+    parse_task_correlation,
+    task_correlation_reference_signature,
+)
 from pyromind_runtime.domain.user_input import UserInputResolution
 from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 
 
 _DIR_MODE = 0o700
 _FILE_MODE = 0o600
+_TASK_CORRELATION_REFERENCE_DIR = ".task-correlation-references"
 
 # Appending an event only needs the trailing window of the log: the tail doubles
 # as the idempotency guard for redelivered records. Anything longer is read
@@ -311,6 +318,45 @@ class FileProductStore:
             return False
         expected = self._task_signature(correlation, key_path.read_text())
         return hmac.compare_digest(correlation.signature, expected)
+
+    def issue_task_out_id(self, correlation: TaskCorrelation) -> str:
+        signed = self.issue_task_correlation(correlation)
+        serialized = signed.to_out_id()
+        if len(serialized) <= STUDIO_OUT_ID_MAX_LENGTH:
+            return serialized
+        signature = signed.signature
+        assert signature is not None
+        directory = self.conversation_dir.parent / _TASK_CORRELATION_REFERENCE_DIR
+        path = directory / signature
+        with self._lock():
+            directory.mkdir(mode=_DIR_MODE, exist_ok=True)
+            if not path.is_file():
+                self._atomic_write(path, serialized)
+        return TASK_CORRELATION_REFERENCE_PREFIX + signature
+
+    @classmethod
+    def resolve_task_out_id(
+        cls, conversation_root: Path, out_id: object
+    ) -> TaskCorrelation | None:
+        signature = task_correlation_reference_signature(out_id)
+        if signature is None:
+            return parse_task_correlation(out_id)
+        path = conversation_root / _TASK_CORRELATION_REFERENCE_DIR / signature
+        try:
+            correlation = parse_task_correlation(path.read_text())
+            if correlation is None or correlation.signature != signature:
+                return None
+            scope = correlation.conversation_id
+            if scope in {".", ".."} or any(char in scope for char in "/\\\0"):
+                return None
+            store = cls(conversation_root / scope)
+            if store.metadata_path.is_file() and store.verify_task_correlation(
+                correlation
+            ):
+                return correlation
+        except (FileNotFoundError, UnicodeError):
+            return None
+        return None
 
     def _task_correlation_key_path(self) -> Path:
         identity = hashlib.sha256(

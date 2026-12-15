@@ -11,12 +11,13 @@ from dataclasses import dataclass, field
 
 import httpx
 from pyromind_sdk import PyroMindAPIClient
-from pyromind_sdk.client.models import (
-    TrainingTaskCreateRequest,
-    TrainingTaskCreateResponse,
-)
+from pyromind_sdk.client.models import TrainingTaskCreateResponse
 
-from pyromind_common.platform.workflows import validate_sft_tracking
+from pyromind_common.platform.workflows import (
+    create_studio_task,
+    studio_task_request,
+    validate_sft_tracking,
+)
 from pyromind_common.tools.utils.platform_env import (
     platform_client_route,
     platform_cluster_target,
@@ -264,15 +265,15 @@ def submit_workflow_task(
                 validator(workflow)
             except Exception as exc:
                 raise WorkflowResourceValidationError(str(exc)) from exc
-        request = TrainingTaskCreateRequest(
+        request = studio_task_request(
             name=name, workflow=workflow, out_id=correlation.to_out_id()
         )
+
+        def create():
+            return create_studio_task(client, request)
+
         response = _capture_submission(
-            lambda: (
-                _retry_transient(lambda: client.studio.create(request))
-                if retry_create
-                else client.studio.create(request)
-            ),
+            lambda: _retry_transient(create) if retry_create else create(),
             scope,
         )
     if scope is not None:

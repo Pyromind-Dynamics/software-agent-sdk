@@ -53,6 +53,7 @@ from pyromind_runtime.infrastructure.file_artifact_snapshots import (
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
+from .fake_adapter import sdk_task_correlation
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -324,10 +325,152 @@ async def test_dataset_registration_recovers_only_the_validated_studio_task(
     assert runtime._plan_attempt(snapshot, project, "label").platform_task_id == "123"
 
 
+async def test_recover_signed_dataset_retry_preserves_original_callback(
+    sdk_project_runtime, sdk_recipe_factory, monkeypatch
+):
+    runtime, context, original = sdk_project_runtime
+    project = ProjectView.model_validate(
+        {
+            **original.model_dump(),
+            "plan": {
+                "stages": [{"id": "dataset", "kind": "dataset", "name": "Dataset"}],
+                "tasks": [
+                    {
+                        "id": "prepare",
+                        "name": "Prepare",
+                        "kind": "clean_label",
+                        "stage_id": "dataset",
+                        "requires_dataset_studio": True,
+                    }
+                ],
+            },
+        }
+    )
+    monkeypatch.setattr(runtime._preparations.store, "project", lambda _: project)
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    context = replace(context, x_cluster=project.cluster)
+    (failed,) = plan_executions(
+        project,
+        [
+            {
+                "id": "prepare",
+                "stage_id": "dataset",
+                "attempt": 1,
+                "business_status": "failed",
+            }
+        ],
+    )
+    runtime._record_execution(store, failed.with_platform_binding("122", ("122",)))
+    parent = TaskCorrelation(
+        conversation_id=scope,
+        task_kind="data_preparation",
+        cluster=project.cluster,
+        execution=ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id="prepare",
+            attempt=1,
+        ),
+    )
+    origin = "callback:122:failed:repair"
+    retry = parent.model_copy(update={"execution": None, "origin_run_id": origin})
+    for task_id, status, address in (
+        ("122", "failed", parent),
+        ("123", "succeeded", retry),
+    ):
+        runtime.register_external_task(
+            scope,
+            {
+                "task_id": task_id,
+                "kind": "data_preparation",
+                "status": status,
+                "correlation": store.issue_task_correlation(address).model_dump(
+                    mode="json"
+                ),
+            },
+        )
+    metadata = sdk_recipe_factory(
+        output_root=f"/workspace/.pyromind-agent/{scope}/public_data"
+    )
+    graph = {**metadata["workflow"], "id": "dataset-repair"}
+    graph_validation: JsonObject = {
+        "operation_id": "validate-repair",
+        "name": "validate_workflow_dsl",
+    }
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id=origin,
+            type="operation.started",
+            payload=graph_validation,
+        )
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id=origin,
+            type="operation.completed",
+            payload={
+                **graph_validation,
+                "details": {
+                    "valid": True,
+                    "workflow_id": graph["id"],
+                    "raw_response": {"data": {"workflow": graph}},
+                },
+            },
+        )
+    )
+    accepted = materialize_runtime_environment(graph)
+    wrong = deepcopy(accepted)
+    wrong["nodes"][0]["data"]["config"]["memory"] = 12345
+    reader = AsyncMock(side_effect=[wrong, accepted])
+    monkeypatch.setattr(runtime, "_accepted_workflow_reader", reader)
+    rows = [
+        {
+            "id": "prepare",
+            "stage_id": "dataset",
+            "attempt": 2,
+            "platform_task_id": "123",
+            "business_status": "completed",
+        }
+    ]
+    original_callback = next(
+        t for t in store.load_snapshot().external_tasks if t.task_id == "123"
+    )
+
+    async def recover():
+        return await runtime._recover_dataset_submissions(
+            store, store.load_snapshot(), project, rows, context
+        )
+
+    assert not await recover()
+    assert (
+        runtime._plan_attempt(store.load_snapshot(), project, "prepare").plan_attempt
+        == 1
+    )
+    assert await recover()
+    assert not await recover()
+    snapshot = store.load_snapshot()
+    current = runtime._plan_attempt(snapshot, project, "prepare")
+    assert current.plan_attempt == 2 and current.platform_task_id == "123"
+    assert any(
+        run.platform_task_id == "122" and run.state == "failed"
+        for run in snapshot.experiment_executions
+    )
+    recovered = runtime._dataset_studio_task(store, snapshot, project, current)
+    assert (
+        recovered is not None
+        and recovered.output_dir == metadata["dataset_recipe"]["output_directory"]
+    )
+    assert recovered.correlation == original_callback.correlation
+    assert reader.await_count == 2
+
+
 async def _owned_task(runtime, context, kind="data_preparation"):
     environment = await runtime.platform_sdk_context("c", context)
-    address = TaskCorrelation.model_validate_json(
-        json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
+    address = sdk_task_correlation(
+        runtime, json.loads(environment["PYROMIND_TASK_CONTEXTS"])[kind]
     )
     await runtime.deliver_external_task_status(
         "c",
@@ -673,9 +816,7 @@ async def test_sdk_metadata_checks_signed_project_task_and_attempt(
     scope = project.conversation_id
     environment = await runtime.platform_sdk_context(scope, context)
     execution = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])[0]
-    address = TaskCorrelation.model_validate_json(
-        execution["out_ids"]["data_preparation"]
-    )
+    address = sdk_task_correlation(runtime, execution["out_ids"]["data_preparation"])
     assert address.execution is not None
     if foreign:
         address = runtime._store(scope).issue_task_correlation(
@@ -815,7 +956,7 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
             status="Succeeded",
             trusted_platform=True,
             auto_run=False,
-            correlation=TaskCorrelation.model_validate_json(origin["data_preparation"]),
+            correlation=sdk_task_correlation(runtime, origin["data_preparation"]),
         )
         await asyncio.gather(*tuple(archive._workers.values()))
     store = runtime._store(scope)
@@ -867,7 +1008,7 @@ async def test_project_dataset_callback_captures_recipe_and_independent_replay(
     )
     assert not version_runtime[1].submissions
     foreign = store.issue_task_correlation(
-        TaskCorrelation.model_validate_json(unscoped["data_preparation"]).model_copy(
+        sdk_task_correlation(runtime, unscoped["data_preparation"]).model_copy(
             update={"cluster": "other"}
         )
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal, Self
 from uuid import UUID
 
@@ -11,6 +12,8 @@ from pyromind_runtime.domain.base import ContractModel
 
 
 WORKFLOW_FAILURE_DIAGNOSIS_ROLE = "workflow_failure_diagnosis"
+STUDIO_OUT_ID_MAX_LENGTH = 255
+TASK_CORRELATION_REFERENCE_PREFIX = "echomind:v1:"
 
 
 class WorkflowCallbackReceipt(ContractModel):
@@ -96,3 +99,12 @@ def parse_task_correlation(out_id: object) -> TaskCorrelation | None:
         return correlation if required <= correlation.model_fields_set else None
     except ValidationError:
         return None
+
+
+def task_correlation_reference_signature(out_id: object) -> str | None:
+    if not isinstance(out_id, str) or not out_id.startswith(
+        TASK_CORRELATION_REFERENCE_PREFIX
+    ):
+        return None
+    signature = out_id.removeprefix(TASK_CORRELATION_REFERENCE_PREFIX)
+    return signature if re.fullmatch(r"[0-9a-f]{64}", signature) else None

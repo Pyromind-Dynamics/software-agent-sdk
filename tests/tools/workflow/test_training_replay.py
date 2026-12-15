@@ -139,7 +139,8 @@ def test_sdk_submission_carries_generated_binding_without_changing_source(
     sent = studio_http.requests[0][1]["workflow"]
     graph, declaration = detach_replay_declaration(sent)
     assert declaration is not None
-    assert graph == training_graph == original
+    assert graph == {**original, "execution_argos": [{"out_id": "signed"}]}
+    assert training_graph == original
     prepare_replay_binding(graph, **declaration)
 
 

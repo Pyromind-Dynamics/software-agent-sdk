@@ -34,6 +34,7 @@ from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
     detach_replay_declaration,
     prepare_replay_binding,
+    strip_studio_out_id,
     validate_replay_binding,
 )
 from pyromind_common.tools.utils.training_source import node_id
@@ -126,6 +127,7 @@ def _studio_node_id(value: object) -> str:
 def portable_sdk_workflow(workflow: JsonObject) -> JsonObject:
     """Remove Studio's task annotations and resolved values of connected inputs."""
     result, _ = detach_replay_declaration(workflow)
+    result = strip_studio_out_id(result)
     nodes, edges = result.get("nodes"), result.get("edges")
     if not isinstance(nodes, list) or not nodes or not isinstance(edges, list):
         raise ValueError("Studio returned no executable graph")

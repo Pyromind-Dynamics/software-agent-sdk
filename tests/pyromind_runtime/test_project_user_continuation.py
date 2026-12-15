@@ -45,7 +45,7 @@ from pyromind_runtime.domain.user_input import PendingUserInput, UserInputQuesti
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
-from .fake_adapter import FakeAdapter
+from .fake_adapter import FakeAdapter, sdk_task_correlation
 from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
@@ -171,13 +171,70 @@ async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
     (entry,) = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
     assert entry["attempt"] == 3
     assert not entry["is_current_turn"]
-    association = TaskCorrelation.model_validate_json(
-        entry["out_ids"]["data_preparation"]
+    association = sdk_task_correlation(
+        case.runtime, entry["out_ids"]["data_preparation"]
     )
     assert association.execution is not None
     assert association.execution.attempt == 3
     assert case.store.verify_task_correlation(association)
     assert not case.adapter.external_task_notifications
+
+
+async def test_failed_dataset_callback_uses_the_recorded_retry_address(
+    stopped_project, monkeypatch
+):
+    case = stopped_project
+    scope = case.project.conversation_id
+    dataset = case.task.model_copy(update={"requires_dataset_studio": True})
+    plan = case.project.plan.model_copy(update={"tasks": (dataset,)})
+    project = case.project.model_copy(update={"plan": plan})
+    monkeypatch.setattr(case.runtime, "get_project", AsyncMock(return_value=project))
+    first = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=dataset.id,
+        attempt=1,
+    )
+    signed = case.store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="data_preparation",
+            cluster=project.cluster,
+            execution=first,
+        )
+    )
+    case.runtime.register_external_task(
+        scope,
+        {
+            "task_id": "122",
+            "kind": "data_preparation",
+            "status": "failed",
+            "correlation": signed.model_dump(mode="json"),
+        },
+    )
+    origin = "callback:122:failed:repair"
+    case.store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id=origin,
+            task_id="122",
+            type="status.changed",
+            payload={"status": "running"},
+        )
+    )
+    row = {**case.row, "platform_task_id": "pending_submission"}
+    (projected,) = plan_executions(project, [row])
+    assert projected.plan_attempt == 2 and not projected.platform_task_id
+    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    env = await case.runtime.platform_sdk_context(scope, case.context)
+    (entry,) = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
+    assert entry["attempt"] == 2 and entry["is_current_turn"]
+    correlation = sdk_task_correlation(
+        case.runtime, entry["out_ids"]["data_preparation"]
+    )
+    assert correlation.execution == first.model_copy(update={"attempt": 2})
+    assert correlation.origin_run_id == origin
+    assert case.store.verify_task_correlation(correlation)
 
 
 @pytest.mark.parametrize("requires_studio", [True, False])
@@ -425,8 +482,8 @@ async def test_first_sdk_context_keeps_admitted_scope_before_running_is_persiste
         [target] = [entry for entry in entries if entry["is_current_turn"]]
         assert (target["task_id"], target["attempt"]) == (case.task.id, 2)
         assert target["out_ids"]["data_preparation"]
-        address = TaskCorrelation.model_validate_json(
-            target["out_ids"]["data_preparation"]
+        address = sdk_task_correlation(
+            case.runtime, target["out_ids"]["data_preparation"]
         )
         assert address.origin_run_id == command.command_id
         assert address.execution
@@ -587,13 +644,13 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
             },
         )
         address = case.store.issue_task_correlation(
-            TaskCorrelation.model_validate_json(address).model_copy(
+            sdk_task_correlation(case.runtime, address).model_copy(
                 update={"origin_run_id": "callback:430:failed:repair-turn"}
             )
         ).model_dump_json()
     if receipt_origin == "validated_request":
         address = case.store.issue_task_correlation(
-            TaskCorrelation.model_validate_json(address).model_copy(
+            sdk_task_correlation(case.runtime, address).model_copy(
                 update={"origin_run_id": "callback:requirement:repair:succeeded:turn"}
             )
         ).model_dump_json()
@@ -602,7 +659,7 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         ("known_request", "unknown_request", "known_message", "unknown_message")
     ):
         address = case.store.issue_task_correlation(
-            TaskCorrelation.model_validate_json(address).model_copy(
+            sdk_task_correlation(case.runtime, address).model_copy(
                 update={"origin_run_id": request_origin}
             )
         ).model_dump_json()
@@ -619,7 +676,7 @@ async def test_signed_dataset_receipt_recovers_external_output_without_ledger(
         name="validate_workflow_dsl",
         details={"workflow_id": receipt["workflow_id"]},
         run_id=(
-            TaskCorrelation.model_validate_json(address).origin_run_id
+            sdk_task_correlation(case.runtime, address).origin_run_id
             if receipt_origin == "validated_request"
             else command.command_id
         ),
@@ -1126,8 +1183,8 @@ async def test_explicit_continue_can_retry_the_blocked_dataset_after_reopening_l
         )
         [entry] = json.loads(sdk["PYROMIND_PROJECT_EXECUTIONS"])
         assert entry["is_current_turn"]
-        correlation = TaskCorrelation.model_validate_json(
-            entry["out_ids"]["data_preparation"]
+        correlation = sdk_task_correlation(
+            case.runtime, entry["out_ids"]["data_preparation"]
         )
         assert correlation.origin_run_id == command.command_id
         assert correlation.execution == ProjectTaskReference(
@@ -1241,7 +1298,10 @@ async def test_immediate_turn_does_not_guess_or_bypass_another_scope(
     out_id = entry["out_ids"].get("data_preparation", "")
     submit_workflow(client, workflow, out_id=out_id)
     client.studio.create.assert_called_once()
-    assert client.studio.create.call_args.args[0].out_id == out_id
+    assert (
+        client.studio.create.call_args.args[0].workflow["execution_argos"][0]["out_id"]
+        == out_id
+    )
 
 
 @pytest.mark.parametrize("waiting", ["input", "permission", "terminal", "submitted"])
@@ -1291,10 +1351,8 @@ async def test_sdk_context_keeps_associations_for_waiting_or_submitted_attempts(
         case.project.conversation_id, case.context
     )
     [blocked] = json.loads(environment["PYROMIND_PROJECT_EXECUTIONS"])
-    current = TaskCorrelation.model_validate_json(
-        blocked["out_ids"]["data_preparation"]
-    )
-    assert current == TaskCorrelation.model_validate_json(address)
+    current = sdk_task_correlation(case.runtime, blocked["out_ids"]["data_preparation"])
+    assert current == sdk_task_correlation(case.runtime, address)
     assert case.store.verify_task_correlation(current)
 
 
@@ -1340,3 +1398,49 @@ def test_turn_pause_does_not_replace_real_waiting_or_delivery(stopped_project, w
             update={"report_input_paths": ("/workspace/output.jsonl",)}
         )
     assert pause_unsubmitted_plan_execution(run, snapshot) == run
+
+
+def test_dataset_studio_submission_skips_sft_reader_check_when_training_data_present(
+    monkeypatch,
+):
+    out_id = "dataset-out-id-r3"
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "proj-1",
+                    "task_id": "dataset_r3",
+                    "attempt": 1,
+                    "out_ids": {"data_preparation": out_id},
+                    "requires_dataset_studio": True,
+                    "training_data": {
+                        "splits": {"train": "/workspace/public_data/r3_train.jsonl"},
+                        "train_fields": {
+                            "user_prompt_field": "question",
+                            "assistant_response_field": "answer",
+                        },
+                        "split_unit": "record",
+                    },
+                }
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        "pyromind_common.platform.workflows._check_dataset_sample",
+        lambda workflow, sample_dir: None,
+    )
+    client = Mock()
+    client.studio.session.get_adapter.return_value = HTTPAdapter(max_retries=0)
+    client.studio.create.return_value.task_id = "dataset-task-999"
+    workflow = {"name": "dataset-r3-studio", "nodes": []}
+    with pytest.raises(ValueError, match="current Dataset task data_preparation"):
+        submit_workflow(
+            client, workflow, out_id="unbound", dataset_sample_dir="/workspace/sample"
+        )
+    client.studio.create.assert_not_called()
+    response = submit_workflow(
+        client, workflow, out_id=out_id, dataset_sample_dir="/workspace/sample"
+    )
+    assert response.task_id == "dataset-task-999"
+    client.studio.create.assert_called_once()

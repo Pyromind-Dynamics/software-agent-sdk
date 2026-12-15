@@ -18,6 +18,7 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
 ):
     requests = []
     key = "native-sdk-websocket-key"
+    sandbox_id = "sb-000000000001"
     output = b"binary-stdout\xff\n" + b"x" * (256 * 1024)
 
     async def execute(request: web.Request) -> web.WebSocketResponse:
@@ -42,7 +43,7 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
 
     app = web.Application()
     ticket = register_sdk_ticket_exchange(app, key)
-    app.router.add_get("/api/v1/sandboxes/existing/exec-stream", execute)
+    app.router.add_get(f"/api/v1/sandboxes/{sandbox_id}/exec-stream", execute)
     async with TestServer(app) as server:
         client = PyroMindAPIClient(
             api_key=key,
@@ -54,7 +55,7 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
             async with asyncio.timeout(8):
                 result = await asyncio.to_thread(
                     client.sandboxes.exec_command,
-                    "existing",
+                    sandbox_id,
                     "nonzero",
                     cwd="/tmp/with space",
                     timeout=3,
@@ -70,7 +71,7 @@ async def test_sdk_exec_preserves_nonzero_output_and_rejects_incomplete_streams(
                         await asyncio.to_thread(
                             lambda: list(
                                 client.sandboxes.exec_command_stream(
-                                    "existing", command, timeout=timeout
+                                    sandbox_id, command, timeout=timeout
                                 )
                             )
                         )

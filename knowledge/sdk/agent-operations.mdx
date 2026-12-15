@@ -66,8 +66,9 @@ print(json.dumps({"task_id": task.task_id, "status": task.status}))
 `TrainingTaskCreateResponse`，主要字段为 `task_id`、`name`、`status`。
 `name` 省略时使用图的 `name`。该函数只创建一次，不替调用方等待任务完成。
 
-原生方法为 `client.studio.create(TrainingTaskCreateRequest(name=..., workflow=..., out_id=...))`，
-请求模型从 `pyromind_sdk.client.models` 导入，返回同一类型。含
+原生方法为 `client.studio.create(TrainingTaskCreateRequest(name=..., workflow=...))`，
+从 SDK 0.1.21.dev1 起，把 `out_id` 放在 `workflow.execution_argos` 的关联项中。请求模型从
+`pyromind_sdk.client.models` 导入，返回同一类型。含
 `{{pyromind.runtime:...}}` 环境声明的图必须使用上述 helper：它复制图，在 POST 前绑定
 当前环境值；原生 `create` 不解析这些声明。不要输出或保存绑定了凭据的请求图。
 

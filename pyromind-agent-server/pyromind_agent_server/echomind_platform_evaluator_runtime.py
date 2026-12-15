@@ -743,16 +743,10 @@ class PlatformEvaluatorRuntimeExecutor:
                     receipt = work.read()
                     run_id = receipt.get("run_id")
                     if not run_id and receipt.get("phase") == "creating_job":
-                        matches = [
-                            item
-                            for item in client.evaluations.list_jobs(
-                                search_key="echomind-eval-" + work.key[:32]
-                            )["items"]
-                            if item["name"] == "echomind-eval-" + work.key[:32]
-                        ]
-                        if len(matches) != 1:
+                        job_id = work.find_submitted_job(client, receipt)
+                        if job_id is None:
                             return False
-                        receipt.update(job_id=matches[0]["id"], phase="job_created")
+                        receipt.update(job_id=job_id, phase="job_created")
                     if not run_id and receipt.get("phase") == "creating_run":
                         runs = client.evaluations.list_runs(receipt["job_id"])["items"]
                         if len(runs) != 1:

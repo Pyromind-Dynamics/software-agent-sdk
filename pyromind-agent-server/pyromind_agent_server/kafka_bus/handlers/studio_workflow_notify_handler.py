@@ -27,6 +27,7 @@ from pyromind_common.sdk.utils.redact import redact_text_secrets
 from pyromind_runtime.domain.task_correlation import (
     WorkflowCallbackReceipt,
     parse_task_correlation,
+    task_correlation_reference_signature,
 )
 
 
@@ -80,7 +81,7 @@ class StudioWorkflowNotifyHandler(MessageHandler):
         新版信封在顶层携带 task_id 和 out_id，状态和错误保存在 data。
         旧版嵌套位置仍可用于重放。
 
-        仅接受携带版本信息的 Agent JSON 回传地址。
+        接受带版本信息的 Agent JSON 回传地址及其短引用。
         """
         received_at_ms = time_ns() // 1_000_000
         if record_evaluation_event(event):
@@ -116,19 +117,19 @@ class StudioWorkflowNotifyHandler(MessageHandler):
         if event.out_id is not None and event.out_id != out_id:
             return
         correlation = parse_task_correlation(out_id)
-        if correlation is None:
-            # Empty / foreign out_id: not from this agent — discard.
+        if correlation is None and task_correlation_reference_signature(out_id) is None:
             logger.info(
                 "Skip workflow notify: missing or non-agent out_id "
-                "task_id=%s out_id=%r message_id=%s",
+                "task_id=%s message_id=%s",
                 task_id,
-                message_data.get("out_id"),
                 event.message_id,
             )
             return
-        if status not in _TERMINAL_STUDIO_STATUSES and not (
-            correlation.signature is not None
-            or (
+        if (
+            correlation is not None
+            and status not in _TERMINAL_STUDIO_STATUSES
+            and correlation.signature is None
+            and not (
                 correlation.type == "main"
                 and correlation.task_kind.startswith("echomind_")
             )
@@ -154,6 +155,15 @@ class StudioWorkflowNotifyHandler(MessageHandler):
             else None
         )
 
+        routing = (
+            {"out_id": out_id}
+            if correlation is None
+            else {
+                "conversation_id": correlation.conversation_id,
+                "from_workflow_debug": correlation.task_kind == "workflow_debug",
+                "correlation": correlation,
+            }
+        )
         result = await deliver_workflow_status(
             task_id=task_id,
             status=(
@@ -162,11 +172,9 @@ class StudioWorkflowNotifyHandler(MessageHandler):
                 else status.value
             ),
             error_log=error_log,
-            conversation_id=correlation.conversation_id,
             auto_run=True,
-            from_workflow_debug=correlation.task_kind == "workflow_debug",
-            correlation=correlation,
             trusted_platform=True,
+            **routing,
             **({"callback_receipt": receipt} if receipt else {}),
         )
 
@@ -177,7 +185,7 @@ class StudioWorkflowNotifyHandler(MessageHandler):
                 "conversation_id=%s",
                 result.outcome,
                 task_id,
-                correlation.conversation_id,
+                result.conversation_id,
             )
             return
 
@@ -186,7 +194,7 @@ class StudioWorkflowNotifyHandler(MessageHandler):
                 "Unexpected workflow notify outcome=%s task_id=%s conversation_id=%s",
                 result.outcome,
                 task_id,
-                correlation.conversation_id,
+                result.conversation_id,
             )
 
 
