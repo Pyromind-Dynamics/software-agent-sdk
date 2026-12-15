@@ -32,31 +32,31 @@ platform sandbox dependencies checked by the Pi runner.
 
 ### Run each developer's Agent on a dedicated Actor
 
-Place `start_actor_dev.sh` beside your personal `start_inference.sh` and export
-the three sandbox connection settings.
+For a local tunnel, start the supervisor in its own terminal or service. It
+uses the normal `kubectl` configuration, including a `KUBECONFIG` path or inline
+YAML. Use absolute paths for any certificate files referenced by inline YAML.
 
 ```bash
-export KUBECONFIG="$(cat <<'YAML'
-# Paste your complete kubeconfig YAML here.
-YAML
-)"
+python3 scripts/actor_forward_supervisor.py
+```
+
+In a separate terminal, run `start_actor_dev.sh` beside your personal
+`start_inference.sh` and provide the Actor target.
+
+```bash
 export PYROMIND_SANDBOX_ACTOR_URL=http://127.0.0.1:8081
 export PYROMIND_SANDBOX_ACTOR_TARGET=your-atespace/your-actor
 ./start_actor_dev.sh
 ```
 
-The wrapper connects to the Actor, then runs your `start_inference.sh` with
-the sandbox terminal backend. Run `./start_actor_dev.sh` for the complete
-startup. Your existing script manages the model, credentials, database, Kafka,
-dependencies and other service settings.
+The supervisor keeps the tunnel alive across EchoMind restarts. It reconnects
+when the forward exits or the router stops responding. For a different local
+port, pass `--port` and set `PYROMIND_SANDBOX_ACTOR_URL` to the matching URL.
+A directly reachable router URL can be used without a supervisor.
 
-For the localhost 8081 URL the wrapper manages a router forward using
-`KUBECONFIG`. Multiline YAML is
-written to a temporary file readable only by the current user, passed to
-`kubectl`, and removed on exit. File paths are also accepted, with
-`$HOME/.kube/config` as the default. An existing connection is reused.
-A directly reachable router URL also works.
-Use embedded certificate data or absolute certificate paths in pasted YAML.
+The launcher waits for the Actor's `/readyz`, then runs `start_inference.sh`
+with the sandbox terminal backend. Your existing script manages the model,
+credentials, database, Kafka, dependencies and other service settings.
 
 Operations should provision one Actor and the corresponding JuiceFS user disk
 per developer, with an egress policy for the required services. Pin the same
