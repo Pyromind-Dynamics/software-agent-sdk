@@ -107,8 +107,8 @@ def supervise(port: int, stopping: Callable[[], bool]) -> None:
     restart_delay = 1.0
     while not stopping():
         process = start_forward(arguments)
-        print(f"Actor port-forward started (PID {process.pid}).", flush=True)
         try:
+            print(f"Actor port-forward started (PID {process.pid}).", flush=True)
             saw_response = monitor_forward(process, port, stopping)
         finally:
             stop_forward(process)

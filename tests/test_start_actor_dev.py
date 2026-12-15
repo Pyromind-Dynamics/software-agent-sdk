@@ -9,7 +9,10 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from harness_adapter.pi_adapter.actor_workspace import ActorTransport
+from scripts import actor_forward_supervisor
 
 
 _ROOT = Path(__file__).parents[1]
@@ -113,6 +116,7 @@ with ThreadingHTTPServer(address, Router) as server:
     launcher = tmp_path / "start_actor_dev.sh"
     shutil.copyfile(_ROOT / "start_actor_dev.sh", launcher)
     (tmp_path / "start_inference.sh").write_text(
+        "set -e\n"
         'test "$PYROMIND_PI_TERMINAL_BACKEND" = sandbox\n'
         'test "$PYROMIND_SANDBOX_ACTOR_TARGET" = test/actor\n'
         "touch launched\n"
@@ -189,3 +193,20 @@ def test_supervisor_leaves_an_existing_listener_alone(tmp_path):
         assert "already in use" in result.stderr
         with socket.create_connection(("127.0.0.1", port), timeout=1):
             pass
+
+
+def test_supervisor_reaps_forward_if_startup_logging_fails(monkeypatch):
+    def fail_to_log(*_args, **_kwargs):
+        raise BrokenPipeError
+
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    monkeypatch.setattr(actor_forward_supervisor, "start_forward", lambda _: process)
+    monkeypatch.setattr(actor_forward_supervisor, "print", fail_to_log, raising=False)
+    try:
+        with pytest.raises(BrokenPipeError):
+            actor_forward_supervisor.supervise(8081, lambda: False)
+        assert process.poll() is not None
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            process.wait(timeout=5)
