@@ -41,6 +41,7 @@ class EvaluationHtml:
     records: list[dict] = field(default_factory=list)
     storage_root: str | None = None
     storage_assets: dict[str, str] = field(default_factory=dict)
+    hosted_asset_paths: dict[str, str] = field(default_factory=dict)
 
 
 class _ReportDocument(HTMLParser):

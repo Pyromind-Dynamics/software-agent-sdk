@@ -924,6 +924,36 @@ def test_preparation_and_sdk_use_server_graph_without_product_registration(
     }
 
 
+@pytest.mark.parametrize(("limit", "used"), [(5, 5), (3, 4)])
+def test_studio_quota_rejection_reports_usage_without_retry(
+    studio_http, direct_sdk, limit, used, caplog, capsys
+):
+    error = {
+        "code": "FORBIDDEN",
+        "message": (
+            f"Instance quota exceeded: studio allows {limit} instances, "
+            f"already have {used}"
+        ),
+    }
+    body = {"detail": {"error": error, "metadata": PRIVATE_SUBMISSION_DETAILS}}
+    studio_http.responses.append((400, body))
+    with caplog.at_level("DEBUG", logger="pyromind_sdk"):
+        with pytest.raises(PyroMindAPIError) as failure:
+            submit_workflow(
+                direct_sdk, {"name": "one", "nodes": [], "edges": []}, out_id="ctx"
+            )
+    message = str(failure.value)
+    assert "Studio 工作流并发配额已满" in message
+    assert f"已占用 {used}/{limit}" in message
+    assert "Running" in message and "Pending" in message
+    assert "未创建" in message and "重试" in message
+    assert failure.value.status_code == 400
+    assert failure.value.response is None
+    captured = capsys.readouterr()
+    assert "fakeKey" not in message + caplog.text + captured.out + captured.err
+    assert len(studio_http.requests) == 1
+
+
 @pytest.mark.parametrize("status", [403, 503])
 def test_create_failure_does_not_retry(studio_http, direct_sdk, status, caplog, capsys):
     studio_http.responses.append((status, {"message": PRIVATE_SUBMISSION_DETAILS}))

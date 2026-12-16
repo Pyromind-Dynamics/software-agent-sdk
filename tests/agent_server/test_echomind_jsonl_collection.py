@@ -140,6 +140,49 @@ def test_explicit_image_ground_truth_is_snapshotted_without_rewriting_other_gt(
     }
 
 
+def test_message_images_follow_the_frozen_top_level_images(collection_storage):
+    storage, files = collection_storage
+    files[to_storage_api_path(SOURCE)] = jsonl(
+        {
+            "id": "pcb-1",
+            "prompt": "Inspect these images",
+            "gt": {"result": "pass"},
+            "images": ["a.png", "b.png"],
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "image": "/workspace/data/a.png"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "b.png", "detail": "high"},
+                        },
+                        {"type": "text", "text": "Compare a.png and b.png"},
+                    ],
+                },
+                {"role": "assistant", "content": "pass"},
+            ],
+        }
+    )
+    files["/data/a.png"] = b"first-image"
+    files["/data/b.png"] = b"second-image"
+
+    source = prepare(storage)
+
+    row = json.loads(files[to_storage_api_path(source.train_uri)])
+    first, second = row["images"]
+    assert files[to_storage_api_path(first)] == b"first-image"
+    assert files[to_storage_api_path(second)] == b"second-image"
+    assert row["messages"][0]["content"] == [
+        {"type": "image", "image": first},
+        {"type": "image_url", "image_url": {"url": second, "detail": "high"}},
+        {"type": "text", "text": "Compare a.png and b.png"},
+    ]
+    assert row["messages"][1]["content"] == "pass"
+    assert row["gt"] == {"result": "pass"}
+    assert prepare(storage) == source
+
+
 def test_numeric_sample_id_is_preserved_as_a_stable_string(collection_storage):
     storage, files = collection_storage
     files[to_storage_api_path(SOURCE)] = jsonl(

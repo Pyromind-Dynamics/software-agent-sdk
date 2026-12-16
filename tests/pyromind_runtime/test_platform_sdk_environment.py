@@ -30,6 +30,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SDK_REMOTE_STORAGE_TOOL_NAMES,
 )
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
+from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
 from pyromind_common.platform.workflows import submit_validated_workflow
 from pyromind_common.tools.data_preparation.platform_submit import (
     TASK_ASSOCIATION_DIRNAME,
@@ -1666,6 +1667,150 @@ async def test_native_eval_validation_precedes_job_and_registration(
     )
     assert receipt["phase"] == "failed"
     validate.assert_not_awaited()
+
+
+async def test_frozen_reward_rejects_explicit_scoring_repair(eval_session):
+    adapter, session, ledger, exchange = eval_session
+    adapter.set_evaluation_reward_reader(
+        AsyncMock(return_value={"directory": "/reward", "manifest_sha256": "a" * 64})
+    )
+    with pytest.raises(ValueError, match="Frozen Reward"):
+        await adapter._checkpoint_eval(
+            session,
+            {
+                "kind": "checkpoint",
+                "training_run": "project:train:1",
+                "node_id": "eval",
+                "checkpoint": "/workspace/checkpoint-10",
+                "model_path": "/workspace/checkpoint-10",
+                "step": 10,
+                "sample_data": "/workspace/val.jsonl",
+                "recipe": "pcb",
+                "rubric": "Score JSON arrays",
+                "gpu_product": "NVIDIA-H20",
+                "attempt": 2,
+                "scoring_script_path": "public_data/score.py",
+            },
+        )
+    exchange.assert_not_awaited()
+    assert not ledger.attempts(
+        session.context.user_id,
+        session.session_id,
+        session.config["resource_scope"],
+        session.context.x_cluster,
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "repairs", "scoring_script_path"),
+    [
+        ({"model": "display-name"}, True, None),
+        ({"model_path": "/workspace/other-model"}, False, None),
+        ({"model": "display-name"}, True, "public_data/eval_repair/score.py"),
+        ({"model_path": "/workspace/other-model"}, False, "public_data/score.py"),
+    ],
+)
+async def test_local_checkpoint_retry_uses_the_failed_script_for_repair(
+    eval_session, monkeypatch, changes, repairs, scoring_script_path
+):
+    adapter, session, ledger, _ = eval_session
+    request = CheckpointEvalRequest(
+        kind="checkpoint",
+        training_run="project:train:1",
+        node_id="eval",
+        checkpoint="/workspace/checkpoint-10",
+        model_path="/workspace/checkpoint-10/merged",
+        step=10,
+        sample_data="/workspace/val.jsonl",
+        recipe="pcb",
+        rubric="Score JSON arrays",
+        gpu_product="NVIDIA-H20",
+    )
+    original, _ = ledger.register(
+        owner=session.context.user_id,
+        conversation=session.session_id,
+        project=session.config["resource_scope"],
+        route=session.context.x_cluster,
+        training_run=request.training_run,
+        node=request.node_id,
+        checkpoint=request.checkpoint,
+        step=request.step,
+        kind=request.kind,
+        attempt=request.attempt,
+        config=request.model_dump(exclude={"operation", "expected_cluster"}),
+    )
+    failed_sha = "a" * 64
+    ledger.record(
+        original,
+        {
+            "phase": "failed",
+            "run_id": "123",
+            "task_status": "Failed",
+            "error": "Invalid ground truth JSON",
+            "script_sha256": failed_sha,
+        },
+    )
+    work = Mock()
+    work.read.return_value = {}
+    work.restore_script.return_value = True
+    work.submit.return_value = {"phase": "submitted", "run_id": "124"}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+
+    async def stage(scope, kind, evidence, context, submit, role):
+        return await submit("submit_checkpoint", {})
+
+    stage_runner = AsyncMock(side_effect=stage)
+    repaired = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "samples = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+    )
+    read_script = AsyncMock(return_value=repaired)
+    monkeypatch.setattr(adapter, "_stage_runner", stage_runner)
+    monkeypatch.setattr(adapter, "_read_session_workspace_text", read_script)
+    retry = {**request.model_dump(), **changes, "attempt": 2}
+    if scoring_script_path is not None:
+        retry["scoring_script_path"] = scoring_script_path
+    scope = (
+        session.context.user_id,
+        session.session_id,
+        session.config["resource_scope"],
+        session.context.x_cluster,
+    )
+    if scoring_script_path is not None and not repairs:
+        with pytest.raises(ValueError, match="matching failed checkpoint attempt"):
+            await adapter._checkpoint_eval(session, retry)
+        read_script.assert_not_awaited()
+        work.submit.assert_not_called()
+        assert [row["id"] for row in ledger.attempts(*scope)] == [original]
+        return
+    if scoring_script_path is not None:
+        read_script.return_value = "invalid python !!!"
+        result = await adapter._checkpoint_eval(session, retry)
+        assert result["phase"] == "script_validation_failed"
+        assert [row["id"] for row in ledger.attempts(*scope)] == [original]
+        work.submit.assert_not_called()
+        read_script.reset_mock()
+        read_script.return_value = repaired
+    result = await adapter._checkpoint_eval(session, retry)
+
+    assert result["run_id"] == "124"
+    expected = failed_sha if repairs else None
+    if scoring_script_path is None:
+        work.restore_script.assert_called_once_with(exclude_sha256=expected)
+        read_script.assert_not_awaited()
+    else:
+        stage_runner.assert_not_awaited()
+        work.restore_script.assert_not_called()
+        read_script.assert_awaited_once_with(
+            session, scoring_script_path, max_bytes=1024 * 1024
+        )
+        assert work.submit.call_args.args[-1] == repaired
+        assert work.submit.call_args.kwargs["use_repair_script"] is True
+    assert work.submit.call_args.kwargs["failed_script_sha256"] == expected
 
 
 @pytest.mark.parametrize("attempt", [1, 2, 3, 4, 40])

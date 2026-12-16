@@ -24,7 +24,7 @@ from pyromind_sdk import (
     DslSubmissionValidationError,
     PyroMindAPIClient,
 )
-from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.base import PyroMindAPIError, payload_error_detail
 from pyromind_sdk.client.models import (
     TrainingTaskCreateRequest,
     TrainingTaskCreateResponse,
@@ -144,6 +144,25 @@ _SUBMISSION_ERROR_CATEGORIES = {
     "ValidationError": "unknown",
     "ValueError": "unknown",
 }
+
+
+def _submission_rejection_message(error: PyroMindAPIError) -> str:
+    # Only expose counts from the known Studio quota error. Other fields may
+    # contain worker credentials echoed from the request.
+    _, message = payload_error_detail(error.response)
+    quota = re.fullmatch(
+        r"Instance quota exceeded: studio allows (?P<limit>[0-9]+) instances?, "
+        r"already have (?P<used>[0-9]+)",
+        message,
+    )
+    if quota:
+        return (
+            "Studio 工作流并发配额已满，本次未创建任务。"
+            f"当前已占用 {quota['used']}/{quota['limit']} 个名额"
+            "（运行中 Running 和排队中 Pending 均计入）。"
+            "请等有空余名额后，使用原工作流重试。"
+        )
+    return "Platform rejected the submission; inspect validation and permissions"
 
 
 def _submission_diagnostic(error: Exception, base_url: str) -> str:
@@ -868,7 +887,7 @@ def submit_workflow(
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             raise PyroMindAPIError(
-                "Platform rejected the submission; inspect validation and permissions",
+                _submission_rejection_message(exc),
                 status_code=exc.status_code,
             ) from None
         diagnostic = _submission_diagnostic(exc, client.studio.base_url)

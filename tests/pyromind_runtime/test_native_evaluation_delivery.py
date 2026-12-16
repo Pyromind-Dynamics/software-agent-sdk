@@ -74,6 +74,7 @@ def _publish_serving_copy(
     "evidence",
     [
         "submitted",
+        "submitted_with_report",
         "failed",
         "wrong_owner",
         "wrong_project",
@@ -137,7 +138,14 @@ async def test_independent_model_eval_tracks_its_execution_and_scope(
                             },
                             {"name": "dataset", "resource_id": "data"},
                         ],
-                        "outputs": [{"name": "predictions", "kind": "evaluation"}],
+                        "outputs": [
+                            {"name": "predictions", "kind": "evaluation"},
+                            *(
+                                [{"name": "report", "kind": "report"}]
+                                if evidence == "submitted_with_report"
+                                else []
+                            ),
+                        ],
                     },
                 ],
             },
@@ -279,7 +287,12 @@ async def test_independent_model_eval_tracks_its_execution_and_scope(
             config=config,
         )
         assert not await runtime._current_evaluation_failure(store, context, key)
-    if evidence not in {"submitted", "failed", "registered_copy"}:
+    if evidence not in {
+        "submitted",
+        "submitted_with_report",
+        "failed",
+        "registered_copy",
+    }:
         assert progress == {}
         return
     assert set(progress) == {run.run_id}

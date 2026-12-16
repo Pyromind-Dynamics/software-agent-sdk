@@ -193,6 +193,7 @@ class CheckpointEvalRequest(BaseModel):
     frozen_reward: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    scoring_script_path: str | None = Field(default=None, exclude=True, max_length=512)
 
     @model_validator(mode="before")
     @classmethod
@@ -247,6 +248,27 @@ class CheckpointEvalRequest(BaseModel):
                 or ".." in PurePosixPath(value).parts
             ):
                 raise ValueError("Use a bound /workspace model or checkpoint")
+        return self
+
+    @model_validator(mode="after")
+    def verify_scoring_script_path(self):
+        if self.scoring_script_path is None:
+            return self
+        path = PurePosixPath(self.scoring_script_path)
+        if self.operation != "submit" or self.kind != "checkpoint" or self.attempt < 2:
+            raise ValueError(
+                "A scoring script file requires an explicit checkpoint retry"
+            )
+        if (
+            str(path) != self.scoring_script_path
+            or not path.is_relative_to("public_data")
+            or ".." in path.parts
+            or "\\" in self.scoring_script_path
+            or path.suffix != ".py"
+        ):
+            raise ValueError(
+                "Use a Python file under this conversation's public_data directory"
+            )
         return self
 
 
@@ -650,7 +672,10 @@ class InvalidEvaluationScript(ValueError):
 
 
 def executable_evaluation_script(
-    content: str, *, require_sample_loader: bool = False
+    content: str,
+    *,
+    require_sample_loader: bool = False,
+    replace_embedded_loader: bool = False,
 ) -> str:
     # A tool call can double-escape a complete file into one line. A leading
     # shebang then makes the whole payload a Python comment, which parses cleanly.
@@ -668,6 +693,9 @@ def executable_evaluation_script(
     try:
         module = ast.parse(content, filename="score.py")
         if require_sample_loader:
+            if replace_embedded_loader:
+                content = authored_scoring_script(content)
+                module = ast.parse(content, filename="score.py")
             content = embed_evaluation_sample_loader(content, module)
             module = ast.parse(content, filename="score.py")
         compile(module, "score.py", "exec")
@@ -686,6 +714,27 @@ def executable_evaluation_script(
     ]
     if issues:
         raise InvalidEvaluationScript("\n".join(issues[:8]))
+    return content
+
+
+def validated_submission_script(
+    script: str | None,
+    *,
+    failed_script_sha256: str | None,
+    require_sample_loader: bool,
+    use_repair_script: bool,
+) -> str:
+    if not script or len(script.encode()) > 1024 * 1024:
+        raise InvalidEvaluationScript(
+            "Provide a complete Python scoring script up to 1 MB"
+        )
+    content = executable_evaluation_script(
+        script,
+        require_sample_loader=require_sample_loader,
+        replace_embedded_loader=use_repair_script,
+    )
+    if digest(content) == failed_script_sha256:
+        raise InvalidEvaluationScript("Repair requires a changed scoring script")
     return content
 
 
@@ -746,7 +795,18 @@ def authored_scoring_script(content: str) -> str:
                 isinstance(node, ast.FunctionDef) for node in group
             ):
                 lines = content.splitlines(keepends=True)
-                del lines[group[0].lineno - 1 : group[-1].end_lineno]
+                start, end = group[0].lineno - 1, group[-1].end_lineno
+                # Remove the two separators inserted around the loader as well,
+                # so exporting and reloading a script preserves its checksum.
+                if (
+                    start
+                    and end
+                    and lines[start - 1] == "\n"
+                    and lines[end : end + 1] == ["\n"]
+                ):
+                    start -= 1
+                    end += 1
+                del lines[start:end]
                 return "".join(lines)
     return content
 
@@ -902,6 +962,7 @@ class CheckpointEvaluation:
         script: str | None,
         *,
         failed_script_sha256: str | None = None,
+        use_repair_script: bool = False,
         validate_html: Callable[[EvaluationHtml], dict] | None = None,
         require_sample_loader: bool = False,
     ) -> dict:
@@ -930,18 +991,17 @@ class CheckpointEvaluation:
                     content = executable_evaluation_script(original)
                 except InvalidEvaluationScript:
                     content = ""
-                if not content or digest(content) == failed_script_sha256:
-                    if not script or len(script.encode()) > 1024 * 1024:
-                        raise InvalidEvaluationScript(
-                            "Provide a complete Python scoring script up to 1 MB"
-                        )
-                    content = executable_evaluation_script(
-                        script, require_sample_loader=require_sample_loader
+                if (
+                    use_repair_script
+                    or not content
+                    or digest(content) == failed_script_sha256
+                ):
+                    content = validated_submission_script(
+                        script,
+                        failed_script_sha256=failed_script_sha256,
+                        require_sample_loader=require_sample_loader,
+                        use_repair_script=use_repair_script,
                     )
-                    if digest(content) == failed_script_sha256:
-                        raise InvalidEvaluationScript(
-                            "Repair requires a changed scoring script"
-                        )
                 if content != original or not self.script.is_file():
                     self._store_script(content, upload=content != original)
         api = client.evaluations
@@ -1301,10 +1361,28 @@ class CheckpointEvaluation:
                 hosted=False,
                 storage_assets=storage_assets,
             )
-            template = render_evaluation(layout, records, hosted=True)
+            hosted_asset_paths = {
+                key: path
+                for key in storage_assets
+                if (
+                    path := _published_eval_asset(
+                        state["run_id"], key.rsplit(":", 1)[-1]
+                    )
+                )
+            }
+            template = render_evaluation(
+                layout, records, hosted=True, storage_assets=hosted_asset_paths
+            )
             if validate_html:
                 result["report_browser_validation"] = validate_html(
-                    EvaluationHtml(template, report, records, output, storage_assets)
+                    EvaluationHtml(
+                        template,
+                        report,
+                        records,
+                        output,
+                        storage_assets,
+                        hosted_asset_paths,
+                    )
                 )
             self.storage.write(
                 output + "/metrics.json",
@@ -1509,7 +1587,9 @@ def stage_report_assets(
         for asset in sorted(report_media_paths([record])):
             path = PurePosixPath(asset)
             reference = asset
-            if not path.is_absolute() and atif_path.is_relative_to("/workspace"):
+            if published := _published_eval_asset(run_id, asset):
+                path = PurePosixPath(published)
+            elif not path.is_absolute() and atif_path.is_relative_to("/workspace"):
                 if ".." not in atif_path.parts:
                     path = atif_path.parent / path
             source = str(path)
@@ -1556,3 +1636,11 @@ def stage_report_assets(
         for key, source in references.items()
         if source not in missing
     }, len(missing)
+
+
+def _published_eval_asset(run_id: int, reference: str) -> str | None:
+    # The platform rewrites uploaded images to run-scoped asset IDs even when
+    # the ATIF files are saved in per-sample directories.
+    if re.fullmatch(r"assets/asset_[0-9a-f]{32}", reference):
+        return "/workspace" + run_output_path(run_id, reference)
+    return None

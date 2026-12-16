@@ -372,20 +372,25 @@ def consolidation_context(
         )
     else:
         raise ValueError("Dataset needs a confirmed source in its recipe or baseline.")
+    if native is not None and native.config.frozen_reward is not None:
+        validation_dataset = native_validation_dataset(native)
+    else:
+        validation_dataset = _approved_path(
+            by_type["evaluator"],
+            names=MODEL_EVALUATION_DATA_INPUTS,
+            evaluation_role="dataset",
+            plan_task_id=eval_reference.task_id if eval_reference else None,
+            optional=native is not None,
+        )
+        if validation_dataset is None and native is not None:
+            validation_dataset = native_validation_dataset(native)
     data = {
         "project_id": project.project.project_id,
         "evidence": evidence.model_dump(mode="json"),
         "source_graph_sha256": _source_graph_digest(project.graph),
         "source_batch": _approved_path(by_type["dataset"], source_path=dataset_source),
         "base_model": _approved_path(by_type["train"], names={"base_model"}),
-        "validation_dataset": native_validation_dataset(native)
-        if native is not None and native.config.frozen_reward is not None
-        else _approved_path(
-            by_type["evaluator"],
-            names=MODEL_EVALUATION_DATA_INPUTS,
-            evaluation_role="dataset",
-            plan_task_id=eval_reference.task_id if eval_reference else None,
-        ),
+        "validation_dataset": validation_dataset,
     }
     train_receipt = receipts.get("sdk:" + evidence.train.task_id)
     reader = sft_reader(train_receipt.workflow) if train_receipt else None

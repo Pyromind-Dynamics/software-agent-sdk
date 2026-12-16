@@ -872,11 +872,13 @@ def checkpoint_test_execution(
     model_copies: frozenset[tuple[str, str]] = frozenset(),
 ) -> ExperimentExecutionView | None:
     """Project a native independent test onto the approved Eval attempt."""
-    if len(task.outputs) != 1 or task.outputs[0].kind not in {
+    data_outputs = [output for output in task.outputs if output.kind != "report"]
+    if len(data_outputs) != 1 or data_outputs[0].kind not in {
         "evaluation",
         "trajectory",
     }:
         return None
+    [evaluation_output] = data_outputs
     candidates = []
     for row in attempts:
         if (
@@ -982,8 +984,8 @@ def checkpoint_test_execution(
         updates.update(
             state="succeeded",
             execution_outputs={
-                task.outputs[0].name: predictions
-                if task.outputs[0].kind == "trajectory"
+                evaluation_output.name: predictions
+                if evaluation_output.kind == "trajectory"
                 else from_storage_api_path(metrics)
             },
             report_state="ready",

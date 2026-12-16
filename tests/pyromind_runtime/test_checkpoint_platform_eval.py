@@ -452,6 +452,53 @@ def test_failed_evaluation_can_publish_new_script_version_for_later_steps(enviro
     ]
 
 
+def test_explicit_checkpoint_repair_freezes_the_file_and_keeps_attempt_identity(
+    environment,
+):
+    request, storage, create, client = environment
+    storage["/data/valid.jsonl"] = b'{"id":"one"}\n'
+    original = create(request).submit(client, "print('cached')")
+    settings = {**request.model_dump(), "attempt": 2}
+    retry_request = CheckpointEvalRequest.model_validate(
+        {**settings, "scoring_script_path": "public_data/eval_repair/score.py"}
+    )
+    retry = create(retry_request)
+    assert retry.key == create(CheckpointEvalRequest.model_validate(settings)).key
+    with pytest.raises(ValueError, match="public_data"):
+        CheckpointEvalRequest.model_validate(
+            {**settings, "scoring_script_path": "public_data/../score.py"}
+        )
+    with pytest.raises(ValueError, match="explicit checkpoint retry"):
+        CheckpointEvalRequest.model_validate(
+            {**settings, "attempt": 1, "scoring_script_path": "public_data/score.py"}
+        )
+
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "samples = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+    )
+    previously_exported = executable_evaluation_script(
+        source, require_sample_loader=True
+    )
+    client.evaluations.create_run.return_value = {"id": 9}
+    repaired = retry.submit(
+        client,
+        previously_exported,
+        failed_script_sha256=original["script_sha256"],
+        use_repair_script=True,
+        require_sample_loader=True,
+    )
+    submitted = client.evaluations.create_job.call_args.args[0].script_content
+    assert submitted.count("def echomind_load_samples(") == 1
+    assert submitted == previously_exported
+    assert retry.previous_script(repaired["script_sha256"]) == submitted
+    assert (
+        retry.submit(client, "raise RuntimeError", use_repair_script=True) == repaired
+    )
+    assert client.evaluations.create_job.call_count == 2
+
+
 def test_no_second_post_after_uncertain_run(environment):
     request, _, create, client = environment
     work = create(request)
@@ -1049,6 +1096,42 @@ def test_report_assets_copy_from_the_owner_mount_before_sdk_download(
     copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
     client.evaluations.read_asset.assert_not_called()
     assert missing == 0
+
+
+def test_report_uses_run_root_for_platform_published_assets(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    atif_path = "/workspace/evaluations/output/runs/8/atif/sample/atif.json"
+    asset = f"assets/asset_{'a' * 32}"
+    published = f"/workspace/evaluations/output/runs/8/{asset}"
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {
+        "atifs": [
+            {"path": atif_path, "atif": {"steps": [], "extra": {"image": asset}}}
+        ],
+    }
+    copy = Mock(return_value={published.removeprefix("/workspace")})
+    validate = Mock(return_value={"engine": "chromium"})
+    result = work.inspect(client, copy_assets=copy, validate_html=validate)
+
+    assert result["phase"] == "report_ready"
+    candidate = validate.call_args.args[0]
+    key = f"{atif_path}:{asset}"
+    assert candidate.hosted_asset_paths == {key: published}
+    assert candidate.storage_assets[key].startswith("workspace-assets/")
+    assert published in candidate.hosted
+    copy.assert_called_once_with(
+        {
+            published.removeprefix(
+                "/workspace"
+            ): f"/evaluations/reports/run-8/{candidate.storage_assets[key]}"
+        }
+    )
+    client.evaluations.read_asset.assert_not_called()
 
 
 def test_extensionless_images_require_explicit_image_context():

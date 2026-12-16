@@ -89,10 +89,12 @@ def validate(directory: Path) -> dict:
         digests[name] = checksum
 
     hosted_assets = {}
+    hosted_asset_paths = spec.get("hosted_asset_paths", {})
     for key, target in spec["storage_assets"].items():
         record, separator, asset = key.rpartition(":")
         parent = PurePosixPath(record).parent
-        hosted_assets[str(parent / asset) if separator else key] = target
+        default = str(parent / asset) if separator else key
+        hosted_assets[hosted_asset_paths.get(key, default)] = target
 
     def serve_asset(route, name):
         if storage is not None:
