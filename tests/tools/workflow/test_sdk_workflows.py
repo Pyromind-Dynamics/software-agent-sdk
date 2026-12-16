@@ -8,6 +8,7 @@ import shlex
 import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -23,7 +24,12 @@ from pyromind_common.platform.credentials import (
     materialize_runtime_environment,
     runtime_environment_prefix,
 )
-from pyromind_common.platform.evaluation_core import inference_command_template
+from pyromind_common.platform.evaluation import stage_evaluation
+from pyromind_common.platform.evaluation_core import (
+    EvaluationOptions,
+    inference_command_template,
+)
+from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
 from pyromind_common.platform.reward_worker import bind_training_rewards
 from pyromind_common.platform.workflow_replay import render_workflow_template
 from pyromind_common.platform.workflows import (
@@ -75,6 +81,44 @@ def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch, data):
             out_id="signed",
         )
     client.studio.create.assert_not_called()
+
+
+def test_managed_init_rescore_cannot_replace_checkpoint_eval(
+    tmp_path, monkeypatch, direct_sdk, studio_http
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"baseline_score":"signed"}')
+    entry = dict(step=0, path="/init/predictions.jsonl", sha256="b" * 64)
+    options = EvaluationOptions(
+        operation="score", input_path="/init", source_manifest_path="source.json"
+    )
+
+    def stage(role):
+        (tmp_path / "source.json").write_text(
+            json.dumps({"schema_version": 2, "evaluations": [dict(entry, role=role)]})
+        )
+        return stage_evaluation(
+            options,
+            files=LocalFiles(tmp_path),
+            run_id=uuid4(),
+            runtime_dir=Path(__file__).resolve().parents[3]
+            / ".agents/skills/inference-evaluation/scripts",
+            staging=StagingDirectory(tmp_path / "score", "/workspace/score"),
+            frozen_reward={"directory": "/new", "manifest_sha256": "a" * 64},
+        )
+
+    with pytest.raises(PermissionError, match="run_checkpoint_eval"):
+        stage("checkpoint")
+    staged = stage("baseline")
+    graph = DslConverter().from_python(staged.dsl, name=staged.name)
+    with pytest.raises(PermissionError, match="run_checkpoint_eval"):
+        submit_workflow(direct_sdk, graph, out_id="other")
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "201", "name": staged.name, "status": "Pending"}})
+    )
+    assert submit_workflow(direct_sdk, graph, out_id="signed").task_id == "201"
+    assert len(studio_http.requests) == 1
 
 
 @pytest.mark.parametrize(
@@ -579,6 +623,11 @@ def _inference_graph(output="/workspace/datasets/eval/run with spaces"):
         "training_plan",
         "evaluation_only",
         "other_context",
+        "nested",
+        "scoped_runs",
+        "custom_staging_root",
+        "wrong_run_directory",
+        "other_conversation",
         "other_run",
         "prior_score",
         "write_error",
@@ -591,7 +640,14 @@ def test_sdk_saves_only_the_accepted_prepare_init(
     monkeypatch.setenv("PYROMIND_PREPARATION_CONVERSATION_ID", "conversation")
     monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"evaluation": "signed-init"}')
     run = "a9b8474f-3279-4d90-8924-ad0283d9fda2"
-    output = f"/workspace/.pyromind-agent/conversation/public_data/init/runs/{run}"
+    owner = "other" if scenario == "other_conversation" else "conversation"
+    base = f"/workspace/.pyromind-agent/{owner}/public_data"
+    if scenario in {"nested", "other_conversation"}:
+        base += "/experiment"
+    folder_name = "experiment" if scenario == "scoped_runs" else "init"
+    staging = "init_runs" if scenario == "custom_staging_root" else "runs"
+    leaf = "other-" + run if scenario == "wrong_run_directory" else run
+    output = f"{base}/{folder_name}/{staging}/{leaf}"
     graph, paths = _inference_graph(output)
     prompt = "根据图中尺寸回答问题。"
     scored = scenario == "evaluation_only"
@@ -638,7 +694,13 @@ def test_sdk_saves_only_the_accepted_prepare_init(
     if scenario == "prior_score":
         assert json.loads(receipt.read_bytes())["score"] == {"task_id": "20"}
         return
-    if scenario in {"other_context", "other_run", "write_error"}:
+    if scenario in {
+        "other_context",
+        "other_run",
+        "wrong_run_directory",
+        "other_conversation",
+        "write_error",
+    }:
         assert not receipt.exists()
         if scenario == "write_error":
             assert "accepted Init task 2659" in caplog.text
@@ -650,7 +712,7 @@ def test_sdk_saves_only_the_accepted_prepare_init(
         "source_path": "/workspace/samples/init set.jsonl",
         "output_dir": output,
         "task_prompt": prompt,
-        "purpose": scenario,
+        "purpose": "evaluation_only" if scored else "training_plan",
     }
 
 

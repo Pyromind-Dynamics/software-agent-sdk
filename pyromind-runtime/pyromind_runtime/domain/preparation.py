@@ -144,6 +144,12 @@ class ProjectPlanRevision(ContractModel):
     plan_sequence: int
     plan: ExperimentContext
     entry_task: DelegateExperimentTask
+    reward_approval_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    baseline_score: BaselineScore | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class PreparationState(ContractModel):
@@ -153,6 +159,13 @@ class PreparationState(ContractModel):
         default_factory=dict, exclude_if=lambda value: not value
     )
     revision: int = 0
+    # Reviewing a candidate advances the storage revision, not the executing plan.
+    active_plan_sequence: int | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    next_reward_approval_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     phase: Literal["collecting", "planning", "ready", "active"] = "collecting"
     plan: ExperimentContext | None = None
     entry_task: DelegateExperimentTask | None = None
@@ -182,6 +195,18 @@ class PreparationState(ContractModel):
     reward_approval_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    @property
+    def plan_sequence(self) -> int:
+        return self.active_plan_sequence or self.revision
+
+    @property
+    def next_reward(self) -> RewardBundle | None:
+        if self.reward_review and (
+            self.reward_review.bundle.approval_id == self.next_reward_approval_id
+        ):
+            return self.reward_review.bundle
+        return None
 
     def planning_evidence(self) -> BaselineJob | None:
         baseline = self.baseline
@@ -302,6 +327,12 @@ class ProjectView(ContractModel):
     )
 
 
+class BaselineScoreReceipt(ContractModel):
+    run_id: str
+    task_id: str
+    output_dir: str
+
+
 class SetIterationPlan(SetPreparationPlan):
     """Start an authorized next plan in this Project after current work settles.
 
@@ -310,6 +341,13 @@ class SetIterationPlan(SetPreparationPlan):
     """
 
     start_execution: bool = True
+    baseline_score: BaselineScoreReceipt | None = Field(
+        default=None,
+        description=(
+            "For a revised Reward, supply its reward_approval_id and the successful "
+            "Studio receipt for rescoring the original Init predictions."
+        ),
+    )
 
     @model_validator(mode="after")
     def requires_execution(self):
@@ -345,4 +383,5 @@ class ReviewRewardCases(ContractModel):
 
 PREPARATION_REVIEW_TOOLS = {
     "review_reward_cases": ReviewRewardCases,
+    "review_iteration_reward": ReviewRewardCases,
 }

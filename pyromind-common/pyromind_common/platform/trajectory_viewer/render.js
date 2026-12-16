@@ -15,6 +15,8 @@
   };
   const hostedPath = (asset, recordPath) => {
     if (storagePath(asset) || !recordPath || !allowed(recordPath)) return asset;
+    const run = recordPath.match(/^\/workspace\/evaluations\/output\/runs\/\d+\//);
+    if (run && /^assets\/asset_[0-9a-f]{32}(?:\.\w+)?$/.test(asset)) return run[0] + asset;
     const lastSlash = recordPath.lastIndexOf("/");
     return lastSlash < 0 ? asset : recordPath.slice(0, lastSlash + 1) + asset;
   };

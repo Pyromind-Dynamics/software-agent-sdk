@@ -61,9 +61,9 @@ from pyromind_common.platform.training_data import (
 )
 from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
-    has_prediction_scorer,
     inference_runtime_paths,
     init_inference,
+    prediction_scorers,
     validate_persistent_output_paths,
 )
 from pyromind_common.platform.workflow_replay import (
@@ -734,6 +734,20 @@ def _matches_validated_dsl(
     return workflow_sha256(source) == workflow_sha256(expected)
 
 
+def require_baseline_score(definition: dict[str, Any]) -> None:
+    entries = definition.get("source_manifest", {}).get("evaluations", [])
+    if (
+        not definition.get("frozen_reward")
+        or len(entries) != 1
+        or entries[0].get("role") != "baseline"
+        or entries[0].get("step") != 0
+        or entries[0].get("dataset_role", "validation") != "validation"
+    ):
+        raise PermissionError(
+            "Only rescore Init. Use run_checkpoint_eval for checkpoints."
+        )
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -811,9 +825,19 @@ def submit_workflow(
             raise ValueError(
                 "The training graph output_path differs from the Eval watch"
             )
-    if managed_eval and (
+    scoring = list(prediction_scorers(workflow.get("nodes"))) if managed_eval else []
+    if managed_eval and out_id == addresses.get("baseline_score"):
+        if len(scoring) != 1 or len(workflow["nodes"]) != 1:
+            raise PermissionError("The baseline address requires one Init scoring job")
+        command = scoring[0]
+        output = command[command.index("--output-dir") + 1]
+        root = Path(WORKSPACE_ROOT) / to_storage_api_path(output).lstrip("/")
+        require_baseline_score(
+            json.loads((root / "prediction_evaluation.json").read_bytes())
+        )
+    elif managed_eval and (
         inference_runtime_paths(workflow.get("nodes"))
-        or has_prediction_scorer(workflow.get("nodes", []))
+        or scoring
         or any(
             node.get("data", {}).get("nodeType") == "ModelEvalApiNode"
             for node in workflow.get("nodes", [])

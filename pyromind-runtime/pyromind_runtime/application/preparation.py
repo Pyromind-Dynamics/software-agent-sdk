@@ -25,6 +25,7 @@ from pyromind_runtime.domain.experiment_plans import (
     WorkflowPlan,
 )
 from pyromind_runtime.domain.preparation import (
+    BaselineScore,
     PreparationPolicy,
     PreparationState,
     ProjectPlanRevision,
@@ -251,6 +252,7 @@ class Preparations:
         policy: PreparationPolicy,
         expected_revision: int,
         *,
+        verified_score: BaselineScore | None = None,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
         require_checkpoint_eval: bool = False,
     ) -> PreparationState:
@@ -260,21 +262,53 @@ class Preparations:
         if current.revision != expected_revision:
             raise PlanConflictError("Project plan changed; refresh before continuing")
         previous = ProjectPlanRevision(
-            plan_sequence=current.revision,
+            plan_sequence=current.plan_sequence,
             plan=current.plan,
             entry_task=current.entry_task,
+            reward_approval_id=current.reward_approval_id,
+            baseline_score=current.baseline.scoring if current.baseline else None,
         )
         history = (*current.plan_history, previous)
         used = {task.id for revision in history for task in revision.plan.tasks}
         if used.intersection(task.id for task in request.plan.tasks):
             raise ValueError("use new task IDs for a new iteration")
+        if request.baseline_score is not None:
+            reward = current.next_reward
+            if not reward or request.reward_approval_id != reward.approval_id:
+                raise ValueError("The revised Reward requires its user approval")
+            if not current.baseline or not verified_score:
+                raise ValueError("Missing verified baseline scores for the new Reward")
+            baseline = current.baseline.model_copy(update={"scoring": verified_score})
+            require_frozen_baseline_score(baseline, reward)
+            current = current.model_copy(
+                update={
+                    "approved_reward": reward,
+                    "training_method": "rubric_rl",
+                    "baseline": baseline,
+                }
+            )
+        elif (
+            current.next_reward
+            and request.reward_approval_id in (None, current.next_reward_approval_id)
+            and (request.training_method or current.training_method) == "rubric_rl"
+        ):
+            raise ValueError("Rescore the Init predictions and supply baseline_score")
         updated = self._build_plan(
             current,
             request,
             policy,
             training_verifier=training_verifier,
             require_checkpoint_eval=require_checkpoint_eval,
-        ).model_copy(update={"phase": "active", "plan_history": history})
+        ).model_copy(
+            update={
+                "phase": "active",
+                "plan_history": history,
+                "active_plan_sequence": previous.plan_sequence + 1,
+                "case_review": None,
+                "reward_review": None,
+                "next_reward_approval_id": None,
+            }
+        )
         return self.store.save_iteration(owner, updated, expected_revision)
 
     @staticmethod

@@ -2334,19 +2334,15 @@ class PiAdapter:
             ):
                 work = legacy
                 recorded = legacy_receipt
-            managed_watch = None
-            if (
-                request.operation == "submit"
-                and request.kind == "checkpoint"
-                and request.model_path == request.checkpoint
-            ):
+            scoring_watch = None
+            if request.operation == "submit" and request.kind == "checkpoint":
                 watches = await asyncio.to_thread(
                     ledger.watches,
                     session.context.user_id,
                     route,
                     conversation=session.session_id,
                 )
-                managed_watch = next(
+                scoring_watch = next(
                     (
                         watch
                         for watch in watches
@@ -2357,6 +2353,9 @@ class PiAdapter:
                     ),
                     None,
                 )
+            managed_watch = (
+                scoring_watch if request.model_path == request.checkpoint else None
+            )
             repair_from = None
             if (
                 request.operation == "submit"
@@ -2593,6 +2592,12 @@ class PiAdapter:
                     work.repair_source, str(repair_from.get("script_sha256") or "")
                 )
             if not evidence["script_exists"]:
+                if scoring_watch:
+                    _, criteria = await self._checkpoint_watch_with_criteria(
+                        session, scoring_watch
+                    )
+                    if criteria:
+                        evidence["approved_comparison"] = criteria
                 examples = await asyncio.to_thread(
                     source_sample_examples, work.storage, request.sample_data
                 )
@@ -2640,6 +2645,14 @@ class PiAdapter:
         if self._checkpoint_eval_enabled(session):
             submit_fields = CheckpointEvalRequest.model_json_schema()["properties"]
             submit_fields.pop("frozen_reward", None)
+            # In the combined tool, optional arguments may be omitted. A null
+            # placeholder can be an extra field for a different operation.
+            for field in submit_fields.values():
+                match field.get("anyOf"):
+                    case [schema, {"type": "null"}]:
+                        field.pop("anyOf")
+                        field.pop("default", None)
+                        field.update(schema)
             watch_fields = CheckpointEvalWatch.model_json_schema()["properties"]
             for name in submit_fields.keys() - watch_fields.keys():
                 submit_fields[name]["description"] = "Submit only. Omit for watch."

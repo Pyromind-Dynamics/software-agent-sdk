@@ -487,6 +487,9 @@ export async function createPiSession(
               "Return only JSON with continue (boolean) and next_action (string). " +
               "Set continue=true when authorized work remains and tools can advance it, " +
               "including after clarification or a recoverable tool/configuration failure. " +
+              "Preserve required user decisions in system_instructions. For an unanswered " +
+              "decision, the next action is to request it through the available interaction " +
+              "tool. If already pending or no such tool is available, set continue=false. " +
               "A promise, proposed next step or unexecuted plan does not finish an action request. " +
               "Respect the requested phase: a planning request can finish with a reviewable plan " +
               "and explicit implementation uncertainties. Earlier assistant TODOs do not create " +

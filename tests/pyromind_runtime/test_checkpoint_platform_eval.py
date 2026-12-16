@@ -1080,7 +1080,7 @@ def test_evaluation_html_checks_viewer_structure_and_javascript():
         )
 
 
-@pytest.mark.parametrize("asset", ["images/a.jpg", "image-01"])
+@pytest.mark.parametrize("asset", ["images/a.jpg", "image-01", "assets/preview.jpg"])
 def test_report_assets_copy_from_the_owner_mount_before_sdk_download(
     environment, asset
 ):
@@ -1132,6 +1132,24 @@ def test_report_uses_run_root_for_platform_published_assets(environment):
         }
     )
     client.evaluations.read_asset.assert_not_called()
+
+
+def test_report_shares_run_assets_across_nested_trajectories(environment):
+    _, storage, _, client = environment
+    root = "/evaluations/output/runs/8"
+    asset = "assets/asset_58abcb669ed845a32aad75718645edaa.jpg"
+    paths = [f"/workspace{root}/atif/{name}/atif.json" for name in ("a", "b")]
+    records = [{"path": path, "atif": {"extra": {"image": asset}}} for path in paths]
+    source = f"{root}/{asset}"
+    copied = Mock(return_value={source})
+    result, missing = stage_report_assets(
+        client, storage, 8, "/evaluations/reports/run-8", records, copy_assets=copied
+    )
+    target = result[f"/workspace{source}"]
+    assert all(result[f"{path}:{asset}"] == target for path in paths)
+    copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
+    client.evaluations.read_asset.assert_not_called()
+    assert missing == 0
 
 
 def test_extensionless_images_require_explicit_image_context():

@@ -86,7 +86,9 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
         preparation_store=store,
     )
     adapter.set_preparation_handler(
-        runtime.preparation_call, runtime.preparation_revision
+        runtime.preparation_call,
+        runtime.preparation_revision,
+        runtime.preparation_review,
     )
     adapter.set_version_handler(runtime.version_call, AsyncMock())
     adapter.set_workflow_preparer(runtime.prepare_workflow_execution)

@@ -24,6 +24,9 @@ def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(fixed_actor_resources, "_prepare_cached_file", unpack)
     fixed_actor_resources.prepare_actor_sdk(workspace)
+    upb = tmp_path / "google" / "_upb"
+    upb.mkdir()
+    (upb / "_message.py").write_text("raise AttributeError('incompatible upb')")
     subprocess.run(
         [
             sys.executable,
@@ -32,6 +35,8 @@ def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
             """
 from pathlib import Path
 import google.protobuf
+from google.protobuf.internal import api_implementation
+assert api_implementation.Type() == "python"
 import pyromind_sdk
 from pyromind_sdk import PyroMindAPIClient
 assert Path(google.protobuf.__file__).is_relative_to(Path.cwd())
@@ -39,7 +44,7 @@ assert Path(pyromind_sdk.__file__).is_relative_to(Path.cwd())
 """,
         ],
         cwd=tmp_path,
-        env={"PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": "python"},
+        env={},
         check=True,
     )
 

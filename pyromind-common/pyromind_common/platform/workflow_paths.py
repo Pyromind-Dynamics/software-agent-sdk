@@ -22,6 +22,8 @@ def _scorer_commands(nodes: object, script: str) -> Iterator[list[str]]:
         if not isinstance(command, str) or script not in command:
             continue
         arguments = shlex.split(command)
+        if arguments and arguments[0].startswith("{{pyromind.runtime:"):
+            arguments = arguments[1:]
         if (
             len(arguments) >= 2
             and arguments[0] == "python3"
@@ -30,8 +32,12 @@ def _scorer_commands(nodes: object, script: str) -> Iterator[list[str]]:
             yield arguments
 
 
+def prediction_scorers(nodes: object) -> Iterator[list[str]]:
+    return _scorer_commands(nodes, "evaluate_predictions.py")
+
+
 def has_prediction_scorer(nodes: object) -> bool:
-    return any(_scorer_commands(nodes, "evaluate_predictions.py"))
+    return any(prediction_scorers(nodes))
 
 
 @dataclass(frozen=True)
@@ -91,12 +97,16 @@ def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
         run_id = str(UUID(args["--run-id"]))
         output = args["--output-dir"]
         source = to_agent_storage_path(args["--dataset-path"])
+        if output != to_agent_storage_path(output):
+            return None
     except (ValueError, KeyError):
         return None
-    outputs = (
-        f"{WORKSPACE_ROOT}/.pyromind-agent/{conversation_id}/public_data/init/runs/{run_id}",
-        f"{WORKSPACE_ROOT}/agent-runs/{conversation_id}/baseline/{run_id}",
-    )
+    public = f"{WORKSPACE_ROOT}/.pyromind-agent/{conversation_id}/public_data"
+    baseline = f"{WORKSPACE_ROOT}/agent-runs/{conversation_id}/baseline/{run_id}"
+    # The staging root is caller-selected. The leaf identifies the run.
+    path = PurePosixPath(output)
+    if output != baseline and not (path.is_relative_to(public) and path.name == run_id):
+        return None
     if (
         len(args) != len(flags)
         or args.get("--endpoint") != "$param"
@@ -104,7 +114,6 @@ def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
         or "--frozen-reward" in args
         or "--business-scoring" in args
         or args["--run-id"] != run_id
-        or output not in outputs
         or command[1] != f"{output}/evaluate_inference.py"
         or args["--dataset-path"] != source
         or args.get("--dataset-config") != f"{output}/dataset_config.json"

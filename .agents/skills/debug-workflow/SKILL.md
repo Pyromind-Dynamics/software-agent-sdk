@@ -1,12 +1,9 @@
 ---
 name: debug-workflow
 description: >-
-  对当前 Pyromind 工作流进行测试/调试/debug/试跑，在平台上执行并根据报错修复。
+  在平台试跑用户已授权调试的 Pyromind 工作流，根据报错修复。模型效果测试用 inference-evaluation。
   请求同时包含配置修改时，先用 generate-workflow-dsl 修改并校验，再继续已授权的调试。
   使用固定 test mode 执行，保留实际调试预算与终态回调。
-  用户可能会用"测试"“test”“调试”“debug”“试跑”等任意说法表达同一个诉求：把工作流提交到平台
-  真实跑一次。驱动"触发测试 → Kafka/callback 终态自动续跑会话 → 失败则按报错内容局部修改
-  再测；成功则验证结果并继续原任务中尚未完成的工作"。
 ---
 
 # 测试 / 调试 Pyromind 工作流
@@ -16,13 +13,12 @@ description: >-
 
 ## 入口与准备
 
-先用 `validate_workflow_dsl(test_mode=True)` 校验，
+确认当前 DSL 已存在后，用 `validate_workflow_dsl(test_mode=True)` 校验，
 将返回的 `validated_workflow_path` 原样作为测试校验回执。缺少回执或出现
 `artifact_unavailable` 时，修复问题后重新校验。
 `dsl_path` 缺省为 `public_data/workflow_canvas/workflow.py`。
 
-先确认当前 DSL 已存在；测试提交前先用上述测试模式校验。不要用本地
-bash/Python 执行声明式 `workflow.py`。正式运行使用 workflow-execution，
+不要用本地 bash/Python 执行声明式 `workflow.py`。正式运行使用 workflow-execution，
 不能把测试成功当成已正式发布。
 
 ## 提交与回调

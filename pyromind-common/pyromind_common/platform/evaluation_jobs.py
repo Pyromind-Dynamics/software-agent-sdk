@@ -1582,6 +1582,7 @@ def stage_report_assets(
 ) -> tuple[dict[str, str], int]:
     targets: dict[str, str] = {}
     references: dict[str, str] = {}
+    run_root = PurePosixPath(f"/workspace/evaluations/output/runs/{run_id}")
     for record in records:
         atif_path = PurePosixPath(str(record.get("path") or ""))
         for asset in sorted(report_media_paths([record])):
@@ -1591,7 +1592,14 @@ def stage_report_assets(
                 path = PurePosixPath(published)
             elif not path.is_absolute() and atif_path.is_relative_to("/workspace"):
                 if ".." not in atif_path.parts:
-                    path = atif_path.parent / path
+                    # Only platform-generated asset IDs are run-scoped.
+                    if atif_path.is_relative_to(run_root) and re.fullmatch(
+                        r"assets/asset_[0-9a-f]{32}(?:\.\w+)?", asset
+                    ):
+                        path = run_root / path
+                        references[str(path)] = str(path)
+                    else:
+                        path = atif_path.parent / path
             source = str(path)
             target = (
                 f"workspace-assets/{digest(source)}{path.suffix.lower()}"

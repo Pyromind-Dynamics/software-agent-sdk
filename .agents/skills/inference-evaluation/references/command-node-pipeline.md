@@ -95,6 +95,7 @@ out_id = json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]
 with PyroMindAPIClient(max_retries=0) as client:
     task = submit_validated_workflow(
         client, validated_workflow_path, out_id=out_id,
+        # init_task_prompt=task_prompt,  # 带 GT 评分的 Prepare Init（agent_rubric）必须传入
         replay_declaration_path=replay_declaration_path,
     )
 print(json.dumps({"task_id": task.task_id, "status": task.status}))

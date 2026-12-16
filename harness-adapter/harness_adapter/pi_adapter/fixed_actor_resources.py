@@ -195,7 +195,7 @@ def prepare_actor_sdk(workspace: ActorWorkspace) -> str:
         protobuf_files = protobuf.files
         if not protobuf_files:
             raise RuntimeError("Missing protobuf sources for the Actor SDK")
-        version = f"{sdk.version}-{bundle.version}-{protobuf.version}"
+        version = f"{sdk.version}-{bundle.version}-{protobuf.version}-pure"
         archive = Path(directory) / f"actor-sdk-{version}.zip"
 
         def content() -> bytes:
@@ -215,6 +215,11 @@ def prepare_actor_sdk(workspace: ActorWorkspace) -> str:
                     ):
                         target.write(str(sdk.locate_file(entry)), str(entry))
                 # The Actor can run on a different architecture from the host.
+                # Select pure Python before protobuf probes the image's native upb.
+                target.writestr(
+                    "google/protobuf/internal/_api_implementation.py",
+                    "api_version = 0\n",
+                )
                 for entry in protobuf_files:
                     if (
                         entry.parts[:2] == ("google", "protobuf")

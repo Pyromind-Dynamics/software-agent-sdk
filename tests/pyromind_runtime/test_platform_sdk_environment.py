@@ -1145,9 +1145,11 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     assert (
         "requires_checkpoint_watch=true" in tools["run_checkpoint_eval"]["description"]
     )
-    assert tools["run_checkpoint_eval"]["input_schema"]["properties"]["operation"][
-        "enum"
-    ] == ["submit", "inspect", "watch"]
+    fields = tools["run_checkpoint_eval"]["input_schema"]["properties"]
+    assert fields["operation"]["enum"] == ["submit", "inspect", "watch"]
+    assert fields["step"]["type"] == "integer" and fields["step"]["minimum"] == 0
+    assert fields["gpu_product"]["type"] == "string"
+    assert "frozen_reward" not in fields
     with pytest.raises(ValueError, match="Invalid Eval request"):
         await adapter._runner_request(
             session,
@@ -1313,6 +1315,41 @@ async def watched_checkpoint(eval_session, watch_request):
     }
     attempt, _ = register_ready(ledger, watch, evidence, directory=path)
     return watch, evidence, attempt
+
+
+async def test_merged_checkpoint_scorer_gets_approved_selection_without_init_files(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, _, _ = watched_checkpoint
+    criteria = {
+        "selection": "Maximize macro F1",
+        "baseline": {"metrics_path": "/baseline/metrics.json"},
+    }
+    adapter._checkpoint_comparison_criteria = AsyncMock(return_value=criteria)
+    work = Mock()
+    work.read.return_value = {}
+    work.restore_script.return_value = False
+    work.storage.read.return_value = b'{"id":"a","question":"Q"}\n'
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    runner = AsyncMock(return_value={"phase": "waiting_submission"})
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    request = {
+        **watch["config"],
+        "operation": "submit",
+        "step": 20,
+        "checkpoint": "/workspace/checkpoints/checkpoint-20",
+        "model_path": "/workspace/checkpoints/checkpoint-20/merged",
+    }
+    request.pop("managed")
+    await adapter._checkpoint_eval(session, request)
+    assert runner.await_args is not None
+    evidence = runner.await_args.args[2]
+    assert evidence["approved_comparison"] == criteria
+    work.storage.read.assert_called_once_with("/val.jsonl")
 
 
 async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(

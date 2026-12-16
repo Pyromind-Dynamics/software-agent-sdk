@@ -16,7 +16,7 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 
 有 Prepare 基线时，各 checkpoint 使用基模 Init 的固定验证清单、输入映射和任务指令。已绑定 Frozen Reward 时，用 `get_project_reward` 核对版本，Watch 自动绑定已批准的 Reward，不额外传 `frozen_reward`，不自行改写评分器。只有已批准、保留 Studio 选模任务的历史计划依照[原有回执](../frozen-reward-evaluation/SKILL.md#历史-studio-计划)执行。
 
-1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、固定的 recipe、Rubric 和数据映射，`sample_data` 绑定计划中本轮训练的验证集。
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、固定的 recipe、Rubric 和数据映射。与基模比较时，在 recipe 或 Rubric 中传递已确认的输入、生成和计分口径，沿用计划的选模标准。`sample_data` 绑定计划中本轮训练的验证集。
 2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。
 4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。对比基模与各 checkpoint 时核对样本、评分依据及覆盖率。只有计划明确要求独立 test 时，使用已登记的 `selected_model` 和 `operation="submit"` 单独评测，测试结果不参与选模。
@@ -24,7 +24,7 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 `eval_step_n.jsonl`、训练指标仅供诊断。不得用终端算分、CPU `operation="score"`、已有预测或只评最终模型替代上述流程。
 
 - 独立 `model_eval` 用 `kind=test`、对应任务的 `node_id` 和 `training_run=<project_id>:<Eval task ID>:<attempt>`。已有训练产物可沿用已确认的生产者 Run。评具体 checkpoint 时使用实际保存的 step。LoRA 的 checkpoint 保留适配器身份，model_path 指向已验证的合并模型。
-- 比较时核对每份回执对应的模型、样本集合、生成参数与冻结的 recipe 和 Rubric。说明指标方向、覆盖和并列规则。缺少必要成绩时明确缺口，不能把最后保存的权重当成胜者。
+- 比较时核对每份回执对应的模型、样本集合、生成参数与冻结的 recipe 和 Rubric。基模与候选的输入、生成、解析或计分口径不一致时列出差异，不据此判断训练收益。说明指标方向、覆盖和并列规则。缺少必要成绩时明确缺口，不能把最后保存的权重当成胜者。
 
 ### 评分与恢复
 
@@ -58,7 +58,7 @@ Frozen Reward 的托管评测沿用已批准快照与平台评分脚本，缺评
 
 ## 输入与评价标准
 
-准备阶段已有原图、任务指令和基模时，可以直接用 `mode="baseline_predictions"` 生成一批真实 Response。样本只需稳定 ID、输入和媒体，配置写 `task_prompt` 和样本 JSONL 的 `baseline_dataset_sha256`。评分标准和视觉 Judge 在预测落盘后校准。下列 GT 对照规则用于需要确定性指标的评测。
+仅需预测或评分标准待校准时，可用 `mode="baseline_predictions"` 保留真实预测。样本只需稳定 ID、输入和媒体，配置写 `task_prompt` 和样本 JSONL 的 `baseline_dataset_sha256`。评分标准和视觉 Judge 在预测落盘后校准。需要确定性指标且已有 GT 和评分标准时按下列规则随 Init 评分。
 
 用 `read`/`terminal` 直读 `/workspace` 下的测试集 JSONL，确认输入字段、GT、
 媒体路径和代表性样本。媒体相对路径基于 JSONL 所在目录；不要重复设置数据集
@@ -139,8 +139,8 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 
 `validated_workflow_path` 是校验工具返回的回执路径，原样传入。
 `replay_declaration_path` 为准备阶段保存的声明文件路径。
-以下示例仅用于非 Project 评测，
-例如准备阶段独立基线；Studio Project 评测使用上述约定中的选取示例替换 `out_id` 赋值。
+Prepare Init 使用[实验准备的提交示例](../model-evaluation-preparation/SKILL.md#训练前-init)，传 `init_task_prompt=task_prompt` 并核对回执。
+以下示例用于其他评测。Studio Project 评测按上述约定替换 `out_id`。
 
 ```python
 import json

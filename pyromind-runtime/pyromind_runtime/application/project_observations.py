@@ -314,7 +314,7 @@ def _legacy_entry_report(
         preparation
         and not preparation.policy.allowed_roles
         and preparation.project_id == run.project_id
-        and preparation.revision == run.plan_sequence
+        and preparation.plan_sequence == run.plan_sequence
         and entry
         and entry.request_id == run.task_id
         and entry.stage_id == run.stage_id

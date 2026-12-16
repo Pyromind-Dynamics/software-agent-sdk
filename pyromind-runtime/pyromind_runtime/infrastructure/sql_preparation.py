@@ -189,19 +189,25 @@ class SQLPreparationStore:
             row = self._row(conn, owner)
             view = PreparationState.model_validate(row["document"])
             if (
-                row["project_id"]
-                or view.reward_review is None
+                view.reward_review is None
                 or view.reward_review.request_id != request_id
                 or view.reward_review.bundle != bundle
             ):
                 return False
-            if view.approved_reward != bundle:
+            if row["project_id"]:
+                if view.active_plan_sequence is None:
+                    return False
+                approved = view.next_reward
+                changes = {"next_reward_approval_id": bundle.approval_id}
+            else:
+                approved = view.approved_reward
+                changes = {
+                    "approved_reward": bundle,
+                    "reward_approval_id": bundle.approval_id,
+                }
+            if approved != bundle:
                 updated = view.model_copy(
-                    update={
-                        "approved_reward": bundle,
-                        "reward_approval_id": bundle.approval_id,
-                        "revision": view.revision + 1,
-                    }
+                    update={**changes, "revision": view.revision + 1}
                 )
                 conn.execute(
                     preparations.update()
@@ -247,7 +253,7 @@ class SQLPreparationStore:
             name=row["name"],
             conversation_id=row["conversation_id"],
             cluster=row["cluster"],
-            plan_sequence=state.revision,
+            plan_sequence=state.plan_sequence,
             plan=state.plan,
             creation_command_id=row["creation_command_id"],
             baseline=state.baseline,
