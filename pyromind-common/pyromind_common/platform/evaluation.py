@@ -51,7 +51,11 @@ from pyromind_common.platform.preparation import (
 )
 from pyromind_common.platform.scene_core import validate_pipeline_topology
 from pyromind_common.platform.workflow_replay import bind_node_replay
-from pyromind_common.platform.workflows import prepare_workflow, require_baseline_score
+from pyromind_common.platform.workflows import (
+    matches_iteration_baseline,
+    prepare_workflow,
+    require_baseline_score,
+)
 
 
 def staged_evaluation_digest(assets: dict[str, Path]) -> str:
@@ -204,10 +208,14 @@ def stage_evaluation(
         kind == "prediction_evaluation"
     )
     managed_score = prediction and os.environ.get("PYROMIND_EVAL_SUBAGENT_ONLY") == "1"
-    if managed_score and (
-        not frozen_reward
-        or not json.loads(os.environ.get("PYROMIND_TASK_CONTEXTS", "{}")).get(
-            "baseline_score"
+    if (
+        managed_score
+        and not os.environ.get("PYROMIND_ITERATION_BASELINE")
+        and (
+            not frozen_reward
+            or not json.loads(os.environ.get("PYROMIND_TASK_CONTEXTS", "{}")).get(
+                "baseline_score"
+            )
         )
     ):
         raise PermissionError(
@@ -315,6 +323,10 @@ def stage_evaluation(
     else:
         raise ValueError("Evaluation options are required for a new run")
     if managed_score:
+        if os.environ.get(
+            "PYROMIND_ITERATION_BASELINE"
+        ) and not matches_iteration_baseline(definition):
+            raise PermissionError("Only approved Init rescoring is allowed here")
         require_baseline_score(definition)
     if selection is not None:
         definition = selection.apply(definition)

@@ -152,7 +152,12 @@ def case_review_card(
         batch.predictions_sha256 != baseline.predictions_sha256
         or batch.baseline_run_id != baseline.run_id
     ):
-        raise ValueError("Scored batch must reference this baseline")
+        raise ValueError(
+            "Scored batch must reference this baseline. Rebuild the review from "
+            f"{baseline.output_dir}/predictions.jsonl with baseline_run_id="
+            f"{baseline.run_id}, predictions_sha256={baseline.predictions_sha256}. "
+            "Do not relabel checkpoint predictions. Match task_prompt.md to Init."
+        )
     questions = []
     previous = {q.id: q for q in prior.questions} if prior else {}
     for case in batch.cases:

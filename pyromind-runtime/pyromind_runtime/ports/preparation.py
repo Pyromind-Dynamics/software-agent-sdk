@@ -5,6 +5,7 @@ from typing import Protocol, runtime_checkable
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_plans import PlanOwner
 from pyromind_runtime.domain.preparation import (
+    IterationReward,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -34,6 +35,10 @@ class PreparationStore(Protocol):
     def save_iteration(
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState: ...
+
+    def save_iteration_review(
+        self, owner: PlanOwner, current: PreparationState, review: IterationReward
+    ) -> None: ...
 
     def approve_reward(
         self, owner: PlanOwner, request_id: str, bundle: RewardBundle

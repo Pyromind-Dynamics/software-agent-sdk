@@ -86,7 +86,9 @@ class InitInference:
         }
 
 
-def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
+def init_inference(
+    nodes: object, conversation_id: str, *, frozen: bool = False
+) -> InitInference | None:
     """Recognize one built-in Init command scoped to this conversation."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
         return None
@@ -111,7 +113,8 @@ def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
         len(args) != len(flags)
         or args.get("--endpoint") != "$param"
         or not args.get("--model-reference")
-        or "--frozen-reward" in args
+        or ("--frozen-reward" in args) != frozen
+        or (frozen and args["--frozen-reward"] != f"{output}/frozen_reward.json")
         or "--business-scoring" in args
         or args["--run-id"] != run_id
         or command[1] != f"{output}/evaluate_inference.py"
@@ -122,6 +125,44 @@ def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
     ):
         return None
     return InitInference(run_id=run_id, output_dir=output, input_path=source)
+
+
+def iteration_inference(graph: dict, conversation_id: str) -> InitInference | None:
+    """Only the built-in, two-node validation graph may create an iteration Init."""
+    nodes = graph.get("nodes")
+    edges = graph.get("edges")
+    if (
+        not isinstance(nodes, list)
+        or len(nodes) != 2
+        or not isinstance(edges, list)
+        or len(edges) != 1
+        or not isinstance(edges[0], dict)
+        or any(
+            not isinstance(n, dict)
+            or not n.get("id")
+            or not isinstance(n.get("data"), dict)
+            or not n["data"].get("nodeType")
+            for n in nodes
+        )
+    ):
+        return None
+    serving, scoring = sorted(
+        nodes, key=lambda n: n["data"]["nodeType"] != "VLLMInference"
+    )
+    edge = edges[0]
+    if (
+        serving["data"]["nodeType"] != "VLLMInference"
+        or scoring["data"]["nodeType"] != "CustomCommandCPUNode"
+        or edge.get("source") != serving["id"]
+        or edge.get("target") != scoring["id"]
+        or edge.get("sourceHandle") != "endpoint"
+        or edge.get("targetHandle") != "param"
+    ):
+        return None
+    try:
+        return init_inference(nodes, conversation_id, frozen=True)
+    except ValueError:
+        return None
 
 
 def inference_runtime_paths(nodes: object) -> tuple[str, ...]:

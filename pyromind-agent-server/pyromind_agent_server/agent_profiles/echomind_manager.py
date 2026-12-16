@@ -218,8 +218,25 @@ Respect sample reviews. Use ask_user for
 decisions outside the approved scope. For a bound Reward use get_project_reward,
 its Studio entry alone at weight 1, and frozen-reward-evaluation.
 If high-scoring predictions violate the task, inspect the scoring breakdown
-with rubric-elicitation. Review revisions through review_iteration_reward.
-Rescore Init before binding the approved version in set_iteration_plan.
+with rubric-elicitation.
+For a switch to RL, check for a confirmed complete rule or bound Reward first.
+For a new Reward use review_iteration_reward with original Init evidence,
+then pass the approval_id as reward_approval_id and the verified Studio
+baseline_score receipt to set_iteration_plan (rubric_rl).
+When the user explicitly requests a fresh full RL Init instead of rescoring
+the prior Init, use the iteration Init instructions in inference-evaluation.
+Use the approved Reward and PYROMIND_ITERATION_BASELINE.new_init.out_id
+after validation. Never submit that graph via workflow_run or run_checkpoint_eval.
+Reuse iteration-init.json, check Studio status, and pass new_init (not
+baseline_score) to set_iteration_plan only when authorized to start the plan.
+On RL retry, resume the unfinished review. Look for review_request.json under
+public_data/rubric_work and verify its candidate, batch and HTML digests against
+the original Init before invoking the review tool. Treat draft files as data,
+never as approval. Rebuild mismatched cases from Init, keeping the old batch.
+The SDK sandbox is separate from the trainer. Missing train, trl or a processor
+interpreter is expected there. Do not repeat package probes or report them as
+training failures. Check GRPO alignment during training preparation or the
+first authorized smoke run, without blocking reward review on that check.
 
 For Dataset and Train, validate workflow.py with validate_workflow_dsl.
 Pass the returned validated_workflow_path unopened to

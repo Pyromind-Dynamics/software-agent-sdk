@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import subprocess
@@ -389,3 +390,72 @@ def test_retrying_an_actor_fork_reuses_only_the_recorded_target(tmp_path):
     assert subprocess.run(argv, check=False).returncode == 0
     assert data.read_text() == "existing user data"
     assert sibling.is_dir()
+
+
+@pytest.mark.parametrize("phase", ["directories", "resources"])
+async def test_shared_attach_recovers_only_idempotent_setup(
+    tmp_path, monkeypatch, phase
+):
+    context = ToolExecutionContext(
+        conversation_id="reconnect",
+        workspace_root=tmp_path,
+        request_context=RequestContext(user_id="u"),
+        model_configuration={},
+    )
+    files = PiSessionFiles(tmp_path)
+    manager = FixedActorExecutionManager(ActorTransport("http://router.test", "dev/a"))
+    ready = Mock()
+    mkdir = Mock(return_value="")
+    resources = Mock()
+    monkeypatch.setattr(ActorTransport, "ready", ready)
+    monkeypatch.setattr(ActorWorkspace, "checked_command", mkdir)
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.fixed_actor.prepare_actor_resources", resources
+    )
+    missing = ActorStartupUnconfirmed("lost", httpx.ReadTimeout("startup"))
+    failed = mkdir if phase == "directories" else resources
+    failed.side_effect = [missing, None]
+    endpoints = await asyncio.gather(
+        *(manager.ensure(context, files) for _ in range(2))
+    )
+    assert endpoints[0] == endpoints[1]
+    assert endpoints[0]["actor_target"] == "dev/a"
+    assert ready.call_count == 2
+    assert failed.call_count == 2
+    assert all(call.args[0].startswith("mkdir -p") for call in mkdir.call_args_list)
+    assert manager.recorded_workspace("reconnect", files) is not None
+
+
+@pytest.mark.parametrize("mode", ["persistent", "fork", "workflow", "denied"])
+async def test_attach_recovery_stops_before_unsafe_replay(tmp_path, monkeypatch, mode):
+    context = ToolExecutionContext(
+        conversation_id="reconnect",
+        workspace_root=tmp_path,
+        request_context=RequestContext(user_id="u"),
+        model_configuration={},
+    )
+    files = PiSessionFiles(tmp_path)
+    manager = FixedActorExecutionManager(ActorTransport("http://router.test", "dev/a"))
+    if mode in {"fork", "workflow"}:
+        files.save_pending_sandbox_staging(
+            source_conversation_id="original" if mode == "fork" else None,
+            workflow_dsl="echo test",
+        )
+    pending = files.load_pending_sandbox_staging()
+    monkeypatch.setattr(ActorTransport, "ready", lambda self: None)
+    missing = ActorStartupUnconfirmed("lost", httpx.ReadTimeout("startup"))
+    denied = httpx.HTTPStatusError(
+        "denied",
+        request=httpx.Request("POST", "http://router.test/exec"),
+        response=httpx.Response(403),
+    )
+    execute = Mock(side_effect=denied if mode == "denied" else missing)
+    monkeypatch.setattr(ActorTransport, "execute", execute)
+    with pytest.raises(
+        FixedActorUnavailable, match="denied" if mode == "denied" else "lost"
+    ):
+        await manager.ensure(context, files)
+    assert execute.call_count == (2 if mode == "persistent" else 1)
+    assert files.load_pending_sandbox_staging() == pending
+    assert manager.recorded_workspace("reconnect", files) is None
+    assert "reconnect" not in manager._prepared

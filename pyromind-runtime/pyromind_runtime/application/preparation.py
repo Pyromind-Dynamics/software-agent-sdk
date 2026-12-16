@@ -26,6 +26,7 @@ from pyromind_runtime.domain.experiment_plans import (
 )
 from pyromind_runtime.domain.preparation import (
     BaselineScore,
+    PreparationBaseline,
     PreparationPolicy,
     PreparationState,
     ProjectPlanRevision,
@@ -177,7 +178,7 @@ def validate_baseline_route(
         and baseline.status == "completed"
         and baseline.task_id
         and baseline.predictions_sha256
-        and baseline.sample_ids
+        and baseline.total_samples
     ):
         require_frozen_baseline_score(baseline, current.approved_reward)
 
@@ -253,6 +254,7 @@ class Preparations:
         expected_revision: int,
         *,
         verified_score: BaselineScore | None = None,
+        verified_init: PreparationBaseline | None = None,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
         require_checkpoint_eval: bool = False,
     ) -> PreparationState:
@@ -261,38 +263,52 @@ class Preparations:
             raise ValueError("an iteration requires an activated Project")
         if current.revision != expected_revision:
             raise PlanConflictError("Project plan changed; refresh before continuing")
+        if request.new_init:
+            if (
+                not verified_init
+                or verified_score
+                or not verified_init.scoring
+                or verified_init.status != "completed"
+                or verified_init.run_id != request.new_init.run_id
+                or verified_init.task_id != request.new_init.task_id
+                or verified_init.output_dir
+                != to_storage_api_path(request.new_init.output_dir)
+                or not current.baseline
+                or verified_init.cluster != current.baseline.cluster
+                or verified_init.run_id == current.baseline.run_id
+            ):
+                raise ValueError("Missing verified iteration Init")
+        elif verified_init:
+            raise ValueError("Unexpected iteration Init")
         previous = ProjectPlanRevision(
+            baseline=current.baseline if verified_init else None,
             plan_sequence=current.plan_sequence,
             plan=current.plan,
             entry_task=current.entry_task,
             reward_approval_id=current.reward_approval_id,
             baseline_score=current.baseline.scoring if current.baseline else None,
         )
+        bundle = current.iteration_bundle(request)
+        if bundle:
+            if not current.baseline or not current.iteration_draft:
+                raise ValueError("Review requires the original Project baseline")
+            baseline = verified_init or current.baseline.model_copy(
+                update={"scoring": verified_score}
+            )
+            require_frozen_baseline_score(baseline, bundle)
+            current = current.model_copy(
+                update={
+                    "baseline": baseline,
+                    "approved_reward": bundle,
+                    "training_method": "rubric_rl",
+                }
+            )
+        elif request.baseline_score or verified_score or verified_init:
+            raise ValueError("Unexpected baseline_score without a new iteration Reward")
         history = (*current.plan_history, previous)
         used = {task.id for revision in history for task in revision.plan.tasks}
         if used.intersection(task.id for task in request.plan.tasks):
             raise ValueError("use new task IDs for a new iteration")
-        if request.baseline_score is not None:
-            reward = current.next_reward
-            if not reward or request.reward_approval_id != reward.approval_id:
-                raise ValueError("The revised Reward requires its user approval")
-            if not current.baseline or not verified_score:
-                raise ValueError("Missing verified baseline scores for the new Reward")
-            baseline = current.baseline.model_copy(update={"scoring": verified_score})
-            require_frozen_baseline_score(baseline, reward)
-            current = current.model_copy(
-                update={
-                    "approved_reward": reward,
-                    "training_method": "rubric_rl",
-                    "baseline": baseline,
-                }
-            )
-        elif (
-            current.next_reward
-            and request.reward_approval_id in (None, current.next_reward_approval_id)
-            and (request.training_method or current.training_method) == "rubric_rl"
-        ):
-            raise ValueError("Rescore the Init predictions and supply baseline_score")
         updated = self._build_plan(
             current,
             request,

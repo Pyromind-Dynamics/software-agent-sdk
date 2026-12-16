@@ -883,3 +883,56 @@ function sendEvents(response: ServerResponse, events: JsonObject[]): void {
   for (const event of events) response.write(`data: ${JSON.stringify(event)}\n\n`);
   response.end("data: [DONE]\n\n");
 }
+
+test("a gateway failure mid tool call retries the model without replaying a tool", { timeout: 15000 }, async context => {
+  context.mock.method(process, "exit", () => undefined);
+  const workspace = await realpath(await mkdtemp(join(tmpdir(), "pi-stream-retry-")));
+  context.after(() => rm(workspace, { recursive: true, force: true }));
+  await mkdir(join(workspace, "skills"));
+  const requests: JsonObject[] = [];
+  const server = createServer(async (request, response) => {
+    requests.push(await readJson(request));
+    if (requests.length === 1) {
+      sendToolCall(response, "check_batch", {}, "completed-check");
+    } else if (requests.length === 2) {
+      sendEvents(response, [
+        chunk({ role: "assistant" }, null),
+        chunk({ tool_calls: [{ index: 0, id: "unfinished-call", type: "function",
+          function: { name: "check_batch", arguments: '{"batch":"incomplete' } }] }, null),
+        { error: { message: "Upstream request failed" } },
+      ]);
+    } else {
+      sendText(response, "Recovered using the original evidence.");
+    }
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const calls: JsonObject[] = [];
+  const finished = Promise.withResolvers<JsonObject>();
+  const runtime = new PiAgentRuntime({
+    request: async (method: string, params: JsonObject) => {
+      assert.equal(method, "tool.execute");
+      calls.push(params);
+      return { is_error: true, content: [{ type: "text", text: "Use the Init batch" }], details: {} };
+    },
+    emit(event: RunnerEvent) {
+      if (event.kind === "run.finished") finished.resolve(event.payload.outcome as JsonObject);
+    },
+  } as unknown as JsonlRpcPeer);
+  context.after(async () => { await runtime.handle("close", {}); });
+  await runtime.handle("start", {
+    session_id: "retry-session", workspace_root: workspace, terminal_backend: "sandbox",
+    session_path: join(workspace, "pi/session.jsonl"), skills_directory: join(workspace, "skills"), skill_roots: [],
+    system_prompt: "Check a batch.",
+    model: { provider: "openai", id: "custom-chat-model", api_key: "test",
+      base_url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1` },
+    tools: [{ name: "check_batch", description: "Check evidence.", input_schema: { type: "object", properties: {} } }],
+  });
+  await runtime.handle("prompt", { run_id: "review", content: [{ type: "text", text: "Check." }] });
+  assert.equal((await finished.promise).status, "completed");
+  assert.equal(calls.length, 1);
+  assert.equal(requests.length, 3);
+  const recovered = JSON.stringify(requests.at(-1)?.messages);
+  assert.match(recovered, /Use the Init batch/);
+  assert.doesNotMatch(recovered, /unfinished-call|incomplete/);
+});

@@ -18,14 +18,14 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 - 用 checklist 把质量标准写成可独立判断的条目，确认默认等权、例外权重、硬约束和总分规则。规则能准确判断的条目用 code，需要语义判断的条目用 LLM。只调用有宿主授权的模型，记录固定模型版本和判分 schema。LLM 判分时，给每项列出有明确边界的等级，让模型选一个；由评分代码把等级映射到分数。
 - 实际运行候选 reward.py，记录每项机器选择、理由、聚合总分。预测能对应原样本且可评分时，直接提交逐例复核。保留空答、截断、重复和格式错误的原始输出，按规则判分；仅在缺少推理证据或用户要求比较生成配置时重新推理。业务口径使用互斥选项澄清。独立测试集保留到最终评测。
 
-准备期用 `review_reward_cases`，已激活 Project 用 `review_iteration_reward`。两者使用同一批次格式。
 修订时用高分错答、投机输出和用户反馈验证漏洞，在卡片中展示修正前后的差异。冻结批次绑定原始 Init 的 run、预测摘要与样本 ID，checkpoint 输出作为补充证据。禁止用独立测试集校准。
+首次准备使用 `review_reward_cases`。已激活 Project 中途转 RL 时，先用 `get_project_reward` 核对已有版本。已有明确确认的完整确定性实现可走 `rule_rl`，不能把历史准确率口径自行当成奖励批准。新奖励使用 `review_iteration_reward`。该卡片按项目原 Init 的 run_id、predictions_sha256、样本 ID 和 task_prompt 校验，须从原 Init 预测生成逐例证据。选定 checkpoint 的额外校准结果单独记录，不混用预测摘要。缺少原始证据时先恢复本项目 Init 记录。旧草稿来自其他 run 时，保留旧文件，在新目录用 Init 实际样本重建卡片和证据，禁止只改摘要。提交前对原始 Init 预测逐条运行 `score_case(parse_record(row["sample"]), row["prediction"])`（跳过错误行），并单独验证正式训练行。两种来源的标签字段可能不同，例如 Init 的 sample.answer 和训练行的 response。核实字段后在候选的 parse_record 中明确处理，缺失或冲突时报错。
 
-为每条样本生成供人复核的自包含 HTML，根据样本内容选择直观的呈现方式，让复核人容易对照原始输入、模型预测和逐项评分理由。图像嵌入 data URI，有 GT 才展示参考标注。冻结本轮评分批次 public_data/rubric_work/round_1.json，传 batch_path 和文件字节 batch_sha256。批次示例：
+两种审核入口共用以下参数。为每条样本生成供人复核的自包含 HTML，根据样本内容选择直观的呈现方式，让复核人容易对照原始输入、模型预测和逐项评分理由。图像嵌入 data URI，有 GT 才展示参考标注。冻结本轮评分批次 public_data/rubric_work/round_1.json，传 batch_path 和文件字节 batch_sha256。批次示例：
 ```json
 {"baseline_run_id":"<本次运行>","predictions_sha256":"<真实摘要>","cases":[{"case_id":"<真实样本ID>","overall_score":1.0,"html_artifact":{"path":"public_data/rubric_work/case_1.html","sha256":"<文件摘要>"},"criteria":[{"id":"value","label":"数值正确性","levels":["0","1"],"machine_level":"1","reason":"模型判断依据"}]}]}
 ```
-如果聚合或硬约束可纠正，把该判定也列入 criteria。Runtime 会为已提交的复核 HTML 保存快照。有可运行的候选时，从第一轮起就在复核工具传相对于 public_data/rubric_work 的 candidate_directory、judge_kind 和 requirements，冻结分数取自该批次的 overall_score。一次提交本轮全部样本（最多12条），用户逐例核对机器评分。根据真实 corrections 区分修规则、修 Judge 或补证据；重评沿用同批预测，新版本文件保留前后差异。无 GT 时用获授权且能接收真实图片的视觉 Judge；缺少视觉能力应报告阻塞。首次校准只需批次和摘要；冻结材料未齐时先展示样本。复核卡打开失败时，修复证据读取并重发同批卡片；逐例结论来自用户看到证据后的选择。普通 ask_user 用于全局口径澄清。
+如果聚合或硬约束可纠正，把该判定也列入 criteria。Runtime 会为已提交的复核 HTML 保存快照。有可运行的候选时，从第一轮起就在对应审核工具传相对于 public_data/rubric_work 的 candidate_directory、judge_kind 和 requirements，冻结分数取自该批次的 overall_score。一次提交本轮全部样本（最多12条），用户逐例核对机器评分。根据真实 corrections 区分修规则、修 Judge 或补证据；重评沿用同批预测，新版本文件保留前后差异。无 GT 时用获授权且能接收真实图片的视觉 Judge；缺少视觉能力应报告阻塞。首次校准只需批次和摘要；冻结材料未齐时先展示样本。复核卡打开失败时，修复证据读取并重发同批卡片；逐例结论来自用户看到证据后的选择。普通 ask_user 用于全局口径澄清。
 
 ### 视觉 Judge
 
@@ -45,7 +45,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 冻结前做轻量接口小样：复用本批真实预测和输入，按已知回调契约组织少量批次，比较 `studio_reward` 与 `score_case` 的分数、顺序和有限值。按契约构造的批次如实标记，不称为真实 reader 集成验证。
 图像任务统一处理图片路径、data URL 和 `PIL.Image.Image`，保留多图对应关系；Pillow 可用时用同一原图验证这些输入形式，依赖写入 requirements。
 已有可直接使用的训练 reader 时可复用它；缺少训练运行环境不阻塞奖励校准、冻结和计划。完整训练栈、独立沙箱和 reader 平台校验都不是冻结前置条件。
-真实 reader 的集成检查放在训练准备或首轮试跑，发现具体接口错误后定向修复。
+真实 reader 的集成检查放在训练准备或首轮试跑，发现具体接口错误后定向修复。不要用 SDK 是否安装 train、trl 或 processor 判断平台训练能力。可用 ModelValidateGRPODataloaderNode 检查数据、奖励和 rollout，核对两条不同标签样本多次生成时每个 completion 的对应关系。预览未暴露实际回调时，在获准的试跑中验证，禁止猜测广播顺序。
 
 在 `public_data/rubric_work/` 保存草稿、case 索引、版本和反馈。生成复用键包含输入、任务描述、模型版本和生成配置，评分复用再加输出和评分包摘要。凭据、模型地址和签名 URL 由运行环境提供。
 
@@ -66,8 +66,10 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 训练起点绑定本轮选定 checkpoint，起点与 RL 候选使用同版 Reward 和同一评测集比较。
 用户批准后，Train 和 Eval 共用这个冻结版本。Prepare 已有完整基模预测时，先核对基线重评分是否已完成且 `reward_manifest_sha256` 与本次批准版本一致。符合条件就直接复用并提交计划。否则在提交训练计划前按下文用批准的快照重评原始 Init 预测，不重复基模推理。
 
-以下步骤仅用于基线重评分。每个训练 checkpoint 仍由托管 Watch 逐个提交平台推理和评分。
-`frozen_reward` 取本次批准返回的快照。仅改判分时复用原始预测。来源清单只含一项 `role="baseline"`、`step=0` 的验证集预测。每次重评分使用独立目录和新 run_id。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
+用户明确要求对新模型或完整验证集重新推理生成 RL Init 时，改用 inference-evaluation 的「已激活项目更换 RL 基线」。
+
+以下步骤仅用于基线重评分。后续轮次审核通过后，终端从 `json.loads(os.environ["PYROMIND_ITERATION_BASELINE"])` 读取本次绑定。使用其中的 frozen_reward 和 out_id，source_manifest.evaluations 必须只有一条 role=baseline、step=0、record_format=inference_prediction、path=predictions_path、sha256=predictions_sha256 的记录。每个训练 checkpoint 仍由托管 Watch 逐个提交平台推理和评分。
+`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
 
 ```python
 from pyromind_common.platform.evaluation import stage_evaluation
@@ -97,8 +99,9 @@ with PyroMindAPIClient(max_retries=0) as client:
 print(task.task_id, task.status)
 ```
 
-受理后保存回执，包含 `run_id`、`task_id`、`output_dir`（`staging.storage`）。首次准备立即把回执写到原 `prepare-init.json` 的 `score`。等待成功回调，核对原始预测摘要、样本 ID、Reward 摘要与逐项分差。
+后续轮次用审核通过回执中的 `frozen_reward` 重评，保留原 Init 回执。成功后用 `set_iteration_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`（本轮审核返回的 approval_id）和 `baseline_score`（本次重评分的 run_id、字符串 task_id、output_dir）。沿用当前已绑定的奖励时省略 baseline_score。计划切换前 `get_project_reward` 仍表示当前生效版本。
 
-- 首次准备以 `training_method="rubric_rl"` 提交 `set_preparation_plan`。
-- 已激活 Project 保留原 Init 回执。在 `set_iteration_plan` 传 `training_method="rubric_rl"`、`reward_approval_id`（本次批准返回的 `approval_id`）和 `baseline_score`（本次重评回执）。切换前 `get_project_reward` 仍返回当前轮的版本。
+首次准备时将 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json，产物目录为 `staging.storage`。等待回调后核对版本和逐项分差，将对训练的影响记录到路线依据。规则实现有误时修订候选，用原预测验证。
+首次准备用 `set_preparation_plan` 提交 `training_method="rubric_rl"` 和路线依据；Runtime 会绑定本会话已批准的 Reward 包。后续轮次在计划中保留来源模型、预测证据和对应奖励版本。
+
 - 需要重新选择起点时，先在新版下安排历史 checkpoint 的独立平台 Eval，按同一验证集比较基模和候选，再决定从哪个模型训练。不同版本的分数不直接比较。

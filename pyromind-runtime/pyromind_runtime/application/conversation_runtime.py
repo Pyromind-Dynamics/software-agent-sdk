@@ -35,6 +35,8 @@ from pyromind_common.platform.evaluation_jobs import (
     sample_ids_digest,
 )
 from pyromind_common.platform.recipe import dataset_submission_filename
+from pyromind_common.platform.workflow_paths import iteration_inference
+from pyromind_common.platform.workflow_replay import workflow_sha256
 from pyromind_runtime.application.checkpoint_ready import contains_saved_checkpoints
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_attempt_matches,
@@ -176,6 +178,7 @@ from pyromind_runtime.application.preparation import (
 from pyromind_runtime.application.preparation_baseline import (
     import_init_receipt,
     import_sdk_baseline,
+    load_baseline_ids,
     matches_validated_init,
     read_init_receipt,
     receipt_score,
@@ -184,6 +187,7 @@ from pyromind_runtime.application.preparation_baseline import (
     review_init_submission,
     validated_init_graphs,
     verify_baseline_score,
+    verify_iteration_init,
 )
 from pyromind_runtime.application.project_observations import (
     attribution_task_source,
@@ -334,11 +338,14 @@ from pyromind_runtime.domain.observations import (
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import (
-    PREPARATION_REVIEW_TOOLS,
+    ITERATION_REVIEW_TOOLS,
     PREPARATION_TOOLS,
+    REWARD_REVIEW_TOOLS,
     BaselineJob,
     BaselineScore,
     CaseReviewReceipt,
+    IterationReward,
+    PreparationBaseline,
     PreparationPolicy,
     PreparationState,
     PreparationView,
@@ -1204,14 +1211,12 @@ class ConversationRuntime:
     ) -> PreparedUserInput:
         owner = self._preparation_owner(conversation_id, context)
         store = self._store(conversation_id)
-        if tool_name not in PREPARATION_REVIEW_TOOLS or not store.permits_tool(
-            tool_name
-        ):
+        if tool_name not in REWARD_REVIEW_TOOLS or not store.permits_tool(tool_name):
             raise PermissionError("preparation review tool is not enabled")
         assert self._preparations is not None
         current = await self._plan_io(self._preparations.store.get, owner)
-        if bool(current.project_id) != (tool_name == "review_iteration_reward"):
-            raise PermissionError("Reward review does not match the Project phase")
+        if bool(current.project_id) != (tool_name in ITERATION_REVIEW_TOOLS):
+            raise ValueError("Reward review tool does not match the Project phase")
         if self.versions is None:
             raise ValueError("Reward snapshot storage is unavailable")
         cluster = self._project_cluster(context)
@@ -1242,9 +1247,12 @@ class ConversationRuntime:
         raw = await read(batch.batch_path)
         if not raw:
             raise ValueError("Scored batch file missing")
-        previous = current.case_review
-        if current.project_id and current.active_plan_sequence is None:
-            previous = None
+        draft = current.iteration_draft
+        previous = (
+            draft.case_review
+            if draft
+            else (None if current.project_id else current.case_review)
+        )
         prior = None
         if previous and previous.baseline_run_id == baseline.run_id:
             for event in reversed(await asyncio.to_thread(store.replay)):
@@ -1256,6 +1264,13 @@ class ConversationRuntime:
                         {"questions": event.payload["questions"]}
                     )
                     break
+        if baseline.sample_count and not baseline.sample_ids:
+            if not self._evaluation_storage_factory:
+                raise ValueError("Baseline storage unavailable")
+            ids = await asyncio.to_thread(
+                load_baseline_ids, baseline, self._evaluation_storage_factory(context)
+            )
+            baseline = baseline.model_copy(update={"sample_ids": ids})
         card = case_review_card(raw, batch.batch_sha256, baseline, prior)
         assert card.request
         candidate_digest = None
@@ -1361,38 +1376,42 @@ class ConversationRuntime:
                 case_card=card.request,
                 receipt=receipt,
             )
-        await self._save_reward_review(owner, current, receipt)
+        await self._save_case_review(owner, current, receipt)
         return card
 
-    async def _save_reward_review(
+    async def _save_case_review(
         self,
         owner: PlanOwner,
-        state: PreparationState,
+        current: PreparationState,
         receipt: CaseReviewReceipt,
         review: RewardReview | None = None,
     ) -> None:
-        assert self._preparations and state.baseline
+        assert self._preparations and current.baseline
         store = self._preparations.store
-        changes: dict[str, Any] = {"case_review": receipt, "reward_review": review}
-        if state.project_id:
-            changes.update(
-                active_plan_sequence=state.plan_sequence, next_reward_approval_id=None
-            )
-            save = store.save_iteration
-        else:
-            changes.update(phase="collecting", plan=None, entry_task=None)
-            if review:
-                changes.update(
-                    training_method="rubric_rl",
-                    review_pending=True,
-                    approved_reward=None,
-                    reward_approval_id=None,
-                    baseline=state.baseline.model_copy(update={"scoring": None}),
-                )
-            save = store.save
-        await self._plan_io(
-            save, owner, state.model_copy(update=changes), state.revision
+        if current.project_id:
+            draft = IterationReward(case_review=receipt, reward_review=review)
+            await self._plan_io(store.save_iteration_review, owner, current, draft)
+            return
+        updated = current.model_copy(
+            update={
+                "case_review": receipt,
+                "phase": "collecting",
+                "plan": None,
+                "entry_task": None,
+                "reward_review": review,
+            }
         )
+        if review:
+            updated = updated.model_copy(
+                update={
+                    "training_method": "rubric_rl",
+                    "review_pending": True,
+                    "approved_reward": None,
+                    "reward_approval_id": None,
+                    "baseline": current.baseline.model_copy(update={"scoring": None}),
+                }
+            )
+        await self._plan_io(store.save, owner, updated, current.revision)
         self._notify_preparation(owner.conversation_id, "preparation.changed")
 
     async def _stage_reward_review(
@@ -1409,7 +1428,7 @@ class ConversationRuntime:
         case_card: UserInputRequest,
         receipt: CaseReviewReceipt,
     ) -> PreparedUserInput:
-        assert self.versions
+        assert self.versions and self._preparations and current.baseline
         for text in (*files.values(), request.requirements):
             for credential in (context.cookie, context.authorization):
                 if credential and credential in text:
@@ -1418,25 +1437,23 @@ class ConversationRuntime:
                     )
         source, digest, card = prepare_reward_snapshot(request, files)
         card = combined_reward_review(case_card, card)
-        approved = (
-            current.next_reward if current.project_id else current.approved_reward
-        )
+        approved = current.approved_reward
+        existing = current.reward_review
+        if current.project_id:
+            draft = current.iteration_draft
+            approved = draft.approved_bundle() if draft else None
+            existing = draft.reward_review if draft else None
         if same_reward(approved, cluster, digest):
             assert approved is not None
             await asyncio.to_thread(
-                self.versions.snapshots.verify,
-                approved.snapshot,
-                context,
+                self.versions.snapshots.verify, approved.snapshot, context
             )
             return PreparedUserInput(
                 accept_option_id=APPROVE_REWARD,
                 accepted_result=approved.approval_result(),
             )
-        if (
-            current.reward_review is not None
-            and current.reward_review.request_id == request_id
-        ):
-            candidate = current.reward_review.bundle
+        if existing is not None and existing.request_id == request_id:
+            candidate = existing.bundle
             if not same_reward(candidate, cluster, digest):
                 raise ValueError(
                     "review request already used for a different Reward candidate"
@@ -1462,8 +1479,9 @@ class ConversationRuntime:
             cluster=cluster,
             verified_studio_entry=True,
         )
-        review = RewardReview(request_id=request_id, bundle=bundle)
-        await self._save_reward_review(owner, current, receipt, review)
+        await self._save_case_review(
+            owner, current, receipt, RewardReview(request_id=request_id, bundle=bundle)
+        )
         return PreparedUserInput(
             request=card,
             accept_option_id=APPROVE_REWARD,
@@ -1478,9 +1496,9 @@ class ConversationRuntime:
         context: RequestContext,
     ) -> None:
         action = next((q for q in pending.questions if q.submit_if_all), None)
+        store = self._store(conversation_id)
         if action is None or not any(
-            self._store(conversation_id).permits_tool(tool)
-            for tool in PREPARATION_REVIEW_TOOLS
+            store.permits_tool(t) for t in REWARD_REVIEW_TOOLS
         ):
             return
         if not any(
@@ -1499,10 +1517,13 @@ class ConversationRuntime:
         owner = self._preparation_owner(conversation_id, context)
         assert self._preparations is not None
         state = await self._plan_io(self._preparations.store.get, owner)
-        tool = "review_iteration_reward" if state.project_id else "review_reward_cases"
-        if not self._store(conversation_id).permits_tool(tool):
-            raise UserInputValidationError("Reward review is not enabled.")
-        review = state.reward_review
+        tools = ITERATION_REVIEW_TOOLS if state.project_id else ("review_reward_cases",)
+        if not any(store.permits_tool(tool) for tool in tools):
+            raise UserInputValidationError("This review is no longer enabled.")
+        draft = state.iteration_draft
+        review = draft.reward_review if draft else state.reward_review
+        if state.project_id and not draft:
+            raise UserInputValidationError("This iteration review has expired.")
         if review is None or review.request_id != pending.request_id:
             raise UserInputValidationError("This review has been replaced.")
         if review.bundle.cluster != context.x_cluster:
@@ -1520,6 +1541,14 @@ class ConversationRuntime:
                 "reward_review_unavailable",
                 "Could not verify the frozen Reward bundle.",
             ) from exc
+        if draft:
+            await self._plan_io(
+                self._preparations.store.save_iteration_review,
+                owner,
+                state,
+                draft.model_copy(update={"approved": True}),
+            )
+            return
         if not await self._plan_io(
             self._preparations.store.approve_reward,
             owner,
@@ -1880,16 +1909,7 @@ class ConversationRuntime:
         store = self._store(owner.conversation_id)
         storage = self._evaluation_storage_factory(context)
         snapshot = await asyncio.to_thread(store.load_snapshot)
-        tasks = {
-            t.task_id
-            for t in snapshot.external_tasks
-            if t.status == "succeeded"
-            and t.correlation
-            and t.correlation.cluster == self._project_cluster(context)
-            and t.correlation.conversation_id == owner.conversation_id
-            and t.correlation.task_kind in {"evaluation", "workflow_run"}
-            and store.verify_task_correlation(t.correlation)
-        }
+        tasks = self._verified_init_tasks(store, owner, snapshot, context)
         graphs = validated_init_graphs(snapshot)
         receipt = (
             await asyncio.to_thread(
@@ -2070,6 +2090,40 @@ class ConversationRuntime:
         jobs: list[BaselineJob] = [updated.baseline]
         if updated.baseline.scoring:
             jobs.append(updated.baseline.scoring)
+        await self._verify_init_jobs(owner, context, jobs, tasks, graphs)
+        assert self._preparations is not None
+        saved = await self._plan_io(
+            self._preparations.store.save, owner, updated, state.revision
+        )
+        self._notify_preparation(owner.conversation_id, "preparation.changed")
+        return saved
+
+    def _verified_init_tasks(
+        self,
+        store: FileProductStore,
+        owner: PlanOwner,
+        snapshot: ConversationSnapshot,
+        context: RequestContext,
+    ) -> set[str]:
+        return {
+            t.task_id
+            for t in snapshot.external_tasks
+            if t.status == "succeeded"
+            and t.correlation
+            and t.correlation.cluster == self._project_cluster(context)
+            and t.correlation.conversation_id == owner.conversation_id
+            and t.correlation.task_kind in {"evaluation", "workflow_run"}
+            and store.verify_task_correlation(t.correlation)
+        }
+
+    async def _verify_init_jobs(
+        self,
+        owner: PlanOwner,
+        context: RequestContext,
+        jobs: list[BaselineJob],
+        tasks: set[str],
+        graphs: dict[str, JsonObject],
+    ) -> None:
         for job in jobs:
             if not job.task_id or not self._external_task_query:
                 raise ValueError("A Studio evaluation receipt is required")
@@ -2095,12 +2149,6 @@ class ConversationRuntime:
                 detail.get("status")
             ).lower() != "succeeded":
                 raise ValueError("Studio has not completed this evaluation")
-        assert self._preparations is not None
-        saved = await self._plan_io(
-            self._preparations.store.save, owner, updated, state.revision
-        )
-        self._notify_preparation(owner.conversation_id, "preparation.changed")
-        return saved
 
     async def _import_legacy_eval_baseline(
         self,
@@ -2252,45 +2300,132 @@ class ConversationRuntime:
             if task.status in _TERMINAL_EXTERNAL_TASK_STATUSES
         )
 
-    async def _iteration_baseline_score(
+    async def _verified_iteration_init(
         self,
+        owner: PlanOwner,
         project: ProjectView,
-        state: PreparationState,
+        current: PreparationState,
         request: SetIterationPlan,
-        context: RequestContext,
         snapshot: ConversationSnapshot,
+        context: RequestContext,
+    ) -> PreparationBaseline:
+        receipt = request.new_init
+        bundle = current.iteration_bundle(request)
+        cluster = self._project_cluster(context)
+        if (
+            not receipt
+            or not bundle
+            or not current.baseline
+            or current.baseline.cluster != cluster
+            or project.cluster != cluster
+            or bundle.cluster != cluster
+            or current.plan_sequence != project.plan_sequence
+            or any(
+                old and (old.run_id == receipt.run_id or old.task_id == receipt.task_id)
+                for old in [
+                    current.baseline,
+                    *(h.baseline for h in current.plan_history),
+                ]
+            )
+        ):
+            raise ValueError(
+                "Use a fresh iteration Init with this Project's approved Reward"
+            )
+        if (
+            not self.versions
+            or not self._evaluation_storage_factory
+            or not self._accepted_workflow_reader
+            or not self._external_task_query
+        ):
+            raise ValueError("Studio verification or evaluation storage unavailable")
+        if self.resolve_external_task_owner(receipt.task_id) not in (
+            None,
+            owner.conversation_id,
+        ):
+            raise ValueError("Iteration Init belongs to another conversation")
+        accepted = await self._accepted_workflow_reader(receipt.task_id, context)
+        graphs = validated_init_graphs(snapshot)
+        if not matches_validated_init(accepted, graphs):
+            raise ValueError(
+                "Studio graph differs from this conversation's validated Init"
+            )
+        detail = await self._external_task_query.query(receipt.task_id, context)
+        if (
+            detail.get("name") != accepted["name"]
+            or str(detail.get("status")).lower() != "succeeded"
+        ):
+            raise ValueError(
+                "Wait for successful Studio iteration Init before changing plans"
+            )
+        await asyncio.to_thread(
+            self.versions.snapshots.verify, bundle.snapshot, context
+        )
+        baseline = await asyncio.to_thread(
+            verify_iteration_init,
+            owner.conversation_id,
+            receipt,
+            graphs[str(accepted["id"])],
+            bundle,
+            self._evaluation_storage_factory(context),
+        )
+        await asyncio.to_thread(
+            self._register_project_reward,
+            project.model_copy(update={"reward_bundle": bundle, "baseline": baseline}),
+            context,
+        )
+        return baseline
+
+    async def _iteration_reward_score(
+        self,
+        owner: PlanOwner,
+        project: ProjectView,
+        current: PreparationState,
+        request: SetIterationPlan,
+        snapshot: ConversationSnapshot,
+        context: RequestContext,
     ) -> BaselineScore | None:
-        receipt = request.baseline_score
-        if receipt is None:
+        bundle = current.iteration_bundle(request)
+        if bundle is None:
             return None
-        reward, baseline = state.next_reward, project.baseline
-        if not reward or reward.approval_id != request.reward_approval_id:
-            raise ValueError("The revised Reward requires its user approval")
+        baseline = current.baseline
+        cluster = self._project_cluster(context)
         if (
             not baseline
-            or reward.cluster != context.x_cluster
-            or baseline.cluster != reward.cluster
-            or project.cluster != reward.cluster
+            or project.cluster != cluster
+            or baseline.cluster != cluster
+            or bundle.cluster != cluster
         ):
-            raise PermissionError("Reward and baseline require the Project cluster")
+            raise ValueError("Reward and Init must belong to the current cluster")
+        if not request.baseline_score:
+            raise ValueError(
+                "Supply baseline_score with run_id, task_id and output_dir from "
+                "Studio rescoring Init predictions with the approved Reward"
+            )
         if not self.versions or not self._evaluation_storage_factory:
-            raise ValueError("Reward or baseline storage is unavailable")
-        score = receipt_score(
-            receipt.model_dump(), baseline, reward, project.conversation_id
+            raise ValueError("Reward or baseline storage unavailable")
+        await asyncio.to_thread(
+            self.versions.snapshots.verify, bundle.snapshot, context
         )
-        store = self._store(project.conversation_id)
+        score = receipt_score(
+            request.baseline_score.model_dump(), baseline, bundle, owner.conversation_id
+        )
+        if score.task_id == baseline.task_id:
+            raise ValueError("Scoring requires a separate Studio task")
+        store = self._store(owner.conversation_id)
         if not any(
             task.task_id == score.task_id
             and task.status == "succeeded"
             and task.correlation
             and task.correlation.conversation_id == project.conversation_id
-            and task.correlation.cluster == reward.cluster
+            and task.correlation.cluster == bundle.cluster
             and task.correlation.task_kind == "evaluation"
             and task.correlation.execution is None
             and store.verify_task_correlation(task.correlation)
             for task in snapshot.external_tasks
         ):
-            raise ValueError("Rescoring awaits its successful Studio callback")
+            raise ValueError(
+                "Rescoring awaits its verified Studio receipt and successful callback"
+            )
         if any(
             old
             and (
@@ -2301,23 +2436,20 @@ class ConversationRuntime:
             for old in (
                 baseline,
                 baseline.scoring,
-                *(p.baseline_score for p in state.plan_history),
+                *(p.baseline_score for p in current.plan_history),
             )
         ):
             raise ValueError("Use a new scoring run, task and output directory")
-        await asyncio.to_thread(
-            self.versions.snapshots.verify, reward.snapshot, context
-        )
         verified = await asyncio.to_thread(
             verify_baseline_score,
             baseline,
             score,
             self._evaluation_storage_factory(context),
         )
-        # Registration is idempotent and must succeed before the plan can switch.
+        # Registration is idempotent. Never activate a plan without its version.
         await asyncio.to_thread(
             self._register_project_reward,
-            project.model_copy(update={"reward_bundle": reward}),
+            project.model_copy(update={"reward_bundle": bundle}),
             context,
         )
         return verified
@@ -2358,16 +2490,23 @@ class ConversationRuntime:
                 )
             reader = None
             current = await self._plan_io(self._preparations.store.get, owner)
+            if (request.training_method or current.training_method) == "sft":
+                reader = await self.dataset_replay_reader(
+                    owner.conversation_id, context
+                )
             if current.revision != context.preparation_revision:
                 raise PlanConflictError(
                     "Project plan changed; refresh before continuing"
                 )
-            score = await self._iteration_baseline_score(
-                project, current, request, context, snapshot
-            )
-            if (request.training_method or current.training_method) == "sft":
-                reader = await self.dataset_replay_reader(
-                    owner.conversation_id, context
+            verified_score = None
+            verified_init = None
+            if request.new_init:
+                verified_init = await self._verified_iteration_init(
+                    owner, project, current, request, snapshot, context
+                )
+            else:
+                verified_score = await self._iteration_reward_score(
+                    owner, project, current, request, snapshot, context
                 )
             updated = await self._plan_io(
                 self._preparations.set_iteration_plan,
@@ -2375,7 +2514,8 @@ class ConversationRuntime:
                 request,
                 policy,
                 context.preparation_revision,
-                verified_score=score,
+                verified_score=verified_score,
+                verified_init=verified_init,
                 training_verifier=reader.verify_training_data
                 if isinstance(reader, TrainingDataReader)
                 else None,
@@ -3849,16 +3989,29 @@ class ConversationRuntime:
                 for identity in task_ids
             )
         task_contexts = out_ids()
+        environment = {
+            "PYROMIND_TASK_CONTEXTS": json.dumps(task_contexts),
+            "PYROMIND_PROJECT_EXECUTIONS": json.dumps(executions),
+            "PYROMIND_TASK_ASSOCIATIONS": json.dumps(associations),
+            **({"PYROMIND_EVAL_SUBAGENT_ONLY": "1"} if eval_only else {}),
+        }
         if (
             project
+            and project.baseline
             and self._preparations
-            and store.permits_tool("review_iteration_reward")
+            and any(store.permits_tool(tool) for tool in ITERATION_REVIEW_TOOLS)
         ):
-            state = await self._plan_io(
-                self._preparations.store.get, store.plan_owner()
-            )
-            if state.next_reward and state.next_reward.cluster == context.x_cluster:
-                task_contexts["baseline_score"] = store.issue_task_out_id(
+            owner = self._preparation_owner(conversation_id, context)
+            state = await self._plan_io(self._preparations.store.get, owner)
+            draft = state.iteration_draft
+            bundle = draft.approved_bundle() if draft else None
+            if (
+                bundle
+                and bundle.cluster == cluster
+                and state.plan_sequence == project.plan_sequence
+            ):
+                baseline = project.baseline
+                address = store.issue_task_out_id(
                     TaskCorrelation(
                         conversation_id=conversation_id,
                         task_kind="evaluation",
@@ -3866,12 +4019,34 @@ class ConversationRuntime:
                         origin_run_id=origin_run_id,
                     )
                 )
-        environment = {
-            "PYROMIND_TASK_CONTEXTS": json.dumps(task_contexts),
-            "PYROMIND_PROJECT_EXECUTIONS": json.dumps(executions),
-            "PYROMIND_TASK_ASSOCIATIONS": json.dumps(associations),
-            **({"PYROMIND_EVAL_SUBAGENT_ONLY": "1"} if eval_only else {}),
-        }
+                task_contexts["baseline_score"] = address
+                environment["PYROMIND_TASK_CONTEXTS"] = json.dumps(task_contexts)
+                environment["PYROMIND_ITERATION_BASELINE"] = json.dumps(
+                    {
+                        **bundle.approval_result(),
+                        "predictions_path": baseline.output_dir.rstrip("/")
+                        + "/predictions.jsonl",
+                        "predictions_sha256": baseline.predictions_sha256,
+                        "out_id": address,
+                        "new_init": {
+                            "out_id": address,
+                            "conversation_id": conversation_id,
+                            "previous_runs": [
+                                baseline.run_id,
+                                *(
+                                    h.baseline.run_id
+                                    for h in state.plan_history
+                                    if h.baseline
+                                ),
+                            ],
+                            "validated_graphs": [
+                                workflow_sha256(graph)
+                                for graph in validated_init_graphs(snapshot).values()
+                                if iteration_inference(graph, conversation_id)
+                            ][-16:],
+                        },
+                    }
+                )
         if preparing and policy and policy.baseline_required_for:
             environment["PYROMIND_PREPARATION_CONVERSATION_ID"] = conversation_id
         if worb_key is not None and any(
@@ -4271,17 +4446,16 @@ class ConversationRuntime:
             and baseline.cluster == context.x_cluster
             and baseline.task_id
             and baseline.predictions_sha256
-            and baseline.sample_ids
+            and baseline.total_samples
         ):
             reference: JsonObject = {
                 "metrics_schema_version": 4,
                 "studio_task_id": baseline.task_id,
                 "model_path": baseline.request.model_path,
                 "metrics_path": f"{baseline.output_dir.rstrip('/')}/metrics.json",
-                "num_samples": len(baseline.sample_ids),
-                "sample_ids_sha256": sample_ids_digest(
-                    [{"id": item} for item in baseline.sample_ids]
-                ),
+                "num_samples": baseline.total_samples,
+                "sample_ids_sha256": baseline.sample_ids_sha256
+                or sample_ids_digest([{"id": item} for item in baseline.sample_ids]),
             }
             if project.reward_bundle:
                 scoring = require_frozen_baseline_score(baseline, project.reward_bundle)
@@ -4292,6 +4466,11 @@ class ConversationRuntime:
                     predictions_sha256=baseline.predictions_sha256,
                     scoring_run_id=scoring.run_id,
                 )
+                if scoring.metrics_sha256:
+                    reference.update(
+                        metrics_path=f"{scoring.output_dir.rstrip('/')}/metrics.json",
+                        metrics_sha256=scoring.metrics_sha256,
+                    )
             criteria["baseline"] = reference
         return criteria
 

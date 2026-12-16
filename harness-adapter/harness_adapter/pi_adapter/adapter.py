@@ -178,8 +178,8 @@ from pyromind_runtime.domain.graph_repair import (
     GraphRepairRequest,
 )
 from pyromind_runtime.domain.preparation import (
-    PREPARATION_REVIEW_TOOLS,
     PREPARATION_TOOLS,
+    REWARD_REVIEW_TOOLS,
 )
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.reward_bundle import (
@@ -2737,7 +2737,7 @@ class PiAdapter:
                     "input_schema": model.model_json_schema(),
                     "interactive": True,
                 }
-                for name, model in PREPARATION_REVIEW_TOOLS.items()
+                for name, model in REWARD_REVIEW_TOOLS.items()
                 if name in (session.config.get("tool_allowlist") or ())
             ]
         if self._preparation_call is not None:
@@ -3658,7 +3658,7 @@ class PiAdapter:
             not session.user_input_enabled
             or self._preparation_review is None
             or not isinstance(tool_name, str)
-            or tool_name not in PREPARATION_REVIEW_TOOLS
+            or tool_name not in REWARD_REVIEW_TOOLS
             or not self._tool_allowed(session, tool_name)
         ):
             raise PermissionError("preparation review tool is not enabled")
@@ -4428,7 +4428,9 @@ class PiAdapter:
             except PermissionError:
                 if isinstance(self._sandbox, FixedActorExecutionManager):
                     try:
-                        python = await self._sandbox.sdk_python(context, session.files)
+                        python, _ = await self._sandbox.terminal_interpreters(
+                            context, session.files
+                        )
                     except Exception as exc:
                         raise _sdk_setup_failure(
                             session.session_id, "sdk_interpreter", exc
@@ -4463,15 +4465,23 @@ class PiAdapter:
                 stage = "sdk_interpreter"
                 try:
                     if self._terminal_backend == "sandbox":
-                        environment[
-                            "PYROMIND_SDK_PYTHON"
-                        ] = await self._sandbox.sdk_python(context, session.files)
                         if isinstance(self._sandbox, FixedActorExecutionManager):
+                            (
+                                python,
+                                processor,
+                            ) = await self._sandbox.terminal_interpreters(
+                                context, session.files
+                            )
                             environment.update(self._sandbox.sdk_trust_environment())
-                            if processor := await self._sandbox.processor_python():
+                            if processor:
                                 environment["PYROMIND_TRAIN_PROCESSOR_PYTHON"] = (
                                     processor
                                 )
+                        else:
+                            python = await self._sandbox.sdk_python(
+                                context, session.files
+                            )
+                        environment["PYROMIND_SDK_PYTHON"] = python
                         workspace_path = self._sandbox.execution_workspace_path(
                             session.session_id
                         )

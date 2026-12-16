@@ -24,12 +24,13 @@ from pyromind_runtime.domain.experiment_plans import PlanInput
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
+    CaseReviewReceipt,
     PreparationBaseline,
     PreparationState,
     SetIterationPlan,
     SetPreparationPlan,
 )
-from pyromind_runtime.domain.reward_bundle import RewardBundle
+from pyromind_runtime.domain.reward_bundle import RewardBundle, RewardReview
 from pyromind_runtime.domain.versions import SnapshotResult
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
@@ -462,3 +463,43 @@ async def test_revised_reward_switches_only_with_verified_init(
         )
     finally:
         await runtime.close()
+
+
+def test_resume_legacy_iteration_review_keeps_active_reward_separate(frozen_plan):
+    store, owner, _ = frozen_plan
+    state = store.get(owner)
+    current = state.approved_reward
+    candidate = current.model_copy(update={"approval_id": "next"})
+    legacy = state.model_copy(
+        update={
+            "project_id": "project",
+            "training_method": "rubric_rl",
+            "active_plan_sequence": 2,
+            "revision": 4,
+            "reward_approval_id": current.approval_id,
+            "next_reward_approval_id": candidate.approval_id,
+            "case_review": CaseReviewReceipt(
+                request_id="next",
+                baseline_run_id="init",
+                batch_digest="a" * 64,
+                case_ids=("first",),
+            ),
+            "reward_review": RewardReview(request_id="next", bundle=candidate),
+        }
+    )
+    restored = PreparationState.model_validate_json(legacy.model_dump_json())
+    request = SetIterationPlan.model_validate(
+        {
+            **_request().model_dump(),
+            "reward_approval_id": "next",
+            "start_execution": True,
+        }
+    )
+    assert restored.plan_sequence == 2
+    assert restored.iteration_bundle(request) == candidate
+    assert restored.reward_for_plan() == current
+    reuse = request.model_copy(update={"reward_approval_id": current.approval_id})
+    assert restored.iteration_bundle(reuse) is None
+    unapproved = restored.model_copy(update={"next_reward_approval_id": None})
+    with pytest.raises(ValueError, match="reward_approval_id"):
+        unapproved.iteration_bundle(request)

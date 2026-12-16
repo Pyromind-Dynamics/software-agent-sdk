@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shlex
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
@@ -63,6 +64,7 @@ from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
     inference_runtime_paths,
     init_inference,
+    iteration_inference,
     prediction_scorers,
     validate_persistent_output_paths,
 )
@@ -748,6 +750,86 @@ def require_baseline_score(definition: dict[str, Any]) -> None:
         )
 
 
+def matches_iteration_baseline(definition: dict[str, Any]) -> bool:
+    """Only reuse the original predictions with the approved iteration Reward."""
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    sources = definition.get("source_manifest", {}).get("evaluations", [])
+    if not binding.get("frozen_reward") or len(sources) != 1:
+        return False
+    source = sources[0]
+    return (
+        definition.get("kind") == "prediction_evaluation"
+        and definition.get("frozen_reward") == binding["frozen_reward"]
+        and source.get("record_format") == "inference_prediction"
+        and source.get("role") == "baseline"
+        and source.get("step") == 0
+        and source.get("dataset_role", "validation") == "validation"
+        and source.get("sha256") == binding["predictions_sha256"]
+        and source.get("path") == binding["predictions_path"]
+    )
+
+
+def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    route = binding.get("new_init")
+    if not route or route["out_id"] != out_id or not binding.get("frozen_reward"):
+        return None
+    init = iteration_inference(workflow, route["conversation_id"])
+    if not init or workflow_sha256(workflow) not in route["validated_graphs"]:
+        return None
+    root = Path(WORKSPACE_ROOT).resolve(strict=True)
+    run = root / to_storage_api_path(init.output_dir).lstrip("/")
+
+    def load(name: str) -> dict:
+        path = run / name
+        if path.resolve(strict=True) != path:
+            raise ValueError("Unexpected iteration Init file redirection")
+        return json.loads(path.read_bytes())
+
+    definition = load("evaluation-definition.json")
+    config = definition["evaluation_config"]
+    if (
+        definition["run_id"] != init.run_id
+        or definition.get("frozen_reward") != binding["frozen_reward"]
+        or load("frozen_reward.json") != binding["frozen_reward"]
+        or definition.get("test_source")
+        or config.get("mode") != "agent_rubric"
+        or config.get("generation", {}).get("limit") != 0
+        or load("evaluation_config.json") != config
+        or load("dataset_config.json") != definition["dataset_config"]
+        or to_storage_api_path(init.input_path)
+        != to_storage_api_path(definition["input_path"])
+        or init.run_id in route["previous_runs"]
+    ):
+        raise ValueError(
+            "Use a fresh, complete validation Init with the approved Reward"
+        )
+    return run / "iteration-init.json"
+
+
+def _iteration_score_submission(nodes: list, out_id: str) -> bool:
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    if len(nodes) != 1 or binding.get("out_id") != out_id:
+        return False
+    data = nodes[0].get("data", {})
+    if data.get("nodeType") != "CustomCommandCPUNode":
+        return False
+    args = shlex.split(data.get("config", {}).get("command", ""))
+    if len(args) < 6 or args[-4] != "--run-id" or args[-2] != "--output-dir":
+        return False
+    path = Path(args[-1])
+    if not path.is_relative_to(WORKSPACE_ROOT) or ".." in path.parts:
+        return False
+    if args[-6:-4] != ["python3", str(path / "evaluate_predictions.py")]:
+        return False
+    definition = json.loads((path / "evaluation-definition.json").read_bytes())
+    return (
+        args[:-6] == shlex.split(definition.get("reward_environment", ""))
+        and definition.get("run_id") == args[-3]
+        and matches_iteration_baseline(definition)
+    )
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -825,8 +907,26 @@ def submit_workflow(
             raise ValueError(
                 "The training graph output_path differs from the Eval watch"
             )
+    init_receipt = None
     scoring = list(prediction_scorers(workflow.get("nodes"))) if managed_eval else []
-    if managed_eval and out_id == addresses.get("baseline_score"):
+    if managed_eval and inference_runtime_paths(workflow.get("nodes")):
+        init_receipt = _iteration_init_submission(workflow, out_id)
+        if init_receipt is None:
+            raise PermissionError(
+                "Submit model evaluations through run_checkpoint_eval. For a new "
+                "RL Init validate a full frozen Reward workflow and use "
+                "PYROMIND_ITERATION_BASELINE.new_init.out_id."
+            )
+    elif (
+        managed_eval
+        and os.environ.get("PYROMIND_ITERATION_BASELINE")
+        and (scoring or out_id == addresses.get("baseline_score"))
+    ):
+        if not scoring or not _iteration_score_submission(workflow["nodes"], out_id):
+            raise PermissionError(
+                "Only rescore Init. Use run_checkpoint_eval for checkpoints."
+            )
+    elif managed_eval and out_id == addresses.get("baseline_score"):
         if len(scoring) != 1 or len(workflow["nodes"]) != 1:
             raise PermissionError("The baseline address requires one Init scoring job")
         command = scoring[0]
@@ -836,8 +936,7 @@ def submit_workflow(
             json.loads((root / "prediction_evaluation.json").read_bytes())
         )
     elif managed_eval and (
-        inference_runtime_paths(workflow.get("nodes"))
-        or scoring
+        scoring
         or any(
             node.get("data", {}).get("nodeType") == "ModelEvalApiNode"
             for node in workflow.get("nodes", [])
@@ -897,10 +996,24 @@ def submit_workflow(
         )
     ):
         dsl = None
+    if init_receipt:
+        # Claim first so a lost response cannot create two jobs.
+        dsl = None
+        try:
+            with init_receipt.open("x") as claim:
+                json.dump(
+                    {"status": "unconfirmed", "workflow_id": workflow["id"]}, claim
+                )
+        except FileExistsError:
+            raise ValueError(
+                "Check iteration-init.json and Studio status before resubmitting"
+            ) from None
     try:
         with sdk_request_logging():
             response = create_studio_task(client, request, dsl=dsl)
     except DslSubmissionValidationError:
+        if init_receipt:
+            init_receipt.unlink(missing_ok=True)
         raise
     except DslSubmissionUnknownError as exc:
         raise WorkflowSubmissionUncertain(
@@ -910,6 +1023,8 @@ def submit_workflow(
         ) from None
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
+            if init_receipt and exc.status_code not in {408, 409, 429}:
+                init_receipt.unlink(missing_ok=True)
             raise PyroMindAPIError(
                 _submission_rejection_message(exc),
                 status_code=exc.status_code,
@@ -925,6 +1040,22 @@ def submit_workflow(
         ) from None
     if not response.task_id:
         raise WorkflowSubmissionUncertain("Platform returned no task ID", out_id=out_id)
+    if init_receipt:
+        try:
+            _save_submission_receipt(
+                init_receipt,
+                {
+                    "run_id": init_receipt.parent.name,
+                    "task_id": str(response.task_id),
+                    "output_dir": str(init_receipt.parent),
+                },
+            )
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Studio accepted Init %s. Recover its receipt without resubmitting.",
+                response.task_id,
+            )
+        return response
     if execution is None:
         _record_init_submission(
             workflow, out_id, str(response.task_id), init_purpose, init_task_prompt

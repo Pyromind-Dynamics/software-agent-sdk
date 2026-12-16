@@ -60,6 +60,9 @@ class CalibrationDifference(ContractModel):
 
 
 class BaselineScore(BaselineJob):
+    metrics_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     differences: tuple[CalibrationDifference, ...] = Field(
         default=(), exclude_if=lambda rows: not rows
     )
@@ -79,6 +82,16 @@ class PreparationBaseline(BaselineJob):
     predictions_sha256: str | None = None
     sample_ids: tuple[str, ...] = ()
     failed_samples: int = 0
+    sample_count: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None
+    )
+    sample_ids_sha256: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @property
+    def total_samples(self) -> int:
+        return self.sample_count or len(self.sample_ids)
 
 
 class WorkflowTaskDefinition(ContractModel):
@@ -140,7 +153,23 @@ class CaseReviewReceipt(ContractModel):
     previous_request_ids: tuple[str, ...] = ()
 
 
+class IterationReward(ContractModel):
+    """Review for a future plan, isolated from the executing Project."""
+
+    case_review: CaseReviewReceipt
+    reward_review: RewardReview | None = None
+    approved: bool = False
+
+    def approved_bundle(self) -> RewardBundle | None:
+        if self.approved and self.reward_review:
+            return self.reward_review.bundle
+        return None
+
+
 class ProjectPlanRevision(ContractModel):
+    baseline: PreparationBaseline | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     plan_sequence: int
     plan: ExperimentContext
     entry_task: DelegateExperimentTask
@@ -170,6 +199,9 @@ class PreparationState(ContractModel):
     plan: ExperimentContext | None = None
     entry_task: DelegateExperimentTask | None = None
     case_review: CaseReviewReceipt | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    iteration_reward: IterationReward | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     review_pending: bool = False
@@ -202,6 +234,8 @@ class PreparationState(ContractModel):
 
     @property
     def next_reward(self) -> RewardBundle | None:
+        if self.iteration_reward:
+            return self.iteration_reward.approved_bundle()
         if self.reward_review and (
             self.reward_review.bundle.approval_id == self.next_reward_approval_id
         ):
@@ -231,6 +265,43 @@ class PreparationState(ContractModel):
             return None
         return baseline
 
+    @property
+    def iteration_draft(self) -> IterationReward | None:
+        if self.iteration_reward:
+            return self.iteration_reward
+        # Older active plans stored the pending review on the plan itself.
+        if (
+            self.project_id
+            and self.active_plan_sequence is not None
+            and self.case_review
+        ):
+            return IterationReward(
+                case_review=self.case_review,
+                reward_review=self.reward_review,
+                approved=self.next_reward is not None,
+            )
+        return None
+
+    def iteration_bundle(self, request: SetIterationPlan) -> RewardBundle | None:
+        draft = self.iteration_draft
+        if (
+            request.training_method or self.training_method
+        ) != "rubric_rl" or not draft:
+            return None
+        if (
+            self.approved_reward
+            and request.reward_approval_id == self.approved_reward.approval_id
+            and not request.new_init
+            and not request.baseline_score
+        ):
+            return None
+        bundle = draft.approved_bundle()
+        if not bundle or bundle.approval_id != request.reward_approval_id:
+            raise ValueError(
+                "Complete the iteration review and supply its reward_approval_id"
+            )
+        return bundle
+
     def reward_for_plan(self) -> RewardBundle | None:
         if self.training_method != "rubric_rl":
             return None
@@ -252,7 +323,9 @@ class PreparationView(PreparationState):
         cls, state: PreparationState, policy: PreparationPolicy
     ) -> PreparationView:
         return cls(
-            **state.model_dump(exclude={"reward_review", "approved_reward"}),
+            **state.model_dump(
+                exclude={"reward_review", "approved_reward", "iteration_reward"}
+            ),
             policy=policy,
         )
 
@@ -327,10 +400,12 @@ class ProjectView(ContractModel):
     )
 
 
-class BaselineScoreReceipt(ContractModel):
-    run_id: str
-    task_id: str
-    output_dir: str
+class IterationScoreReceipt(ContractModel):
+    """Receipt for a completed Studio evaluation in this conversation."""
+
+    run_id: str = Field(min_length=1)
+    task_id: str = Field(min_length=1)
+    output_dir: str = Field(min_length=1)
 
 
 class SetIterationPlan(SetPreparationPlan):
@@ -341,16 +416,33 @@ class SetIterationPlan(SetPreparationPlan):
     """
 
     start_execution: bool = True
-    baseline_score: BaselineScoreReceipt | None = Field(
+    baseline_score: IterationScoreReceipt | None = Field(
         default=None,
         description=(
             "For a revised Reward, supply its reward_approval_id and the successful "
             "Studio receipt for rescoring the original Init predictions."
         ),
     )
+    new_init: IterationScoreReceipt | None = Field(
+        default=None,
+        description=(
+            "Completed full Studio validation with the approved Reward. "
+            "Supply iteration-init.json instead of baseline_score."
+        ),
+    )
 
     @model_validator(mode="after")
     def requires_execution(self):
+        if self.new_init and (
+            self.baseline_score
+            or self.training_method != "rubric_rl"
+            or not self.reward_approval_id
+            or self.baseline_run_id not in (None, self.new_init.run_id)
+        ):
+            raise ValueError(
+                "new_init requires rubric_rl and reward_approval_id, "
+                "without baseline_score or a different baseline_run_id"
+            )
         if not self.start_execution:
             raise ValueError("set_iteration_plan starts an authorized execution plan")
         return self
@@ -384,4 +476,9 @@ class ReviewRewardCases(ContractModel):
 PREPARATION_REVIEW_TOOLS = {
     "review_reward_cases": ReviewRewardCases,
     "review_iteration_reward": ReviewRewardCases,
+}
+ITERATION_REVIEW_TOOLS = ("review_iteration_reward", "review_iteration_reward_cases")
+REWARD_REVIEW_TOOLS = {
+    **PREPARATION_REVIEW_TOOLS,
+    "review_iteration_reward_cases": ReviewRewardCases,
 }

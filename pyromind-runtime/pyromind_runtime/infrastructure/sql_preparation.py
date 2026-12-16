@@ -12,6 +12,7 @@ from pyromind_runtime.domain.experiment_plans import (
 )
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import (
+    IterationReward,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -164,6 +165,10 @@ class SQLPreparationStore:
             if row["revision"] != expected_revision:
                 raise PlanConflictError("preparation changed; reread and merge")
             if iteration:
+                saved = PreparationState.model_validate(row["document"])
+                if saved.iteration_reward != view.iteration_reward:
+                    raise PlanConflictError("Project Reward review changed")
+                payload.pop("iteration_reward", None)
                 if (
                     not row["project_id"]
                     or row["project_id"] != view.project_id
@@ -181,6 +186,34 @@ class SQLPreparationStore:
                 .values(revision=expected_revision + 1, document=payload)
             )
         return PreparationState.model_validate(payload)
+
+    def save_iteration_review(
+        self, owner: PlanOwner, current: PreparationState, review: IterationReward
+    ) -> None:
+        # The revision identifies the executing plan. Compare the draft separately
+        # so that a review cannot renumber runs or overwrite a concurrent verdict.
+        with write_transaction(self.engine) as conn:
+            row = self._row(conn, owner)
+            saved = PreparationState.model_validate(row["document"])
+            if (
+                not row["project_id"]
+                or row["project_id"] != current.project_id
+                or saved.phase != "active"
+                or saved.revision != current.revision
+                or saved.iteration_reward != current.iteration_reward
+            ):
+                raise PlanConflictError("Project or Reward review changed")
+            payload = saved.model_copy(update={"iteration_reward": review}).model_dump(
+                mode="json"
+            )
+            validate_persisted_payload(payload, path="")
+            if len(json.dumps(payload).encode()) > 262144:
+                raise ValueError("preparation exceeds 256 KiB")
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == owner_key(owner))
+                .values(document=payload)
+            )
 
     def approve_reward(
         self, owner: PlanOwner, request_id: str, bundle: RewardBundle

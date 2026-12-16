@@ -167,6 +167,12 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             expected_tools = set(session.config["tool_allowlist"]) - native
             echo_sdk_tools = {"get_available_gpu", "run_checkpoint_eval"}
             assert echo_sdk_tools <= expected_tools
+            reviews = [
+                spec["name"]
+                for spec in adapter._tool_specs(session)
+                if spec.get("interactive")
+            ]
+            assert reviews == ["review_iteration_reward"]
             assert {item["name"] for item in adapter._tool_specs(session)} == (
                 expected_tools - echo_sdk_tools
             )

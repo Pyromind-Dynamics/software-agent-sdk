@@ -4,13 +4,15 @@ import hashlib
 import json
 import math
 import re
+import statistics
 from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID
 
 from pyromind_common.platform.credentials import matches_bound_profile_command
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
-from pyromind_common.platform.workflow_paths import init_inference
+from pyromind_common.platform.evaluation_jobs import sample_ids_digest
+from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
 from pyromind_runtime.application.model_evaluation_plan import sdk_evaluation_node
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.content import JsonObject, TextContent
@@ -18,6 +20,7 @@ from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
     CalibrationDifference,
+    IterationScoreReceipt,
     PreparationBaseline,
     PreparationState,
 )
@@ -339,7 +342,7 @@ def verify_baseline_score(
         metrics.get("source_sha256") != baseline.predictions_sha256
         or metrics.get("request_count") != 0
         or metrics.get("completed_scores")
-        != len(baseline.sample_ids) - baseline.failed_samples
+        != baseline.total_samples - baseline.failed_samples
     ):
         raise ValueError("Scoring batch did not reuse the verified predictions")
     source = storage.read(f"{baseline.output_dir}/predictions.jsonl")
@@ -491,6 +494,130 @@ def _init_definition(storage: EvaluationStorage, output: str) -> dict:
     if not isinstance(definition, dict):
         raise ValueError("Invalid Init evaluation definition")
     return definition
+
+
+def load_baseline_ids(
+    baseline: PreparationBaseline, storage: EvaluationStorage
+) -> tuple[str, ...]:
+    raw = storage.read(f"{baseline.output_dir}/predictions.jsonl")
+    if hashlib.sha256(raw).hexdigest() != baseline.predictions_sha256:
+        raise ValueError("Baseline predictions changed after verification")
+    return tuple(json.loads(line)["id"] for line in raw.splitlines() if line.strip())
+
+
+def verify_iteration_init(
+    conversation_id: str,
+    receipt: IterationScoreReceipt,
+    graph: JsonObject,
+    reward: RewardBundle,
+    storage: EvaluationStorage,
+) -> PreparationBaseline:
+    """Bind direct validation scores to the exact accepted graph, dataset and Reward."""
+    init = iteration_inference(graph, conversation_id)
+    node = sdk_evaluation_node(graph)
+    output = to_storage_api_path(receipt.output_dir)
+    if (
+        not init
+        or init.run_id != receipt.run_id
+        or not node
+        or node.output_dir != init.output_dir
+        or output != to_storage_api_path(init.output_dir)
+    ):
+        raise ValueError("Iteration Init receipt differs from the Studio graph")
+    definition = _init_definition(storage, output)
+    frozen = reward.approval_result()["frozen_reward"]
+    manifest = json.loads(storage.read(output + "/run_manifest.json"))
+    config = definition["evaluation_config"]
+    dataset = to_storage_api_path(init.input_path)
+    raw = storage.read(dataset)
+    dataset_digest = hashlib.sha256(raw).hexdigest()
+    generation = config["generation"]
+    if (
+        definition.get("run_id") != init.run_id
+        or definition.get("frozen_reward") != frozen
+        or definition.get("test_source")
+        or json.loads(storage.read(output + "/frozen_reward.json")) != frozen
+        or config.get("mode") != "agent_rubric"
+        or generation.get("limit") != 0
+        or to_storage_api_path(definition["input_path"]) != dataset
+        or _model_reference(definition["inference"]["model_path"])
+        != _model_reference(node.model)
+        or manifest.get("evaluation_config") != config
+        or manifest.get("generation") != generation
+        or manifest.get("dataset_config") != definition["dataset_config"]
+        or manifest.get("dataset_role") != "validation"
+        or manifest.get("reward_manifest_sha256") != reward.manifest_digest
+        or manifest.get("dataset_sha256") != dataset_digest
+    ):
+        raise ValueError(
+            "Iteration Init differs from the frozen validation inputs or Reward"
+        )
+    prompt = storage.read(
+        reward.snapshot.storage_ref.rstrip("/") + "/task_prompt.md"
+    ).decode()
+    baseline = verify_baseline(
+        PreparationBaseline(
+            run_id=init.run_id,
+            task_id=receipt.task_id,
+            output_dir=output,
+            cluster=reward.cluster,
+            purpose="training_plan",
+            request=BaselineInputs(
+                source_path=dataset,
+                dataset_path=dataset,
+                dataset_sha256=dataset_digest,
+                model_path=definition["inference"]["model_path"],
+                task_prompt=prompt,
+                dataset_mapping=definition["dataset_config"],
+                max_tokens=generation["max_tokens"],
+                gpu_product=definition["inference"].get("gpu_product"),
+            ),
+        ),
+        storage,
+    )
+    key = baseline.request.dataset_mapping.get("id_field", "id")
+    ids = [str(json.loads(line)[key]) for line in raw.splitlines() if line.strip()]
+    predictions = storage.read(output + "/predictions.jsonl")
+    rows = [json.loads(line) for line in predictions.splitlines() if line.strip()]
+    metrics_bytes = storage.read(output + "/metrics.json")
+    metrics = json.loads(metrics_bytes)
+    scores = [row.get("overall_score") for row in rows]
+    if (
+        baseline.failed_samples
+        or len(ids) != len(baseline.sample_ids)
+        or set(ids) != set(baseline.sample_ids)
+        or hashlib.sha256(predictions).hexdigest() != baseline.predictions_sha256
+        or any(
+            type(value) not in (int, float) or not 0 <= value <= 1 for value in scores
+        )
+        or any(type(row.get("passed")) is not bool for row in rows)
+        or metrics.get("total") != len(ids)
+        or metrics.get("evaluated_cases") != len(ids)
+        or metrics.get("mean_overall_score") != round(statistics.mean(scores), 6)
+        or metrics.get("pass_rate")
+        != round(sum(row["passed"] for row in rows) / len(ids), 6)
+    ):
+        raise ValueError(
+            "Expected full validation predictions and scores for iteration Init"
+        )
+    score = BaselineScore(
+        run_id=init.run_id,
+        task_id=receipt.task_id,
+        output_dir=output,
+        status="completed",
+        reward_directory=reward.snapshot.storage_ref,
+        reward_manifest_sha256=reward.manifest_digest,
+        metrics_sha256=hashlib.sha256(metrics_bytes).hexdigest(),
+    )
+    # Keep large validation splits in Storage rather than in every plan revision.
+    return baseline.model_copy(
+        update={
+            "scoring": score,
+            "sample_ids": (),
+            "sample_count": len(ids),
+            "sample_ids_sha256": sample_ids_digest(rows),
+        }
+    )
 
 
 def recover_review_init(

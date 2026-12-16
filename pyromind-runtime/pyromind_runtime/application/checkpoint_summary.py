@@ -1,5 +1,6 @@
 """Collect terminal checkpoint reports for the final Eval comparison."""
 
+import hashlib
 import json
 from pathlib import PurePosixPath
 
@@ -204,36 +205,48 @@ def load_checkpoint_baseline(
     ):
         return None
     try:
-        data = json.loads(storage.read(reference["metrics_path"]))
+        raw_metrics = storage.read(reference["metrics_path"])
+        data = json.loads(raw_metrics)
     except (EvaluationStorageMissingError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
     if reward := reference.get("reward_manifest_sha256"):
-        steps = data.get("steps")
-        if (
-            data.get("run_id") != reference["scoring_run_id"]
-            or data.get("reward_manifest_sha256") != reward
-            or not isinstance(steps, list)
-            or len(steps) != 1
-            or not isinstance(steps[0], dict)
-            or steps[0].get("role") != "baseline"
-            or any(
+        if reference.get("metrics_sha256"):
+            if hashlib.sha256(raw_metrics).hexdigest() != reference["metrics_sha256"]:
+                return None
+            # A scored Init evaluated every sample in one Studio run.
+            if any(
                 row.get("dataset_sha256") != reference["dataset_sha256"]
                 or row.get("reward_manifest_sha256") != reward
                 for row in completed
-            )
-        ):
-            return None
-        data = steps[0].get("metrics")
-        if (
-            not isinstance(data, dict)
-            or data.get("request_count") != 0
-            or data.get("source_sha256") != reference["predictions_sha256"]
-            or data.get("mean_overall_score") is None
-            or data.get("pass_rate") is None
-        ):
-            return None
+            ):
+                return None
+        else:
+            steps = data.get("steps")
+            if (
+                data.get("run_id") != reference["scoring_run_id"]
+                or data.get("reward_manifest_sha256") != reward
+                or not isinstance(steps, list)
+                or len(steps) != 1
+                or not isinstance(steps[0], dict)
+                or steps[0].get("role") != "baseline"
+                or any(
+                    row.get("dataset_sha256") != reference["dataset_sha256"]
+                    or row.get("reward_manifest_sha256") != reward
+                    for row in completed
+                )
+            ):
+                return None
+            data = steps[0].get("metrics")
+            if (
+                not isinstance(data, dict)
+                or data.get("request_count") != 0
+                or data.get("source_sha256") != reference["predictions_sha256"]
+                or data.get("mean_overall_score") is None
+                or data.get("pass_rate") is None
+            ):
+                return None
     if data.get("total") != reference["num_samples"]:
         return None
     metrics = baseline_evaluation_metrics(data)
