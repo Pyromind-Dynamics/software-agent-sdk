@@ -144,7 +144,8 @@ class AgentSandboxClient:
             start_type=SandboxStartType.IMAGE,
             name=name,
             image=image,
-            command=["sleep", "infinity"],
+            # A command alone would still start the image's HTTP executor.
+            entrypoint=["sleep", "infinity"],
             resources=resources,
             volume_mounts=volume_mounts,
         )

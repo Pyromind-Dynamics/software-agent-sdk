@@ -1,12 +1,12 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from pydantic import SecretStr
 from pyromind_sdk.client.base import PyroMindAPIError
 
-from harness_adapter.pi_adapter import agent_sandbox
+from harness_adapter.pi_adapter import agent_sandbox, sandbox_lifecycle
 from harness_adapter.pi_adapter.agent_sandbox import (
     AgentSandboxExecutionManager,
     AgentSandboxUnavailable,
@@ -18,6 +18,8 @@ from harness_adapter.pi_adapter.agent_sandbox_client import (
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
+from harness_adapter.pi_adapter.sandbox_lifecycle import SandboxLifecycle
+from harness_adapter.pi_adapter.sandbox_runtime import SandboxExecutionManager
 from pyromind_runtime.domain.context import RequestContext
 
 
@@ -254,3 +256,122 @@ async def test_old_idle_timer_skips_reattached_conversation(platform, monkeypatc
     client.pause.assert_not_called()
     client.delete.assert_not_called()
     await second.delete(context, files)
+
+
+@pytest.mark.parametrize(
+    ("image", "expected"),
+    [(None, agent_sandbox.DEFAULT_AGENT_IMAGE), ("registry/test:4", "registry/test:4")],
+)
+async def test_agent_image_selection(platform, monkeypatch, image, expected):
+    manager, _, client, session = platform
+    monkeypatch.delenv("PYROMIND_SANDBOX_IMAGE", raising=False)
+    if image:
+        monkeypatch.setenv("PYROMIND_SANDBOX_IMAGE", image)
+    await manager.ensure(*session())
+    assert client.create.call_args.kwargs["image"] == expected
+    await manager.shutdown()
+
+
+async def test_shutdown_reclaims_active_and_paused_but_not_new_owner(platform):
+    manager, factory, client, session = platform
+    active = session()
+    paused = session("paused")
+    moved = session("moved")
+    active_id = (await manager.ensure(*active))["sandbox_id"]
+    paused_id = (await manager.ensure(*paused))["sandbox_id"]
+    await manager.pause(*paused)
+    await manager.ensure(*moved)
+    peer = AgentSandboxExecutionManager(client_factory=factory)
+    await peer.ensure(*moved)
+    client.reset_mock()
+    await manager.shutdown()
+    await manager.shutdown()
+    client.pause.assert_called_once_with(active_id)
+    client.delete.assert_has_calls([call(active_id), call(paused_id)], any_order=True)
+    assert client.delete.call_count == 2
+    assert not active[1].load_sandbox() and not paused[1].load_sandbox()
+    assert moved[1].load_sandbox()
+    await peer.shutdown()
+
+
+async def test_shutdown_keeps_failure_for_owner_verified_recovery(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    sid = (await manager.ensure(context, files))["sandbox_id"]
+    other = session("other")
+    await manager.ensure(*other)
+
+    def delete(sandbox_id):
+        if sandbox_id == sid:
+            raise PyroMindAPIError("busy", status_code=503)
+
+    client.delete.side_effect = delete
+    await manager.shutdown()
+    assert files.load_sandbox()
+    assert not other[1].load_sandbox()
+    client.reset_mock()
+    restarted = AgentSandboxExecutionManager()
+    with pytest.raises(AgentSandboxUnavailable):
+        await restarted.cleanup_recorded(client, files, "alice", "cn-east-1#pre")
+    with pytest.raises(AgentSandboxUnavailable):
+        await restarted.cleanup_recorded(client, files, "bob", "cn-east-1")
+    client.get.assert_not_called()
+    client.delete.side_effect = None
+    await restarted.cleanup_recorded(client, files, "alice", "cn-east-1")
+    client.delete.assert_called_once_with(sid)
+    assert not files.load_sandbox()
+
+
+async def test_recovery_does_not_sweep_another_live_worker(platform, tmp_path):
+    manager, factory, _, session = platform
+    first = SandboxLifecycle(tmp_path, manager, SandboxExecutionManager())
+    access = Mock(return_value=None)
+    await first.start(access)
+    context, files = session()
+    await manager.ensure(context, files)
+    peer = SandboxLifecycle(
+        tmp_path,
+        AgentSandboxExecutionManager(client_factory=factory),
+        SandboxExecutionManager(),
+    )
+    try:
+        await peer.start(access)
+        access.assert_not_called()
+        assert files.load_sandbox()
+    finally:
+        await peer.shutdown()
+        await first.shutdown()
+    assert files.load_sandbox() is None
+
+
+async def test_recovery_uses_existing_access_without_saving_secrets(
+    platform, tmp_path, monkeypatch
+):
+    manager, factory, client, session = platform
+    context, files = session()
+    await manager.ensure(context, files)
+    await manager.pause(context, files)
+    old = files.load_sandbox()
+    owner = "alice"
+    no_access = SandboxLifecycle(
+        tmp_path,
+        AgentSandboxExecutionManager(client_factory=factory),
+        SandboxExecutionManager(),
+    )
+    await no_access.start(lambda _: None)
+    await no_access.shutdown()
+    assert files.load_sandbox() == old
+
+    api = MagicMock()
+    monkeypatch.setattr(sandbox_lifecycle, "get_pyromind_api_client", api)
+    monkeypatch.setattr(sandbox_lifecycle, "AgentSandboxClient", lambda _: client)
+    lifecycle = SandboxLifecycle(
+        tmp_path,
+        AgentSandboxExecutionManager(client_factory=factory),
+        SandboxExecutionManager(),
+    )
+    await lifecycle.start(lambda _: (owner, "cn-east-1", SecretStr("test-access")))
+    await lifecycle.shutdown()
+    client.delete.assert_called_once()
+    assert not files.load_sandbox()
+    assert api.call_args.kwargs["cluster"] == "cn-east-1"

@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
+from pydantic import SecretStr
 
 from harness_adapter.artifact_snapshots import PlatformArtifactSnapshots
 from harness_adapter.pi_adapter import PiAdapter, resolve_pi_terminal_backend
@@ -72,6 +73,7 @@ from pyromind_agent_server.training_metric_source import PlatformTrainingMetricS
 from pyromind_agent_server.workflow_status import set_workflow_status_dispatcher
 from pyromind_agent_server.workflow_status_dispatcher import WorkflowStatusDispatcher
 from pyromind_common.sdk.utils.short_title import generate_short_title
+from pyromind_common.tools.utils.platform_env import platform_cluster_route
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.application.task_monitor import TaskMonitor
@@ -582,6 +584,27 @@ async def _supervise_monitor(app: FastAPI) -> None:
 async def start_product_runtime(app: FastAPI) -> None:
     runtime = ensure_product_runtime(app)
     if runtime is not None:
+        adapter = runtime.adapters.get("pi")
+        if isinstance(adapter, PiAdapter) and adapter.sandbox_lifecycle:
+            root = Path(app.state.conversation_service.conversations_dir)
+            credentials = build_runtime_credential_store(
+                root.parent / "projects", getattr(app.state, "config", None)
+            )
+
+            def recovery_access(
+                conversation_id: str,
+            ) -> tuple[str, str, SecretStr] | None:
+                store = FileProductStore(root / conversation_id)
+                if not credentials or store.harness_id() != "pi":
+                    return None
+                user_id = store.owner_id()
+                route = platform_cluster_route(store.load_x_cluster())
+                if not user_id or user_id == "anonymous":
+                    return None
+                key = credentials.load(user_id, route)
+                return (user_id, route, SecretStr(key)) if key else None
+
+            await adapter.sandbox_lifecycle.start(recovery_access)
         await runtime.recover_version_metadata()
         await runtime.start_execution_events()
         stop = asyncio.Event()
@@ -633,6 +656,33 @@ async def start_product_runtime(app: FastAPI) -> None:
 
 
 async def stop_product_runtime(app: FastAPI) -> None:
+    try:
+        await _stop_background_workers(app)
+    finally:
+        runtime = getattr(app.state, "product_runtime", None)
+        try:
+            if isinstance(runtime, ConversationRuntime):
+                adapter = runtime.adapters.get("pi")
+                lifecycle = (
+                    adapter.sandbox_lifecycle
+                    if isinstance(adapter, PiAdapter)
+                    else None
+                )
+                if lifecycle:
+                    lifecycle.closing = True
+                try:
+                    await runtime.close()
+                finally:
+                    if lifecycle:
+                        await lifecycle.shutdown()
+        finally:
+            set_evaluation_event_sink(None)
+            set_workflow_status_dispatcher(None)
+            app.state.echomind_acquisition_tasks = None
+            app.state.product_runtime = None
+
+
+async def _stop_background_workers(app: FastAPI) -> None:
     worker = getattr(app.state, "task_monitor_worker", None)
     if worker is not None:
         worker.cancel()
@@ -659,10 +709,3 @@ async def stop_product_runtime(app: FastAPI) -> None:
     )
     if isinstance(acquisition_tasks, EchoMindAcquisitionTaskManager):
         await acquisition_tasks.stop()
-    runtime = getattr(app.state, "product_runtime", None)
-    if isinstance(runtime, ConversationRuntime):
-        await runtime.close()
-    set_evaluation_event_sink(None)
-    set_workflow_status_dispatcher(None)
-    app.state.echomind_acquisition_tasks = None
-    app.state.product_runtime = None

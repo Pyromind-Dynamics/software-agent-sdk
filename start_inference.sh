@@ -68,6 +68,10 @@ export PYROMIND_RUN_ARCHIVES_ENABLED=1
 export APP_ENV="${APP_ENV:-prod}"
 export PYROMIND_PI_TERMINAL_BACKEND="${PYROMIND_PI_TERMINAL_BACKEND:-sandbox}"
 export PYROMIND_SANDBOX_TYPE="${PYROMIND_SANDBOX_TYPE:-auto}"
+# In auto mode the adapter selects the Agent or regional CUSTOM default per request.
+if [[ "${PYROMIND_SANDBOX_TYPE}" == "agent" ]]; then
+  export PYROMIND_SANDBOX_IMAGE="${PYROMIND_SANDBOX_IMAGE:-pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v4}"
+fi
 export PYROMIND_AGENTGENOME_ENABLED=1
 export PYROMIND_PUBLIC_API_BASE="${PYROMIND_PUBLIC_API_BASE:-http://localhost:5173}"
 export PYROMIND_AGENT_ACCESS_KEY_REQUEST_SECRET

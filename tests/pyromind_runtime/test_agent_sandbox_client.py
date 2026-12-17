@@ -49,7 +49,7 @@ async def test_agent_lifecycle_uses_user_cluster_and_rift_gateway(monkeypatch):
             "start_type": "image",
             "name": "agent-test",
             "image": "example/image",
-            "command": ["sleep", "infinity"],
+            "entrypoint": ["sleep", "infinity"],
             "resources": {"cpu": "1", "memory": "2Gi"},
             "volume_mounts": [
                 {

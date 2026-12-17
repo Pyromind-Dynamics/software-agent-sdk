@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import shlex
 import tarfile
@@ -24,7 +25,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol
 
-from filelock import FileLock
+from filelock import AsyncFileLock, FileLock
+from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import (
     ResourceConfig,
     SandboxRequest,
@@ -245,6 +247,25 @@ class _SandboxState:
     debug_state_path: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _Attachment:
+    files: PiSessionFiles
+    client: SandboxClientLike
+    sandbox_id: str
+    attachment_id: str
+
+    def matches(self, record: dict[str, Any]) -> bool:
+        return (
+            record.get("sandbox_id") == self.sandbox_id
+            and record.get("attachment_id") == self.attachment_id
+        )
+
+
+def _record_lock(files: PiSessionFiles) -> AsyncFileLock:
+    files.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return AsyncFileLock(files.directory / "agent-sandbox.lock")
+
+
 def _credential_fingerprint(context: ToolExecutionContext) -> str:
     request = context.request_context
     env, cluster = _execution_target(context)
@@ -402,6 +423,8 @@ class SandboxExecutionManager:
         self._client_factory = client_factory or _sandbox_client
         self._resource_roots = list(resource_roots or [])
         self._states: dict[str, _SandboxState] = {}
+        self._attachments: dict[str, _Attachment] = {}
+        self._closing = False
         self._locks: dict[str, asyncio.Lock] = {}
         self._sdk_locks: dict[str, asyncio.Lock] = {}
         self._warmups: dict[str, asyncio.Task[None]] = {}
@@ -571,7 +594,7 @@ class SandboxExecutionManager:
         endpoint instead of paying for the whole preparation. Failures only log:
         the first touch takes the same path and reports its own error.
         """
-        if os.getenv(_PREWARM_SWITCH, "").strip() == "0":
+        if self._closing or os.getenv(_PREWARM_SWITCH, "").strip() == "0":
             return
         conversation_id = context.conversation_id
         running = self._prewarms.get(conversation_id)
@@ -589,11 +612,17 @@ class SandboxExecutionManager:
         try:
             await asyncio.to_thread(client.delete, sandbox_id)
             return
-        except Exception as delete_error:  # noqa: BLE001
+        except Exception as error:  # noqa: BLE001
+            if isinstance(error, PyroMindAPIError) and error.status_code not in {
+                400,
+                409,
+                422,
+            }:
+                raise
             logger.info(
                 "Pi sandbox delete requires pausing first sandbox_id=%s error=%s",
                 sandbox_id,
-                type(delete_error).__name__,
+                type(error).__name__,
             )
         await asyncio.to_thread(client.pause, sandbox_id)
         await asyncio.to_thread(
@@ -606,48 +635,103 @@ class SandboxExecutionManager:
         )
         await asyncio.to_thread(client.delete, sandbox_id)
 
+    async def cleanup_recorded(
+        self, client: SandboxClientLike, files: PiSessionFiles
+    ) -> None:
+        await self._release_recorded(client, files, delete=True)
+
+    async def _release_recorded(
+        self,
+        client: SandboxClientLike,
+        files: PiSessionFiles,
+        *,
+        delete: bool,
+        attachment: _Attachment | None = None,
+    ) -> None:
+        if not files.sandbox_path.is_file():
+            return
+        async with _record_lock(files):
+            record = files.load_sandbox() or {}
+            if (
+                not record
+                or record.get("sandbox_type", "custom") != "custom"
+                or (files.directory / "actor-workspace.json").exists()
+                or (attachment and not attachment.matches(record))
+            ):
+                return
+            sandbox_id = record["sandbox_id"]
+            try:
+                await self._lookup(client, sandbox_id, files.directory.parent.name)
+                if delete:
+                    await self._delete_sandbox(client, sandbox_id)
+                else:
+                    await asyncio.to_thread(client.pause, sandbox_id)
+                    return
+            except PyroMindAPIError as error:
+                if error.status_code != 404:
+                    raise
+            files.clear_sandbox()
+
+    async def _release(
+        self,
+        key: str,
+        *,
+        delete: bool,
+        context: ToolExecutionContext | None = None,
+        files: PiSessionFiles | None = None,
+    ) -> None:
+        # A thread issuing create_and_wait can outlive a cancelled prewarm task.
+        if task := self._prewarms.get(key):
+            await asyncio.shield(task)
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            self._cancel_warmup(key)
+            self._states.pop(key, None)
+            attachment = self._attachments.get(key)
+            if attachment:
+                client, files = attachment.client, attachment.files
+            elif context and files and files.sandbox_path.is_file():
+                client = await asyncio.to_thread(self._client_factory, context)
+            else:
+                return
+            await self._release_recorded(
+                client, files, delete=delete, attachment=attachment
+            )
+            if delete:
+                self._attachments.pop(key, None)
+
+    async def shutdown(self) -> None:
+        self._closing = True
+        limit = asyncio.Semaphore(8)
+
+        async def release(key: str) -> None:
+            try:
+                async with limit:
+                    await self._release(key, delete=True)
+            except Exception as error:
+                logger.warning(
+                    "Pi sandbox cleanup failed conversation_id=%s error=%s",
+                    key,
+                    type(error).__name__,
+                )
+            finally:
+                self._attachments.pop(key, None)
+
+        keys = self._attachments.keys() | self._prewarms.keys()
+        keys.update(key for key, lock in self._locks.items() if lock.locked())
+        await asyncio.gather(*(release(key) for key in keys))
+
     async def delete(
         self, context: ToolExecutionContext, files: PiSessionFiles
     ) -> None:
-        self._cancel_warmup(context.conversation_id)
-        self._cancel_prewarm(context.conversation_id)
-        state = self._states.pop(context.conversation_id, None)
-        record = files.load_sandbox() or {}
-        sandbox_id = state.endpoint["sandbox_id"] if state is not None else None
-        if sandbox_id is None:
-            recorded_id = record.get("sandbox_id")
-            sandbox_id = recorded_id if isinstance(recorded_id, str) else None
-        if sandbox_id is None:
-            files.clear_sandbox()
-            self._locks.pop(context.conversation_id, None)
-            return
-        client = state.client if state is not None else self._client_factory(context)
-        try:
-            await self._delete_sandbox(client, sandbox_id)
-        except Exception as delete_error:  # noqa: BLE001
-            logger.warning(
-                "Pi sandbox cleanup failed conversation_id=%s sandbox_id=%s error=%s",
-                context.conversation_id,
-                sandbox_id,
-                type(delete_error).__name__,
-            )
-        files.clear_sandbox()
-        self._locks.pop(context.conversation_id, None)
+        await self._release(
+            context.conversation_id, delete=True, context=context, files=files
+        )
 
     async def pause(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
         """Stop the container while keeping the execution workspace resumable."""
-        self._cancel_warmup(context.conversation_id)
-        self._cancel_prewarm(context.conversation_id)
-        state = self._states.pop(context.conversation_id, None)
-        record = files.load_sandbox() or {}
-        sandbox_id = state.endpoint["sandbox_id"] if state is not None else None
-        if sandbox_id is None:
-            recorded_id = record.get("sandbox_id")
-            sandbox_id = recorded_id if isinstance(recorded_id, str) else None
-        if sandbox_id is None:
-            return
-        client = state.client if state is not None else self._client_factory(context)
-        await asyncio.to_thread(client.pause, sandbox_id)
+        await self._release(
+            context.conversation_id, delete=False, context=context, files=files
+        )
 
     def execution_workspace_path(self, conversation_id: str) -> str | None:
         state = self._states.get(conversation_id)
@@ -666,6 +750,8 @@ class SandboxExecutionManager:
     ) -> _SandboxState:
         lock = self._locks.setdefault(context.conversation_id, asyncio.Lock())
         async with lock:
+            if self._closing:
+                raise RuntimeError("Sandbox service is stopping")
             if refresh or replace:
                 # A failed call means the container may have been rebuilt or
                 # re-keyed behind this process, so re-read the platform state and
@@ -680,15 +766,18 @@ class SandboxExecutionManager:
                 # The endpoint carries an access key minted for this request identity.
                 if existing.credential_fingerprint != fingerprint:
                     self._states.pop(context.conversation_id)
-                elif pending_staging is None:
+                elif pending_staging is None and self._attachments[
+                    context.conversation_id
+                ].matches(files.load_sandbox() or {}):
                     return existing
-            state = await self._ensure_state_locked(
-                context,
-                files,
-                pending_staging,
-                fingerprint,
-                replace=replace,
-            )
+            async with _record_lock(files):
+                state = await self._ensure_state_locked(
+                    context,
+                    files,
+                    pending_staging,
+                    fingerprint,
+                    replace=replace,
+                )
             self._states[context.conversation_id] = state
             return state
 
@@ -703,6 +792,8 @@ class SandboxExecutionManager:
     ) -> _SandboxState:
         settings = SandboxSettings.from_extra(context.extra)
         record = files.load_sandbox() or {}
+        if record.get("sandbox_type", "custom") != "custom":
+            raise ValueError("Expected a Custom sandbox record")
         client = await asyncio.to_thread(self._client_factory, context)
         ws_base_url = terminal_base_url(
             cluster=client.cluster,
@@ -714,27 +805,32 @@ class SandboxExecutionManager:
             f"{mount_path}{PYROMIND_AGENT_STORAGE_ROOT}/{context.conversation_id}"
         )
         created_at = record.get("created_at") or datetime.now(UTC).isoformat()
-        recorded_id = record.get("sandbox_id")
-        if replace and isinstance(recorded_id, str):
+        sandbox = None
+        if (recorded_id := record.get("sandbox_id")) is not None:
+            try:
+                sandbox = await self._lookup(
+                    client, recorded_id, context.conversation_id
+                )
+            except PyroMindAPIError as error:
+                if error.status_code != 404:
+                    raise
+        if replace and sandbox:
             logger.info(
                 "Replacing Pi sandbox after unconfirmed terminal termination "
                 "conversation_id=%s sandbox_id=%s",
                 context.conversation_id,
-                recorded_id,
+                sandbox.id,
             )
-            await self._delete_sandbox(client, recorded_id)
+            await self._delete_sandbox(client, sandbox.id)
             files.clear_sandbox()
             record = {}
-            recorded_id = None
+            sandbox = None
         record_needs_prepare = (
             record.get("workspace_version") != _WORKSPACE_LAYOUT_VERSION
         )
         # The Storage mount is fixed when the container is created, so a
         # container recorded under a different mount layout cannot be repaired
         # in place.
-        sandbox = await self._lookup(
-            client, recorded_id if isinstance(recorded_id, str) else None
-        )
         record_version = record.get("workspace_version")
         prepared = settings.prepared_mount(context.conversation_id)
         record_layout_matches = (
@@ -808,20 +904,21 @@ class SandboxExecutionManager:
             sandbox = await self._create(client, settings, context.conversation_id)
             prepare = True
 
+        # A paused session still owns its container until another worker attaches.
+        attachment = _Attachment(files, client, sandbox.id, secrets.token_hex(16))
+        self._attachments[context.conversation_id] = attachment
+        record = {
+            "sandbox_id": sandbox.id,
+            "attachment_id": attachment.attachment_id,
+            "workspace_path": workspace_path,
+            "mount_path": mount_path,
+            "storage_host_path": settings.host_path,
+            "created_at": created_at,
+        }
+        if not prepare and not record_needs_prepare:
+            record["workspace_version"] = _WORKSPACE_LAYOUT_VERSION
+        files.save_sandbox(record)
         await context.record_resource("sandbox", sandbox.id)
-        if prepare:
-            # The sandbox name is derived from the conversation, so record the
-            # container before its workspace is ready: a retry has to repair
-            # this sandbox instead of creating a second one with the same name.
-            files.save_sandbox(
-                {
-                    "sandbox_id": sandbox.id,
-                    "workspace_path": workspace_path,
-                    "mount_path": mount_path,
-                    "storage_host_path": settings.host_path,
-                    "created_at": created_at,
-                }
-            )
 
         if pending_staging is not None:
             await self._apply_pending_staging(
@@ -859,16 +956,9 @@ class SandboxExecutionManager:
                 context.conversation_id,
                 sandbox.id,
             )
-        files.save_sandbox(
-            {
-                "sandbox_id": sandbox.id,
-                "workspace_path": workspace_path,
-                "mount_path": mount_path,
-                "storage_host_path": settings.host_path,
-                "created_at": created_at,
-                "workspace_version": _WORKSPACE_LAYOUT_VERSION,
-            }
-        )
+            files.save_sandbox(
+                {**record, "workspace_version": _WORKSPACE_LAYOUT_VERSION}
+            )
         endpoint = {
             "base_url": client.base_url,
             "ws_base_url": ws_base_url,
@@ -883,20 +973,20 @@ class SandboxExecutionManager:
         )
 
     async def _lookup(
-        self, client: SandboxClientLike, sandbox_id: str | None
-    ) -> SandboxResponse | None:
-        if not sandbox_id:
-            return None
-        try:
-            return await asyncio.to_thread(client.get_sandbox, sandbox_id)
-        except Exception as exc:  # noqa: BLE001
-            logger.info(
-                "Pi sandbox lookup failed; recreating sandbox_id=%s error=%s: %s",
-                sandbox_id,
-                type(exc).__name__,
-                exc,
-            )
-            return None
+        self, client: SandboxClientLike, sandbox_id: str, conversation_id: str
+    ) -> SandboxResponse:
+        if not isinstance(sandbox_id, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", sandbox_id
+        ):
+            raise ValueError("Invalid recorded Custom sandbox ID")
+        sandbox = await asyncio.to_thread(client.get_sandbox, sandbox_id)
+        if (
+            sandbox.id != sandbox_id
+            or sandbox.type != SandboxType.CUSTOM
+            or sandbox.name != f"pi-{conversation_id}"
+        ):
+            raise ValueError("Custom sandbox does not match this conversation")
+        return sandbox
 
     async def _reachable(
         self, client: SandboxClientLike, sandbox_id: str, ws_base_url: str
@@ -999,7 +1089,12 @@ class SandboxExecutionManager:
                 type(exc).__name__,
             )
             return None
-        return next((sandbox for sandbox in sandboxes if sandbox.name == name), None)
+        matches = [
+            sandbox
+            for sandbox in sandboxes
+            if sandbox.name == name and sandbox.type == SandboxType.CUSTOM
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     async def _start(
         self, client: SandboxClientLike, sandbox: SandboxResponse

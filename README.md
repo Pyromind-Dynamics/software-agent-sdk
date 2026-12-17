@@ -43,9 +43,14 @@ start the service with the following settings and send the cluster in the
 ```bash
 export PYROMIND_PI_TERMINAL_BACKEND=sandbox
 export PYROMIND_SANDBOX_TYPE=agent
-export PYROMIND_SANDBOX_IMAGE=your-registry/your-agent-image:tag
+export PYROMIND_SANDBOX_IMAGE=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v4
 ./start_inference.sh
 ```
+
+New Agent sandboxes default to the `amd64-v4` image above. A conversation's
+`extra.sandbox.image` takes precedence over `PYROMIND_SANDBOX_IMAGE`. Leave the
+variable unset to keep the regional defaults for CUSTOM sandboxes. Changing
+the image affects newly created containers only.
 
 The platform injects Rift. The image needs Bash, coreutils (including
 `sleep infinity`), GNU tar and Python 3.10+ with venv and ensurepip or the
@@ -78,9 +83,13 @@ stays unconfirmed.
   deletion. Both use the conversation's existing Storage directory. Keep
   results there because the container's local filesystem can be lost on pause.
 
-Set either timeout to `0` to disable that specific timer. The timers run in
-the service process. A hard crash can leave resources for the platform or an
-operator to reclaim.
+Set either timeout to `0` to disable that specific timer. On graceful shutdown
+or reload the service deletes its active and paused conversation sandboxes.
+It leaves mounted Storage, fixed Actors and unrelated platform instances alone.
+After an interrupted shutdown, the first worker checks saved bindings using
+the matching owner's existing runtime access for that cluster. Records remain
+available for retry if access is missing or the platform cannot confirm deletion.
+No request credentials are written to the binding files.
 
 Existing Agent and CUSTOM bindings retain their backend. To revisit a legacy
 fixed Actor workspace, use the original route with the development launcher

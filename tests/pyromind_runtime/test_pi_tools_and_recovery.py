@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 import pytest
 from pydantic import BaseModel, ValidationError
+from pyromind_sdk.client.models import SandboxResponse, SandboxType
 
 import harness_adapter.pi_adapter.adapter as pi_adapter_module
 import harness_adapter.pi_adapter.business_tool_host as business_tool_host_module
@@ -1324,6 +1325,15 @@ async def test_purge_deletes_the_paused_sandbox_and_clears_the_record(
         api_key = "access-key"
         cluster = "us-west-1"
 
+        def get_sandbox(self, sandbox_id: str) -> SandboxResponse:
+            calls.append(f"get:{sandbox_id}")
+            return SandboxResponse(
+                id=sandbox_id,
+                name="pi-conversation-purge",
+                type=SandboxType.CUSTOM,
+                status="stopped",
+            )
+
         def delete(self, sandbox_id: str) -> None:
             calls.append(f"delete:{sandbox_id}")
 
@@ -1352,7 +1362,7 @@ async def test_purge_deletes_the_paused_sandbox_and_clears_the_record(
 
     await adapter.purge(handle, RequestContext(user_id="42"))
 
-    assert calls == ["delete:sbx-1"]
+    assert calls == ["get:sbx-1", "delete:sbx-1"]
     assert files.load_sandbox() is None
 
 

@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import (
     ResourceConfig,
     SandboxRequest,
@@ -1180,6 +1181,74 @@ def test_prewarm_starts_the_sandbox_before_the_first_touch(
     assert endpoint["sandbox_id"] == "sbx-1"
     assert client.calls.count("create:running") == 1
     assert manager._prewarms == {}
+
+
+async def test_shutdown_reclaims_paused_custom_only_from_latest_worker(
+    tmp_path, files, monkeypatch
+):
+    client = _FakeSandboxClient()
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
+        lambda **kwargs: ("", 0, False),
+    )
+    first = SandboxExecutionManager(client_factory=lambda _: client)
+    second = SandboxExecutionManager(client_factory=lambda _: client)
+    context = _context(tmp_path)
+    await first.ensure(context, files)
+    await second.ensure(context, files)
+    await first.shutdown()
+    assert "delete:sbx-1" not in client.calls
+    await second.pause(context, files)
+    assert files.load_sandbox()
+    await second.shutdown()
+    assert client.calls[-2:] == ["get:sbx-1", "delete:sbx-1"]
+    assert files.load_sandbox() is None
+
+
+async def test_shutdown_waits_for_prewarm_and_retains_failed_cleanup(
+    tmp_path, files, monkeypatch
+):
+    monkeypatch.setenv("PYROMIND_SANDBOX_PREWARM", "1")
+    error = PyroMindAPIError("unavailable", status_code=503)
+    client = _FakeSandboxClient(lookup_error=error)
+    manager = SandboxExecutionManager(client_factory=lambda _: client)
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def prepare(*args):
+        started.set()
+        await finish.wait()
+
+    monkeypatch.setattr(manager, "_prepare_workspace", prepare)
+    manager.prewarm(_context(tmp_path), files)
+    await asyncio.wait_for(started.wait(), 3)
+    shutdown = asyncio.create_task(manager.shutdown())
+    await asyncio.sleep(0)
+    finish.set()
+    await shutdown
+    assert client.lifecycle_calls == ["create:running", "get:sbx-1"]
+    assert files.load_sandbox()
+    restarted = SandboxExecutionManager()
+    missing = PyroMindAPIError("gone", status_code=404)
+    await restarted.cleanup_recorded(_FakeSandboxClient(lookup_error=missing), files)
+    assert files.load_sandbox() is None
+
+
+@pytest.mark.parametrize(
+    "change", [{"id": "foreign"}, {"name": "pi-other"}, {"type": SandboxType.AGENT}]
+)
+async def test_restart_cleanup_verifies_legacy_custom_record(files, change):
+    files.save_sandbox({"sandbox_id": "sbx-1"})
+    current = _FakeSandboxClient()._sandbox("stopped")
+    client = _FakeSandboxClient(existing=current.model_copy(update=change))
+    manager = SandboxExecutionManager()
+    with pytest.raises(ValueError, match="does not match"):
+        await manager.cleanup_recorded(client, files)
+    assert client.calls == ["get:sbx-1"]
+    assert files.load_sandbox() == {"sandbox_id": "sbx-1"}
+    owner = _FakeSandboxClient(existing=current)
+    await manager.cleanup_recorded(owner, files)
+    assert owner.calls == ["get:sbx-1", "delete:sbx-1"]
+    assert files.load_sandbox() is None
 
 
 def test_prewarm_can_be_switched_off(

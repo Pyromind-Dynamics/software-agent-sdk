@@ -53,12 +53,16 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SANDBOX_SDK_PYTHON,
     sandbox_sdk_bootstrap_command,
 )
-from pyromind_common.tools.sandbox import default_sandbox_image
+from pyromind_common.tools.utils.platform_env import platform_cluster_target
 
 
 logger = logging.getLogger(__name__)
 _POLL_SECONDS = 3
 _START_SECONDS = 600
+DEFAULT_AGENT_IMAGE = (
+    "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/"
+    "pyromind-sandbox-all-in-one:amd64-v4"
+)
 
 
 class AgentSandboxUnavailable(SandboxEndpointError):
@@ -81,7 +85,7 @@ def _client(context: ToolExecutionContext) -> AgentSandboxClient:
 
 def _owner(context: ToolExecutionContext) -> str:
     request = context.request_context
-    env, cluster = _execution_target(context)
+    _, cluster = _execution_target(context)
     if cluster != "cn-east-1":
         raise AgentSandboxUnavailable("Agent sandboxes require cn-east-1")
     if (
@@ -92,7 +96,11 @@ def _owner(context: ToolExecutionContext) -> str:
         raise SandboxAuthorizationRequired(
             "Agent sandbox requires a signed-in platform user"
         )
-    identity = (env, cluster, request.user_id, context.conversation_id)
+    return _owner_digest(request.user_id, request.x_cluster, context.conversation_id)
+
+
+def _owner_digest(user_id: str, route: str | None, key: str) -> str:
+    identity = (*platform_cluster_target(route), user_id, key)
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
 
@@ -203,10 +211,25 @@ class AgentSandboxExecutionManager:
             0, int(os.getenv("PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS", "600"))
         )
         self._idle_tasks: dict[str, asyncio.Task[None]] = {}
+        self._managed: dict[str, tuple[PiSessionFiles, AgentSandboxClient, str]] = {}
+        self._closing = False
 
     def _cancel_idle_pause(self, key: str) -> None:
         if task := self._idle_tasks.pop(key, None):
             task.cancel()
+
+    def _claim(
+        self,
+        key: str,
+        files: PiSessionFiles,
+        client: AgentSandboxClient,
+        record: dict[str, Any],
+    ) -> str:
+        attachment_id = secrets.token_hex(16)
+        record["attachment_id"] = attachment_id
+        files.save_sandbox(record)
+        self._managed[key] = (files, client, attachment_id)
+        return attachment_id
 
     def _watch_idle(
         self,
@@ -218,8 +241,7 @@ class AgentSandboxExecutionManager:
     ) -> str:
         # Only the latest attachment may pause this instance, including after
         # a conversation moves to another worker.
-        attachment_id = secrets.token_hex(16)
-        files.save_sandbox({**record, "attachment_id": attachment_id})
+        attachment_id = self._claim(key, files, client, record)
         self._cancel_idle_pause(key)
         if not self._idle_seconds:
             return attachment_id
@@ -298,12 +320,12 @@ class AgentSandboxExecutionManager:
             "mount_path": DEFAULT_MOUNT_PATH,
             "storage_host_path": settings.host_path,
         }
-        files.save_sandbox(record)
+        self._claim(context.conversation_id, files, client, record)
         try:
             sandbox = await asyncio.to_thread(
                 client.create,
                 name=record["name"],
-                image=settings.image or default_sandbox_image("cn-east-1"),
+                image=settings.image or DEFAULT_AGENT_IMAGE,
                 resources=ResourceConfig(cpu=settings.cpu, memory=settings.memory),
                 volume_mounts=[
                     VolumeMount(
@@ -313,6 +335,7 @@ class AgentSandboxExecutionManager:
             )
         except PyroMindAPIError as error:
             if error.status_code in {400, 401, 403, 404, 422, 429}:
+                self._managed.pop(context.conversation_id, None)
                 files.clear_sandbox()
             raise
         files.save_sandbox({**record, "sandbox_id": sandbox.id})
@@ -333,7 +356,11 @@ class AgentSandboxExecutionManager:
         if sandbox.status not in {"failed", "error", "stopped"}:
             await _wait(client, sandbox, "stopped")
         if delete:
-            await asyncio.to_thread(client.delete, sandbox.id)
+            try:
+                await asyncio.to_thread(client.delete, sandbox.id)
+            except PyroMindAPIError as error:
+                if error.status_code != 404:
+                    raise
             files.clear_sandbox()
 
     async def _attach(
@@ -344,6 +371,8 @@ class AgentSandboxExecutionManager:
         refresh: bool = False,
         replace_id: str | None = None,
     ) -> _Binding:
+        if self._closing:
+            raise AgentSandboxUnavailable("Sandbox service is stopping")
         key = context.conversation_id
         record = _record(context, files)
         fingerprint = _credential_fingerprint(context)
@@ -496,7 +525,8 @@ class AgentSandboxExecutionManager:
     def prewarm(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
         key = context.conversation_id
         if (
-            os.getenv("PYROMIND_SANDBOX_PREWARM", "").strip() == "0"
+            self._closing
+            or os.getenv("PYROMIND_SANDBOX_PREWARM", "").strip() == "0"
             or key in self._prewarms
         ):
             return
@@ -525,14 +555,22 @@ class AgentSandboxExecutionManager:
             if not files.load_sandbox():
                 self._cancel_idle_pause(key)
                 self._bindings.pop(key, None)
+                self._managed.pop(key, None)
                 return
             record = _record(context, files)
             self._bindings.pop(key, None)
+            managed = self._managed.get(key)
+            if managed and managed[2] != record.get("attachment_id"):
+                self._managed.pop(key, None)
+                self._cancel_idle_pause(key)
+                return
             client = await asyncio.to_thread(self._client_factory, context)
             current = await _lookup(client, files, record)
             if current:
                 await self._stop(client, current, files, delete=delete)
             self._cancel_idle_pause(key)
+            if delete or not current:
+                self._managed.pop(key, None)
 
     async def pause(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
         await self._release(context, files, delete=False)
@@ -541,3 +579,59 @@ class AgentSandboxExecutionManager:
         self, context: ToolExecutionContext, files: PiSessionFiles
     ) -> None:
         await self._release(context, files, delete=True)
+
+    async def cleanup_recorded(
+        self,
+        client: AgentSandboxClient,
+        files: PiSessionFiles,
+        user_id: str,
+        route: str,
+    ) -> None:
+        key = files.directory.parent.name
+        async with _lock(files):
+            record = files.load_sandbox()
+            if not record:
+                return
+            if record.get("sandbox_type") != "agent" or record.get(
+                "owner"
+            ) != _owner_digest(user_id, route, key):
+                raise AgentSandboxUnavailable("Sandbox owner or route changed")
+            current = await _lookup(client, files, record)
+            if current:
+                await self._stop(client, current, files, delete=True)
+
+    async def shutdown(self) -> None:
+        self._closing = True
+        timers = tuple(self._idle_tasks.values())
+        for timer in timers:
+            timer.cancel()
+        await asyncio.gather(
+            *timers, *tuple(self._prewarms.values()), return_exceptions=True
+        )
+        limit = asyncio.Semaphore(8)
+
+        async def release(key: str) -> None:
+            files, client, attachment_id = self._managed[key]
+            try:
+                if not files.sandbox_path.is_file():
+                    return
+                async with limit, _lock(files):
+                    record = files.load_sandbox()
+                    if not record or record.get("attachment_id") != attachment_id:
+                        return
+                    current = await _lookup(client, files, record)
+                    if current:
+                        await self._stop(client, current, files, delete=True)
+                        logger.info("Removed Agent sandbox %s on shutdown", current.id)
+            except Exception as exc:
+                logger.warning(
+                    "Agent cleanup deferred conversation_id=%s error=%s",
+                    key,
+                    type(exc).__name__,
+                )
+            finally:
+                self._bindings.pop(key, None)
+                self._managed.pop(key, None)
+                self._cancel_idle_pause(key)
+
+        await asyncio.gather(*(release(key) for key in tuple(self._managed)))

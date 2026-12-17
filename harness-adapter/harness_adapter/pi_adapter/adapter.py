@@ -63,6 +63,7 @@ from harness_adapter.pi_adapter.runner import (
     PiRunnerExit,
     PiRunnerProcess,
 )
+from harness_adapter.pi_adapter.sandbox_lifecycle import SandboxLifecycle
 from harness_adapter.pi_adapter.sandbox_runtime import (
     PYROMIND_AGENT_STORAGE_ROOT,
     SandboxExecutionManager,
@@ -685,6 +686,14 @@ class PiAdapter:
         )
         self._sandbox = fixed_actor or SandboxExecutionManager(
             resource_roots=resource_roots
+        )
+        self.sandbox_lifecycle = (
+            SandboxLifecycle(
+                self._conversation_root, self._agent_sandbox, self._sandbox
+            )
+            if self._terminal_backend == "sandbox"
+            and isinstance(self._sandbox, SandboxExecutionManager)
+            else None
         )
 
     def _apply_quota(self, root: Path, conversation_id: str) -> None:
@@ -3139,14 +3148,9 @@ class PiAdapter:
         return recorded if isinstance(recorded, str) and recorded else None
 
     async def _pause_sandbox(self, session: _PiSession) -> None:
-        """Release the sandbox without discarding the execution workspace.
-
-        The runtime calls ``close`` both on idle eviction and on shutdown, then
-        re-attaches the conversation later, so the container has to stay
-        resumable. Container deletion happens only through the explicit delete
-        path or the platform's own TTL cleanup.
-        """
-        if self._terminal_backend != "sandbox":
+        if self._terminal_backend != "sandbox" or (
+            self.sandbox_lifecycle and self.sandbox_lifecycle.closing
+        ):
             return
         try:
             await self._sandbox_for(session).pause(
