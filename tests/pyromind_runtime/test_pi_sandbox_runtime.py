@@ -8,6 +8,7 @@ import re
 import subprocess
 import tarfile
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import AsyncMock
 
@@ -42,7 +43,11 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     _SandboxState,
 )
 from harness_adapter.pi_adapter.sandbox_workspace import SandboxWorkspace
-from harness_adapter.pi_adapter.sdk_environment import SANDBOX_SDK_PYTHON
+from harness_adapter.pi_adapter.sdk_environment import (
+    PLATFORM_SDK_SHA256,
+    PLATFORM_SDK_WHEEL,
+    SANDBOX_SDK_PYTHON,
+)
 from pyromind_common.platform.workflows import DebugBudget
 from pyromind_runtime.domain.context import RequestContext
 
@@ -199,10 +204,18 @@ async def test_platform_sdk_is_prepared_in_the_execution_sandbox(
     assert client.api_key not in script
     assert request["sandbox_id"] == "sbx-1"
     assert request["timeout_seconds"] == 300
-    wheels = [path for path in client.files if "/.sdk-helpers/" in path]
-    assert len(wheels) == 1
-    filename = Path(wheels[0]).name.split(".partial-", 1)[0]
-    assert filename in script
+    wheels = {
+        path.partition(".partial-")[0]: data
+        for path, data in client.files.items()
+        if "/.sdk-helpers/" in path
+    }
+    assert len(wheels) == 2
+    sdk = f"/workspace/.pyromind-agent/conv-1/.sdk-helpers/{PLATFORM_SDK_WHEEL.name}"
+    assert wheels[sdk] == PLATFORM_SDK_WHEEL.read_bytes()
+    assert sha256(wheels[sdk]).hexdigest() == PLATFORM_SDK_SHA256
+    assert f"file://{sdk}#sha256={PLATFORM_SDK_SHA256}" in script
+    assert str(PLATFORM_SDK_WHEEL) not in script
+    assert all(path in script for path in wheels)
     assert "version('pyromind-platform-helpers')" in script
     if not exit_code:
         before = [call for call in client.calls if "/.sdk-helpers/" in call]

@@ -49,9 +49,10 @@ export PYROMIND_SANDBOX_IMAGE=your-registry/your-agent-image:tag
 
 The platform injects Rift. The image needs Bash, coreutils (including
 `sleep infinity`), GNU tar and Python 3.10+ with venv and ensurepip or the
-prebuilt Actor SDK environment. The generic bootstrap needs access to the
-pinned SDK wheel and package index. Set `PYROMIND_SANDBOX_CPU` and
-`PYROMIND_SANDBOX_MEMORY` together to change the default 4 CPUs and 8 GiB.
+prebuilt Actor SDK environment. The service stages the SDK wheel with the
+platform helpers. The generic bootstrap needs a package index for dependencies.
+Set `PYROMIND_SANDBOX_CPU` and `PYROMIND_SANDBOX_MEMORY` together to change
+the default 4 CPUs and 8 GiB.
 Agent sandboxes do not support GPUs. No router tunnel or fixed target is needed.
 
 Each conversation has its own instance and starts in
@@ -66,8 +67,9 @@ if creation stays unconfirmed.
 Existing Agent and CUSTOM bindings retain their backend. To revisit a legacy
 fixed Actor workspace, use the original route with the development launcher
 below. Set `PYROMIND_SANDBOX_TYPE=custom` to use CUSTOM for new conversations.
-The adapter uses the platform's Agent REST contract and the pinned SDK's Rift
-client. SDK 0.1.25.dev0 lacks the Studio DSL submission API used by this repo.
+The service and sandbox use the bundled PyroMind SDK 0.1.26.dev0 wheel for
+Agent sandbox requests, Rift execution and Studio DSL submission. The lockfile
+and terminal installer pin the same SHA-256 digest.
 
 ### Legacy development with a dedicated Actor
 

@@ -49,6 +49,7 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     sync_debug_budget,
 )
 from harness_adapter.pi_adapter.sdk_environment import (
+    PLATFORM_SDK_WHEEL,
     SANDBOX_SDK_PYTHON,
     sandbox_sdk_bootstrap_command,
 )
@@ -172,11 +173,12 @@ def _prepare_sdk(workspace: AgentWorkspace, cluster: str) -> str:
         return prepare_actor_sdk(workspace)
     with tempfile.TemporaryDirectory() as directory:
         bundle = build_platform_helper_wheel(Path(directory))
-        remote = f"{workspace.working_dir}/.sdk-helpers/{bundle.path.name}"
-        workspace.write_file(remote, bundle.path.read_bytes())
+        folder = f"{workspace.working_dir}/.sdk-helpers"
+        for wheel in (PLATFORM_SDK_WHEEL, bundle.path):
+            workspace.write_file(f"{folder}/{wheel.name}", wheel.read_bytes())
         values = sandbox_dataflow_environment(cluster)
         command = sandbox_sdk_bootstrap_command(
-            helper_wheel=remote,
+            helper_wheel=f"{folder}/{bundle.path.name}",
             helper_version=bundle.version,
             system_python=values.get("PYROMIND_SANDBOX_SYSTEM_PYTHON"),
             pip_index_url=values.get("PYROMIND_SANDBOX_DATAFLOW_PIP_INDEX_URL"),

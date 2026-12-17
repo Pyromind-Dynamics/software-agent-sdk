@@ -1,16 +1,19 @@
 ---
 title: 安装
-description: 通过 TestPyPI 安装 pyromind-sdk，配置 API Key 与客户端参数。
+description: 使用平台提供的 wheel 安装 pyromind-sdk，配置 API Key 与客户端参数。
 ---
 
-## 通过 TestPyPI 安装
+## 安装平台提供的 wheel
+
+本工程使用平台提供的 `pyromind-sdk==0.1.26.dev0`。在仓库根目录运行
+`uv sync --frozen` 即可安装。Agent 终端由服务端配置，无需手动安装。
+
+独立脚本可在 wheel 所在目录执行以下命令。该版本声明支持 Python 3.8 及以上，
+本工程的 Agent 终端还需要 Python 3.10 及以上。
 
 ```bash
-pip install --index-url https://test.pypi.org/simple/ \
-  --extra-index-url https://pypi.org/simple/ pyromind-sdk==0.1.23.dev0
+python -m pip install ./pyromind_sdk-0.1.26.dev0-py3-none-any.whl
 ```
-
-本工程锁定 `0.1.23.dev0`，该版本包元数据声明需要 Python >= 3.8。
 
 ## 初始化客户端
 

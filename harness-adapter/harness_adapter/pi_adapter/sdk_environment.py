@@ -1,12 +1,14 @@
 """Prepare the pinned platform SDK in the sandbox execution plane."""
 
-PLATFORM_SDK_VERSION = "0.1.23.dev0"
+from pathlib import Path, PurePosixPath
+
+
+PLATFORM_SDK_VERSION = "0.1.26.dev0"
 PLATFORM_SDK_WHEEL = (
-    "https://test-files.pythonhosted.org/packages/4e/88/"
-    "97cca5dda5c5b71ffacc12cfc32889bd0e4cbb74023fcf2f1ad779034c80/"
-    f"pyromind_sdk-{PLATFORM_SDK_VERSION}-py3-none-any.whl"
-    "#sha256=5039fc5031f6f75db80aea820f663f412b4a193170777b6c51c0d051634f3f80"
+    Path(__file__).with_name("vendor")
+    / f"pyromind_sdk-{PLATFORM_SDK_VERSION}-py3-none-any.whl"
 )
+PLATFORM_SDK_SHA256 = "6bcbb3ccf5038fc503aa154573bcf298fed08a0c1ef7fd35951e3204f90f2f87"
 SANDBOX_SDK_DIRECTORY = f"/tmp/pyromind-platform-sdk-{PLATFORM_SDK_VERSION}"
 SANDBOX_SDK_PYTHON = f"{SANDBOX_SDK_DIRECTORY}/bin/python"
 SDK_ATOMIC_TOOL_NAMES = frozenset(
@@ -77,6 +79,7 @@ class PlatformSDKSetupError(RuntimeError):
 
 def platform_sdk_bootstrap_source(
     *,
+    sdk_wheel_uri: str = PLATFORM_SDK_WHEEL.as_uri(),
     helper_wheel: str | None = None,
     helper_version: str | None = None,
     sdk_directory: str = SANDBOX_SDK_DIRECTORY,
@@ -85,7 +88,7 @@ def platform_sdk_bootstrap_source(
 ) -> str:
     if (helper_wheel is None) != (helper_version is None):
         raise ValueError("The helper wheel and its version must be supplied together")
-    requirements = [PLATFORM_SDK_WHEEL]
+    requirements = [f"{sdk_wheel_uri}#sha256={PLATFORM_SDK_SHA256}"]
     check = (
         "import pyromind_sdk; "
         "from importlib.metadata import version; "
@@ -209,7 +212,13 @@ def sandbox_sdk_bootstrap_command(
     system_python: str | None = None,
     pip_index_url: str | None = None,
 ) -> str:
+    sdk_wheel = (
+        PurePosixPath(helper_wheel).with_name(PLATFORM_SDK_WHEEL.name)
+        if helper_wheel
+        else PLATFORM_SDK_WHEEL
+    )
     source = platform_sdk_bootstrap_source(
+        sdk_wheel_uri=sdk_wheel.as_uri(),
         helper_wheel=helper_wheel,
         helper_version=helper_version,
         sdk_directory=sdk_directory,

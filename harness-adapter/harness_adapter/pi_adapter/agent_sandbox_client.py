@@ -1,8 +1,7 @@
 """Agent sandbox REST and Rift access through the authenticated platform SDK.
 
-The SDK pinned for Studio DSL submission has the Rift client but its sandbox
-models predate the agent type. Keep the wire adaptation here until one release
-supports both APIs.
+Use the SDK request model with explicit POST options to prevent replay.
+Keep Rift credentials out of logged and serialized responses.
 """
 
 from __future__ import annotations
@@ -24,6 +23,9 @@ from pydantic import (
 from pyromind_sdk.client.models import (
     ListQuery,
     ResourceConfig,
+    SandboxRequest,
+    SandboxStartType,
+    SandboxType,
     VolumeMount,
     parse_pagination,
 )
@@ -62,7 +64,7 @@ def _data(response: dict[str, Any]) -> Any:
 
 
 def _is_agent(item: dict[str, Any]) -> bool:
-    return item.get("sandbox_type", item.get("type")) == "agent"
+    return item.get("sandbox_type", item.get("type")) == SandboxType.AGENT.value
 
 
 def _parse(response: dict[str, Any], expected_id: str | None = None) -> AgentSandbox:
@@ -137,16 +139,17 @@ class AgentSandboxClient:
     ) -> AgentSandbox:
         if resources.gpu is not None or resources.gpu_card is not None:
             raise ValueError("Agent sandboxes do not support GPU resources")
-        payload = {
-            "sandbox_type": "agent",
-            "start_type": "image",
-            "name": name,
-            "image": image,
-            "command": ["sleep", "infinity"],
-            "resources": resources.model_dump(exclude_none=True),
-            "volume_mounts": [m.model_dump(exclude_none=True) for m in volume_mounts],
-        }
-        return _parse(self._post("/sandboxes", payload))
+        request = SandboxRequest(
+            sandbox_type=SandboxType.AGENT,
+            start_type=SandboxStartType.IMAGE,
+            name=name,
+            image=image,
+            command=["sleep", "infinity"],
+            resources=resources,
+            volume_mounts=volume_mounts,
+        )
+        request.require_name_for_create()
+        return _parse(self._post("/sandboxes", request.model_dump(exclude_none=True)))
 
     def _post(self, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         return self._client.post(

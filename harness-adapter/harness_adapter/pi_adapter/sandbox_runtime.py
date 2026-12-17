@@ -51,6 +51,7 @@ from harness_adapter.pi_adapter.platform_helper_bundle import (
 from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
 from harness_adapter.pi_adapter.sandbox_workspace import SandboxWorkspace
 from harness_adapter.pi_adapter.sdk_environment import (
+    PLATFORM_SDK_WHEEL,
     SANDBOX_SDK_PYTHON,
     PlatformSDKSetupError,
     sandbox_sdk_bootstrap_command,
@@ -446,23 +447,26 @@ class SandboxExecutionManager:
                 )
                 if state.sdk_helper_version == bundle.version:
                     return SANDBOX_SDK_PYTHON
-                remote = f"{endpoint['workspace_path']}/.sdk-helpers/{bundle.path.name}"
-                staging = remote + ".partial-" + secrets.token_hex(4)
-                await asyncio.to_thread(
-                    write_sandbox_file,
-                    state.client,
-                    ws_base_url=endpoint["ws_base_url"],
-                    sandbox_id=endpoint["sandbox_id"],
-                    path=staging,
-                    source=bundle.path,
-                )
-                command = f"set -e\nmv {shlex.quote(staging)} {shlex.quote(remote)}\n"
+                folder = f"{endpoint['workspace_path']}/.sdk-helpers"
+                command = "set -e\n"
+                for wheel in (PLATFORM_SDK_WHEEL, bundle.path):
+                    remote = f"{folder}/{wheel.name}"
+                    staging = remote + ".partial-" + secrets.token_hex(4)
+                    await asyncio.to_thread(
+                        write_sandbox_file,
+                        state.client,
+                        ws_base_url=endpoint["ws_base_url"],
+                        sandbox_id=endpoint["sandbox_id"],
+                        path=staging,
+                        source=wheel,
+                    )
+                    command += f"mv {shlex.quote(staging)} {shlex.quote(remote)}\n"
                 values = sandbox_dataflow_environment(state.client.cluster)
                 pip_index = values.get(
                     "PYROMIND_SANDBOX_DATAFLOW_PIP_INDEX_URL"
                 ) or os.environ.get("PIP_INDEX_URL")
                 command += sandbox_sdk_bootstrap_command(
-                    helper_wheel=remote,
+                    helper_wheel=f"{folder}/{bundle.path.name}",
                     helper_version=bundle.version,
                     system_python=values.get("PYROMIND_SANDBOX_SYSTEM_PYTHON"),
                     pip_index_url=pip_index,

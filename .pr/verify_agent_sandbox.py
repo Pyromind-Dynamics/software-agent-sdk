@@ -1,7 +1,11 @@
 """Run with uv run --env-file .env.test.local python .pr/verify_agent_sandbox.py.
 
-This live check allocates two Agent sandboxes under the test login. It only
-deletes instances and probe files it has created in this invocation.
+Set PYROMIND_TEST_USER_ID, PYROMIND_TEST_COOKIE (including auth_token),
+PYROMIND_TEST_X_CLUSTER (cn-east-1 or cn-east-1#pre) and PYROMIND_SANDBOX_IMAGE
+in the local environment file. Use an image meeting the README requirements.
+
+The check requests two 1-CPU / 2-GiB instances, then tries to delete both.
+Like normal conversations, probe workspaces persist in the account's Storage.
 """
 
 import asyncio

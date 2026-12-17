@@ -7,6 +7,7 @@ import builtins
 import subprocess
 import threading
 import time
+from importlib.metadata import version
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -20,6 +21,7 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     _SandboxState,
 )
 from harness_adapter.pi_adapter.sdk_environment import (
+    PLATFORM_SDK_WHEEL,
     SANDBOX_SDK_PYTHON,
     PlatformSDKSetupError,
     platform_sdk_bootstrap_source,
@@ -65,10 +67,20 @@ async def test_parallel_terminals_share_sdk_preparation_and_reuse_it(sdk_prepara
     )
     assert outputs == [SANDBOX_SDK_PYTHON] * 3
     run.assert_awaited_once()
-    upload.assert_called_once()
+    names = [
+        Path(item.kwargs["path"]).name.partition(".partial-")[0]
+        for item in upload.call_args_list
+    ]
+    assert len(names) == 2
+    assert (
+        PLATFORM_SDK_WHEEL.name
+        == f"pyromind_sdk-{version('pyromind-sdk')}-py3-none-any.whl"
+    )
+    assert names.count(PLATFORM_SDK_WHEEL.name) == 1
+    assert any(Path(name).match("pyromind_platform_helpers-*.whl") for name in names)
     assert await manager.sdk_python(context, files) == SANDBOX_SDK_PYTHON
     run.assert_awaited_once()
-    upload.assert_called_once()
+    assert upload.call_count == 2
 
 
 @pytest.mark.parametrize(
