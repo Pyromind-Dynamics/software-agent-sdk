@@ -110,8 +110,8 @@ GPU 按任务实际需求选择：结合模型规模与精度、上下文长度�
 会话文件，不扫描共享 `public_data` 或其他会话来统计 GPU 用法。
 SDK 参数有具体缺口时定向读取对应参考，不先遍历源码或 schema，也不反复探测环境。
 
-用户未指定模型且信息不足时，可查询当前环境的 Clone Model 候选或 `/workspace/models/` 缓存，
-按任务与资源推荐；复用已核实结果，不将文档示例当作实时可用名单。
+需要推荐模型时，合并当前集群 Clone Model 的实时候选与 `/workspace/models/` 已核实的缓存，
+按任务、成本和可用资源推荐。复用本轮已核实的结果，文档示例仅供参考。
 
 模型来源只写在 evaluation_config_path 指向的 JSON 的 model_source 中，不是提交参数。
 storage 仅用于 Storage 中已有的模型文件，model_path 为其 Storage 绝对路径。
