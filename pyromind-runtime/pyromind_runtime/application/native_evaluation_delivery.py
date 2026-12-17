@@ -20,6 +20,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     model_evaluation_tasks,
     validate_evaluation_inputs,
 )
+from pyromind_runtime.application.plan_execution import with_platform_states
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import ExperimentTask
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
@@ -164,7 +165,10 @@ def bind_evaluation_model(
 
 
 def current_evaluation_runs(
-    project: ProjectView, snapshot: ConversationSnapshot
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    *,
+    checkpoint_sources: set[str] | None = None,
 ) -> dict[str, ExperimentExecutionView]:
     runs = {}
     for run in snapshot.experiment_executions or ():
@@ -177,6 +181,20 @@ def current_evaluation_runs(
                 runs[run.task_id].plan_attempt or 1
             ):
                 runs[run.task_id] = run
+    # workflowPLAN can still say "preparing" while Studio is running. Only
+    # reconcile live producers so stale callbacks cannot reopen closed attempts.
+    producers = tuple(
+        runs[key]
+        for key in checkpoint_sources or ()
+        if key in runs
+        and runs[key].state
+        in {"preparing", "running", "waiting_platform", "waiting_analysis"}
+    )
+    if producers:
+        projected = with_platform_states(
+            snapshot.model_copy(update={"experiment_executions": producers})
+        )
+        runs.update((run.task_id, run) for run in projected.experiment_executions or ())
     return runs
 
 
@@ -309,7 +327,9 @@ def completed_model_evaluations(
     tasks = {task.id: task for task in project.plan.tasks}
     model_tasks = model_evaluation_tasks(project, policy)
     checkpoint_tasks = checkpoint_eval_tasks(project, policy)
-    runs = current_evaluation_runs(project, snapshot)
+    runs = current_evaluation_runs(
+        project, snapshot, checkpoint_sources=set(checkpoint_tasks.values())
+    )
     model_copies = model_copies | registered_serving_copies(artifacts)
     latest = {}
     for row in attempts:

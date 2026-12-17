@@ -308,6 +308,10 @@ async def test_independent_model_eval_tracks_its_execution_and_scope(
         "valid",
         "watched_final_model",
         "watched_sibling_merge",
+        "watched_running",
+        "watched_succeeded",
+        "watched_failed",
+        "watched_cancelled",
         "wrong_dataset",
         "wrong_checkpoint",
         "wrong_model",
@@ -321,7 +325,7 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
     sdk_project_runtime, version_runtime, tmp_path, monkeypatch, evidence
 ):
     runtime, context, original = sdk_project_runtime
-    watched = evidence in {"watched_final_model", "watched_sibling_merge"}
+    watched = evidence.startswith("watched_")
     output = "final_model" if watched else "checkpoints"
     project = _project(
         {
@@ -403,9 +407,23 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
     runtime.checkpoint_evaluations = ledger
     train = runtime._ensure_plan_attempt(store, project, "train")
     assert train is not None
-    runtime._record_execution(
-        store,
-        train.model_copy(
+    platform_status = {
+        "watched_running": "running",
+        "watched_succeeded": "succeeded",
+        "watched_failed": "failed",
+        "watched_cancelled": "running",
+    }.get(evidence)
+    if platform_status:
+        train = train.model_copy(
+            update={
+                "state": "cancelled"
+                if evidence == "watched_cancelled"
+                else "preparing",
+                "platform_task_id": "3125",
+            }
+        )
+    else:
+        train = train.model_copy(
             update={
                 "state": "succeeded",
                 "report_state": "ready",
@@ -415,8 +433,8 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
                     else "/workspace/train"
                 },
             }
-        ),
-    )
+        )
+    runtime._record_execution(store, train)
     config = {
         "training_run": train.run_id,
         "node_id": "eval" if watched else "validation",
@@ -473,7 +491,25 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
         with pytest.raises(ValueError, match="approved training output"):
             await submit(project.conversation_id, context, request)
         ledger.remember_watch_steps(watch, {8})
+        if platform_status:
+            with pytest.raises(ValueError, match="approved training output"):
+                await submit(project.conversation_id, context, request)
+            runtime.register_external_task(
+                project.conversation_id,
+                {
+                    "task_id": "3125",
+                    "kind": "workflow_run",
+                    "status": platform_status,
+                },
+            )
+            if evidence in {"watched_failed", "watched_cancelled"}:
+                with pytest.raises(ValueError, match="approved training output"):
+                    await submit(project.conversation_id, context, request)
+                return
         await submit(project.conversation_id, context, request)
+        if platform_status:
+            saved_train = runtime._plan_attempt(store.load_snapshot(), project, "train")
+            assert saved_train is not None and saved_train.state == "preparing"
         await submit(
             project.conversation_id,
             context,

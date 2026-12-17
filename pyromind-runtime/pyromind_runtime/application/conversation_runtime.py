@@ -4111,11 +4111,11 @@ class ConversationRuntime:
                 "Use a checkpoint Watch and reserve test for an independent task."
             )
         snapshot = store.load_snapshot()
-        runs = {
-            task.id: run
-            for task in project.plan.tasks
-            if (run := self._plan_attempt(snapshot, project, task.id)) is not None
-        }
+        runs = current_evaluation_runs(
+            project,
+            snapshot,
+            checkpoint_sources={bindings[task.id]} if checkpoint else None,
+        )
         if request.training_run not in evaluation_training_runs(project, task.id, runs):
             raise ValueError(
                 "Evaluation requires the current plan task or training attempt"
