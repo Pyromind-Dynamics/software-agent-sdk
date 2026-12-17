@@ -956,3 +956,43 @@ def test_human_feedback_updates_iteration_context_without_replacing_machine_scor
     assert json.loads((output / "steps/20/metrics.json").read_text())[
         "pass_rate"
     ] == pytest.approx(2 / 3)
+
+
+def test_adapter_signal_compares_weights_without_torch(tmp_path, prediction_runtime):
+    import struct
+
+    discover = importlib.import_module("training_artifacts").discover
+    root = tmp_path / "training"
+    root.mkdir()
+    for step, value in [(0, 0.0), (1, 0.0), (2, 0.25), (3, float("nan"))]:
+        path = root / f"checkpoint-{step}"
+        path.mkdir()
+        (path / "adapter_config.json").write_text(
+            '{"base_model_name_or_path":"/workspace/base"}'
+        )
+        header = json.dumps(
+            {
+                "__metadata__": {"step": str(step)},
+                "layer.lora_B.weight": {
+                    "shape": [1, 1],
+                    "dtype": "F32",
+                    "data_offsets": [0, 4],
+                },
+            }
+        ).encode()
+        (path / "adapter_model.safetensors").write_bytes(
+            struct.pack("<Q", len(header)) + header + struct.pack("<f", value)
+        )
+    result = discover("/training", mount=str(tmp_path))
+    arrays = result["checkpoints"]
+    assert arrays[0]["adapter_signal"]["zero_b_tensors"] == 1
+    assert arrays[1]["changed_from_step_zero"] == 0
+    assert arrays[2]["changed_from_step_zero"] == 1
+    assert arrays[2]["adapter_signal"]["zero_b_tensors"] == 0
+    assert not arrays[3]["complete"]
+    assert "nonfinite_adapter_weights" in arrays[3]["issues"]
+    (root / "checkpoint-0").rename(root / "initial")
+    assert all(
+        "changed_from_step_zero" not in r
+        for r in discover("/training", mount=str(tmp_path))["checkpoints"]
+    )

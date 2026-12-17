@@ -100,6 +100,9 @@ class ExperimentExecutionView(ContractModel):
     platform_task_ids: tuple[str, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
+    recovered_training_task_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     preparation_run_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -133,6 +136,16 @@ class ExperimentExecutionView(ContractModel):
         ):
             update.update(state="waiting_platform", waiting_reason=None)
         return self.model_copy(update=update)
+
+    @property
+    def training_artifacts_verified(self) -> bool:
+        return bool(
+            self.recovered_training_task_id
+            and self.platform_task_id == self.recovered_training_task_id
+            and self.platform_task_ids in ((), (self.platform_task_id,))
+            and (self.stage_snapshot or {}).get("kind") == "train"
+            and self.execution_outputs
+        )
 
     @property
     def registered_report_ids(self) -> tuple[str, ...]:

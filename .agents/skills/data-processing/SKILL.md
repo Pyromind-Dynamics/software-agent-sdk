@@ -17,6 +17,8 @@ license: MIT
 
 ## 已确认 Project 的 Dataset Studio
 
+为 GRPO 准备训练集和验证集时，对照奖励校准时的真实输入，在模型读取的 system/user 消息中保留冻结的 `task_prompt.md`、逐条问题和媒体顺序。抽查最终消息，确认作答要求可见、参考答案独立。
+
 当前任务有 `requires_dataset_studio=true` 时，先用 `run_pipeline_locally` 执行同一正式流水线的小样，再校验正式 DSL。
 使用当前 Dataset task/attempt 的 `data_preparation out_id` 关联平台记录。实际输入和工作流准备好后提交 Dataset Studio，记录任务 ID 并等待成功回调。结合已有回执核对是否需要新任务；调度状态不构成提交门槛。
 独立转换和下面的只读复核可用于准备证据，正式 Studio 成功后才登记 Dataset 完成。

@@ -64,7 +64,15 @@ files in the known run output directory; use get_storage_url for artifact links.
 
 
 class PlatformSDKSetupError(RuntimeError):
-    def __init__(self, stage: str, exit_code: int | None, timed_out: bool) -> None:
+    def __init__(
+        self,
+        stage: str,
+        exit_code: int | None,
+        timed_out: bool,
+        *,
+        log_tail: str | None = None,
+    ) -> None:
+        self.log_tail = log_tail
         self.stage = stage
         self.exit_code = exit_code
         self.timed_out = timed_out

@@ -9,6 +9,7 @@ from pathlib import PurePosixPath
 
 from pydantic import ConfigDict, Field
 
+from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
@@ -307,7 +308,7 @@ def reward_confirmation(
         questions=(
             UserInputQuestion(
                 id=REWARD_QUESTION_ID,
-                prompt="Project 创建后将固定使用这版评分标准。确认这份 Reward 包吗？",
+                prompt="后续确认的训练计划将使用这版评分标准。确认这份 Reward 包吗？",
                 options=(
                     UserInputOption(id=APPROVE_REWARD, label="确认并冻结"),
                     UserInputOption(id="revise", label="继续修改"),
@@ -371,4 +372,55 @@ def same_reward(bundle: RewardBundle | None, cluster: str, digest: str) -> bool:
         bundle is not None
         and bundle.cluster == cluster
         and bundle.manifest_digest == digest
+    )
+
+
+def checkpoint_review_baseline(
+    row: dict, baseline: PreparationBaseline, predictions: str, dataset: str
+) -> PreparationBaseline:
+    receipt, config = row["receipt"], row["config"]
+    identity = receipt.get("verified_execution") or {}
+    rows = [json.loads(line) for line in predictions.splitlines() if line.strip()]
+    source = [json.loads(line) for line in dataset.splitlines() if line.strip()]
+    expected = receipt.get("verified_sample_ids_sha256")
+    prompt = baseline.request.task_prompt
+    if (
+        row["kind"] != "checkpoint"
+        or row["status"] != "completed"
+        or receipt.get("phase") != "report_ready"
+        or not identity.get("run_id")
+        or not config.get("model_path")
+        or not row.get("checkpoint")
+        or identity.get("run_id") != receipt.get("run_id")
+        or identity.get("model_path") != config.get("model_path")
+        or identity.get("checkpoint") != row.get("checkpoint")
+        or not expected
+        or sample_ids_digest(rows) != expected
+        or sample_ids_digest(source) != expected
+        or not rows
+        or any(not isinstance(r.get("prediction"), str) for r in rows)
+        or not prompt
+        or prompt not in str(config.get("rubric", ""))
+    ):
+        raise ValueError(
+            "Reward calibration requires verified validation inference "
+            "and matching inputs"
+        )
+    return baseline.model_copy(
+        update={
+            "run_id": str(receipt["run_id"]),
+            "task_id": str(receipt.get("task_id") or ""),
+            "output_dir": str(PurePosixPath(receipt["predictions_path"]).parent),
+            "predictions_sha256": hashlib.sha256(predictions.encode()).hexdigest(),
+            "sample_ids": tuple(r.get("id", r.get("sample_id")) for r in rows),
+            "scoring": None,
+            "request": baseline.request.model_copy(
+                update={
+                    "model_path": config["model_path"],
+                    "source_path": config["sample_data"],
+                    "dataset_path": config["sample_data"],
+                    "dataset_sha256": hashlib.sha256(dataset.encode()).hexdigest(),
+                }
+            ),
+        }
     )

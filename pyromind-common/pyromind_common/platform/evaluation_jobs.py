@@ -276,6 +276,20 @@ def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
+def evaluation_capacity_rejected(receipt: dict) -> bool:
+    """A terminal quota rejection with no accepted Studio task is safe to retry."""
+    return (
+        receipt.get("phase") == "failed"
+        and str(receipt.get("task_status")).lower() == "error"
+        and receipt.get("live") is False
+        and not receipt.get("task_id")
+        and str(receipt.get("error", ""))
+        .lstrip()
+        .casefold()
+        .startswith("instance quota exceeded:")
+    )
+
+
 def is_checkpoint_tokenizer_load_error(error: str) -> bool:
     return (
         "self._set_model_specific_special_tokens" in error
@@ -305,6 +319,7 @@ def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool
         and (
             str(receipt.get("task_status")).lower() == "failed"
             or receipt.get("result_validation_failed") is True
+            or evaluation_capacity_rejected(receipt)
         )
         and bool(receipt.get("error"))
     )
@@ -409,6 +424,12 @@ def source_sample_identity(
                 "Frozen Eval could not parse the bound dataset"
             ) from error
         raise
+    return _sample_identity(rows, raw, frozen_reward)
+
+
+def _sample_identity(
+    rows: list[dict], raw: bytes, frozen_reward: dict[str, str] | None
+) -> dict:
     ids = sample_ids_digest(rows)
     binding = {}
     if frozen_reward is not None:
@@ -435,6 +456,18 @@ def source_sample_examples(storage: EvaluationStorage, sample_data: str) -> list
         rows, _ = _mounted_evaluation_dataset(storage, sample_data)
     except (EvaluationStorageUnavailableError, ValueError):
         return []
+    return _sample_examples(rows)
+
+
+def source_sample_evidence(
+    storage: EvaluationStorage, sample_data: str
+) -> tuple[dict, list[str]]:
+    """Bind scoring examples and expected sample IDs to the same file read."""
+    rows, raw = _mounted_evaluation_dataset(storage, sample_data)
+    return _sample_identity(rows, raw, None), _sample_examples(rows)
+
+
+def _sample_examples(rows: list[dict]) -> list[str]:
     examples = []
     for row in rows[:3]:
         sample = json.dumps(row, ensure_ascii=False)
@@ -508,6 +541,66 @@ def read_run_metrics(
     except EvaluationStorageMissingError:
         return None
     return metrics if isinstance(metrics, dict) else None
+
+
+def _iter_metric_dicts(payload: dict) -> list[dict]:
+    found: list[dict] = []
+    stack: list[object] = [payload]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            found.append(current)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return found
+
+
+def _declares_prediction_reuse(node: dict) -> bool:
+    """Also handle legacy scorers that put a reuse marker in model_id."""
+    if node.get("reuse_source"):
+        return True
+    markers = {"reuse", "reused", "cached", "precomputed", "copied", "replayed"}
+    for field in ("prediction_source", "model_id"):
+        value = str(node.get(field, "")).strip().casefold()
+        tokens = re.split(r"[\s_:-]+", value)
+        if field == "prediction_source" and ("reused" in value or tokens[0] in markers):
+            return True
+        if markers.intersection(tokens) and {"prediction", "predictions"}.intersection(
+            tokens
+        ):
+            return True
+    return False
+
+
+def validate_inference_metrics(metrics: dict | None, request: CheckpointEvalRequest):
+    if not metrics:
+        return
+    for node in _iter_metric_dicts(metrics):
+        if _declares_prediction_reuse(node):
+            raise ValueError(
+                "Inference evaluation reused prior predictions instead of generating "
+                "with the bound model. Reuse a verified existing evaluation through "
+                "inspect, or repair the scoring script."
+            )
+        # A separate comparison baseline may legitimately name another model.
+        if (
+            request.model_path
+            and (
+                node is metrics
+                or node is metrics.get("metrics")
+                or "prediction_source" in node
+            )
+            and node.get("model_path") is not None
+            and node["model_path"] != request.model_path
+        ):
+            raise ValueError("Evaluation predictions declare a different model")
+        for field, expected in (
+            ("served_model_path", request.model_path),
+            ("checkpoint_path", request.checkpoint),
+        ):
+            if node.get(field) is not None and node[field] != expected:
+                raise ValueError("Evaluation predictions declare a different model")
 
 
 def verify_frozen_metrics(
@@ -1158,6 +1251,18 @@ class CheckpointEvaluation:
     ) -> dict:
         state = self.read()
         if state.get("phase") == "report_ready":
+            try:
+                manifest = read_run_output_manifest(self.storage, state["run_id"])
+                validate_inference_metrics(
+                    read_run_metrics(self.storage, state["run_id"], manifest),
+                    self.request,
+                )
+            except ValueError as exc:
+                state.update(
+                    phase="failed", result_validation_failed=True, error=str(exc)
+                )
+                state.pop("verified_execution", None)
+                write_receipt(self.receipt, state)
             return state
         if not state.get("run_id"):
             return state
@@ -1326,6 +1431,7 @@ class CheckpointEvaluation:
                     self.storage, state["run_id"], self.request
                 )
                 aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
+                validate_inference_metrics(aggregate, self.request)
                 if self.request.frozen_reward is not None:
                     verify_frozen_metrics(
                         self.request.frozen_reward, state, identity, rows, aggregate
@@ -1334,6 +1440,7 @@ class CheckpointEvaluation:
                 result.update(
                     phase="failed", result_validation_failed=True, error=str(exc)
                 )
+                result.pop("verified_execution", None)
                 write_receipt(self.receipt, result)
                 return result
             if identity:
@@ -1582,6 +1689,7 @@ def stage_report_assets(
 ) -> tuple[dict[str, str], int]:
     targets: dict[str, str] = {}
     references: dict[str, str] = {}
+    run_assets: dict[str, str] = {}
     run_root = PurePosixPath(f"/workspace/evaluations/output/runs/{run_id}")
     for record in records:
         atif_path = PurePosixPath(str(record.get("path") or ""))
@@ -1607,6 +1715,8 @@ def stage_report_assets(
                 else reference
             )
             targets[source] = target
+            if not PurePosixPath(asset).is_absolute() and asset.startswith("assets/"):
+                run_assets[source] = f"/evaluations/output/runs/{run_id}/{asset}"
             key = (
                 reference
                 if PurePosixPath(reference).is_absolute()
@@ -1627,6 +1737,16 @@ def stage_report_assets(
             and source.removeprefix("/workspace") in copied
         ):
             continue
+        if run_source := run_assets.get(source):
+            destination = f"{output}/{target}"
+            if copy_assets and run_source in copy_assets({run_source: destination}):
+                continue
+            try:
+                storage.write(destination, storage.read(run_source))
+            except (EvaluationStorageMissingError, EvaluationStorageUnavailableError):
+                pass
+            else:
+                continue
         try:
             payload = client.evaluations.read_asset(run_id, source).content
         except (PyroMindAPIError, TokenError):

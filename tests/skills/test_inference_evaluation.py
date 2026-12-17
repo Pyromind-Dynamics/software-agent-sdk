@@ -2628,3 +2628,83 @@ def studio_reward(completions, *, cases):
             tmp_path,
             frozen_reward=binding,
         )
+
+
+@pytest.mark.parametrize("label_field", ["gt", "category"])
+def test_frozen_eval_preformatted_user_input_and_gt(
+    tmp_path,
+    monkeypatch,
+    evaluation_module,
+    evaluation_inputs,
+    inference_server,
+    label_field,
+):
+    monkeypatch.syspath_prepend(str(MODULE_PATH.parent))
+    monkeypatch.syspath_prepend(str(SKILL_ROOT.parent / "training-analysis/scripts"))
+    frozen = importlib.import_module("frozen_reward")
+    script = """
+def parse_record(row):
+    return {"answer": row["answer"]}
+def score_case(case, response):
+    return float(case["answer"] == response)
+def studio_reward(completions, *, cases):
+    return [score_case(row, text) for row, text in zip(cases, completions)]
+"""
+    prompt = "Answer with one category."
+    files, *_ = freeze_reward_files(
+        RewardCandidate(
+            candidate_directory="v1", judge_kind="code", requirements="Python"
+        ),
+        {
+            "task_prompt.md": prompt,
+            "rubric.json": json.dumps(
+                {"items": [{"criterion": "Class"}], "aggregation": "exact"}
+            ),
+            "reward.py": script,
+            "calibration_review.json": json.dumps(
+                [{"case_id": "a", "score": 1, "summary": "ok"}]
+            ),
+        },
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    for name, content in files.items():
+        (bundle / name).write_text(content)
+    binding = {
+        "directory": "/bundle",
+        "manifest_sha256": hashlib.sha256(files["manifest.json"].encode()).hexdigest(),
+        "version_id": "v1",
+    }
+    load = frozen.load_reward
+    monkeypatch.setattr(frozen, "load_reward", lambda value: load(value, tmp_path))
+    endpoint, state = inference_server
+    rows = [
+        {"id": "a", "user_prompt": prompt + "\nFruit?", label_field: "pear"},
+        {"id": "b", "user_prompt": "Color?", label_field: "red"},
+        {
+            "id": "c",
+            "user_prompt": "要求：" + prompt + "\nShape?",
+            label_field: "circle",
+        },
+    ]
+    source = Path(evaluation_inputs["dataset_path"])
+    source.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    state["replies"] = ["pear", "red", "circle"]
+    evaluation_inputs.update(
+        endpoint=endpoint,
+        workers=1,
+        dataset_config_json=json.dumps(
+            {"user_prompt_field": "user_prompt", "reference_field": label_field}
+        ),
+        evaluation_config_json='{"mode":"agent_rubric"}',
+        frozen_reward=binding,
+    )
+    evaluation_module.evaluate_inference(**evaluation_inputs)
+    assert len(state["requests"]) == 3
+    for request, row in zip(state["requests"], rows, strict=True):
+        assert json.dumps(request["messages"]).count(prompt) == 1
+        assert row[label_field] not in json.dumps(request["messages"])
+    result = Path(evaluation_inputs["output_dir"]) / "predictions.jsonl"
+    assert [
+        json.loads(line)["overall_score"] for line in result.read_text().splitlines()
+    ] == [1, 1, 1]

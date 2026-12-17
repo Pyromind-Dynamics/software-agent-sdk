@@ -42,6 +42,52 @@ def checkpoint_submission_blocker(receipt: dict) -> str | None:
     return None
 
 
+def comparison_watch(watch: dict, attempts: list[dict], steps: set[int]) -> dict:
+    """Use a complete task-scoped rescore instead of mixing it with a legacy stage."""
+    config = watch["config"]
+    aliases = set(config.get("node_aliases", ())) - {config["node_id"]}
+    if not config.get("managed") or len(aliases) != 1 or not steps:
+        return watch
+    original, latest = {}, {}
+    for row in attempts:
+        if (
+            row["training_run"] != watch["training_run"]
+            or row["kind"] != "checkpoint"
+            or row["step"] not in steps
+            or row["node"] not in aliases | {config["node_id"]}
+        ):
+            continue
+        if row["node"] == config["node_id"] and checkpoint_attempt_matches(watch, row):
+            original[row["step"]] = row
+        latest[row["step"]] = row
+    if set(original) != steps or not any(
+        row["status"] == "failed" for row in original.values()
+    ):
+        return watch
+    rubric = next(iter(latest.values()))["config"].get("rubric")
+    if not rubric or rubric == config.get("rubric"):
+        return watch
+    candidate = {**watch, "config": {**config, "rubric": rubric}}
+    for step, row in latest.items():
+        receipt = row["receipt"]
+        if (
+            row["node"] not in aliases
+            or not checkpoint_attempt_matches(candidate, row)
+            or row["checkpoint"] != original[step]["checkpoint"]
+            or row["config"].get("model_path")
+            != original[step]["config"].get("model_path")
+            or not receipt.get("script_sha256")
+            or not receipt.get("verified_sample_ids_sha256")
+            or receipt.get("expected_sample_ids_sha256")
+            != receipt["verified_sample_ids_sha256"]
+        ):
+            return watch
+    reports = comparison_evidence(candidate, attempts, steps)
+    if not reports or checkpoint_comparison_error(candidate, reports):
+        return watch
+    return candidate
+
+
 def comparison_evidence(
     watch: dict, attempts: list[dict], steps: set[int]
 ) -> list[dict] | None:

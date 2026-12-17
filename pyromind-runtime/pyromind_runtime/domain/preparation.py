@@ -6,10 +6,10 @@ from pydantic import Field, GetJsonSchemaHandler, field_validator, model_validat
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
-from pyromind_runtime.domain.base import ContractModel
+from pyromind_runtime.domain.base import AwareDatetime, ContractModel, utc_now
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.experiment_execution import DelegateExperimentTask
-from pyromind_runtime.domain.experiment_plans import ExperimentContext
+from pyromind_runtime.domain.experiment_plans import ExperimentContext, ExperimentTask
 from pyromind_runtime.domain.reward_bundle import (
     RewardBundle,
     RewardReview,
@@ -153,6 +153,26 @@ class CaseReviewReceipt(ContractModel):
     previous_request_ids: tuple[str, ...] = ()
 
 
+class PlanExtensionRecord(ContractModel):
+    approved: bool = True
+    request_id: str = Field(min_length=1, max_length=128)
+    extension_version: int = Field(ge=1)
+    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    added_stage_ids: tuple[str, ...] = ()
+    added_task_ids: tuple[str, ...] = ()
+    updated_task_ids: tuple[str, ...] = ()
+    previous_tasks: tuple[ExperimentTask, ...] = ()
+    added_resource_ids: tuple[str, ...] = ()
+    source_task_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    supersedes_task_ids: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    reason: str = Field(min_length=1)
+    created_at: AwareDatetime = Field(default_factory=utc_now)
+
+
 class IterationReward(ContractModel):
     """Review for a future plan, isolated from the executing Project."""
 
@@ -167,9 +187,11 @@ class IterationReward(ContractModel):
 
 
 class ProjectPlanRevision(ContractModel):
-    baseline: PreparationBaseline | None = Field(
-        default=None, exclude_if=lambda value: value is None
+    training_data_checks: dict[str, JsonObject] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
     )
+    # Set only on the archived definition, never on a running plan.
+    replaced_in_round: bool = Field(default=False, exclude_if=lambda value: not value)
     plan_sequence: int
     plan: ExperimentContext
     entry_task: DelegateExperimentTask
@@ -179,13 +201,51 @@ class ProjectPlanRevision(ContractModel):
     baseline_score: BaselineScore | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    training_method: TrainingMethod | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    reward_bundle: RewardBundle | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    baseline: PreparationBaseline | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    route_evidence: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    plan_extension_version: int = Field(
+        default=0, ge=0, exclude_if=lambda value: value == 0
+    )
+    plan_extensions: tuple[PlanExtensionRecord, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+
+
+class IterationRewardReview(ContractModel):
+    baseline: PreparationBaseline | None = None
+    case_review: CaseReviewReceipt | None = None
+    reward_review: RewardReview | None = None
+    approved_reward: RewardBundle | None = None
 
 
 class PreparationState(ContractModel):
     """Durable plan and review state."""
 
+    @property
+    def active_sequence(self) -> int:
+        return self.active_plan_sequence or self.revision
+
+    iteration_reward_review: IterationRewardReview | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     training_data_checks: dict[str, JsonObject] = Field(
         default_factory=dict, exclude_if=lambda value: not value
+    )
+    plan_extension_version: int = Field(
+        default=0, ge=0, exclude_if=lambda value: value == 0
+    )
+    plan_extensions: tuple[PlanExtensionRecord, ...] = Field(
+        default=(), exclude_if=lambda value: not value
     )
     revision: int = 0
     # Reviewing a candidate advances the storage revision, not the executing plan.
@@ -230,7 +290,7 @@ class PreparationState(ContractModel):
 
     @property
     def plan_sequence(self) -> int:
-        return self.active_plan_sequence or self.revision
+        return self.active_sequence
 
     @property
     def next_reward(self) -> RewardBundle | None:
@@ -381,8 +441,34 @@ class ProjectIdentity(ContractModel):
     cluster: str | None = None
 
 
+def deferred_training(previous: ExperimentContext, plan: ExperimentContext) -> bool:
+    return (
+        any(s.kind == "dataset" and s.enabled for s in previous.stages)
+        and any(
+            s.kind == "train" and s.placeholder and not s.enabled
+            for s in previous.stages
+        )
+        and not any(s.kind == "train" and s.enabled for s in previous.stages)
+        and any(
+            s.kind == "train" and s.enabled and not s.placeholder for s in plan.stages
+        )
+    )
+
+
 class ProjectView(ContractModel):
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    plan_extension_version: int = Field(
+        default=0, ge=0, exclude_if=lambda value: value == 0
+    )
+    plan_extensions: tuple[PlanExtensionRecord, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    plan_history: tuple[ProjectPlanRevision, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
+    superseded_task_ids: tuple[str, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     project_id: str
     conversation_id: str
     plan_sequence: int
@@ -399,6 +485,46 @@ class ProjectView(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    def needs_dataset_studio(self, task: ExperimentTask) -> bool:
+        """Keep the approved header intact for legacy preflight-only tasks."""
+        if not task.requires_dataset_studio:
+            return False
+        if (
+            not self.plan_history
+            or task.kind != "clean_label"
+            or task.training_data is not None
+            or {output.kind for output in task.outputs} != {"config", "report"}
+            or task.stage_id
+            not in {stage.id for stage in self.plan.stages if stage.kind == "dataset"}
+        ):
+            return True
+        previous = self.plan_history[-1].plan
+        if not deferred_training(previous, self.plan):
+            return True
+        # Only configuration evidence consumed directly by Train is local.
+        # Dataset exports and untyped outputs still need a Studio receipt.
+        return not any(
+            consumer.kind == "train_run"
+            and any(
+                item.task_id == task.id
+                and any(
+                    out.kind == "config" and out.name == item.output_name
+                    for out in task.outputs
+                )
+                for item in consumer.inputs
+            )
+            for consumer in self.plan.tasks
+        )
+
+    @property
+    def pending_task_ids(self) -> frozenset[str]:
+        return frozenset(
+            task
+            for record in self.plan_extensions
+            if not record.approved
+            for task in (*record.added_task_ids, *record.updated_task_ids)
+        )
+
 
 class IterationScoreReceipt(ContractModel):
     """Receipt for a completed Studio evaluation in this conversation."""
@@ -409,13 +535,24 @@ class IterationScoreReceipt(ContractModel):
 
 
 class SetIterationPlan(SetPreparationPlan):
-    """Start an authorized next plan in this Project after current work settles.
+    """Prepare the next plan for user confirmation after current work settles.
 
     Use new stage and task IDs. Previous plans, executions and artifacts remain
     available; this changes neither their definitions nor their task attempts.
     """
 
-    start_execution: bool = True
+    revise_current_round: bool = Field(
+        default=False,
+        description=(
+            "Replace the current round after confirmation, keeping its history. "
+            "Supply a complete remaining plan with fresh task IDs, concrete "
+            "input resources and only the requested evaluations."
+        ),
+    )
+    start_execution: bool = Field(
+        default=False,
+        description="Save the next plan for user confirmation before execution.",
+    )
     baseline_score: IterationScoreReceipt | None = Field(
         default=None,
         description=(
@@ -432,7 +569,7 @@ class SetIterationPlan(SetPreparationPlan):
     )
 
     @model_validator(mode="after")
-    def requires_execution(self):
+    def validate_new_init(self):
         if self.new_init and (
             self.baseline_score
             or self.training_method != "rubric_rl"
@@ -443,8 +580,6 @@ class SetIterationPlan(SetPreparationPlan):
                 "new_init requires rubric_rl and reward_approval_id, "
                 "without baseline_score or a different baseline_run_id"
             )
-        if not self.start_execution:
-            raise ValueError("set_iteration_plan starts an authorized execution plan")
         return self
 
 

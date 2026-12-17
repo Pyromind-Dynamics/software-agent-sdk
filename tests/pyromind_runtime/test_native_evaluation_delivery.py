@@ -7,16 +7,38 @@ import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
-from pyromind_runtime.application.checkpoint_summary import comparison_evidence
+from pyromind_runtime.application.checkpoint_summary import (
+    comparison_evidence,
+    comparison_watch,
+)
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     checkpoint_watch_task,
 )
-from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
+from pyromind_runtime.application.native_evaluation_delivery import (
+    verified_checkpoint_selection,
+    verified_checkpoint_validation,
+)
+from pyromind_runtime.application.plan_execution import (
+    CHECKPOINT_SELECTION_PENDING,
+    report_input_paths,
+)
 from pyromind_runtime.application.project_observations import project_observations
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.domain.versions import SaveVersion, SnapshotResult
+from pyromind_runtime.domain.workflow_execution import (
+    DatasetRecipeAsset,
+    DatasetRecipeReceipt,
+    WorkflowExecutionRequest,
+)
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
@@ -567,6 +589,17 @@ async def test_checkpoint_report_is_registered_without_completing_selection(
     assert saved.platform_task_id == "123" and saved.registered_report_ids
     assert saved.blockers == (CHECKPOINT_SELECTION_PENDING,)
     assert not saved.execution_outputs and not saved.delivery_outputs
+    stale = saved.model_copy(
+        update={
+            "state": "waiting_receipt",
+            "blockers": (),
+            "report_state": "not_started",
+            "report_uri": None,
+            "artifacts": (),
+        }
+    )
+    runtime._record_execution(store, stale, projected_from=stale)
+    assert runtime._plan_attempt(store.load_snapshot(), project, "validation") == saved
     overview = project_observations(
         store.load_snapshot().model_copy(update={"project": project}),
         project.project_id,
@@ -782,6 +815,18 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
         return
     assert saved.state == "succeeded" and saved.report_state == "ready"
     assert saved.waiting_reason is None and saved.registered_report_ids
+    expected_paths = (
+        "/workspace/native/predictions.jsonl",
+        "/workspace/native/metrics.json",
+        "/workspace/test.jsonl",
+    )
+    assert saved.report_input_paths == expected_paths
+    assert report_input_paths(
+        project,
+        project.plan.tasks[1],
+        {"baseline": "/workspace/native/report.html"},
+        store.load_snapshot().experiment_executions or (),
+    ) == ("/workspace/native/report.html", *expected_paths)
     assert (
         saved.delivery_outputs["predictions"] == "/workspace/native/predictions.jsonl"
     )
@@ -793,6 +838,13 @@ async def test_native_report_clears_old_blocker_and_releases_only_verified_input
     )
     await runtime._register_native_evaluation_reports(store, context)
     assert runtime._plan_attempt(store.load_snapshot(), project, "baseline") == saved
+    runtime._record_execution(
+        store, saved.model_copy(update={"report_input_paths": ()})
+    )
+    await runtime._register_native_evaluation_reports(store, context)
+    restored = runtime._plan_attempt(store.load_snapshot(), project, "baseline")
+    assert restored == saved
+    assert restored.registered_report_ids == saved.registered_report_ids
     # A stale workspace record must not overwrite the verified delivery.
     path = store.conversation_dir / "public_data/workflowPLAN.json"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -874,6 +926,71 @@ def test_manual_task_retry_replaces_legacy_stage_failure_without_crossing_datase
     failed_evidence = comparison_evidence(watch, [old, wrong], {1})
     assert failed_evidence is not None
     assert failed_evidence[0]["status"] == "failed"
+
+
+def test_legacy_watch_accepts_only_a_complete_consistent_task_rescore():
+    config = dict(node_id="eval", managed=True, rubric="old", sample_data="val")
+    watch: dict = dict(
+        training_run="train", config={**config, "node_aliases": ["score"]}
+    )
+
+    def attempt(step: int, node: str) -> dict:
+        path = f"/checkpoint-{step}"
+        identity = dict(training_run="train", step=step, checkpoint=path)
+        return dict(
+            **identity,
+            id=f"{node}-{step}",
+            node=node,
+            kind="checkpoint",
+            status="failed" if node == "eval" else "completed",
+            config=dict(
+                **identity,
+                node_id=node,
+                model_path=path,
+                sample_data="val",
+                rubric="old" if node == "eval" else "new",
+            ),
+            receipt=dict(
+                phase="report_ready",
+                run_id=step,
+                report_path=f"/report/{step}",
+                verified_execution=dict(
+                    **identity, run_id=step, stage=node, model_path=path
+                ),
+                script_sha256="a" * 64,
+                verified_sample_ids_sha256="b" * 64,
+                expected_sample_ids_sha256="b" * 64,
+            ),
+        )
+
+    steps = {1, 2}
+    rows = [attempt(step, node) for node in ("eval", "score") for step in (1, 2)]
+    summary = dict(
+        path="/comparison",
+        selected_step=1,
+        selected_model="/checkpoint-1",
+        attempt_ids=["score-1", "score-2"],
+    )
+    assert verified_checkpoint_selection(watch, rows, steps, summary) == rows[2]
+    assert watch["config"]["rubric"] == "old"
+    assert comparison_watch(watch, rows[:-1], steps) is watch
+    for section, key, value in [
+        ("config", "sample_data", "other"),
+        ("config", "rubric", "different"),
+        ("receipt", "script_sha256", "c" * 64),
+        ("receipt", "verified_sample_ids_sha256", "d" * 64),
+        ("receipt", "verified_execution", {}),
+    ]:
+        retry = attempt(2, "score")
+        retry[section][key] = value
+        assert (
+            verified_checkpoint_selection(watch, [*rows, retry], steps, summary) is None
+        )
+    retry = attempt(2, "score")
+    retry["config"]["model_path"] = retry["receipt"]["verified_execution"][
+        "model_path"
+    ] = "/other"
+    assert comparison_watch(watch, [*rows, retry], steps) is watch
 
 
 def test_watch_binds_its_dataset_task_instead_of_stage_final_analysis():
@@ -1243,3 +1360,365 @@ async def test_project_validators_use_authorized_conversation_and_approved_plan(
             await runtime.validate_workflow_plan(scope, foreign, content)
         with pytest.raises(PermissionError):
             await runtime.validate_evaluation_submission(scope, foreign, request)
+
+
+@pytest.fixture(
+    params=[
+        {"messages_field": "messages"},
+        {
+            "image_field": "images",
+            "user_prompt_field": "question",
+            "assistant_response_field": "answer",
+        },
+    ]
+)
+def fixed_validation_export(request):
+    project = _project(
+        {
+            "project_id": "project",
+            "conversation_id": "chat",
+            "plan_sequence": 1,
+            "creation_command_id": "create",
+            "cluster": "test",
+            "plan": {
+                "resources": [
+                    {"id": name, "storage_path": f"/workspace/{name}.jsonl"}
+                    for name in ("dev", "test")
+                ],
+                "stages": [
+                    {"id": name, "kind": name} for name in ("dataset", "train", "eval")
+                ],
+                "tasks": [
+                    {
+                        "id": "prepare",
+                        "stage_id": "dataset",
+                        "kind": "clean_label",
+                        "inputs": [
+                            {"name": "fixed_dev", "resource_id": "dev"},
+                            {"name": "fixed_test", "resource_id": "test"},
+                        ],
+                        "outputs": [{"name": "validation_data", "kind": "dataset"}],
+                    },
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "kind": "train_run",
+                        "inputs": [
+                            {
+                                "name": "validation_data",
+                                "task_id": "prepare",
+                                "output_name": "validation_data",
+                            }
+                        ],
+                        "outputs": [{"name": "checkpoints", "kind": "model"}],
+                        "training_data": {
+                            "splits": {
+                                "train": "/workspace/export/train_messages.jsonl",
+                                "val": "/workspace/export/val_messages.jsonl",
+                            },
+                            "train_fields": request.param,
+                            "split_unit": "record",
+                        },
+                    },
+                    {
+                        "id": "selection",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "inputs": [
+                            {
+                                "name": "model",
+                                "task_id": "train",
+                                "output_name": "checkpoints",
+                            },
+                            {
+                                "name": "fixed_dev",
+                                "resource_id": "dev",
+                                "evaluation_role": "dataset",
+                            },
+                        ],
+                        "outputs": [{"name": "selected_model", "kind": "model"}],
+                    },
+                ],
+            },
+        }
+    )
+    run = ExperimentExecutionView(
+        run_id="dataset-run",
+        project_id="project",
+        plan_sequence=1,
+        task_id="prepare",
+        stage_id="dataset",
+        task_name="Prepare",
+        role_id="main",
+        state="succeeded",
+        report_state="ready",
+        plan_attempt=2,
+        platform_task_id="dataset-task",
+        delivery_outputs={"validation_data": "/workspace/export/val_messages.jsonl"},
+    )
+    snapshot = ConversationSnapshot(
+        conversation_id="chat",
+        capabilities=HarnessCapabilities(),
+        experiment_executions=(run,),
+        external_tasks=(
+            ExternalTaskState(
+                task_id="dataset-task",
+                kind="data_preparation",
+                status="succeeded",
+                submitted_at="2026-01-01T00:00:00Z",
+                updated_at="2026-01-01T00:00:01Z",
+            ),
+        ),
+    )
+    receipt = WorkflowExecutionRequest(
+        request_id="submission",
+        conversation_id="chat",
+        workflow_path="workflow.py",
+        fingerprint="validated",
+        workflow={},
+        summary={},
+        status="submitted",
+        task_id="dataset-task",
+        correlation=TaskCorrelation(
+            conversation_id="chat",
+            task_kind="data_preparation",
+            cluster="test",
+            execution=ProjectTaskReference(
+                project_id="project", plan_sequence=1, task_id="prepare", attempt=2
+            ),
+        ),
+        dataset_recipe=DatasetRecipeReceipt(
+            source_path="/workspace/train.jsonl",
+            output_directory="/workspace/export",
+            fixed_validation_path="/workspace/dev.jsonl",
+            command_template="verified recipe",
+            assets=(
+                DatasetRecipeAsset(
+                    role="verifier", path="/workspace/verify.py", sha256="a" * 64
+                ),
+            ),
+            uses_labeling_gateway=False,
+        ),
+    )
+    return project, snapshot, receipt
+
+
+def test_fixed_validation_lineage_requires_successful_recipe_evidence(
+    fixed_validation_export,
+):
+    project, snapshot, receipt = fixed_validation_export
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert checkpoint_eval_tasks(project, policy) == {"selection": "train"}
+    assert verified_checkpoint_validation(
+        project, snapshot, project.plan.tasks[1], project.plan.tasks[2], [receipt]
+    )
+    assert not verified_checkpoint_validation(
+        project, snapshot, project.plan.tasks[1], project.plan.tasks[2], []
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "failed_dataset",
+        "no_report",
+        "old_attempt",
+        "other_project",
+        "other_cluster",
+        "missing_recipe",
+        "other_source",
+        "changed_output",
+        "missing_verifier",
+        "failed_platform",
+    ],
+)
+def test_fixed_validation_lineage_rejects_unverified_exports(
+    fixed_validation_export, invalid
+):
+    project, snapshot, receipt = fixed_validation_export
+    run = snapshot.experiment_executions[0]
+    recipe = receipt.dataset_recipe
+    assert recipe is not None and receipt.correlation is not None
+    reference = receipt.correlation.execution
+    assert reference is not None
+    if invalid in {"failed_dataset", "no_report", "changed_output"}:
+        changes = (
+            {"state": "failed"}
+            if invalid == "failed_dataset"
+            else {"report_state": "not_started"}
+            if invalid == "no_report"
+            else {"delivery_outputs": {"validation_data": "/workspace/changed.jsonl"}}
+        )
+        snapshot = snapshot.model_copy(
+            update={"experiment_executions": (run.model_copy(update=changes),)}
+        )
+    elif invalid in {"old_attempt", "other_project", "other_cluster"}:
+        change = {"attempt": 1} if invalid == "old_attempt" else {"project_id": "other"}
+        correlation = (
+            receipt.correlation.model_copy(update={"cluster": "other"})
+            if invalid == "other_cluster"
+            else receipt.correlation.model_copy(
+                update={"execution": reference.model_copy(update=change)}
+            )
+        )
+        receipt = receipt.model_copy(update={"correlation": correlation})
+    elif invalid in {"missing_recipe", "other_source", "missing_verifier"}:
+        replacement = (
+            None
+            if invalid == "missing_recipe"
+            else recipe.model_copy(
+                update={"fixed_validation_path": "/workspace/test.jsonl"}
+                if invalid == "other_source"
+                else {"assets": ()}
+            )
+        )
+        receipt = receipt.model_copy(update={"dataset_recipe": replacement})
+    else:
+        snapshot = snapshot.model_copy(
+            update={
+                "external_tasks": (
+                    snapshot.external_tasks[0].model_copy(update={"status": "failed"}),
+                )
+            }
+        )
+    assert not verified_checkpoint_validation(
+        project, snapshot, project.plan.tasks[1], project.plan.tasks[2], [receipt]
+    )
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_dataset_lineage_does_not_make_holdout_a_selection_set(
+    fixed_validation_export, alias
+):
+    project, snapshot, receipt = fixed_validation_export
+    selection = project.plan.tasks[2]
+    dataset = selection.inputs[1].model_copy(update={"resource_id": "test"})
+    selection = selection.model_copy(update={"inputs": (selection.inputs[0], dataset)})
+    project = project.model_copy(
+        update={
+            "plan": project.plan.model_copy(
+                update={"tasks": (*project.plan.tasks[:2], selection)}
+            )
+        }
+    )
+    if alias:
+        resources = tuple(
+            resource.model_copy(update={"storage_path": "/workspace/dev.jsonl"})
+            if resource.id == "test"
+            else resource
+            for resource in project.plan.resources
+        )
+        selection = selection.model_copy(
+            update={
+                "inputs": (
+                    selection.inputs[0],
+                    selection.inputs[1].model_copy(update={"resource_id": "dev"}),
+                )
+            }
+        )
+        project = project.model_copy(
+            update={
+                "plan": project.plan.model_copy(
+                    update={
+                        "resources": resources,
+                        "tasks": (*project.plan.tasks[:2], selection),
+                    }
+                )
+            }
+        )
+    assert not checkpoint_eval_tasks(
+        project, ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    )
+    assert not verified_checkpoint_validation(
+        project, snapshot, project.plan.tasks[1], selection, [receipt]
+    )
+
+
+def test_fixed_validation_accepts_verified_export_instead_of_planned_path(
+    fixed_validation_export,
+):
+    project, snapshot, receipt = fixed_validation_export
+    train = project.plan.tasks[1]
+    assert train.training_data is not None
+    train = train.model_copy(
+        update={
+            "training_data": train.training_data.model_copy(
+                update={
+                    "splits": {
+                        "train": "/workspace/planned/train.jsonl",
+                        "val": "/workspace/planned/val.jsonl",
+                    }
+                }
+            )
+        }
+    )
+    project = project.model_copy(
+        update={
+            "plan": project.plan.model_copy(
+                update={"tasks": (project.plan.tasks[0], train, project.plan.tasks[2])}
+            )
+        }
+    )
+    assert verified_checkpoint_validation(
+        project, snapshot, train, project.plan.tasks[2], [receipt]
+    )
+
+
+@pytest.mark.parametrize("exported", [False, True])
+async def test_checkpoint_watch_uses_verified_dataset_path(
+    sdk_project_runtime, fixed_validation_export, exported
+):
+    runtime, _, _ = sdk_project_runtime
+    project, snapshot, _ = fixed_validation_export
+    train = project.plan.tasks[1]
+    assert train.training_data is not None
+    train = train.model_copy(
+        update={
+            "training_data": train.training_data.model_copy(
+                update={
+                    "splits": {
+                        "train": "/workspace/planned/train.jsonl",
+                        "val": "/workspace/planned/val.jsonl",
+                    }
+                }
+            )
+        }
+    )
+    selection = project.plan.tasks[2]
+    selection = selection.model_copy(
+        update={
+            "inputs": (
+                selection.inputs[0],
+                selection.inputs[1].model_copy(
+                    update={
+                        "resource_id": None,
+                        "task_id": "prepare",
+                        "output_name": "validation_data",
+                    }
+                ),
+            )
+        }
+    )
+    project = project.model_copy(
+        update={
+            "plan": project.plan.model_copy(
+                update={"tasks": (project.plan.tasks[0], train, selection)}
+            )
+        }
+    )
+    config = {
+        "node_id": "eval",
+        "sample_data": "/workspace/export/val_messages.jsonl"
+        if exported
+        else "/workspace/planned/val.jsonl",
+    }
+    assert (
+        runtime._approved_checkpoint_watch(
+            snapshot,
+            project,
+            ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            train,
+            config,
+        )
+        is exported
+    )

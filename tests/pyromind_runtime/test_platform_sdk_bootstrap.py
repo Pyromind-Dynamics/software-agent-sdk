@@ -20,6 +20,7 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     _SandboxState,
 )
 from harness_adapter.pi_adapter.sdk_environment import (
+    SANDBOX_SDK_DIRECTORY,
     SANDBOX_SDK_PYTHON,
     PlatformSDKSetupError,
     platform_sdk_bootstrap_source,
@@ -258,3 +259,29 @@ async def test_sdk_timeout_reports_its_stage_without_exposing_raw_output(
     assert caught.value.timed_out
     assert "bootstrap.log" in str(caught.value)
     assert "private-token-do-not-expose" not in str(caught.value)
+
+
+@pytest.mark.parametrize("has_log", [True, False])
+async def test_sdk_install_failure_reads_existing_log_without_retrying_install(
+    sdk_preparation, has_log
+):
+    manager, client, _, context, files, run, _ = sdk_preparation
+    path = SANDBOX_SDK_DIRECTORY + ".bootstrap.log"
+    if has_log:
+        client.files[path] = (
+            "old output\n" * 110 + "ERROR: conflicting dependencies\n"
+        ).encode()
+    run.return_value = ("PYROMIND_SDK_SETUP_ERROR:install", 1, False)
+    with pytest.raises(PlatformSDKSetupError) as caught:
+        await manager.sdk_python(context, files)
+    assert caught.value.stage == "install"
+    assert caught.value.exit_code == 1
+    assert caught.value.timed_out is False
+    if has_log:
+        assert caught.value.log_tail is not None
+        assert len(caught.value.log_tail.splitlines()) == 100
+        assert caught.value.log_tail.endswith("ERROR: conflicting dependencies")
+    else:
+        assert caught.value.log_tail is None
+    assert f"read:{path}" in client.calls
+    run.assert_awaited_once()

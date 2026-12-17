@@ -104,7 +104,8 @@ from pyromind_common.platform.evaluation_jobs import (
     can_repair_evaluation,
     check_evaluation_routes,
     digest,
-    source_sample_examples,
+    evaluation_capacity_rejected,
+    source_sample_evidence,
     validate_evaluation_sample_data,
     validated_submission_script,
 )
@@ -114,7 +115,11 @@ from pyromind_common.platform.inspection import (
 )
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
-from pyromind_common.sdk.utils.redact import redact_text_secrets
+from pyromind_common.sdk.utils.redact import (
+    redact_text_secrets,
+    redact_url_credentials_in_text,
+    redact_url_params,
+)
 from pyromind_common.sdk.workspace.base import BaseWorkspace
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.pyromind_dataset.definition import (
@@ -151,6 +156,7 @@ from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_selection_ranking,
     checkpoint_submission_blocker,
     comparison_evidence,
+    comparison_watch,
     deliver_checkpoint_comparison,
     load_checkpoint_baseline,
 )
@@ -237,7 +243,10 @@ logger = logging.getLogger(__name__)
 
 
 def _sdk_setup_failure(
-    conversation_id: str, stage: str, error: Exception
+    conversation_id: str,
+    stage: str,
+    error: Exception,
+    secrets: SecretRegistry | None = None,
 ) -> RuntimeError:
     details: dict[str, str | int | bool | None] = {
         "stage": stage,
@@ -267,6 +276,19 @@ def _sdk_setup_failure(
             exit_code=error.exit_code,
             timed_out=error.timed_out,
         )
+        details["setup_log_available"] = error.log_tail is not None
+        if error.log_tail is not None:
+            tail = error.log_tail
+            if secrets is not None:
+                tail = secrets.mask_secrets_in_output(tail)
+            tail = redact_url_credentials_in_text(redact_text_secrets(tail))
+            tail = re.sub(
+                r"https?://[^\s<>\"']+",
+                lambda match: redact_url_params(match.group(0)),
+                tail,
+            )
+            details["setup_log_tail"] = tail[-12000:]
+
     diagnostic = json.dumps(details, sort_keys=True)
     logger.warning(
         "platform_sdk.prepare_failed conversation_id=%s diagnostic=%s",
@@ -317,6 +339,30 @@ _SDK_DIRECT_SUBMISSION_TOOLS = frozenset(
 )
 _WORKFLOW_PATH = Path("public_data/workflow_canvas/workflow.py")
 _MAX_WORKFLOW_DSL_BYTES = 2 * 1024 * 1024
+_EVALUATION_CONCURRENCY = 2
+
+
+def _evaluation_run_active(receipt: dict) -> bool:
+    return (
+        bool(receipt.get("run_id"))
+        and receipt.get("phase")
+        not in {
+            "waiting_report",
+            "report_ready",
+            "failed",
+        }
+        and str(receipt.get("task_status", "")).lower()
+        not in {
+            "succeeded",
+            "failed",
+            "error",
+            "stopped",
+            "terminated",
+            "cancelled",
+        }
+    )
+
+
 _PLAN_TOOL_INSTRUCTIONS = """\
 Use update_plan for complex, multi-step work. Each call must contain the complete
 plan snapshot; keep at most one step in_progress, mark completed steps promptly,
@@ -491,7 +537,7 @@ class PiAdapter:
         self._turn_settlement_provider: (
             Callable[[str, str, RequestContext, str | None], Awaitable[bool]] | None
         ) = None
-        self._eval_slots = asyncio.Semaphore(2)
+        self._eval_slots = asyncio.Semaphore(_EVALUATION_CONCURRENCY)
         self._checkpoint_store: CheckpointEvaluationStore | None = None
         self._eval_storage: Callable[[RequestContext], EvaluationStorage] | None = None
         self._validate_plan_content: Callable[..., Awaitable[None]] | None = None
@@ -1486,12 +1532,23 @@ class PiAdapter:
                 )
 
             latest = {attempt_group(row): row for row in rows}
+            active = {
+                key
+                for key, row in latest.items()
+                if row["status"] in {"waiting", "running"}
+                and _evaluation_run_active(row["receipt"])
+            }
             for row in latest.values():
                 # Reconcile existing work only. A new attempt requires an explicit
                 # decision after the agent has inspected the terminal failure.
                 if row["status"] in {"completed", "failed"}:
                     continue
                 legacy_baseline = row["kind"] == "baseline"
+                if (
+                    not row["receipt"].get("run_id")
+                    and len(active) >= _EVALUATION_CONCURRENCY
+                ):
+                    continue
                 arguments = (
                     {"operation": "inspect", "attempt_id": row["id"]}
                     if row["receipt"].get("run_id")
@@ -1513,6 +1570,11 @@ class PiAdapter:
                         await self._checkpoint_failure(
                             session.session_id, session.context, row["id"]
                         )
+                    key = attempt_group(row)
+                    if _evaluation_run_active(result):
+                        active.add(key)
+                    else:
+                        active.discard(key)
                     if self._checkpoint_eval_changed and any(
                         result.get(key) != row["receipt"].get(key)
                         for key in ("phase", "task_status", "reason", "run_id", "error")
@@ -1521,15 +1583,28 @@ class PiAdapter:
                             session.session_id,
                             session.context if row["kind"] == "test" else None,
                         )
-                except _EvaluationBindingError:
-                    if row["kind"] == "checkpoint" and not row["receipt"]:
+                except _EvaluationBindingError as error:
+                    receipt = {
+                        "phase": "waiting_submission",
+                        "reason": "evaluation_input_binding_mismatch",
+                        "error": str(error),
+                    }
+                    if (
+                        row["kind"] == "checkpoint"
+                        and (
+                            not row["receipt"]
+                            or (
+                                row["receipt"].get("phase") == "waiting_submission"
+                                and row["receipt"].get("reason")
+                                == "evaluation_input_binding_mismatch"
+                            )
+                        )
+                        and row["receipt"] != receipt
+                    ):
                         await asyncio.to_thread(
                             ledger.record,
                             row["id"],
-                            {
-                                "phase": "waiting_submission",
-                                "reason": "evaluation_input_binding_mismatch",
-                            },
+                            receipt,
                         )
                         if self._checkpoint_eval_changed:
                             self._checkpoint_eval_changed(session.session_id, None)
@@ -1667,6 +1742,7 @@ class PiAdapter:
             watch["route"],
         )
         watch, criteria = await self._checkpoint_watch_with_criteria(session, watch)
+        watch = comparison_watch(watch, rows, steps)
         reports = comparison_evidence(watch, rows, steps) if steps else []
         if reports is None:
             return
@@ -2216,8 +2292,11 @@ class PiAdapter:
                     "Eval Run or attempt does not belong to this session and cluster"
                 )
             [saved] = matches
-            if saved["status"] in {"completed", "failed"} or not saved["receipt"].get(
-                "run_id"
+            # Legacy receipts without a saved request remain readable.
+            if (
+                saved["status"] == "failed"
+                or not saved["config"]
+                or not saved["receipt"].get("run_id")
             ):
                 receipt = saved["receipt"] or {"phase": "waiting_submission"}
                 return {**receipt, "attempt_id": saved["id"]}
@@ -2334,6 +2413,18 @@ class PiAdapter:
             ):
                 work = legacy
                 recorded = legacy_receipt
+            if (
+                request.operation == "inspect"
+                and not recorded.get("run_id")
+                and saved is not None
+                and saved["receipt"].get("run_id")
+            ):
+                return {
+                    **saved["receipt"],
+                    "attempt_id": saved["id"],
+                    "receipt_source": "database_fallback",
+                    "local_receipt_missing": True,
+                }
             scoring_watch = None
             if request.operation == "submit" and request.kind == "checkpoint":
                 watches = await asyncio.to_thread(
@@ -2393,6 +2484,7 @@ class PiAdapter:
                 str(repair_from.get("script_sha256") or "")
                 if repair_from
                 and not request.frozen_reward
+                and not evaluation_capacity_rejected(repair_from)
                 and not (
                     managed_watch
                     and is_checkpoint_tokenizer_load_error(
@@ -2457,7 +2549,9 @@ class PiAdapter:
                         exclude={"operation", "expected_cluster"}
                     ),
                 )
-            if (terminal := ledger.terminal_receipt(attempt_id)) is not None:
+            if (terminal := ledger.terminal_receipt(attempt_id)) is not None and (
+                saved is None or terminal.get("phase") == "failed"
+            ):
                 return terminal
             event_loop = asyncio.get_running_loop()
 
@@ -2586,21 +2680,37 @@ class PiAdapter:
                     work.restore_script, exclude_sha256=failed_script_sha256
                 ),
             }
+            if (
+                repair_from is not None
+                and evaluation_capacity_rejected(repair_from)
+                and evidence["script_exists"]
+            ):
+                return await submit("submit_checkpoint", {})
             if repair_from is not None and not evidence["script_exists"]:
                 evidence["previous_failure"] = str(repair_from["error"])[-4000:]
                 evidence["previous_script"] = await asyncio.to_thread(
                     work.repair_source, str(repair_from.get("script_sha256") or "")
                 )
             if not evidence["script_exists"]:
+                identity, examples = await asyncio.to_thread(
+                    source_sample_evidence, work.storage, request.sample_data
+                )
+                evidence["dataset_identity"] = {
+                    **identity,
+                    "sample_ids_digest_algorithm": (
+                        "SHA256(json.dumps(sorted(original_sample_ids), "
+                        "ensure_ascii=False).encode('utf-8')), default JSON "
+                        "separators. This identifies the ID set, not its order. "
+                        "Sorting a copy for this check must not change sample "
+                        "IDs or evaluation order."
+                    ),
+                }
                 if scoring_watch:
                     _, criteria = await self._checkpoint_watch_with_criteria(
                         session, scoring_watch
                     )
                     if criteria:
                         evidence["approved_comparison"] = criteria
-                examples = await asyncio.to_thread(
-                    source_sample_examples, work.storage, request.sample_data
-                )
                 if examples:
                     evidence["dataset_examples"] = examples
             result = await self._stage_runner(
@@ -2753,10 +2863,14 @@ class PiAdapter:
                     "Runtime manages review versions."
                 ),
                 "set_iteration_plan": (
-                    "Start the user's authorized next plan in the same Project "
+                    "Save the next plan in the same Project for user confirmation "
                     "after current work settles. Supply new task IDs and concrete "
                     "inputs. Prior plans, task receipts and artifacts are preserved. "
-                    "Use existing verified results as inputs where appropriate."
+                    "For revised scope or data within this round, set "
+                    "revise_current_round=true and replace all remaining work. "
+                    "Use existing verified results as inputs where appropriate. "
+                    "End the turn after presenting the saved plan; Runtime starts "
+                    "its tasks only after the user confirms it in the UI."
                 ),
             }
             specs += [
@@ -4433,7 +4547,10 @@ class PiAdapter:
                         )
                     except Exception as exc:
                         raise _sdk_setup_failure(
-                            session.session_id, "sdk_interpreter", exc
+                            session.session_id,
+                            "sdk_interpreter",
+                            exc,
+                            session.sdk_secrets,
                         ) from None
                     return {"PYROMIND_SDK_PYTHON": python}
                 return {}
@@ -4508,7 +4625,9 @@ class PiAdapter:
                             workspace_path + "/" + TRAIN_SUBMISSION_DIRECTORY
                         )
                 except Exception as exc:
-                    raise _sdk_setup_failure(session.session_id, stage, exc) from None
+                    raise _sdk_setup_failure(
+                        session.session_id, stage, exc, session.sdk_secrets
+                    ) from None
                 if self._sdk_context_provider is not None:
                     sdk_context = await self._sdk_context_provider(
                         session.session_id, context.request_context
@@ -5565,6 +5684,7 @@ def _inspect_workflow_failure(
 def _checkpoint_watch_progress(
     watch: dict, rows: list[dict], observed: set[int]
 ) -> JsonObject:
+    watch = comparison_watch(watch, rows, observed)
     latest = {
         row["step"]: row
         for row in rows

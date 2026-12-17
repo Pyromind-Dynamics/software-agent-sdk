@@ -255,6 +255,8 @@ def test_frozen_iteration_keeps_approved_studio_plan_in_history(frozen_plan):
         require_checkpoint_eval=True,
     )
     assert iteration.plan_history[0].plan == original.plan == request.plan
+    assert iteration.phase == "ready" and store.project(owner) == original
+    store.activate(owner, iteration.revision, "confirm", cluster=original.cluster)
     assert uses_managed_checkpoint_eval(store.project(owner))
 
 
@@ -446,6 +448,9 @@ async def test_revised_reward_switches_only_with_verified_init(
         result["reward_manifest_sha256"] = reward.manifest_digest
         (folder / "batch_result.json").write_text(json.dumps(result))
         await advance()
+        proposed = store.get(owner)
+        assert proposed.phase == "ready" and store.project(owner) == original
+        store.activate(owner, proposed.revision, "confirm", cluster=original.cluster)
         project = store.project(owner)
         assert project.project_id == original.project_id
         assert project.plan_sequence == original.plan_sequence + 1

@@ -13,6 +13,7 @@ from pyromind_runtime.domain.experiment_plans import (
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import (
     IterationReward,
+    IterationRewardReview,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -144,6 +145,40 @@ class SQLPreparationStore:
     ) -> PreparationState:
         return self._save(owner, view, expected_revision, iteration=False)
 
+    def save_reward_review(
+        self, owner: PlanOwner, view: PreparationState, expected_revision: int
+    ) -> PreparationState:
+        if not view.project_id:
+            return self.save(owner, view, expected_revision)
+        with write_transaction(self.engine) as conn:
+            row = self._row(conn, owner)
+            current = PreparationState.model_validate(row["document"])
+            if (
+                row["revision"] != expected_revision
+                or row["project_id"] != view.project_id
+                or current.phase != "active"
+            ):
+                raise PlanConflictError(
+                    "Reward review requires the current active Project"
+                )
+            review = IterationRewardReview(
+                baseline=view.baseline,
+                case_review=view.case_review,
+                reward_review=view.reward_review,
+                approved_reward=view.approved_reward,
+            )
+            updated = current.model_copy(update={"iteration_reward_review": review})
+            payload = updated.model_dump(mode="json")
+            validate_persisted_payload(payload, path="")
+            if len(json.dumps(payload).encode()) > 262144:
+                raise ValueError("preparation exceeds 256 KiB")
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == owner_key(owner))
+                .values(document=payload)
+            )
+        return updated
+
     def save_iteration(
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState:
@@ -172,7 +207,7 @@ class SQLPreparationStore:
                 if (
                     not row["project_id"]
                     or row["project_id"] != view.project_id
-                    or view.phase != "active"
+                    or view.phase not in {"active", "ready"}
                 ):
                     raise PlanConflictError("iteration must retain its active Project")
             elif row["project_id"]:
@@ -203,9 +238,9 @@ class SQLPreparationStore:
                 or saved.iteration_reward != current.iteration_reward
             ):
                 raise PlanConflictError("Project or Reward review changed")
-            payload = saved.model_copy(update={"iteration_reward": review}).model_dump(
-                mode="json"
-            )
+            payload = saved.model_copy(
+                update={"iteration_reward": review, "iteration_reward_review": None}
+            ).model_dump(mode="json")
             validate_persisted_payload(payload, path="")
             if len(json.dumps(payload).encode()) > 262144:
                 raise ValueError("preparation exceeds 256 KiB")
@@ -221,12 +256,34 @@ class SQLPreparationStore:
         with write_transaction(self.engine) as conn:
             row = self._row(conn, owner)
             view = PreparationState.model_validate(row["document"])
+            pending = view.iteration_reward_review
+            review = (
+                pending.reward_review
+                if row["project_id"] and pending
+                else view.reward_review
+            )
             if (
-                view.reward_review is None
-                or view.reward_review.request_id != request_id
-                or view.reward_review.bundle != bundle
+                review is None
+                or review.request_id != request_id
+                or review.bundle != bundle
             ):
                 return False
+            if row["project_id"] and pending is not None:
+                if view.phase != "active":
+                    return False
+                updated = view.model_copy(
+                    update={
+                        "iteration_reward_review": pending.model_copy(
+                            update={"approved_reward": bundle}
+                        )
+                    }
+                )
+                conn.execute(
+                    preparations.update()
+                    .where(preparations.c.owner_key == owner_key(owner))
+                    .values(document=updated.model_dump(mode="json"))
+                )
+                return True
             if row["project_id"]:
                 if view.active_plan_sequence is None:
                     return False
@@ -281,17 +338,51 @@ class SQLPreparationStore:
     def _project(self, row, state: PreparationState) -> ProjectView:
         if state.plan is None:
             raise ValueError("accepted project plan is missing")
+        previous = (
+            state.plan_history[-1]
+            if state.phase == "ready" and state.plan_history
+            else None
+        )
+        active_extensions = (
+            previous.plan_extensions if previous is not None else state.plan_extensions
+        )
+        active_extension_version = (
+            previous.plan_extension_version
+            if previous is not None
+            else state.plan_extension_version
+        )
+        active_reward = (
+            previous.reward_bundle if previous is not None else state.reward_for_plan()
+        )
+        active_baseline = previous.baseline if previous else state.baseline
+        active_route_evidence = (
+            previous.route_evidence if previous else state.route_evidence
+        )
+        history = (
+            state.plan_history[:-1] if previous is not None else state.plan_history
+        )
         return ProjectView(
+            plan_extension_version=active_extension_version,
+            plan_extensions=active_extensions,
+            plan_history=history,
+            superseded_task_ids=tuple(
+                dict.fromkeys(
+                    task_id
+                    for record in active_extensions
+                    if record.approved
+                    for task_id in record.supersedes_task_ids
+                )
+            ),
             project_id=row["project_id"],
             name=row["name"],
             conversation_id=row["conversation_id"],
             cluster=row["cluster"],
-            plan_sequence=state.plan_sequence,
-            plan=state.plan,
+            plan_sequence=previous.plan_sequence if previous else state.active_sequence,
+            plan=previous.plan if previous else state.plan,
             creation_command_id=row["creation_command_id"],
-            baseline=state.baseline,
-            route_evidence=state.route_evidence,
-            reward_bundle=state.reward_for_plan(),
+            baseline=active_baseline,
+            route_evidence=active_route_evidence,
+            reward_bundle=active_reward,
         )
 
     def project(self, owner: PlanOwner) -> ProjectView | None:
@@ -313,6 +404,34 @@ class SQLPreparationStore:
                 else None
             )
 
+    def approve_project_extension(
+        self, owner: PlanOwner, expected_version: int
+    ) -> PreparationState:
+        with write_transaction(self.engine) as conn:
+            row = self._row(conn, owner)
+            current = PreparationState.model_validate(row["document"])
+            if (
+                not row["project_id"]
+                or current.plan_extension_version != expected_version
+            ):
+                raise PlanConflictError(
+                    "project plan changed; refresh before confirming"
+                )
+            updated = current.model_copy(
+                update={
+                    "plan_extensions": tuple(
+                        record.model_copy(update={"approved": True})
+                        for record in current.plan_extensions
+                    )
+                }
+            )
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == owner_key(owner))
+                .values(document=updated.model_dump(mode="json"))
+            )
+            return updated
+
     def activate(
         self,
         owner: PlanOwner,
@@ -325,6 +444,36 @@ class SQLPreparationStore:
             row = self._row(conn, owner)
             view = PreparationState.model_validate(row["document"])
             if row["project_id"]:
+                if view.phase == "ready" and view.plan_history:
+                    if row["revision"] != expected_revision:
+                        raise PlanConflictError(
+                            "iteration changed; refresh before confirming"
+                        )
+                    if view.review_pending or view.entry_task is None:
+                        raise ValueError("iteration is not ready")
+                    identity = (
+                        conn.execute(
+                            sa.select(projects).where(
+                                projects.c.project_id == row["project_id"]
+                            )
+                        )
+                        .mappings()
+                        .one()
+                    )
+                    if identity["cluster"] != cluster:
+                        raise PermissionError("Project belongs to another cluster")
+                    view = view.model_copy(
+                        update={
+                            "phase": "active",
+                            "plan_extensions": (),
+                            "plan_extension_version": 0,
+                        }
+                    )
+                    conn.execute(
+                        preparations.update()
+                        .where(preparations.c.owner_key == owner_key(owner))
+                        .values(document=view.model_dump(mode="json"))
+                    )
                 return self._project(
                     conn.execute(
                         sa.select(projects).where(
@@ -370,6 +519,16 @@ class SQLPreparationStore:
                 .values(project_id=identity, document=activated.model_dump(mode="json"))
             )
             return ProjectView(
+                plan_extension_version=view.plan_extension_version,
+                plan_extensions=view.plan_extensions,
+                superseded_task_ids=tuple(
+                    dict.fromkeys(
+                        task_id
+                        for record in view.plan_extensions
+                        if record.approved
+                        for task_id in record.supersedes_task_ids
+                    )
+                ),
                 project_id=identity,
                 name=identity_row["name"],
                 conversation_id=owner.conversation_id,

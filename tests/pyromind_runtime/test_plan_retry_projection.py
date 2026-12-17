@@ -134,6 +134,47 @@ def test_runtime_task_map_projects_the_completed_baseline_on_its_bound_attempt(
         read_plan_tasks(json.dumps(document), project)
 
 
+@pytest.mark.parametrize("attempt", [1, 2])
+def test_old_ledger_definition_reads_appended_approved_runtime_task(attempt):
+    old_task = {"id": "train_r1", "stage_id": "train", "name": "Round 1"}
+    new_task = {"id": "train_r2", "stage_id": "train_r2", "name": "Round 2"}
+    project = ProjectView.model_validate(
+        {
+            "project_id": "p",
+            "conversation_id": "c",
+            "plan_sequence": 1,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": "train", "name": "Train", "kind": "train"},
+                    {"id": "train_r2", "name": "Train R2", "kind": "train"},
+                ],
+                "tasks": [old_task, new_task],
+            },
+        }
+    )
+    record = {"attempt": attempt, "business_status": "pending"}
+    document = {
+        "plan": {"tasks": [old_task]},
+        "runtime": {
+            "tasks": {
+                "train_r1": {"business_status": "completed"},
+                "train_r2": record,
+                "unapproved": record,
+            }
+        },
+    }
+    rows = read_plan_tasks(json.dumps(document), project)
+    assert [row["id"] for row in rows] == ["train_r1", "train_r2"]
+    assert rows[0]["business_status"] == "completed"
+    assert rows[1]["attempt"] == attempt
+    runs = list(plan_executions(project, rows))
+    assert runs[-1].run_id == f"p:train_r2:{attempt}"
+    record["stage_id"] = "train"
+    with pytest.raises(ValueError, match="stage_id must match"):
+        read_plan_tasks(json.dumps(document), project)
+
+
 def test_nested_plan_restores_saved_local_data_completion():
     task = {"id": "data_task", "stage_id": "data", "name": "Prepare data"}
     project = ProjectView.model_validate(

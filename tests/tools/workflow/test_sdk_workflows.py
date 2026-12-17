@@ -55,6 +55,43 @@ PRIVATE_SUBMISSION_DETAILS = (
 )
 
 
+def test_project_evaluation_saves_signed_receipt(
+    monkeypatch, tmp_path, direct_sdk, studio_http, capsys
+):
+    monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        json.dumps(
+            [
+                {
+                    "project_id": "project",
+                    "task_id": "eval",
+                    "attempt": 2,
+                    "out_ids": {"evaluation": "signed-address"},
+                }
+            ]
+        ),
+    )
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "124", "name": "Eval", "status": "Pending"}})
+    )
+    submit_workflow(
+        direct_sdk,
+        {"id": "frozen", "name": "Eval", "nodes": [], "edges": []},
+        out_id="signed-address",
+    )
+    (file,) = tmp_path.glob("eval-*.json")
+    assert json.loads(file.read_bytes()) == {
+        "task_id": "124",
+        "out_id": "signed-address",
+        "workflow_id": "frozen",
+    }
+    output = capsys.readouterr()
+    assert "evaluation receipt saved" in output.err
+    assert "signed-address" not in output.err + output.out
+    assert len(studio_http.requests) == 1
+
+
 @pytest.mark.parametrize(
     "data",
     [
@@ -270,8 +307,9 @@ def test_checkpoint_training_publishes_the_accepted_sdk_receipt(
 
 
 @pytest.mark.parametrize("scheduling_field", ["blocked_by", "waiting_for"])
+@pytest.mark.parametrize("kind", ["data_preparation", "workflow_run"])
 def test_dataset_studio_saves_its_accepted_project_receipt(
-    monkeypatch, tmp_path, direct_sdk, studio_http, scheduling_field
+    monkeypatch, tmp_path, direct_sdk, studio_http, scheduling_field, kind
 ):
     monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
     monkeypatch.setenv(
@@ -282,7 +320,8 @@ def test_dataset_studio_saves_its_accepted_project_receipt(
                     "project_id": "project",
                     "task_id": "dataset",
                     "attempt": 1,
-                    "out_ids": {"data_preparation": "signed"},
+                    "out_ids": {kind: "signed"},
+                    "dataset_preflight": kind == "workflow_run",
                     "is_current_turn": True,
                     scheduling_field: ["prior"],
                 }
@@ -986,6 +1025,124 @@ def test_preparation_and_sdk_use_server_graph_without_product_registration(
     }
 
 
+@pytest.mark.parametrize("reader", ["Vision", "Text", "Message"])
+def test_grpo_checks_reviewed_instruction_in_actual_inputs(
+    tmp_path, monkeypatch, reader
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    prompt = "Classify the relation. Answer with one label."
+    (tmp_path / "task_prompt.md").write_text(prompt)
+    (tmp_path / "manifest.json").write_text(
+        json.dumps(
+            {
+                "files": {
+                    "studio_entry.py": "unused",
+                    "task_prompt.md": hashlib.sha256(prompt.encode()).hexdigest(),
+                }
+            }
+        )
+    )
+
+    def message(text):
+        return {"role": "user", "content": [{"type": "text", "text": text}]}
+
+    def row(text):
+        return (
+            json.dumps(
+                {
+                    "question": text,
+                    "gt": prompt,
+                    "ignored": prompt,
+                    "dialog": [message(text), {"role": "assistant", "content": prompt}],
+                }
+            )
+            + "\n"
+        )
+
+    def node(name, kind, **config):
+        return {"id": name, "data": {"nodeType": kind, "config": config}}
+
+    graph = {
+        "name": "training",
+        "nodes": [
+            node("train", "ModelTrainGRPONode"),
+            node(
+                "data",
+                "DatasetConfigBuilderNode",
+                train_data_path="/workspace/train.jsonl",
+                val_data_path="/workspace/val.jsonl",
+            ),
+            node(
+                "reader",
+                f"DatasetConfigBuilder{reader}Node",
+                **(
+                    {"messages_field": "dialog"}
+                    if reader == "Message"
+                    else {
+                        "user_prompt_field": "question",
+                        "system_prompt_field": "instruction",
+                    }
+                ),
+            ),
+            node("reward", "RewardConfigBuilderNode"),
+            node(
+                "item",
+                "RewardItemBuilderCustomNode",
+                entry=f"{tmp_path}/studio_entry.py:studio_reward",
+            ),
+        ],
+        "edges": [
+            {"source": source, "target": target, "targetHandle": port}
+            for source, target, port in [
+                ("reader", "data", "dataset_kind_config"),
+                ("data", "train", "dataset_config"),
+                ("item", "reward", "reward_item_1"),
+                ("reward", "train", "reward_config"),
+            ]
+        ],
+    }
+    good = row(prompt.replace(". ", ".\n") + "\nSample statement")
+    bad = row("Sample statement")
+    train, val = tmp_path / "train.jsonl", tmp_path / "val.jsonl"
+    train.write_text(bad)
+    val.write_text(good + bad)
+    client = MagicMock()
+    client.studio.session.get_adapter.return_value = sdk_workflows.HTTPAdapter(
+        max_retries=0
+    )
+    with pytest.raises(ValueError, match="train_data_path line 1: missing frozen"):
+        submit_workflow(client, graph, out_id="train")
+    train.write_text(good)
+    with pytest.raises(ValueError, match="val_data_path line 2: missing frozen"):
+        submit_workflow(client, graph, out_id="train")
+    client.studio.create.assert_not_called()
+    fixed = json.loads(bad)
+    if reader == "Message":
+        fixed["dialog"].insert(0, {"role": "system", "content": prompt})
+    else:
+        fixed["instruction"] = prompt
+    val.write_text(json.dumps(fixed))
+    sdk_workflows._check_grpo_training_prompts(graph)
+    (tmp_path / "task_prompt.md").write_text("changed")
+    with pytest.raises(ValueError, match="digest changed"):
+        sdk_workflows._check_grpo_training_prompts(graph)
+
+
+def test_training_validation_failure_identifies_phase_before_create(
+    direct_sdk, studio_http, monkeypatch, capsys
+):
+    def fail_validation(*args):
+        raise ValueError("invalid dataset")
+
+    monkeypatch.setattr(sdk_workflows, "_check_sft_training_data", fail_validation)
+    with pytest.raises(ValueError, match="invalid dataset"):
+        submit_workflow(direct_sdk, {"name": "one", "nodes": []}, out_id="ctx")
+    output = capsys.readouterr().err
+    assert "training_data_validation failed after" in output
+    assert "platform_create" not in output
+    assert not studio_http.requests
+
+
 @pytest.mark.parametrize(("limit", "used"), [(5, 5), (3, 4)])
 def test_studio_quota_rejection_reports_usage_without_retry(
     studio_http, direct_sdk, limit, used, caplog, capsys
@@ -1039,6 +1196,8 @@ def test_create_failure_does_not_retry(studio_http, direct_sdk, status, caplog, 
         assert "status_code=unknown" in message
         assert "host=127.0.0.1" in message
     captured = capsys.readouterr()
+    assert "training_data_validation completed" in captured.err
+    assert "platform_create failed after" in captured.err
     public = message + caplog.text + captured.out + captured.err
     for private in (
         "fakeKey",
@@ -1982,6 +2141,212 @@ def test_replay_workflow_name_is_preserved_before_submission(
         )
         task = submit_workflow(direct_sdk, workflow, out_id="ctx", name=supplied_name)
         assert str(task.task_id) == "991"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "only_prompt",
+        "double",
+        "missing_image",
+        "no_label",
+        "leak",
+        "wrong_file",
+        "changed",
+        "valid",
+    ],
+)
+def test_grpo_reviewed_splits_before_submit(tmp_path, monkeypatch, bad):
+    from pyromind_common.platform.training_data import TrainingDataSpec
+
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    prompt = "Return one label."
+    monkeypatch.setattr(sdk_workflows, "frozen_task_prompt", lambda *_: prompt)
+    fields = {
+        "image_field": "media",
+        "user_prompt_field": "question",
+        "assistant_response_field": "gt",
+    }
+    Image.new("RGB", (2, 2)).save(tmp_path / "image.png")
+    splits = {"train": "/workspace/a.jsonl", "val": "/workspace/b.jsonl"}
+    for split, path in splits.items():
+        row = {
+            "question": prompt + " " + split,
+            "media": ["/workspace/image.png"],
+            "gt": "yes",
+        }
+        if split == "val":
+            if bad == "only_prompt":
+                row["question"] = prompt
+            if bad == "double":
+                row["question"] = prompt + " " + row["question"]
+            if bad == "missing_image":
+                row["media"] = []
+            if bad == "no_label":
+                row.pop("gt")
+            if bad == "leak":
+                row["question"] = prompt + " train"
+        (tmp_path / Path(path).name).write_text(json.dumps(row) + "\n")
+    graph = {
+        "nodes": [
+            {"id": "t", "data": {"nodeType": "ModelTrainGRPONode"}},
+            {"id": "r", "data": {"nodeType": "RewardConfigBuilderNode"}},
+            {"id": "i", "data": {"nodeType": "RewardItemBuilderCustomNode"}},
+            {
+                "id": "b",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {
+                        "train_data_path": splits["train"],
+                        "val_data_path": splits["val"],
+                    },
+                },
+            },
+            {
+                "id": "v",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderVisionNode",
+                    "config": fields,
+                },
+            },
+        ],
+        "edges": [
+            {"source": a, "target": b, "targetHandle": c}
+            for a, b, c in [
+                ("r", "t", "reward_config"),
+                ("i", "r", "reward_item_1"),
+                ("b", "t", "dataset_config"),
+                ("v", "b", "dataset_kind_config"),
+            ]
+        ],
+    }
+    if bad == "wrong_file":
+        splits["val"] = "/workspace/other.jsonl"
+    spec = TrainingDataSpec(train_fields=fields, splits=splits, split_unit="record")
+
+    def check():
+        sdk_workflows._check_grpo_training_prompts(graph)
+        sdk_workflows._check_training_data(
+            graph,
+            spec,
+            grpo=True,
+            digests={"val": "0" * 64} if bad == "changed" else {},
+        )
+
+    if bad == "valid":
+        check()
+    else:
+        with pytest.raises(ValueError):
+            check()
+
+
+def test_monitored_grpo_uses_optimizer_steps_and_keeps_legacy_factory_unchanged(
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    from pyromind_common.platform.reward_worker import REWARD_FACTORY_SOURCE
+
+    content = tmp_path / "content"
+    content.mkdir()
+    script = content / "reward.py"
+    script.write_text(
+        "def studio_reward(completions, **kwargs): return [1.0] * len(completions)"
+    )
+    (content / "manifest.json").write_text(
+        json.dumps(
+            {
+                "judge_kind": "code",
+                "files": {"reward.py": hashlib.sha256(script.read_bytes()).hexdigest()},
+            }
+        )
+    )
+
+    def make(steps):
+        cfg = {"entry": str(script) + ":studio_reward"}
+        graph = {
+            "nodes": [
+                {"data": {"nodeType": "RewardItemBuilderCustomNode", "config": cfg}}
+            ]
+        }
+        bind_training_rewards(graph, zero_signal_steps=steps)
+        path, name = cfg["entry"].rsplit(":", 1)
+        return Path(path), runpy.run_path(path)[name](**json.loads(cfg["kwargs"]))
+
+    old, legacy = make(None)
+    path, check = make(5)
+    assert path != old and old.read_text() == REWARD_FACTORY_SOURCE
+    assert legacy(["x"]) == [1.0]
+    state = SimpleNamespace(global_step=0, log_history=[])
+
+    def invoke():
+        return check(["x"], trainer_state=state)
+
+    for i in range(5):
+        state.global_step = i
+        for _ in range(4):
+            assert invoke() == [1.0]
+        state.log_history.append(
+            {"step": i + 1, "reward": 0.0, "reward_std": 0, "grad_norm": 0}
+        )
+    state.global_step = 5
+    with pytest.raises(RuntimeError, match="zero signal"):
+        invoke()
+    state.log_history[2]["grad_norm"] = 1.0
+    assert invoke() == [1.0]
+    state.log_history[3]["reward"] = float("nan")
+    with pytest.raises(RuntimeError, match="non-finite"):
+        invoke()
+    state.log_history[3].pop("reward")
+    with pytest.raises(RuntimeError, match="missing"):
+        invoke()
+    with pytest.raises(RuntimeError, match="trainer_state"):
+        check(["x"])
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [
+        ("pending", "confirmed Train"),
+        ("wrong_context", "confirmed Train"),
+        ("invalid", "Invalid Project context"),
+        ("modified", "workflow changed"),
+        ("original", "frozen Reward"),
+    ],
+)
+def test_grpo_rechecks_approval_before_studio(
+    monkeypatch, direct_sdk, studio_http, case, error
+):
+    graph = {
+        "name": "已确认的训练",
+        "nodes": [{"id": "t", "data": {"nodeType": "ModelTrainGRPONode"}}],
+        "edges": [],
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            graph, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    execution = {
+        "project_id": "project",
+        "task_id": "train",
+        "attempt": 1,
+        "out_ids": {"workflow_run": "current"},
+        "reward_manifest_sha256": "a" * 64,
+        "validated_workflow_sha256": digest,
+        "training_review_pending": case == "pending",
+    }
+    monkeypatch.setenv(
+        "PYROMIND_PROJECT_EXECUTIONS",
+        "invalid" if case == "invalid" else json.dumps([execution]),
+    )
+    if case == "modified":
+        graph["nodes"][0]["data"]["config"] = {"output_path": "/workspace/old"}
+    with pytest.raises(ValueError, match=error):
+        submit_workflow(
+            direct_sdk, graph, out_id="wrong" if case == "wrong_context" else "current"
+        )
+    assert not studio_http.requests
 
 
 @pytest.fixture

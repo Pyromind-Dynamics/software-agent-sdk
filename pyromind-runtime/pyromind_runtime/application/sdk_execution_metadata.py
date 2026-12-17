@@ -43,6 +43,7 @@ from pyromind_common.platform.workflow_replay import (
 )
 from pyromind_common.tools.utils.training_source import node_id
 from pyromind_runtime.application.model_evaluation_plan import (
+    CHECKPOINT_COLLECTIONS,
     SDKInferenceNode,
     frozen_checkpoint_training,
     planned_lora_bases,
@@ -63,7 +64,11 @@ from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.sft_reader import archived_sft_input
-from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
+from pyromind_runtime.domain.snapshot import (
+    ConversationSnapshot,
+    ExternalTaskState,
+    TimelineOperation,
+)
 from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     from_storage_api_path,
@@ -376,6 +381,7 @@ def _verify_replay_command(workflow: JsonObject, recipe: DatasetRecipeReceipt) -
             source_fields=recipe.source_fields,
             message_media=recipe.message_media,
             train_uses_validation=recipe.train_uses_validation,
+            allow_train_oversampling=recipe.allow_train_oversampling,
             runtime_setup=recipe.runtime_setup,
             llm_config_binding=builder is not None,
             verify_prepared_manifest=' --prepared-manifest "$recipe_input"'
@@ -874,7 +880,7 @@ def _train_graph_outputs(workflow: JsonObject) -> _TrainGraphOutputs | None:
             raise ValueError("No fixed Storage path")
         return normalize_workspace_path(value)
 
-    trainers = of_type("ModelTrainSFTNode")
+    trainers = of_type("ModelTrainSFTNode") + of_type("ModelTrainGRPONode")
     if len(trainers) != 1:
         return None
     (trainer,) = trainers
@@ -1190,6 +1196,219 @@ def _verify_train_model(
         raise ValueError("训练模型配置或权重索引不是有效的 JSON。") from None
 
 
+def _verify_checkpoint_collection(
+    storage: WorkflowStorageReader, graph: _TrainGraphOutputs
+) -> None:
+    # A trainer often returns final_model while the step directories are its
+    # siblings. The archived producer, never a parent guessed from final_model,
+    # defines the collection root.
+    entries = storage.list(to_storage_api_path(graph.output_root))
+    steps = sorted(name for name in entries if re.fullmatch(r"checkpoint-[0-9]+", name))
+    if not steps:
+        raise ValueError("本轮训练输出目录尚无可核验的 checkpoint。")
+    for name in steps:
+        _verify_train_model(
+            storage,
+            f"{graph.output_root}/{name}",
+            base=graph.base,
+            merged=False,
+            lora=False,
+        )
+
+
+def _training_target(workflow: JsonObject, trainer: str) -> int | None:
+    """Only a fixed step target belonging to this trainer proves completion."""
+    node_rows, edges = workflow.get("nodes"), workflow.get("edges")
+    if not isinstance(node_rows, list) or not isinstance(edges, list):
+        return None
+    nodes = {
+        node_id: data
+        for n in node_rows
+        if isinstance(n, dict)
+        and isinstance(node_id := n.get("id"), str)
+        and isinstance(data := n.get("data"), dict)
+    }
+    if len(nodes) != len(node_rows):
+        return None
+    targets = set()
+    for edge in edges:
+        if not isinstance(edge, dict) or not isinstance(
+            source := edge.get("source"), str
+        ):
+            return None
+        if source == trainer:
+            # A downstream merge/export can still have failed.
+            return None
+        if edge.get("target") != trainer or edge.get("targetHandle") not in (
+            "training_config",
+            "grpo_extra_config",
+        ):
+            continue
+        config = nodes.get(source, {}).get("config")
+        if not isinstance(config, dict) or config.get("resume_from_checkpoint"):
+            return None
+        step = config.get("max_steps")
+        if type(step) is int and step > 0:
+            targets.add(step)
+    return next(iter(targets)) if len(targets) == 1 else None
+
+
+def verified_finished_training(
+    store: FileProductStore,
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    run: ExperimentExecutionView,
+    terminal: ExternalTaskState,
+    storage: WorkflowStorageReader,
+    row: dict,
+) -> ExperimentExecutionView | None:
+    """Recover a post-save exit, never infer completion from a directory alone."""
+    if (
+        run.role_id != "main"
+        or run.project_id != project.project_id
+        or run.plan_sequence != project.plan_sequence
+        or (run.stage_snapshot or {}).get("kind") != "train"
+        or run.platform_task_id != terminal.task_id
+        or run.platform_task_ids not in ((), (terminal.task_id,))
+        or terminal.status not in {"failed", "terminated", "stopped"}
+        or not terminal.resume_auto_run
+        or not run.plan_attempt
+    ):
+        return None
+    task = next((t for t in project.plan.tasks if t.id == run.task_id), None)
+    if not task or task.stage_id != run.stage_id:
+        return None
+    reference = ProjectTaskReference(
+        project_id=project.project_id,
+        task_id=run.task_id,
+        plan_sequence=project.plan_sequence,
+        attempt=run.plan_attempt,
+    )
+    receipts = store.load_workflow_execution_requests()
+    receipt = _verified_sdk_receipt(
+        terminal,
+        receipts.get("sdk:" + terminal.task_id),
+        store,
+        project,
+        reference,
+        "train",
+    )
+    if receipt is None or (graph := _train_graph_outputs(receipt.workflow)) is None:
+        return None
+    root = graph.output_root
+    step = _training_target(receipt.workflow, graph.trainer)
+    if (
+        not step
+        or graph.merge
+        or any(
+            other.task_id != terminal.task_id
+            and (prior := _train_graph_outputs(other.workflow)) is not None
+            and prior.output_root == root
+            for other in receipts.values()
+        )
+    ):
+        return None
+    checkpoint = f"{root}/checkpoint-{step}"
+    final = f"{root}/final_model"
+    # Task-scoped artifact inspection is independent of the agent-written ledger.
+    inspection = next(
+        (
+            result
+            for item in reversed(snapshot.timeline)
+            if isinstance(item, TimelineOperation)
+            and item.name == "training_analysis"
+            and item.status == "completed"
+            and isinstance(item.details, dict)
+            and item.details.get("operation") == "artifacts"
+            and isinstance(result := item.details.get("result"), dict)
+            and result.get("task_id") == terminal.task_id
+        ),
+        None,
+    )
+    if not inspection:
+        return None
+    nodes = inspection.get("training_nodes")
+    if not isinstance(nodes, list) or len(nodes) != 1:
+        return None
+    node = nodes[0]
+    if (
+        not isinstance(node, dict)
+        or node.get("training_node_id") != graph.trainer
+        or node.get("output_path") != root
+        or node.get("issues")
+        or not isinstance(checkpoints := node.get("checkpoints"), list)
+    ):
+        return None
+    last = next(
+        (
+            c
+            for c in checkpoints
+            if isinstance(c, dict)
+            and c.get("step") == step
+            and c.get("path") == checkpoint
+        ),
+        None,
+    )
+    if not last or last.get("complete") is not True or last.get("issues"):
+        return None
+    if last.get("kind") not in ("lora", "full"):
+        return None
+    lora = last["kind"] == "lora"
+    signal = last.get("adapter_signal")
+    if lora and (
+        not isinstance(signal, dict)
+        or signal.get("finite") is not True
+        or last.get("base_model", graph.base) != graph.base
+    ):
+        return None
+    state_path = f"{checkpoint}/trainer_state.json"
+    state = _read_train_manifest(storage, to_storage_api_path(state_path))
+    if (
+        not isinstance(state, dict)
+        or state.get("global_step") != step
+        or state.get("max_steps", step) != step
+    ):
+        return None
+    for path in (checkpoint, final):
+        _verify_train_model(storage, path, base=graph.base, merged=False, lora=lora)
+    declared = row.get("verified_outputs", {})
+    if not isinstance(declared, dict):
+        return None
+    outputs = {}
+    for output in task.outputs:
+        if output.kind != "model":
+            continue
+        name = output.name
+        if name in CHECKPOINT_COLLECTIONS:
+            path = declared.get(name, root)
+            if path not in (root, checkpoint):
+                return None
+        elif name == "final_model" or (name == "lora_adapter" and lora):
+            path = final
+            if declared.get(name, path) != path:
+                return None
+        else:
+            return None
+        outputs[name] = path
+    if not outputs:
+        return None
+    return run.model_copy(
+        update={
+            "state": "succeeded",
+            "waiting_reason": None,
+            "recovered_training_task_id": terminal.task_id,
+            "execution_outputs": outputs,
+            "report_input_paths": tuple(
+                dict.fromkeys((*run.report_input_paths, state_path))
+            ),
+            "summary": (
+                f"平台任务 {terminal.task_id} 状态为 {terminal.status}。"
+                f"已核验训练达到 {step} 步并保存最终模型。"
+            ),
+        }
+    )
+
+
 async def verified_sdk_train_outputs(
     store: FileProductStore,
     project: ProjectView,
@@ -1219,7 +1438,14 @@ async def verified_sdk_train_outputs(
     ):
         return None
     names = {output.name for output in task.outputs if output.kind == "model"}
-    if not names or (len(names) > 1 and names != {"lora_adapter", "merged_model"}):
+    final_with_steps = (
+        "final_model" in names and len(names & CHECKPOINT_COLLECTIONS) == 1
+    )
+    if not names or (
+        len(names) > 1
+        and names != {"lora_adapter", "merged_model"}
+        and not (final_with_steps and len(names) == 2)
+    ):
         return None
 
     def selected() -> tuple[ExternalTaskState, _TrainGraphOutputs] | None:
@@ -1288,21 +1514,30 @@ async def verified_sdk_train_outputs(
     terminal, graph = verified
     if "merged_model" in names and not graph.merge:
         return None
+    if final_with_steps and graph.merge:
+        # A merged output needs an explicit role. Never infer which model won.
+        return None
     assert terminal.correlation is not None
     context = replace(
         context, x_cluster=terminal.correlation.cluster or context.x_cluster
     )
     storage = storage_factory(context)
     outputs = {}
+    port_values = {}
     for name in sorted(names):
-        merged = graph.merge is not None and name != "lora_adapter"
+        collection = name in CHECKPOINT_COLLECTIONS
+        merged = graph.merge is not None and name != "lora_adapter" and not collection
         node, port = (
             (graph.merge, "merged_model_path")
             if merged
             else (graph.trainer, "model_output_path")
         )
         assert node is not None
-        value = await read_node_output(terminal.task_id, node, port, context)
+        if (node, port) not in port_values:
+            port_values[node, port] = await read_node_output(
+                terminal.task_id, node, port, context
+            )
+        value = port_values[node, port]
         if not value:
             raise ValueError("Studio 尚未返回本轮训练模型的输出路径。")
         mount_prefix = "/target-workspace/"
@@ -1316,6 +1551,10 @@ async def verified_sdk_train_outputs(
             not merged and not PurePosixPath(path).is_relative_to(graph.output_root)
         ):
             raise ValueError("Studio 返回的模型不在本轮训练的输出目录内。")
+        if collection:
+            await asyncio.to_thread(_verify_checkpoint_collection, storage, graph)
+            outputs[name] = graph.output_root
+            continue
         await asyncio.to_thread(
             _verify_train_model,
             storage,

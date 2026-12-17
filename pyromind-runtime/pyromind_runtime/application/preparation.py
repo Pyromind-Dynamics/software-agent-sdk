@@ -7,8 +7,11 @@ from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     validate_checkpoint_plan,
+    validate_evaluation_task_bindings,
+    validate_frozen_validation,
     with_checkpoint_selection,
 )
+from pyromind_runtime.application.plan_execution import dataset_oversampling_policy
 from pyromind_runtime.application.preparation_baseline import (
     require_frozen_baseline_score,
 )
@@ -32,6 +35,7 @@ from pyromind_runtime.domain.preparation import (
     ProjectPlanRevision,
     SetIterationPlan,
     SetPreparationPlan,
+    deferred_training,
 )
 from pyromind_runtime.domain.reward_bundle import TrainingMethod
 from pyromind_runtime.ports.preparation import PreparationStore
@@ -280,13 +284,30 @@ class Preparations:
                 raise ValueError("Missing verified iteration Init")
         elif verified_init:
             raise ValueError("Unexpected iteration Init")
-        previous = ProjectPlanRevision(
-            baseline=current.baseline if verified_init else None,
-            plan_sequence=current.plan_sequence,
-            plan=current.plan,
-            entry_task=current.entry_task,
-            reward_approval_id=current.reward_approval_id,
-            baseline_score=current.baseline.scoring if current.baseline else None,
+        if current.phase == "ready" and current.plan_history:
+            history = current.plan_history
+        else:
+            previous = ProjectPlanRevision(
+                plan_sequence=current.active_sequence,
+                training_data_checks=current.training_data_checks,
+                plan=current.plan,
+                entry_task=current.entry_task,
+                training_method=current.training_method,
+                reward_approval_id=current.reward_approval_id,
+                baseline_score=current.baseline.scoring if current.baseline else None,
+                reward_bundle=current.reward_for_plan(),
+                baseline=current.baseline,
+                route_evidence=current.route_evidence,
+                plan_extension_version=current.plan_extension_version,
+                plan_extensions=current.plan_extensions,
+            )
+            history = (*current.plan_history, previous)
+        # Edits of a pending proposal replace the same draft, not its parent.
+        history = (
+            *history[:-1],
+            history[-1].model_copy(
+                update={"replaced_in_round": request.revise_current_round}
+            ),
         )
         bundle = current.iteration_bundle(request)
         if bundle:
@@ -305,10 +326,36 @@ class Preparations:
             )
         elif request.baseline_score or verified_score or verified_init:
             raise ValueError("Unexpected baseline_score without a new iteration Reward")
-        history = (*current.plan_history, previous)
+        if deferred_training(history[-1].plan, request.plan):
+            for task in request.plan.tasks:
+                if task.kind == "clean_label" and {o.kind for o in task.outputs} == {
+                    "config",
+                    "report",
+                }:
+                    raise ValueError(
+                        f"{task.id}: keep configuration checks inside Train before "
+                        "submission. Reuse verified Dataset exports as resources. "
+                        "Only plan clean_label for actual data production."
+                    )
         used = {task.id for revision in history for task in revision.plan.tasks}
         if used.intersection(task.id for task in request.plan.tasks):
             raise ValueError("use new task IDs for a new iteration")
+        pending = current.iteration_reward_review
+        if (
+            request.training_method == "rubric_rl"
+            and pending is not None
+            and not bundle
+        ):
+            current = current.model_copy(
+                update={
+                    "approved_reward": pending.approved_reward,
+                    "reward_approval_id": (
+                        pending.approved_reward.approval_id
+                        if pending.approved_reward
+                        else None
+                    ),
+                }
+            )
         updated = self._build_plan(
             current,
             request,
@@ -317,9 +364,10 @@ class Preparations:
             require_checkpoint_eval=require_checkpoint_eval,
         ).model_copy(
             update={
-                "phase": "active",
+                "phase": "ready",
                 "plan_history": history,
-                "active_plan_sequence": previous.plan_sequence + 1,
+                "iteration_reward_review": None,
+                "active_plan_sequence": None,
                 "case_review": None,
                 "reward_review": None,
                 "next_reward_approval_id": None,
@@ -359,6 +407,7 @@ class Preparations:
         )
         plan = plan.model_copy(update={"tasks": tasks})
         plan = group_eval_tasks(plan)
+        validate_evaluation_task_bindings(plan.tasks)
         managed_eval = require_checkpoint_eval and not policy.allowed_roles
         frozen_reward = training_method == "rubric_rl"
         if managed_eval:
@@ -409,8 +458,30 @@ class Preparations:
             request.baseline_run_id,
             managed_eval=managed_eval,
         )
+        for planned in plan.tasks:
+            if (
+                planned.grpo_zero_signal_steps is not None
+                or planned.validated_workflow_sha256
+            ) and (
+                stage_kinds.get(planned.stage_id) != "train"
+                or training_method != "rubric_rl"
+                or planned.training_data is None
+            ):
+                raise ValueError(
+                    "GRPO safeguards require frozen Train with training_data"
+                )
+            if stage_kinds.get(planned.stage_id) == "dataset":
+                dataset_oversampling_policy(plan, planned.id)
         training_checks = {}
-        if training_method == "sft":
+        if (
+            training_method == "sft"
+            or any(t.training_data for t in plan.tasks)
+            or (
+                training_method == "rubric_rl"
+                and isinstance(request, SetIterationPlan)
+                and request.revise_current_round
+            )
+        ):
             for planned in plan.tasks:
                 stage = next(
                     stage for stage in plan.stages if stage.id == planned.stage_id
@@ -420,9 +491,12 @@ class Preparations:
                 spec = planned.training_data
                 if spec is None:
                     raise ValueError(
-                        f"SFT task {planned.id} requires training_data: "
+                        f"{'SFT' if training_method == 'sft' else 'Train'} task "
+                        f"{planned.id} requires training_data: "
                         "files, reader fields and split_unit"
                     )
+                if training_method == "rubric_rl":
+                    validate_frozen_validation(plan, planned)
                 if any(
                     item.task_id
                     and stage_kinds[

@@ -32,6 +32,10 @@ class PreparationStore(Protocol):
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState: ...
 
+    def save_reward_review(
+        self, owner: PlanOwner, view: PreparationState, expected_revision: int
+    ) -> PreparationState: ...
+
     def save_iteration(
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState: ...
@@ -47,6 +51,10 @@ class PreparationStore(Protocol):
     def invalidate(self, owner: PlanOwner, command_id: str) -> int | None: ...
 
     def project(self, owner: PlanOwner) -> ProjectView | None: ...
+
+    def approve_project_extension(
+        self, owner: PlanOwner, expected_version: int
+    ) -> PreparationState: ...
 
     def activate(
         self,

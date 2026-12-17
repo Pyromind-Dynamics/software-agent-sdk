@@ -8,6 +8,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from requests.adapters import HTTPAdapter
 
+from pyromind_common.platform.checkpoint_graph import (
+    TRAIN_SUBMISSION_DIRECTORY,
+    evaluation_submission_filename,
+)
 from pyromind_common.platform.recipe import dataset_submission_filename
 from pyromind_common.platform.workflows import submit_workflow
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
@@ -20,7 +24,9 @@ from pyromind_runtime.application.plan_execution import (
     pause_unsubmitted_plan_execution,
     plan_evidence_instruction,
     plan_executions,
+    platform_results_ready,
     resumable_plan_execution,
+    with_platform_states,
 )
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import UserMessageCommand
@@ -28,7 +34,7 @@ from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput
+from pyromind_runtime.domain.experiment_plans import PlanInput, PlanOutput, PlanResource
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.snapshot import (
     ExternalTaskState,
@@ -42,6 +48,7 @@ from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
 )
 from pyromind_runtime.domain.user_input import PendingUserInput, UserInputQuestion
+from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
@@ -897,6 +904,492 @@ async def test_training_callback_recovery_requires_owned_validated_graph(
         query.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "signed",
+        "legacy",
+        "ledger_only",
+        "wrong_model",
+        "wrong_data",
+        "changed_graph",
+        "foreign",
+        "stale_attempt",
+        "unsigned",
+        "previous_round",
+        "conflict",
+    ],
+)
+async def test_evaluation_without_callback_is_monitored_once(
+    stopped_project, monkeypatch, variant
+):
+    case = stopped_project
+    stage = case.project.plan.stages[0].model_copy(update={"kind": "eval"})
+    task = case.task.model_copy(
+        update={
+            "kind": "model_eval",
+            "inputs": (
+                PlanInput(
+                    name="candidate",
+                    task_id="train",
+                    output_name="checkpoints",
+                    evaluation_role="model",
+                ),
+                PlanInput(
+                    name="validation", resource_id="dev", evaluation_role="dataset"
+                ),
+            ),
+        }
+    )
+    project = case.project.model_copy(
+        update={
+            "plan": case.project.plan.model_copy(
+                update={
+                    "stages": (stage,),
+                    "tasks": (task,),
+                    "resources": (
+                        PlanResource(
+                            id="dev",
+                            name="dev",
+                            storage_path=(
+                                "/workspace/test.jsonl"
+                                if variant == "wrong_data"
+                                else "/workspace/dev.jsonl"
+                            ),
+                        ),
+                    ),
+                },
+            )
+        }
+    )
+    monkeypatch.setattr(case.runtime._preparations.store, "project", lambda _: project)
+    model = "/workspace/run/checkpoint-9"
+    graph = {
+        "id": "valid-eval",
+        "nodes": [
+            {
+                "id": "1",
+                "data": {"nodeType": "VLLMInference", "config": {"model_path": model}},
+            },
+            {
+                "id": "2",
+                "data": {
+                    "nodeType": "CustomCommandCPUNode",
+                    "config": {
+                        "command": (
+                            f"python evaluate_inference.py --model-reference {model} "
+                            "--dataset-path /workspace/dev.jsonl --endpoint $param"
+                        )
+                    },
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": "1",
+                "target": "2",
+                "sourceHandle": "endpoint",
+                "targetHandle": "param",
+            }
+        ],
+    }
+    accepted = json.loads(json.dumps(graph))
+    if variant == "changed_graph":
+        accepted["nodes"][0]["data"]["config"]["model_path"] += "-other"
+    reader = AsyncMock(return_value=accepted)
+    monkeypatch.setattr(case.runtime, "_accepted_workflow_reader", reader)
+    monitor = Mock()
+    case.runtime.task_monitor = monitor
+    if variant == "foreign":
+        monkeypatch.setattr(
+            case.runtime, "resolve_external_task_owner", lambda _: "other"
+        )
+    validation = TimelineOperation(
+        item_id="valid",
+        started_seq=1,
+        run_id="turn",
+        status="completed",
+        name="validate_workflow_dsl",
+        details={
+            "valid": True,
+            "workflow_id": graph["id"],
+            "raw_response": {"data": {"workflow": graph}},
+        },
+    )
+    terminal = TimelineOperation(
+        item_id="submit",
+        started_seq=2,
+        run_id="turn",
+        status="completed",
+        name="terminal",
+        output=(
+            TextContent(
+                text=json.dumps(
+                    {
+                        "task_id": "123",
+                        "plan_task_id": task.id,
+                        "attempt": 2,
+                        "status": "Pending",
+                        "output_dir": "/workspace/" + "d" * 560,
+                    }
+                )
+            ),
+        ),
+    )
+    snapshot = case.store.load_snapshot().model_copy(
+        update={
+            "timeline": (validation, terminal)
+            if variant == "legacy"
+            else (validation,),
+        }
+    )
+    rows = [
+        {
+            "id": "train",
+            "business_status": "failed",
+            "verified_outputs": {
+                "checkpoints": model if variant != "wrong_model" else "/workspace/wrong"
+            },
+        }
+    ]
+    if variant in ("legacy", "ledger_only"):
+        rows.append({**case.row, "platform_task_id": "123"})
+    else:
+        ref = ProjectTaskReference(
+            project_id=project.project_id,
+            task_id=task.id,
+            attempt=1 if variant == "stale_attempt" else 2,
+            plan_sequence=project.plan_sequence + int(variant == "previous_round"),
+        )
+        corr = TaskCorrelation(
+            conversation_id=project.conversation_id,
+            cluster=project.cluster,
+            task_kind="evaluation",
+            execution=ref,
+            origin_run_id="turn",
+        )
+        if variant != "unsigned":
+            corr = case.store.issue_task_correlation(corr)
+        if variant == "conflict":
+            rows.append({**case.row, "platform_task_id": "321"})
+        path = (
+            case.store.conversation_dir
+            / TRAIN_SUBMISSION_DIRECTORY
+            / evaluation_submission_filename(case.execution.run_id)
+        )
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "task_id": "123",
+                    "workflow_id": graph["id"],
+                    "out_id": (
+                        corr.to_out_id()
+                        if variant != "unsigned"
+                        else corr.model_dump_json(exclude_none=True)
+                    ),
+                }
+            )
+        )
+
+    async def recover(current):
+        return await case.runtime._recover_evaluation_submissions(
+            case.active, case.store, current, project, rows, {task.id}
+        )
+
+    assert await recover(snapshot) is (variant in ("signed", "legacy"))
+    after = case.store.load_snapshot()
+    if variant in ("signed", "legacy"):
+        assert not await recover(after)
+        monitor.register.assert_called_once()
+        (external,) = after.external_tasks
+        assert external.task_id == "123" and external.status == "pending"
+        assert case.store.verify_task_correlation(external.correlation)
+        assert (
+            case.runtime._plan_attempt(after, project, task.id).platform_task_id
+            == "123"
+        )
+    else:
+        monitor.register.assert_not_called()
+        assert not after.external_tasks
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "stopped",
+        "terminated",
+        "failed",
+        "incomplete",
+        "early",
+        "missing_final",
+        "wrong_step",
+        "foreign",
+        "wrong_model",
+        "nan",
+        "stale",
+        "downstream",
+        "missing_target",
+        "wrong_base",
+        "resume",
+        "invalid_signal",
+    ],
+)
+async def test_training_exit_after_save_recovers_only_verified_completion(
+    stopped_project, monkeypatch, scenario
+):
+    case = stopped_project
+    stage = case.project.plan.stages[0].model_copy(update={"kind": "train"})
+    task = case.task.model_copy(
+        update={
+            "kind": "train_run",
+            "outputs": (
+                PlanOutput(name="checkpoints", kind="model"),
+                PlanOutput(name="report", kind="report"),
+            ),
+        }
+    )
+    project = case.project.model_copy(
+        update={
+            "plan": case.project.plan.model_copy(
+                update={"stages": (stage,), "tasks": (task,)}
+            )
+        }
+    )
+    case.runtime.get_project.return_value = project
+    monkeypatch.setattr(case.runtime._preparations.store, "project", lambda _: project)
+    store = case.store
+    status = scenario if scenario in {"stopped", "terminated", "failed"} else "stopped"
+    ref = ProjectTaskReference(
+        project_id=project.project_id,
+        task_id=task.id,
+        attempt=1 if scenario == "stale" else 2,
+        plan_sequence=project.plan_sequence,
+    )
+    corr = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=project.conversation_id,
+            cluster=project.cluster,
+            task_kind="workflow_run",
+            execution=ref,
+        )
+    )
+    case.runtime.register_external_task(
+        project.conversation_id,
+        {
+            "task_id": "234",
+            "kind": "workflow_run",
+            "status": status,
+            "correlation": corr.model_dump(mode="json"),
+        },
+    )
+    root = "/workspace/own-run"
+    model = root + "/checkpoint-8"
+    graph = {
+        "nodes": [
+            {
+                "id": "model",
+                "data": {
+                    "nodeType": "ModelConfigBuilderNode",
+                    "config": {"model_path": "/workspace/base"},
+                },
+            },
+            {
+                "id": "config",
+                "data": {
+                    "nodeType": "GRPOTrainingExtraConfigBuilderNode",
+                    "config": {"max_steps": 9 if scenario == "wrong_step" else 8},
+                },
+            },
+            {
+                "id": "train",
+                "data": {
+                    "nodeType": "ModelTrainGRPONode",
+                    "config": {"output_path": root},
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": key,
+                "target": "train",
+                "sourceHandle": port,
+                "targetHandle": port,
+            }
+            for key, port in (
+                ("model", "model_config"),
+                ("config", "grpo_extra_config"),
+            )
+        ],
+    }
+    if scenario == "resume":
+        graph["nodes"][1]["data"]["config"]["resume_from_checkpoint"] = True
+    if scenario == "missing_target":
+        graph["nodes"][1]["data"]["config"] = {}
+    if scenario == "downstream":
+        graph["edges"].append(
+            {"source": "train", "target": "next", "targetHandle": "input"}
+        )
+    store.save_workflow_execution_request(
+        WorkflowExecutionRequest(
+            request_id="sdk:234",
+            task_id="234",
+            conversation_id=project.conversation_id,
+            correlation=corr,
+            status="submitted",
+            workflow=graph,
+            workflow_path="version://234",
+            fingerprint="hash",
+            summary={"metadata_source": "studio_task"},
+        ),
+        expected_revision=None,
+    )
+    row = {
+        **case.row,
+        "business_status": "failed",
+        "platform_task_id": "234",
+        "verified_outputs": {
+            "checkpoints": model if scenario != "wrong_model" else "/workspace/old"
+        },
+    }
+    (store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    run = case.execution.model_copy(
+        update={
+            "stage_snapshot": stage.model_dump(mode="json"),
+            "state": "failed",
+            "report_required": True,
+        }
+    ).with_platform_binding("234", ("234",))
+    case.runtime._record_execution(store, run)
+    store.append(
+        ProductEvent(
+            conversation_id=project.conversation_id,
+            type="operation.started",
+            payload={
+                "operation_id": "facts",
+                "name": "training_analysis",
+                "arguments": {},
+            },
+        )
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=project.conversation_id,
+            type="operation.completed",
+            payload={
+                "operation_id": "facts",
+                "name": "training_analysis",
+                "output": [],
+                "details": {
+                    "operation": "artifacts",
+                    "result": {
+                        "task_id": "233" if scenario == "foreign" else "234",
+                        "training_nodes": [
+                            {
+                                "training_node_id": "train",
+                                "output_path": root,
+                                "checkpoints": [
+                                    {
+                                        "step": 8,
+                                        "path": model,
+                                        "kind": "lora",
+                                        "complete": scenario != "incomplete",
+                                        "base_model": "/workspace/wrong"
+                                        if scenario == "wrong_base"
+                                        else "/workspace/base",
+                                        "adapter_signal": "bad"
+                                        if scenario == "invalid_signal"
+                                        else {"finite": scenario != "nan"},
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                },
+            },
+        )
+    )
+
+    class Storage:
+        def list(self, path):
+            if scenario == "missing_final" and path.endswith("final_model"):
+                return set()
+            return {"adapter_config.json", "adapter_model.safetensors"}
+
+        def read(self, path):
+            if path.endswith("trainer_state.json"):
+                return json.dumps(
+                    {"global_step": 7 if scenario == "early" else 8, "max_steps": 8}
+                ).encode()
+            return b'{"base_model_name_or_path":"/workspace/base"}'
+
+    monkeypatch.setattr(
+        case.runtime, "_observation_storage_factory", lambda _: Storage()
+    )
+    monkeypatch.setattr(case.runtime, "versions", Mock())
+    monkeypatch.setattr(case.runtime, "_artifact_versions", lambda *_: ())
+    monkeypatch.setattr(case.runtime, "_advance_independent_steps", Mock())
+    monkeypatch.setattr(
+        case.adapter, "prepare_project_report", AsyncMock(), raising=False
+    )
+    report = AsyncMock()
+    monkeypatch.setattr(case.runtime, "_register_plan_delivery", report)
+    monkeypatch.setattr(case.runtime, "_schedule_stage_analysis_recheck", Mock())
+    case.active.context = replace(case.context, cookie="session=test")
+    rows = await case.runtime._capture_plan_progress(case.active, store)
+    await asyncio.sleep(0)
+    snapshot = store.load_snapshot()
+    assert snapshot.external_tasks[0].status == status
+    current = case.runtime._plan_attempt(
+        with_platform_states(snapshot), project, task.id
+    )
+    if scenario in {"stopped", "terminated", "failed"}:
+        assert current.training_artifacts_verified
+        assert current.state == "succeeded" and current.report_state == "registering"
+        assert current.execution_outputs["checkpoints"] == model
+        assert platform_results_ready(current, {"234": status})
+        assert rows[0]["business_status"] == "completed"
+        assert not case.runtime._submission_prerequisites(
+            store,
+            snapshot,
+            project,
+            task.model_copy(
+                update={
+                    "id": "dev",
+                    "inputs": (
+                        PlanInput(
+                            name="model", task_id=task.id, output_name="checkpoints"
+                        ),
+                    ),
+                }
+            ),
+        )
+        report.assert_awaited_once()
+        monkeypatch.setattr(case.runtime, "_registry_only_update", lambda *_: True)
+        case.runtime.versions = None
+        notification = await case.runtime._task_notification(
+            case.active,
+            store,
+            snapshot.external_tasks[0],
+            status=status,
+            error_summary=None,
+            auto_run=True,
+        )
+        assert "Do not resubmit" in notification.hidden_text
+        env = await case.runtime.platform_sdk_context(
+            project.conversation_id, case.context
+        )
+        (entry,) = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
+        assert entry["out_ids"] == {}
+        assert case.runtime._plan_attempt(
+            store.load_snapshot(), project, task.id
+        ).training_artifacts_verified
+    else:
+        assert not current.training_artifacts_verified
+        assert current.state in {"failed", "cancelled"}
+        report.assert_not_called()
+
+
 async def test_projection_reuses_owned_version_project(stopped_project, monkeypatch):
     case = stopped_project
     versions = Mock()
@@ -1445,3 +1938,160 @@ def test_dataset_studio_submission_skips_sft_reader_check_when_training_data_pre
     )
     assert response.task_id == "dataset-task-999"
     client.studio.create.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "dataset",
+        "signed",
+        "no_ledger",
+        "legacy",
+        "wrong_turn",
+        "wrong_attempt",
+        "wrong_graph",
+        "bad_signature",
+        "missing",
+        "training",
+    ],
+)
+async def test_recover_before_first_dispatch(stopped_project, monkeypatch, variant):
+    case = stopped_project
+    studio = variant == "dataset"
+    task = case.task.model_copy(
+        update={"id": "new_check", "requires_dataset_studio": True}
+    )
+    project = case.project.model_copy(
+        update={"plan": case.project.plan.model_copy(update={"tasks": (task,)})}
+    )
+    monkeypatch.setattr(
+        type(project), "needs_dataset_studio", lambda self, task: studio
+    )
+    monkeypatch.setattr(
+        case.runtime._preparations.store, "project", lambda owner: project
+    )
+    reference = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=task.id,
+        attempt=1,
+    )
+    kind = "data_preparation" if studio else "workflow_run"
+    signed = case.store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=project.conversation_id,
+            cluster=project.cluster,
+            origin_run_id="turn",
+            task_kind=kind,
+            execution=reference,
+        )
+    )
+    graph = {
+        "id": "check-graph",
+        "nodes": [
+            {
+                "id": "1",
+                "data": {
+                    "nodeType": "ModelTrainSFTNode"
+                    if variant == "training"
+                    else "ReaderCheck",
+                    "config": {"length": 8},
+                },
+            }
+        ],
+        "edges": [],
+    }
+    receipt = {
+        "task_id": "911",
+        "workflow_id": graph["id"],
+        "out_id": signed.to_out_id() if variant != "bad_signature" else "invalid",
+    }
+    monkeypatch.setattr(
+        case.adapter,
+        "read_workspace_text",
+        AsyncMock(
+            return_value=json.dumps(receipt)
+            if variant in {"dataset", "signed", "bad_signature", "no_ledger"}
+            else None
+        ),
+    )
+    accepted = json.loads(json.dumps(graph))
+    if variant == "wrong_graph":
+        accepted["nodes"][0]["data"]["config"]["length"] = 32
+    reader = AsyncMock(return_value=accepted)
+    monkeypatch.setattr(case.runtime, "_accepted_workflow_reader", reader)
+    if studio:
+        monkeypatch.setattr(
+            "pyromind_runtime.application.conversation_runtime.matching_dataset_recipe",
+            lambda *_: SimpleNamespace(
+                output_directory=f"/workspace/.pyromind-agent/{project.conversation_id}/public_data/new",
+                replay_of_task_id=None,
+            ),
+        )
+    validation = TimelineOperation(
+        item_id="validation",
+        started_seq=1,
+        run_id="turn",
+        status="completed",
+        name="validate_workflow_dsl",
+        details={
+            "workflow_id": graph["id"],
+            "valid": True,
+            "raw_response": {"data": {"workflow": graph}},
+        },
+    )
+    terminal = TimelineOperation(
+        item_id="submit",
+        started_seq=2,
+        run_id="other" if variant == "wrong_turn" else "turn",
+        status="completed",
+        name="terminal",
+        output=(
+            TextContent(
+                text=json.dumps(
+                    {
+                        "task_id": "911",
+                        "plan_task_id": task.id,
+                        "attempt": 1,
+                        "status": "Pending",
+                    }
+                )
+            ),
+        ),
+    )
+    timeline = (
+        (validation,)
+        if variant in {"dataset", "signed", "missing"}
+        else (validation, terminal)
+    )
+    rows = [
+        {
+            "stage_id": task.stage_id,
+            "id": task.id,
+            "platform_task_id": "911",
+            "attempt": 2 if variant == "wrong_attempt" else 1,
+        }
+    ]
+
+    if variant == "no_ledger":
+        rows = []
+
+    async def recover():
+        snapshot = case.store.load_snapshot().model_copy(update={"timeline": timeline})
+        return await case.runtime._recover_dataset_submissions(
+            case.store, snapshot, project, rows, case.context
+        )
+
+    expected = variant in {"signed", "legacy", "dataset", "no_ledger"}
+    assert await recover() is expected
+    snapshot = case.store.load_snapshot()
+    run = case.runtime._plan_attempt(snapshot, project, task.id)
+    if not expected:
+        assert not snapshot.external_tasks and run is None
+        return
+    assert run.platform_task_id == "911"
+    (saved,) = snapshot.external_tasks
+    assert saved.correlation == signed
+    assert saved.kind == kind
+    assert not await recover()
+    reader.assert_awaited_once()

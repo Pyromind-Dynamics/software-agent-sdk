@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import uuid
 from typing import Literal
 
@@ -42,6 +44,36 @@ class PipelineOptions(BaseModel):
     """Submit a DataFlow-compatible Python pipeline to Pyromind Studio."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def inherit_project_oversampling(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        contexts = json.loads(os.environ.get("PYROMIND_PROJECT_EXECUTIONS") or "[]")
+        if not isinstance(contexts, list):
+            return data
+        tasks = [item for item in contexts if isinstance(item, dict)]
+        current = [item for item in tasks if item.get("is_current_turn")]
+        # Choose the task before looking at its policy. An unrelated task may
+        # have a policy even when the current one has no training consumer.
+        candidates = [
+            item for item in (current or tasks) if item.get("requires_dataset_studio")
+        ]
+        if len(candidates) != 1:
+            return data
+        approved = candidates[0].get("allow_train_oversampling")
+        if not isinstance(approved, bool):
+            return data
+        if (
+            "allow_train_oversampling" in data
+            and data["allow_train_oversampling"] != approved
+        ):
+            raise ValueError(
+                "Dataset oversampling differs from the confirmed Train policy"
+            )
+        return {**data, "allow_train_oversampling": approved}
+
     script_path: str | None = Field(
         default=None,
         description=(
@@ -79,6 +111,14 @@ class PipelineOptions(BaseModel):
     fixed_validation_path: str | None = Field(
         default=None,
         description="Optional fixed training-validation JSONL path in Storage.",
+    )
+    allow_train_oversampling: bool = Field(
+        default=False,
+        description=(
+            "Allow intentional duplicate source samples within train_messages.jsonl "
+            "while still requiring unique source inputs, unique val rows, and zero "
+            "train/val overlap."
+        ),
     )
     replay_of_task_id: str | None = Field(
         default=None,

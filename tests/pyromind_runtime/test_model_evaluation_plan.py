@@ -18,14 +18,17 @@ from pyromind_runtime.application.model_evaluation_plan import (
     submission_paths,
     validate_checkpoint_plan,
     validate_evaluation_inputs,
+    validate_evaluation_task_bindings,
     with_checkpoint_selection,
 )
 from pyromind_runtime.application.plan_execution import (
     plan_executions,
+    resolved_training_data,
     with_platform_states,
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import (
     ExperimentTask,
     PlanInput,
@@ -650,3 +653,125 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
         snapshot, required, [inference]
     ).experiment_executions
     assert completed and completed[1].state == "succeeded"
+
+
+def test_training_context_uses_only_current_registered_dataset_output_paths():
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "chat",
+            "plan_sequence": 1,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [
+                    {"id": "dataset", "kind": "dataset", "name": "Data"},
+                    {"id": "train", "kind": "train", "name": "Train"},
+                ],
+                "tasks": [
+                    {
+                        "id": "data",
+                        "stage_id": "dataset",
+                        "name": "Data",
+                        "outputs": [{"name": "export", "kind": "dataset"}],
+                    },
+                    {
+                        "id": "train",
+                        "stage_id": "train",
+                        "name": "Train",
+                        "training_data": {
+                            "splits": {"train": "/workspace/planned.jsonl"},
+                            "train_fields": {"messages_field": "messages"},
+                            "split_unit": "record",
+                            "allow_train_oversampling": True,
+                        },
+                        "inputs": [
+                            {
+                                "name": "train_data",
+                                "task_id": "data",
+                                "output_name": "export",
+                            }
+                        ],
+                    },
+                ],
+            },
+        }
+    )
+    task = project.plan.tasks[1]
+    run = ExperimentExecutionView(
+        run_id="data:1",
+        project_id="project",
+        plan_sequence=1,
+        task_id="data",
+        task_name="Data",
+        stage_id="dataset",
+        role_id="main",
+        state="succeeded",
+        report_state="ready",
+        plan_attempt=1,
+        delivery_outputs={"export": "/workspace/studio/train.jsonl"},
+    )
+    spec = resolved_training_data(project, task, (run,))
+    assert spec is not None and task.training_data is not None
+    assert spec.splits == {"train": "/workspace/studio/train.jsonl"}
+    assert spec.train_fields == task.training_data.train_fields
+    assert spec.allow_train_oversampling
+    assert task.training_data.splits == {"train": "/workspace/planned.jsonl"}
+    for changes in (
+        {"project_id": "other"},
+        {"plan_sequence": 2},
+        {"report_state": "failed"},
+    ):
+        assert (
+            resolved_training_data(project, task, (run.model_copy(update=changes),))
+            == task.training_data
+        )
+    retry = run.model_copy(
+        update={"run_id": "data:2", "plan_attempt": 2, "state": "failed"}
+    )
+    assert resolved_training_data(project, task, (run, retry)) == task.training_data
+
+
+def test_independent_test_cannot_use_an_evaluation_report_as_its_model():
+    selection = ExperimentTask(
+        id="selection",
+        stage_id="eval",
+        name="Selection",
+        kind="checkpoint_eval",
+        outputs=(PlanOutput(name="result", kind="evaluation"),),
+    )
+    test = ExperimentTask(
+        id="test",
+        stage_id="eval",
+        name="Test",
+        kind="model_eval",
+        inputs=(
+            PlanInput(name="selected_model", task_id="selection", output_name="result"),
+            PlanInput(name="dataset", resource_id="test"),
+        ),
+    )
+    with pytest.raises(ValueError, match="bind a model output"):
+        validate_evaluation_task_bindings((test,), known_tasks=(selection, test))
+    selected_model = selection.model_copy(
+        update={"outputs": (PlanOutput(name="result", kind="model"),)}
+    )
+    validate_evaluation_task_bindings((test,), known_tasks=(selected_model, test))
+
+
+@pytest.mark.parametrize("role", ["model", "dataset"])
+def test_evaluation_rejects_mixed_bindings_before_execution(role):
+    task = ExperimentTask(
+        id="combined_eval",
+        stage_id="eval",
+        kind="model_eval",
+        name="Combined evaluation",
+        inputs=(
+            PlanInput(name="candidate", evaluation_role="model", resource_id="model"),
+            PlanInput(name="test", evaluation_role="dataset", resource_id="test"),
+            PlanInput(name="other", evaluation_role=role, resource_id="other"),
+        ),
+    )
+    with pytest.raises(ValueError, match=f"multiple {role} inputs"):
+        validate_evaluation_task_bindings((task,))
+    separate = task.model_copy(update={"inputs": task.inputs[:2]})
+    comparison = task.model_copy(update={"kind": "analysis"})
+    validate_evaluation_task_bindings((separate, comparison))

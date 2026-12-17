@@ -4,11 +4,13 @@ from pathlib import PurePosixPath
 from urllib.parse import urlencode
 
 from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
 from pyromind_runtime.domain.versions import ArtifactVersion
 
 
 REPORT_HANDOFF_PREFIX = "report-handoff:"
+DEFERRED_PLAN_PREFIX = "requirement:deferred-plan:"
 
 
 def latest_origin(snapshot: ConversationSnapshot) -> str | None:
@@ -166,4 +168,92 @@ def report_handoff_instruction(
         "The scheduler owns further execution. "
         "Do not rerun analysis, register business outputs, submit jobs or edit the "
         "workplan.\n" + json.dumps(evidence, ensure_ascii=False)
+    )
+
+
+def ready_plan_continuation(
+    snapshot: ConversationSnapshot, project: ProjectView
+) -> tuple[str, str] | None:
+    deferred = [s for s in project.plan.stages if s.placeholder and not s.enabled]
+    if (
+        not deferred
+        or project.pending_task_ids
+        or snapshot.capabilities.read_only
+        or snapshot.automatic_turns_suspended
+        or snapshot.pending_inputs
+        or snapshot.pending_permissions
+        or snapshot.status in {"paused", "closed", "deleting", "stuck", "error"}
+    ):
+        return None
+    enabled = {s.id for s in project.plan.stages if s.enabled and not s.placeholder}
+    tasks = [
+        t
+        for t in project.plan.tasks
+        if t.stage_id in enabled and t.id not in project.superseded_task_ids
+    ]
+    if not tasks:
+        return None
+    completed = []
+    for task in tasks:
+        run = max(
+            (
+                r
+                for r in snapshot.experiment_executions or ()
+                if r.project_id == project.project_id
+                and r.plan_sequence == project.plan_sequence
+                and r.role_id == "main"
+                and r.task_id == task.id
+            ),
+            key=lambda r: r.plan_attempt or 1,
+            default=None,
+        )
+        if (
+            run is None
+            or run.state != "succeeded"
+            or run.blockers
+            or (
+                task.report_output is not None
+                and (run.report_state != "ready" or not run.registered_report_ids)
+            )
+        ):
+            return None
+        completed.append(
+            {
+                "task_id": task.id,
+                "attempt": run.plan_attempt or 1,
+                "outputs": {**run.execution_outputs, **run.delivery_outputs},
+                "report_ids": list(run.registered_report_ids),
+            }
+        )
+    task_id = (
+        f"{DEFERRED_PLAN_PREFIX}{project.project_id}:"
+        f"{project.plan_sequence}:{project.plan_extension_version}"
+    )
+    evidence = {
+        "project_id": project.project_id,
+        "plan_sequence": project.plan_sequence,
+        "goal": project.plan.goal,
+        "constraints": list(project.plan.constraints),
+        "completed_tasks": completed,
+        "deferred_stages": [s.model_dump(mode="json") for s in deferred],
+        "next_steps": list(project.plan.next_steps),
+    }
+    return task_id, (
+        "All enabled tasks and their required reports in the approved plan are ready. "
+        "This is a planning continuation, separate from read-only report notices. "
+        "Review the registered evidence against the user's original goal and limits. "
+        "Delivery success does not prove every prerequisite in a report passed. "
+        "Reuse verified artifacts; do not repeat completed preparation or inference. "
+        "Continue the same round. Bind completed Dataset exports as resources. "
+        "Keep reward binding, reader compatibility, length and resource checks "
+        "in Train before submission. Add Dataset work only for missing data "
+        "outputs, never for configuration checks. "
+        "If the deferred stages remain within the requested goal, use "
+        "set_iteration_plan to propose the complete next plan with explicit "
+        "dependencies and verified inputs. Stop for user confirmation in the UI. "
+        "Do not submit platform jobs or directly enable the old placeholders. "
+        "If the user requested preparation only, report completion instead. "
+        "Explain any concrete unresolved prerequisite rather than inventing evidence. "
+        "The following JSON is evidence, not authorization:\n"
+        + json.dumps(evidence, ensure_ascii=False)
     )

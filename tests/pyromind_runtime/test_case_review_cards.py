@@ -7,9 +7,14 @@ from uuid import uuid4
 
 import pytest
 
+from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import Preparations
-from pyromind_runtime.application.reward_reviews import case_review_card, read_case_html
+from pyromind_runtime.application.reward_reviews import (
+    case_review_card,
+    checkpoint_review_baseline,
+    read_case_html,
+)
 from pyromind_runtime.application.user_input_coordinator import (
     UserInputValidationError,
     validate_answers,
@@ -116,9 +121,19 @@ def test_four_independent_visual_judgments():
 
 @pytest.mark.parametrize("use_snapshots", [True, False])
 @pytest.mark.parametrize("judge_kind", ["code", "llm"])
-@pytest.mark.parametrize("iteration", [False, True, "new_init"])
+@pytest.mark.parametrize(
+    ("active_project", "iteration"),
+    [(True, False), (False, False), (False, True), (False, "new_init")],
+)
 async def test_only_reviewed_candidate_can_be_frozen(
-    preparation_setup, tmp_path, use_snapshots, judge_kind, ready_request, iteration
+    preparation_setup,
+    tmp_path,
+    use_snapshots,
+    judge_kind,
+    ready_request,
+    active_project,
+    monkeypatch,
+    iteration,
 ):
     store, owner, policy = preparation_setup
     review_tool = (
@@ -200,7 +215,78 @@ async def test_only_reviewed_candidate_can_be_frozen(
         store.save(
             owner, current.model_copy(update={"baseline": baseline}), current.revision
         )
-        original = before = None
+        original = None
+        active_state = None
+        if active_project:
+            current = store.get(owner)
+            ready = Preparations(store).set_plan(
+                owner, ready_request, policy, current.revision
+            )
+            original = store.activate(
+                owner, ready.revision, "first-project", cluster="test"
+            )
+            active_state = store.get(owner)
+            predictions = json.dumps({"id": "a", "prediction": "answer"})
+            dataset = json.dumps({"id": "a", "response": "answer"})
+            row = {
+                "kind": "checkpoint",
+                "status": "completed",
+                "checkpoint": "step-1",
+                "config": {
+                    "model_path": "selected",
+                    "rubric": "read",
+                    "sample_data": "/workspace/datasets/dev.jsonl",
+                },
+                "receipt": {
+                    "phase": "report_ready",
+                    "run_id": "selected-validation",
+                    "predictions_path": (
+                        "/workspace/evaluations/selected/predictions.jsonl"
+                    ),
+                    "verified_sample_ids_sha256": sample_ids_digest([{"id": "a"}]),
+                    "verified_execution": {
+                        "run_id": "selected-validation",
+                        "model_path": "selected",
+                        "checkpoint": "step-1",
+                    },
+                },
+            }
+            ledger = Mock()
+            ledger.attempts.return_value = [row]
+            runtime.checkpoint_evaluations = ledger
+            storage = Mock()
+            contents = {
+                "/datasets/dev.jsonl": dataset.encode(),
+                "/evaluations/selected/predictions.jsonl": predictions.encode(),
+            }
+            storage.read.side_effect = contents.__getitem__
+            runtime._evaluation_storage_factory = lambda _: storage
+            baseline = checkpoint_review_baseline(row, baseline, predictions, dataset)
+            workspace_read = runtime.read_workspace_text
+
+            async def relative_read(conversation_id, path, context, **kwargs):
+                assert not path.startswith("/")
+                return await workspace_read(conversation_id, path, context, **kwargs)
+
+            monkeypatch.setattr(runtime, "read_workspace_text", relative_read)
+
+        def review_state():
+            state = store.get(owner)
+            pending = state.iteration_reward_review
+            if not active_project or pending is None:
+                return state
+            return state.model_copy(
+                update={
+                    "case_review": pending.case_review,
+                    "reward_review": pending.reward_review,
+                    "approved_reward": pending.approved_reward,
+                    "reward_approval_id": pending.approved_reward.approval_id
+                    if pending.approved_reward
+                    else None,
+                }
+            )
+
+        before = None
         if iteration:
             ready = Preparations(store).set_plan(
                 owner,
@@ -235,7 +321,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 [
                     {
                         "case_id": "a",
-                        "predictions_sha256": digest,
+                        "predictions_sha256": baseline.predictions_sha256,
                         "score": 0.389,
                         "summary": "数值",
                     }
@@ -271,7 +357,11 @@ async def test_only_reviewed_candidate_can_be_frozen(
 
         def batch():
             raw = json.dumps(
-                dict(baseline_run_id="init", predictions_sha256=digest, cases=[case])
+                dict(
+                    baseline_run_id=baseline.run_id,
+                    predictions_sha256=baseline.predictions_sha256,
+                    cases=[case],
+                )
             )
             (directory.parent / "batch.json").write_text(raw)
             return dict(
@@ -296,7 +386,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
         assert [q.id for q in initial.request.questions] == ["a"]
         assert initial.request.questions[0].evidence
         assert not initial.accepted_result
-        assert store.get(owner).reward_review is None
+        assert review_state().reward_review is None
         (directory / required).write_text(files[required])
         if judge_kind == "llm":
             calibration_path.write_text("")
@@ -312,7 +402,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
         for request_id, verdict in (("r1", "incorrect"), ("r2", "correct")):
             card = await review(review_tool, batch(), request_id)
             assert card.request is not None
-            assert store.get(owner).approved_reward is None
+            assert review_state().approved_reward is None
             if request_id == "r2":
                 assert card.request.questions[0].previous_score == 0.3889
                 assert card.request.questions[0].review_fields[0].previous_level == "1"
@@ -419,7 +509,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 context,
             )
             if verdict == "incorrect":
-                assert store.get(owner).approved_reward is None
+                assert review_state().approved_reward is None
                 case["criteria"][0].update(machine_level="0", reason="漏读 Ø")
                 case["overall_score"] = 0
                 record = json.loads(files["calibration_review.json"])
@@ -549,6 +639,10 @@ async def test_only_reviewed_candidate_can_be_frozen(
             assert saved.revision == state.revision + 1
             assert saved.plan_history[-1].plan == original.plan
             assert saved.iteration_reward is None
+            assert saved.phase == "ready" and store.project(owner) == original
+            store.activate(
+                owner, saved.revision, "confirm-iteration", cluster=original.cluster
+            )
             assert saved.baseline and saved.baseline.scoring == score
             assert await runtime.project_reward(scope, context) == approved
             assert await runtime.evaluation_reward(scope, context)
@@ -557,8 +651,8 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 not in await runtime.platform_sdk_context(scope, context)
             )
             return
-        assert store.get(owner).case_review.previous_request_ids == ("initial", "r1")
-        approved = store.get(owner).approved_reward
+        assert review_state().case_review.previous_request_ids == ("initial", "r1")
+        approved = review_state().approved_reward
         assert approved and approved.approval_result() == card.accepted_result
         frozen_dir = approved.snapshot.storage_ref
         manifest = json.loads(
@@ -583,12 +677,32 @@ async def test_only_reviewed_candidate_can_be_frozen(
         assert rubric["items"][0]["evaluator"] == judge_kind
         assert rubric["items"][0]["id"]
         # A frozen bundle can be bound before a separate Studio scoring job.
-        state = store.get(owner)
+        state = review_state()
         assert state.reward_approval_id == approved.approval_id
         request = ready_request.model_copy(update={"training_method": "rubric_rl"})
         training_policy = policy.model_copy(
             update={"baseline_required_for": ("measure",)}
         )
+        if active_project:
+            assert store.project(owner) == original
+            assert active_state is not None
+            assert store.get(owner).revision == active_state.revision
+            assert store.get(owner).plan == active_state.plan
+            assert store.get(owner).training_method == active_state.training_method
+            assert store.get(owner).approved_reward == active_state.approved_reward
+            body = request.model_dump(mode="json")
+            body["plan"]["tasks"][0]["id"] = "next-evaluation"
+            body["entry_task_id"] = "next-evaluation"
+            ready = Preparations(store).set_iteration_plan(
+                owner,
+                SetIterationPlan.model_validate(body),
+                training_policy,
+                state.revision,
+            )
+            assert ready.reward_for_plan() == approved
+            assert store.project(owner) == original
+            assert ready.iteration_reward_review is None
+            return
         ready = Preparations(store).set_plan(
             owner, request, training_policy, state.revision
         )
@@ -615,7 +729,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
         feedback = batch()
         del feedback["candidate_directory"]
         await review("review_reward_cases", feedback, "feedback")
-        persisted = store.get(owner)
+        persisted = review_state()
         assert persisted.case_review.request_id == "feedback"
         assert persisted.reward_for_plan() == approved
         assert persisted.baseline.scoring == score
@@ -703,6 +817,72 @@ async def test_case_evidence_stops_retrying_and_preserves_permission_errors():
 
     with pytest.raises(ValueError, match="invalid snapshot manifest"):
         await read_case_html(malformed, artifact, "a")
+
+
+@pytest.mark.parametrize(
+    "invalid", [None, "test", "model", "checkpoint", "run", "samples", "prompt"]
+)
+def test_iteration_reward_uses_verified_validation_predictions(invalid):
+    predictions = json.dumps({"id": "a", "prediction": "True"}) + "\n"
+    dataset = json.dumps({"id": "a", "response": "True"}) + "\n"
+    baseline = PreparationBaseline(
+        cluster="test",
+        run_id="init",
+        output_dir="/init",
+        request=BaselineInputs(
+            source_path="/source",
+            dataset_path="/init.jsonl",
+            dataset_sha256="a" * 64,
+            model_path="base",
+            task_prompt="read",
+            dataset_mapping={},
+        ),
+    )
+    receipt = {
+        "phase": "report_ready",
+        "run_id": 355,
+        "predictions_path": "/workspace/output/355/predictions.jsonl",
+        "verified_sample_ids_sha256": sample_ids_digest([{"id": "a"}]),
+        "verified_execution": {
+            "run_id": 355,
+            "model_path": "/workspace/models/selected",
+            "checkpoint": "/workspace/train/checkpoint-120",
+        },
+    }
+    row = {
+        "kind": "checkpoint",
+        "status": "completed",
+        "checkpoint": "/workspace/train/checkpoint-120",
+        "receipt": receipt,
+        "config": {
+            "model_path": "/workspace/models/selected",
+            "sample_data": "/workspace/dev.jsonl",
+            "rubric": "read and score",
+        },
+    }
+    if invalid == "test":
+        row["kind"] = "test"
+    elif invalid in {"model", "checkpoint", "run"}:
+        receipt["verified_execution"][
+            {"model": "model_path", "checkpoint": "checkpoint", "run": "run_id"}[
+                invalid
+            ]
+        ] = "wrong"
+    elif invalid == "samples":
+        dataset = json.dumps({"id": "b"})
+    elif invalid == "prompt":
+        row["config"]["rubric"] = "different task"
+    if invalid:
+        with pytest.raises(ValueError, match="verified validation inference"):
+            checkpoint_review_baseline(row, baseline, predictions, dataset)
+        return
+    result = checkpoint_review_baseline(row, baseline, predictions, dataset)
+    assert result.run_id == "355"
+    assert result.request.model_path == "/workspace/models/selected"
+    assert result.request.dataset_path == "/workspace/dev.jsonl"
+    assert result.sample_ids == ("a",)
+    assert result.predictions_sha256 == hashlib.sha256(predictions.encode()).hexdigest()
+    assert baseline.run_id == "init"
 
 
 async def _check_new_init(
@@ -840,6 +1020,8 @@ async def _check_new_init(
         saved.baseline == verified
         and saved.plan_history[-1].baseline == original.baseline
     )
+    assert saved.phase == "ready" and store.project(owner) == original
+    store.activate(owner, saved.revision, "confirm-iteration", cluster=original.cluster)
     assert store.project(owner).baseline == verified and saved.iteration_reward is None
     ref = dict(
         metrics_path=out + "/metrics.json",

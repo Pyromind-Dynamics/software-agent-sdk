@@ -57,6 +57,9 @@ def sft_graph(output_root, train_file):
     ("scenario", "value"),
     [
         ("adapter", "/target-workspace/run/adapter/final_model"),
+        ("collection", "/target-workspace/run/adapter/final_model"),
+        ("collection_and_final", "/target-workspace/run/adapter/final_model"),
+        ("incomplete_collection", "/target-workspace/run/adapter/final_model"),
         ("merged", "/workspace/run/merged"),
         ("invalid", "/workspace/other/adapter/final_model"),
         ("missing", "/workspace/run/adapter/final_model"),
@@ -70,6 +73,9 @@ def sft_graph(output_root, train_file):
 async def test_train_output_requires_exact_platform_port_and_storage(
     tmp_path, scenario, value
 ):
+    names = ["checkpoints"] if "collection" in scenario else ["trained_model"]
+    if scenario == "collection_and_final":
+        names.append("final_model")
     project = ProjectView.model_validate(
         {
             "project_id": "p",
@@ -84,7 +90,7 @@ async def test_train_output_requires_exact_platform_port_and_storage(
                         "id": "train_run",
                         "stage_id": "train",
                         "name": "SFT",
-                        "outputs": [{"name": "trained_model", "kind": "model"}],
+                        "outputs": [{"name": name, "kind": "model"} for name in names],
                     }
                 ],
             },
@@ -133,6 +139,8 @@ async def test_train_output_requires_exact_platform_port_and_storage(
         )
     )
     graph = sft_graph("/workspace/run", "/workspace/rows")
+    if "collection" in scenario:
+        graph["nodes"][3]["data"]["nodeType"] = "ModelTrainGRPONode"
     if scenario != "merged":
         graph["nodes"].pop()
         graph["edges"].pop()
@@ -172,11 +180,19 @@ async def test_train_output_requires_exact_platform_port_and_storage(
             if scenario == "empty"
             else b"model",
         }
+        if "collection" in scenario:
+            objects["/run/adapter/checkpoint-7/adapter_config.json"] = config
+            if scenario != "incomplete_collection":
+                objects["/run/adapter/checkpoint-7/adapter_model.safetensors"] = (
+                    b"model"
+                )
     if scenario == "missing":
         objects.pop("/run/adapter/final_model/adapter_model.safetensors")
 
     class Storage:
         def list(self, prefix: str) -> set[str]:
+            if prefix == "/run/adapter":
+                return {"checkpoint-7", "other", "final_model"}
             return {
                 key.rsplit("/", 1)[1]
                 for key in objects
@@ -207,7 +223,21 @@ async def test_train_output_requires_exact_platform_port_and_storage(
     elif scenario in {"failed", "unverified"}:
         assert await resolve() is None
         read_output.assert_not_awaited()
-    elif scenario in {"invalid", "missing", "wrong_base", "empty"}:
+    elif scenario == "collection":
+        assert await resolve() == {"checkpoints": "/workspace/run/adapter"}
+    elif scenario == "collection_and_final":
+        assert await resolve() == {
+            "checkpoints": "/workspace/run/adapter",
+            "final_model": "/workspace/run/adapter/final_model",
+        }
+        read_output.assert_awaited_once()
+    elif scenario in {
+        "invalid",
+        "missing",
+        "wrong_base",
+        "empty",
+        "incomplete_collection",
+    }:
         with pytest.raises(ValueError, match="输出目录内|缺少权重|基座模型|权重为空"):
             await resolve()
     else:

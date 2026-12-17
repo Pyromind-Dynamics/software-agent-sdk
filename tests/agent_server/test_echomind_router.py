@@ -64,6 +64,7 @@ def _experiment_plan(*, name: str = "AVI experiment") -> WorkflowPlan:
     ("handler", "method", "arguments"),
     [
         ("overview", "get_project_observations", ()),
+        ("overview", "get_project_observations", (1,)),
         (
             "retry_artifact_delivery",
             "retry_project_artifact_delivery",
@@ -109,6 +110,10 @@ async def test_observations_use_the_stored_project_id(
     await getattr(echomind_observations, handler)(str(project_id), None, *arguments)
     assert call.await_args is not None
     assert call.await_args.args[:2] == ("conversation-1", project_id.hex)
+    if handler == "overview":
+        assert call.await_args.kwargs["plan_sequence"] == (
+            arguments[0] if arguments else None
+        )
 
 
 def test_echomind_manager_planning_and_development_capabilities_are_explicit():

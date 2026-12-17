@@ -159,9 +159,14 @@ Dataset 复用适用的数据源、清洗结果和划分，按本轮 reader 与 
 Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用同版 Reward、同一评测集
 比较本轮起点和 RL 候选。奖励变化时按 [Reward 复核与基模重评](../rubric-elicitation/SKILL.md#冻结和计划) 绑定新版本和对应基线。
 新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物；技术修复递增原任务 attempt。
-已有 Project 的当前工作结束后，用 `set_iteration_plan(plan, entry_task_id)` 启动已授权的下一轮。
-它保存旧计划并装配新任务的执行上下文；版本记录中的 new_iteration 不会创建执行任务。
+已有 Project 的当前工作结束后，用 `set_iteration_plan(plan, entry_task_id)` 保存下一轮计划，
+展示本轮数据和参数变化，结束回合等待用户在 UI 确认。确认前不提交新任务；确认后 Runtime
+切换执行上下文，保留旧计划和结果。版本记录中的 new_iteration 不会创建执行任务。
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
+同轮更换数据、训练配置或验收范围时，用 `set_iteration_plan(revise_current_round=true)`
+提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
+冻结 GRPO 的 Train 填 `training_data`（划分键 `train`、`val`，实际字段、collator 和划分单位）；
+选模引用同一验证集。仅验证时报告依赖验证结果，省去独立测试及其依赖。
 
 ## 可审阅计划
 
@@ -212,6 +217,7 @@ Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；
 通过后可直接规划 Train → Eval。需要清洗、转换、标注或重切分时保留 Dataset，
 Train 声明处理后的文件，待上游产物就绪后在训练提交前校验。校验失败时依据错误修正数据或读取配置。
 无论是否经过 Dataset，提交时都会按实际训练输入重验；旧的校验记录不能替代它。
+经用户确认的训练重采样需在 `training_data` 中声明 `allow_train_oversampling=true`；仅允许训练集内重复，val/test 仍须唯一且隔离。Dataset 导出应保持计划约定的读取字段；变更读取格式需重新核对训练配置。
 
 ### 比较结果的依赖
 

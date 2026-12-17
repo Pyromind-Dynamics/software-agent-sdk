@@ -28,6 +28,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_INSTRUCTIONS,
     SDK_ATOMIC_TOOL_NAMES,
     SDK_REMOTE_STORAGE_TOOL_NAMES,
+    PlatformSDKSetupError,
 )
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
@@ -1470,11 +1471,20 @@ async def test_eval_watch_reports_latest_attempt_and_safe_blocker(
     exchange.assert_not_awaited()
 
 
+@pytest.mark.parametrize("existing_blocker", [False, True])
 async def test_watch_reports_rejected_automatic_submission_without_private_details(
-    eval_session, watch_request, watched_checkpoint
+    eval_session, watch_request, watched_checkpoint, existing_blocker
 ):
     adapter, session, ledger, exchange = eval_session
     _, _, attempt = watched_checkpoint
+    if existing_blocker:
+        ledger.record(
+            attempt,
+            {
+                "phase": "waiting_submission",
+                "reason": "evaluation_input_binding_mismatch",
+            },
+        )
     changed = asyncio.Event()
     adapter._checkpoint_eval_changed = lambda *_: changed.set()
     adapter._validate_checkpoint_submission = AsyncMock(
@@ -1493,6 +1503,17 @@ async def test_watch_reports_rejected_automatic_submission_without_private_detai
     assert registered["phase"] == "waiting_submission"
     assert "评测尚未提交" in registered["submission_blocker"]
     assert "private path" not in str(result)
+    saved = next(
+        row
+        for row in ledger.attempts(
+            session.context.user_id,
+            session.session_id,
+            str(session.config.get("resource_scope") or session.session_id),
+            session.context.x_cluster or "",
+        )
+        if row["id"] == attempt
+    )
+    assert saved["receipt"]["error"] == "unverified private path"
     assert ledger.terminal_receipt(attempt) is None
     exchange.assert_not_awaited()
 
@@ -1593,6 +1614,48 @@ async def test_inspect_cannot_register_or_supersede_an_attempt(
     await adapter._checkpoint_eval(session, lookup)
     assert ledger.terminal_receipt(attempt) == work.inspect.return_value
     work.submit.assert_not_called()
+
+    work.inspect.return_value = {
+        "phase": "failed",
+        "run_id": 82,
+        "result_validation_failed": True,
+        "error": "Inference evaluation reused prior predictions",
+    }
+    rechecked = await adapter._checkpoint_eval(session, lookup)
+    assert rechecked["phase"] == "failed"
+    assert ledger.terminal_receipt(attempt) == work.inspect.return_value
+    assert ledger.attempts(*scope)[0]["status"] == "failed"
+    work.submit.assert_not_called()
+
+
+async def test_inspect_preserves_database_receipt_when_local_cache_is_missing(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    _, _, attempt = watched_checkpoint
+    receipt = {
+        "phase": "report_ready",
+        "run_id": 82,
+        "report_url": "/workspace/report.html",
+    }
+    ledger.record(attempt, receipt)
+    work = Mock()
+    work.read.return_value = {}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    result = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    assert result == {
+        **receipt,
+        "attempt_id": attempt,
+        "receipt_source": "database_fallback",
+        "local_receipt_missing": True,
+    }
+    work.submit.assert_not_called()
+    work.inspect.assert_not_called()
 
 
 async def test_version_argument_errors_identify_fields_without_echoing_values(
@@ -1901,3 +1964,48 @@ async def test_background_reconciliation_leaves_retry_to_the_agent(
         session, {"operation": "inspect", "attempt_id": "active"}
     )
     notify.assert_awaited_once_with(session.session_id, session.context, "active")
+
+
+@pytest.mark.parametrize("has_log", [True, False])
+async def test_sdk_install_diagnostics_reach_terminal_with_secrets_masked(
+    sdk_session, monkeypatch, caplog, has_log
+):
+    adapter, session, host = sdk_session
+    adapter._terminal_backend = "sandbox"
+    monkeypatch.setattr(
+        host,
+        "sdk_environment",
+        AsyncMock(
+            return_value={
+                "PYROMIND_API_KEY": "private-platform-key",
+            }
+        ),
+    )
+    log = (
+        (
+            "Looking in indexes: https://user:private-password@mirror.test/"
+            "simple?token=private-query\n"
+            "request failed with private-platform-key\n"
+            "ERROR: Could not find a version that satisfies the requirement "
+            "missing-package"
+        )
+        if has_log
+        else None
+    )
+    prepare = AsyncMock(
+        side_effect=PlatformSDKSetupError("install", 1, False, log_tail=log)
+    )
+    monkeypatch.setattr(adapter._sandbox, "sdk_python", prepare)
+    with pytest.raises(RuntimeError, match="Platform SDK setup failed") as caught:
+        await adapter._runner_request(session, "platform.sdk_environment", {})
+    details = json.loads(str(caught.value).split(": ", 1)[1])
+    assert details["setup_stage"] == "install"
+    assert details["setup_log_available"] is has_log
+    if has_log:
+        assert "missing-package" in details["setup_log_tail"]
+        assert len(details["setup_log_tail"]) <= 12000
+    else:
+        assert "setup_log_tail" not in details
+    for secret in ("private-platform-key", "private-password", "private-query"):
+        assert secret not in str(caught.value) + caplog.text
+    prepare.assert_awaited_once()

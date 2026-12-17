@@ -17,6 +17,7 @@ description: >-
 eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
 `training_node_id` 明确目标。返回文件指纹、样例、字段和模型完整性；不能将
 不同 step 的 eval 与 checkpoint 配对。路径未解析或文件不可访问时按缺口处理。
+LoRA 检查 `adapter_signal` 的权重摘要、非有限值和全零 B 矩阵数。存在第 0 步对照时用 `changed_from_step_zero` 判断变化；没有同源对照时明确无法确认初始差值。
 
 训练任务交付时保留工具返回的 `task_id`、`training_node_id`、checkpoint 和逐步预测摘要。成功返回后 Hook 用已核验的 step 登记血缘，`lineage.status=registered` 仅表示训练血缘已登记。若返回 `pending`，可用同一任务 ID 重新发现补写，并在交付中说明仍缺的证据。
 

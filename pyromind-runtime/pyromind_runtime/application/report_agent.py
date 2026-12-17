@@ -94,8 +94,9 @@ def count_storage_request(metrics: JsonObject) -> None:
 
 
 class EvidenceRequestError(ValueError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, field: str = "path") -> None:
         self.code = code
+        self.field = field
         super().__init__(message)
 
 
@@ -238,15 +239,17 @@ async def prepare_report_outputs(
         ) + physical_bytes
         return data
 
-    def scope_path(value: object) -> str:
+    def scope_path(value: object, *, field: str = "path") -> str:
         if not isinstance(value, str):
             raise EvidenceRequestError(
-                "invalid_evidence_path", "Expected an evidence path"
+                "invalid_evidence_path", "Expected an evidence path", field=field
             )
         try:
             path = from_storage_api_path(value)
         except ValueError as exc:
-            raise EvidenceRequestError("invalid_evidence_path", str(exc)) from exc
+            raise EvidenceRequestError(
+                "invalid_evidence_path", str(exc), field=field
+            ) from exc
         if is_superseded_output(path, failed_output_dirs):
             raise InvalidPlanDelivery("invalid_output", "superseded_platform_output")
         if path not in paths and not any(
@@ -257,6 +260,7 @@ async def prepare_report_outputs(
                 "Path outside the current task evidence. A file does not authorize "
                 "its parent directory; read the exact evidence_paths or use an "
                 "authorized output_directories path.",
+                field=field,
             )
         return path
 
@@ -279,7 +283,9 @@ async def prepare_report_outputs(
                 return {"names": [*names[:1000]], "total": len(names)}
             offset = args.get("offset", 0)
             if type(offset) is not int or offset < 0:
-                raise EvidenceRequestError("invalid_evidence_offset", "Invalid offset")
+                raise EvidenceRequestError(
+                    "invalid_evidence_offset", "Invalid offset", field="offset"
+                )
             key = (workspace_path, offset)
             cached = pages.get(key)
             chunk = cached if cached is not None else read_page(path, offset, metrics)
@@ -315,7 +321,7 @@ async def prepare_report_outputs(
         for name in unresolved_outputs:
             if not isinstance(other, dict) or name not in other:
                 raise InvalidPlanDelivery("missing_output", f"verified_outputs.{name}")
-            mapped[name] = scope_path(other[name])
+            mapped[name] = scope_path(other[name], field=f"outputs.{name}")
         # Bind the source and destination in the host. Model output cannot select
         # another attempt or overwrite its files.
         body = dict(body)
@@ -330,9 +336,9 @@ async def prepare_report_outputs(
         if (run.stage_snapshot or {}).get("kind") == "dataset" and isinstance(
             files, list
         ):
-            for file in files:
+            for index, file in enumerate(files):
                 if isinstance(file, dict) and isinstance(file.get("path"), str):
-                    scope_path(file["path"])
+                    scope_path(file["path"], field=f"report.files[{index}].path")
         references = body.get("evidence_paths")
         if isinstance(references, list) and any(
             isinstance(path, str) and is_superseded_output(path, failed_output_dirs)
@@ -482,7 +488,22 @@ async def prepare_report_outputs(
             return measured(feedback)
         except EvidenceRequestError as exc:
             metrics["error_code"] = exc.code
-            return measured({"error": str(exc)[:240]})
+            if method == "submit_report":
+                last_error = InvalidPlanDelivery(exc.code, exc.field)
+            feedback = {"error": str(exc)[:240], "code": exc.code, "field": exc.field}
+            if exc.code == "evidence_path_out_of_scope":
+                feedback["known_outputs"] = {
+                    name: path for name, path in bound_outputs.items()
+                }
+                feedback["evidence_paths"] = [path for path in sorted(paths)[:32]]
+                feedback["output_directories"] = [str(root) for root in sorted(roots)]
+                feedback["expected"] = (
+                    "Copy exact paths from known_outputs or evidence_paths. "
+                    "For other files, list an authorized output_directory "
+                    "first and use its returned names. Do not rewrite "
+                    "conversation IDs or run directories."
+                )
+            return measured(feedback)
         except (ValueError, LookupError) as exc:
             return measured({"error": str(exc)[:240]})
         except EvaluationStorageUnavailableError as exc:
@@ -505,6 +526,11 @@ async def prepare_report_outputs(
         "report_evidence_key": run.report_evidence_key,
         "task": task.model_dump(mode="json"),
         "approved_constraints": list(approved_constraints),
+        **(
+            {"verified_training_completion": run.summary}
+            if run.training_artifacts_verified
+            else {}
+        ),
         "platform_task_ids": ids,
         "platform_task_statuses": {
             task_id: status
@@ -684,7 +710,8 @@ async def prepare_report_outputs(
             raise evidence_storage_failure
         if runner_failure is not None and (
             last_error is None
-            or runner_failure.code not in {last_error.code, "delivery_incomplete"}
+            or runner_failure.code
+            not in {last_error.code, "delivery_incomplete", "unknown"}
         ):
             raise InvalidPlanDelivery(runner_failure.code) from None
         raise last_error or InvalidPlanDelivery("delivery_incomplete")

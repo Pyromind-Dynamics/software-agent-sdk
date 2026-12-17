@@ -12,11 +12,18 @@ from pyromind_agent_server.profiles import (
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.domain.commands import CreateProjectCommand
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import PlanConflictError
-from pyromind_runtime.domain.preparation import SetIterationPlan
+from pyromind_runtime.domain.preparation import (
+    PREPARATION_TOOLS,
+    PlanExtensionRecord,
+    SetIterationPlan,
+)
 from pyromind_runtime.domain.snapshot import TaskRunProgress, TimelineOperation
+from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
 from pyromind_runtime.ports.harness import SessionSpec
 
 from .fake_adapter import FakeAdapter
@@ -46,7 +53,11 @@ def test_next_plan_preserves_project_and_previous_plan(
     updated = service.set_iteration_plan(
         owner, next_request(ready_request), policy, first.revision
     )
-    second = store.project(owner)
+    assert updated.phase == "ready"
+    assert store.project(owner) == original
+    with pytest.raises(PlanConflictError):
+        store.activate(owner, first.revision, "stale-confirmation")
+    second = store.activate(owner, updated.revision, "second-start")
     assert second is not None
     assert second.project_id == original.project_id
     assert second.plan_sequence == original.plan_sequence + 1
@@ -54,7 +65,7 @@ def test_next_plan_preserves_project_and_previous_plan(
     assert updated.plan_history[0].plan == original.plan
     assert updated.plan_history[0].plan_sequence == original.plan_sequence
     assert updated.plan_history[0].entry_task == first.entry_task
-    assert store.get(owner) == updated
+    assert store.get(owner) == updated.model_copy(update={"phase": "active"})
     with pytest.raises(PlanConflictError):
         service.set_iteration_plan(
             owner, next_request(ready_request), policy, first.revision
@@ -68,8 +79,9 @@ def test_next_plan_preserves_project_and_previous_plan(
 
 
 @pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize("history", ["none", "retry", "superseded"])
 async def test_runtime_iteration_keeps_history_and_uses_new_context(
-    preparation_setup, ready_request, tmp_path, monkeypatch, active
+    preparation_setup, ready_request, tmp_path, monkeypatch, active, history
 ):
     store, owner, policy = preparation_setup
     policy = policy.model_copy(
@@ -81,7 +93,26 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         }
     )
     first = Preparations(store).set_plan(owner, ready_request, policy, 0)
-    original = store.activate(owner, first.revision, "first-start")
+    if history == "superseded":
+        first = store.save(
+            owner,
+            first.model_copy(
+                update={
+                    "plan_extension_version": 1,
+                    "plan_extensions": (
+                        PlanExtensionRecord(
+                            request_id="replace-old-task",
+                            extension_version=1,
+                            payload_sha256="b" * 64,
+                            supersedes_task_ids=("first",),
+                            reason="Approved replacement of an obsolete task",
+                        ),
+                    ),
+                }
+            ),
+            first.revision,
+        )
+    original = store.activate(owner, first.revision, "first-start", cluster="test")
     context = RequestContext(
         user_id=owner.user_id,
         profile_id=owner.profile_id,
@@ -117,7 +148,36 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
             state="running" if active else "succeeded",
             report_state="pending" if active else "ready",
         )
+        if history != "none":
+            old = old.model_copy(
+                update={
+                    "state": "needs_input",
+                    "report_state": "not_started",
+                    "platform_task_id": "old-platform-job",
+                }
+            )
+            runtime.register_external_task(
+                owner.conversation_id,
+                {
+                    "task_id": "old-platform-job",
+                    "kind": "workflow_run",
+                    "status": "running" if active else "failed",
+                },
+            )
         runtime._record_execution(product, old)
+        if history == "retry":
+            runtime._record_execution(
+                product,
+                old.model_copy(
+                    update={
+                        "run_id": f"{original.project_id}:first:2",
+                        "plan_attempt": 2,
+                        "platform_task_id": None,
+                        "state": "succeeded",
+                        "report_state": "ready",
+                    }
+                ),
+            )
         body = next_request(ready_request).model_dump(mode="json")
         if active:
             with pytest.raises(ValueError, match="settle"):
@@ -129,13 +189,36 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         result = await runtime.preparation_call(
             owner.conversation_id, "set_iteration_plan", body, context
         )
-        assert result["phase"] == "executing"
+        assert result["phase"] == "ready"
+        assert result["approval_required"] is True
         assert result["project_id"] == original.project_id
-        assert result["plan_sequence"] == original.plan_sequence + 1
+        assert result["revision"] == original.plan_sequence + 1
+        assert store.project(owner) == original
+        assert not product.load_snapshot().experiment_queue
+        before = json.loads(
+            (await runtime.platform_sdk_context(owner.conversation_id, context))[
+                "PYROMIND_PROJECT_EXECUTIONS"
+            ]
+        )
+        assert all(row["task_id"] != "second" for row in before)
+        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+        assert isinstance(result["revision"], int)
+        confirmation = CreateProjectCommand(
+            command_id="confirm-next-plan",
+            expected_preparation_revision=result["revision"],
+        )
+        receipt = await runtime._create_project(
+            owner.conversation_id, confirmation, context
+        )
+        assert receipt.status == "completed"
+        assert receipt == await runtime._create_project(
+            owner.conversation_id, confirmation, context
+        )
+        assert store.get(owner).phase == "active"
         snapshot = product.load_snapshot()
         assert old in (snapshot.experiment_executions or ())
         assert any(
-            r.task_id == "second" and r.plan_sequence == result["plan_sequence"]
+            r.task_id == "second" and r.plan_sequence == result["revision"]
             for r in snapshot.experiment_executions or ()
         )
         assert len(snapshot.experiment_queue or ()) == 1
@@ -242,7 +325,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
             product, snapshot, project, [], context
         )
         recovered = product.load_snapshot()
-        assert recovered.external_tasks[0].task_id == "431"
+        assert any(task.task_id == "431" for task in recovered.external_tasks)
         assert recovered.experiment_executions is not None
         second = next(
             r for r in recovered.experiment_executions if r.task_id == "second"
@@ -276,14 +359,20 @@ def test_iteration_tool_is_scoped_to_execution_profile():
         ({"platform_task_id": "123"}, ("running",), False),
         ({"platform_task_id": "123"}, ("failed",), True),
         ({"platform_task_ids": ("123", "124")}, ("failed", "running"), False),
+        ({"state": "needs_input"}, (), True),
+        ({"state": "needs_input", "platform_task_id": "123"}, ("running",), False),
+        ({"state": "needs_input", "platform_task_id": "123"}, ("failed",), True),
         ({"state": "running"}, (), False),
+        ({"report_state": "registering"}, (), False),
         ({"role_id": "other"}, (), False),
         ({"plan_attempt": 2}, (), False),
         ({"task_id": "another"}, (), False),
     ],
 )
 def test_previous_preparation_with_verified_retry(changes, external, expected):
-    project: Any = SimpleNamespace(project_id="p", plan_sequence=3)
+    project: Any = SimpleNamespace(
+        project_id="p", plan_sequence=3, superseded_task_ids=()
+    )
     first = ExperimentExecutionView(
         run_id="p:t:1",
         project_id="p",
@@ -321,3 +410,243 @@ def test_previous_preparation_with_verified_retry(changes, external, expected):
     ):
         snapshot.experiment_executions = (old, retry.model_copy(update=patch))
         assert not check(snapshot, project, old)
+
+
+def test_revising_pending_iteration_keeps_the_approved_plan(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+    service = Preparations(store)
+    first = service.set_plan(owner, ready_request, policy, 0)
+    original = store.activate(owner, first.revision, "first-start")
+    pending = service.set_iteration_plan(
+        owner, next_request(ready_request), policy, first.revision
+    )
+    body = next_request(ready_request).model_dump(mode="json")
+    body["plan"]["goal"] = "Revised experiment"
+    revised = service.set_iteration_plan(
+        owner, SetIterationPlan.model_validate(body), policy, pending.revision
+    )
+    assert len(revised.plan_history) == 1
+    assert revised.plan_history[0].plan == original.plan
+    assert store.project(owner) == original
+    with pytest.raises(PlanConflictError):
+        store.activate(owner, pending.revision, "old-draft")
+    assert (
+        store.activate(owner, revised.revision, "revised-start").plan.goal
+        == "Revised experiment"
+    )
+
+
+def test_legacy_extensions_remain_readable_and_confirmable(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+    first = Preparations(store).set_plan(owner, ready_request, policy, 0)
+    legacy = store.save(
+        owner,
+        first.model_copy(
+            update={
+                "plan_extension_version": 1,
+                "plan_extensions": (
+                    PlanExtensionRecord(
+                        approved=False,
+                        request_id="old-round",
+                        extension_version=1,
+                        payload_sha256="a" * 64,
+                        added_task_ids=("first",),
+                        reason="Existing draft",
+                    ),
+                ),
+            }
+        ),
+        first.revision,
+    )
+    original = store.activate(owner, legacy.revision, "old-start")
+    restarted = SQLPreparationStore(store.engine)
+    assert restarted.get(owner).plan_extensions == legacy.plan_extensions
+    assert restarted.project(owner) == original
+    assert original.pending_task_ids == {"first"}
+    with pytest.raises(PlanConflictError):
+        restarted.approve_project_extension(owner, 2)
+    restarted.approve_project_extension(owner, 1)
+    project = restarted.project(owner)
+    assert project is not None
+    assert not project.pending_task_ids
+    assert project.plan == original.plan
+    assert project.plan_sequence == original.plan_sequence
+    assert "extend_project_plan" not in PREPARATION_TOOLS
+
+
+@pytest.mark.parametrize(
+    "state", ["preparing", "needs_input", "running", "waiting_analysis"]
+)
+@pytest.mark.parametrize("external", [None, "running", "failed"])
+def test_approved_replacement_keeps_live_or_unaccounted_jobs_blocking(state, external):
+    project: Any = SimpleNamespace(
+        project_id="p", plan_sequence=1, superseded_task_ids=("obsolete",)
+    )
+    old = ExperimentExecutionView(
+        run_id="p:obsolete:1",
+        project_id="p",
+        plan_sequence=1,
+        task_id="obsolete",
+        task_name="Old task",
+        role_id="main",
+        state=state,
+        report_state="not_started",
+        platform_task_id="old-platform-job",
+    )
+    snapshot: Any = SimpleNamespace(
+        experiment_executions=(old,),
+        external_tasks=()
+        if external is None
+        else (SimpleNamespace(task_id="old-platform-job", status=external),),
+    )
+    expected = state in {"preparing", "needs_input"} and external == "failed"
+    assert (
+        ConversationRuntime._superseded_preparation(snapshot, project, old) is expected
+    )
+
+
+def test_same_round_replacement_is_reviewed_and_retains_original(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+    service = Preparations(store)
+    first = service.set_plan(owner, ready_request, policy, 0)
+    original = store.activate(owner, first.revision, "start")
+    body = next_request(ready_request).model_dump()
+    request = SetIterationPlan.model_validate({**body, "revise_current_round": True})
+    draft = service.set_iteration_plan(owner, request, policy, first.revision)
+    assert draft.phase == "ready"
+    assert store.project(owner) == original
+    assert draft.plan_history[-1].replaced_in_round
+    # Editing the draft must not move the active plan into history twice.
+    revised = service.set_iteration_plan(owner, request, policy, draft.revision)
+    with pytest.raises(PlanConflictError):
+        store.activate(owner, draft.revision, "stale")
+    active = store.activate(owner, revised.revision, "confirmed")
+    assert active.plan.tasks[0].id == "second"
+    assert len(active.plan_history) == 1
+    assert active.plan_history[0].plan == original.plan
+    assert active.plan_history[0].replaced_in_round
+
+
+def test_review_rebinds_frozen_train_and_validation_together(
+    preparation_setup, ready_request
+):
+    from pyromind_runtime.domain.reward_bundle import RewardBundle
+    from pyromind_runtime.domain.versions import SnapshotResult
+
+    store, owner, policy = preparation_setup
+    service = Preparations(store)
+    first = service.set_plan(owner, ready_request, policy, 0)
+    reward = RewardBundle(
+        approval_id="approved",
+        manifest_digest="a" * 64,
+        snapshot=SnapshotResult(storage_ref="/.pyromind-agent/c/reward"),
+        cluster="test",
+    )
+    saved = store.save(
+        owner,
+        first.model_copy(
+            update={
+                "approved_reward": reward,
+                "training_method": "rubric_rl",
+                "reward_approval_id": reward.approval_id,
+            }
+        ),
+        first.revision,
+    )
+    original = store.activate(owner, saved.revision, "first", cluster="test")
+    policy = type(policy).model_validate(
+        {
+            "allowed_roles": [],
+            "workflow_nodes": [
+                {"id": "train", "name": "Train", "tasks": [{"id": "train_run"}]},
+                {"id": "eval", "name": "Eval", "tasks": [{"id": "model_eval"}]},
+            ],
+        }
+    )
+    body = {
+        "revise_current_round": True,
+        "training_method": "rubric_rl",
+        "entry_task_id": "fresh_train",
+        "plan": {
+            "goal": "Check reward signal and validation accuracy",
+            "resources": [
+                {"id": key, "name": key, "storage_path": f"/workspace/{key}.jsonl"}
+                for key in ("train", "val", "old")
+            ],
+            "stages": [
+                {"id": key, "kind": key, "name": key} for key in ("train", "eval")
+            ],
+            "tasks": [
+                {
+                    "id": "fresh_train",
+                    "name": "Train",
+                    "stage_id": "train",
+                    "kind": "train_run",
+                    "inputs": [
+                        {"name": "train_data", "resource_id": "train"},
+                        {"name": "dev_data", "resource_id": "val"},
+                    ],
+                    "outputs": [{"name": "checkpoints", "kind": "model"}],
+                    "validated_workflow_sha256": "b" * 64,
+                    "grpo_zero_signal_steps": 5,
+                    "training_data": {
+                        "splits": {
+                            "train": "/workspace/train.jsonl",
+                            "val": "/workspace/val.jsonl",
+                        },
+                        "train_fields": {
+                            "user_prompt_field": "question",
+                            "assistant_response_field": "gt",
+                        },
+                        "split_unit": "record",
+                    },
+                },
+                {
+                    "id": "score_dev",
+                    "kind": "model_eval",
+                    "name": "Eval",
+                    "stage_id": "eval",
+                    "inputs": [
+                        {
+                            "name": "model",
+                            "task_id": "fresh_train",
+                            "output_name": "checkpoints",
+                        },
+                        {"name": "eval_dataset", "resource_id": "old"},
+                    ],
+                },
+            ],
+            "edges": [{"source": "train", "target": "eval"}],
+        },
+    }
+    checks: JsonObject = {
+        "splits": {"train": {"sha256": "d" * 64}, "val": {"sha256": "e" * 64}}
+    }
+
+    def propose():
+        return service.set_iteration_plan(
+            owner,
+            SetIterationPlan.model_validate(body),
+            policy,
+            saved.revision,
+            training_verifier=lambda _: checks,
+        )
+
+    with pytest.raises(ValueError, match="reviewed validation"):
+        propose()
+    body["plan"]["tasks"][1]["inputs"][1]["resource_id"] = "val"
+    draft = propose()
+    assert store.project(owner) == original
+    assert draft.training_data_checks == {"fresh_train": checks}
+    activated = store.activate(owner, draft.revision, "confirmed", cluster="test")
+    assert activated.reward_bundle == reward
+    assert activated.plan.tasks[0].grpo_zero_signal_steps == 5
+    assert activated.plan.tasks[0].validated_workflow_sha256 == "b" * 64
+    assert activated.plan_history[-1].replaced_in_round
+    assert store.get(owner).training_data_checks == draft.training_data_checks
