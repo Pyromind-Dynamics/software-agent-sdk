@@ -35,12 +35,22 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
-用户未指定基模时，先复用当前已核实的模型信息；不足时定向查询当前环境的 Clone Model
-候选，或检查 `/workspace/models/` 下可用的基模。已有可信候选不必重复探测两处。
-缓存模型需核对模态、权重完整性及基模来源，不能仅凭目录名或 config.json 排除历史微调产物。
-训练基模未指定时，用 ask_user 列出已核实的合适候选，推荐项在前，简述任务适配性和资源取舍。
-允许用户指定其他来源，等用户选定后再执行 Init。已有完整缓存可直接复用。
-没有合适候选时说明缺口，请用户提供模型来源，不编造候选。
+用户未指定基模时，运行以下查询，合并本轮当前集群的缓存和中心仓候选：
+
+```bash
+find /workspace/models/ -name config.json -print
+"$PYROMIND_SDK_PYTHON" - <<'PY'
+from pyromind_sdk import PyroMindAPIClient
+with PyroMindAPIClient(max_retries=0) as client:
+    node = client.studio.get_node_info(names="CloneAndCacheModel")["CloneAndCacheModel"]
+    print(node["input"]["required"]["model"][1]["enum"])
+PY
+```
+
+缓存需核对来源、模态和权重完整性，排除历史微调产物。同一模型的同一版本、精度合并来源，优先复用完整缓存。
+单侧查询失败时说明覆盖范围，继续使用已核实的候选。
+按任务适配性、训练成本和可用资源排序，用 ask_user 推荐少量候选并说明取舍。还有候选时提供“查看更多模型”，
+允许自选来源。无合适候选时说明缺口。等用户选定基模后再执行 Init。
 
 需要核对 GPU 可用性时，按 inference-evaluation 约定调用
 `get_available_gpu`；已知会话集群时传完整 `expected_cluster`。

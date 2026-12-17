@@ -162,6 +162,7 @@ for (const stop of [true, false]) {
     const server = createServer(async (request, response) => {
       const body = await readJson(request);
       calls++;
+      assert.match(JSON.stringify(body), /Local inference supports requests without credentials/);
       if (calls > 1) assert.match(JSON.stringify(body), /STOP/);
       sendText(response, stop && calls > 1 ? "STOP" : `print(${calls})`);
     });
