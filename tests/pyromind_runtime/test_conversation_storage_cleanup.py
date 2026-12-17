@@ -21,7 +21,11 @@ from pyromind_runtime.application.conversation_storage_inventory import (
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.echomind_chat import CHAT_PREFIX, MANAGER_PROFILE
+from pyromind_runtime.domain.echomind_chat import (
+    CHAT_PREFIX,
+    CHAT_PROFILE,
+    MANAGER_PROFILE,
+)
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
@@ -448,6 +452,68 @@ def test_sqlite_cleanup_partial_failure_retry_and_local_cleanup(tmp_path):
     assert not (tmp_path / "conv-retry" / "pi").exists()
     assert not (tmp_path / f"{CHAT_PREFIX}conv-retry").exists()
     assert (tmp_path / "conv-retry" / "product" / "meta.json").is_file()
+
+
+@pytest.mark.parametrize(
+    ("linked_chat", "task_run_id", "action"),
+    [
+        (False, None, "取消并暂停"),
+        (True, None, "取消并暂停"),
+        (False, "background-task", "取消提问"),
+    ],
+)
+async def test_pending_question_blocks_preview_and_both_deletions(
+    tmp_path, linked_chat, task_run_id, action
+):
+    cid = "conv-question"
+    manager = _seed_conversation(
+        tmp_path, cid, status="running" if task_run_id else "idle"
+    )
+    deleter = FakeDeleter()
+    runtime = ConversationRuntime(
+        tmp_path, Mock(), storage_deleter_factory=lambda owner, cluster, ctx: deleter
+    )
+    ctx = RequestContext(user_id="u1", profile_id=MANAGER_PROFILE, x_cluster="c1")
+    store = manager
+    target = cid
+    if linked_chat:
+        target = CHAT_PREFIX + cid
+        store = FileProductStore(tmp_path / target)
+        store.create(
+            ConversationSnapshot(
+                conversation_id=target,
+                status="idle",
+                capabilities=HarnessCapabilities(),
+            ),
+            user_id="u1",
+            profile_id=CHAT_PROFILE,
+            harness_id="pi",
+        )
+    store.append(
+        ProductEvent(
+            conversation_id=target,
+            type="input.requested",
+            run_id="question",
+            payload={
+                "request_id": "q1",
+                "task_run_id": task_run_id,
+                "questions": [{"id": "sample", "prompt": "请选择数据集"}],
+            },
+        )
+    )
+    preview = await runtime.preview_echomind_storage_cleanup(cid, ctx)
+    assert action in (preview.blocked or "")
+    assert not preview.confirmation
+    for delete in (
+        runtime.delete_echomind_conversation,
+        runtime.start_echomind_storage_cleanup,
+    ):
+        with pytest.raises(ProductRuntimeError) as caught:
+            await delete(cid, ctx)
+        assert caught.value.code == "conversation_busy"
+        assert caught.value.message == preview.blocked
+    assert not manager.is_workspace_archived()
+    assert not deleter.calls
 
 
 async def test_runtime_storage_cleanup_blocks_busy_non_owner_and_is_idempotent(

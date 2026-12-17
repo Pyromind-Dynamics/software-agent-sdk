@@ -292,6 +292,11 @@ async def test_delete_echomind_conversation_archives_its_projects(tmp_path) -> N
             busy.status_code == 409
             and busy.json()["detail"]["code"] == "conversation_busy"
         )
+        blocked = await client.get(preview_url)
+        assert blocked.status_code == 200
+        assert blocked.json()["blocked"] == busy.json()["detail"]["message"]
+        assert "正在执行或排队" in blocked.json()["blocked"]
+        assert not blocked.json().get("confirmation")
         assert not store.is_workspace_archived()
         store.append(
             ProductEvent(

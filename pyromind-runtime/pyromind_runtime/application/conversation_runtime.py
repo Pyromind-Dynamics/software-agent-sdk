@@ -15432,11 +15432,40 @@ class ConversationRuntime:
             }
         )
 
+    async def _deletion_snapshot(
+        self, store: FileProductStore
+    ) -> tuple[ConversationSnapshot, str | None]:
+        """Check the manager and its linked chat before preview or deletion."""
+        main = await asyncio.to_thread(store.load_snapshot)
+        chat = self._store(CHAT_PREFIX + main.conversation_id)
+        snapshots = [main]
+        if chat.metadata_path.is_file():
+            snapshots.append(await asyncio.to_thread(chat.load_snapshot))
+        for snapshot in snapshots:
+            active = self._active.get(snapshot.conversation_id)
+            if (
+                snapshot.active_run_id
+                or snapshot.status in {"running", "waiting_for_external_task"}
+                or snapshot.experiment_queue
+                or any(
+                    task.status in {"pending", "running", "waiting"}
+                    for task in snapshot.external_tasks
+                )
+                or any(job.status == "queued" for job in snapshot.stage_analyses)
+                or (active and not self._is_releasable(active))
+            ):
+                if snapshot.foreground_inputs:
+                    return main, "有待回答的问题。请先点击「取消并暂停」，再删除会话。"
+                if snapshot.pending_inputs:
+                    return main, "任务正在等待回答。请先点击「取消提问」，再尝试删除。"
+                return main, "有任务正在执行或排队。请先停止任务或等待结束后再删除。"
+        return main, None
+
     async def preview_echomind_storage_cleanup(
         self, conversation_id: str, context: RequestContext
     ) -> ConversationStorageInventory:
         store = await self._authorized_store(conversation_id, context)
-        snapshot = await asyncio.to_thread(store.load_snapshot)
+        snapshot, blocked = await self._deletion_snapshot(store)
         plan, other_plans = (
             await self._plan_io(
                 self._preparations.store.storage_reference_plans, store.plan_owner()
@@ -15449,6 +15478,8 @@ class ConversationRuntime:
         if plan is None and snapshot.preparation:
             plan = snapshot.preparation.plan
         inventory = conversation_storage_inventory(snapshot, plan, other_plans)
+        if blocked:
+            return inventory.model_copy(update={"blocked": blocked})
         if not self._project_flywheel:
             return inventory
         lifecycle = self._project_flywheel.lifecycle
@@ -15542,35 +15573,10 @@ class ConversationRuntime:
                 expected_command_bytes = (
                     await asyncio.to_thread(store.commands_path.stat)
                 ).st_size
-                chat = self._store(CHAT_PREFIX + conversation_id)
-                expected_sequence = 0
-                main_snapshot: ConversationSnapshot | None = None
-                sessions = (store, chat) if chat.metadata_path.is_file() else (store,)
-                for session in sessions:
-                    snapshot = await asyncio.to_thread(session.load_snapshot)
-                    if session is store:
-                        expected_sequence = snapshot.through_seq
-                        main_snapshot = snapshot
-                    active = self._active.get(snapshot.conversation_id)
-                    if (
-                        snapshot.active_run_id
-                        or snapshot.status in {"running", "waiting_for_external_task"}
-                        or snapshot.experiment_queue
-                        or any(
-                            task.status in {"pending", "running", "waiting"}
-                            for task in snapshot.external_tasks
-                        )
-                        or any(
-                            job.status == "queued" for job in snapshot.stage_analyses
-                        )
-                        or (active and not self._is_releasable(active))
-                    ):
-                        raise ProductRuntimeError(
-                            "conversation_busy",
-                            "会话仍有正在执行或排队的任务，请结束任务后再删除。",
-                        )
-
-                assert main_snapshot is not None
+                main_snapshot, blocked = await self._deletion_snapshot(store)
+                if blocked:
+                    raise ProductRuntimeError("conversation_busy", blocked)
+                expected_sequence = main_snapshot.through_seq
                 plan, other_plans = (
                     await self._plan_io(
                         self._preparations.store.storage_reference_plans,
@@ -15848,29 +15854,10 @@ class ConversationRuntime:
             expected_command_bytes = (
                 await asyncio.to_thread(store.commands_path.stat)
             ).st_size
-            chat = self._store(CHAT_PREFIX + conversation_id)
-            expected_sequence = 0
-            sessions = (store, chat) if chat.metadata_path.is_file() else (store,)
-            for session in sessions:
-                snapshot = await asyncio.to_thread(session.load_snapshot)
-                if session is store:
-                    expected_sequence = snapshot.through_seq
-                active = self._active.get(snapshot.conversation_id)
-                if (
-                    snapshot.active_run_id
-                    or snapshot.status in {"running", "waiting_for_external_task"}
-                    or snapshot.experiment_queue
-                    or any(
-                        task.status in {"pending", "running", "waiting"}
-                        for task in snapshot.external_tasks
-                    )
-                    or any(job.status == "queued" for job in snapshot.stage_analyses)
-                    or (active and not self._is_releasable(active))
-                ):
-                    raise ProductRuntimeError(
-                        "conversation_busy",
-                        "会话仍有正在执行或排队的任务，请结束任务后再删除。",
-                    )
+            snapshot, blocked = await self._deletion_snapshot(store)
+            if blocked:
+                raise ProductRuntimeError("conversation_busy", blocked)
+            expected_sequence = snapshot.through_seq
 
             def archive() -> bool:
                 with project_guard() if project_guard else contextlib.nullcontext():
