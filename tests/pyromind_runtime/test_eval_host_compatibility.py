@@ -86,7 +86,9 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
         preparation_store=store,
     )
     adapter.set_preparation_handler(
-        runtime.preparation_call, runtime.preparation_revision
+        runtime.preparation_call,
+        runtime.preparation_revision,
+        runtime.preparation_review,
     )
     adapter.set_version_handler(runtime.version_call, AsyncMock())
     adapter.set_workflow_preparer(runtime.prepare_workflow_execution)
@@ -165,6 +167,12 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             expected_tools = set(session.config["tool_allowlist"]) - native
             echo_sdk_tools = {"get_available_gpu", "run_checkpoint_eval"}
             assert echo_sdk_tools <= expected_tools
+            reviews = [
+                spec["name"]
+                for spec in adapter._tool_specs(session)
+                if spec.get("interactive")
+            ]
+            assert reviews == ["review_iteration_reward"]
             assert {item["name"] for item in adapter._tool_specs(session)} == (
                 expected_tools - echo_sdk_tools
             )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 import shlex
@@ -18,6 +19,7 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorStartupUnconfirmed,
     ActorTransport,
     ActorWorkspace,
+    _transient,
 )
 from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
@@ -37,6 +39,9 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     resource_files,
     sync_debug_budget,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 _FORK_SCRIPT = """\
@@ -117,6 +122,25 @@ def prepare_actor_workspace(
             workspace.checked_command(f"rm -f -- {shlex.quote(workflow_path)}")
     prepare_actor_resources(
         workspace, resource_files(resource_roots, workspace.working_dir)
+    )
+
+
+def _retryable_setup_error(error: httpx.HTTPError) -> bool:
+    if not _transient(error):
+        return False
+    try:
+        request = error.request
+    except RuntimeError:
+        return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+    path = request.url.path
+    return (
+        (request.method == "GET" and path.endswith("/readyz"))
+        or (request.method == "PUT" and path.endswith("/files"))
+        or (
+            request.method == "POST"
+            and path.endswith("/exec")
+            and isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout))
+        )
     )
 
 
@@ -201,18 +225,40 @@ class FixedActorExecutionManager:
             "REQUESTS_CA_BUNDLE": self._sdk_ca_bundle,
         }
 
-    async def processor_python(self) -> str | None:
-        python = "/opt/pyromind/processor-venv/bin/python"
+    async def terminal_interpreters(
+        self, context: ToolExecutionContext, files: PiSessionFiles
+    ) -> tuple[str, str | None]:
+        python = await self.sdk_python(context, files)
+        processor = "/opt/pyromind/processor-venv/bin/python"
+        workspace = self._prepared.get(context.conversation_id)
+        transport = workspace.transport if workspace else self._transport
+        marker = str(PurePosixPath(python).parent.parent / ".ready")
+        # The Actor mount survives a restart, but its SDK environment in /tmp may not.
+        probe = (
+            f"test -x {shlex.quote(python)} && test -f {shlex.quote(marker)} "
+            "|| echo sdk-missing; "
+            f"test -x {shlex.quote(processor)}"
+        )
         try:
             result = await asyncio.to_thread(
-                self._transport.execute,
-                shlex.join(["test", "-x", python]),
-                DEFAULT_MOUNT_PATH,
-                10,
+                transport.execute, probe, DEFAULT_MOUNT_PATH, 10
             )
-        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError):
-            return None
-        return python if result.exit_code == 0 else None
+        except httpx.HTTPError as error:
+            if workspace is not None and _retryable_setup_error(error):
+                python = await self.sdk_python(context, files, stale=workspace)
+            elif isinstance(
+                error, httpx.HTTPStatusError
+            ) and error.response.status_code in {401, 403}:
+                raise
+            return python, None
+        except (ActorStartupUnconfirmed, TimeoutError):
+            return python, None
+        if result.stdout.strip() == "sdk-missing" and workspace is not None:
+            logger.info(
+                "actor.sdk_cache_missing conversation_id=%s", context.conversation_id
+            )
+            python = await self.sdk_python(context, files, stale=workspace)
+        return python, processor if result.exit_code == 0 else None
 
     def _workspace(
         self, conversation_id: str, actor_target: str | None = None
@@ -286,7 +332,20 @@ class FixedActorExecutionManager:
                     "Restore its original route or start a new conversation."
                 )
             pending = files.load_pending_sandbox_staging()
-            self._prepare(workspace, pending or {})
+            try:
+                self._prepare(workspace, pending or {})
+            except ActorStartupUnconfirmed as error:
+                # Plain attachment only ensures directories and versioned resources
+                # under a file lock. Never repeat a fork or workflow staging.
+                if pending is not None:
+                    raise
+                logger.warning(
+                    "actor.attach_reconnect conversation_id=%s run_id=%s status=%s",
+                    conversation_id,
+                    error.run_id,
+                    error.http_status,
+                )
+                self._prepare(workspace, {})
             if record is None:
                 _atomic_json(
                     files.directory / "actor-workspace.json", self._endpoint(workspace)
@@ -304,15 +363,21 @@ class FixedActorExecutionManager:
     ) -> ActorWorkspace:
         key = context.conversation_id
         async with self._locks.setdefault(key, asyncio.Lock()):
-            pending = files.load_pending_sandbox_staging()
-            if key not in self._prepared or pending is not None or refresh:
-                self._prepared.pop(key, None)
-                self._interpreters.pop(key, None)
-                self._debug_paths.pop(key, None)
-                workspace = await asyncio.to_thread(self._attach, key, files)
-                await context.record_resource("actor", workspace.transport.actor_target)
-                self._prepared[key] = workspace
-            return self._prepared[key]
+            return await self._workspace_locked(context, files, refresh=refresh)
+
+    async def _workspace_locked(
+        self, context: ToolExecutionContext, files: PiSessionFiles, *, refresh: bool
+    ) -> ActorWorkspace:
+        key = context.conversation_id
+        pending = files.load_pending_sandbox_staging()
+        if key not in self._prepared or pending is not None or refresh:
+            self._prepared.pop(key, None)
+            self._interpreters.pop(key, None)
+            self._debug_paths.pop(key, None)
+            workspace = await asyncio.to_thread(self._attach, key, files)
+            await context.record_resource("actor", workspace.transport.actor_target)
+            self._prepared[key] = workspace
+        return self._prepared[key]
 
     async def ensure(
         self,
@@ -333,17 +398,37 @@ class FixedActorExecutionManager:
             ) from exc
 
     async def sdk_python(
-        self, context: ToolExecutionContext, files: PiSessionFiles
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        stale: ActorWorkspace | None = None,
     ) -> str:
-        workspace = await self.workspace(context, files)
         key = context.conversation_id
-        async with self._locks[key]:
-            cached = self._interpreters.get(key)
-            if cached:
-                return cached
-            python = await asyncio.to_thread(prepare_actor_sdk, workspace)
-            self._interpreters[key] = python
-            return python
+
+        async def prepare(refresh: bool) -> str:
+            workspace = await self._workspace_locked(context, files, refresh=refresh)
+            if key not in self._interpreters:
+                self._interpreters[key] = await asyncio.to_thread(
+                    prepare_actor_sdk, workspace
+                )
+            return self._interpreters[key]
+
+        async with self._locks.setdefault(key, asyncio.Lock()):
+            try:
+                return await prepare(
+                    stale is not None and self._prepared.get(key) is stale
+                )
+            except httpx.HTTPError as error:
+                if stale is not None or not _retryable_setup_error(error):
+                    raise
+                logger.warning(
+                    "actor.sdk_reconnect conversation_id=%s error=%s",
+                    key,
+                    type(error).__name__,
+                )
+            await asyncio.sleep(0.5)
+            return await prepare(True)
 
     async def _debug_budget(
         self,

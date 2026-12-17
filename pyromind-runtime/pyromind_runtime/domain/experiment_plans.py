@@ -144,11 +144,31 @@ class CompletionCondition(ContractModel):
 
 
 class ExperimentTask(ContractModel):
+    validated_workflow_sha256: str | None = Field(
+        default=None,
+        pattern=r"^[0-9a-f]{64}$",
+        exclude_if=lambda value: value is None,
+        description="For an already validated frozen GRPO graph, pin the digest "
+        "from validate_workflow_dsl for user confirmation.",
+    )
+    grpo_zero_signal_steps: int | None = Field(
+        default=None,
+        ge=1,
+        le=100,
+        strict=True,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Opt in only with user approval for frozen GRPO. Require step logs "
+            "and trainer state. Abort on missing evidence, non-finite metrics "
+            "or an all-zero reward, reward_std and grad_norm during this window."
+        ),
+    )
     training_data: TrainingDataSpec | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="SFT input files, actual reader fields and split isolation rule. "
-        "Required for new SFT plans; Runtime verifies existing inputs before review.",
+        description="SFT or GRPO files, reader fields and split isolation rule. "
+        "Required for SFT and same-round frozen GRPO revisions. "
+        "Runtime verifies existing inputs before review.",
     )
     requires_dataset_studio: bool = Field(
         default=False,

@@ -22,6 +22,8 @@ def _scorer_commands(nodes: object, script: str) -> Iterator[list[str]]:
         if not isinstance(command, str) or script not in command:
             continue
         arguments = shlex.split(command)
+        if arguments and arguments[0].startswith("{{pyromind.runtime:"):
+            arguments = arguments[1:]
         if (
             len(arguments) >= 2
             and arguments[0] == "python3"
@@ -30,8 +32,12 @@ def _scorer_commands(nodes: object, script: str) -> Iterator[list[str]]:
             yield arguments
 
 
+def prediction_scorers(nodes: object) -> Iterator[list[str]]:
+    return _scorer_commands(nodes, "evaluate_predictions.py")
+
+
 def has_prediction_scorer(nodes: object) -> bool:
-    return any(_scorer_commands(nodes, "evaluate_predictions.py"))
+    return any(prediction_scorers(nodes))
 
 
 @dataclass(frozen=True)
@@ -80,7 +86,9 @@ class InitInference:
         }
 
 
-def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
+def init_inference(
+    nodes: object, conversation_id: str, *, frozen: bool = False
+) -> InitInference | None:
     """Recognize one built-in Init command scoped to this conversation."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", conversation_id):
         return None
@@ -91,20 +99,24 @@ def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
         run_id = str(UUID(args["--run-id"]))
         output = args["--output-dir"]
         source = to_agent_storage_path(args["--dataset-path"])
+        if output != to_agent_storage_path(output):
+            return None
     except (ValueError, KeyError):
         return None
-    outputs = (
-        f"{WORKSPACE_ROOT}/.pyromind-agent/{conversation_id}/public_data/init/runs/{run_id}",
-        f"{WORKSPACE_ROOT}/agent-runs/{conversation_id}/baseline/{run_id}",
-    )
+    public = f"{WORKSPACE_ROOT}/.pyromind-agent/{conversation_id}/public_data"
+    baseline = f"{WORKSPACE_ROOT}/agent-runs/{conversation_id}/baseline/{run_id}"
+    # The staging root is caller-selected. The leaf identifies the run.
+    path = PurePosixPath(output)
+    if output != baseline and not (path.is_relative_to(public) and path.name == run_id):
+        return None
     if (
         len(args) != len(flags)
         or args.get("--endpoint") != "$param"
         or not args.get("--model-reference")
-        or "--frozen-reward" in args
+        or ("--frozen-reward" in args) != frozen
+        or (frozen and args["--frozen-reward"] != f"{output}/frozen_reward.json")
         or "--business-scoring" in args
         or args["--run-id"] != run_id
-        or output not in outputs
         or command[1] != f"{output}/evaluate_inference.py"
         or args["--dataset-path"] != source
         or args.get("--dataset-config") != f"{output}/dataset_config.json"
@@ -113,6 +125,44 @@ def init_inference(nodes: object, conversation_id: str) -> InitInference | None:
     ):
         return None
     return InitInference(run_id=run_id, output_dir=output, input_path=source)
+
+
+def iteration_inference(graph: dict, conversation_id: str) -> InitInference | None:
+    """Only the built-in, two-node validation graph may create an iteration Init."""
+    nodes = graph.get("nodes")
+    edges = graph.get("edges")
+    if (
+        not isinstance(nodes, list)
+        or len(nodes) != 2
+        or not isinstance(edges, list)
+        or len(edges) != 1
+        or not isinstance(edges[0], dict)
+        or any(
+            not isinstance(n, dict)
+            or not n.get("id")
+            or not isinstance(n.get("data"), dict)
+            or not n["data"].get("nodeType")
+            for n in nodes
+        )
+    ):
+        return None
+    serving, scoring = sorted(
+        nodes, key=lambda n: n["data"]["nodeType"] != "VLLMInference"
+    )
+    edge = edges[0]
+    if (
+        serving["data"]["nodeType"] != "VLLMInference"
+        or scoring["data"]["nodeType"] != "CustomCommandCPUNode"
+        or edge.get("source") != serving["id"]
+        or edge.get("target") != scoring["id"]
+        or edge.get("sourceHandle") != "endpoint"
+        or edge.get("targetHandle") != "param"
+    ):
+        return None
+    try:
+        return init_inference(nodes, conversation_id, frozen=True)
+    except ValueError:
+        return None
 
 
 def inference_runtime_paths(nodes: object) -> tuple[str, ...]:

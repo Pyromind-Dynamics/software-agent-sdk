@@ -1,25 +1,48 @@
+import hashlib
+import json
+from dataclasses import replace
+from unittest.mock import Mock
+from uuid import uuid4
+
 import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.training_data import TrainingDataSpec
+from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
     checkpoint_watch_task,
     uses_managed_checkpoint_eval,
 )
 from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.application.versions import Versions
+from pyromind_runtime.domain.commands import InputResponseCommand
+from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import PlanInput
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
+    CaseReviewReceipt,
     PreparationBaseline,
     PreparationState,
     SetIterationPlan,
     SetPreparationPlan,
 )
-from pyromind_runtime.domain.reward_bundle import RewardBundle
+from pyromind_runtime.domain.reward_bundle import RewardBundle, RewardReview
 from pyromind_runtime.domain.versions import SnapshotResult
+from pyromind_runtime.infrastructure.file_artifact_snapshots import (
+    FileArtifactSnapshots,
+)
+from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
+    CheckpointEvaluations,
+)
+from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
+from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.storage import EvaluationStorage
 
+from .fake_adapter import FakeAdapter
 from .test_model_evaluation_plan import _post_training_project
 from .test_preparation import preparation_setup as preparation_setup
 
@@ -232,4 +255,256 @@ def test_frozen_iteration_keeps_approved_studio_plan_in_history(frozen_plan):
         require_checkpoint_eval=True,
     )
     assert iteration.plan_history[0].plan == original.plan == request.plan
+    assert iteration.phase == "ready" and store.project(owner) == original
+    store.activate(owner, iteration.revision, "confirm", cluster=original.cluster)
     assert uses_managed_checkpoint_eval(store.project(owner))
+
+
+async def test_revised_reward_switches_only_with_verified_init(
+    frozen_plan, tmp_path, monkeypatch
+):
+    store, owner, policy = frozen_plan
+    scope = owner.conversation_id
+    ctx = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    raw = b'{"id":"first","prediction":"ok"}\n{"id":"second","prediction":"bad"}\n'
+    digest = hashlib.sha256(raw).hexdigest()
+    state = store.get(owner)
+    baseline = state.baseline.model_copy(update={"predictions_sha256": digest})
+    store.save(owner, state.model_copy(update={"baseline": baseline}), state.revision)
+    first = Preparations(store).set_plan(
+        owner, _request(), policy, 2, require_checkpoint_eval=True
+    )
+    original = store.activate(owner, first.revision, "start", cluster="test")
+    snapshots = FileArtifactSnapshots(tmp_path / "artifacts")
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.side_effect = lambda path: snapshots.path(path, ctx).read_bytes()
+    adapter = FakeAdapter()
+    adapter.capabilities = adapter.capabilities.model_copy(
+        update={"user_input_reply": True}
+    )
+    runtime = ConversationRuntime(
+        tmp_path / "conversations",
+        adapter,
+        preparation_store=store,
+        versions=Versions(SQLiteVersionStore(tmp_path / "versions.db"), snapshots),
+        evaluation_storage_factory=lambda _: storage,
+    )
+    runtime.checkpoint_evaluations = CheckpointEvaluations(tmp_path)
+    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda _: None)
+    tool = "review_iteration_reward"
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / "conversations" / scope),
+                user_input_enabled=True,
+                preparation_policy=policy,
+                tool_allowlist=(tool, "set_iteration_plan", "run_checkpoint_eval"),
+            ),
+            ctx,
+        )
+        await runtime._ensure_active(scope, ctx)
+        folder = tmp_path / "conversations" / scope / "public_data/rubric_work"
+        folder.mkdir(parents=True, exist_ok=True)
+        html = "<p>ok</p>"
+        (folder / "case.html").write_text(html)
+        (folder / "task_prompt.md").write_text(baseline.request.task_prompt)
+        (folder / "rubric.json").write_text(
+            '{"items":[{"criterion":"exact"}],"aggregation":"mean"}'
+        )
+        (folder / "reward.py").write_text(
+            "def parse_record(row): return row\n"
+            "def score_case(case, response): return float(response == 'ok')\n"
+            "def studio_reward(completions, **kw):\n"
+            "    return [score_case({}, c) for c in completions]"
+        )
+        batch = json.dumps(
+            dict(
+                baseline_run_id=baseline.run_id,
+                predictions_sha256=digest,
+                cases=[
+                    {
+                        "case_id": "first",
+                        "overall_score": 1,
+                        "html_artifact": {
+                            "path": "public_data/rubric_work/case.html",
+                            "sha256": hashlib.sha256(html.encode()).hexdigest(),
+                        },
+                        "criteria": [
+                            dict(
+                                id="exact",
+                                label="exact",
+                                levels=["0", "1"],
+                                machine_level="1",
+                                reason="ok",
+                            )
+                        ],
+                    }
+                ],
+            )
+        )
+        (folder / "batch.json").write_text(batch)
+        args: JsonObject = dict(
+            batch_path="public_data/rubric_work/batch.json",
+            batch_sha256=hashlib.sha256(batch.encode()).hexdigest(),
+            candidate_directory=".",
+        )
+        with pytest.raises(PermissionError):
+            await runtime.preparation_review(
+                scope, tool, args, "foreign", replace(ctx, profile_id="other")
+            )
+        card = await runtime.preparation_review(scope, tool, args, "r2", ctx)
+        assert card.request and not store.get(owner).next_reward
+        assert store.project(owner) == original
+        product = runtime._store(scope)
+        product.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="input.requested",
+                payload={"request_id": "r2", **card.request.model_dump(mode="json")},
+            )
+        )
+        await runtime.submit_command(
+            scope,
+            InputResponseCommand.model_validate(
+                dict(
+                    request_id="r2",
+                    command_id="approve",
+                    status="answered",
+                    answers=[
+                        dict(question_id="first", option_id="correct"),
+                        dict(question_id="reward_bundle", option_id="approve"),
+                    ],
+                )
+            ),
+            ctx,
+        )
+        approved = store.get(owner)
+        reward = approved.next_reward
+        assert reward and reward.approval_result() == card.accepted_result
+        assert store.project(owner) == original
+        env = await runtime.platform_sdk_context(scope, ctx)
+        assert env["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
+        contexts = json.loads(env["PYROMIND_TASK_CONTEXTS"])
+        assert "evaluation" not in contexts
+        correlation = product.resolve_task_correlation(contexts["baseline_score"])
+        ctx = replace(ctx, preparation_revision=approved.revision)
+        request = _request().plan.model_dump(mode="json")
+        request["tasks"][0]["id"] = "second_train"
+        body: JsonObject = dict(
+            plan=request,
+            entry_task_id="second_train",
+            reward_approval_id=reward.approval_id,
+        )
+
+        async def advance():
+            return await runtime.preparation_call(
+                scope, "set_iteration_plan", body, ctx
+            )
+
+        with pytest.raises(ValueError, match="baseline_score"):
+            await advance()
+        run_id = str(uuid4())
+        output = f"/agent-runs/{scope}/scores/{run_id}"
+        body["baseline_score"] = dict(run_id=run_id, task_id="200", output_dir=output)
+        with pytest.raises(ValueError, match="callback"):
+            await advance()
+        await runtime.deliver_external_task_status(
+            scope,
+            task_id="200",
+            status="succeeded",
+            correlation=correlation,
+            trusted_platform=True,
+            auto_run=False,
+        )
+        folder = snapshots.path(output, ctx)
+        (folder / "steps/0").mkdir(parents=True)
+        source = snapshots.path("/init/predictions.jsonl", ctx)
+        source.parent.mkdir()
+        source.write_bytes(raw)
+        (folder / "steps/0/predictions.jsonl").write_bytes(
+            raw.replace(b'"}', b'","overall_score":1}')
+        )
+        result = dict(
+            run_id=run_id,
+            reward_manifest_sha256="a" * 64,
+            steps=[
+                dict(
+                    role="baseline",
+                    metrics=dict(
+                        source_sha256=digest, request_count=0, completed_scores=2
+                    ),
+                )
+            ],
+        )
+        (folder / "batch_result.json").write_text(json.dumps(result))
+        with pytest.raises(ValueError, match="differs from the approved"):
+            await advance()
+        assert store.project(owner) == original
+        result["reward_manifest_sha256"] = reward.manifest_digest
+        (folder / "batch_result.json").write_text(json.dumps(result))
+        await advance()
+        proposed = store.get(owner)
+        assert proposed.phase == "ready" and store.project(owner) == original
+        store.activate(owner, proposed.revision, "confirm", cluster=original.cluster)
+        project = store.project(owner)
+        assert project.project_id == original.project_id
+        assert project.plan_sequence == original.plan_sequence + 1
+        assert project.reward_bundle == reward
+        assert uses_managed_checkpoint_eval(project)
+        assert project.baseline.scoring.run_id == run_id
+        binding = await runtime.evaluation_reward(scope, ctx)
+        assert binding and binding["manifest_sha256"] == reward.manifest_digest
+        final = store.get(owner)
+        assert not final.next_reward
+        assert final.plan_history[0].baseline_score == baseline.scoring
+        assert (
+            final.plan_history[0].reward_approval_id
+            == original.reward_bundle.approval_id
+        )
+    finally:
+        await runtime.close()
+
+
+def test_resume_legacy_iteration_review_keeps_active_reward_separate(frozen_plan):
+    store, owner, _ = frozen_plan
+    state = store.get(owner)
+    current = state.approved_reward
+    candidate = current.model_copy(update={"approval_id": "next"})
+    legacy = state.model_copy(
+        update={
+            "project_id": "project",
+            "training_method": "rubric_rl",
+            "active_plan_sequence": 2,
+            "revision": 4,
+            "reward_approval_id": current.approval_id,
+            "next_reward_approval_id": candidate.approval_id,
+            "case_review": CaseReviewReceipt(
+                request_id="next",
+                baseline_run_id="init",
+                batch_digest="a" * 64,
+                case_ids=("first",),
+            ),
+            "reward_review": RewardReview(request_id="next", bundle=candidate),
+        }
+    )
+    restored = PreparationState.model_validate_json(legacy.model_dump_json())
+    request = SetIterationPlan.model_validate(
+        {
+            **_request().model_dump(),
+            "reward_approval_id": "next",
+            "start_execution": True,
+        }
+    )
+    assert restored.plan_sequence == 2
+    assert restored.iteration_bundle(request) == candidate
+    assert restored.reward_for_plan() == current
+    reuse = request.model_copy(update={"reward_approval_id": current.approval_id})
+    assert restored.iteration_bundle(reuse) is None
+    unapproved = restored.model_copy(update={"next_reward_approval_id": None})
+    with pytest.raises(ValueError, match="reward_approval_id"):
+        unapproved.iteration_bundle(request)

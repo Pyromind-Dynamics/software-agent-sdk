@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 
 from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
+    TRAINING_SPLIT_INPUTS,
     check_inference_receipt,
     checkpoint_training_validation,
     frozen_checkpoint_training,
@@ -20,7 +21,11 @@ from pyromind_runtime.application.model_evaluation_plan import (
 from pyromind_runtime.application.stage_analysis import artifact_belongs_to_execution
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
-from pyromind_runtime.domain.experiment_plans import ExperimentTask
+from pyromind_runtime.domain.experiment_plans import (
+    ExperimentContext,
+    ExperimentTask,
+    PlanInput,
+)
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import ProjectView
@@ -486,14 +491,23 @@ def delivery_rows(
                     else "in_progress",
                     "platform_task_id": retry.selected,
                 }
+        task = tasks.get(task_id)
+        if run.training_artifacts_verified:
+            # The ledger still describes Studio's exit. Only this verified attempt
+            # can supply the completed model to the report and downstream tasks.
+            row = {**row, "business_status": "completed"}
         if (
             row.get("business_status") == "pending"
             and (run.stage_snapshot or {}).get("kind") == "dataset"
             and not _platform_task_ids(run)
         ):
-            # Keep an explicit request for a first Studio submission visible even
-            # when an older local completion supplied verified files and a report.
-            continue
+            # Only a real export can be reopened for its first Studio submission.
+            if (
+                not task
+                or not task.requires_dataset_studio
+                or project.needs_dataset_studio(task)
+            ):
+                continue
         if (
             run.report_input_paths
             and run.report_state != "ready"
@@ -546,7 +560,6 @@ def delivery_rows(
                 "business_status": "completed",
                 "verified_outputs": run.delivery_outputs,
             }
-        task = tasks.get(task_id)
         studio_dir = (dataset_output_dirs or {}).get(run.run_id)
         if studio_dir and isinstance(
             verified := original.get("verified_outputs"), dict
@@ -611,6 +624,44 @@ def _platform_task_ids(run: ExperimentExecutionView) -> set[str]:
     if run.platform_task_id:
         ids.add(run.platform_task_id)
     return ids
+
+
+def pending_preflight_report(
+    project: ProjectView,
+    task: ExperimentTask,
+    run: ExperimentExecutionView,
+    row: dict,
+    registered: tuple[ExperimentExecutionView, ...],
+) -> bool:
+    """Recover a local config handoff left pending after Train was submitted."""
+    if (
+        run.state != "queued"
+        or row.get("business_status") != "pending"
+        or not task.requires_dataset_studio
+        or project.needs_dataset_studio(task)
+        or _platform_task_ids(run)
+        or run.blockers
+        or not isinstance(row.get("evidence_paths"), list)
+        or not row["evidence_paths"]
+    ):
+        return False
+    configs = {out.name for out in task.outputs if out.kind == "config"}
+    if not configs <= run.execution_outputs.keys():
+        return False
+    consumers = {
+        t.id
+        for t in project.plan.tasks
+        if t.kind == "train_run"
+        and any(i.task_id == task.id and i.output_name in configs for i in t.inputs)
+    }
+    return any(
+        item.project_id == project.project_id
+        and item.plan_sequence == project.plan_sequence
+        and item.role_id == "main"
+        and item.task_id in consumers
+        and _platform_task_ids(item)
+        for item in registered
+    )
 
 
 @dataclass(frozen=True)
@@ -733,6 +784,12 @@ def plan_delivery_source(
 def platform_results_ready(
     run: ExperimentExecutionView, statuses: Mapping[str, str]
 ) -> bool:
+    if run.training_artifacts_verified and statuses.get(run.platform_task_id or "") in {
+        "failed",
+        "stopped",
+        "terminated",
+    }:
+        return True
     return all(
         statuses.get(task_id) == "succeeded" for task_id in _platform_task_ids(run)
     )
@@ -1002,9 +1059,31 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "Local conversion alone is preliminary evidence. A downstream blocked_by "
         "does not block this Dataset submission. Wait for the submitted Studio "
         "task to succeed before recording the Dataset as completed. "
-        if any(task.requires_dataset_studio for task in project.plan.tasks)
+        if any(project.needs_dataset_studio(task) for task in project.plan.tasks)
         else ""
     )
+    local_checks = [
+        task.id
+        for task in project.plan.tasks
+        if task.requires_dataset_studio and not project.needs_dataset_studio(task)
+    ]
+    if local_checks:
+        dataset_instruction += (
+            f"Train preflight tasks {local_checks} require local config evidence "
+            "and registered reports only, overriding their legacy Studio flag. "
+            "For dataset_preflight, use the non-report names in the execution's "
+            "outputs. Mark completed after verifying the required config to trigger "
+            "report delivery. Pending does not request a report for these tasks. "
+            "If a required check cannot be verified, mark blocked and ask for "
+            "the missing evidence or approval to change the requirement. "
+            "A listed GPU type does not establish allocated capacity. Reuse verified "
+            "exports; submit Studio only for actual dataset production. "
+        )
+    if project.reward_bundle is not None:
+        dataset_instruction += (
+            "Use get_project_reward after activation to verify this plan's binding. "
+            "Pre-confirmation results describe the previous plan. "
+        )
     return (
         f"Use the write/edit tool with the conversation-relative path {PLAN_PATH}. "
         "Never put the ledger in the shared /workspace/public_data directory. "
@@ -1274,7 +1353,14 @@ def _plan_task_rows(plan: object, project: ProjectView | None) -> list:
     defined_tasks = definition.get("tasks")
     task_map = records if "tasks" not in definition else defined_tasks
     if isinstance(defined_tasks, list):
-        tasks = defined_tasks
+        tasks = list(defined_tasks)
+        if project is not None and isinstance(records, dict):
+            defined_ids = {task.get("id") for task in tasks if isinstance(task, dict)}
+            tasks.extend(
+                task.model_dump(mode="json")
+                for task in project.plan.tasks
+                if task.id not in defined_ids and task.id in records
+            )
     elif project is not None and isinstance(task_map, dict):
         if plan.get("project_id", project.project_id) != project.project_id:
             raise ValueError("workflow plan does not match the approved project ID")
@@ -1504,6 +1590,34 @@ def accepts_pending_retry(
     )
 
 
+def _training_split(item: PlanInput) -> str | None:
+    return TRAINING_SPLIT_INPUTS.get(item.name) or TRAINING_SPLIT_INPUTS.get(
+        item.output_name or ""
+    )
+
+
+def dataset_oversampling_policy(
+    plan: ExperimentContext, dataset_id: str
+) -> bool | None:
+    stages = {stage.id: stage.kind for stage in plan.stages}
+    policies = {
+        task.training_data.allow_train_oversampling
+        for task in plan.tasks
+        if stages.get(task.stage_id) == "train"
+        and task.training_data is not None
+        and any(
+            item.task_id == dataset_id and _training_split(item) == "train"
+            for item in task.inputs
+        )
+    }
+    if len(policies) > 1:
+        raise ValueError(
+            "Dataset consumers require the same reviewed oversampling policy; "
+            "use separate Dataset tasks"
+        )
+    return next(iter(policies)) if policies else None
+
+
 def resolved_training_data(
     project: ProjectView,
     task: ExperimentTask,
@@ -1514,18 +1628,6 @@ def resolved_training_data(
     if spec is None:
         return None
     splits = dict(spec.splits)
-    names = {
-        "train_data": "train",
-        "train_dataset": "train",
-        "training_data": "train",
-        "training_validation": "val",
-        "validation_data": "val",
-        "validation_dataset": "val",
-        "val_data": "val",
-        "val_dataset": "val",
-        "test_data": "test",
-        "test_dataset": "test",
-    }
     datasets = {
         item.id
         for item in project.plan.tasks
@@ -1536,11 +1638,7 @@ def resolved_training_data(
     }
     validation = checkpoint_training_validation(project.plan, task)
     for item in task.inputs:
-        split = (
-            "val"
-            if item == validation
-            else names.get(item.name, names.get(item.output_name or ""))
-        )
+        split = "val" if item == validation else _training_split(item)
         if split not in splits or item.task_id not in datasets:
             continue
         runs = [
@@ -1560,6 +1658,40 @@ def resolved_training_data(
         if path := outputs.get(item.output_name or ""):
             splits[split] = path
     return spec.model_copy(update={"splits": splits})
+
+
+def report_input_paths(
+    project: ProjectView,
+    task: ExperimentTask,
+    inputs: Mapping[str, str],
+    registered: tuple[ExperimentExecutionView, ...],
+) -> tuple[str, ...]:
+    latest: dict[str, ExperimentExecutionView] = {}
+    sources = {item.task_id for item in task.inputs if item.task_id}
+    for run in registered:
+        if (
+            run.task_id not in sources
+            or run.project_id != project.project_id
+            or run.plan_sequence != project.plan_sequence
+            or run.role_id != "main"
+        ):
+            continue
+        previous = latest.get(run.task_id)
+        if previous is None or (run.plan_attempt or 1) > (previous.plan_attempt or 1):
+            latest[run.task_id] = run
+    return tuple(
+        dict.fromkeys(
+            [
+                *inputs.values(),
+                *(
+                    path
+                    for run in latest.values()
+                    if run.state == "succeeded" and run.report_state == "ready"
+                    for path in run.report_input_paths
+                ),
+            ]
+        )
+    )
 
 
 def independent_plan_steps(
@@ -1594,7 +1726,11 @@ def independent_plan_steps(
             run.preparation_run_id
             or not run.platform_task_id
             or run.run_id in (completed_native_evaluations or ())
-            or (receipt and receipt.status == "succeeded" and receipt.resume_auto_run)
+            or (
+                receipt
+                and receipt.resume_auto_run
+                and (receipt.status == "succeeded" or run.training_artifacts_verified)
+            )
         )
 
     # Resource-only analyses can precede the execution they inspect in the
@@ -1733,7 +1869,7 @@ def independent_plan_steps(
                 ):
                     break
                 outputs = {**producer.execution_outputs, **producer.delivery_outputs}
-                if declaration.requires_dataset_studio and (
+                if project.needs_dataset_studio(declaration) and (
                     report is None or report.name != item.output_name
                 ):
                     outputs = producer.execution_outputs
@@ -2040,7 +2176,9 @@ def with_platform_states(
                 task.status in {"running", "pending", "waiting"} for task in platform
             ):
                 run = run.model_copy(update={"state": "waiting_platform"})
-            elif any(task.status != "succeeded" for task in platform):
+            elif not run.training_artifacts_verified and any(
+                task.status != "succeeded" for task in platform
+            ):
                 failed = next(task for task in platform if task.status != "succeeded")
                 run = run.model_copy(
                     update={

@@ -83,8 +83,87 @@ def stage_report_runs(
     return result
 
 
+def observation_round(
+    snapshot: ConversationSnapshot,
+    project_id: str,
+    sequence: int | None = None,
+    *,
+    run_id: str | None = None,
+    report_id: str | None = None,
+    analysis_id: str | None = None,
+) -> ConversationSnapshot:
+    project = snapshot.project
+    if project is None or project.project_id != project_id:
+        raise FileNotFoundError("Project is not bound to this conversation")
+    if run_id or report_id:
+        runs = [
+            run
+            for run in snapshot.experiment_executions or ()
+            if run.project_id == project_id
+            and (
+                run.run_id == run_id
+                if run_id
+                else any(item.get("artifact_id") == report_id for item in run.artifacts)
+            )
+        ]
+        sequences = {run.plan_sequence for run in runs}
+        if len(sequences) == 1:
+            sequence = sequences.pop()
+    if analysis_id or report_id:
+        job = next(
+            (
+                job
+                for job in snapshot.stage_analyses
+                if job.project_id == project_id
+                and (
+                    job.job_id == analysis_id
+                    if analysis_id
+                    else job.report_version_id == report_id
+                )
+            ),
+            None,
+        )
+        if job is not None:
+            sequence = job.plan_sequence
+    if sequence is None or sequence == project.plan_sequence:
+        return snapshot
+    revision = next(
+        (item for item in project.plan_history if item.plan_sequence == sequence), None
+    )
+    if revision is None:
+        # Legacy projects retained bound reports before plan history was persisted.
+        # Report readers still validate the selected artifact against its execution.
+        if report_id or analysis_id:
+            return snapshot
+        raise FileNotFoundError("Project plan sequence is unavailable")
+    return snapshot.model_copy(
+        update={
+            "project": project.model_copy(
+                update={
+                    "plan_sequence": revision.plan_sequence,
+                    "plan": revision.plan,
+                    "baseline": revision.baseline,
+                    "reward_bundle": revision.reward_bundle,
+                    "route_evidence": revision.route_evidence,
+                    "plan_extensions": revision.plan_extensions,
+                    "plan_extension_version": revision.plan_extension_version,
+                    "superseded_task_ids": tuple(
+                        task
+                        for record in revision.plan_extensions
+                        if record.approved
+                        for task in record.supersedes_task_ids
+                    ),
+                }
+            )
+        }
+    )
+
+
 def project_observations(
-    snapshot: ConversationSnapshot, project_id: str
+    snapshot: ConversationSnapshot,
+    project_id: str,
+    *,
+    plan_sequence: int | None = None,
 ) -> ObservationOverview:
     project = snapshot.project
     if project is None or project.project_id != project_id:
@@ -98,19 +177,24 @@ def project_observations(
             available_runs=(),
             observed_at=observed_at(),
         )
+    snapshot = observation_round(snapshot, project_id, plan_sequence)
+    project = snapshot.project
+    assert project is not None
+    target_sequence = project.plan_sequence
+    selected_plan = project.plan
     stages = {
         stage.id: stage
-        for stage in project.plan.stages
+        for stage in selected_plan.stages
         if stage.enabled and not stage.placeholder and stage.kind
     }
     current_runs: dict[str, ExperimentExecutionView] = {}
-    tasks = {task.id: task.stage_id for task in project.plan.tasks}
+    tasks = {task.id: task.stage_id for task in selected_plan.tasks}
     runs = [
         run
         for run in snapshot.experiment_executions or ()
         if run.project_id == project_id
         and run.role_id == "main"
-        and run.plan_sequence == project.plan_sequence
+        and run.plan_sequence == target_sequence
         and run.stage_id in stages
         and tasks.get(run.task_id) == run.stage_id
     ]
@@ -143,12 +227,26 @@ def project_observations(
         and task.kind == "workflow_run"
     )
     nodes = []
+    superseded = set(project.superseded_task_ids)
     for stage in stages.values():
         stage_runs = [
             (task, current_runs.get(task.id))
             for task in project.plan.tasks
-            if task.stage_id == stage.id
+            if task.stage_id == stage.id and task.id not in superseded
         ]
+        if not stage_runs and any(
+            task.stage_id == stage.id and task.id in superseded
+            for task in project.plan.tasks
+        ):
+            nodes.append(
+                ObservationNode(
+                    id=stage.id,
+                    title=stage.name,
+                    type=stage.kind or "",
+                    business_status="superseded",
+                )
+            )
+            continue
         states = {run.state if run else "queued" for _, run in stage_runs}
         execution_states = {
             run.state if run else "queued"
@@ -227,6 +325,12 @@ def project_observations(
             if stage.kind in ROLES
             else {}
         )
+        if project.plan_history:
+            history = {
+                identity: entries
+                for identity, entries in history.items()
+                if any(run.plan_sequence == target_sequence for run in entries)
+            }
         failed_delivery = next(
             (
                 run
@@ -297,7 +401,7 @@ def project_observations(
             for job in snapshot.stage_analyses
             if job.project_id == project_id
             and job.stage_id in stages
-            and (job.plan_sequence == project.plan_sequence or job.status == "ready")
+            and job.plan_sequence == project.plan_sequence
         ),
         observed_at=observed_at(),
     )
@@ -314,7 +418,7 @@ def _legacy_entry_report(
         preparation
         and not preparation.policy.allowed_roles
         and preparation.project_id == run.project_id
-        and preparation.revision == run.plan_sequence
+        and preparation.active_sequence == run.plan_sequence
         and entry
         and entry.request_id == run.task_id
         and entry.stage_id == run.stage_id
@@ -493,6 +597,7 @@ def observation_analysis_report(
     versions: Versions,
     context: RequestContext,
 ) -> dict[str, str]:
+    snapshot = observation_round(snapshot, project_id, report_id=report_version_id)
     overview = project_observations(snapshot, project_id)
     node = next((node for node in overview.nodes if node.id == node_id), None)
     if not node or report_version_id not in node.analysis_report_version_ids:
@@ -561,6 +666,9 @@ def observation_report_details(
     load_dataset_source: Callable[[str], bytes] | None = None,
     read_dataset_file: Callable[[str, int], bytes | None] | None = None,
 ) -> ObservationReportDetails:
+    snapshot = observation_round(
+        snapshot, project_id, report_id=report_version_id, analysis_id=analysis_job_id
+    )
     overview = project_observations(snapshot, project_id)
     node = next((item for item in overview.nodes if item.id == node_id), None)
     if node is None or node.type not in ROLES:
@@ -581,8 +689,9 @@ def observation_report_details(
         job = next(
             (
                 item
-                for item in overview.stage_analyses
-                if item.job_id == analysis_job_id
+                for item in snapshot.stage_analyses
+                if item.project_id == project_id
+                and item.job_id == analysis_job_id
                 and item.stage_id == node.id
                 and item.role == ROLES[node.type]
                 and item.status == "ready"
@@ -694,13 +803,74 @@ def observation_report_details(
                 read_errors.append(text)
                 issues.append(ReportIssue(field=field, code="unreadable_report"))
                 continue
-            if len(text.encode()) > 48 * 1024:
+            source_run = source_runs.get(artifact.id)
+            comparison = (
+                (source_run.metrics or {}).get("checkpoint_comparison")
+                if source_run
+                else None
+            )
+            html_evaluation = (
+                node.type == "eval"
+                and source_run is not None
+                and snapshot_result(artifact).storage_ref.endswith(".html")
+            )
+            if len(text.encode()) > (
+                2 * 1024 * 1024 if comparison or html_evaluation else 48 * 1024
+            ):
                 issues.append(ReportIssue(field=field, code="invalid_report"))
                 continue
             try:
                 body = json.loads(text)
             except ValueError:
                 body = None
+            if body is None and html_evaluation and source_run and load_dataset_source:
+                paths = [
+                    path
+                    for path in source_run.report_input_paths
+                    if PurePosixPath(path).name == "metrics.json"
+                ]
+                if len(paths) == 1:
+                    try:
+                        raw = load_dataset_source(to_storage_api_path(paths[0]))
+                        if len(raw) <= 2 * 1024 * 1024:
+                            aggregate = json.loads(raw)
+                            metric_payload = (
+                                aggregate.get("metrics")
+                                if isinstance(aggregate, dict)
+                                and isinstance(aggregate.get("metrics"), dict)
+                                else aggregate
+                            )
+                            values = (
+                                report_metrics(aggregate)
+                                or _selected_checkpoint_metrics(
+                                    {
+                                        "selected_step": 0,
+                                        "reports": [
+                                            {
+                                                "step": 0,
+                                                "status": "completed",
+                                                "metrics": metric_payload,
+                                            }
+                                        ],
+                                    }
+                                )
+                                or baseline_evaluation_metrics(metric_payload)
+                            )
+                            if values:
+                                body = {
+                                    "metrics": [
+                                        value.model_dump(mode="json")
+                                        for value in values
+                                    ]
+                                }
+                    except EvaluationStorageUnavailableError as exc:
+                        read_errors.append(exc)
+                        issues.append(
+                            ReportIssue(field=field, code="unreadable_report")
+                        )
+                        continue
+                    except (OSError, ValueError, LookupError, RuntimeError):
+                        pass
             if not isinstance(body, dict):
                 issues.append(ReportIssue(field=field, code="invalid_report"))
                 continue

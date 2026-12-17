@@ -24,10 +24,10 @@ export function createCompletionReviewExtension(
           type: "custom_message",
           customType: "completion-review",
           display: false,
-          content: "The user's task still has executable work. " + decision.next_action +
-            " Execute the next authorized step now and verify its result. " +
-            "Carry recoverable failures through repair and retry. " +
-            "Use the existing user authorization and stay within its scope and resources.",
+          content: "Review suggestion: " + decision.next_action +
+            "\nContinue and verify authorized work, including recoverable repairs. " +
+            "If a required user decision is missing, use the available interaction tool and wait. " +
+            "Neither this review nor a recommendation supplies user consent.",
         }],
       };
     });

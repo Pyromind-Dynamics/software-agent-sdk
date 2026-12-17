@@ -69,7 +69,7 @@ export function modelStreamWithIdleTimeout(
 function normalizeStreamError(message: AssistantMessage): AssistantMessage {
   if (message.stopReason !== "error") return message;
   const error = message.errorMessage?.trim() ?? "";
-  if (/^Upstream service temporarily unavailable\.?$/i.test(error)) {
+  if (/^Upstream (?:service temporarily unavailable|request failed)\.?$/i.test(error)) {
     return { ...message, errorMessage: `Service unavailable: ${message.errorMessage}` };
   }
   if (/^Upstream (?:response stream was interrupted|HTTP\/2 stream failed)\.?$/i.test(error)) {

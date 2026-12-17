@@ -8,11 +8,14 @@ from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalRequest,
     CheckpointEvalWatch,
 )
+from pyromind_runtime.application.checkpoint_ready import register_ready
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_comparison_error,
     checkpoint_selection_ranking,
     comparison_evidence,
+    latest_watch_attempts,
     load_checkpoint_baseline,
+    retryable_watch_attempts,
 )
 from pyromind_runtime.application.native_evaluation_delivery import (
     verified_checkpoint_selection,
@@ -298,3 +301,202 @@ def test_comparison_binds_init_rescore_to_the_frozen_dataset_and_reward():
         )
         is None
     )
+
+
+async def test_retry_failed_queues_only_latest_confirmed_failures(
+    managed_reward, eval_session, evaluation_project, monkeypatch
+):
+    watch = managed_reward
+    adapter, session, ledger, exchange = eval_session
+    runtime, _, _, _ = evaluation_project
+    adapter._validate_checkpoint_submission = (
+        runtime.validate_native_evaluation_submission
+    )
+    scope = {k: watch[k] for k in ("owner", "conversation", "route", "project")}
+    for step, receipt in enumerate(
+        [
+            {"phase": "failed", "run_id": 501},
+            {"phase": "failed", "run_id": 502},
+            {"phase": "submitted", "run_id": 503},
+            {"phase": "failed", "run_id": 504, "canceled": True},
+            {"phase": "failed"},
+            {"phase": "report_ready", "run_id": 506},
+            {"phase": "creating_run"},
+            {"phase": "failed", "run_id": 508, "task_status": "Cancelled"},
+            {"phase": "failed", "run_id": 509, "live": True},
+        ],
+        start=1,
+    ):
+        path = f"{watch['directory']}/checkpoint-{step}"
+        identity, _ = register_ready(
+            ledger,
+            watch,
+            {
+                "training_node": watch["training_node"],
+                "training_run": watch["training_run"],
+                "checkpoint": path,
+                "model_path": path,
+                "step": step,
+            },
+            directory=path,
+        )
+        ledger.record(identity, receipt)
+    ledger.remember_watch_steps(watch, set(range(1, 10)))
+    original = ledger.attempts(**scope)
+    # A newer task-scoped rescore must supersede the stage failure even
+    # when its rubric differs and it is ineligible for a frozen retry.
+    aliased = {**watch, "config": {**watch["config"], "node_aliases": ["rescore"]}}
+    rescore = {
+        **original[0],
+        "node": "rescore",
+        "status": "running",
+        "config": {**original[0]["config"], "node_id": "rescore", "rubric": "other"},
+        "receipt": {"phase": "submitted", "run_id": 510},
+    }
+    latest = latest_watch_attempts(aliased, [original[0], rescore])
+    assert not retryable_watch_attempts(aliased, latest)
+    retry = {"operation": "retry_failed", "training_run": watch["training_run"]}
+    with pytest.raises(ValueError, match="Invalid Eval request"):
+        await adapter._checkpoint_eval(session, {**retry, "sample_data": "/new.jsonl"})
+    with pytest.raises(ValueError, match="managed frozen Watch"):
+        await adapter._checkpoint_eval(session, {**retry, "training_run": "other"})
+    with pytest.raises(ValueError, match="bound to"):
+        await adapter._checkpoint_eval(session, {**retry, "expected_cluster": "other"})
+    receipt = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": original[0]["id"]}
+    )
+    assert (receipt["training_run"], receipt["step"], receipt["attempt"]) == (
+        watch["training_run"],
+        1,
+        1,
+    )
+    session.eval_wakeup.clear()
+    with monkeypatch.context() as patch:
+        patch.setitem(session.config, "resource_scope", "other-project")
+        with pytest.raises(ValueError, match="managed frozen Watch"):
+            await adapter._checkpoint_eval(session, retry)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            adapter._business_tools, "evaluation_reward", AsyncMock(return_value=None)
+        )
+        with pytest.raises(ValueError, match="approved Project Reward"):
+            await adapter._checkpoint_eval(session, retry)
+    assert not session.eval_wakeup.is_set()
+    first = await adapter._checkpoint_eval(session, {**retry, "step": 1})
+    assert first["status"] == "queued" and session.eval_wakeup.is_set()
+    assert [item["step"] for item in first["attempts"]] == [1]
+    ledger.record(
+        first["attempts"][0]["attempt_id"], {"phase": "failed", "run_id": 507}
+    )
+    schedule = Mock()
+    monkeypatch.setattr(adapter, "_schedule_evaluations", schedule)
+    output = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "run_checkpoint_eval", "arguments": retry},
+    )
+    schedule.assert_called_once_with(session)
+    result = json.loads(output["content"][0]["text"])
+    assert [(item["step"], item["attempt"]) for item in result["attempts"]] == [
+        (1, 3),
+        (2, 2),
+    ]
+    assert (await adapter._checkpoint_eval(session, retry))[
+        "status"
+    ] == "no_retryable_failures"
+    rows = ledger.attempts(**scope)
+    assert len(rows) == len(original) + 3
+    for row, old in zip(rows[-2:], original[:2], strict=True):
+        assert row["config"] == {**old["config"], "attempt": row["attempt"]}
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "watch_request",
+    [
+        {
+            "operation": "watch",
+            "training_run": "train",
+            "training_node": "sft",
+            "directory": "/workspace/checkpoints",
+            "node_id": "eval",
+            "recipe": "pcb",
+            "rubric": "JSON",
+            "gpu_product": "NVIDIA-H20",
+            "sample_data": json.dumps(
+                {
+                    "dataset_path": "/workspace/val.jsonl",
+                    "prompt_field": "prompt",
+                    "temperature": 0,
+                    "max_tokens": 8,
+                }
+            ),
+        }
+    ],
+)
+async def test_frozen_retry_restores_descriptor_without_changing_protocol(
+    managed_reward, eval_session, evaluation_project, watch_request, monkeypatch
+):
+    watch = managed_reward
+    adapter, session, ledger, _ = eval_session
+    runtime, _, _, _ = evaluation_project
+    adapter._validate_checkpoint_submission = (
+        runtime.validate_native_evaluation_submission
+    )
+    expanded = {
+        "dataset_path": "/workspace/val.jsonl",
+        "dataset": {"path": "/workspace/val.jsonl"},
+        "prompt_field": "prompt",
+        "dataset_mapping": {"user_prompt_field": "prompt"},
+        "generation": {"temperature": 0, "max_tokens": 8},
+    }
+    path = watch["directory"] + "/checkpoint-50"
+    identity, _ = register_ready(
+        ledger,
+        watch,
+        {
+            "training_node": watch["training_node"],
+            "training_run": watch["training_run"],
+            "checkpoint": path,
+            "step": 50,
+            "model_path": path + "-merged",
+        },
+        directory=path,
+    )
+    ledger.record(identity, {"phase": "failed", "run_id": 501})
+    args = {
+        **watch_request,
+        "training_node": watch["training_node"],
+        "training_run": watch["training_run"],
+        "sample_data": json.dumps(expanded),
+    }
+    ledger.remember_watch_steps(watch, {50})
+    progress = await adapter._checkpoint_eval(session, args)
+    assert progress["retryable_steps"] == [50]
+    assert progress["retry_request"]["operation"] == "retry_failed"
+    scope = {k: watch[k] for k in ("owner", "conversation", "route", "project")}
+    (original,) = ledger.attempts(**scope)
+    submit = {**original["config"], "attempt": 2, "sample_data": args["sample_data"]}
+    submit.pop("frozen_reward")
+    for change in [
+        {"generation": {"temperature": 0, "max_tokens": 1024}},
+        {"dataset_mapping": {"user_prompt_field": "other"}},
+        {"dataset": {"path": "/workspace/other.jsonl"}},
+        {"limit": 128},
+    ]:
+        changed = json.dumps({**expanded, **change})
+        with pytest.raises(ValueError, match="frozen|approved Train validation"):
+            await adapter._checkpoint_eval(session, {**args, "sample_data": changed})
+        with pytest.raises(ValueError, match="frozen|approved Train validation"):
+            await adapter._checkpoint_eval(session, {**submit, "sample_data": changed})
+    adapter._cluster_sdk_client = AsyncMock(return_value=MagicMock())
+    work = Mock()
+    work.read.return_value = {}
+    work.submit.return_value = {"phase": "submitted", "run_id": 502}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    assert (await adapter._checkpoint_eval(session, submit))["run_id"] == 502
+    assert ledger.attempts(**scope)[-1]["config"] == {
+        **original["config"],
+        "attempt": 2,
+    }
+    assert ledger.watches(watch["owner"], watch["route"]) == [watch]

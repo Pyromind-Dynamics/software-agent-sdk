@@ -70,6 +70,7 @@ def validate_report_in_sandbox(
             else None
         ),
         "storage_assets": candidate.storage_assets,
+        "hosted_asset_paths": candidate.hosted_asset_paths,
     }
     try:
         created = workspace.execute_command(f"mkdir -m 700 -p -- {path}", timeout=15)

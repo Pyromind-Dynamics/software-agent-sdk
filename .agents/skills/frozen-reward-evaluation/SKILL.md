@@ -14,7 +14,8 @@ description: 已激活的 rubric-RL Project 使用冻结 Reward 对比基模与�
    Watch 自动绑定批准的 Reward 目录与清单摘要。保留固定的 recipe 和 rubric，不手工传入评分脚本或 `frozen_reward`。
 2. Runtime 为每个保存的 checkpoint 独立发起平台推理与评分，所有结果归入同一个选模任务。
    训练成功后按 [training-analysis](../training-analysis/SKILL.md) 核对全部 step、样本和 Reward 版本，收齐有效结果后使用平台选出的模型及报告。
-   Watch 拒绝、缺评或失败时修正原绑定或对应 step，禁止改走 SDK 手动提交候选、使用训练预测、CPU 评分或终端选模。
+   用户要求重提失败评测时，核对失败回执后调用 `run_checkpoint_eval(operation="retry_failed", training_run="<原训练 Run>")`。限定单步时另传 `step`。沿用原 Watch，不重建输入、不手填 attempt。入队后按返回的 attempt_id 查询实际提交结果。
+   缺评或状态不明时先查原回执，禁止改走 SDK 手动提交候选、使用训练预测、CPU 评分或终端选模。
 3. 默认到验证集选模与基模对比为止。仅已批准计划明确要求独立测试时，用 `selected_model` 与单独测试集调用
    `run_checkpoint_eval(operation="submit", kind="test")`，测试分数不参与选模。
 
@@ -65,6 +66,7 @@ print(task.task_id, task.status)
 worker 校验包摘要后调用 `reward.py`。
 
 - 已完成冻结重评的 Prepare 基线按上文复用。旧 Project 计划内未完成的 Init 基线用 `operation="inference"`。评测配置写 `mode: "agent_rubric"`、模型来源和生成设置，省略 `rubrics`。Dataset Mapping 对应真实的输入和稳定 case ID，可以省略 `reference_field`。推理使用冻结任务提示和输入消息。
+- 训练导出作为评测输入时，映射真实标签列 `reference_field`，核查评分器能解析样例。任务指令只出现一次，标签只进评分。按已确认范围完成验证，未授权独立测试时交付验证报告。
 - 按计划保留所有 checkpoint，用 [training-analysis](../training-analysis/SKILL.md) 核验本轮保存的 step 和产物。
 - 每个 checkpoint 单独提交一次 Studio `operation="inference"`，即使只保存了一个也要执行。每次用独立的 `run_id` 和 staging，`model_path` 指向该 step，`model_source.type="checkpoint"`，`kind` 取 `full` 或 `lora`。LoRA 同时指定本轮 `base_model`。所有候选使用同一验证集、生成配置和冻结 Reward。
 - Train 成功后按 step 核对 Studio 回执、验证集样本和 Reward 摘要，结果收齐后才按验证集指标选模。缺少绑定或结果时修正对应任务，禁止用训练预测、`operation="score"` 或终端算分代替候选评测。已有预测重评分仅用于基线或独立校准。

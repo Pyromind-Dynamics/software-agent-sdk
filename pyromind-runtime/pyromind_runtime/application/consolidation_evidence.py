@@ -21,7 +21,10 @@ from pyromind_runtime.application.model_evaluation_plan import (
     validate_evaluation_inputs,
     verified_input_path,
 )
-from pyromind_runtime.application.plan_execution import recover_plan_delivery_rows
+from pyromind_runtime.application.plan_execution import (
+    delivery_rows,
+    recover_plan_delivery_rows,
+)
 from pyromind_runtime.application.sdk_execution_metadata import (
     verified_sdk_inference_paths,
 )
@@ -262,6 +265,15 @@ def _native_evaluation_candidates(
     policy = store.preparation_policy()
     bindings = checkpoint_eval_tasks(project, policy)
     tasks = {task.id: task for task in project.plan.tasks}
+    runs = snapshot.experiment_executions or ()
+    outputs = {
+        row["id"]: row.get("verified_outputs", {})
+        for row in delivery_rows(
+            project, recover_plan_delivery_rows(snapshot, project), runs
+        )
+        if row.get("business_status") == "completed"
+    }
+    resources = {item.id: item.reference for item in project.plan.resources}
     candidates = []
     for native in evaluations:
         if (
@@ -298,7 +310,7 @@ def _native_evaluation_candidates(
         latest = max(
             (
                 run
-                for run in snapshot.experiment_executions or ()
+                for run in runs
                 if run.project_id == project.project_id
                 and run.plan_sequence == project.plan_sequence
                 and run.role_id == "main"
@@ -327,11 +339,6 @@ def _native_evaluation_candidates(
             for name, trainer in bindings.items()
             if tasks[name].stage_id == stage_id and trainer == native.training_task_id
         ]
-        resources = {item.id: item.reference for item in project.plan.resources}
-        outputs = {
-            row["id"]: row.get("verified_outputs", {})
-            for row in recover_plan_delivery_rows(snapshot, project)
-        }
         datasets = [
             resources.get(item.resource_id)
             if item.resource_id

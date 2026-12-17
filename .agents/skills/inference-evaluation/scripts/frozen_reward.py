@@ -42,8 +42,17 @@ def load_reward(binding: dict, mount: Path = Path("/workspace")):
     reward.__file__ = str(directory / "reward.py")
     exec(compile(files["reward.py"], reward.__file__, "exec"), reward.__dict__)
 
-    def parse_record(raw, _context):
-        case = reward.parse_record(raw)
+    def parse_record(raw, context):
+        # Training exports may store the reviewed label in a mapped column.
+        # Adapt only the scorer's input. Keep generation and stored rows untouched.
+        field = context.get("reference_field") or "gt"
+        record = raw
+        if field in raw:
+            if "answer" not in raw:
+                record = {**raw, "answer": raw[field]}
+            elif context.get("reference_field") and raw["answer"] != raw[field]:
+                raise ValueError("Mapped reference conflicts with the frozen answer")
+        case = reward.parse_record(record)
         if not isinstance(case, dict):
             raise ValueError("Reward parse_record must return an object")
         return {

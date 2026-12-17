@@ -52,6 +52,7 @@ from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
 from harness_adapter.pi_adapter.sandbox_workspace import SandboxWorkspace
 from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_WHEEL,
+    SANDBOX_SDK_DIRECTORY,
     SANDBOX_SDK_PYTHON,
     PlatformSDKSetupError,
     sandbox_sdk_bootstrap_command,
@@ -486,7 +487,25 @@ class SandboxExecutionManager:
                         if reported in {"lock", "python", "venv", "install", "verify"}:
                             stage = reported
                             timed_out = timed_out or outcome == "timeout"
-                raise PlatformSDKSetupError(stage, exit_code, timed_out)
+                log_tail = None
+                if stage in {"venv", "install", "verify"}:
+                    try:
+                        log = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                state.client.read_file,
+                                endpoint["sandbox_id"],
+                                SANDBOX_SDK_DIRECTORY + ".bootstrap.log",
+                            ),
+                            timeout=10,
+                        )
+                        log_tail = "\n".join(
+                            log.decode("utf-8", "replace").splitlines()[-100:]
+                        )
+                    except Exception:
+                        pass
+                raise PlatformSDKSetupError(
+                    stage, exit_code, timed_out, log_tail=log_tail
+                )
             state.sdk_helper_version = bundle.version
             return SANDBOX_SDK_PYTHON
 

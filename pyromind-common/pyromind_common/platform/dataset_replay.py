@@ -25,6 +25,7 @@ class DatasetReplayPaths:
     message_media: str = "inline"
     source_fields: Mapping[str, str] | None = None
     train_uses_validation: bool = True
+    allow_train_oversampling: bool = False
 
     def verification_command(self, mount_root: str) -> list[str]:
         verification = [
@@ -51,6 +52,8 @@ class DatasetReplayPaths:
             )
         if not self.train_uses_validation:
             verification.append("--train-only")
+        if self.allow_train_oversampling:
+            verification.append("--allow-train-oversampling")
         verification.extend(["--message-media", self.message_media])
         if self.source_fields is not None:
             verification.extend(

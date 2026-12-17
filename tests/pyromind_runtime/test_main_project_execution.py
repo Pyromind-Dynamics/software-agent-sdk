@@ -766,8 +766,9 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
         await runtime.close()
 
 
+@pytest.mark.parametrize("old_configuration_version", [72, 83])
 async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
-    preparation_setup, ready_request, tmp_path, monkeypatch
+    preparation_setup, ready_request, tmp_path, monkeypatch, old_configuration_version
 ):
     preparation, owner, old_policy = preparation_setup
     scope = owner.conversation_id
@@ -812,7 +813,7 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
             context,
         )
         previous_policy = SessionPolicy(
-            configuration_version=72,
+            configuration_version=old_configuration_version,
             preparation_policy=old_policy,
             tool_allowlist=("read", "set_preparation_plan"),
             development_tool_allowlist=("read", "subagent"),
@@ -822,7 +823,9 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
         assert await runtime.apply_session_configuration(
             scope, previous_policy, context
         )
-        assert runtime._store(scope).configuration_version() == 72
+        assert (
+            runtime._store(scope).configuration_version() == old_configuration_version
+        )
         await runtime.preparation_call(
             scope,
             "set_preparation_plan",
@@ -876,6 +879,11 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
             policy.development_product_instructions
         )
         assert store.configuration_version() == policy.configuration_version
+        assert policy.configuration_version > old_configuration_version
+        assert "review_iteration_reward" in store.access_policy()["tool_allowlist"]
+        assert "review_iteration_reward" in (
+            adapter.session_policies[-1][1].tool_allowlist or ()
+        )
         assert "stage-dashboard" in store.access_policy()["skill_allowlist"]
         assert "Stage Report Agent owns RSI HTML dashboards" in (
             adapter.session_policies[-1][1].product_instructions or ""

@@ -35,7 +35,16 @@ from pyromind_runtime.domain.storage_paths import (
 )
 
 
-_MODEL_INPUTS = {"model", "merged_model", "checkpoint", "lora_adapter"}
+_MODEL_INPUTS = {
+    "model",
+    "merged_model",
+    "checkpoint",
+    "lora_adapter",
+    "selected_model",
+    "candidate_model",
+    "best_model",
+    "final_model",
+}
 _TRAINING_VALIDATION_INPUTS = {
     "dev",
     "dev_data",
@@ -48,12 +57,28 @@ _TRAINING_VALIDATION_INPUTS = {
     "val_data",
     "val_dataset",
 }
+TRAINING_SPLIT_INPUTS = {
+    **dict.fromkeys(
+        (
+            "dataset",
+            "train",
+            "train_data",
+            "train_dataset",
+            "training_data",
+            "training_dataset",
+        ),
+        "train",
+    ),
+    **dict.fromkeys(_TRAINING_VALIDATION_INPUTS, "val"),
+    **dict.fromkeys(("test", "test_data", "test_dataset"), "test"),
+}
 _CHECKPOINT_OUTPUTS = (
     "checkpoints",
     "checkpoint",
     "checkpoint_dir",
     "checkpoint_directory",
 )
+CHECKPOINT_COLLECTIONS = frozenset(_CHECKPOINT_OUTPUTS) - {"checkpoint"}
 MODEL_EVALUATION_DATA_INPUTS = {
     "dataset",
     "test_dataset",
@@ -76,6 +101,52 @@ def evaluation_role(item: PlanInput) -> str | None:
     if item.task_id and item.output_name in _CHECKPOINT_OUTPUTS:
         return "model"
     return None
+
+
+def validate_evaluation_task_bindings(
+    tasks: tuple[ExperimentTask, ...],
+    *,
+    known_tasks: tuple[ExperimentTask, ...] | None = None,
+) -> None:
+    producers = {task.id: task for task in known_tasks or tasks}
+    for task in tasks:
+        if task.kind not in {"model_eval", "checkpoint_eval"}:
+            continue
+        for item in task.inputs:
+            if evaluation_role(item) != "model" or item.task_id not in producers:
+                continue
+            output = next(
+                (
+                    output
+                    for output in producers[item.task_id].outputs
+                    if output.name == item.output_name
+                ),
+                None,
+            )
+            if (
+                output is not None
+                and output.kind is not None
+                and output.kind != "model"
+            ):
+                raise ValueError(
+                    f"{task.id} model input references "
+                    f"{item.task_id}.{item.output_name} "
+                    f"of kind {output.kind}; bind a model output, and keep evaluation "
+                    "reports as evidence for an analysis task."
+                )
+        for role in ("model", "dataset"):
+            bindings = {
+                (item.resource_id, item.task_id, item.output_name)
+                for item in task.inputs
+                if evaluation_role(item) == role
+            }
+            if len(bindings) > 1:
+                raise ValueError(
+                    f"{task.id} has multiple {role} inputs. Each evaluation task "
+                    "must evaluate one model on one dataset. Use separate tasks "
+                    "for validation selection and independent testing, and an "
+                    "analysis task to compare existing evaluation reports."
+                )
 
 
 def model_evaluation_tasks(
@@ -158,6 +229,71 @@ def checkpoint_training_validation(
     ):
         return None
     return validation
+
+
+def validate_frozen_validation(plan: ExperimentContext, train: ExperimentTask) -> None:
+    """Prevent a completed export from silently binding new training to old Eval."""
+    validation = checkpoint_training_validation(plan, train)
+    for task in plan.tasks:
+        if not any(
+            item.task_id == train.id and item.output_name in _CHECKPOINT_OUTPUTS
+            for item in task.inputs
+        ) or task.kind not in {"checkpoint_eval", "model_eval"}:
+            continue
+        data = checkpoint_selection_validation(task)
+        if (
+            validation is None
+            or data is None
+            or train.training_data is None
+            or "val" not in train.training_data.splits
+            or _binding(validation) != _binding(data)
+        ):
+            raise ValueError(
+                f"{task.id}: bind checkpoint selection and Train to the same "
+                "reviewed validation resource or Dataset output "
+                "(training_data.splits.val)"
+            )
+
+
+def checkpoint_validation_source(
+    plan: ExperimentContext, train: ExperimentTask, selection: ExperimentTask
+) -> ExperimentTask | None:
+    validation = checkpoint_training_validation(plan, train)
+    data = checkpoint_selection_validation(selection)
+    if validation is None or data is None or not validation.task_id:
+        return None
+    producer = next(
+        (task for task in plan.tasks if task.id == validation.task_id), None
+    )
+    if producer is None or not any(
+        stage.id == producer.stage_id and stage.kind == "dataset" and stage.enabled
+        for stage in plan.stages
+    ):
+        return None
+    if not any(
+        output.name == validation.output_name and output.kind == "dataset"
+        for output in producer.outputs
+    ):
+        return None
+    sources = [
+        item
+        for item in producer.inputs
+        if item.name in _TRAINING_VALIDATION_INPUTS | {"fixed_dev", "fixed_validation"}
+    ]
+    if len(sources) != 1 or _binding(sources[0]) != _binding(data):
+        return None
+    paths = {resource.id: resource.storage_path for resource in plan.resources}
+    path = paths.get(data.resource_id or "")
+    if any(
+        item != sources[0]
+        and (
+            _binding(item) == _binding(data)
+            or (path and paths.get(item.resource_id or "") == path)
+        )
+        for item in producer.inputs
+    ):
+        return None
+    return producer
 
 
 def _selection_training(
@@ -520,7 +656,13 @@ def _checkpoint_eval_tasks(
             # Old plans without Train inputs retain their historical receipts.
             if trainers[training_task].inputs:
                 data = checkpoint_selection_validation(task)
-                if data is None or _binding(data) != validations.get(training_task):
+                if data is None or (
+                    _binding(data) != validations.get(training_task)
+                    and checkpoint_validation_source(
+                        plan, trainers[training_task], task
+                    )
+                    is None
+                ):
                     continue
             groups.setdefault((training_task, task.stage_id), []).append(task)
     bindings = {}
@@ -820,8 +962,14 @@ def validate_evaluation_inputs(
             declared = (
                 verified.get(item.output_name) if isinstance(verified, dict) else None
             )
+            collection = (
+                item.output_name
+                in {"checkpoints", "checkpoint_dir", "checkpoint_directory"}
+                and evaluation_role(item) == "model"
+            )
             if (
-                isinstance(declared, str)
+                not collection
+                and isinstance(declared, str)
                 and declared.startswith("/")
                 and actual.startswith("/")
                 and (to_storage_api_path(actual) == to_storage_api_path(declared))
@@ -832,6 +980,21 @@ def validate_evaluation_inputs(
                     f"Verify {item.task_id}.{item.output_name} in workflowPLAN before "
                     f"submitting {task.id}"
                 )
+            # An unselected collection represents the saved steps of this
+            # attempt. Individual models and a pinned selection stay exact.
+            if (
+                collection
+                and isinstance(verified, dict)
+                and expected == declared
+                and not verified.get("selected_checkpoint")
+                and actual.startswith("/")
+                and expected.startswith("/")
+            ):
+                candidate = PurePosixPath(to_storage_api_path(actual))
+                if candidate.parent == PurePosixPath(
+                    to_storage_api_path(expected)
+                ) and re.fullmatch(r"checkpoint-[0-9]+", candidate.name):
+                    continue
         if require_bindings and not expected:
             raise ValueError(f"{task.id} has no verified binding for {item.name}")
         if (
@@ -872,11 +1035,13 @@ def checkpoint_test_execution(
     model_copies: frozenset[tuple[str, str]] = frozenset(),
 ) -> ExperimentExecutionView | None:
     """Project a native independent test onto the approved Eval attempt."""
-    if len(task.outputs) != 1 or task.outputs[0].kind not in {
+    data_outputs = [output for output in task.outputs if output.kind != "report"]
+    if len(data_outputs) != 1 or data_outputs[0].kind not in {
         "evaluation",
         "trajectory",
     }:
         return None
+    [evaluation_output] = data_outputs
     candidates = []
     for row in attempts:
         if (
@@ -982,8 +1147,8 @@ def checkpoint_test_execution(
         updates.update(
             state="succeeded",
             execution_outputs={
-                task.outputs[0].name: predictions
-                if task.outputs[0].kind == "trajectory"
+                evaluation_output.name: predictions
+                if evaluation_output.kind == "trajectory"
                 else from_storage_api_path(metrics)
             },
             report_state="ready",
@@ -1013,7 +1178,7 @@ def planned_lora_bases(project: ProjectView, task: ExperimentTask) -> frozenset[
             base_resources.update(
                 item.resource_id
                 for item in train.inputs
-                if item.name in {"model", "base_model"}
+                if item.name in {"model", "base_model", "starting_model"}
             )
     return frozenset(
         to_storage_api_path(resource.storage_path)

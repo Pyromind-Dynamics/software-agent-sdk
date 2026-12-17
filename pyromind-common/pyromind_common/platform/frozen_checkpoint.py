@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import sys
 from pathlib import Path
 
 
-def frozen_checkpoint_script(binding: dict[str, str]) -> str:
+def frozen_checkpoint_script(
+    binding: dict[str, str], *, descriptor: dict | None = None
+) -> str:
     root = vars(sys).get("_MEIPASS") or Path(__file__).resolve().parents[3]
     scripts = Path(root) / ".agents/skills/inference-evaluation/scripts"
     loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
@@ -34,15 +37,62 @@ def frozen_checkpoint_script(binding: dict[str, str]) -> str:
     ]
     if len(definitions) != len(helpers):
         raise ValueError("Missing frozen evaluation inference adapter")
+    # Keep the exact path-only worker reproducible for pinned legacy jobs.
+    adapter = ""
+    if descriptor is not None:
+        checksum = hashlib.sha256(
+            json.dumps(descriptor, sort_keys=True).encode()
+        ).hexdigest()
+        adapter = _DESCRIPTOR.replace("__DESCRIPTOR_SHA256__", checksum)
     return "\n\n".join(
         [
             loader,
-            _WORKER,
+            _WORKER + adapter + _INFERENCE,
             *definitions,
             'if __name__ == "__main__":\n'
             f"    main({json.dumps(binding, sort_keys=True)})\n",
         ]
     )
+
+
+def previous_label_worker(trusted: str) -> str | None:
+    """Reproduce the pre-mapping scorer from trusted code, never from storage."""
+    start, marker, rest = trusted.partition("    def parse_record(raw, context):")
+    _, call, end = rest.partition("        case = reward.parse_record(record)\n")
+    if not marker or not call:
+        return None
+    return (
+        start
+        + "    def parse_record(raw, _context):\n"
+        + "        case = reward.parse_record(raw)\n"
+        + end
+    )
+
+
+_DESCRIPTOR = r"""
+    # Studio may replace the JSON envelope with a mounted upload path.
+    expected_descriptor = "__DESCRIPTOR_SHA256__"
+    actual = _digest(json.dumps(sample_data, sort_keys=True).encode())
+    if actual != expected_descriptor and set(sample_data) == {"dataset"}:
+        upload = Path(evaluation_sample_source(sample_data) or "")
+        if not upload.is_absolute() or not upload.resolve().is_relative_to(
+            mount.resolve()
+        ):
+            raise ValueError("Frozen Eval descriptor must be in mounted Storage")
+        sample_data = json.loads(upload.read_text(encoding="utf-8-sig"))
+        actual = _digest(json.dumps(sample_data, sort_keys=True).encode())
+    if actual != expected_descriptor:
+        raise ValueError("Frozen Eval sample descriptor changed")
+    generation = sample_data.get("generation", {})
+    if not isinstance(generation, dict):
+        raise ValueError("Frozen generation options must be an object")
+    for key in ("temperature", "max_tokens", "limit"):
+        if key in sample_data:
+            if key in generation and sample_data[key] != generation[key]:
+                raise ValueError("Conflicting frozen generation option: " + key)
+            generation = {**generation, key: sample_data[key]}
+    sample_data = {**sample_data, "generation": generation}
+"""
 
 
 _WORKER = r"""
@@ -165,7 +215,9 @@ def run(config, binding, mount=Path("/workspace")):
     configure_judge(binding, mount)
     reward, spec, prompt = load_reward(binding, mount)
     sample_data = config["sample_data"]
-    dataset = Path(evaluation_sample_source(sample_data))
+"""
+
+_INFERENCE = r"""    dataset = Path(evaluation_sample_source(sample_data))
     if not dataset.is_relative_to(mount) or ".." in dataset.parts:
         raise ValueError("Frozen Eval requires a dataset in mounted Storage")
     raw = dataset.read_bytes()

@@ -374,3 +374,177 @@ def test_staged_project_reward_can_be_loaded_by_the_evaluation_worker(
         frozen_reward=reward,
     )
     assert binding_path.read_bytes() == frozen
+
+
+def test_managed_iteration_only_rescores_approved_init(tmp_path, monkeypatch):
+    from pyromind_common.platform import workflows
+
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    frozen = {"directory": "/frozen/candidate", "manifest_sha256": "a" * 64}
+    binding = {
+        "out_id": "signed",
+        "predictions_path": "/original/predictions.jsonl",
+        "predictions_sha256": "1" * 64,
+        "frozen_reward": frozen,
+    }
+    monkeypatch.setenv("PYROMIND_ITERATION_BASELINE", json.dumps(binding))
+    source = dict(
+        step=0,
+        role="baseline",
+        path=binding["predictions_path"],
+        sha256="1" * 64,
+        record_format="inference_prediction",
+    )
+    directory = tmp_path / "score"
+    output = "/workspace/jobs/score"
+
+    def stage(reward, entries):
+        (tmp_path / "sources.json").write_text(json.dumps({"evaluations": entries}))
+        return stage_evaluation(
+            EvaluationOptions(
+                operation="score",
+                input_path="/workspace/datasets/val.jsonl",
+                source_manifest_path="sources.json",
+            ),
+            files=LocalFiles(tmp_path),
+            staging=StagingDirectory(directory, output),
+            runtime_dir=Path(__file__).resolve().parents[3]
+            / ".agents/skills/inference-evaluation/scripts",
+            run_id=uuid4(),
+            frozen_reward=reward,
+        )
+
+    for change in (
+        dict(sha256="2" * 64),
+        dict(path="/another/predictions.jsonl"),
+        dict(record_format="other"),
+    ):
+        with pytest.raises(PermissionError, match="Init rescoring"):
+            stage(frozen, [{**source, **change}])
+    with pytest.raises(PermissionError, match="Init rescoring"):
+        stage({**frozen, "manifest_sha256": "b" * 64}, [source])
+    with pytest.raises(PermissionError, match="Init rescoring"):
+        stage(frozen, [source, {**source, "step": 1}])
+    with pytest.raises(ValueError, match="held-out evaluation"):
+        stage(frozen, [{**source, "dataset_role": "test"}])
+    staged = stage(frozen, [source])
+    nodes = DslConverter().from_python(staged.dsl, name=staged.name)["nodes"]
+    command = nodes[0]["data"]["config"]["command"]
+    monkeypatch.setattr(workflows, "WORKSPACE_ROOT", str(tmp_path))
+    nodes[0]["data"]["config"]["command"] = command.replace(output, str(directory))
+    assert workflows._iteration_score_submission(nodes, "signed")
+    assert not workflows._iteration_score_submission(nodes, "other")
+    assert not workflows._iteration_score_submission(nodes * 2, "signed")
+    prefix = "{{pyromind.runtime:text:DF_API_KEY}}"
+    nodes[0]["data"]["config"]["command"] = (
+        prefix + " " + command.replace(output, str(directory))
+    )
+    assert list(workflows.prediction_scorers(nodes))
+    assert not workflows._iteration_score_submission(nodes, "signed")
+    path = directory / "evaluation-definition.json"
+    document = json.loads(path.read_text())
+    path.write_text(json.dumps({**document, "reward_environment": prefix}))
+    assert workflows._iteration_score_submission(nodes, "signed")
+    binding["predictions_sha256"] = "2" * 64
+    monkeypatch.setenv("PYROMIND_ITERATION_BASELINE", json.dumps(binding))
+    assert not workflows._iteration_score_submission(nodes, "signed")
+
+
+def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
+    tmp_path, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from requests.adapters import HTTPAdapter
+
+    from pyromind_common.platform import workflows
+
+    run = str(uuid4())
+    path = f"/workspace/agent-runs/owner/baseline/{run}"
+    local = tmp_path / "agent-runs" / "owner" / "baseline" / run
+    local.mkdir(parents=True)
+    command = (
+        f'python3 {path}/evaluate_inference.py --run-id {run} --endpoint "$param" '
+        "--model-reference /model --dataset-path /workspace/val.jsonl "
+        f"--dataset-config {path}/dataset_config.json "
+        f"--evaluation-config {path}/evaluation_config.json --output-dir {path} "
+        f"--frozen-reward {path}/frozen_reward.json"
+    )
+    graph = dict(
+        id="graph",
+        name="init",
+        nodes=[
+            dict(
+                id="1",
+                data=dict(
+                    nodeType="VLLMInference", config=dict(model_path="/workspace/model")
+                ),
+            ),
+            dict(
+                id="2",
+                data=dict(
+                    nodeType="CustomCommandCPUNode", config=dict(command=command)
+                ),
+            ),
+        ],
+        edges=[
+            dict(source="1", target="2", sourceHandle="endpoint", targetHandle="param")
+        ],
+    )
+    frozen = {"directory": "/reward", "manifest_sha256": "a" * 64}
+    config = dict(mode="agent_rubric", generation=dict(limit=0))
+    definition = dict(
+        run_id=run,
+        frozen_reward=frozen,
+        input_path="/val.jsonl",
+        dataset_config={},
+        evaluation_config=config,
+        inference=dict(model_path="/model"),
+    )
+    for filename, body in {
+        "evaluation-definition": definition,
+        "frozen_reward": frozen,
+        "evaluation_config": config,
+        "dataset_config": {},
+    }.items():
+        (local / f"{filename}.json").write_text(json.dumps(body))
+    (local / "evaluate_inference.py").touch()
+    binding = dict(
+        frozen_reward=frozen,
+        new_init=dict(
+            conversation_id="owner",
+            out_id="signed",
+            previous_runs=[],
+            validated_graphs=[workflows.workflow_sha256(graph)],
+        ),
+    )
+    monkeypatch.setattr(workflows, "WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    monkeypatch.setenv("PYROMIND_ITERATION_BASELINE", json.dumps(binding))
+    submit = Mock(return_value=Mock(task_id=99))
+    monkeypatch.setattr(workflows, "create_studio_task", submit)
+    client = Mock()
+    client.studio.session.get_adapter.return_value = HTTPAdapter(max_retries=0)
+    with pytest.raises(PermissionError):
+        workflows.submit_workflow(client, graph, out_id="workflow_run")
+    with pytest.raises(PermissionError):
+        workflows.submit_workflow(client, {**graph, "id": "another"}, out_id="signed")
+    (local / "frozen_reward.json").write_text("{}")
+    with pytest.raises(ValueError, match="approved Reward"):
+        workflows.submit_workflow(client, graph, out_id="signed")
+    (local / "frozen_reward.json").write_text(json.dumps(frozen))
+    for generation in ({}, {"limit": 128}):
+        config["generation"] = generation
+        (local / "evaluation-definition.json").write_text(json.dumps(definition))
+        (local / "evaluation_config.json").write_text(json.dumps(config))
+        with pytest.raises(ValueError, match="complete validation"):
+            workflows.submit_workflow(client, graph, out_id="signed")
+    submit.assert_not_called()
+    config["generation"] = {"limit": 0}
+    (local / "evaluation-definition.json").write_text(json.dumps(definition))
+    (local / "evaluation_config.json").write_text(json.dumps(config))
+    assert workflows.submit_workflow(client, graph, out_id="signed").task_id == 99
+    assert json.loads((local / "iteration-init.json").read_text())["task_id"] == "99"
+    with pytest.raises(ValueError, match="iteration-init.json"):
+        workflows.submit_workflow(client, graph, out_id="signed")
+    submit.assert_called_once()

@@ -41,7 +41,10 @@ from pyromind_common.platform.evaluation_html import (
     Layout,
     render_evaluation,
 )
-from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
+from pyromind_common.platform.frozen_checkpoint import (
+    frozen_checkpoint_script,
+    previous_label_worker,
+)
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_runtime.ports.storage import (
@@ -67,6 +70,14 @@ class ClusterPreflightRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_cluster: str | None = None
     wait_for_available: bool = True
+
+
+class CheckpointEvalRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    operation: Literal["retry_failed"]
+    expected_cluster: str | None = None
+    training_run: str = Field(min_length=1, max_length=128)
+    step: int | None = Field(default=None, ge=0)
 
 
 class CheckpointEvalInspection(BaseModel):
@@ -193,6 +204,7 @@ class CheckpointEvalRequest(BaseModel):
     frozen_reward: dict[str, str] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    scoring_script_path: str | None = Field(default=None, exclude=True, max_length=512)
 
     @model_validator(mode="before")
     @classmethod
@@ -249,9 +261,44 @@ class CheckpointEvalRequest(BaseModel):
                 raise ValueError("Use a bound /workspace model or checkpoint")
         return self
 
+    @model_validator(mode="after")
+    def verify_scoring_script_path(self):
+        if self.scoring_script_path is None:
+            return self
+        path = PurePosixPath(self.scoring_script_path)
+        if self.operation != "submit" or self.kind != "checkpoint" or self.attempt < 2:
+            raise ValueError(
+                "A scoring script file requires an explicit checkpoint retry"
+            )
+        if (
+            str(path) != self.scoring_script_path
+            or not path.is_relative_to("public_data")
+            or ".." in path.parts
+            or "\\" in self.scoring_script_path
+            or path.suffix != ".py"
+        ):
+            raise ValueError(
+                "Use a Python file under this conversation's public_data directory"
+            )
+        return self
+
 
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def evaluation_capacity_rejected(receipt: dict) -> bool:
+    """A terminal quota rejection with no accepted Studio task is safe to retry."""
+    return (
+        receipt.get("phase") == "failed"
+        and str(receipt.get("task_status")).lower() == "error"
+        and receipt.get("live") is False
+        and not receipt.get("task_id")
+        and str(receipt.get("error", ""))
+        .lstrip()
+        .casefold()
+        .startswith("instance quota exceeded:")
+    )
 
 
 def is_checkpoint_tokenizer_load_error(error: str) -> bool:
@@ -283,6 +330,7 @@ def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool
         and (
             str(receipt.get("task_status")).lower() == "failed"
             or receipt.get("result_validation_failed") is True
+            or evaluation_capacity_rejected(receipt)
         )
         and bool(receipt.get("error"))
     )
@@ -301,6 +349,40 @@ def sample_envelope(sample_data: str) -> dict | str:
         except ValueError:
             pass
     return sample_data
+
+
+def frozen_sample_data(original: str, supplied: str) -> str:
+    """Restore the exact Watch bytes for a re-serialized or expanded descriptor."""
+    if original == supplied:
+        return original
+    source, candidate = sample_envelope(original), sample_envelope(supplied)
+    if not isinstance(source, dict) or not isinstance(candidate, dict):
+        return supplied
+    path = source.get("dataset_path")
+    if not isinstance(path, str) or not path:
+        return supplied
+    # Only strip redundant aliases added to the original. Never accept a changed
+    # path, mapping, filter, or decode value as a revision to a frozen Watch.
+    if "dataset" not in source and candidate.get("dataset") == {"path": path}:
+        candidate.pop("dataset")
+    prompt = source.get("prompt_field")
+    if (
+        isinstance(prompt, str)
+        and prompt
+        and "dataset_mapping" not in source
+        and candidate.get("dataset_mapping") == {"user_prompt_field": prompt}
+    ):
+        candidate.pop("dataset_mapping")
+    generation = candidate.get("generation")
+    if "generation" not in source and isinstance(generation, dict) and generation:
+        for key in ("temperature", "max_tokens"):
+            if key in source and key in generation and key not in candidate:
+                candidate[key] = generation.pop(key)
+        if not generation:
+            candidate.pop("generation")
+    if json.dumps(source, sort_keys=True) == json.dumps(candidate, sort_keys=True):
+        return original
+    return supplied
 
 
 def validate_evaluation_sample_data(sample_data: str) -> None:
@@ -387,6 +469,12 @@ def source_sample_identity(
                 "Frozen Eval could not parse the bound dataset"
             ) from error
         raise
+    return _sample_identity(rows, raw, frozen_reward)
+
+
+def _sample_identity(
+    rows: list[dict], raw: bytes, frozen_reward: dict[str, str] | None
+) -> dict:
     ids = sample_ids_digest(rows)
     binding = {}
     if frozen_reward is not None:
@@ -413,6 +501,18 @@ def source_sample_examples(storage: EvaluationStorage, sample_data: str) -> list
         rows, _ = _mounted_evaluation_dataset(storage, sample_data)
     except (EvaluationStorageUnavailableError, ValueError):
         return []
+    return _sample_examples(rows)
+
+
+def source_sample_evidence(
+    storage: EvaluationStorage, sample_data: str
+) -> tuple[dict, list[str]]:
+    """Bind scoring examples and expected sample IDs to the same file read."""
+    rows, raw = _mounted_evaluation_dataset(storage, sample_data)
+    return _sample_identity(rows, raw, None), _sample_examples(rows)
+
+
+def _sample_examples(rows: list[dict]) -> list[str]:
     examples = []
     for row in rows[:3]:
         sample = json.dumps(row, ensure_ascii=False)
@@ -486,6 +586,66 @@ def read_run_metrics(
     except EvaluationStorageMissingError:
         return None
     return metrics if isinstance(metrics, dict) else None
+
+
+def _iter_metric_dicts(payload: dict) -> list[dict]:
+    found: list[dict] = []
+    stack: list[object] = [payload]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            found.append(current)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return found
+
+
+def _declares_prediction_reuse(node: dict) -> bool:
+    """Also handle legacy scorers that put a reuse marker in model_id."""
+    if node.get("reuse_source"):
+        return True
+    markers = {"reuse", "reused", "cached", "precomputed", "copied", "replayed"}
+    for field in ("prediction_source", "model_id"):
+        value = str(node.get(field, "")).strip().casefold()
+        tokens = re.split(r"[\s_:-]+", value)
+        if field == "prediction_source" and ("reused" in value or tokens[0] in markers):
+            return True
+        if markers.intersection(tokens) and {"prediction", "predictions"}.intersection(
+            tokens
+        ):
+            return True
+    return False
+
+
+def validate_inference_metrics(metrics: dict | None, request: CheckpointEvalRequest):
+    if not metrics:
+        return
+    for node in _iter_metric_dicts(metrics):
+        if _declares_prediction_reuse(node):
+            raise ValueError(
+                "Inference evaluation reused prior predictions instead of generating "
+                "with the bound model. Reuse a verified existing evaluation through "
+                "inspect, or repair the scoring script."
+            )
+        # A separate comparison baseline may legitimately name another model.
+        if (
+            request.model_path
+            and (
+                node is metrics
+                or node is metrics.get("metrics")
+                or "prediction_source" in node
+            )
+            and node.get("model_path") is not None
+            and node["model_path"] != request.model_path
+        ):
+            raise ValueError("Evaluation predictions declare a different model")
+        for field, expected in (
+            ("served_model_path", request.model_path),
+            ("checkpoint_path", request.checkpoint),
+        ):
+            if node.get(field) is not None and node[field] != expected:
+                raise ValueError("Evaluation predictions declare a different model")
 
 
 def verify_frozen_metrics(
@@ -650,7 +810,10 @@ class InvalidEvaluationScript(ValueError):
 
 
 def executable_evaluation_script(
-    content: str, *, require_sample_loader: bool = False
+    content: str,
+    *,
+    require_sample_loader: bool = False,
+    replace_embedded_loader: bool = False,
 ) -> str:
     # A tool call can double-escape a complete file into one line. A leading
     # shebang then makes the whole payload a Python comment, which parses cleanly.
@@ -668,6 +831,9 @@ def executable_evaluation_script(
     try:
         module = ast.parse(content, filename="score.py")
         if require_sample_loader:
+            if replace_embedded_loader:
+                content = authored_scoring_script(content)
+                module = ast.parse(content, filename="score.py")
             content = embed_evaluation_sample_loader(content, module)
             module = ast.parse(content, filename="score.py")
         compile(module, "score.py", "exec")
@@ -686,6 +852,27 @@ def executable_evaluation_script(
     ]
     if issues:
         raise InvalidEvaluationScript("\n".join(issues[:8]))
+    return content
+
+
+def validated_submission_script(
+    script: str | None,
+    *,
+    failed_script_sha256: str | None,
+    require_sample_loader: bool,
+    use_repair_script: bool,
+) -> str:
+    if not script or len(script.encode()) > 1024 * 1024:
+        raise InvalidEvaluationScript(
+            "Provide a complete Python scoring script up to 1 MB"
+        )
+    content = executable_evaluation_script(
+        script,
+        require_sample_loader=require_sample_loader,
+        replace_embedded_loader=use_repair_script,
+    )
+    if digest(content) == failed_script_sha256:
+        raise InvalidEvaluationScript("Repair requires a changed scoring script")
     return content
 
 
@@ -746,7 +933,18 @@ def authored_scoring_script(content: str) -> str:
                 isinstance(node, ast.FunctionDef) for node in group
             ):
                 lines = content.splitlines(keepends=True)
-                del lines[group[0].lineno - 1 : group[-1].end_lineno]
+                start, end = group[0].lineno - 1, group[-1].end_lineno
+                # Remove the two separators inserted around the loader as well,
+                # so exporting and reloading a script preserves its checksum.
+                if (
+                    start
+                    and end
+                    and lines[start - 1] == "\n"
+                    and lines[end : end + 1] == ["\n"]
+                ):
+                    start -= 1
+                    end += 1
+                del lines[start:end]
                 return "".join(lines)
     return content
 
@@ -821,7 +1019,9 @@ class CheckpointEvaluation:
         with FileLock(str(self.root / "script.lock")):
             original = self._read_script()
             if self.request.frozen_reward is not None:
-                self._ensure_frozen_script(original)
+                self._ensure_frozen_script(
+                    original, pinned=self.read().get("script_sha256")
+                )
                 return True
             try:
                 content = executable_evaluation_script(original)
@@ -833,22 +1033,44 @@ class CheckpointEvaluation:
                 self._store_script(content, upload=content != original)
             return True
 
-    def _ensure_frozen_script(self, original: str) -> str:
+    def _ensure_frozen_script(self, original: str, *, pinned: str | None = None) -> str:
         binding = self.request.frozen_reward
         assert binding is not None
+        envelope = sample_envelope(self.request.sample_data)
+        descriptor = envelope if isinstance(envelope, dict) else None
         try:
-            source = frozen_checkpoint_script(binding)
+            source = frozen_checkpoint_script(binding, descriptor=descriptor)
         except (OSError, SyntaxError, ValueError) as error:
             raise InvalidEvaluationScript(
                 "The frozen Reward inference adapter is unavailable"
             ) from error
         content = executable_evaluation_script(source, require_sample_loader=True)
-        if (original or self.script.is_file()) and content != original:
-            raise InvalidEvaluationScript(
-                "The stored script does not match the frozen Reward worker"
-            )
-        if not original or not self.script.is_file():
-            self._store_script(content, upload=not original)
+        changed = (bool(original) or self.script.is_file()) and original != content
+        if changed or (pinned and pinned != digest(content)):
+            # score.py is shared across attempts. A deployment can change both
+            # the label adapter and the way the worker reads descriptors.
+            trusted = [content]
+            if descriptor is not None:
+                trusted.append(
+                    executable_evaluation_script(
+                        frozen_checkpoint_script(binding), require_sample_loader=True
+                    )
+                )
+            versions = [
+                *trusted,
+                *(old for script in trusted if (old := previous_label_worker(script))),
+            ]
+            if changed and original not in versions:
+                raise InvalidEvaluationScript(
+                    "The stored script does not match the frozen Reward worker"
+                )
+            if pinned:
+                for version in versions:
+                    if pinned == digest(version):
+                        return version
+                raise InvalidEvaluationScript("Frozen Reward worker changed")
+        if changed or not self.script.is_file():
+            self._store_script(content, upload=original != content)
         return content
 
     def _read_script(self) -> str:
@@ -902,6 +1124,7 @@ class CheckpointEvaluation:
         script: str | None,
         *,
         failed_script_sha256: str | None = None,
+        use_repair_script: bool = False,
         validate_html: Callable[[EvaluationHtml], dict] | None = None,
         require_sample_loader: bool = False,
     ) -> dict:
@@ -916,9 +1139,7 @@ class CheckpointEvaluation:
                     raise InvalidEvaluationScript(
                         "Frozen Reward evaluation does not accept custom scripts"
                     )
-                content = self._ensure_frozen_script(original)
-                if checksum and checksum != digest(content):
-                    raise InvalidEvaluationScript("Frozen Reward worker changed")
+                content = self._ensure_frozen_script(original, pinned=checksum)
             elif checksum and state.get("phase") != "waiting_submission":
                 content = self.previous_script(checksum)
                 if not content and not state.get("job_id"):
@@ -930,18 +1151,17 @@ class CheckpointEvaluation:
                     content = executable_evaluation_script(original)
                 except InvalidEvaluationScript:
                     content = ""
-                if not content or digest(content) == failed_script_sha256:
-                    if not script or len(script.encode()) > 1024 * 1024:
-                        raise InvalidEvaluationScript(
-                            "Provide a complete Python scoring script up to 1 MB"
-                        )
-                    content = executable_evaluation_script(
-                        script, require_sample_loader=require_sample_loader
+                if (
+                    use_repair_script
+                    or not content
+                    or digest(content) == failed_script_sha256
+                ):
+                    content = validated_submission_script(
+                        script,
+                        failed_script_sha256=failed_script_sha256,
+                        require_sample_loader=require_sample_loader,
+                        use_repair_script=use_repair_script,
                     )
-                    if digest(content) == failed_script_sha256:
-                        raise InvalidEvaluationScript(
-                            "Repair requires a changed scoring script"
-                        )
                 if content != original or not self.script.is_file():
                     self._store_script(content, upload=content != original)
         api = client.evaluations
@@ -1098,6 +1318,18 @@ class CheckpointEvaluation:
     ) -> dict:
         state = self.read()
         if state.get("phase") == "report_ready":
+            try:
+                manifest = read_run_output_manifest(self.storage, state["run_id"])
+                validate_inference_metrics(
+                    read_run_metrics(self.storage, state["run_id"], manifest),
+                    self.request,
+                )
+            except ValueError as exc:
+                state.update(
+                    phase="failed", result_validation_failed=True, error=str(exc)
+                )
+                state.pop("verified_execution", None)
+                write_receipt(self.receipt, state)
             return state
         if not state.get("run_id"):
             return state
@@ -1266,6 +1498,7 @@ class CheckpointEvaluation:
                     self.storage, state["run_id"], self.request
                 )
                 aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
+                validate_inference_metrics(aggregate, self.request)
                 if self.request.frozen_reward is not None:
                     verify_frozen_metrics(
                         self.request.frozen_reward, state, identity, rows, aggregate
@@ -1274,6 +1507,7 @@ class CheckpointEvaluation:
                 result.update(
                     phase="failed", result_validation_failed=True, error=str(exc)
                 )
+                result.pop("verified_execution", None)
                 write_receipt(self.receipt, result)
                 return result
             if identity:
@@ -1301,10 +1535,28 @@ class CheckpointEvaluation:
                 hosted=False,
                 storage_assets=storage_assets,
             )
-            template = render_evaluation(layout, records, hosted=True)
+            hosted_asset_paths = {
+                key: path
+                for key in storage_assets
+                if (
+                    path := _published_eval_asset(
+                        state["run_id"], key.rsplit(":", 1)[-1]
+                    )
+                )
+            }
+            template = render_evaluation(
+                layout, records, hosted=True, storage_assets=hosted_asset_paths
+            )
             if validate_html:
                 result["report_browser_validation"] = validate_html(
-                    EvaluationHtml(template, report, records, output, storage_assets)
+                    EvaluationHtml(
+                        template,
+                        report,
+                        records,
+                        output,
+                        storage_assets,
+                        hosted_asset_paths,
+                    )
                 )
             self.storage.write(
                 output + "/metrics.json",
@@ -1504,14 +1756,25 @@ def stage_report_assets(
 ) -> tuple[dict[str, str], int]:
     targets: dict[str, str] = {}
     references: dict[str, str] = {}
+    run_assets: dict[str, str] = {}
+    run_root = PurePosixPath(f"/workspace/evaluations/output/runs/{run_id}")
     for record in records:
         atif_path = PurePosixPath(str(record.get("path") or ""))
         for asset in sorted(report_media_paths([record])):
             path = PurePosixPath(asset)
             reference = asset
-            if not path.is_absolute() and atif_path.is_relative_to("/workspace"):
+            if published := _published_eval_asset(run_id, asset):
+                path = PurePosixPath(published)
+            elif not path.is_absolute() and atif_path.is_relative_to("/workspace"):
                 if ".." not in atif_path.parts:
-                    path = atif_path.parent / path
+                    # Only platform-generated asset IDs are run-scoped.
+                    if atif_path.is_relative_to(run_root) and re.fullmatch(
+                        r"assets/asset_[0-9a-f]{32}(?:\.\w+)?", asset
+                    ):
+                        path = run_root / path
+                        references[str(path)] = str(path)
+                    else:
+                        path = atif_path.parent / path
             source = str(path)
             target = (
                 f"workspace-assets/{digest(source)}{path.suffix.lower()}"
@@ -1519,6 +1782,8 @@ def stage_report_assets(
                 else reference
             )
             targets[source] = target
+            if not PurePosixPath(asset).is_absolute() and asset.startswith("assets/"):
+                run_assets[source] = f"/evaluations/output/runs/{run_id}/{asset}"
             key = (
                 reference
                 if PurePosixPath(reference).is_absolute()
@@ -1539,6 +1804,16 @@ def stage_report_assets(
             and source.removeprefix("/workspace") in copied
         ):
             continue
+        if run_source := run_assets.get(source):
+            destination = f"{output}/{target}"
+            if copy_assets and run_source in copy_assets({run_source: destination}):
+                continue
+            try:
+                storage.write(destination, storage.read(run_source))
+            except (EvaluationStorageMissingError, EvaluationStorageUnavailableError):
+                pass
+            else:
+                continue
         try:
             payload = client.evaluations.read_asset(run_id, source).content
         except (PyroMindAPIError, TokenError):
@@ -1556,3 +1831,11 @@ def stage_report_assets(
         for key, source in references.items()
         if source not in missing
     }, len(missing)
+
+
+def _published_eval_asset(run_id: int, reference: str) -> str | None:
+    # The platform rewrites uploaded images to run-scoped asset IDs even when
+    # the ATIF files are saved in per-sample directories.
+    if re.fullmatch(r"assets/asset_[0-9a-f]{32}", reference):
+        return "/workspace" + run_output_path(run_id, reference)
+    return None

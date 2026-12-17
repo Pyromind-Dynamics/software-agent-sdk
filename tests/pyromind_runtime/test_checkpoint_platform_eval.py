@@ -32,6 +32,7 @@ from pyromind_common.platform.evaluation_jobs import (
     rank_checkpoint_reports,
     report_media_paths,
     restore_default_atif_manifest,
+    sample_ids_digest,
     source_sample_examples,
     source_sample_identity,
     stage_report_assets,
@@ -266,6 +267,14 @@ def test_scoring_examples_preserve_ground_truth_shape_and_full_dataset_identity(
     assert source_sample_examples(storage, "/workspace/missing.jsonl") == []
 
 
+def test_sample_identity_digest_is_sorted_utf8_json_not_an_ordered_digest():
+    rows = [{"id": "样本乙"}, {"id": "a"}]
+    expected = "f23bd9d86d7460268cf4c5dd0d5a77411898299657e49ab2d60a30abb2d610e2"
+    assert sample_ids_digest(rows) == expected
+    assert sample_ids_digest(rows[::-1]) == expected
+    assert sample_ids_digest([rows[0], rows[0]]) is None
+
+
 def test_missing_dataset_loader_is_rejected_before_creating_platform_job(environment):
     request, _, create, client = environment
     work = create(request)
@@ -421,6 +430,117 @@ def test_platform_runner_identity_controls_checkpoint_report(environment, model_
     assert metrics["identity"] == {"served_model": "default", **identity}
 
 
+@pytest.mark.parametrize(
+    "evidence,accepted",
+    [
+        ({"prediction_source": "inference"}, True),
+        (
+            {"prediction_source": "reused", "reuse_source": "/runs/previous"},
+            False,
+        ),
+        ({"reuse_source": "/runs/previous"}, False),
+        ({"model_id": "reused-prior-predictions"}, False),
+        ({"model_id": "cached_predictions"}, False),
+        ({"model_id": "reused-checkpoint-v2"}, True),
+        ({"prediction_source": "inference_with_cached_tokenizer"}, True),
+        ({"metrics": {"prediction_source": "precomputed"}}, False),
+        ({"prediction_source": "prior_run:REUSED"}, False),
+        ({"metrics": {"prediction_source": "cached"}}, False),
+        ({"prediction_source": "inference", "model_path": "/workspace/wrong"}, False),
+        ({"baseline": {"model_path": "/workspace/baseline"}}, True),
+        ({"served_model_path": "/workspace/other-model"}, False),
+        ({"checkpoint_path": "/workspace/other-checkpoint"}, False),
+    ],
+)
+def test_inference_report_rejects_substituted_predictions(
+    environment, evidence, accepted
+):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {"task_status": "Succeeded"}
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    storage["/evaluations/output/runs/8/.runner/config.json"] = json.dumps(
+        {"run_id": 8, "extra_params": {"model_path": request.model_path}}
+    ).encode()
+    storage["/evaluations/output/runs/8/metrics.json"] = json.dumps(
+        {"accuracy": 0.6, "served_model_path": request.model_path, **evidence}
+    ).encode()
+
+    result = work.inspect(client)
+
+    if accepted:
+        assert result["phase"] == "report_ready"
+        assert result["verified_execution"]["model_path"] == request.model_path
+        # Reusing the same verified task never submits or infers again.
+        client.evaluations.get_run.reset_mock()
+        assert work.inspect(client) == result
+        client.evaluations.get_run.assert_not_called()
+        client.evaluations.create_run.assert_called_once()
+    else:
+        assert result["phase"] == "failed" and result["result_validation_failed"]
+        assert "verified_execution" not in result
+        assert "/evaluations/reports/run-8/report.html" not in storage
+        client.evaluations.update_job.assert_not_called()
+
+
+def test_cached_report_is_rechecked_for_prediction_reuse(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    work.receipt.write_text(
+        json.dumps(
+            {
+                **work.read(),
+                "phase": "report_ready",
+                "verified_execution": {"model_path": request.model_path},
+            }
+        )
+    )
+    storage["/evaluations/output/runs/8/metrics.json"] = (
+        b'{"prediction_source":"reused","reuse_source":"/runs/previous"}'
+    )
+
+    result = work.inspect(client)
+
+    assert result["phase"] == "failed" and result["result_validation_failed"]
+    assert "verified_execution" not in result
+    assert "reused prior predictions" in result["error"]
+    client.evaluations.get_run.assert_not_called()
+
+
+@pytest.mark.parametrize("validation_failed", [False, True])
+def test_completed_attempt_changes_only_after_result_revalidation(
+    tmp_path, validation_failed
+):
+    store = CheckpointEvaluations(tmp_path)
+    scope = dict(owner="user", conversation="chat", project="project", route="pre2")
+    key, _ = store.register(
+        **scope,
+        training_run="train",
+        node="test",
+        checkpoint="/workspace/model",
+        step=1,
+        kind="test",
+        attempt=1,
+        config={},
+    )
+    store.record(key, {"phase": "report_ready", "run_id": 8})
+    store.record(
+        key,
+        {
+            "phase": "failed",
+            "run_id": 8,
+            "error": "Inference evaluation reused prior predictions",
+            "result_validation_failed": validation_failed,
+        },
+    )
+
+    [row] = store.attempts(**scope)
+    assert row["status"] == ("failed" if validation_failed else "completed")
+    assert can_repair_evaluation(row) is validation_failed
+
+
 def test_failed_evaluation_can_publish_new_script_version_for_later_steps(environment):
     request, storage, create, client = environment
     first = create(request)
@@ -450,6 +570,53 @@ def test_failed_evaluation_can_publish_new_script_version_for_later_steps(enviro
     assert storage[
         f"{first.storage_root}/versions/{original['script_sha256']}/score.py"
     ]
+
+
+def test_explicit_checkpoint_repair_freezes_the_file_and_keeps_attempt_identity(
+    environment,
+):
+    request, storage, create, client = environment
+    storage["/data/valid.jsonl"] = b'{"id":"one"}\n'
+    original = create(request).submit(client, "print('cached')")
+    settings = {**request.model_dump(), "attempt": 2}
+    retry_request = CheckpointEvalRequest.model_validate(
+        {**settings, "scoring_script_path": "public_data/eval_repair/score.py"}
+    )
+    retry = create(retry_request)
+    assert retry.key == create(CheckpointEvalRequest.model_validate(settings)).key
+    with pytest.raises(ValueError, match="public_data"):
+        CheckpointEvalRequest.model_validate(
+            {**settings, "scoring_script_path": "public_data/../score.py"}
+        )
+    with pytest.raises(ValueError, match="explicit checkpoint retry"):
+        CheckpointEvalRequest.model_validate(
+            {**settings, "attempt": 1, "scoring_script_path": "public_data/score.py"}
+        )
+
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "samples = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+    )
+    previously_exported = executable_evaluation_script(
+        source, require_sample_loader=True
+    )
+    client.evaluations.create_run.return_value = {"id": 9}
+    repaired = retry.submit(
+        client,
+        previously_exported,
+        failed_script_sha256=original["script_sha256"],
+        use_repair_script=True,
+        require_sample_loader=True,
+    )
+    submitted = client.evaluations.create_job.call_args.args[0].script_content
+    assert submitted.count("def echomind_load_samples(") == 1
+    assert submitted == previously_exported
+    assert retry.previous_script(repaired["script_sha256"]) == submitted
+    assert (
+        retry.submit(client, "raise RuntimeError", use_repair_script=True) == repaired
+    )
+    assert client.evaluations.create_job.call_count == 2
 
 
 def test_no_second_post_after_uncertain_run(environment):
@@ -1033,7 +1200,7 @@ def test_evaluation_html_checks_viewer_structure_and_javascript():
         )
 
 
-@pytest.mark.parametrize("asset", ["images/a.jpg", "image-01"])
+@pytest.mark.parametrize("asset", ["images/a.jpg", "image-01", "assets/preview.jpg"])
 def test_report_assets_copy_from_the_owner_mount_before_sdk_download(
     environment, asset
 ):
@@ -1046,6 +1213,133 @@ def test_report_assets_copy_from_the_owner_mount_before_sdk_download(
         client, storage, 8, "/evaluations/reports/run-8", records, copy_assets=copied
     )
     target = result[f"{path}:{asset}"]
+    copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
+    client.evaluations.read_asset.assert_not_called()
+    assert missing == 0
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/workspace/evaluations/output/runs/8/atif/sample/atif.json",
+        "/evaluations/output/runs/8/atif/sample/atif.json",
+        "atif/sample/atif.json",
+    ],
+)
+@pytest.mark.parametrize("mounted_copy", [False, True])
+def test_report_assets_resolve_platform_rewritten_run_root_references(
+    environment, path, mounted_copy
+):
+    _, storage, _, client = environment
+    asset = "assets/image.jpg"
+    source = "/evaluations/output/runs/8/assets/image.jpg"
+    storage[source] = b"original-image"
+    client.evaluations.read_asset.side_effect = PyroMindAPIError(
+        "not found", status_code=404
+    )
+    records = [{"path": path, "atif": {"extra": {"image": asset}}}]
+    first_mount = path.startswith("/workspace/")
+    copier = (
+        Mock(side_effect=[set(), {source}] if first_mount else [{source}])
+        if mounted_copy
+        else None
+    )
+    result, missing = stage_report_assets(
+        client, storage, 8, "/reports/run-8", records, copy_assets=copier
+    )
+    target = result[f"{path}:{asset}"]
+    assert missing == 0
+    if copier:
+        assert copier.call_count == (2 if first_mount else 1)
+        assert copier.call_args.args == ({source: f"/reports/run-8/{target}"},)
+        client.evaluations.read_asset.assert_not_called()
+    else:
+        assert storage[f"/reports/run-8/{target}"] == b"original-image"
+
+
+def test_shared_run_asset_is_written_for_every_report_target(environment):
+    _, storage, _, client = environment
+    source = "/evaluations/output/runs/8/assets/shared.jpg"
+    storage[source] = b"shared-image"
+    client.evaluations.read_asset.side_effect = PyroMindAPIError(
+        "not found", status_code=404
+    )
+    records = [
+        {
+            "path": f"/workspace/evaluations/output/runs/8/atif/{index}/atif.json",
+            "atif": {"extra": {"image": "assets/shared.jpg"}},
+        }
+        for index in range(2)
+    ]
+
+    def copy_assets(files):
+        copied = set()
+        for src, target in files.items():
+            if src in storage:
+                storage[target] = storage[src]
+                copied.add(src)
+        return copied
+
+    assets, missing = stage_report_assets(
+        client, storage, 8, "/reports/run-8", records, copy_assets=copy_assets
+    )
+    assert missing == 0
+    assert len(assets) == 2
+    assert all(
+        storage[f"/reports/run-8/{target}"] == b"shared-image"
+        for target in assets.values()
+    )
+
+
+def test_report_uses_run_root_for_platform_published_assets(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    atif_path = "/workspace/evaluations/output/runs/8/atif/sample/atif.json"
+    asset = f"assets/asset_{'a' * 32}"
+    published = f"/workspace/evaluations/output/runs/8/{asset}"
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {
+        "atifs": [
+            {"path": atif_path, "atif": {"steps": [], "extra": {"image": asset}}}
+        ],
+    }
+    copy = Mock(return_value={published.removeprefix("/workspace")})
+    validate = Mock(return_value={"engine": "chromium"})
+    result = work.inspect(client, copy_assets=copy, validate_html=validate)
+
+    assert result["phase"] == "report_ready"
+    candidate = validate.call_args.args[0]
+    key = f"{atif_path}:{asset}"
+    assert candidate.hosted_asset_paths == {key: published}
+    assert candidate.storage_assets[key].startswith("workspace-assets/")
+    assert published in candidate.hosted
+    copy.assert_called_once_with(
+        {
+            published.removeprefix(
+                "/workspace"
+            ): f"/evaluations/reports/run-8/{candidate.storage_assets[key]}"
+        }
+    )
+    client.evaluations.read_asset.assert_not_called()
+
+
+def test_report_shares_run_assets_across_nested_trajectories(environment):
+    _, storage, _, client = environment
+    root = "/evaluations/output/runs/8"
+    asset = "assets/asset_58abcb669ed845a32aad75718645edaa.jpg"
+    paths = [f"/workspace{root}/atif/{name}/atif.json" for name in ("a", "b")]
+    records = [{"path": path, "atif": {"extra": {"image": asset}}} for path in paths]
+    source = f"{root}/{asset}"
+    copied = Mock(return_value={source})
+    result, missing = stage_report_assets(
+        client, storage, 8, "/evaluations/reports/run-8", records, copy_assets=copied
+    )
+    target = result[f"/workspace{source}"]
+    assert all(result[f"{path}:{asset}"] == target for path in paths)
     copied.assert_called_once_with({source: f"/evaluations/reports/run-8/{target}"})
     client.evaluations.read_asset.assert_not_called()
     assert missing == 0
@@ -1347,6 +1641,12 @@ def test_checkpoint_watch_is_idempotent_and_skips_bad_manifests(tmp_path):
         },
     )
     (watch,) = store.watches("user", "pre2", conversation="conversation")
+    store.watch(**watch)
+    with pytest.raises(ValueError, match="operation=submit"):
+        store.watch(
+            **{**watch, "config": {**watch["config"], "sample_data": "/other.jsonl"}}
+        )
+    assert store.watches("user", "pre2", conversation="conversation") == [watch]
     evidence = {
         "training_run": "train",
         "training_node": "sft",
@@ -1960,6 +2260,44 @@ def test_lora_merge_requires_authoritative_schema_before_submission(
     client.studio.create.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "change,repair",
+    [
+        ({}, True),
+        ({"task_id": 123}, False),
+        ({"live": True}, False),
+        ({"task_status": "Running"}, False),
+        ({"error": "unknown creation result"}, False),
+        ({"live": None}, False),
+        ({"error": "  INSTANCE QUOTA EXCEEDED: capacity exhausted"}, True),
+    ],
+)
+def test_only_confirmed_quota_rejection_without_a_task_is_repairable(change, repair):
+    receipt = {
+        "phase": "failed",
+        "run_id": 9,
+        "task_status": "Error",
+        "live": False,
+        "error": "Instance quota exceeded: studio allows 5 instances, already have 5",
+        **change,
+    }
+    assert (
+        can_repair_evaluation({"attempt": 1, "status": "failed", "receipt": receipt})
+        is repair
+    )
+
+
+def test_quota_retry_reuses_validated_scoring_script(environment):
+    request, storage, create, client = environment
+    first = create(request)
+    submitted = first.submit(client, "print('verified scorer')")
+    client.evaluations.create_run.return_value = {"id": 9}
+    retry = create(request.model_copy(update={"attempt": 2}))
+    assert retry.restore_script()
+    result = retry.submit(client, None)
+    assert result["script_sha256"] == submitted["script_sha256"]
+
+
 @pytest.fixture
 def frozen_eval(environment, tmp_path):
     request, storage, create, client = environment
@@ -2070,6 +2408,100 @@ def test_frozen_eval_platform_inference_and_report(
         assert result["verified_sample_ids_sha256"]
 
 
+@pytest.mark.parametrize("uploaded", [False, True])
+def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
+    frozen_eval, environment, tmp_path, uploaded
+):
+    work, _, _, binding = frozen_eval
+    _, _, create, _ = environment
+    dataset = tmp_path / "valid.jsonl"
+    descriptor = {"dataset_path": str(dataset), "temperature": 0, "max_tokens": 8}
+    if not uploaded:
+        descriptor = {
+            "dataset": {"path": str(dataset)},
+            "generation": {"temperature": 0, "max_tokens": 8},
+        }
+    retry = create(
+        work.request.model_copy(update={"sample_data": json.dumps(descriptor)})
+    )
+    assert retry.restore_script()
+    worker: dict[str, Any] = {"__name__": "test_worker"}
+    exec(retry.script.read_text(), worker)
+    upload = tmp_path / "sample-upload.json"
+    upload.write_text(json.dumps(descriptor, sort_keys=True))
+    root = tmp_path / "result"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "sample_data": str(upload) if uploaded else descriptor,
+                "output_path": str(root),
+                "atif_output_path": str(root / "trajectory.atif.json"),
+                "runner_result_path": str(root / ".runner" / "result.json"),
+                "openai_endpoint": "http://eval.invalid/v1",
+            }
+        )
+    )
+    requests = []
+
+    def inference(base, route, controls, payload=None):
+        if route == "/models":
+            return {"data": [{"id": "model"}]}
+        requests.append(payload)
+        return {"choices": [{"message": {"content": "one"}}]}
+
+    worker["api"] = inference
+    runner = worker["echomind_read_runner_config"](config)
+    worker["run"](runner, binding, tmp_path)
+    metrics = json.loads((root / "metrics.json").read_text())
+    assert metrics["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
+    assert [(req["temperature"], req["max_tokens"]) for req in requests] == [(0, 8)] * 2
+    if uploaded:
+        upload.write_text(json.dumps({**descriptor, "max_tokens": 1024}))
+        with pytest.raises(ValueError, match="descriptor changed"):
+            worker["run"](runner, binding, tmp_path)
+        assert len(requests) == 2
+
+
+def test_frozen_descriptor_retry_migrates_only_trusted_legacy_worker(
+    frozen_eval, environment
+):
+    work, _, original, _ = frozen_eval
+    _, storage, create, client = environment
+    request = work.request.model_copy(
+        update={
+            "attempt": 2,
+            "sample_data": json.dumps(
+                {"dataset_path": work.request.sample_data, "max_tokens": 8}
+            ),
+        }
+    )
+    retry = create(request)
+    legacy = work.script.read_text()
+    retry.script.write_text(legacy + "\npass")
+    with pytest.raises(InvalidEvaluationScript, match="stored script"):
+        retry.submit(client, None)
+    retry.script.write_text(legacy)
+    key = f"{retry.storage_root}/versions/{original['script_sha256']}/score.py"
+    storage[key] = legacy.encode()
+    state = retry.submit(client, None)
+    assert state["script_sha256"] != original["script_sha256"]
+    assert state["dataset_sha256"] == original["dataset_sha256"]
+    assert storage[key] == legacy.encode()
+    assert (
+        client.evaluations.create_job.call_args.args[0].sample_data
+        == request.sample_data
+    )
+    assert retry.submit(client, None) == state
+    pinned = create(request.model_copy(update={"attempt": 1}))
+    write_receipt(pinned.receipt, {"script_sha256": original["script_sha256"]})
+    assert pinned.restore_script()
+    assert (
+        retry.script.read_text()
+        == client.evaluations.create_job.call_args.args[0].script_content
+    )
+
+
 def test_frozen_eval_reuses_only_the_trusted_worker(frozen_eval, environment):
     work, _, state, _ = frozen_eval
     _, _, create, client = environment
@@ -2111,3 +2543,51 @@ def test_frozen_eval_rejects_changed_member_and_missing_judge(
     binding = {**binding, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
     with pytest.raises(ValueError, match="no matching frozen Judge"):
         worker["run"]({}, binding, tmp_path)
+
+
+@pytest.mark.parametrize("descriptor", [False, True])
+def test_frozen_worker_before_label_mapping_stays_pinned(
+    frozen_eval, environment, descriptor
+):
+    work, _, _, _ = frozen_eval
+    _, _, create, _ = environment
+    request = work.request.model_copy(update={"attempt": 2})
+    if descriptor:
+        request = request.model_copy(
+            update={
+                "sample_data": json.dumps(
+                    {
+                        "dataset_path": request.sample_data,
+                        "temperature": 0,
+                        "max_tokens": 8,
+                    }
+                )
+            }
+        )
+    retry = create(request)
+    assert retry.restore_script()
+    current = retry.script.read_text()
+    # fde04ef5 predates the mapped-label adapter in frozen_reward.py.
+    prefix, rest = current.split("    def parse_record(raw, context):", 1)
+    _, suffix = rest.split("        case = reward.parse_record(record)\n", 1)
+    old = (
+        prefix
+        + (
+            "    def parse_record(raw, _context):\n"
+            "        case = reward.parse_record(raw)\n"
+        )
+        + suffix
+    )
+    checksum = hashlib.sha256(old.encode()).hexdigest()
+    retry.script.write_text(old)
+    write_receipt(retry.receipt, {"script_sha256": checksum})
+    assert retry.restore_script()
+    assert retry.script.read_text() == old
+    fresh = create(request.model_copy(update={"attempt": 3}))
+    assert fresh.restore_script()
+    assert fresh.script.read_text() == current
+    assert retry.restore_script()
+    assert retry.script.read_text() == current
+    fresh.script.write_text(old + "\npass")
+    with pytest.raises(InvalidEvaluationScript, match="stored script"):
+        fresh.restore_script()

@@ -1,5 +1,6 @@
 """Collect terminal checkpoint reports for the final Eval comparison."""
 
+import hashlib
 import json
 from pathlib import PurePosixPath
 
@@ -8,6 +9,7 @@ from pyromind_common.platform.evaluation_jobs import (
     digest,
     rank_checkpoint_reports,
 )
+from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.application.project_observations import (
     baseline_evaluation_metrics,
 )
@@ -39,6 +41,52 @@ def checkpoint_submission_blocker(receipt: dict) -> str | None:
             return "Eval 沙箱的 Chromium 无法加载字体，暂时无法验收评测报告。"
         return "评测报告未通过浏览器验收。"
     return None
+
+
+def comparison_watch(watch: dict, attempts: list[dict], steps: set[int]) -> dict:
+    """Use a complete task-scoped rescore instead of mixing it with a legacy stage."""
+    config = watch["config"]
+    aliases = set(config.get("node_aliases", ())) - {config["node_id"]}
+    if not config.get("managed") or len(aliases) != 1 or not steps:
+        return watch
+    original, latest = {}, {}
+    for row in attempts:
+        if (
+            row["training_run"] != watch["training_run"]
+            or row["kind"] != "checkpoint"
+            or row["step"] not in steps
+            or row["node"] not in aliases | {config["node_id"]}
+        ):
+            continue
+        if row["node"] == config["node_id"] and checkpoint_attempt_matches(watch, row):
+            original[row["step"]] = row
+        latest[row["step"]] = row
+    if set(original) != steps or not any(
+        row["status"] == "failed" for row in original.values()
+    ):
+        return watch
+    rubric = next(iter(latest.values()))["config"].get("rubric")
+    if not rubric or rubric == config.get("rubric"):
+        return watch
+    candidate = {**watch, "config": {**config, "rubric": rubric}}
+    for step, row in latest.items():
+        receipt = row["receipt"]
+        if (
+            row["node"] not in aliases
+            or not checkpoint_attempt_matches(candidate, row)
+            or row["checkpoint"] != original[step]["checkpoint"]
+            or row["config"].get("model_path")
+            != original[step]["config"].get("model_path")
+            or not receipt.get("script_sha256")
+            or not receipt.get("verified_sample_ids_sha256")
+            or receipt.get("expected_sample_ids_sha256")
+            != receipt["verified_sample_ids_sha256"]
+        ):
+            return watch
+    reports = comparison_evidence(candidate, attempts, steps)
+    if not reports or checkpoint_comparison_error(candidate, reports):
+        return watch
+    return candidate
 
 
 def comparison_evidence(
@@ -177,6 +225,47 @@ def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
     return None
 
 
+def latest_watch_attempts(watch: dict, rows: list[dict]) -> dict[int, dict]:
+    """Registration order spans both stage and task aliases."""
+    config = watch["config"]
+    nodes = {config["node_id"], *config.get("node_aliases", [])}
+    latest = {
+        row["step"]: row
+        for row in rows
+        if row["training_run"] == watch["training_run"]
+        and row["kind"] == "checkpoint"
+        and row["node"] in nodes
+        and row["checkpoint"] == f"{watch['directory']}/checkpoint-{row['step']}"
+    }
+    # Filtering before grouping can resurrect a failure superseded by a rescore.
+    return {
+        step: row
+        for step, row in latest.items()
+        if checkpoint_attempt_matches(watch, row)
+    }
+
+
+def retryable_watch_attempts(watch: dict, latest: dict[int, dict]) -> list[dict]:
+    """Retry only confirmed failed platform runs, never missing models or cancels."""
+    if not watch["config"].get("managed") or not watch["config"].get("frozen_reward"):
+        return []
+    return [
+        row
+        for _, row in sorted(latest.items())
+        if row["status"] == "failed"
+        and row["receipt"].get("phase") == "failed"
+        and row["receipt"].get("run_id")
+        and not row["receipt"].get("live")
+        and not row["receipt"].get("canceled")
+        and (
+            not row["receipt"].get("task_status")
+            or workflow_execution_state(str(row["receipt"]["task_status"]))
+            in {"failed", "succeeded"}
+        )
+        and row["receipt"].get("reason") != "superseded"
+    ]
+
+
 def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
     """Keep legacy stage-scoped and task-scoped retries in one frozen dataset."""
     config = watch["config"]
@@ -204,36 +293,48 @@ def load_checkpoint_baseline(
     ):
         return None
     try:
-        data = json.loads(storage.read(reference["metrics_path"]))
+        raw_metrics = storage.read(reference["metrics_path"])
+        data = json.loads(raw_metrics)
     except (EvaluationStorageMissingError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
     if reward := reference.get("reward_manifest_sha256"):
-        steps = data.get("steps")
-        if (
-            data.get("run_id") != reference["scoring_run_id"]
-            or data.get("reward_manifest_sha256") != reward
-            or not isinstance(steps, list)
-            or len(steps) != 1
-            or not isinstance(steps[0], dict)
-            or steps[0].get("role") != "baseline"
-            or any(
+        if reference.get("metrics_sha256"):
+            if hashlib.sha256(raw_metrics).hexdigest() != reference["metrics_sha256"]:
+                return None
+            # A scored Init evaluated every sample in one Studio run.
+            if any(
                 row.get("dataset_sha256") != reference["dataset_sha256"]
                 or row.get("reward_manifest_sha256") != reward
                 for row in completed
-            )
-        ):
-            return None
-        data = steps[0].get("metrics")
-        if (
-            not isinstance(data, dict)
-            or data.get("request_count") != 0
-            or data.get("source_sha256") != reference["predictions_sha256"]
-            or data.get("mean_overall_score") is None
-            or data.get("pass_rate") is None
-        ):
-            return None
+            ):
+                return None
+        else:
+            steps = data.get("steps")
+            if (
+                data.get("run_id") != reference["scoring_run_id"]
+                or data.get("reward_manifest_sha256") != reward
+                or not isinstance(steps, list)
+                or len(steps) != 1
+                or not isinstance(steps[0], dict)
+                or steps[0].get("role") != "baseline"
+                or any(
+                    row.get("dataset_sha256") != reference["dataset_sha256"]
+                    or row.get("reward_manifest_sha256") != reward
+                    for row in completed
+                )
+            ):
+                return None
+            data = steps[0].get("metrics")
+            if (
+                not isinstance(data, dict)
+                or data.get("request_count") != 0
+                or data.get("source_sha256") != reference["predictions_sha256"]
+                or data.get("mean_overall_score") is None
+                or data.get("pass_rate") is None
+            ):
+                return None
     if data.get("total") != reference["num_samples"]:
         return None
     metrics = baseline_evaluation_metrics(data)

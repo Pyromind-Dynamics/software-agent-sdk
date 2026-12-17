@@ -24,6 +24,12 @@ def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(fixed_actor_resources, "_prepare_cached_file", unpack)
     fixed_actor_resources.prepare_actor_sdk(workspace)
+    image = tmp_path / "image"
+    upb = image / "google/_upb"
+    upb.mkdir(parents=True)
+    (upb / "_message.py").write_text(
+        "raise AttributeError('incompatible image protobuf')"
+    )
     subprocess.run(
         [
             sys.executable,
@@ -31,15 +37,20 @@ def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
             "-c",
             """
 from pathlib import Path
+import sys
+sys.path.insert(1, str(Path("image").resolve()))
 import google.protobuf
+from google.protobuf.internal import api_implementation
 import pyromind_sdk
+from pyromind_sdk.rift.pb import rift_pb2
+assert api_implementation.Type() == "python"
 from pyromind_sdk import PyroMindAPIClient
 assert Path(google.protobuf.__file__).is_relative_to(Path.cwd())
 assert Path(pyromind_sdk.__file__).is_relative_to(Path.cwd())
 """,
         ],
         cwd=tmp_path,
-        env={"PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION": "python"},
+        env={},
         check=True,
     )
 
@@ -118,3 +129,30 @@ def test_actor_resources_follow_working_tree_and_reuse_mount_cache(
     fourth = prepare("fourth")
     assert (fourth / "knowledge/sdk.md").read_bytes() == document.read_bytes()
     assert len(writes) == 3
+
+
+def test_actor_sdk_activation_failure_reports_only_safe_metadata(monkeypatch):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from harness_adapter.pi_adapter.sdk_environment import PlatformSDKSetupError
+    from pyromind_common.sdk.workspace.models import CommandResult
+
+    workspace = ActorWorkspace(
+        working_dir="/workspace/test",
+        transport=ActorTransport("http://localhost", "test"),
+    )
+    result = CommandResult(
+        command="private",
+        exit_code=7,
+        stdout="",
+        stderr="secret",
+        timeout_occurred=False,
+    )
+    monkeypatch.setattr(ActorWorkspace, "execute_command", Mock(return_value=result))
+    with pytest.raises(PlatformSDKSetupError) as failure:
+        fixed_actor_resources.prepare_actor_sdk(workspace)
+    assert failure.value.stage == "actor_sdk_activation"
+    assert failure.value.exit_code == 7
+    assert "secret" not in str(failure.value)

@@ -15,6 +15,8 @@
   };
   const hostedPath = (asset, recordPath) => {
     if (storagePath(asset) || !recordPath || !allowed(recordPath)) return asset;
+    const run = recordPath.match(/^\/workspace\/evaluations\/output\/runs\/\d+\//);
+    if (run && /^assets\/asset_[0-9a-f]{32}(?:\.\w+)?$/.test(asset)) return run[0] + asset;
     const lastSlash = recordPath.lastIndexOf("/");
     return lastSlash < 0 ? asset : recordPath.slice(0, lastSlash + 1) + asset;
   };
@@ -54,8 +56,8 @@
     if (typeof value === "string") {
       if (!mediaKeys.has(key) ||
           !(image || /\.(png|jpe?g|gif|webp|bmp|mp4|webm)$/i.test(value)) || !allowed(value)) return value;
-      const scoped = !config.hosted && config.storageAssets[`${recordPath}:${value}`];
-      const path = config.hosted ? hostedPath(value, recordPath) : scoped || value;
+      const scoped = config.storageAssets[`${recordPath}:${value}`];
+      const path = scoped || (config.hosted ? hostedPath(value, recordPath) : value);
       if (!assetCache.has(path)) {
         assetCache.set(path, window.pyromindAsset(path).catch(() => ""));
       }

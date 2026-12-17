@@ -545,6 +545,7 @@ def prepare_pipeline(
             source_fields=source_fields,
             message_media=message_media,
             train_uses_validation=train_uses_validation,
+            allow_train_oversampling=options.allow_train_oversampling,
             runtime_setup=(
                 prepare_pillow_runtime(inputs.pillow_requirement)
                 if inputs.pillow_requirement and options.prepare_script_path
@@ -912,6 +913,29 @@ def _local_dataset_failure(
         )
         if match:
             reason = match[0]
+    if reason is None:
+        for report_path in (
+            directory / "report.json",
+            directory / "logs" / "report.json",
+        ):
+            if not report_path.is_file():
+                continue
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            validation = report.get("validation") if isinstance(report, dict) else None
+            if (
+                isinstance(validation, dict)
+                and isinstance(error := validation.get("error"), str)
+                and error.strip()
+            ):
+                schema = validation.get("schema")
+                prefix = (
+                    f"schema={schema}: " if isinstance(schema, str) and schema else ""
+                )
+                reason = f"Dataset validation failed ({prefix}{error.strip()[:300]})"
+                break
     return LocalDatasetExecutionError(
         stage, directory, exit_code=result.returncode, diagnostic=reason
     )
@@ -1044,6 +1068,7 @@ def _run_pipeline_locally(
         source_fields=source_fields,
         message_media=recipe.message_media,
         train_uses_validation=recipe.train_uses_validation,
+        allow_train_oversampling=recipe.allow_train_oversampling,
         runtime_setup=recipe.runtime_setup,
     )
     exporter = next(asset for asset in recipe.assets if asset.role == "export")

@@ -603,19 +603,21 @@ class TracerBatchMaterializer:
         rows: dict[AcquisitionSplit, list[dict[str, Any]]] = {"train": [], "val": []}
         for task_id, sample in expected.items():
             image_paths = [from_storage_api_path(f"/{path}") for path in sample.images]
+            if provided_labels:
+                if sample.ground_truth is None or compare(
+                    traces[task_id] or ""
+                ) != compare(sample.ground_truth):
+                    raise AcquisitionPaused("Collected GT differs from its snapshot")
+                rows[sample.split].append(
+                    {**sample.record, "id": sample.sample_id, "images": image_paths}
+                )
+                continue
             row = {
                 "id": sample.sample_id,
                 "images": image_paths,
                 "system_prompt": sample.system_prompt,
                 "user_prompt": sample.user_prompt,
             }
-            if provided_labels:
-                if sample.ground_truth is None or compare(
-                    traces[task_id] or ""
-                ) != compare(sample.ground_truth):
-                    raise AcquisitionPaused("Collected GT differs from its snapshot")
-                rows[sample.split].append({**sample.record, **row})
-                continue
             if sample.ground_truth is None:
                 if sample.image_sha256:
                     row["image_sha256"] = sample.image_sha256

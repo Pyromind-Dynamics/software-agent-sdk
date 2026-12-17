@@ -609,7 +609,13 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert DEFAULT_PRODUCT_PROFILE.preparation_policy is None
     tools = set(ECHOMIND_PRODUCT_PROFILE.tool_allowlist or ())
     review_tool = "review_reward_cases"
-    assert set(PREPARATION_REVIEW_TOOLS) == {review_tool}
+    iteration_review = "review_iteration_reward"
+    assert set(PREPARATION_REVIEW_TOOLS) == {review_tool, iteration_review}
+    assert iteration_review not in tools
+    assert iteration_review not in (DEFAULT_PRODUCT_PROFILE.tool_allowlist or ())
+    assert iteration_review in (
+        ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
+    )
     assert "request_reward_bundle_review" not in tools
     assert review_tool in tools
     model_id = "openrouter/deepseek/deepseek-v4-flash-0731"
@@ -687,6 +693,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "propose_runtime_resources",
         "graph_repair_proposal",
         "get_project_reward",
+        "review_iteration_reward",
         "df_submit_evaluation",
         "df_submit_pipeline",
         "df_check_progress",

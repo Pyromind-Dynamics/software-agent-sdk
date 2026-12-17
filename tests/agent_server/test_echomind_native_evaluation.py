@@ -370,6 +370,28 @@ def context(native_setup):
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+def test_native_release_contract_uses_verified_dataset_without_static_graph_input(
+    native_setup,
+):
+    case = native_setup
+    graph = case.project.graph
+    nodes = [
+        node.model_copy(update={"config": {**node.config, "tasks": []}})
+        if node.type == "evaluator"
+        else node
+        for node in graph.nodes
+    ]
+    project = case.project.model_copy(
+        update={"graph": graph.model_copy(update={"nodes": nodes})}
+    )
+
+    context = consolidation_context(project, case.root, approved_project=case.approved)
+
+    assert context.validation_dataset == "/workspace/data/fixed.jsonl"
+    assert context.evidence.eval.native_evaluation is not None
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
 @pytest.mark.parametrize(
     "evaluation_shape", ["comparison", "direct", "reward"], indirect=True
 )

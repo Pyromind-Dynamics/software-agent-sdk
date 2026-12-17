@@ -1768,7 +1768,10 @@ def evaluate_inference(
             case = stable_case(
                 raw,
                 business_module,
-                {"source": "test" if test_source else "evaluation"},
+                {
+                    "source": "test" if test_source else "evaluation",
+                    "reference_field": config.get("reference_field"),
+                },
             )
             if case["id"] != identity:
                 raise ValueError("dataset mapping and frozen Reward disagree on IDs")
@@ -1791,10 +1794,31 @@ def evaluate_inference(
                 and mapping.get("system_prompt_field")
                 and message["role"] == "system"
             ]
-            request["messages"] = [
-                *(system or [{"role": "system", "content": task_prompt}]),
-                *user,
-            ]
+            # Match the same visible text as the GRPO training reader. Keep
+            # media and user messages intact, excluding answers and metadata.
+            included = False
+            if frozen_reward is not None:
+                chunks = []
+                for message in user:
+                    content = message["content"]
+                    if isinstance(content, str):
+                        chunks.append(content)
+                    else:
+                        chunks.extend(
+                            part["text"]
+                            for part in content
+                            if part.get("type") == "text"
+                            and isinstance(part.get("text"), str)
+                        )
+                instruction = " ".join(task_prompt.split())
+                text = " ".join(" ".join(chunks).split())
+                copies = text.count(instruction) if instruction else 0
+                if copies > 1:
+                    raise ValueError("Repeated frozen task instruction in user input")
+                included = copies == 1
+            if not system and not included:
+                system = [{"role": "system", "content": task_prompt}]
+            request["messages"] = [*system, *user]
             return request
 
     if business_scoring is not None:

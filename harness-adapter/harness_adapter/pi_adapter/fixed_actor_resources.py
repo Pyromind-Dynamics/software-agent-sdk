@@ -9,7 +9,10 @@ from importlib.metadata import distribution
 from pathlib import Path, PurePosixPath
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace
+from harness_adapter.pi_adapter.actor_workspace import (
+    ActorCommandFailed,
+    ActorWorkspace,
+)
 from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.platform_helper_bundle import (
     build_platform_helper_wheel,
@@ -19,7 +22,10 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     _resource_archive,
     _resource_digest,
 )
-from harness_adapter.pi_adapter.sdk_environment import PLATFORM_SDK_VERSION
+from harness_adapter.pi_adapter.sdk_environment import (
+    PLATFORM_SDK_VERSION,
+    PlatformSDKSetupError,
+)
 
 
 _IMAGE_RESOURCES = "/opt/pyromind/resources"
@@ -197,7 +203,7 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
         protobuf_files = protobuf.files
         if not protobuf_files:
             raise RuntimeError("Missing protobuf sources for the Actor SDK")
-        version = f"{sdk.version}-{bundle.version}-{protobuf.version}"
+        version = f"{sdk.version}-{bundle.version}-{protobuf.version}-purepb1"
         archive = Path(directory) / f"actor-sdk-{version}.zip"
 
         def content() -> bytes:
@@ -217,6 +223,14 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
                     ):
                         target.write(str(sdk.locate_file(entry)), str(entry))
                 # The Actor can run on a different architecture from the host.
+                # Select pure Python before protobuf probes the image's native upb.
+                target.writestr(
+                    "google/protobuf/internal/_api_implementation.py",
+                    "api_version = 0\n",
+                )
+                # A regular package shadows the image's google._upb namespace.
+                # Protobuf probes native modules before reading its Python override.
+                target.writestr("google/_upb/__init__.py", b"")
                 for entry in protobuf_files:
                     if (
                         entry.parts[:2] == ("google", "protobuf")
@@ -233,19 +247,24 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
             / archive.name
         )
         sdk_dir = f"/tmp/pyromind-actor-sdk-bundle-{version}"
-        _prepare_cached_file(
-            workspace,
-            remote,
-            content,
-            [
-                "/opt/pyromind/sdk-venv/bin/python",
-                "-I",
-                "-c",
-                _PREPARE_SDK,
-                sdk_dir,
-                str(remote),
-                PLATFORM_SDK_VERSION,
-                bundle.version,
-            ],
-        )
+        try:
+            _prepare_cached_file(
+                workspace,
+                remote,
+                content,
+                [
+                    "/opt/pyromind/sdk-venv/bin/python",
+                    "-I",
+                    "-c",
+                    _PREPARE_SDK,
+                    sdk_dir,
+                    str(remote),
+                    PLATFORM_SDK_VERSION,
+                    bundle.version,
+                ],
+            )
+        except ActorCommandFailed as error:
+            raise PlatformSDKSetupError(
+                "actor_sdk_activation", error.exit_code, error.timed_out
+            ) from None
     return sdk_dir + "/bin/python"

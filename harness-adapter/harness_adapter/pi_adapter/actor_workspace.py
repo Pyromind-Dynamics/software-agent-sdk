@@ -34,6 +34,13 @@ def _transient(error: httpx.HTTPError) -> bool:
     )
 
 
+class ActorCommandFailed(RuntimeError):
+    def __init__(self, result: CommandResult) -> None:
+        self.exit_code = result.exit_code
+        self.timed_out = result.timeout_occurred
+        super().__init__(f"Actor command failed (exit code {result.exit_code})")
+
+
 class ActorStartupUnconfirmed(Exception):
     def __init__(self, run_id: str, error: httpx.HTTPError) -> None:
         self.run_id = run_id
@@ -236,7 +243,7 @@ class ActorWorkspace(RemoteSandboxWorkspace):
     ) -> str:
         result = self.execute_command(command, cwd, timeout)
         if result.exit_code or result.timeout_occurred:
-            raise RuntimeError(f"Actor command failed (exit code {result.exit_code})")
+            raise ActorCommandFailed(result)
         return result.stdout
 
     def write_file(self, path: str, content: bytes) -> None:

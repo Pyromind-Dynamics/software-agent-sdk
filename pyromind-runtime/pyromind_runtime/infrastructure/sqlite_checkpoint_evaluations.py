@@ -213,12 +213,15 @@ class CheckpointEvaluations:
                 "UPDATE eval_attempt SET receipt=?, status=?, "
                 "workflow_id=coalesce(?,workflow_id), "
                 "updated_at=unixepoch() WHERE id=? "
-                "AND status NOT IN ('completed','failed')",
+                "AND (status NOT IN ('completed','failed') "
+                "OR (status='completed' AND ?))",
                 (
                     json.dumps(receipt, ensure_ascii=False),
                     status,
                     receipt.get("workflow_id"),
                     key,
+                    phase == "failed"
+                    and receipt.get("result_validation_failed") is True,
                 ),
             )
 
@@ -381,7 +384,12 @@ class CheckpointEvaluations:
                 scope,
             ).fetchone()
             if row and (row["directory"], row["config"]) != (directory, spec):
-                raise ValueError("Training watch configuration is frozen")
+                raise ValueError(
+                    "Training watch configuration is frozen. Do not replace the Watch. "
+                    "For failed frozen Reward runs use operation=retry_failed "
+                    "with training_run only. For other checkpoint retries use "
+                    "operation=submit with original inputs and the next attempt."
+                )
             db.execute(
                 "INSERT OR IGNORE INTO eval_watch VALUES(?,?,?,?,?,?,?,?)",
                 (*scope, directory, spec),

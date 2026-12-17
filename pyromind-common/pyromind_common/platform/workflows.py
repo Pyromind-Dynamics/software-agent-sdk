@@ -7,12 +7,15 @@ import json
 import logging
 import os
 import re
+import shlex
+import sys
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
+from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -24,7 +27,7 @@ from pyromind_sdk import (
     DslSubmissionValidationError,
     PyroMindAPIClient,
 )
-from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.base import PyroMindAPIError, payload_error_detail
 from pyromind_sdk.client.models import (
     TrainingTaskCreateRequest,
     TrainingTaskCreateResponse,
@@ -35,8 +38,10 @@ from requests import RequestException
 from requests.adapters import HTTPAdapter
 
 from pyromind_common.platform.checkpoint_graph import (
+    EVAL_SUBMISSION_SAVED,
     TRAIN_SUBMISSION_ENVIRONMENT,
     checkpoint_producer,
+    evaluation_submission_filename,
     has_checkpoint_trainer,
     retain_checkpoints_for_evaluation,
     train_submission_filename,
@@ -50,7 +55,10 @@ from pyromind_common.platform.recipe import (
     dataset_submission_filename,
     read_prepared_dataset_recipe,
 )
-from pyromind_common.platform.reward_worker import bind_training_rewards
+from pyromind_common.platform.reward_worker import (
+    bind_training_rewards,
+    frozen_task_prompt,
+)
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
@@ -61,9 +69,10 @@ from pyromind_common.platform.training_data import (
 )
 from pyromind_common.platform.training_replay import training_replay_declaration
 from pyromind_common.platform.workflow_paths import (
-    has_prediction_scorer,
     inference_runtime_paths,
     init_inference,
+    iteration_inference,
+    prediction_scorers,
     validate_persistent_output_paths,
 )
 from pyromind_common.platform.workflow_replay import (
@@ -76,6 +85,26 @@ from pyromind_common.platform.workflow_replay import (
 
 
 WORKFLOW_ATTEMPT_STATE_KEY = "pyromind_workflow_attempts"
+
+
+@contextmanager
+def _submission_phase(name: str) -> Iterator[None]:
+    started = monotonic()
+    print(f"Workflow submission: {name} started", file=sys.stderr, flush=True)
+    try:
+        yield
+    except BaseException:
+        print(
+            f"Workflow submission: {name} failed after {monotonic() - started:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
+        raise
+    print(
+        f"Workflow submission: {name} completed in {monotonic() - started:.1f}s",
+        file=sys.stderr,
+        flush=True,
+    )
 
 
 class _SubmissionLogFilter(logging.Filter):
@@ -144,6 +173,25 @@ _SUBMISSION_ERROR_CATEGORIES = {
     "ValidationError": "unknown",
     "ValueError": "unknown",
 }
+
+
+def _submission_rejection_message(error: PyroMindAPIError) -> str:
+    # Only expose counts from the known Studio quota error. Other fields may
+    # contain worker credentials echoed from the request.
+    _, message = payload_error_detail(error.response)
+    quota = re.fullmatch(
+        r"Instance quota exceeded: studio allows (?P<limit>[0-9]+) instances?, "
+        r"already have (?P<used>[0-9]+)",
+        message,
+    )
+    if quota:
+        return (
+            "Studio 工作流并发配额已满，本次未创建任务。"
+            f"当前已占用 {quota['used']}/{quota['limit']} 个名额"
+            "（运行中 Running 和排队中 Pending 均计入）。"
+            "请等有空余名额后，使用原工作流重试。"
+        )
+    return "Platform rejected the submission; inspect validation and permissions"
 
 
 def _submission_diagnostic(error: Exception, base_url: str) -> str:
@@ -340,10 +388,164 @@ def _check_inference_storage(
         )
 
 
+def _prompt_inputs(record: dict, reader: dict) -> Iterator[str]:
+    """Only text visible to the model, never the reference or metadata."""
+    config = reader.get("config", {})
+    if reader["nodeType"] != "DatasetConfigBuilderMessageNode":
+        for key in ("system_prompt_field", "user_prompt_field"):
+            if (field := config.get(key)) and isinstance(
+                text := record.get(field), str
+            ):
+                yield text
+        return
+    messages = record.get(config.get("messages_field", "messages"))
+    if not isinstance(messages, list):
+        return
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in (
+            "system",
+            "user",
+        ):
+            continue
+        content = message.get("content")
+        if isinstance(content, str):
+            yield content
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text":
+                    text = part.get("text", part.get("value"))
+                    if isinstance(text, str):
+                        yield text
+
+
+def _check_grpo_training_prompts(
+    workflow: dict[str, Any],
+    *,
+    manifest_digest: str | None = None,
+) -> None:
+    """Check each GRPO reader against its own connected, frozen Reward."""
+    nodes = {
+        str(n["id"]): n["data"]
+        for n in workflow.get("nodes", [])
+        if "id" in n and isinstance(n.get("data"), dict)
+    }
+    incoming: dict[str, dict[str, str]] = {}
+    for edge in workflow.get("edges", []):
+        incoming.setdefault(str(edge.get("target")), {})[
+            edge.get("targetHandle", "")
+        ] = str(edge.get("source"))
+    for trainer, node in nodes.items():
+        if node.get("nodeType") != "ModelTrainGRPONode":
+            continue
+        ports = incoming.get(trainer, {})
+        rewards = incoming.get(ports.get("reward_config", ""), {})
+        prompts = {
+            prompt
+            for source in rewards.values()
+            if (reward := nodes.get(source, {})).get("nodeType")
+            == "RewardItemBuilderCustomNode"
+            and (
+                prompt := frozen_task_prompt(reward.get("config", {}), manifest_digest)
+            )
+        }
+        if manifest_digest and (len(prompts) != 1 or len(rewards) != 1):
+            raise ValueError(
+                "GRPO requires the Project's frozen Reward and task prompt"
+            )
+        if not prompts:
+            continue
+        dataset = ports.get("dataset_config", "")
+        sources = incoming.get(dataset, {})
+        reader = nodes.get(sources.get("dataset_kind_config", ""), {})
+        if reader.get("nodeType") not in {
+            "DatasetConfigBuilderVisionNode",
+            "DatasetConfigBuilderTextNode",
+            "DatasetConfigBuilderMessageNode",
+        }:
+            raise ValueError(
+                "GRPO prompt verification requires a supported dataset reader"
+            )
+        for port in ("train_data_path", "val_data_path"):
+            path = nodes[dataset].get("config", {}).get(port)
+            if port in sources:
+                upstream = nodes.get(sources[port], {})
+                config = upstream.get("config", {})
+                base, sub = config.get("base_path"), config.get("subpath")
+                if (
+                    upstream.get("nodeType") != "PathJoinNode"
+                    or not isinstance(base, str)
+                    or not isinstance(sub, str)
+                ):
+                    raise ValueError(
+                        f"GRPO {port} needs a resolved file for prompt verification"
+                    )
+                path = base.rstrip("/") + "/" + sub.lstrip("/")
+            if not path and port == "val_data_path":
+                continue
+            if not isinstance(path, str) or not path.startswith("/workspace/"):
+                raise ValueError(f"GRPO {port} requires a Storage file path")
+            local = Path(WORKSPACE_ROOT) / to_storage_api_path(path).lstrip("/")
+            if (
+                not local.resolve().is_relative_to(Path(WORKSPACE_ROOT).resolve())
+                or not local.is_file()
+            ):
+                raise ValueError(f"GRPO {port} must be a mounted Storage file")
+            with local.open(encoding="utf-8") as stream:
+                count = 0
+                for line_number, line in enumerate(stream, 1):
+                    if not line.strip():
+                        continue
+                    record = json.loads(line)
+                    if not isinstance(record, dict):
+                        raise ValueError(
+                            f"GRPO {port} line {line_number} must be an object"
+                        )
+                    text = " ".join(" ".join(_prompt_inputs(record, reader)).split())
+                    if not all(prompt in text for prompt in prompts):
+                        raise ValueError(
+                            f"GRPO {port} line {line_number}: missing frozen "
+                            "task_prompt.md in mapped system/user input. Restore "
+                            "the reviewed instruction and original question in "
+                            "train and validation data."
+                        )
+                    if any(text.count(prompt) > 1 for prompt in prompts):
+                        raise ValueError(
+                            f"GRPO {port} line {line_number}: repeated frozen "
+                            "instruction"
+                        )
+                    user_field = reader.get("config", {}).get("user_prompt_field")
+                    if (
+                        user_field
+                        or reader["nodeType"] == "DatasetConfigBuilderMessageNode"
+                    ):
+                        question = text
+                        for prompt in prompts:
+                            question = question.replace(prompt, "")
+                        if not question.replace("<image>", "").strip():
+                            raise ValueError(
+                                f"GRPO {port} line {line_number}: missing question "
+                                "after the frozen instruction"
+                            )
+                    count += 1
+                if not count:
+                    raise ValueError(f"GRPO {port} has no records")
+
+
 def _check_sft_training_data(
     workflow: dict[str, Any], training_data: TrainingDataSpec | None = None
 ) -> None:
-    """Check existing mounted SFT inputs against the selected reader."""
+    _check_training_data(workflow, training_data, grpo=False, digests={})
+
+
+def _check_training_data(
+    workflow: dict[str, Any],
+    training_data: TrainingDataSpec | None,
+    *,
+    grpo: bool,
+    digests: dict[str, str],
+) -> None:
+    """Verify the configured reader and actual mounted splits before submission."""
+    method = "GRPO" if grpo else "SFT"
     nodes = {
         str(n["id"]): n["data"]
         for n in workflow.get("nodes", [])
@@ -367,7 +569,7 @@ def _check_sft_training_data(
             str(e.get("source")) == identity
             and e.get("targetHandle") == "dataset_config"
             and nodes.get(str(e.get("target")), {}).get("nodeType")
-            == "ModelTrainSFTNode"
+            == f"ModelTrain{method}Node"
             for e in edges
         ):
             continue
@@ -386,7 +588,9 @@ def _check_sft_training_data(
         splits = {}
         extra = source(identity, "dataset_extra_config") or {}
         collator_entry = normalized_collator(
-            extra.get("config", {}).get("sft_collator_entry")
+            extra.get("config", {}).get(
+                "grpo_collator_entry" if grpo else "sft_collator_entry"
+            )
         )
         require_inline_images = messages and collator_entry is None
         field = (
@@ -400,8 +604,8 @@ def _check_sft_training_data(
             if upstream:
                 if upstream.get("nodeType") != "PathJoinNode":
                     raise ValueError(
-                        "SFT inputs must exist before submission; complete Dataset "
-                        "processing and bind its registered files first."
+                        f"{method} inputs must exist before submission. Complete "
+                        "Dataset processing and bind its registered files first."
                     )
                 config = upstream.get("config", {})
                 base, sub = config.get("base_path"), config.get("subpath")
@@ -411,11 +615,13 @@ def _check_sft_training_data(
             if not path and port == "val_data_path":
                 continue
             if not isinstance(path, str) or not path.startswith("/workspace/"):
-                raise ValueError(f"SFT {port} requires a Storage file path")
+                raise ValueError(f"{method} {port} requires a Storage file path")
             splits[port.removesuffix("_data_path")] = path
             local = Path(WORKSPACE_ROOT) / to_storage_api_path(path).lstrip("/")
             if not local.is_file():
-                raise FileNotFoundError(f"SFT input is not mounted or missing: {path}")
+                raise FileNotFoundError(
+                    f"{method} input is not mounted or missing: {path}"
+                )
             content_type = None
             with local.open(encoding="utf-8") as stream:
                 for line_number, line in enumerate(stream, 1):
@@ -424,14 +630,14 @@ def _check_sft_training_data(
                     record = json.loads(line)
                     if not isinstance(record, dict) or field not in record:
                         raise ValueError(
-                            f"SFT {port} {path}, line {line_number}: missing "
+                            f"{method} {port} {path}, line {line_number}: missing "
                             f"{'messages' if messages else 'answer'} field {field!r}. "
                             "Prepare matching datasets or correct the reader."
                         )
                     if messages:
                         if not isinstance(record[field], list):
                             raise ValueError(
-                                f"SFT {field!r} must contain a message list"
+                                f"{method} {field!r} must contain a message list"
                             )
                         for message in record[field]:
                             content = (
@@ -446,7 +652,7 @@ def _check_sft_training_data(
                                 and type(content) is not content_type
                             ):
                                 raise ValueError(
-                                    f"SFT {port} {path}, line {line_number}: "
+                                    f"{method} {port} {path}, line {line_number}: "
                                     "messages.content cannot mix strings and lists. "
                                     "For multimodal data wrap text as "
                                     '[{"type":"text","text":value}] for every role.'
@@ -456,7 +662,7 @@ def _check_sft_training_data(
                             record[field], record.get("images")
                         ):
                             raise ValueError(
-                                f"SFT {port} {path}, line {line_number}: "
+                                f"{method} {port} {path}, line {line_number}: "
                                 "the Message Train reader requires "
                                 "inline image blocks with populated image or "
                                 "image_url fields. "
@@ -496,7 +702,9 @@ def _check_sft_training_data(
             fields["image_field"] = training_data.train_fields["image_field"]
         if training_data is not None:
             if collator_entry != training_data.collator_entry:
-                raise ValueError("SFT collator differs from the reviewed training_data")
+                raise ValueError(
+                    f"{method} collator differs from the reviewed training_data"
+                )
             if (
                 (set(splits) != set(training_data.splits) - {"test"})
                 or fields != training_data.train_fields
@@ -507,22 +715,32 @@ def _check_sft_training_data(
                 )
             ):
                 raise ValueError(
-                    "SFT data or reader differs from the reviewed training_data; "
+                    f"{method} data or reader differs from the reviewed training_data; "
                     "update the plan before submitting"
                 )
         spec = training_data or TrainingDataSpec(
             splits=splits,
             train_fields=fields,
-            split_unit="media",
+            split_unit="record" if grpo else "media",
             message_media="top_level" if messages and collator_entry else "inline",
             collator_entry=collator_entry,
         )
-        verify_training_data(spec, WORKSPACE_ROOT)
+        result = verify_training_data(spec, WORKSPACE_ROOT)
+        for key, digest in digests.items():
+            observed = (
+                result["media_sha256"]
+                if key == "media"
+                else result["splits"].get(key, {}).get("sha256")
+            )
+            if digest != observed:
+                raise ValueError(
+                    f"{method} {key} changed after review; review the new inputs"
+                )
         checked = True
 
     if training_data is not None and not checked:
         raise ValueError(
-            "SFT submission requires a supported, connected training reader"
+            f"{method} submission requires a supported, connected training reader"
         )
 
 
@@ -553,6 +771,12 @@ def _invalid_message_media(messages: list, images: object) -> bool:
 
 
 class _ProjectTaskContext(BaseModel):
+    training_digests: dict[str, str] = Field(default_factory=dict)
+    reward_manifest_sha256: str | None = None
+    grpo_zero_signal_steps: int | None = Field(default=None, ge=1, le=100, strict=True)
+    training_review_pending: bool = False
+    validated_workflow_sha256: str | None = None
+    allow_train_oversampling: bool | None = None
     training_data: TrainingDataSpec | None = None
     project_id: str
     task_id: str
@@ -561,6 +785,7 @@ class _ProjectTaskContext(BaseModel):
     checkpoint_directory: str | None = None
     requires_checkpoint_watch: bool = False
     requires_dataset_studio: bool = False
+    dataset_preflight: bool = False
 
 
 def project_task_out_id(
@@ -715,6 +940,100 @@ def _matches_validated_dsl(
     return workflow_sha256(source) == workflow_sha256(expected)
 
 
+def require_baseline_score(definition: dict[str, Any]) -> None:
+    entries = definition.get("source_manifest", {}).get("evaluations", [])
+    if (
+        not definition.get("frozen_reward")
+        or len(entries) != 1
+        or entries[0].get("role") != "baseline"
+        or entries[0].get("step") != 0
+        or entries[0].get("dataset_role", "validation") != "validation"
+    ):
+        raise PermissionError(
+            "Only rescore Init. Use run_checkpoint_eval for checkpoints."
+        )
+
+
+def matches_iteration_baseline(definition: dict[str, Any]) -> bool:
+    """Only reuse the original predictions with the approved iteration Reward."""
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    sources = definition.get("source_manifest", {}).get("evaluations", [])
+    if not binding.get("frozen_reward") or len(sources) != 1:
+        return False
+    source = sources[0]
+    return (
+        definition.get("kind") == "prediction_evaluation"
+        and definition.get("frozen_reward") == binding["frozen_reward"]
+        and source.get("record_format") == "inference_prediction"
+        and source.get("role") == "baseline"
+        and source.get("step") == 0
+        and source.get("dataset_role", "validation") == "validation"
+        and source.get("sha256") == binding["predictions_sha256"]
+        and source.get("path") == binding["predictions_path"]
+    )
+
+
+def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    route = binding.get("new_init")
+    if not route or route["out_id"] != out_id or not binding.get("frozen_reward"):
+        return None
+    init = iteration_inference(workflow, route["conversation_id"])
+    if not init or workflow_sha256(workflow) not in route["validated_graphs"]:
+        return None
+    root = Path(WORKSPACE_ROOT).resolve(strict=True)
+    run = root / to_storage_api_path(init.output_dir).lstrip("/")
+
+    def load(name: str) -> dict:
+        path = run / name
+        if path.resolve(strict=True) != path:
+            raise ValueError("Unexpected iteration Init file redirection")
+        return json.loads(path.read_bytes())
+
+    definition = load("evaluation-definition.json")
+    config = definition["evaluation_config"]
+    if (
+        definition["run_id"] != init.run_id
+        or definition.get("frozen_reward") != binding["frozen_reward"]
+        or load("frozen_reward.json") != binding["frozen_reward"]
+        or definition.get("test_source")
+        or config.get("mode") != "agent_rubric"
+        or config.get("generation", {}).get("limit") != 0
+        or load("evaluation_config.json") != config
+        or load("dataset_config.json") != definition["dataset_config"]
+        or to_storage_api_path(init.input_path)
+        != to_storage_api_path(definition["input_path"])
+        or init.run_id in route["previous_runs"]
+    ):
+        raise ValueError(
+            "Use a fresh, complete validation Init with the approved Reward"
+        )
+    return run / "iteration-init.json"
+
+
+def _iteration_score_submission(nodes: list, out_id: str) -> bool:
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    if len(nodes) != 1 or binding.get("out_id") != out_id:
+        return False
+    data = nodes[0].get("data", {})
+    if data.get("nodeType") != "CustomCommandCPUNode":
+        return False
+    args = shlex.split(data.get("config", {}).get("command", ""))
+    if len(args) < 6 or args[-4] != "--run-id" or args[-2] != "--output-dir":
+        return False
+    path = Path(args[-1])
+    if not path.is_relative_to(WORKSPACE_ROOT) or ".." in path.parts:
+        return False
+    if args[-6:-4] != ["python3", str(path / "evaluate_predictions.py")]:
+        return False
+    definition = json.loads((path / "evaluation-definition.json").read_bytes())
+    return (
+        args[:-6] == shlex.split(definition.get("reward_environment", ""))
+        and definition.get("run_id") == args[-3]
+        and matches_iteration_baseline(definition)
+    )
+
+
 def submit_workflow(
     client: PyroMindAPIClient,
     workflow: dict[str, Any],
@@ -736,6 +1055,11 @@ def submit_workflow(
             os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]")
         )
     except ValidationError:
+        if any(
+            n.get("data", {}).get("nodeType") == "ModelTrainGRPONode"
+            for n in workflow.get("nodes", [])
+        ):
+            raise ValueError("Invalid Project context for GRPO") from None
         executions = []
     execution = next(
         (entry for entry in executions if out_id in entry.out_ids.values()),
@@ -782,6 +1106,22 @@ def submit_workflow(
             "Use the current Dataset task data_preparation out_id before submitting"
         )
     if execution is not None and execution.requires_dataset_studio:
+        if execution.allow_train_oversampling is not None:
+            _, config = dataflow_command_node(workflow)
+            command = config.get("command")
+            recipe = (
+                read_prepared_dataset_recipe(command)
+                if isinstance(command, str)
+                else None
+            )
+            if (
+                recipe is None
+                or recipe.allow_train_oversampling != execution.allow_train_oversampling
+            ):
+                raise ValueError(
+                    "Dataset recipe oversampling differs from the confirmed "
+                    "Train policy"
+                )
         _check_dataset_sample(workflow, dataset_sample_dir)
     if execution is not None and execution.requires_checkpoint_watch:
         if execution.checkpoint_directory is None:
@@ -792,9 +1132,36 @@ def submit_workflow(
             raise ValueError(
                 "The training graph output_path differs from the Eval watch"
             )
-    if managed_eval and (
-        inference_runtime_paths(workflow.get("nodes"))
-        or has_prediction_scorer(workflow.get("nodes", []))
+    init_receipt = None
+    scoring = list(prediction_scorers(workflow.get("nodes"))) if managed_eval else []
+    if managed_eval and inference_runtime_paths(workflow.get("nodes")):
+        init_receipt = _iteration_init_submission(workflow, out_id)
+        if init_receipt is None:
+            raise PermissionError(
+                "Submit model evaluations through run_checkpoint_eval. For a new "
+                "RL Init validate a full frozen Reward workflow and use "
+                "PYROMIND_ITERATION_BASELINE.new_init.out_id."
+            )
+    elif (
+        managed_eval
+        and os.environ.get("PYROMIND_ITERATION_BASELINE")
+        and (scoring or out_id == addresses.get("baseline_score"))
+    ):
+        if not scoring or not _iteration_score_submission(workflow["nodes"], out_id):
+            raise PermissionError(
+                "Only rescore Init. Use run_checkpoint_eval for checkpoints."
+            )
+    elif managed_eval and out_id == addresses.get("baseline_score"):
+        if len(scoring) != 1 or len(workflow["nodes"]) != 1:
+            raise PermissionError("The baseline address requires one Init scoring job")
+        command = scoring[0]
+        output = command[command.index("--output-dir") + 1]
+        root = Path(WORKSPACE_ROOT) / to_storage_api_path(output).lstrip("/")
+        require_baseline_score(
+            json.loads((root / "prediction_evaluation.json").read_bytes())
+        )
+    elif managed_eval and (
+        scoring
         or any(
             node.get("data", {}).get("nodeType") == "ModelEvalApiNode"
             for node in workflow.get("nodes", [])
@@ -829,18 +1196,81 @@ def submit_workflow(
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
-    if execution is None or not execution.requires_dataset_studio:
-        _check_sft_training_data(
-            workflow, execution.training_data if execution else None
-        )
-    _check_inference_storage(client, workflow)
+    is_dataset_studio = execution is not None and (
+        execution.requires_dataset_studio
+        or out_id == execution.out_ids.get("data_preparation")
+    )
+    grpo = any(
+        node.get("data", {}).get("nodeType") == "ModelTrainGRPONode"
+        for node in workflow.get("nodes", [])
+    )
+    with _submission_phase("training_data_validation"):
+        if (
+            grpo
+            and executions
+            and (
+                execution is None
+                or is_dataset_studio
+                or execution.out_ids.get("workflow_run") != out_id
+                or execution.training_review_pending
+                or (
+                    not execution.reward_manifest_sha256
+                    and any(item.reward_manifest_sha256 for item in executions)
+                )
+            )
+        ):
+            raise ValueError("GRPO requires the confirmed Train workflow_run")
+        if not is_dataset_studio:
+            spec = execution.training_data if execution else None
+            if execution and execution.validated_workflow_sha256:
+                encoded = json.dumps(
+                    workflow,
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+                if (
+                    hashlib.sha256(encoded).hexdigest()
+                    != execution.validated_workflow_sha256
+                ):
+                    raise ValueError("GRPO workflow changed after confirmation")
+            if grpo:
+                _check_grpo_training_prompts(
+                    workflow,
+                    manifest_digest=execution.reward_manifest_sha256
+                    if execution
+                    else None,
+                )
+                _check_training_data(
+                    workflow,
+                    spec,
+                    grpo=True,
+                    digests=execution.training_digests if execution else {},
+                )
+            else:
+                _check_sft_training_data(workflow, spec)
+    with _submission_phase("inference_storage_validation"):
+        _check_inference_storage(client, workflow)
     _, declaration = detach_replay_declaration(workflow)
     if declaration is None:
         declaration = training_replay_declaration(workflow)
     if declaration is not None:
         workflow = attach_replay_declaration(workflow, declaration)
     prepared = materialize_runtime_environment(workflow)
-    bind_training_rewards(prepared)
+    guard = execution.grpo_zero_signal_steps if grpo and execution else None
+    if guard is not None:
+        settings = [
+            node["data"].get("config", {})
+            for node in prepared["nodes"]
+            if node.get("data", {}).get("nodeType") == "TrainingConfigBuilderNode"
+        ]
+        if (
+            len(settings) != 1
+            or settings[0].get("logging_steps") != 1
+            or settings[0].get("resume_from_checkpoint")
+        ):
+            raise ValueError("GRPO guard requires a fresh run with logging_steps=1")
+    bind_training_rewards(prepared, zero_signal_steps=guard)
     if execution is not None and execution.requires_checkpoint_watch:
         retain_checkpoints_for_evaluation(prepared)
     request = studio_task_request(name=workflow_name, workflow=prepared, out_id=out_id)
@@ -854,10 +1284,24 @@ def submit_workflow(
         )
     ):
         dsl = None
+    if init_receipt:
+        # Claim first so a lost response cannot create two jobs.
+        dsl = None
+        try:
+            with init_receipt.open("x") as claim:
+                json.dump(
+                    {"status": "unconfirmed", "workflow_id": workflow["id"]}, claim
+                )
+        except FileExistsError:
+            raise ValueError(
+                "Check iteration-init.json and Studio status before resubmitting"
+            ) from None
     try:
-        with sdk_request_logging():
+        with _submission_phase("platform_create"), sdk_request_logging():
             response = create_studio_task(client, request, dsl=dsl)
     except DslSubmissionValidationError:
+        if init_receipt:
+            init_receipt.unlink(missing_ok=True)
         raise
     except DslSubmissionUnknownError as exc:
         raise WorkflowSubmissionUncertain(
@@ -867,8 +1311,10 @@ def submit_workflow(
         ) from None
     except PyroMindAPIError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
+            if init_receipt and exc.status_code not in {408, 409, 429}:
+                init_receipt.unlink(missing_ok=True)
             raise PyroMindAPIError(
-                "Platform rejected the submission; inspect validation and permissions",
+                _submission_rejection_message(exc),
                 status_code=exc.status_code,
             ) from None
         diagnostic = _submission_diagnostic(exc, client.studio.base_url)
@@ -882,6 +1328,22 @@ def submit_workflow(
         ) from None
     if not response.task_id:
         raise WorkflowSubmissionUncertain("Platform returned no task ID", out_id=out_id)
+    if init_receipt:
+        try:
+            _save_submission_receipt(
+                init_receipt,
+                {
+                    "run_id": init_receipt.parent.name,
+                    "task_id": str(response.task_id),
+                    "output_dir": str(init_receipt.parent),
+                },
+            )
+        except OSError:
+            logging.getLogger(__name__).warning(
+                "Studio accepted Init %s. Recover its receipt without resubmitting.",
+                response.task_id,
+            )
+        return response
     if execution is None:
         _record_init_submission(
             workflow, out_id, str(response.task_id), init_purpose, init_task_prompt
@@ -893,8 +1355,13 @@ def submit_workflow(
             "task_id": str(response.task_id),
             "out_id": out_id,
         }
-        if execution.requires_dataset_studio or out_id == execution.out_ids.get(
-            "data_preparation"
+        evaluation = out_id == execution.out_ids.get("evaluation")
+        if evaluation:
+            filename = evaluation_submission_filename(run_id)
+            receipt["workflow_id"] = workflow.get("id")
+        elif is_dataset_studio or (
+            execution.dataset_preflight
+            and out_id == execution.out_ids.get("workflow_run")
         ):
             filename = dataset_submission_filename(run_id)
             receipt["workflow_id"] = workflow.get("id")
@@ -907,6 +1374,8 @@ def submit_workflow(
         try:
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _save_submission_receipt(path, receipt)
+            if evaluation:
+                print(EVAL_SUBMISSION_SAVED, filename, file=sys.stderr, flush=True)
         except OSError:
             logging.getLogger(__name__).warning(
                 "Could not save accepted Studio submission receipt"

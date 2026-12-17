@@ -72,11 +72,18 @@ async def tracer_status(project_id: str, request: Request) -> TracerObservation:
 
 
 @router.get("/overview")
-async def overview(project_id: str, request: Request) -> ObservationOverview:
+async def overview(
+    project_id: str,
+    request: Request,
+    plan_sequence: Annotated[int | None, Query(ge=0)] = None,
+) -> ObservationOverview:
     context, info, _ = _load_project(request, project_id, require_cluster=True)
     try:
         result = await get_product_runtime(request).get_project_observations(
-            info.project.conversation_id, info.project.project_id, context
+            info.project.conversation_id,
+            info.project.project_id,
+            context,
+            plan_sequence=plan_sequence,
         )
     except PermissionError as exc:
         raise HTTPException(403, "Project conversation authorization required") from exc

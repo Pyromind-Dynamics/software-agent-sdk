@@ -13,7 +13,7 @@ test("model idle timeout has a bounded default and an explicit disable switch", 
   }
 });
 
-for (const reason of ["Upstream response stream was interrupted", "Upstream HTTP/2 stream failed", "Upstream service temporarily unavailable"]) {
+for (const reason of ["Upstream response stream was interrupted", "Upstream HTTP/2 stream failed", "Upstream service temporarily unavailable", "Upstream request failed"]) {
   test(`the existing retry budget handles: ${reason}`, async () => {
     const { model } = await createPiModelRuntime({ provider: "openai", modelId: "gateway-test",
       apiKey: "test", baseUrl: "http://127.0.0.1:9000/v1" });

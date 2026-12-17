@@ -5,7 +5,7 @@
 - **适用**：数据集转平台训练格式（messages/DPO）、字段映射、对话结构解析、
   格式校验、SHA-256 去重；mapper 可写简单内容过滤（regex/关键词/长度）；
   断点续跑、错误隔离、report 统计
-- **不适用**：复杂内容清洗（去重/PII/语言/毒性/评分/生成）→ llm-pipeline；
+- **不适用**：复杂内容清洗（近似去重/PII/语言/毒性/评分/生成）→ llm-pipeline；
   需在特定环境执行复杂流程的编排式处理（验证/筛选/执行判定）→ environment-processing
 
 选择执行面：用户 Storage 已挂载为 `/workspace`，可直接查看源数据、执行清洗和
@@ -13,7 +13,8 @@
 只有用户明确要求平台执行，或确实需要平台 run 目录、`report.json` 和冻结运行时
 时，才走下面的平台路径。
 
-输出媒体引用使用数据集相对路径或 Storage 根路径（如 `/datasets/...`），不得
+默认 Vision collator 直接读取的最终清单按下文「平铺 Vision 训练清单」写入训练挂载路径。
+其他输出媒体引用使用数据集相对路径或 Storage 根路径（如 `/datasets/...`），不得
 保存 `/workspace/...`、`/target-workspace/...`。使用 `cleaning_utils.write_jsonl`
 或 `run_cleaning` 时会自动处理已知媒体字段；自行序列化前须调用
 `normalize_media_references`。自定义字段先明确哪些值确实是文件引用，再对这些值

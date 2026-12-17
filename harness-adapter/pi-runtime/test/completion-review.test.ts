@@ -32,6 +32,8 @@ test("unfinished work continues inside the run without a new user message", asyn
   if (entry?.type === "custom_message") {
     assert.equal(entry.display, false);
     assert.match(String(entry.content), /Submit the missing baseline/);
+    assert.match(String(entry.content), /interaction tool and wait/);
+    assert.doesNotMatch(String(entry.content), /Execute the next authorized step now/);
   }
 });
 

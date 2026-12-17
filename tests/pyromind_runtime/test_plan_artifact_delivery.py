@@ -1938,8 +1938,10 @@ def test_merged_dataset_summary_uses_only_the_declared_train_and_validation_file
         )
 
 
+@pytest.mark.parametrize("large_report", [False, True])
 def test_checkpoint_comparison_populates_evaluation_status_and_selected_metrics(
     tmp_path,
+    large_report,
 ):
     context = RequestContext(user_id="42")
     versions = Versions(
@@ -2009,6 +2011,11 @@ def test_checkpoint_comparison_populates_evaluation_status_and_selected_metrics(
             },
         ],
     }
+    if large_report:
+        comparison["evidence"] = "x" * (60 * 1024)
+        compare = compare.model_copy(
+            update={"metrics": {"checkpoint_comparison": {"selected_step": 9}}}
+        )
     version_project = versions.project("session", context)
     assert version_project is not None
     artifact = versions.save(
@@ -2037,7 +2044,13 @@ def test_checkpoint_comparison_populates_evaluation_status_and_selected_metrics(
     assert node.delivery_status is None
     assert node.report_version_ids == (artifact.id,)
     details = observation_report_details(
-        snapshot, project.project_id, "eval", None, versions, context
+        snapshot,
+        project.project_id,
+        "eval",
+        None,
+        versions,
+        context,
+        report_version_id=artifact.id,
     )
     assert details.report_version_ids == (artifact.id,)
     assert {metric.label: metric.value for metric in details.metrics} == {
@@ -2610,3 +2623,131 @@ async def test_stage_agent_delivers_from_raw_evidence(
             ] == ["read_evidence"] * 2 + ["submit_report"] * 2
     finally:
         await runtime.close()
+
+
+def test_html_evaluation_reads_metrics_from_its_bound_evidence_only(tmp_path):
+    context = RequestContext(user_id="42")
+    versions = Versions(
+        SQLiteVersionStore(tmp_path / "versions.db"),
+        FileArtifactSnapshots(tmp_path / "storage"),
+    )
+    project = ProjectView.model_validate(
+        {
+            "project_id": "project",
+            "conversation_id": "session",
+            "plan_sequence": 1,
+            "creation_command_id": "create",
+            "plan": {
+                "stages": [{"id": "eval", "kind": "eval", "name": "Evaluation"}],
+                "tasks": [
+                    {
+                        "id": "test",
+                        "stage_id": "eval",
+                        "kind": "model_eval",
+                        "name": "Test",
+                        "outputs": [{"name": "report", "kind": "report"}],
+                    }
+                ],
+            },
+        }
+    )
+    (run,) = plan_executions(
+        project,
+        [
+            {
+                "id": "test",
+                "stage_id": "eval",
+                "business_status": "completed",
+                "attempt": 1,
+            }
+        ],
+    )
+    run = run.model_copy(
+        update={
+            "report_input_paths": ("/workspace/evaluations/reports/run-9/metrics.json",)
+        }
+    )
+    vp = versions.project("session", context)
+    assert vp is not None
+    artifact = versions.save(
+        vp,
+        "evaluation",
+        SaveVersion(
+            kind="report",
+            logical_key="test",
+            source=SnapshotSource(
+                text="<html>" + ("x" * 60 * 1024) + "</html>", filename="report.html"
+            ),
+            summary={"plan_execution": [run.plan_sequence, run.run_id]},
+        ),
+        context,
+    )
+    snapshot = ConversationSnapshot.model_validate(
+        {
+            "conversation_id": "session",
+            "capabilities": {},
+            "project": project,
+            "experiment_executions": (with_plan_report(run, artifact),),
+        }
+    )
+    loaded = []
+
+    def read(path):
+        loaded.append(path)
+        return json.dumps({"accuracy": 0.8, "macro_f1": 0.79}).encode()
+
+    details = observation_report_details(
+        snapshot,
+        project.project_id,
+        "eval",
+        None,
+        versions,
+        context,
+        report_version_id=artifact.id,
+        load_dataset_source=read,
+    )
+    assert details.report_version_ids == (artifact.id,)
+    assert {m.label: m.value for m in details.metrics} == {
+        "result_accuracy": 0.8,
+        "macro_f1": 0.79,
+    }
+    assert loaded == ["/evaluations/reports/run-9/metrics.json"]
+    unbound = snapshot.model_copy(
+        update={
+            "experiment_executions": (
+                with_plan_report(
+                    run.model_copy(update={"report_input_paths": ()}), artifact
+                ),
+            )
+        }
+    )
+    with pytest.raises(ValueError, match="Selected observation report is invalid"):
+        observation_report_details(
+            unbound,
+            project.project_id,
+            "eval",
+            None,
+            versions,
+            context,
+            report_version_id=artifact.id,
+            load_dataset_source=read,
+        )
+
+    def unavailable(_path):
+        from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
+
+        raise EvaluationStorageUnavailableError("Storage temporarily unavailable")
+
+    from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
+
+    with pytest.raises(EvaluationStorageUnavailableError):
+        observation_report_details(
+            snapshot,
+            project.project_id,
+            "eval",
+            None,
+            versions,
+            context,
+            report_version_id=artifact.id,
+            load_dataset_source=unavailable,
+        )

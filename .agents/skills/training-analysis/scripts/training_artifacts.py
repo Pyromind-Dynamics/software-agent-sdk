@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
+import struct
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -187,6 +189,80 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _adapter_signal(path: Path) -> tuple[dict, dict]:
+    """Bounded, CPU-only inspection. Do not load pickles or trust header offsets."""
+    size = path.stat().st_size
+    if size > 256 * 1024**2 or path.is_symlink():
+        return {}, {}
+    # Floating-point exponent masks detect NaN/Inf, including BF16.
+    types = {
+        "BF16": ("<H", 0x7F80),
+        "F16": ("<H", 0x7C00),
+        "F32": ("<I", 0x7F800000),
+        "F64": ("<Q", 0x7FF0000000000000),
+    }
+    digests = {}
+    b_count = zero_count = 0
+    finite = True
+    with path.open("rb") as stream:
+        length = int.from_bytes(stream.read(8), "little")
+        if not 0 < length <= min(size - 8, 8 * 1024**2):
+            return {}, {}
+        header = json.loads(stream.read(length))
+        if not isinstance(header, dict):
+            return {}, {}
+        header.pop("__metadata__", None)
+        position = 0
+        for name, item in sorted(
+            header.items(), key=lambda pair: pair[1]["data_offsets"][0]
+        ):
+            start, end = item["data_offsets"]
+            shape = item["shape"]
+            fmt, mask = types[item["dtype"]]
+            width = struct.calcsize(fmt)
+            if (
+                type(start) is not int
+                or type(end) is not int
+                or start != position
+                or not start < end <= size - 8 - length
+                or not isinstance(shape, list)
+                or len(shape) > 16
+                or not all(type(n) is int and 0 < n <= size for n in shape)
+                or end - start != math.prod(shape) * width
+            ):
+                return {}, {}
+            sha = hashlib.sha256()
+            zero = True
+            magnitude = (1 << (8 * width - 1)) - 1
+            while position < end:
+                chunk = stream.read(min(end - position, 1024**2))
+                if not chunk or len(chunk) % width:
+                    return {}, {}
+                position += len(chunk)
+                sha.update(chunk)
+                for (bits,) in struct.iter_unpack(fmt, chunk):
+                    if bits & mask == mask:
+                        finite = False
+                    if bits & magnitude:
+                        zero = False
+            digests[name] = (item["dtype"], shape, sha.hexdigest())
+            if "lora_B" in name.split("."):
+                b_count += 1
+                zero_count += int(zero)
+        if not digests or position != size - 8 - length:
+            return {}, {}
+    digest = hashlib.sha256(json.dumps(digests, sort_keys=True).encode()).hexdigest()
+    return (
+        {
+            "sha256": digest,
+            "finite": finite,
+            "b_tensors": b_count,
+            "zero_b_tensors": zero_count,
+        },
+        digests,
+    )
+
+
 def inspect_checkpoint(
     path: Path, step: int, reference: str, base_model: str | None = None
 ) -> dict[str, Any]:
@@ -321,8 +397,33 @@ def discover(
                     "errors": errors,
                 }
             )
+    checkpoints.sort(key=lambda item: item["step"])
+    initial = None
+    for item in checkpoints:
+        if not item["complete"] or item["kind"] != "lora":
+            continue
+        folder = root / PurePosixPath(item["path"]).name
+        weights = folder / "adapter_model.safetensors"
+        if folder.is_symlink() or not weights.is_file():
+            continue
+        try:
+            signal, digests = _adapter_signal(weights)
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+        if not signal:
+            continue
+        item["adapter_signal"] = signal
+        if not signal["finite"]:
+            item["issues"].append("nonfinite_adapter_weights")
+            item["complete"] = False
+        elif item["step"] == 0:
+            initial = digests
+        elif initial and digests.keys() == initial.keys():
+            item["changed_from_step_zero"] = sum(
+                digest != initial[name] for name, digest in digests.items()
+            )
     return {
         "output_path": reference,
-        "checkpoints": sorted(checkpoints, key=lambda x: x["step"]),
+        "checkpoints": checkpoints,
         "evaluations": sorted(evaluations, key=lambda x: x["step"]),
     }

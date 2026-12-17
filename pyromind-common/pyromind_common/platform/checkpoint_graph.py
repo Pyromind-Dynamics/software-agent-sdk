@@ -10,10 +10,15 @@ from pyromind_common.platform.paths import to_agent_storage_path
 _TRAINERS = {"ModelTrainSFTNode", "ModelTrainDPONode", "ModelTrainGRPONode"}
 TRAIN_SUBMISSION_DIRECTORY = ".studio-train-submissions"
 TRAIN_SUBMISSION_ENVIRONMENT = "PYROMIND_TRAIN_SUBMISSION_DIRECTORY"
+EVAL_SUBMISSION_SAVED = "Workflow submission: evaluation receipt saved"
 
 
 def train_submission_filename(training_run: str) -> str:
     return hashlib.sha256(training_run.encode()).hexdigest() + ".json"
+
+
+def evaluation_submission_filename(run_id: str) -> str:
+    return "eval-" + train_submission_filename(run_id)
 
 
 def has_checkpoint_trainer(workflow: dict) -> bool:

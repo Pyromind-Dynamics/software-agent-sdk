@@ -1,5 +1,6 @@
 """Match verified native evaluation receipts to current approved plan tasks."""
 
+from collections.abc import Iterable
 from pathlib import PurePosixPath
 
 from pyromind_runtime.application.checkpoint_summary import (
@@ -7,6 +8,7 @@ from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_comparison_error,
     checkpoint_selection_ranking,
     comparison_evidence,
+    comparison_watch,
     verified_checkpoint_execution,
 )
 from pyromind_runtime.application.model_artifact_bindings import (
@@ -15,10 +17,17 @@ from pyromind_runtime.application.model_artifact_bindings import (
 )
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
+    checkpoint_selection_validation,
+    checkpoint_training_validation,
+    checkpoint_validation_source,
     evaluation_dataset_path,
     evaluation_role,
     model_evaluation_tasks,
     validate_evaluation_inputs,
+)
+from pyromind_runtime.application.plan_execution import (
+    resolved_training_data,
+    with_platform_states,
 )
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import ExperimentTask
@@ -26,9 +35,112 @@ from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.domain.versions import ArtifactVersion
+from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 
 
 CheckpointModels = set[tuple[str, str, int | None]]
+
+
+def verified_checkpoint_validation(
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    train: ExperimentTask,
+    selection: ExperimentTask,
+    submissions: Iterable[WorkflowExecutionRequest],
+) -> bool:
+    """Require a successful, attempt-bound fixed-validation verifier for aliases."""
+    validation = checkpoint_training_validation(project.plan, train)
+    data = checkpoint_selection_validation(selection)
+    if not train.inputs:
+        return True
+    if validation is None or data is None:
+        return False
+    if (validation.resource_id, validation.task_id, validation.output_name) == (
+        data.resource_id,
+        data.task_id,
+        data.output_name,
+    ):
+        return True
+    producer = checkpoint_validation_source(project.plan, train, selection)
+    if producer is None:
+        return False
+    runs = current_evaluation_runs(project, snapshot)
+    run = runs.get(producer.id)
+    if run is None or run.state != "succeeded" or run.report_state != "ready":
+        return False
+    source_run = runs.get(data.task_id or "")
+    source = (
+        next(
+            (
+                r.storage_path
+                for r in project.plan.resources
+                if r.id == data.resource_id
+            ),
+            None,
+        )
+        if data.resource_id
+        else (
+            {**source_run.execution_outputs, **source_run.delivery_outputs}.get(
+                data.output_name or ""
+            )
+            if source_run
+            and source_run.state == "succeeded"
+            and source_run.report_state == "ready"
+            else None
+        )
+    )
+    exported = {**run.execution_outputs, **run.delivery_outputs}.get(
+        validation.output_name or ""
+    )
+    if not source or not exported:
+        return False
+    training_data = resolved_training_data(
+        project, train, snapshot.experiment_executions or ()
+    )
+    if training_data is not None and (
+        not training_data.splits.get("val")
+        or to_storage_api_path(training_data.splits["val"])
+        != to_storage_api_path(exported)
+    ):
+        return False
+    task_ids = {*run.platform_task_ids, run.platform_task_id}
+    for receipt in submissions:
+        reference = receipt.correlation.execution if receipt.correlation else None
+        recipe = receipt.dataset_recipe
+        if (
+            receipt.status != "submitted"
+            or receipt.task_id not in task_ids
+            or receipt.conversation_id != project.conversation_id
+            or not receipt.correlation
+            or receipt.correlation.cluster != project.cluster
+            or receipt.correlation.task_kind != "data_preparation"
+            or reference is None
+            or reference.project_id != project.project_id
+            or reference.plan_sequence != project.plan_sequence
+            or reference.task_id != producer.id
+            or reference.attempt != (run.plan_attempt or 1)
+            or recipe is None
+            or not recipe.train_uses_validation
+            or not recipe.fixed_validation_path
+            or not any(asset.role == "verifier" for asset in recipe.assets)
+            or not any(
+                task.task_id == receipt.task_id
+                and task.kind == "data_preparation"
+                and task.status == "succeeded"
+                for task in snapshot.external_tasks
+            )
+        ):
+            continue
+        if to_storage_api_path(recipe.fixed_validation_path) != to_storage_api_path(
+            source
+        ):
+            continue
+        if to_storage_api_path(exported) != to_storage_api_path(
+            str(PurePosixPath(recipe.output_directory) / "val_messages.jsonl")
+        ):
+            continue
+        return True
+    return False
 
 
 def verified_checkpoint_selection(
@@ -48,6 +160,7 @@ def verified_checkpoint_selection(
     if frozen and not steps:
         return None
     if steps:
+        watch = comparison_watch(watch, attempts, steps)
         reports = comparison_evidence(watch, attempts, steps)
         if (
             reports is None
@@ -164,7 +277,10 @@ def bind_evaluation_model(
 
 
 def current_evaluation_runs(
-    project: ProjectView, snapshot: ConversationSnapshot
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    *,
+    checkpoint_sources: set[str] | None = None,
 ) -> dict[str, ExperimentExecutionView]:
     runs = {}
     for run in snapshot.experiment_executions or ():
@@ -177,6 +293,20 @@ def current_evaluation_runs(
                 runs[run.task_id].plan_attempt or 1
             ):
                 runs[run.task_id] = run
+    # workflowPLAN can still say "preparing" while Studio is running. Only
+    # reconcile live producers so stale callbacks cannot reopen closed attempts.
+    producers = tuple(
+        runs[key]
+        for key in checkpoint_sources or ()
+        if key in runs
+        and runs[key].state
+        in {"preparing", "running", "waiting_platform", "waiting_analysis"}
+    )
+    if producers:
+        projected = with_platform_states(
+            snapshot.model_copy(update={"experiment_executions": producers})
+        )
+        runs.update((run.task_id, run) for run in projected.experiment_executions or ())
     return runs
 
 
@@ -309,7 +439,9 @@ def completed_model_evaluations(
     tasks = {task.id: task for task in project.plan.tasks}
     model_tasks = model_evaluation_tasks(project, policy)
     checkpoint_tasks = checkpoint_eval_tasks(project, policy)
-    runs = current_evaluation_runs(project, snapshot)
+    runs = current_evaluation_runs(
+        project, snapshot, checkpoint_sources=set(checkpoint_tasks.values())
+    )
     model_copies = model_copies | registered_serving_copies(artifacts)
     latest = {}
     for row in attempts:

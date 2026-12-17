@@ -101,6 +101,7 @@ test("SDK context preserves host task routing and Project execution references",
       out_ids: { workflow_run: "server-signed-project-context" },
     }]),
     PYROMIND_EVAL_SUBAGENT_ONLY: "1",
+    PYROMIND_ITERATION_BASELINE: JSON.stringify({ out_id: "signed" }),
     PYROMIND_DEBUG_STATE_PATH: "/workspace/conversations/current/pi/business-state.json",
   };
   const peer = { request: async () => environment } as unknown as JsonlRpcPeer;

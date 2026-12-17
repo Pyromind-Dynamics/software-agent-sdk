@@ -23,6 +23,9 @@ description: >-
 
 阶段优先遵从用户指定或已有工作流。未指定时，偏好对选择 DPO，示范答案选择 SFT，仅有 prompt 加 ground truth/reward 时考虑 GRPO。训练模型按当前工作流的输入绑定。
 
+GRPO 提交前对照奖励校准样本核对训练和验证的实际输入。Dataloader 的模拟答案只能验证评分接口；在已授权的试跑或训练初期，用真实生成检查回答格式、组内奖励差异和梯度，持续为零时先排查输入与评分是否一致。
+已有校验图时把返回摘要填入 Train 的 `validated_workflow_sha256`。用户要求自动停止时，可在确认草稿中设置 `grpo_zero_signal_steps`，配合逐步日志和全新训练。告知用户此选项依赖训练器传入 trainer_state，缺失时训练会中止；未启用时不承诺自动停止。
+
 参数优先级：**用户明确要求 > 当前工作流有效值 > 用户提供的同任务已用配置 > 数据、模型和资源推理 > 平台默认值**。只调整本次要求或有证据不兼容的部分，区分估算与实测，不为生成工作流强求精确长度或容量结论。需要分析已有训练效果时使用 `training-analysis`。
 生成训练工作流或调整 batch、梯度累积和 GPU 资源前，读取
 [训练资源配置](../training-resource-config/SKILL.md)，按模型、数据长度和实际资源给出参数依据。
@@ -69,9 +72,9 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 
 ## 校验与交付
 
-每次写入后调用 `validate_workflow_dsl()`，缺省校验工作区 `workflow.py`，不传 DSL 全文：
+每次写入后调用 `validate_workflow_dsl()`，缺省校验 `public_data/workflow_canvas/workflow.py`，不传 DSL 全文：
 
-1. `valid=true`：完成；最终回复简述 warnings。
+1. `valid=true` 表示 DSL 校验通过。按已授权范围交付或衔接调试、执行，最终回复简述 warnings。
 2. `valid=false`：按返回的错误码、DSL 变量、行号和参数定位并做最小修复。`DSL_PARSE_FAILED` 未给位置时，先检查并内联模块级字面量常量。平台契约漂移以返回结果为准；生成任务只修改当前 DSL，不编辑 Skill 或知识库。
 3. DSL 或参数有误时，修正后重新校验。`retryable` 只表示原请求能否原样重试。传输故障按该标记处理，`retryable=false` 时不原样重发，遇到 401 不探测凭据。
 4. 同一错误持续出现时，核对节点契约或用最小 DSL定位原因。可继续修复就继续；需要平台侧处理时，向用户说明阻塞和依据。

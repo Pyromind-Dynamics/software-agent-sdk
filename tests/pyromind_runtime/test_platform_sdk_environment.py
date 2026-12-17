@@ -28,8 +28,10 @@ from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_INSTRUCTIONS,
     SDK_ATOMIC_TOOL_NAMES,
     SDK_REMOTE_STORAGE_TOOL_NAMES,
+    PlatformSDKSetupError,
 )
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
+from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
 from pyromind_common.platform.workflows import submit_validated_workflow
 from pyromind_common.tools.data_preparation.platform_submit import (
     TASK_ASSOCIATION_DIRNAME,
@@ -1146,9 +1148,11 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     assert (
         "requires_checkpoint_watch=true" in tools["run_checkpoint_eval"]["description"]
     )
-    assert tools["run_checkpoint_eval"]["input_schema"]["properties"]["operation"][
-        "enum"
-    ] == ["submit", "inspect", "watch"]
+    fields = tools["run_checkpoint_eval"]["input_schema"]["properties"]
+    assert fields["operation"]["enum"] == ["submit", "inspect", "watch", "retry_failed"]
+    assert fields["step"]["type"] == "integer" and fields["step"]["minimum"] == 0
+    assert fields["gpu_product"]["type"] == "string"
+    assert "frozen_reward" not in fields
     with pytest.raises(ValueError, match="Invalid Eval request"):
         await adapter._runner_request(
             session,
@@ -1316,6 +1320,41 @@ async def watched_checkpoint(eval_session, watch_request):
     return watch, evidence, attempt
 
 
+async def test_merged_checkpoint_scorer_gets_approved_selection_without_init_files(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, _, _ = watched_checkpoint
+    criteria = {
+        "selection": "Maximize macro F1",
+        "baseline": {"metrics_path": "/baseline/metrics.json"},
+    }
+    adapter._checkpoint_comparison_criteria = AsyncMock(return_value=criteria)
+    work = Mock()
+    work.read.return_value = {}
+    work.restore_script.return_value = False
+    work.storage.read.return_value = b'{"id":"a","question":"Q"}\n'
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    runner = AsyncMock(return_value={"phase": "waiting_submission"})
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    request = {
+        **watch["config"],
+        "operation": "submit",
+        "step": 20,
+        "checkpoint": "/workspace/checkpoints/checkpoint-20",
+        "model_path": "/workspace/checkpoints/checkpoint-20/merged",
+    }
+    request.pop("managed")
+    await adapter._checkpoint_eval(session, request)
+    assert runner.await_args is not None
+    evidence = runner.await_args.args[2]
+    assert evidence["approved_comparison"] == criteria
+    work.storage.read.assert_called_once_with("/val.jsonl")
+
+
 async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
     eval_session, watched_checkpoint, watch_request, monkeypatch
 ):
@@ -1434,11 +1473,20 @@ async def test_eval_watch_reports_latest_attempt_and_safe_blocker(
     exchange.assert_not_awaited()
 
 
+@pytest.mark.parametrize("existing_blocker", [False, True])
 async def test_watch_reports_rejected_automatic_submission_without_private_details(
-    eval_session, watch_request, watched_checkpoint
+    eval_session, watch_request, watched_checkpoint, existing_blocker
 ):
     adapter, session, ledger, exchange = eval_session
     _, _, attempt = watched_checkpoint
+    if existing_blocker:
+        ledger.record(
+            attempt,
+            {
+                "phase": "waiting_submission",
+                "reason": "evaluation_input_binding_mismatch",
+            },
+        )
     changed = asyncio.Event()
     adapter._checkpoint_eval_changed = lambda *_: changed.set()
     adapter._validate_checkpoint_submission = AsyncMock(
@@ -1457,6 +1505,17 @@ async def test_watch_reports_rejected_automatic_submission_without_private_detai
     assert registered["phase"] == "waiting_submission"
     assert "评测尚未提交" in registered["submission_blocker"]
     assert "private path" not in str(result)
+    saved = next(
+        row
+        for row in ledger.attempts(
+            session.context.user_id,
+            session.session_id,
+            str(session.config.get("resource_scope") or session.session_id),
+            session.context.x_cluster or "",
+        )
+        if row["id"] == attempt
+    )
+    assert saved["receipt"]["error"] == "unverified private path"
     assert ledger.terminal_receipt(attempt) is None
     exchange.assert_not_awaited()
 
@@ -1557,6 +1616,48 @@ async def test_inspect_cannot_register_or_supersede_an_attempt(
     await adapter._checkpoint_eval(session, lookup)
     assert ledger.terminal_receipt(attempt) == work.inspect.return_value
     work.submit.assert_not_called()
+
+    work.inspect.return_value = {
+        "phase": "failed",
+        "run_id": 82,
+        "result_validation_failed": True,
+        "error": "Inference evaluation reused prior predictions",
+    }
+    rechecked = await adapter._checkpoint_eval(session, lookup)
+    assert rechecked["phase"] == "failed"
+    assert ledger.terminal_receipt(attempt) == work.inspect.return_value
+    assert ledger.attempts(*scope)[0]["status"] == "failed"
+    work.submit.assert_not_called()
+
+
+async def test_inspect_preserves_database_receipt_when_local_cache_is_missing(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    _, _, attempt = watched_checkpoint
+    receipt = {
+        "phase": "report_ready",
+        "run_id": 82,
+        "report_url": "/workspace/report.html",
+    }
+    ledger.record(attempt, receipt)
+    work = Mock()
+    work.read.return_value = {}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    result = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    assert result == {
+        **receipt,
+        "attempt_id": attempt,
+        "receipt_source": "database_fallback",
+        "local_receipt_missing": True,
+    }
+    work.submit.assert_not_called()
+    work.inspect.assert_not_called()
 
 
 async def test_version_argument_errors_identify_fields_without_echoing_values(
@@ -1670,6 +1771,150 @@ async def test_native_eval_validation_precedes_job_and_registration(
     validate.assert_not_awaited()
 
 
+async def test_frozen_reward_rejects_explicit_scoring_repair(eval_session):
+    adapter, session, ledger, exchange = eval_session
+    adapter.set_evaluation_reward_reader(
+        AsyncMock(return_value={"directory": "/reward", "manifest_sha256": "a" * 64})
+    )
+    with pytest.raises(ValueError, match="Frozen Reward"):
+        await adapter._checkpoint_eval(
+            session,
+            {
+                "kind": "checkpoint",
+                "training_run": "project:train:1",
+                "node_id": "eval",
+                "checkpoint": "/workspace/checkpoint-10",
+                "model_path": "/workspace/checkpoint-10",
+                "step": 10,
+                "sample_data": "/workspace/val.jsonl",
+                "recipe": "pcb",
+                "rubric": "Score JSON arrays",
+                "gpu_product": "NVIDIA-H20",
+                "attempt": 2,
+                "scoring_script_path": "public_data/score.py",
+            },
+        )
+    exchange.assert_not_awaited()
+    assert not ledger.attempts(
+        session.context.user_id,
+        session.session_id,
+        session.config["resource_scope"],
+        session.context.x_cluster,
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "repairs", "scoring_script_path"),
+    [
+        ({"model": "display-name"}, True, None),
+        ({"model_path": "/workspace/other-model"}, False, None),
+        ({"model": "display-name"}, True, "public_data/eval_repair/score.py"),
+        ({"model_path": "/workspace/other-model"}, False, "public_data/score.py"),
+    ],
+)
+async def test_local_checkpoint_retry_uses_the_failed_script_for_repair(
+    eval_session, monkeypatch, changes, repairs, scoring_script_path
+):
+    adapter, session, ledger, _ = eval_session
+    request = CheckpointEvalRequest(
+        kind="checkpoint",
+        training_run="project:train:1",
+        node_id="eval",
+        checkpoint="/workspace/checkpoint-10",
+        model_path="/workspace/checkpoint-10/merged",
+        step=10,
+        sample_data="/workspace/val.jsonl",
+        recipe="pcb",
+        rubric="Score JSON arrays",
+        gpu_product="NVIDIA-H20",
+    )
+    original, _ = ledger.register(
+        owner=session.context.user_id,
+        conversation=session.session_id,
+        project=session.config["resource_scope"],
+        route=session.context.x_cluster,
+        training_run=request.training_run,
+        node=request.node_id,
+        checkpoint=request.checkpoint,
+        step=request.step,
+        kind=request.kind,
+        attempt=request.attempt,
+        config=request.model_dump(exclude={"operation", "expected_cluster"}),
+    )
+    failed_sha = "a" * 64
+    ledger.record(
+        original,
+        {
+            "phase": "failed",
+            "run_id": "123",
+            "task_status": "Failed",
+            "error": "Invalid ground truth JSON",
+            "script_sha256": failed_sha,
+        },
+    )
+    work = Mock()
+    work.read.return_value = {}
+    work.restore_script.return_value = True
+    work.submit.return_value = {"phase": "submitted", "run_id": "124"}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+
+    async def stage(scope, kind, evidence, context, submit, role):
+        return await submit("submit_checkpoint", {})
+
+    stage_runner = AsyncMock(side_effect=stage)
+    repaired = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "samples = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+    )
+    read_script = AsyncMock(return_value=repaired)
+    monkeypatch.setattr(adapter, "_stage_runner", stage_runner)
+    monkeypatch.setattr(adapter, "_read_session_workspace_text", read_script)
+    retry = {**request.model_dump(), **changes, "attempt": 2}
+    if scoring_script_path is not None:
+        retry["scoring_script_path"] = scoring_script_path
+    scope = (
+        session.context.user_id,
+        session.session_id,
+        session.config["resource_scope"],
+        session.context.x_cluster,
+    )
+    if scoring_script_path is not None and not repairs:
+        with pytest.raises(ValueError, match="matching failed checkpoint attempt"):
+            await adapter._checkpoint_eval(session, retry)
+        read_script.assert_not_awaited()
+        work.submit.assert_not_called()
+        assert [row["id"] for row in ledger.attempts(*scope)] == [original]
+        return
+    if scoring_script_path is not None:
+        read_script.return_value = "invalid python !!!"
+        result = await adapter._checkpoint_eval(session, retry)
+        assert result["phase"] == "script_validation_failed"
+        assert [row["id"] for row in ledger.attempts(*scope)] == [original]
+        work.submit.assert_not_called()
+        read_script.reset_mock()
+        read_script.return_value = repaired
+    result = await adapter._checkpoint_eval(session, retry)
+
+    assert result["run_id"] == "124"
+    expected = failed_sha if repairs else None
+    if scoring_script_path is None:
+        work.restore_script.assert_called_once_with(exclude_sha256=expected)
+        read_script.assert_not_awaited()
+    else:
+        stage_runner.assert_not_awaited()
+        work.restore_script.assert_not_called()
+        read_script.assert_awaited_once_with(
+            session, scoring_script_path, max_bytes=1024 * 1024
+        )
+        assert work.submit.call_args.args[-1] == repaired
+        assert work.submit.call_args.kwargs["use_repair_script"] is True
+    assert work.submit.call_args.kwargs["failed_script_sha256"] == expected
+
+
 @pytest.mark.parametrize("attempt", [1, 2, 3, 4, 40])
 async def test_background_reconciliation_leaves_retry_to_the_agent(
     sdk_session, monkeypatch, attempt
@@ -1721,3 +1966,48 @@ async def test_background_reconciliation_leaves_retry_to_the_agent(
         session, {"operation": "inspect", "attempt_id": "active"}
     )
     notify.assert_awaited_once_with(session.session_id, session.context, "active")
+
+
+@pytest.mark.parametrize("has_log", [True, False])
+async def test_sdk_install_diagnostics_reach_terminal_with_secrets_masked(
+    sdk_session, monkeypatch, caplog, has_log
+):
+    adapter, session, host = sdk_session
+    adapter._terminal_backend = "sandbox"
+    monkeypatch.setattr(
+        host,
+        "sdk_environment",
+        AsyncMock(
+            return_value={
+                "PYROMIND_API_KEY": "private-platform-key",
+            }
+        ),
+    )
+    log = (
+        (
+            "Looking in indexes: https://user:private-password@mirror.test/"
+            "simple?token=private-query\n"
+            "request failed with private-platform-key\n"
+            "ERROR: Could not find a version that satisfies the requirement "
+            "missing-package"
+        )
+        if has_log
+        else None
+    )
+    prepare = AsyncMock(
+        side_effect=PlatformSDKSetupError("install", 1, False, log_tail=log)
+    )
+    monkeypatch.setattr(adapter._sandbox_for(session), "sdk_python", prepare)
+    with pytest.raises(RuntimeError, match="Platform SDK setup failed") as caught:
+        await adapter._runner_request(session, "platform.sdk_environment", {})
+    details = json.loads(str(caught.value).split(": ", 1)[1])
+    assert details["setup_stage"] == "install"
+    assert details["setup_log_available"] is has_log
+    if has_log:
+        assert "missing-package" in details["setup_log_tail"]
+        assert len(details["setup_log_tail"]) <= 12000
+    else:
+        assert "setup_log_tail" not in details
+    for secret in ("private-platform-key", "private-password", "private-query"):
+        assert secret not in str(caught.value) + caplog.text
+    prepare.assert_awaited_once()

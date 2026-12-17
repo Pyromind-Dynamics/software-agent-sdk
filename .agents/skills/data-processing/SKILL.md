@@ -3,7 +3,7 @@ name: data-processing
 description: >-
   Pyromind 数据处理统一入口。用于格式转换、DataFlow 内容处理、从源数据分析
   标签分布、分析正式训练集的质量与适用性、PCB AVI/AOI 图片预打标、按已确认 Gap 合成文本或图片，以及数据自带镜像中的
-  环境编排处理。统一执行预览、小样、人工确认、异步全量和报告校验。
+  环境编排处理。按所选范式执行预览、小样、人工确认、异步全量和报告校验。
 license: MIT
 ---
 
@@ -17,13 +17,15 @@ license: MIT
 
 ## 已确认 Project 的 Dataset Studio
 
+为 GRPO 准备训练集和验证集时，对照奖励校准时的真实输入，在模型读取的 system/user 消息中保留冻结的 `task_prompt.md`、逐条问题和媒体顺序。抽查最终消息，确认作答要求可见、参考答案独立。
+
 当前任务有 `requires_dataset_studio=true` 时，先用 `run_pipeline_locally` 执行同一正式流水线的小样，再校验正式 DSL。
 使用当前 Dataset task/attempt 的 `data_preparation out_id` 关联平台记录。实际输入和工作流准备好后提交 Dataset Studio，记录任务 ID 并等待成功回调。结合已有回执核对是否需要新任务；调度状态不构成提交门槛。
 独立转换和下面的只读复核可用于准备证据，正式 Studio 成功后才登记 Dataset 完成。
 
 ## 数据中的文件引用
 
-执行时用 `/workspace/...` 访问 Storage；持久化到数据文件中的媒体引用不带
+执行时用 `/workspace/...` 访问 Storage。除下述默认 Vision 训练清单外，持久化的媒体引用不带
 `/workspace` 或 `/target-workspace`。数据集内部引用保留 `images/001.jpg` 这样的
 相对路径，并明确以数据集目录为基准；跨目录引用使用 `/datasets/...` 这样的
 Storage 根路径。不要把脚本读取文件时的容器路径直接写进输出数据。
@@ -170,9 +172,9 @@ print(json.dumps({"dsl_path": str(staged.workflow_path.relative_to(root)), "name
 这不是终端里的 Python 函数；只在校验成功并返回 `validated_workflow_path` 后提交。
 打印 DSL 路径、名称和必要的产物摘要即可，不打印完整 DSL 或其中的执行命令。
 
-如果验证集用于独立 Eval，且本轮 Train 没有绑训练内验证，正式工作流和小样均传
+如果本轮 Dataset 只交付训练文件（验证集仅供 Eval 或由 Train 直接读取），正式工作流和小样均传
 `train_uses_validation=False`，不传 `fixed_validation_path`。导出器只需生成
-`train_messages.jsonl`。训练内验证启用时，按批准配置导出验证文件。
+`train_messages.jsonl`。计划要求 Dataset 交付验证文件时，按批准配置导出。
 `fixed_validation_path` 绑定训练格式文件时保持原文件不变；绑定原始验证集且需要转换时，
 显式声明 `source_fields` 的输入、模板与答案映射。转换后逐条核对图片、上下文、标签、顺序及条数，
 保持官方划分与原始文件不变；导出器通过第三个位置参数读取该固定来源，不写死另一个验证集路径。
@@ -272,7 +274,7 @@ with PyroMindAPIClient(max_retries=0) as client:
 
 | 需求特征 | 处理范式 | playbook |
 |---|---|---|
-| 格式转换/字段映射/简单过滤，无 LLM、无跨行操作 | format-conversion | references/paradigms/format-conversion/playbook.md |
+| 无 LLM 的逐条格式转换、字段映射、简单过滤，以及输出记录的 SHA-256 精确去重 | format-conversion | references/paradigms/format-conversion/playbook.md |
 | 内容级清洗/抽样/生成/评分，用 DataFlow 算子或 LLM | llm-pipeline | references/paradigms/llm-pipeline/playbook.md |
 | PCB AVI/AOI 真点/假点预判、问题分类及区域定位 | llm-pipeline（PCB 预打标，默认 structured JSONL） | references/paradigms/llm-pipeline/playbook.md → cases/vision/pcb-inspection.md |
 | 分析源数据或正式训练集的分布、质量、合成偏差与训练适用性，按需提出 Gap | distribution-analysis | [分布分析](references/paradigms/distribution-analysis.md) |
@@ -328,7 +330,7 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
 5. **全量**：需要平台执行时，按范式准备 DSL并通过 SDK 提交。提交前先按
    llm-pipeline playbook 的「平台全量输入」确认 `input_path` 已指向 Storage 输入，
    工作区文件直接写入 `/workspace/<dir>/` 落位（Storage 已挂载且可写）。
-   EchoMind 研发可在会话沙箱分步探索和验证。新 Project Dataset 研发主任务提交 Studio 前，
+   EchoMind 研发可在会话沙箱分步探索和验证。标有 `requires_dataset_studio=true` 的任务在提交 Studio 前，
    用 `pyromind_common.platform.preparation.prepare_pipeline` 将输入准备、数据处理、SFT 导出和验证放进同一份工作流，一次提交。
    准备全量 Dataset 前，在现有计划中明确 Train 读取节点、字段映射和训练中验证划分。
    复用已确认的读取配置，或根据训练样本形状和节点契约选定读取器。这个步骤只需要确定契约，
@@ -347,13 +349,14 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    核对 Train 使用的训练与验证 JSONL。
    小样的字段、图片和样本划分由该入口核对。`probe_sft_train_reader.py` 是编译服务的专用检查，
    研发沙箱不单独执行它，也不为此探测或安装 `datasets`。
-   提交时使用通过这次小样的同一脚本。Train 已绑定固定训练验证集时，原样保留 Train 的文件绑定，
-   Dataset 本批全部用于训练，无需读取、复制或重新导出固定验证集。
-   此时 `train_uses_validation=False`、`fixed_validation_path=None`；
-   `train_uses_validation=True` 仅用于 Train 需要 Dataset 从本批拆出验证样本的情况。
+   提交时使用通过小样的同一脚本。按计划确认 Dataset 是否交付验证文件。
+   Train 直接读取已有固定验证集或仅 Eval 使用验证集时，保留原绑定，不从训练批次重切验证集，
+   不复制或重新导出固定验证集。传 `train_uses_validation=False`、`fixed_validation_path=None`。
+   Dataset 负责导出验证文件时传 `train_uses_validation=True`。从本批划分时省略 `fixed_validation_path`，
+   从指定验证源导出时传该路径，保留原划分。
    收到终态回调后，核对原始输入、实际输出和划分，按当前 Project 任务及尝试登记配方和实际用到的脚本。
    将 Train 的动态训练输入绑定到该配方交付的训练文件，沿用计划确定的读取字段。
-   只有验证集来自本批时，才将 Train 的验证输入绑定到 Dataset 导出的验证文件。
+   仅当计划指定 Dataset 交付验证文件时，才将 Train 的验证输入绑定到该导出。
    已有分步研发任务沿用已登记证据完成。若后续 Train 修复改变了输入文件、读取字段或划分，
    登记最终导出脚本和成功 Train 的输入契约。通用 DataFlow 任务可按所选范式准备工作流。
    「从研发成果生成执行方案」复用成功研发配方，用 `pyromind_common.platform.preparation.verify_pipeline_locally` 在会话沙箱验证两份独立小样。

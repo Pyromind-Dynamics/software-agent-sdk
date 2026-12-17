@@ -151,6 +151,7 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
         for i in range(12)
     ]
     records[2]["images"] = ["image.png"]
+    records[3]["system_prompt"] = "Use the supplied labels."
     source.write_text("".join(json.dumps(row) + "\n" for row in records))
     (source.parent / "image.png").write_bytes(b"original-image")
     (mount / "reports").mkdir()
@@ -394,8 +395,13 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
                 ]
                 start = 2 + batch.index * 5
                 expected = case.records[start : start + 5]
-                assert [row["id"] for row in rows] == [row["id"] for row in expected]
-                assert [row["gt"] for row in rows] == [row["gt"] for row in expected]
+                assert [
+                    {key: value for key, value in row.items() if key != "images"}
+                    for row in rows
+                ] == [
+                    {key: value for key, value in row.items() if key != "images"}
+                    for row in expected
+                ]
                 source = case.data / "spans" / str(batch.index)
                 claimed = json.loads((source / "batch.json").read_bytes())
                 assert claimed["state"] == "in_training"

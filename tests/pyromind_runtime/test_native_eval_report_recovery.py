@@ -326,6 +326,38 @@ async def test_native_report_survives_capture_and_snapshot_recovery(
                 )
             )
     await runtime._register_checkpoint_comparisons(store, context)
+    if evidence == "verified":
+        saved = runtime._plan_attempt(store.load_snapshot(), project, "evaluate")
+        assert saved is not None and saved.registered_report_ids
+        runtime._record_execution(
+            store,
+            saved.model_copy(
+                update={
+                    "state": "waiting_receipt",
+                    "report_state": "not_started",
+                    "report_uri": None,
+                    "artifacts": (),
+                }
+            ),
+            invalidate_report=True,
+        )
+        before = runtime._plan_attempt(store.load_snapshot(), project, "evaluate")
+        assert before is not None
+        ledger.record_summary(
+            watch, {**summary, "path": "/evaluations/regenerated.json"}
+        )
+        await runtime._register_checkpoint_comparisons(store, context)
+        restored = runtime._plan_attempt(store.load_snapshot(), project, "evaluate")
+        assert (
+            restored and restored.registered_report_ids == saved.registered_report_ids
+        )
+        runtime._record_execution(
+            store,
+            before.model_copy(update={"state": "waiting_platform"}),
+            projected_from=before,
+        )
+        current = runtime._plan_attempt(store.load_snapshot(), project, "evaluate")
+        assert current == restored
     valid = evidence in {
         "verified",
         "partial_checkpoint",

@@ -522,3 +522,106 @@ async def test_checkpoint_submit_uses_only_latest_training_outputs(
             await submit(
                 project.conversation_id, context, request.model_copy(update=change)
             )
+
+
+@pytest.mark.parametrize("platform_status", ["pending", "running", "failed"])
+async def test_checkpoint_submission_projects_legacy_preparing_from_platform_status(
+    evaluation_project, monkeypatch, platform_status
+):
+    from pyromind_runtime.domain.events import ProductEvent
+
+    runtime, context, project, store = evaluation_project
+    train = runtime._plan_attempt(store.load_snapshot(), project, "train")
+    runtime.register_external_task(
+        project.conversation_id,
+        {
+            "task_id": "accepted-training",
+            "kind": "workflow_run",
+            "status": platform_status,
+        },
+    )
+    legacy = train.model_copy(
+        update={
+            "state": "preparing",
+            "platform_task_id": "accepted-training",
+            "platform_task_ids": ("accepted-training",),
+            "report_state": "not_started",
+            "execution_outputs": {},
+            "delivery_outputs": {},
+        }
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=project.conversation_id,
+            type="experiment_execution.changed",
+            payload={"execution": legacy.model_dump(mode="json")},
+        )
+    )
+    checkpoint = "/workspace/train/checkpoint-8"
+    model = checkpoint + "/merged"
+    monkeypatch.setattr(
+        runtime,
+        "_submission_checkpoint_models",
+        AsyncMock(return_value={(checkpoint, model, 8)}),
+    )
+    request = CheckpointEvalRequest(
+        training_run=train.run_id,
+        node_id="select",
+        step=8,
+        checkpoint=checkpoint,
+        model_path=model,
+        sample_data="/workspace/val.jsonl",
+        recipe="exact",
+        rubric="Exact match",
+        gpu_product="NVIDIA-H20",
+    )
+    if platform_status == "failed":
+        with pytest.raises(ValueError, match="approved training output"):
+            await runtime.validate_native_evaluation_submission(
+                project.conversation_id, context, request
+            )
+    else:
+        await runtime.validate_native_evaluation_submission(
+            project.conversation_id, context, request
+        )
+        with pytest.raises(ValueError, match="approved training output"):
+            await runtime.validate_native_evaluation_submission(
+                project.conversation_id,
+                context,
+                request.model_copy(
+                    update={"model_path": "/workspace/unrelated/merged"}
+                ),
+            )
+
+
+async def test_recording_accepted_training_does_not_stay_preparing(evaluation_project):
+    runtime, context, project, store = evaluation_project
+    train = runtime._plan_attempt(store.load_snapshot(), project, "train")
+    runtime.register_external_task(
+        project.conversation_id,
+        {
+            "task_id": "accepted-training",
+            "kind": "workflow_run",
+            "status": "running",
+        },
+    )
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={
+                "state": "preparing",
+                "platform_task_id": "accepted-training",
+                "platform_task_ids": ("accepted-training",),
+            }
+        ),
+    )
+    assert (
+        runtime._plan_attempt(store.load_snapshot(), project, "train").state
+        == "waiting_platform"
+    )
+    # A fresh ledger projection must not regress a known platform execution.
+    runtime._record_execution(store, train.model_copy(update={"state": "preparing"}))
+    assert (
+        runtime._plan_attempt(store.load_snapshot(), project, "train").state
+        == "waiting_platform"
+    )

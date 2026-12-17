@@ -112,6 +112,39 @@ def _media_path(value: str, parent: PurePosixPath) -> str:
     return normalize_workspace_path(str(path if path.is_absolute() else parent / path))
 
 
+def _rewrite_message_image_paths(
+    record: dict, parent: PurePosixPath, snapshots: dict[str, str]
+) -> None:
+    messages = record.get("messages")
+    if not snapshots or not isinstance(messages, list):
+        return
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") not in (
+                "image",
+                "image_url",
+            ):
+                continue
+            for field in ("image", "image_url", "value", "path"):
+                reference = block.get(field)
+                url = reference.get("url") if isinstance(reference, dict) else reference
+                if not isinstance(url, str):
+                    continue
+                try:
+                    source = _media_path(url, parent)
+                except ValueError:
+                    continue
+                if target := snapshots.get(source):
+                    block[field] = (
+                        {**reference, "url": target}
+                        if isinstance(reference, dict)
+                        else target
+                    )
+
+
 class _MediaSnapshot:
     def __init__(self, storage: EvaluationStorage, root: PurePosixPath) -> None:
         self.storage = storage
@@ -243,7 +276,9 @@ def prepare_jsonl_collection(
     records = []
     for row, images, gt_image in prepared:
         record = row.model_dump(mode="json", exclude_unset=True)
-        record["images"] = [media.copy(path) for path in images]
+        snapshots = {path: media.copy(path) for path in images}
+        record["images"] = [snapshots[path] for path in images]
+        _rewrite_message_image_paths(record, parent, snapshots)
         if gt_image is not None and isinstance(row.gt, dict):
             record["gt"] = {**row.gt, "uri": media.copy(gt_image)}
         records.append(record)

@@ -153,6 +153,60 @@ def build_reward(entry, environment):
 )
 
 
+# The ordinary worker is a pinned replay asset. Keep the opt-in monitor in
+# a separate directory and never rewrite that asset for historical runs.
+_GRPO_MONITOR = """
+import math
+
+_score_factory = build_reward
+
+
+def build_reward(entry, environment):
+    score = _score_factory(entry, environment)
+
+    @wraps(score)
+    def checked(*args, **kwargs):
+        state = kwargs.get("trainer_state")
+        step = getattr(state, "global_step", None)
+        history = getattr(state, "log_history", None)
+        if type(step) is not int or not isinstance(history, list):
+            raise RuntimeError("GRPO guard requires trainer_state with optimizer logs")
+        if 0 < step <= ZERO_SIGNAL_STEPS:
+            rows = {}
+            for row in history:
+                if "step" in row and "reward" in row:
+                    rows[row["step"]] = row
+            zero = True
+            for i in range(1, step + 1):
+                for key in ("reward", "reward_std", "grad_norm"):
+                    value = rows.get(i, {}).get(key)
+                    if type(value) not in (int, float):
+                        raise RuntimeError(
+                            f"GRPO guard: missing {key} at optimizer step {i}"
+                        )
+                    if not math.isfinite(value):
+                        raise RuntimeError(
+                            f"GRPO guard: non-finite {key} at optimizer step {i}"
+                        )
+                    zero = zero and value == 0
+            if zero and step == ZERO_SIGNAL_STEPS:
+                raise RuntimeError(
+                    f"GRPO guard: zero signal for first {step} optimizer steps"
+                )
+        return score(*args, **kwargs)
+
+    return checked
+"""
+
+
+def _factory_source(steps: int | None) -> str:
+    if steps is None:
+        return REWARD_FACTORY_SOURCE
+    if type(steps) is not int or not 1 <= steps <= 100:
+        raise ValueError("Invalid GRPO monitoring window")
+    return REWARD_FACTORY_SOURCE + f"\nZERO_SIGNAL_STEPS = {steps}\n" + _GRPO_MONITOR
+
+
 _FACTORY_DIGEST = hashlib.sha256(REWARD_FACTORY_SOURCE.encode()).hexdigest()
 
 
@@ -177,7 +231,11 @@ def _check_frozen_callback(script: Path, files: dict[str, str]) -> None:
 
 
 def prepare_training_reward(
-    *, entry: str, manifest_sha256: str, staging: StagingDirectory
+    *,
+    entry: str,
+    manifest_sha256: str,
+    staging: StagingDirectory,
+    zero_signal_steps: int | None = None,
 ) -> dict[str, str]:
     """Return Custom Reward node fields for the frozen entry and its Judge.
 
@@ -201,7 +259,9 @@ def prepare_training_reward(
     elif definition.get("judge_kind") != "code" or script.name not in files:
         return {"entry": entry, "kwargs": ""}
     staging.local.mkdir(parents=True, exist_ok=True)
-    (staging.local / REWARD_FACTORY_FILENAME).write_text(REWARD_FACTORY_SOURCE)
+    (staging.local / REWARD_FACTORY_FILENAME).write_text(
+        _factory_source(zero_signal_steps)
+    )
     return _factory_config(entry, staging.storage, environment)
 
 
@@ -227,8 +287,38 @@ def bind_replay_code_reward(config: dict[str, Any], assets: Mapping[str, str]) -
     config.update(_factory_config(entry, str(directory), {}))
 
 
-def bind_training_rewards(workflow: dict[str, Any]) -> None:
+def frozen_task_prompt(
+    config: dict[str, Any], expected_manifest: str | None = None
+) -> str | None:
+    """Read the reviewed instruction, including for an already bound Reward."""
+    entry = config.get("entry")
+    if isinstance(entry, str) and entry.endswith(
+        f"/{REWARD_FACTORY_FILENAME}:build_reward"
+    ):
+        entry = json.loads(config["kwargs"])["entry"]
+    if not isinstance(entry, str) or not entry.endswith(":studio_reward"):
+        return None
+    script = Path(entry.rsplit(":", 1)[0])
+    manifest = script.with_name("manifest.json")
+    if not manifest.is_file():
+        return None
+    content = manifest.read_bytes()
+    if expected_manifest and hashlib.sha256(content).hexdigest() != expected_manifest:
+        raise ValueError("GRPO Reward differs from the approved Project manifest")
+    files = json.loads(content).get("files", {})
+    if script.name not in files or "task_prompt.md" not in files:
+        return None
+    prompt = script.with_name("task_prompt.md").read_bytes()
+    if hashlib.sha256(prompt).hexdigest() != files["task_prompt.md"]:
+        raise ValueError("Frozen Reward member digest changed: task_prompt.md")
+    return " ".join(prompt.decode().split())
+
+
+def bind_training_rewards(
+    workflow: dict[str, Any], *, zero_signal_steps: int | None = None
+) -> None:
     """Bind frozen Rewards in the transport graph before Studio creation."""
+    guarded = False
     for node in workflow.get("nodes", []):
         data = node.get("data", {})
         config = data.get("config", {})
@@ -238,7 +328,12 @@ def bind_training_rewards(workflow: dict[str, Any]) -> None:
             and isinstance(entry, str)
             and entry.endswith(f"/{REWARD_FACTORY_FILENAME}:build_reward")
         ):
-            Path(entry.rsplit(":", 1)[0]).write_text(REWARD_FACTORY_SOURCE)
+            worker = Path(entry.rsplit(":", 1)[0])
+            if zero_signal_steps is not None or worker.parent.name.startswith("guard-"):
+                raise ValueError(
+                    "Use the original approved Reward entry for monitored GRPO"
+                )
+            worker.write_text(REWARD_FACTORY_SOURCE)
             continue
         if (
             data.get("nodeType") != "RewardItemBuilderCustomNode"
@@ -260,13 +355,20 @@ def bind_training_rewards(workflow: dict[str, Any]) -> None:
         } or script.name not in definition.get("files", {}):
             continue
         directory = script.parent.parent / "training-runtime"
+        if zero_signal_steps is not None:
+            directory = directory / f"guard-{zero_signal_steps}"
         manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()
         declaration = (workflow.get("extra") or {}).get(REPLAY_DECLARATION_KEY)
         if definition["judge_kind"] == "code" and declaration is not None:
             assets = declaration.setdefault("assets", {})
             for path, digest in (
                 (manifest, manifest_digest),
-                (directory / REWARD_FACTORY_FILENAME, _FACTORY_DIGEST),
+                (
+                    directory / REWARD_FACTORY_FILENAME,
+                    hashlib.sha256(
+                        _factory_source(zero_signal_steps).encode()
+                    ).hexdigest(),
+                ),
             ):
                 if assets.setdefault(str(path), digest) != digest:
                     raise ValueError(f"Frozen Reward replay asset changed: {path.name}")
@@ -275,8 +377,12 @@ def bind_training_rewards(workflow: dict[str, Any]) -> None:
                 entry=entry,
                 manifest_sha256=manifest_digest,
                 staging=StagingDirectory(local=directory, storage=str(directory)),
+                zero_signal_steps=zero_signal_steps,
             )
         )
+        guarded = True
+    if zero_signal_steps is not None and not guarded:
+        raise ValueError("Cannot monitor GRPO without a bound frozen Reward")
 
 
 def portable_reward_config(config: MutableMapping[str, Any]) -> None:
