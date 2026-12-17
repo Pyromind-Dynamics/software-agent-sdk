@@ -1641,6 +1641,12 @@ def test_checkpoint_watch_is_idempotent_and_skips_bad_manifests(tmp_path):
         },
     )
     (watch,) = store.watches("user", "pre2", conversation="conversation")
+    store.watch(**watch)
+    with pytest.raises(ValueError, match="operation=submit"):
+        store.watch(
+            **{**watch, "config": {**watch["config"], "sample_data": "/other.jsonl"}}
+        )
+    assert store.watches("user", "pre2", conversation="conversation") == [watch]
     evidence = {
         "training_run": "train",
         "training_node": "sft",
@@ -2402,6 +2408,100 @@ def test_frozen_eval_platform_inference_and_report(
         assert result["verified_sample_ids_sha256"]
 
 
+@pytest.mark.parametrize("uploaded", [False, True])
+def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
+    frozen_eval, environment, tmp_path, uploaded
+):
+    work, _, _, binding = frozen_eval
+    _, _, create, _ = environment
+    dataset = tmp_path / "valid.jsonl"
+    descriptor = {"dataset_path": str(dataset), "temperature": 0, "max_tokens": 8}
+    if not uploaded:
+        descriptor = {
+            "dataset": {"path": str(dataset)},
+            "generation": {"temperature": 0, "max_tokens": 8},
+        }
+    retry = create(
+        work.request.model_copy(update={"sample_data": json.dumps(descriptor)})
+    )
+    assert retry.restore_script()
+    worker: dict[str, Any] = {"__name__": "test_worker"}
+    exec(retry.script.read_text(), worker)
+    upload = tmp_path / "sample-upload.json"
+    upload.write_text(json.dumps(descriptor, sort_keys=True))
+    root = tmp_path / "result"
+    config = tmp_path / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "sample_data": str(upload) if uploaded else descriptor,
+                "output_path": str(root),
+                "atif_output_path": str(root / "trajectory.atif.json"),
+                "runner_result_path": str(root / ".runner" / "result.json"),
+                "openai_endpoint": "http://eval.invalid/v1",
+            }
+        )
+    )
+    requests = []
+
+    def inference(base, route, controls, payload=None):
+        if route == "/models":
+            return {"data": [{"id": "model"}]}
+        requests.append(payload)
+        return {"choices": [{"message": {"content": "one"}}]}
+
+    worker["api"] = inference
+    runner = worker["echomind_read_runner_config"](config)
+    worker["run"](runner, binding, tmp_path)
+    metrics = json.loads((root / "metrics.json").read_text())
+    assert metrics["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
+    assert [(req["temperature"], req["max_tokens"]) for req in requests] == [(0, 8)] * 2
+    if uploaded:
+        upload.write_text(json.dumps({**descriptor, "max_tokens": 1024}))
+        with pytest.raises(ValueError, match="descriptor changed"):
+            worker["run"](runner, binding, tmp_path)
+        assert len(requests) == 2
+
+
+def test_frozen_descriptor_retry_migrates_only_trusted_legacy_worker(
+    frozen_eval, environment
+):
+    work, _, original, _ = frozen_eval
+    _, storage, create, client = environment
+    request = work.request.model_copy(
+        update={
+            "attempt": 2,
+            "sample_data": json.dumps(
+                {"dataset_path": work.request.sample_data, "max_tokens": 8}
+            ),
+        }
+    )
+    retry = create(request)
+    legacy = work.script.read_text()
+    retry.script.write_text(legacy + "\npass")
+    with pytest.raises(InvalidEvaluationScript, match="stored script"):
+        retry.submit(client, None)
+    retry.script.write_text(legacy)
+    key = f"{retry.storage_root}/versions/{original['script_sha256']}/score.py"
+    storage[key] = legacy.encode()
+    state = retry.submit(client, None)
+    assert state["script_sha256"] != original["script_sha256"]
+    assert state["dataset_sha256"] == original["dataset_sha256"]
+    assert storage[key] == legacy.encode()
+    assert (
+        client.evaluations.create_job.call_args.args[0].sample_data
+        == request.sample_data
+    )
+    assert retry.submit(client, None) == state
+    pinned = create(request.model_copy(update={"attempt": 1}))
+    write_receipt(pinned.receipt, {"script_sha256": original["script_sha256"]})
+    assert pinned.restore_script()
+    assert (
+        retry.script.read_text()
+        == client.evaluations.create_job.call_args.args[0].script_content
+    )
+
+
 def test_frozen_eval_reuses_only_the_trusted_worker(frozen_eval, environment):
     work, _, state, _ = frozen_eval
     _, _, create, client = environment
@@ -2443,3 +2543,51 @@ def test_frozen_eval_rejects_changed_member_and_missing_judge(
     binding = {**binding, "manifest_sha256": hashlib.sha256(raw).hexdigest()}
     with pytest.raises(ValueError, match="no matching frozen Judge"):
         worker["run"]({}, binding, tmp_path)
+
+
+@pytest.mark.parametrize("descriptor", [False, True])
+def test_frozen_worker_before_label_mapping_stays_pinned(
+    frozen_eval, environment, descriptor
+):
+    work, _, _, _ = frozen_eval
+    _, _, create, _ = environment
+    request = work.request.model_copy(update={"attempt": 2})
+    if descriptor:
+        request = request.model_copy(
+            update={
+                "sample_data": json.dumps(
+                    {
+                        "dataset_path": request.sample_data,
+                        "temperature": 0,
+                        "max_tokens": 8,
+                    }
+                )
+            }
+        )
+    retry = create(request)
+    assert retry.restore_script()
+    current = retry.script.read_text()
+    # fde04ef5 predates the mapped-label adapter in frozen_reward.py.
+    prefix, rest = current.split("    def parse_record(raw, context):", 1)
+    _, suffix = rest.split("        case = reward.parse_record(record)\n", 1)
+    old = (
+        prefix
+        + (
+            "    def parse_record(raw, _context):\n"
+            "        case = reward.parse_record(raw)\n"
+        )
+        + suffix
+    )
+    checksum = hashlib.sha256(old.encode()).hexdigest()
+    retry.script.write_text(old)
+    write_receipt(retry.receipt, {"script_sha256": checksum})
+    assert retry.restore_script()
+    assert retry.script.read_text() == old
+    fresh = create(request.model_copy(update={"attempt": 3}))
+    assert fresh.restore_script()
+    assert fresh.script.read_text() == current
+    assert retry.restore_script()
+    assert retry.script.read_text() == current
+    fresh.script.write_text(old + "\npass")
+    with pytest.raises(InvalidEvaluationScript, match="stored script"):
+        fresh.restore_script()

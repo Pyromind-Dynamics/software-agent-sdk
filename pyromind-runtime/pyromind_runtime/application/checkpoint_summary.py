@@ -9,6 +9,7 @@ from pyromind_common.platform.evaluation_jobs import (
     digest,
     rank_checkpoint_reports,
 )
+from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.application.project_observations import (
     baseline_evaluation_metrics,
 )
@@ -222,6 +223,47 @@ def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
         if len({row.get(key) for row in reports}) > 1:
             return f"各步骤的{label}不一致，请使用相同的{label}重试平台 Eval 后再选模。"
     return None
+
+
+def latest_watch_attempts(watch: dict, rows: list[dict]) -> dict[int, dict]:
+    """Registration order spans both stage and task aliases."""
+    config = watch["config"]
+    nodes = {config["node_id"], *config.get("node_aliases", [])}
+    latest = {
+        row["step"]: row
+        for row in rows
+        if row["training_run"] == watch["training_run"]
+        and row["kind"] == "checkpoint"
+        and row["node"] in nodes
+        and row["checkpoint"] == f"{watch['directory']}/checkpoint-{row['step']}"
+    }
+    # Filtering before grouping can resurrect a failure superseded by a rescore.
+    return {
+        step: row
+        for step, row in latest.items()
+        if checkpoint_attempt_matches(watch, row)
+    }
+
+
+def retryable_watch_attempts(watch: dict, latest: dict[int, dict]) -> list[dict]:
+    """Retry only confirmed failed platform runs, never missing models or cancels."""
+    if not watch["config"].get("managed") or not watch["config"].get("frozen_reward"):
+        return []
+    return [
+        row
+        for _, row in sorted(latest.items())
+        if row["status"] == "failed"
+        and row["receipt"].get("phase") == "failed"
+        and row["receipt"].get("run_id")
+        and not row["receipt"].get("live")
+        and not row["receipt"].get("canceled")
+        and (
+            not row["receipt"].get("task_status")
+            or workflow_execution_state(str(row["receipt"]["task_status"]))
+            in {"failed", "succeeded"}
+        )
+        and row["receipt"].get("reason") != "superseded"
+    ]
 
 
 def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:

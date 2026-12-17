@@ -384,7 +384,12 @@ class CheckpointEvaluations:
                 scope,
             ).fetchone()
             if row and (row["directory"], row["config"]) != (directory, spec):
-                raise ValueError("Training watch configuration is frozen")
+                raise ValueError(
+                    "Training watch configuration is frozen. Do not replace the Watch. "
+                    "For failed frozen Reward runs use operation=retry_failed "
+                    "with training_run only. For other checkpoint retries use "
+                    "operation=submit with original inputs and the next attempt."
+                )
             db.execute(
                 "INSERT OR IGNORE INTO eval_watch VALUES(?,?,?,?,?,?,?,?)",
                 (*scope, directory, spec),

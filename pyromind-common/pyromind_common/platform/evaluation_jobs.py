@@ -41,7 +41,10 @@ from pyromind_common.platform.evaluation_html import (
     Layout,
     render_evaluation,
 )
-from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
+from pyromind_common.platform.frozen_checkpoint import (
+    frozen_checkpoint_script,
+    previous_label_worker,
+)
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_runtime.ports.storage import (
@@ -67,6 +70,14 @@ class ClusterPreflightRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_cluster: str | None = None
     wait_for_available: bool = True
+
+
+class CheckpointEvalRetry(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    operation: Literal["retry_failed"]
+    expected_cluster: str | None = None
+    training_run: str = Field(min_length=1, max_length=128)
+    step: int | None = Field(default=None, ge=0)
 
 
 class CheckpointEvalInspection(BaseModel):
@@ -338,6 +349,40 @@ def sample_envelope(sample_data: str) -> dict | str:
         except ValueError:
             pass
     return sample_data
+
+
+def frozen_sample_data(original: str, supplied: str) -> str:
+    """Restore the exact Watch bytes for a re-serialized or expanded descriptor."""
+    if original == supplied:
+        return original
+    source, candidate = sample_envelope(original), sample_envelope(supplied)
+    if not isinstance(source, dict) or not isinstance(candidate, dict):
+        return supplied
+    path = source.get("dataset_path")
+    if not isinstance(path, str) or not path:
+        return supplied
+    # Only strip redundant aliases added to the original. Never accept a changed
+    # path, mapping, filter, or decode value as a revision to a frozen Watch.
+    if "dataset" not in source and candidate.get("dataset") == {"path": path}:
+        candidate.pop("dataset")
+    prompt = source.get("prompt_field")
+    if (
+        isinstance(prompt, str)
+        and prompt
+        and "dataset_mapping" not in source
+        and candidate.get("dataset_mapping") == {"user_prompt_field": prompt}
+    ):
+        candidate.pop("dataset_mapping")
+    generation = candidate.get("generation")
+    if "generation" not in source and isinstance(generation, dict) and generation:
+        for key in ("temperature", "max_tokens"):
+            if key in source and key in generation and key not in candidate:
+                candidate[key] = generation.pop(key)
+        if not generation:
+            candidate.pop("generation")
+    if json.dumps(source, sort_keys=True) == json.dumps(candidate, sort_keys=True):
+        return original
+    return supplied
 
 
 def validate_evaluation_sample_data(sample_data: str) -> None:
@@ -974,7 +1019,9 @@ class CheckpointEvaluation:
         with FileLock(str(self.root / "script.lock")):
             original = self._read_script()
             if self.request.frozen_reward is not None:
-                self._ensure_frozen_script(original)
+                self._ensure_frozen_script(
+                    original, pinned=self.read().get("script_sha256")
+                )
                 return True
             try:
                 content = executable_evaluation_script(original)
@@ -986,22 +1033,44 @@ class CheckpointEvaluation:
                 self._store_script(content, upload=content != original)
             return True
 
-    def _ensure_frozen_script(self, original: str) -> str:
+    def _ensure_frozen_script(self, original: str, *, pinned: str | None = None) -> str:
         binding = self.request.frozen_reward
         assert binding is not None
+        envelope = sample_envelope(self.request.sample_data)
+        descriptor = envelope if isinstance(envelope, dict) else None
         try:
-            source = frozen_checkpoint_script(binding)
+            source = frozen_checkpoint_script(binding, descriptor=descriptor)
         except (OSError, SyntaxError, ValueError) as error:
             raise InvalidEvaluationScript(
                 "The frozen Reward inference adapter is unavailable"
             ) from error
         content = executable_evaluation_script(source, require_sample_loader=True)
-        if (original or self.script.is_file()) and content != original:
-            raise InvalidEvaluationScript(
-                "The stored script does not match the frozen Reward worker"
-            )
-        if not original or not self.script.is_file():
-            self._store_script(content, upload=not original)
+        changed = (bool(original) or self.script.is_file()) and original != content
+        if changed or (pinned and pinned != digest(content)):
+            # score.py is shared across attempts. A deployment can change both
+            # the label adapter and the way the worker reads descriptors.
+            trusted = [content]
+            if descriptor is not None:
+                trusted.append(
+                    executable_evaluation_script(
+                        frozen_checkpoint_script(binding), require_sample_loader=True
+                    )
+                )
+            versions = [
+                *trusted,
+                *(old for script in trusted if (old := previous_label_worker(script))),
+            ]
+            if changed and original not in versions:
+                raise InvalidEvaluationScript(
+                    "The stored script does not match the frozen Reward worker"
+                )
+            if pinned:
+                for version in versions:
+                    if pinned == digest(version):
+                        return version
+                raise InvalidEvaluationScript("Frozen Reward worker changed")
+        if changed or not self.script.is_file():
+            self._store_script(content, upload=original != content)
         return content
 
     def _read_script(self) -> str:
@@ -1070,9 +1139,7 @@ class CheckpointEvaluation:
                     raise InvalidEvaluationScript(
                         "Frozen Reward evaluation does not accept custom scripts"
                     )
-                content = self._ensure_frozen_script(original)
-                if checksum and checksum != digest(content):
-                    raise InvalidEvaluationScript("Frozen Reward worker changed")
+                content = self._ensure_frozen_script(original, pinned=checksum)
             elif checksum and state.get("phase") != "waiting_submission":
                 content = self.previous_script(checksum)
                 if not content and not state.get("job_id"):

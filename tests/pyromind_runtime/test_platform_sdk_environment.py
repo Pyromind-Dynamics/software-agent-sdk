@@ -1147,7 +1147,7 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
         "requires_checkpoint_watch=true" in tools["run_checkpoint_eval"]["description"]
     )
     fields = tools["run_checkpoint_eval"]["input_schema"]["properties"]
-    assert fields["operation"]["enum"] == ["submit", "inspect", "watch"]
+    assert fields["operation"]["enum"] == ["submit", "inspect", "watch", "retry_failed"]
     assert fields["step"]["type"] == "integer" and fields["step"]["minimum"] == 0
     assert fields["gpu_product"]["type"] == "string"
     assert "frozen_reward" not in fields

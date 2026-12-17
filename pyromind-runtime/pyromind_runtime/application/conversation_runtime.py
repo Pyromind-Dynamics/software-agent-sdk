@@ -4421,7 +4421,9 @@ class ConversationRuntime:
                 if key in config and values[key] != config[key]:
                     raise ValueError(
                         f"Checkpoint evaluation {key} differs from the frozen Watch; "
-                        "reuse its protocol or explicitly revise the evaluation plan"
+                        "reuse its protocol or explicitly revise the evaluation plan. "
+                        "For failed frozen Reward runs use operation=retry_failed "
+                        "with training_run and optional step only."
                     )
             if config.get("managed"):
                 target = checkpoint_watch_task(project, policy, watch)
@@ -4926,7 +4928,9 @@ class ConversationRuntime:
             f"Evaluation attempt {attempt_id} failed. Inspect this attempt using "
             "run_checkpoint_eval(operation='inspect', attempt_id=...). Decide whether "
             "to address the cause and submit a new attempt or stop and explain why. "
-            "Check for superseding work before submitting.",
+            "Check for superseding work before submitting. For a confirmed failed "
+            "managed frozen Reward checkpoint use operation='retry_failed' with the "
+            "original training_run and step. Do not re-register the Watch.",
         )
         self._schedule_notification_retry(conversation_id)
 

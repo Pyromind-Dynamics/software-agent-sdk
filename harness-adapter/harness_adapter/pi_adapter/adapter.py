@@ -97,6 +97,7 @@ from pyromind_common.platform.evaluation_html import (
 from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalInspection,
     CheckpointEvalRequest,
+    CheckpointEvalRetry,
     CheckpointEvaluation,
     CheckpointEvalWatch,
     ClusterPreflightRequest,
@@ -105,6 +106,7 @@ from pyromind_common.platform.evaluation_jobs import (
     check_evaluation_routes,
     digest,
     evaluation_capacity_rejected,
+    frozen_sample_data,
     source_sample_evidence,
     validate_evaluation_sample_data,
     validated_submission_script,
@@ -151,14 +153,15 @@ from pyromind_runtime.application.checkpoint_ready import (
     refresh_watch,
 )
 from pyromind_runtime.application.checkpoint_summary import (
-    checkpoint_attempt_matches,
     checkpoint_comparison_error,
     checkpoint_selection_ranking,
     checkpoint_submission_blocker,
     comparison_evidence,
     comparison_watch,
     deliver_checkpoint_comparison,
+    latest_watch_attempts,
     load_checkpoint_baseline,
+    retryable_watch_attempts,
 )
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.application.plan_execution import validate_plan_write
@@ -2195,6 +2198,77 @@ class PiAdapter:
         with sdk as client:
             return await asyncio.to_thread(check_evaluation_routes, client)
 
+    async def _retry_failed_checkpoints(
+        self, session: _PiSession, watch: dict, step: int | None
+    ) -> JsonObject:
+        ledger = self._checkpoint_store
+        if ledger is None or self._eval_storage is None:
+            raise RuntimeError("Evaluation project Storage is unavailable")
+        watch, _ = await self._checkpoint_watch_with_criteria(session, watch)
+        scope = {k: watch[k] for k in ("owner", "conversation", "project", "route")}
+        rows = await asyncio.to_thread(ledger.attempts, **scope)
+        latest = latest_watch_attempts(watch, rows)
+        retry = [
+            row
+            for row in retryable_watch_attempts(watch, latest)
+            if step is None or row["step"] == step
+        ]
+        if not retry:
+            return {
+                "status": "no_retryable_failures",
+                "training_run": watch["training_run"],
+                "attempts": [],
+            }
+        reader = self._business_tools.evaluation_reward
+        validate = self._validate_checkpoint_submission
+        if reader is None or validate is None:
+            raise RuntimeError("Managed checkpoint validation is unavailable")
+        binding = await reader(session.session_id, session.context)
+        if not binding or any(
+            binding.get(key) != value
+            for key, value in watch["config"]["frozen_reward"].items()
+        ):
+            raise ValueError("Evaluation does not match the approved Project Reward")
+
+        # Validate the whole batch before waking the normal submission monitor.
+        requests = []
+        for row in retry:
+            request = CheckpointEvalRequest.model_validate(
+                {**row["config"], "attempt": row["attempt"] + 1}
+            )
+            validate_evaluation_sample_data(request.sample_data)
+            if self._validate_eval:
+                await self._validate_eval(session.session_id, session.context, request)
+            await validate(session.session_id, session.context, request)
+            requests.append(request)
+
+        attempts = []
+        for request in requests:
+            identity, _ = await asyncio.to_thread(
+                ledger.register,
+                **scope,
+                training_run=request.training_run,
+                node=request.node_id,
+                checkpoint=request.checkpoint,
+                step=request.step,
+                kind=request.kind,
+                attempt=request.attempt,
+                config=request.model_dump(exclude={"operation", "expected_cluster"}),
+            )
+            attempts.append(
+                {
+                    "step": request.step,
+                    "attempt": request.attempt,
+                    "attempt_id": identity,
+                }
+            )
+        session.eval_wakeup.set()
+        return {
+            "status": "queued",
+            "training_run": watch["training_run"],
+            "attempts": attempts,
+        }
+
     async def _checkpoint_eval(
         self,
         session: _PiSession,
@@ -2206,7 +2280,9 @@ class PiAdapter:
             raise PermissionError("Eval requires an authorized EchoMind SDK session")
         operation = arguments.get("operation")
         try:
-            if operation == "watch":
+            if operation == "retry_failed":
+                request = CheckpointEvalRetry.model_validate(arguments)
+            elif operation == "watch":
                 request = CheckpointEvalWatch.model_validate(arguments)
             elif operation == "inspect" and {"run_id", "attempt_id"} & arguments.keys():
                 request = CheckpointEvalInspection.model_validate(arguments)
@@ -2226,6 +2302,58 @@ class PiAdapter:
         ):
             raise ValueError("Submit new Prepare baselines through Studio Init")
         route = self._require_bound_cluster(session, request.expected_cluster)
+        project = str(session.config.get("resource_scope") or session.session_id)
+        scoring_watch = None
+        if isinstance(request, (CheckpointEvalRetry, CheckpointEvalWatch)) or (
+            isinstance(request, CheckpointEvalRequest)
+            and request.operation == "submit"
+            and request.kind == "checkpoint"
+        ):
+            watches = (
+                await asyncio.to_thread(
+                    self._checkpoint_store.watches,
+                    session.context.user_id,
+                    route,
+                    conversation=session.session_id,
+                )
+                if route and self._checkpoint_store is not None
+                else []
+            )
+            managed = [
+                watch
+                for watch in watches
+                if watch["project"] == project
+                and watch["training_run"] == request.training_run
+                and watch["config"].get("managed")
+            ]
+            if isinstance(request, CheckpointEvalRetry):
+                if len(managed) != 1 or not managed[0]["config"].get("frozen_reward"):
+                    raise ValueError(
+                        "Expected one managed frozen Watch for this training_run"
+                    )
+                return await self._retry_failed_checkpoints(
+                    session, managed[0], request.step
+                )
+            for watch in managed:
+                config = watch["config"]
+                if isinstance(request, CheckpointEvalWatch):
+                    if watch["training_node"] != request.training_node:
+                        continue
+                elif config["node_id"] != request.node_id:
+                    continue
+                else:
+                    scoring_watch = watch
+                if config.get("frozen_reward") and (
+                    isinstance(request, CheckpointEvalWatch) or request.attempt > 1
+                ):
+                    request = request.model_copy(
+                        update={
+                            "sample_data": frozen_sample_data(
+                                config["sample_data"], request.sample_data
+                            )
+                        }
+                    )
+                break
         if isinstance(request, CheckpointEvalWatch) or (
             isinstance(request, CheckpointEvalRequest) and request.operation == "submit"
         ):
@@ -2266,7 +2394,6 @@ class PiAdapter:
         if request.operation == "inspect":
             if not route or self._checkpoint_store is None:
                 raise RuntimeError("Evaluation attempt storage is unavailable")
-            project = str(session.config.get("resource_scope") or session.session_id)
             rows = await asyncio.to_thread(
                 self._checkpoint_store.attempts,
                 session.context.user_id,
@@ -2299,6 +2426,16 @@ class PiAdapter:
                 or not saved["receipt"].get("run_id")
             ):
                 receipt = saved["receipt"] or {"phase": "waiting_submission"}
+                if saved["kind"] == "checkpoint" and saved["config"].get(
+                    "frozen_reward"
+                ):
+                    return {
+                        **receipt,
+                        "attempt_id": saved["id"],
+                        "training_run": saved["training_run"],
+                        "step": saved["step"],
+                        "attempt": saved["attempt"],
+                    }
                 return {**receipt, "attempt_id": saved["id"]}
             request = CheckpointEvalRequest.model_validate(
                 {**saved["config"], "operation": "inspect"}
@@ -2310,7 +2447,6 @@ class PiAdapter:
                 or not route
             ):
                 raise RuntimeError("Evaluation project Storage is unavailable")
-            project = str(session.config.get("resource_scope") or session.session_id)
             stage = (
                 await self._configure_checkpoint_watch(
                     session.session_id, session.context, request
@@ -2388,7 +2524,6 @@ class PiAdapter:
         with sdk as client:
             if self._eval_storage is None or self._checkpoint_store is None:
                 raise RuntimeError("Evaluation project Storage is unavailable")
-            project = str(session.config.get("resource_scope") or session.session_id)
             ledger = self._checkpoint_store
             work = self._checkpoint_evaluation_work(
                 session,
@@ -2425,25 +2560,6 @@ class PiAdapter:
                     "receipt_source": "database_fallback",
                     "local_receipt_missing": True,
                 }
-            scoring_watch = None
-            if request.operation == "submit" and request.kind == "checkpoint":
-                watches = await asyncio.to_thread(
-                    ledger.watches,
-                    session.context.user_id,
-                    route,
-                    conversation=session.session_id,
-                )
-                scoring_watch = next(
-                    (
-                        watch
-                        for watch in watches
-                        if watch["project"] == project
-                        and watch["training_run"] == request.training_run
-                        and watch["config"].get("managed")
-                        and watch["config"]["node_id"] == request.node_id
-                    ),
-                    None,
-                )
             managed_watch = (
                 scoring_watch if request.model_path == request.checkpoint else None
             )
@@ -2766,6 +2882,9 @@ class PiAdapter:
             watch_fields = CheckpointEvalWatch.model_json_schema()["properties"]
             for name in submit_fields.keys() - watch_fields.keys():
                 submit_fields[name]["description"] = "Submit only. Omit for watch."
+            submit_fields["step"]["description"] = (
+                "Required for checkpoint submit. Limits retry_failed to one step."
+            )
             submit_fields["scoring_script_path"]["description"] = (
                 "Optional public_data/*.py file for an explicit retry of a matching "
                 "failed checkpoint. Keep the previous evaluation inputs and increment "
@@ -2779,6 +2898,11 @@ class PiAdapter:
                         "Supply the full expected_cluster if known. "
                         "inspect: give exactly one run_id or attempt_id. Check the "
                         "original receipt before retrying an uncertain submission. "
+                        "retry_failed: when asked to resubmit managed frozen Reward "
+                        "evaluations, provide only training_run and optionally step. "
+                        "Queues the next attempt for each latest confirmed failed run "
+                        "with its original inputs. Never re-register watch or rebuild "
+                        "sample_data for retries. Queued does not mean submitted. "
                         "submit: use node_id, training_run, checkpoint, recipe, "
                         "rubric and sample_data (approved file path, JSON/JSONL "
                         "samples or JSON with dataset_path). Put scorer invocation "
@@ -2812,7 +2936,7 @@ class PiAdapter:
                             "attempt_id": {"type": "string"},
                             "operation": {
                                 "type": "string",
-                                "enum": ["submit", "inspect", "watch"],
+                                "enum": ["submit", "inspect", "watch", "retry_failed"],
                             },
                         },
                         "additionalProperties": False,
@@ -5685,15 +5809,14 @@ def _checkpoint_watch_progress(
     watch: dict, rows: list[dict], observed: set[int]
 ) -> JsonObject:
     watch = comparison_watch(watch, rows, observed)
-    latest = {
-        row["step"]: row
-        for row in rows
-        if row["training_run"] == watch["training_run"]
-        and row["kind"] == "checkpoint"
-        and row["checkpoint"] == f"{watch['directory']}/checkpoint-{row['step']}"
-        and checkpoint_attempt_matches(watch, row)
-    }
+    latest = latest_watch_attempts(watch, rows)
     progress: JsonObject = {}
+    if failed := retryable_watch_attempts(watch, latest):
+        progress["retryable_steps"] = [row["step"] for row in failed]
+        progress["retry_request"] = {
+            "operation": "retry_failed",
+            "training_run": watch["training_run"],
+        }
     if missing := sorted(observed.difference(latest)):
         progress["pending_steps"] = [*missing]
     if not latest:
