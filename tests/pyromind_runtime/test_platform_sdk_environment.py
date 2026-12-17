@@ -570,7 +570,7 @@ async def test_sdk_setup_failure_is_explicit_without_leaking_credentials(
         ),
     )
     prepare = AsyncMock(side_effect=RuntimeError("derived-sdk-key must not escape"))
-    monkeypatch.setattr(adapter._sandbox, "sdk_python", prepare)
+    monkeypatch.setattr(adapter._sandbox_for(session), "sdk_python", prepare)
     prepare_host = Mock(side_effect=RuntimeError("derived-sdk-key must not escape"))
     monkeypatch.setattr(
         "harness_adapter.pi_adapter.adapter.prepare_host_sdk", prepare_host
@@ -604,8 +604,8 @@ async def test_sdk_preflight_reports_safe_stage_and_http_details(
     )
     interpreter = AsyncMock(return_value="/tmp/sdk/bin/python")
     budget = AsyncMock(return_value="/workspace/state.json")
-    monkeypatch.setattr(adapter._sandbox, "sdk_python", interpreter)
-    monkeypatch.setattr(adapter._sandbox, "debug_state_path", budget)
+    monkeypatch.setattr(adapter._sandbox_for(session), "sdk_python", interpreter)
+    monkeypatch.setattr(adapter._sandbox_for(session), "debug_state_path", budget)
     request = httpx.Request(
         "GET",
         "https://user:private-password@router.test/exec/remote-run?token=query-secret",
@@ -850,11 +850,13 @@ async def test_remote_sdk_budget_environment_uses_execution_workspace_path(
         host, "sdk_environment", AsyncMock(return_value={"PYROMIND_API_KEY": "sdk-key"})
     )
     monkeypatch.setattr(
-        adapter._sandbox, "sdk_python", AsyncMock(return_value="/tmp/sdk/bin/python")
+        adapter._sandbox_for(session),
+        "sdk_python",
+        AsyncMock(return_value="/tmp/sdk/bin/python"),
     )
     path = "/workspace/conversation/public_data/.pyromind/workflow-debug-state.json"
     prepare = AsyncMock(return_value=path)
-    monkeypatch.setattr(adapter._sandbox, "debug_state_path", prepare)
+    monkeypatch.setattr(adapter._sandbox_for(session), "debug_state_path", prepare)
 
     result = await adapter._runner_request(session, "platform.sdk_environment", {})
 

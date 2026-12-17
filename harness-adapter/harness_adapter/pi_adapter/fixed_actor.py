@@ -19,6 +19,7 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorTransport,
     ActorWorkspace,
 )
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.fixed_actor_resources import (
     prepare_actor_resources,
@@ -61,6 +62,62 @@ printf '%s\n' "$receipt" > "$temporary/$marker"
 mv -nT -- "$temporary" "$target"
 matches_receipt || exit 43
 """
+
+
+def actor_workspace_path(conversation_id: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", conversation_id):
+        raise ValueError("Invalid Actor workspace conversation id")
+    return f"{DEFAULT_MOUNT_PATH}{PYROMIND_AGENT_STORAGE_ROOT}/{conversation_id}"
+
+
+def prepare_actor_workspace(
+    workspace: ActorWorkspace | AgentWorkspace,
+    pending: dict[str, Any],
+    resource_roots: Sequence[tuple[str, os.PathLike[str]]],
+) -> None:
+    source = pending.get("source_conversation_id")
+    if source is not None:
+        if not isinstance(source, str):
+            raise ValueError("Invalid Actor fork source conversation id")
+        source_path = actor_workspace_path(source)
+        if source_path == workspace.working_dir:
+            raise ValueError("An Actor conversation cannot fork itself")
+        command = shlex.join(
+            [
+                "/bin/bash",
+                "-c",
+                _FORK_SCRIPT,
+                "actor-fork",
+                source_path,
+                workspace.working_dir,
+                f"{source_path} -> {workspace.working_dir}",
+            ]
+        )
+        result = workspace.execute_command(
+            command, cwd=workspace.storage_path, timeout=600
+        )
+        if result.exit_code:
+            reason = {
+                42: "source workspace is unavailable",
+                43: "target workspace already exists",
+            }.get(result.exit_code, f"copy failed (exit code {result.exit_code})")
+            raise RuntimeError(f"PI_SANDBOX_FORK_FAILED: {reason}")
+    canvas = PurePosixPath(workspace.working_dir) / "public_data/workflow_canvas"
+    validated = canvas.parent / "workflow-validation"
+    workspace.checked_command(
+        shlex.join(["mkdir", "-p", "--", str(canvas), str(validated)]),
+        cwd=workspace.storage_path,
+    )
+    workflow = pending.get("workflow_dsl")
+    workflow_path = str(canvas / "workflow.py")
+    if isinstance(workflow, str):
+        if workflow.strip():
+            workspace.write_file(workflow_path, workflow.encode())
+        else:
+            workspace.checked_command(f"rm -f -- {shlex.quote(workflow_path)}")
+    prepare_actor_resources(
+        workspace, resource_files(resource_roots, workspace.working_dir)
+    )
 
 
 class FixedActorExecutionManager:
@@ -160,9 +217,7 @@ class FixedActorExecutionManager:
     def _workspace(
         self, conversation_id: str, actor_target: str | None = None
     ) -> ActorWorkspace:
-        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", conversation_id):
-            raise ValueError("Invalid Actor workspace conversation id")
-        path = f"{DEFAULT_MOUNT_PATH}{PYROMIND_AGENT_STORAGE_ROOT}/{conversation_id}"
+        path = actor_workspace_path(conversation_id)
         transport = (
             ActorTransport(self._transport.base_url, actor_target)
             if actor_target
@@ -214,49 +269,7 @@ class FixedActorExecutionManager:
 
     def _prepare(self, workspace: ActorWorkspace, pending: dict[str, Any]) -> None:
         workspace.transport.ready()
-        source = pending.get("source_conversation_id")
-        if source is not None:
-            if not isinstance(source, str):
-                raise ValueError("Invalid Actor fork source conversation id")
-            source_path = self._workspace(source).working_dir
-            if source_path == workspace.working_dir:
-                raise ValueError("An Actor conversation cannot fork itself")
-            command = shlex.join(
-                [
-                    "/bin/bash",
-                    "-c",
-                    _FORK_SCRIPT,
-                    "actor-fork",
-                    source_path,
-                    workspace.working_dir,
-                    f"{source_path} -> {workspace.working_dir}",
-                ]
-            )
-            result = workspace.execute_command(
-                command, cwd=workspace.storage_path, timeout=600
-            )
-            if result.exit_code:
-                reason = {
-                    42: "source workspace is unavailable",
-                    43: "target workspace already exists",
-                }.get(result.exit_code, f"copy failed (exit code {result.exit_code})")
-                raise RuntimeError(f"PI_SANDBOX_FORK_FAILED: {reason}")
-        canvas = PurePosixPath(workspace.working_dir) / "public_data/workflow_canvas"
-        validated = canvas.parent / "workflow-validation"
-        workspace.checked_command(
-            shlex.join(["mkdir", "-p", "--", str(canvas), str(validated)]),
-            cwd=workspace.storage_path,
-        )
-        workflow = pending.get("workflow_dsl")
-        workflow_path = str(canvas / "workflow.py")
-        if isinstance(workflow, str):
-            if workflow.strip():
-                workspace.transport.write_file(workflow_path, workflow.encode())
-            else:
-                workspace.checked_command(f"rm -f -- {shlex.quote(workflow_path)}")
-        prepare_actor_resources(
-            workspace, resource_files(self._resource_roots, workspace.working_dir)
-        )
+        prepare_actor_workspace(workspace, pending, self._resource_roots)
 
     def _attach(self, conversation_id: str, files: PiSessionFiles) -> ActorWorkspace:
         files.directory.mkdir(mode=0o700, parents=True, exist_ok=True)

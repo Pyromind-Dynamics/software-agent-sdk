@@ -30,7 +30,46 @@ export PYROMIND_PI_TERMINAL_BACKEND=os-sandbox
 existing environment restriction. Linux `os-sandbox` execution requires the
 platform sandbox dependencies checked by the Pi runner.
 
-### Run each developer's Agent on a dedicated Actor
+### Run each conversation in a platform Agent sandbox
+
+`start_inference.sh` uses `PYROMIND_SANDBOX_TYPE=auto` by default. For new
+conversations on `cn-east-1` (including `cn-east-1#pre`), the session adapter
+uses the signed-in user's platform credentials and request cluster to create
+an image-based Agent sandbox. Other regions keep the existing per-conversation
+CUSTOM backend. To require Agent sandboxes and fail on unsupported regions,
+start the service with the following settings and send the cluster in the
+`x-cluster` header.
+
+```bash
+export PYROMIND_PI_TERMINAL_BACKEND=sandbox
+export PYROMIND_SANDBOX_TYPE=agent
+export PYROMIND_SANDBOX_IMAGE=your-registry/your-agent-image:tag
+./start_inference.sh
+```
+
+The platform injects Rift. The image needs Bash, coreutils (including
+`sleep infinity`), GNU tar and Python 3.10+ with venv and ensurepip or the
+prebuilt Actor SDK environment. The generic bootstrap needs access to the
+pinned SDK wheel and package index. Set `PYROMIND_SANDBOX_CPU` and
+`PYROMIND_SANDBOX_MEMORY` together to change the default 4 CPUs and 8 GiB.
+Agent sandboxes do not support GPUs. No router tunnel or fixed target is needed.
+
+Each conversation has its own instance and starts in
+`/workspace/.pyromind-agent/<conversation_id>`. The user's Storage at
+`/workspace` is shared across that user's conversations. Processes can
+access other files the user owns. Keep persistent results on this mount.
+Closing pauses the instance. Reopening resumes it until retention cleanup
+deletes it. If a create response is lost, the adapter looks up the recorded
+unique name before using any instance. Check that name in the platform console
+if creation stays unconfirmed.
+
+Existing Agent and CUSTOM bindings retain their backend. To revisit a legacy
+fixed Actor workspace, use the original route with the development launcher
+below. Set `PYROMIND_SANDBOX_TYPE=custom` to use CUSTOM for new conversations.
+The adapter uses the platform's Agent REST contract and the pinned SDK's Rift
+client. SDK 0.1.25.dev0 lacks the Studio DSL submission API used by this repo.
+
+### Legacy development with a dedicated Actor
 
 For a local tunnel, start the supervisor in its own terminal or service. It
 uses the normal `kubectl` configuration, including a `KUBECONFIG` path or inline

@@ -1,0 +1,181 @@
+"""Execute commands and transfer files over the sandbox's dedicated Rift tunnels."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from io import BytesIO
+from pathlib import Path, PurePosixPath
+from typing import BinaryIO
+
+from pydantic import PrivateAttr
+from pyromind_sdk.rift.ws_client import RiftWsClient
+
+from harness_adapter.pi_adapter.sandbox_workspace import (
+    RemoteSandboxWorkspace,
+    _workspace_path,
+)
+from pyromind_common.sdk.workspace.models import CommandResult
+
+
+_TRANSFER = """\
+import shutil, sys, tempfile
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve(strict=True)
+path = Path(sys.argv[2])
+if not path.resolve().is_relative_to(root):
+    raise ValueError("Outside Storage")
+if len(sys.argv) == 3:
+    if not path.is_file():
+        raise FileNotFoundError()
+    with path.open("rb") as source:
+        shutil.copyfileobj(source, sys.stdout.buffer)
+else:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        staging = Path(out.name)
+        try:
+            shutil.copyfileobj(sys.stdin.buffer, out)
+            out.close()
+            if staging.stat().st_size != int(sys.argv[3]):
+                raise ValueError("Incomplete upload")
+            staging.replace(path)
+        finally:
+            staging.unlink(missing_ok=True)
+"""
+
+
+class AgentWorkspace(RemoteSandboxWorkspace):
+    _client: RiftWsClient = PrivateAttr()
+
+    def __init__(self, working_dir: str, client: RiftWsClient) -> None:
+        super().__init__(working_dir=working_dir)
+        self._client = client
+
+    @property
+    def sandbox_id(self) -> str:
+        return self._client.sandbox_id
+
+    @property
+    def storage_path(self) -> str:
+        return "/workspace"
+
+    async def _exec(
+        self,
+        argv: list[str],
+        cwd: str,
+        timeout: float,
+        *,
+        env: dict[str, str] | None = None,
+        stdin: BinaryIO | None = None,
+        on_data: Callable[[bytes], Awaitable[None]] | None = None,
+    ) -> tuple[int, bytes, bytes]:
+        stdout, stderr = bytearray(), bytearray()
+        code = None
+        try:
+            async with asyncio.timeout(timeout):
+                session = await self._client.open_exec(
+                    argv, cwd=cwd, env=env, stdin=stdin is not None
+                )
+                try:
+                    if stdin is not None:
+                        while chunk := stdin.read(256 * 1024):
+                            await session.write_stdin(chunk)
+                    await session.close_stdin()
+                    async for frame in session.frames():
+                        kind = frame.WhichOneof("body")
+                        if kind == "exit":
+                            code = int(frame.exit.code)
+                        elif kind in {"stdout", "stderr"}:
+                            data = frame.stdout if kind == "stdout" else frame.stderr
+                            if on_data is not None:
+                                await on_data(data)
+                            else:
+                                (stdout if kind == "stdout" else stderr).extend(data)
+                finally:
+                    await session.cancel()
+        except TimeoutError:
+            raise TimeoutError("Agent sandbox execution timed out") from None
+        except Exception:
+            # Gateway errors may echo request data, including credentials.
+            raise RuntimeError(
+                "Agent sandbox execution unconfirmed. Do not replay the command."
+            ) from None
+        if code is None:
+            raise RuntimeError("Agent sandbox stream ended without an exit code")
+        return code, bytes(stdout), bytes(stderr)
+
+    async def execute_stream(
+        self,
+        command: str,
+        cwd: str,
+        env: dict[str, str],
+        timeout: int,
+        on_data: Callable[[bytes], Awaitable[None]],
+    ) -> int:
+        code, _, _ = await self._exec(
+            ["/bin/bash", "-c", command],
+            _workspace_path(self.working_dir, cwd),
+            timeout,
+            env=env,
+            on_data=on_data,
+        )
+        return code
+
+    def execute_command(
+        self, command: str, cwd: str | Path | None = None, timeout: float = 30.0
+    ) -> CommandResult:
+        directory = _workspace_path(self.working_dir, cwd or self.working_dir)
+        try:
+            code, stdout, stderr = asyncio.run(
+                self._exec(["/bin/bash", "-c", command], directory, timeout)
+            )
+            timed_out = False
+        except TimeoutError:
+            code, stdout, stderr, timed_out = -1, b"", b"", True
+        return CommandResult(
+            command=command,
+            exit_code=code,
+            stdout=stdout.decode(errors="replace"),
+            stderr=stderr.decode(errors="replace"),
+            timeout_occurred=timed_out,
+        )
+
+    def checked_command(
+        self, command: str, cwd: str | Path | None = None, timeout: float = 30.0
+    ) -> str:
+        result = self.execute_command(command, cwd, timeout)
+        if result.timeout_occurred:
+            raise TimeoutError("Agent sandbox execution timed out")
+        if result.exit_code:
+            raise RuntimeError(
+                f"Agent sandbox command failed (exit {result.exit_code})"
+            )
+        return result.stdout
+
+    def _transfer(
+        self, path: str, source: BinaryIO | None = None, size: int = 0
+    ) -> bytes:
+        remote = PurePosixPath(_workspace_path(self.working_dir, path))
+        if not remote.parent.is_relative_to(self.storage_path) or ".." in remote.parts:
+            raise ValueError("Agent sandbox files must be inside /workspace")
+        argv = ["python3", "-I", "-c", _TRANSFER, self.storage_path, str(remote)]
+        if source is not None:
+            argv.append(str(size))
+        code, data, _ = asyncio.run(
+            self._exec(argv, self.storage_path, 300, stdin=source)
+        )
+        if code:
+            raise RuntimeError(f"Agent sandbox file transfer failed (exit {code})")
+        return data
+
+    def _upload_file(self, source: Path, destination: str) -> None:
+        with source.open("rb") as stream:
+            self._transfer(destination, stream, source.stat().st_size)
+
+    def write_file(self, path: str, content: bytes) -> None:
+        self._transfer(path, BytesIO(content), len(content))
+
+    def _read_file(self, source: str) -> bytes:
+        return self._transfer(source)

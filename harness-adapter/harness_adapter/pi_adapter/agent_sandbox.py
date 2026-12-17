@@ -1,0 +1,450 @@
+"""Conversation-owned Agent sandboxes on the platform's Substrate service."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+import os
+import secrets
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from filelock import AsyncFileLock
+from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.models import ResourceConfig, VolumeMount
+
+from harness_adapter.pi_adapter.agent_sandbox_client import (
+    AgentSandbox,
+    AgentSandboxClient,
+)
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+from harness_adapter.pi_adapter.business_tool_host import (
+    ToolExecutionContext,
+    _auth_token,
+    _execution_target,
+    sandbox_dataflow_environment,
+)
+from harness_adapter.pi_adapter.fixed_actor import (
+    actor_workspace_path,
+    prepare_actor_workspace,
+)
+from harness_adapter.pi_adapter.fixed_actor_resources import prepare_actor_sdk
+from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from harness_adapter.pi_adapter.platform_helper_bundle import (
+    build_platform_helper_wheel,
+)
+from harness_adapter.pi_adapter.protocol import (
+    SandboxAuthorizationRequired,
+    SandboxEndpointError,
+)
+from harness_adapter.pi_adapter.sandbox_runtime import (
+    DEFAULT_MOUNT_PATH,
+    SandboxSettings,
+    _credential_fingerprint,
+    _sandbox_client,
+    sync_debug_budget,
+)
+from harness_adapter.pi_adapter.sdk_environment import (
+    SANDBOX_SDK_PYTHON,
+    sandbox_sdk_bootstrap_command,
+)
+from pyromind_common.tools.sandbox import default_sandbox_image
+
+
+logger = logging.getLogger(__name__)
+_POLL_SECONDS = 3
+_START_SECONDS = 600
+
+
+class AgentSandboxUnavailable(SandboxEndpointError):
+    code = "agent_sandbox_unavailable"
+
+
+@dataclass(slots=True)
+class _Binding:
+    fingerprint: str
+    workspace: AgentWorkspace
+    base_url: str
+    python: str | None = None
+    debug_path: str | None = None
+
+
+def _client(context: ToolExecutionContext) -> AgentSandboxClient:
+    return AgentSandboxClient(_sandbox_client(context))
+
+
+def _owner(context: ToolExecutionContext) -> str:
+    request = context.request_context
+    env, cluster = _execution_target(context)
+    if cluster != "cn-east-1":
+        raise AgentSandboxUnavailable("Agent sandboxes require cn-east-1")
+    if (
+        not request.user_id.strip()
+        or request.user_id == "anonymous"
+        or not _auth_token(request)
+    ):
+        raise SandboxAuthorizationRequired(
+            "Agent sandbox requires a signed-in platform user"
+        )
+    identity = (env, cluster, request.user_id, context.conversation_id)
+    return hashlib.sha256(repr(identity).encode()).hexdigest()
+
+
+def _lock(files: PiSessionFiles) -> AsyncFileLock:
+    files.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return AsyncFileLock(files.directory / "agent-sandbox.lock")
+
+
+def _record(context: ToolExecutionContext, files: PiSessionFiles) -> dict[str, Any]:
+    owner = _owner(context)
+    record = files.load_sandbox()
+    if record is None:
+        if (files.directory / "actor-workspace.json").exists():
+            raise AgentSandboxUnavailable(
+                "Restore the original Actor for this conversation"
+            )
+        return {}
+    if record.get("sandbox_type") != "agent" or record.get("owner") != owner:
+        raise AgentSandboxUnavailable("Sandbox ownership or cluster mismatch")
+    return record
+
+
+async def _wait(
+    client: AgentSandboxClient, sandbox: AgentSandbox, target: str
+) -> AgentSandbox:
+    intermediate = {"starting", "creating", "pending", "suspended", "stopped"}
+    if target == "stopped":
+        intermediate = {"running", "stopping", "pausing"}
+    async with asyncio.timeout(_START_SECONDS):
+        while sandbox.status != target:
+            if sandbox.status not in intermediate:
+                raise AgentSandboxUnavailable(
+                    f"Sandbox {sandbox.id} did not reach {target} ({sandbox.status})"
+                )
+            await asyncio.sleep(_POLL_SECONDS)
+            sandbox = await asyncio.to_thread(client.get, sandbox.id)
+    return sandbox
+
+
+async def _lookup(
+    client: AgentSandboxClient, files: PiSessionFiles, record: dict[str, Any]
+) -> AgentSandbox | None:
+    if not record:
+        return None
+    sandbox_id = record.get("sandbox_id")
+    if sandbox_id is None:
+        # A lost create response must not cause a second billable instance.
+        found = await asyncio.to_thread(client.find_by_name, record["name"])
+        if found is None:
+            raise AgentSandboxUnavailable(
+                "Sandbox creation unconfirmed. Check "
+                + record["name"]
+                + " on the platform"
+            )
+        sandbox_id = found.id
+        record["sandbox_id"] = sandbox_id
+        files.save_sandbox(record)
+    try:
+        current = await asyncio.to_thread(client.get, sandbox_id)
+    except PyroMindAPIError as error:
+        if error.status_code != 404 and error.error_code not in {
+            "404",
+            "SANDBOX_NOT_FOUND",
+            "NOT_FOUND",
+        }:
+            raise
+        files.clear_sandbox()
+        return None
+    if current.name != record["name"]:
+        raise AgentSandboxUnavailable(
+            "Sandbox name does not match the recorded instance"
+        )
+    return current
+
+
+def _prepare_sdk(workspace: AgentWorkspace, cluster: str) -> str:
+    probe = workspace.execute_command("test -x /opt/pyromind/sdk-venv/bin/python")
+    if probe.exit_code == 0:
+        return prepare_actor_sdk(workspace)
+    with tempfile.TemporaryDirectory() as directory:
+        bundle = build_platform_helper_wheel(Path(directory))
+        remote = f"{workspace.working_dir}/.sdk-helpers/{bundle.path.name}"
+        workspace.write_file(remote, bundle.path.read_bytes())
+        values = sandbox_dataflow_environment(cluster)
+        command = sandbox_sdk_bootstrap_command(
+            helper_wheel=remote,
+            helper_version=bundle.version,
+            system_python=values.get("PYROMIND_SANDBOX_SYSTEM_PYTHON"),
+            pip_index_url=values.get("PYROMIND_SANDBOX_DATAFLOW_PIP_INDEX_URL"),
+        )
+        workspace.checked_command(command, timeout=300)
+    return SANDBOX_SDK_PYTHON
+
+
+class AgentSandboxExecutionManager:
+    def __init__(
+        self,
+        *,
+        resource_roots: Sequence[tuple[str, os.PathLike[str]]] = (),
+        client_factory: Callable[[ToolExecutionContext], AgentSandboxClient] = _client,
+    ) -> None:
+        self._roots = resource_roots
+        self._client_factory = client_factory
+        self._bindings: dict[str, _Binding] = {}
+        self._prewarms: dict[str, asyncio.Task[None]] = {}
+
+    async def _create(
+        self,
+        client: AgentSandboxClient,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+    ) -> AgentSandbox:
+        settings = SandboxSettings.from_extra(context.extra)
+        if (
+            settings.gpu
+            or settings.gpu_card
+            or settings.host_path != DEFAULT_MOUNT_PATH
+        ):
+            raise AgentSandboxUnavailable(
+                "Agent sandboxes require CPU and /workspace Storage"
+            )
+        owner = _owner(context)
+        record = {
+            "sandbox_type": "agent",
+            "owner": owner,
+            "name": f"pi-{owner[:16]}-{secrets.token_hex(8)}",
+            "workspace_path": actor_workspace_path(context.conversation_id),
+            "mount_path": DEFAULT_MOUNT_PATH,
+            "storage_host_path": settings.host_path,
+        }
+        files.save_sandbox(record)
+        try:
+            sandbox = await asyncio.to_thread(
+                client.create,
+                name=record["name"],
+                image=settings.image or default_sandbox_image("cn-east-1"),
+                resources=ResourceConfig(cpu=settings.cpu, memory=settings.memory),
+                volume_mounts=[
+                    VolumeMount(
+                        host_path=settings.host_path, mount_path=settings.mount_path
+                    ),
+                ],
+            )
+        except PyroMindAPIError as error:
+            if error.status_code in {400, 401, 403, 404, 422, 429}:
+                files.clear_sandbox()
+            raise
+        files.save_sandbox({**record, "sandbox_id": sandbox.id})
+        return sandbox
+
+    async def _stop(
+        self,
+        client: AgentSandboxClient,
+        sandbox: AgentSandbox,
+        files: PiSessionFiles,
+        *,
+        delete: bool,
+    ) -> None:
+        if sandbox.status in {"pending", "starting", "creating", "suspended"}:
+            sandbox = await _wait(client, sandbox, "running")
+        if sandbox.status == "running":
+            sandbox = await asyncio.to_thread(client.pause, sandbox.id)
+        if sandbox.status not in {"failed", "error", "stopped"}:
+            await _wait(client, sandbox, "stopped")
+        if delete:
+            await asyncio.to_thread(client.delete, sandbox.id)
+            files.clear_sandbox()
+
+    async def _attach(
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        refresh: bool = False,
+        replace_id: str | None = None,
+    ) -> _Binding:
+        key = context.conversation_id
+        record = _record(context, files)
+        fingerprint = _credential_fingerprint(context)
+        pending = files.load_pending_sandbox_staging()
+        cached = self._bindings.get(key)
+        if (
+            cached
+            and not refresh
+            and replace_id is None
+            and pending is None
+            and cached.fingerprint == fingerprint
+            and cached.workspace.sandbox_id == record.get("sandbox_id")
+        ):
+            return cached
+        self._bindings.pop(key, None)
+        client = await asyncio.to_thread(self._client_factory, context)
+        current = await _lookup(client, files, record)
+        if current and current.id == replace_id:
+            await self._stop(client, current, files, delete=True)
+            current = None
+        if current is None:
+            current = await self._create(client, context, files)
+        await context.record_resource("sandbox", current.id)
+        if current.status in {"pausing", "stopping"}:
+            current = await _wait(client, current, "stopped")
+        if current.status == "stopped":
+            current = await asyncio.to_thread(client.resume, current.id)
+        current = await _wait(client, current, "running")
+        if not current.rift_password:
+            current = await asyncio.to_thread(client.get, current.id)
+        workspace = AgentWorkspace(
+            working_dir=actor_workspace_path(key), client=await client.connect(current)
+        )
+        await asyncio.to_thread(
+            prepare_actor_workspace, workspace, pending or {}, self._roots
+        )
+        ready = _record(context, files)
+        if ready.get("sandbox_id") != current.id:
+            raise AgentSandboxUnavailable("Sandbox changed during preparation")
+        if not ready.get("workspace_ready"):
+            files.save_sandbox({**ready, "workspace_ready": True})
+        if pending and pending == files.load_pending_sandbox_staging():
+            files.clear_pending_sandbox_staging()
+        binding = _Binding(fingerprint, workspace, client.base_url)
+        self._bindings[key] = binding
+        return binding
+
+    async def ensure(
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        refresh: bool = False,
+        replace: bool = False,
+        replace_id: str | None = None,
+    ) -> dict[str, Any]:
+        if replace and not replace_id:
+            raise AgentSandboxUnavailable(
+                "Replacement requires the previous sandbox ID"
+            )
+        try:
+            async with _lock(files):
+                binding = await self._attach(
+                    context,
+                    files,
+                    refresh=refresh,
+                    replace_id=replace_id if replace else None,
+                )
+        except SandboxEndpointError:
+            raise
+        except PyroMindAPIError as error:
+            raise AgentSandboxUnavailable(
+                f"Agent sandbox API failed ({error.status_code}, {error.error_code})"
+            ) from None
+        except Exception as error:
+            raise AgentSandboxUnavailable(
+                f"Agent sandbox preparation failed ({type(error).__name__})"
+            ) from None
+        workspace = binding.workspace
+        return {
+            "sandbox_type": "agent",
+            "base_url": binding.base_url,
+            "sandbox_id": workspace.sandbox_id,
+            "workspace_path": workspace.working_dir,
+            "storage_path": workspace.storage_path,
+        }
+
+    async def workspace(
+        self, context: ToolExecutionContext, files: PiSessionFiles
+    ) -> AgentWorkspace:
+        async with _lock(files):
+            return (await self._attach(context, files)).workspace
+
+    def execution_workspace_path(self, conversation_id: str) -> str | None:
+        binding = self._bindings.get(conversation_id)
+        return binding.workspace.working_dir if binding else None
+
+    async def sdk_python(
+        self, context: ToolExecutionContext, files: PiSessionFiles
+    ) -> str:
+        async with _lock(files):
+            binding = await self._attach(context, files)
+            if not binding.python:
+                binding.python = await asyncio.to_thread(
+                    _prepare_sdk, binding.workspace, _execution_target(context)[1]
+                )
+            return binding.python
+
+    async def debug_state_path(
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        initialize_only: bool = False,
+        push: bool = False,
+    ) -> str:
+        async with _lock(files):
+            binding = await self._attach(context, files)
+            if initialize_only and binding.debug_path:
+                return binding.debug_path
+
+            async def run(script: str) -> str:
+                return await asyncio.to_thread(
+                    binding.workspace.checked_command, script, timeout=60
+                )
+
+            binding.debug_path = await sync_debug_budget(
+                context, files, binding.workspace.working_dir, run, push=push
+            )
+            return binding.debug_path
+
+    async def push_debug_budget(
+        self, context: ToolExecutionContext, files: PiSessionFiles
+    ) -> None:
+        await self.debug_state_path(context, files, push=True)
+
+    def prewarm(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
+        key = context.conversation_id
+        if (
+            os.getenv("PYROMIND_SANDBOX_PREWARM", "").strip() == "0"
+            or key in self._prewarms
+        ):
+            return
+
+        async def warm() -> None:
+            try:
+                await self.ensure(context, files)
+            except SandboxEndpointError as error:
+                logger.warning(
+                    "Agent sandbox prewarm failed conversation_id=%s error=%s",
+                    key,
+                    error,
+                )
+            finally:
+                self._prewarms.pop(key, None)
+
+        self._prewarms[key] = asyncio.create_task(warm())
+
+    async def _release(
+        self, context: ToolExecutionContext, files: PiSessionFiles, *, delete: bool
+    ) -> None:
+        key = context.conversation_id
+        if task := self._prewarms.get(key):
+            await asyncio.shield(task)
+        async with _lock(files):
+            if not files.load_sandbox():
+                return
+            record = _record(context, files)
+            self._bindings.pop(key, None)
+            client = await asyncio.to_thread(self._client_factory, context)
+            current = await _lookup(client, files, record)
+            if current:
+                await self._stop(client, current, files, delete=delete)
+
+    async def pause(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
+        await self._release(context, files, delete=False)
+
+    async def delete(
+        self, context: ToolExecutionContext, files: PiSessionFiles
+    ) -> None:
+        await self._release(context, files, delete=True)

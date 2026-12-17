@@ -34,6 +34,7 @@ import { createCompletionReviewExtension } from "./completion-review.js";
 import { createToolResultExtension } from "./tool-results.js";
 import { isRecord, type JsonObject, type JsonValue } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
+import type { AgentSandbox } from "./sandbox-agent.js";
 import type { SandboxEndpointProvider } from "./sandbox-operations.js";
 import {
   applySandboxPathAliases,
@@ -83,6 +84,7 @@ export interface ParsedPrompt {
 }
 
 export interface PiSessionOptions {
+  agentSandbox?: AgentSandbox;
   onRepetitionDetected?: () => void;
   automaticTurnsSuspended?: () => boolean;
   completionReviewAllowed?: () => Promise<boolean>;
@@ -310,7 +312,7 @@ export async function createPiSession(
     skillsDirectory: config.skillsDirectory,
     ...(config.terminalBackend === "sandbox"
       ? {
-          sandbox: sandboxEndpointProvider(peer),
+          sandbox: sandboxEndpointProvider(peer, sessionOptions.agentSandbox),
           readMirror: new SandboxReadMirror(sandboxPathAliases),
           terminalConnect: sessionOptions.terminalConnect,
         }
@@ -755,11 +757,12 @@ function terminalBackend(value: JsonObject): PiTerminalBackend {
  * an endpoint only when it is about to touch the execution workspace, so the
  * access token never travels in the start frame and idle chats create nothing.
  */
-function sandboxEndpointProvider(peer: JsonlRpcPeer): SandboxEndpointProvider {
-  return async ({ refresh, replace }) => {
+function sandboxEndpointProvider(peer: JsonlRpcPeer, agent?: AgentSandbox): SandboxEndpointProvider {
+  return async ({ refresh, replace, replaceSandboxId }) => {
     const result = await peer.request("sandbox.ensure", {
       refresh,
       ...(replace === true ? { replace: true } : {}),
+      ...(replaceSandboxId ? { replace_sandbox_id: replaceSandboxId } : {}),
     });
     if (!isRecord(result)) throw new Error("invalid sandbox.ensure response");
     const endpoint = {
@@ -768,6 +771,10 @@ function sandboxEndpointProvider(peer: JsonlRpcPeer): SandboxEndpointProvider {
       workspacePath: requiredString(result, "workspace_path"),
       storagePath: requiredString(result, "storage_path"),
     };
+    if (result.sandbox_type === "agent") {
+      if (!agent) throw new Error("sandbox exec transport unavailable");
+      return { ...endpoint, agent };
+    }
     const actorTarget = optionalString(result, "actor_target");
     if (actorTarget) return { ...endpoint, actorTarget };
     return {

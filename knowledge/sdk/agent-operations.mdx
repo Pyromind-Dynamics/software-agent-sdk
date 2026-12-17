@@ -385,7 +385,7 @@ print(created.id, created.status)
 |---|---|
 | `client.sandboxes.create(request)` | `SandboxResponse`，含 `id`、`status`；创建须有 name、CUSTOM image。 |
 | `client.sandboxes.get_sandbox(sandbox_id)` | 当前 `SandboxResponse`。 |
-| `client.sandboxes.list_page(query=None)` | `SandboxPage(sandboxes, total)`；`query` 用 `models.ListQuery`。 |
+| `client.sandboxes.list_page(query=ListQuery(name=...))` | 只用于按名称查询额外创建的 CUSTOM 实例。当前 SDK 无法解析含 Agent 实例的列表页。 |
 | `client.sandboxes.wait_for_sandbox_status(sandbox_id, target_status, timeout=300, check_interval=3, intermediate_statuses=None)` | 是否在期限内达到目标的 bool。 |
 | `client.sandboxes.pause(sandbox_id)` | `SandboxResponse`；仍须核对状态。 |
 | `client.sandboxes.delete(sandbox_id)` | 成功返回 `None`；平台拒绝删除运行实例时先暂停并确认。 |
@@ -394,7 +394,9 @@ print(created.id, created.status)
 `VolumeMount(host_path=..., mount_path=..., read_only=False)`、
 `PortMapping(container_port=..., host_port=None, protocol="TCP")`，分别传给
 `SandboxRequest.volume_mounts`、`port_mappings`。后续文件路径用容器内 `mount_path`。
-创建后保留 ID，等待超时只查同一实例；响应丢失时先核对实例列表，不重复创建。
+创建后保留 ID，等待超时只查同一实例。响应丢失时先按名称核对实例，避免重复创建。
+当前对话的 Agent 主沙箱由服务端管理，勿通过这些接口暂停或删除它。
+沙箱详情可能包含 Rift 密码，只展示所需的 ID、名称和状态。
 
 ## 沙箱读取
 

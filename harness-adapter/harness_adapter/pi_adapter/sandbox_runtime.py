@@ -32,6 +32,7 @@ from pyromind_sdk.client.models import (
     SandboxType,
     VolumeMount,
 )
+from pyromind_sdk.client.sandbox import SandboxClient
 
 from harness_adapter.pi_adapter.business_tool_host import (
     DEBUG_STATE_RELATIVE_PATH,
@@ -1460,7 +1461,7 @@ def resource_files(
     return files
 
 
-def _sandbox_client(context: ToolExecutionContext) -> SandboxClientLike:
+def _sandbox_client(context: ToolExecutionContext) -> SandboxClient:
     env, cluster = _execution_target(context)
     auth_token = _auth_token(context.request_context)
     if not auth_token:

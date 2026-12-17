@@ -8,6 +8,7 @@ import type {
   WriteOperations,
 } from "@earendil-works/pi-coding-agent";
 
+import { readAgentFile, writeAgentFile, type AgentSandbox } from "./sandbox-agent.js";
 import type { SandboxReadMirror } from "./sandbox-paths.js";
 import { ActorRequestError, actorFileUrl, actorRequest, runActorCommand } from "./sandbox-actor.js";
 import { bounded } from "./terminal-channel.js";
@@ -22,6 +23,10 @@ interface EndpointBase {
   storagePath: string;
 }
 
+export interface AgentEndpoint extends EndpointBase {
+  agent: AgentSandbox;
+}
+
 export interface ActorEndpoint extends EndpointBase {
   actorTarget: string;
 }
@@ -33,13 +38,14 @@ export interface PlatformEndpoint extends EndpointBase {
   cluster?: string;
 }
 
-export type SandboxEndpoint = ActorEndpoint | PlatformEndpoint;
+export type SandboxEndpoint = AgentEndpoint | ActorEndpoint | PlatformEndpoint;
 
 export interface SandboxEndpointRequest {
   /** Re-read the sandbox instead of returning the control plane's cached one. */
   refresh: boolean;
   /** Replace the current sandbox after an execution may still be running. */
   replace?: boolean;
+  replaceSandboxId?: string;
 }
 
 export type SandboxEndpointProvider = (
@@ -56,23 +62,20 @@ export type SandboxEndpointProvider = (
  */
 export class SandboxEndpointSession {
   private cached: Promise<SandboxEndpoint> | undefined;
-  private stale = false;
-  private replace = false;
+  private next: SandboxEndpointRequest = { refresh: false };
 
   constructor(private readonly provider: SandboxEndpointProvider) {}
 
   resolve(): Promise<SandboxEndpoint> {
     if (this.cached === undefined) {
-      const requested = this.provider({
-        refresh: this.stale,
-        ...(this.replace ? { replace: true } : {}),
-      });
-      this.stale = false;
-      this.replace = false;
-      // Drop a rejected request so the next call asks again instead of
-      // replaying the same failure.
+      const options = this.next;
+      const requested = this.provider(options);
+      this.next = { refresh: false };
       requested.catch(() => {
-        if (this.cached === requested) this.cached = undefined;
+        if (this.cached !== requested) return;
+        this.cached = undefined;
+        // Only a replacement scoped to the original sandbox is safe to retry.
+        if (options.replaceSandboxId) this.next = options;
       });
       this.cached = requested;
     }
@@ -82,15 +85,13 @@ export class SandboxEndpointSession {
   invalidate(expected?: Promise<SandboxEndpoint>): void {
     if (expected && this.cached && this.cached !== expected) return;
     this.cached = undefined;
-    this.stale = true;
-    this.replace = false;
+    this.next = { ...this.next, refresh: true };
   }
 
-  replaceSandbox(expected?: Promise<SandboxEndpoint>): void {
+  replaceSandbox(expected?: Promise<SandboxEndpoint>, sandboxId?: string): void {
     if (expected && this.cached && this.cached !== expected) return;
     this.cached = undefined;
-    this.stale = true;
-    this.replace = true;
+    this.next = { refresh: true, replace: true, ...(sandboxId ? { replaceSandboxId: sandboxId } : {}) };
   }
 }
 
@@ -139,6 +140,7 @@ export class SandboxFileClient {
 
   async read(path: string, limit = SANDBOX_FILE_MAX_BYTES, signal?: AbortSignal): Promise<Buffer> {
     return this.withEndpoint(async (endpoint) => {
+      if ("agent" in endpoint) return readAgentFile(this.endpoints, endpoint, path, limit, signal);
       if ("actorTarget" in endpoint) {
         const url = actorFileUrl(endpoint, path);
         const response = await this.actorFetch(endpoint, url, { signal });
@@ -165,6 +167,7 @@ export class SandboxFileClient {
     body: Buffer,
     signal?: AbortSignal,
   ): Promise<void> {
+    if ("agent" in endpoint) return writeAgentFile(this.endpoints, endpoint, path, body, signal);
     if ("actorTarget" in endpoint) {
       const url = actorFileUrl(endpoint, path);
       const put = () => this.putActorFile(endpoint, url, body, signal);
@@ -430,7 +433,9 @@ export class FallbackSandboxFileClient implements SandboxFileClientLike {
     path: string, signal: AbortSignal | undefined, run: (client: SandboxFileClientLike) => Promise<T>,
   ): Promise<T> {
     signal?.throwIfAborted();
-    const actor = this.options.endpoints && "actorTarget" in await bounded(this.options.endpoints.resolve(), Infinity, signal);
+    const endpoint = this.options.endpoints && await bounded(this.options.endpoints.resolve(), Infinity, signal);
+    if (endpoint && "agent" in endpoint) return run(this.fileApi);
+    const actor = endpoint && "actorTarget" in endpoint;
     if (this.terminalOnlyUntil > Date.now() || isWorkflowPlan(path) && !actor) return run(this.terminal);
     try {
       const result = await run(this.fileApi);

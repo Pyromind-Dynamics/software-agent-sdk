@@ -31,6 +31,8 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorStartupUnconfirmed,
     ActorWorkspace,
 )
+from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
+from harness_adapter.pi_adapter.agent_sandbox_rpc import AgentSandboxCalls
 from harness_adapter.pi_adapter.business_tool_host import (
     PLATFORM_SDK_TOOL_NAMES,
     PyromindBusinessToolHost,
@@ -122,6 +124,7 @@ from pyromind_common.tools.pyromind_dataset.definition import (
     _default_storage_base_url,
     download_file_from_pyromind,
 )
+from pyromind_common.tools.utils.platform_env import platform_cluster_target
 from pyromind_common.tools.utils.workspace_files import (
     WorkspaceFileNotFoundError,
     read_workspace_text as read_workspace_text_file,
@@ -273,6 +276,11 @@ def _sdk_setup_failure(
         diagnostic,
     )
     return RuntimeError(f"Platform SDK setup failed for the terminal: {diagnostic}")
+
+
+_SandboxManager = (
+    AgentSandboxExecutionManager | FixedActorExecutionManager | SandboxExecutionManager
+)
 
 
 PI_CAPABILITIES = HarnessCapabilities(
@@ -435,6 +443,7 @@ class _PiSession:
     delegated_input_ids: set[str] = field(default_factory=set)
     message_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     submission_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    sandbox_calls: AgentSandboxCalls = field(default_factory=AgentSandboxCalls)
     sdk_secrets: SecretRegistry = field(default_factory=SecretRegistry, repr=False)
 
 
@@ -604,10 +613,25 @@ class PiAdapter:
                 Path(eval_delivery.__file__),
             )
         )
+        mode = os.getenv("PYROMIND_SANDBOX_TYPE", "").strip().lower()
+        if self._terminal_backend == "sandbox" and mode not in {
+            "",
+            "auto",
+            "agent",
+            "custom",
+            "fixed",
+        }:
+            raise ValueError("Invalid PYROMIND_SANDBOX_TYPE")
         fixed_actor = (
             FixedActorExecutionManager.from_env(resource_roots=resource_roots)
-            if self._terminal_backend == "sandbox"
+            if self._terminal_backend == "sandbox" and mode in {"", "fixed"}
             else None
+        )
+        if self._terminal_backend == "sandbox" and mode == "fixed" and not fixed_actor:
+            raise ValueError("Fixed sandbox requires an Actor URL and target")
+        self._sandbox_mode = mode or "auto"
+        self._agent_sandbox = AgentSandboxExecutionManager(
+            resource_roots=resource_roots
         )
         self._sandbox = fixed_actor or SandboxExecutionManager(
             resource_roots=resource_roots
@@ -2741,9 +2765,29 @@ class PiAdapter:
             prepare_public_data=self._terminal_backend == "os-sandbox",
         )
 
+    def _sandbox_for(self, session: _PiSession) -> _SandboxManager:
+        return self._sandbox_manager(session.context, session.files)
+
+    def _sandbox_manager(
+        self, context: RequestContext, files: PiSessionFiles
+    ) -> _SandboxManager:
+        if self._terminal_backend != "sandbox":
+            return self._sandbox
+        record = files.load_sandbox()
+        if record and record.get("sandbox_type") == "agent":
+            return self._agent_sandbox
+        if record or isinstance(self._sandbox, FixedActorExecutionManager):
+            return self._sandbox
+        if self._sandbox_mode == "agent" or (
+            self._sandbox_mode == "auto"
+            and platform_cluster_target(context.x_cluster)[1] == "cn-east-1"
+        ):
+            return self._agent_sandbox
+        return self._sandbox
+
     async def _workspace(self, session: _PiSession) -> BaseWorkspace:
         if self._terminal_backend == "sandbox":
-            return await self._sandbox.workspace(
+            return await self._sandbox_for(session).workspace(
                 self._control_tool_context(session), session.files
             )
         if session.workspace is None:
@@ -2754,21 +2798,26 @@ class PiAdapter:
         """False when a sandbox session never materialized its execution workspace."""
         if self._terminal_backend == "os-sandbox":
             return True
-        if isinstance(self._sandbox, FixedActorExecutionManager):
+        manager = self._sandbox_for(session)
+        if isinstance(manager, FixedActorExecutionManager):
             return (
-                self._sandbox.recorded_workspace(session.session_id, session.files)
+                manager.recorded_workspace(session.session_id, session.files)
                 is not None
             )
-        return session.files.load_sandbox() is not None
+        record = session.files.load_sandbox()
+        if isinstance(manager, AgentSandboxExecutionManager):
+            return bool(record and record.get("workspace_ready"))
+        return record is not None
 
     def _execution_workspace_root(self, session: _PiSession) -> str | None:
         if self._terminal_backend != "sandbox":
             return None
-        live = self._sandbox.execution_workspace_path(session.session_id)
+        manager = self._sandbox_for(session)
+        live = manager.execution_workspace_path(session.session_id)
         if live is not None:
             return live
-        if isinstance(self._sandbox, FixedActorExecutionManager):
-            actor = self._sandbox.recorded_workspace(session.session_id, session.files)
+        if isinstance(manager, FixedActorExecutionManager):
+            actor = manager.recorded_workspace(session.session_id, session.files)
             return actor.working_dir if actor is not None else None
         record = session.files.load_sandbox() or {}
         recorded = record.get("workspace_path")
@@ -2785,7 +2834,7 @@ class PiAdapter:
         if self._terminal_backend != "sandbox":
             return
         try:
-            await self._sandbox.pause(
+            await self._sandbox_for(session).pause(
                 self._control_tool_context(session), session.files
             )
         except Exception as exc:  # noqa: BLE001
@@ -2799,14 +2848,16 @@ class PiAdapter:
         """Prepare the execution plane while the model reads the first message."""
         if self._terminal_backend != "sandbox":
             return
-        self._sandbox.prewarm(self._control_tool_context(session), session.files)
+        self._sandbox_for(session).prewarm(
+            self._control_tool_context(session), session.files
+        )
 
     async def _discard_sandbox(self, session: _PiSession) -> None:
         """Delete a sandbox that failed before it became usable."""
         if self._terminal_backend != "sandbox":
             return
         try:
-            await self._sandbox.delete(
+            await self._sandbox_for(session).delete(
                 self._control_tool_context(session), session.files
             )
         except Exception as exc:  # noqa: BLE001
@@ -2941,7 +2992,10 @@ class PiAdapter:
         ):
             return None
         root = self._safe_conversation_dir(conversation_id)
-        return self._sandbox.recorded_workspace(conversation_id, PiSessionFiles(root))
+        files = PiSessionFiles(root)
+        if (files.load_sandbox() or {}).get("sandbox_type") == "agent":
+            return None
+        return self._sandbox.recorded_workspace(conversation_id, files)
 
     def recorded_workflow_storage(
         self, conversation_id: str
@@ -2984,7 +3038,11 @@ class PiAdapter:
             return None
         root = self._safe_conversation_dir(conversation_id)
         record = await asyncio.to_thread(PiSessionFiles(root).load_sandbox)
-        if not record or record.get("storage_host_path") != "/workspace":
+        if (
+            not record
+            or record.get("sandbox_type") == "agent"
+            or record.get("storage_host_path") != "/workspace"
+        ):
             return None
         sandbox_id, mount = record.get("sandbox_id"), record.get("mount_path")
         if not isinstance(sandbox_id, str) or not isinstance(mount, str):
@@ -3026,7 +3084,7 @@ class PiAdapter:
         max_bytes: int | None = None,
     ) -> str | None:
         if self._terminal_backend == "sandbox" and (
-            isinstance(self._sandbox, FixedActorExecutionManager)
+            isinstance(self._sandbox_for(session), FixedActorExecutionManager)
             or not self._has_execution_workspace(session)
             or (
                 PurePosixPath(path) == PurePosixPath("public_data/workflowPLAN.json")
@@ -3096,9 +3154,10 @@ class PiAdapter:
         relative = PurePosixPath(path)
         if relative.is_absolute() or ".." in relative.parts or "\\" in path:
             raise ValueError("Path must stay inside the conversation workspace")
-        if isinstance(self._sandbox, FixedActorExecutionManager):
-            files = PiSessionFiles(self._safe_conversation_dir(session_id))
-            workspace = self._sandbox.recorded_workspace(session_id, files)
+        files = PiSessionFiles(self._safe_conversation_dir(session_id))
+        manager = self._sandbox_manager(context, files)
+        if isinstance(manager, FixedActorExecutionManager):
+            workspace = manager.recorded_workspace(session_id, files)
             if workspace is None:
                 return None
             reader = RecordedActorReplayReader(
@@ -3283,7 +3342,10 @@ class PiAdapter:
                 if session.runner is not None:
                     await session.runner.close()
             finally:
-                await self._discard_sandbox(session)
+                if isinstance(self._sandbox_for(session), AgentSandboxExecutionManager):
+                    await self._pause_sandbox(session)
+                else:
+                    await self._discard_sandbox(session)
             raise
 
     async def session_model_id(self, conversation_id: str) -> str | None:
@@ -3914,7 +3976,7 @@ class PiAdapter:
             if self._terminal_backend == "sandbox" and self._has_execution_workspace(
                 session
             ):
-                await self._sandbox.push_debug_budget(
+                await self._sandbox_for(session).push_debug_budget(
                     self._control_tool_context(session), session.files
                 )
         details = notification.model_dump(mode="json")
@@ -4014,7 +4076,7 @@ class PiAdapter:
             extra=dict(config.get("extra") or {}),
         )
         try:
-            await self._sandbox.delete(tool_context, files)
+            await self._sandbox_manager(context, files).delete(tool_context, files)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Pi sandbox purge failed conversation_id=%s error=%s",
@@ -4165,7 +4227,9 @@ class PiAdapter:
             system_prompt += _sandbox_system_prompt(
                 SandboxSettings.from_extra(session.extra).mount_path,
                 session.session_id,
-                fixed_actor=isinstance(self._sandbox, FixedActorExecutionManager),
+                fixed_actor=isinstance(
+                    self._sandbox_for(session), FixedActorExecutionManager
+                ),
             )
         recovery = session.attach_recovery
         tool_allowlist = session.config.get("tool_allowlist")
@@ -4349,9 +4413,10 @@ class PiAdapter:
             try:
                 environment = await self._business_tools.sdk_environment(context)
             except PermissionError:
-                if isinstance(self._sandbox, FixedActorExecutionManager):
+                manager = self._sandbox_for(session)
+                if isinstance(manager, FixedActorExecutionManager):
                     try:
-                        python = await self._sandbox.sdk_python(context, session.files)
+                        python = await manager.sdk_python(context, session.files)
                     except Exception as exc:
                         raise _sdk_setup_failure(
                             session.session_id, "sdk_interpreter", exc
@@ -4386,22 +4451,23 @@ class PiAdapter:
                 stage = "sdk_interpreter"
                 try:
                     if self._terminal_backend == "sandbox":
-                        environment[
-                            "PYROMIND_SDK_PYTHON"
-                        ] = await self._sandbox.sdk_python(context, session.files)
-                        if isinstance(self._sandbox, FixedActorExecutionManager):
-                            environment.update(self._sandbox.sdk_trust_environment())
-                            if processor := await self._sandbox.processor_python():
+                        manager = self._sandbox_for(session)
+                        environment["PYROMIND_SDK_PYTHON"] = await manager.sdk_python(
+                            context, session.files
+                        )
+                        if isinstance(manager, FixedActorExecutionManager):
+                            environment.update(manager.sdk_trust_environment())
+                            if processor := await manager.processor_python():
                                 environment["PYROMIND_TRAIN_PROCESSOR_PYTHON"] = (
                                     processor
                                 )
-                        workspace_path = self._sandbox.execution_workspace_path(
+                        workspace_path = manager.execution_workspace_path(
                             session.session_id
                         )
                         stage = "debug_budget_sync"
                         environment[
                             "PYROMIND_DEBUG_STATE_PATH"
-                        ] = await self._sandbox.debug_state_path(
+                        ] = await manager.debug_state_path(
                             context, session.files, initialize_only=True
                         )
                     else:
@@ -4760,9 +4826,31 @@ class PiAdapter:
                 params.get("tool_name"),
             )
             return {"authorized": True}
-        if method == "sandbox.ensure":
-            return await self._sandbox.ensure(
-                self._control_tool_context(session),
+        if method == "sandbox.cancel":
+            return session.sandbox_calls.cancel(params)
+        if method in {"sandbox.ensure", "sandbox.exec"}:
+            manager = self._sandbox_for(session)
+            context = self._control_tool_context(session)
+            if method == "sandbox.exec":
+                if (
+                    self._terminal_backend != "sandbox"
+                    or not isinstance(manager, AgentSandboxExecutionManager)
+                    or session.runner is None
+                ):
+                    raise PermissionError("Agent sandbox execution is disabled")
+                return await session.sandbox_calls.execute(
+                    manager, context, session.files, session.runner, params
+                )
+            if isinstance(manager, AgentSandboxExecutionManager):
+                return await manager.ensure(
+                    context,
+                    session.files,
+                    refresh=params.get("refresh") is True,
+                    replace=params.get("replace") is True,
+                    replace_id=params.get("replace_sandbox_id"),
+                )
+            return await manager.ensure(
+                context,
                 session.files,
                 refresh=params.get("refresh") is True,
                 replace=params.get("replace") is True,
@@ -4909,7 +4997,7 @@ class PiAdapter:
     ) -> JsonObject:
         remote_debug = name == "workflow_debug" and self._terminal_backend == "sandbox"
         if remote_debug:
-            await self._sandbox.debug_state_path(context, session.files)
+            await self._sandbox_for(session).debug_state_path(context, session.files)
         try:
             return await self._business_tools.execute(
                 name,
@@ -4920,7 +5008,9 @@ class PiAdapter:
             )
         finally:
             if remote_debug:
-                await self._sandbox.push_debug_budget(context, session.files)
+                await self._sandbox_for(session).push_debug_budget(
+                    context, session.files
+                )
 
     async def _tool_context(self, session: _PiSession) -> ToolExecutionContext:
         return replace(

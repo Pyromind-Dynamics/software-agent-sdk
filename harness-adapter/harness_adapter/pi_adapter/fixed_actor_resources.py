@@ -10,6 +10,7 @@ from pathlib import Path, PurePosixPath
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from harness_adapter.pi_adapter.actor_workspace import ActorWorkspace
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.platform_helper_bundle import (
     build_platform_helper_wheel,
 )
@@ -25,7 +26,7 @@ _IMAGE_RESOURCES = "/opt/pyromind/resources"
 
 
 def _prepare_cached_file(
-    workspace: ActorWorkspace,
+    workspace: ActorWorkspace | AgentWorkspace,
     remote: PurePosixPath,
     content: Callable[[], bytes],
     command: list[str],
@@ -46,7 +47,7 @@ def _prepare_cached_file(
             return
         except RuntimeError:
             pass
-    workspace.transport.write_file(str(remote), content())
+    workspace.write_file(str(remote), content())
     workspace.checked_command(activate, timeout=120)
 
 
@@ -129,7 +130,8 @@ with open(str(marker) + ".lock", "a") as lock:
 
 
 def prepare_actor_resources(
-    workspace: ActorWorkspace, resource_files: Sequence[tuple[str, str]]
+    workspace: ActorWorkspace | AgentWorkspace,
+    resource_files: Sequence[tuple[str, str]],
 ) -> None:
     if not resource_files:
         return
@@ -185,7 +187,7 @@ with open(directory + ".lock", "a") as lock:
 """
 
 
-def prepare_actor_sdk(workspace: ActorWorkspace) -> str:
+def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
     with tempfile.TemporaryDirectory() as directory:
         bundle = build_platform_helper_wheel(Path(directory))
         sdk = distribution("pyromind-sdk")

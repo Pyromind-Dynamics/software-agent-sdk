@@ -1,0 +1,89 @@
+"""Private streaming RPC between one Pi runner and its Agent sandbox."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from typing import Any
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
+from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
+from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from harness_adapter.pi_adapter.runner import PiRunnerProcess
+
+
+class _Command(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    sandbox_id: str
+    execution_id: str = Field(min_length=1, max_length=64)
+    command: str = Field(repr=False)
+    cwd: str
+    env: dict[str, str] = Field(repr=False)
+    timeout: int = Field(ge=1, le=3600)
+
+
+class AgentSandboxCalls:
+    def __init__(self) -> None:
+        self._calls: dict[str, asyncio.Task[int]] = {}
+
+    def cancel(self, params: dict[str, Any]) -> dict[str, bool]:
+        execution_id = params.get("execution_id")
+        if not isinstance(execution_id, str):
+            raise ValueError("Invalid sandbox execution ID")
+        task = self._calls.get(execution_id)
+        return {"cancelled": task is not None and task.cancel()}
+
+    async def execute(
+        self,
+        manager: AgentSandboxExecutionManager,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        runner: PiRunnerProcess,
+        params: dict[str, Any],
+    ) -> dict[str, int]:
+        try:
+            request = _Command.model_validate(params)
+            key = request.execution_id
+            UUID(key)
+        except (ValidationError, ValueError):
+            raise ValueError("Invalid sandbox command request") from None
+
+        async def output(data: bytes) -> None:
+            for offset in range(0, len(data), 256 * 1024):
+                part = data[offset : offset + 256 * 1024]
+                await runner.request(
+                    "sandbox.output",
+                    {
+                        "execution_id": key,
+                        "data": base64.b64encode(part).decode("ascii"),
+                    },
+                )
+
+        async def run() -> int:
+            workspace = await manager.workspace(context, files)
+            if workspace.sandbox_id != request.sandbox_id:
+                raise PermissionError("Stale sandbox endpoint")
+            return await workspace.execute_stream(
+                request.command, request.cwd, request.env, request.timeout, output
+            )
+
+        if key in self._calls:
+            raise ValueError("Duplicate sandbox execution ID")
+        task = asyncio.create_task(run())
+        self._calls[key] = task
+        try:
+            return {"exit_code": await task}
+        except asyncio.CancelledError:
+            if (caller := asyncio.current_task()) and caller.cancelling():
+                raise
+            raise RuntimeError("Agent sandbox command cancelled") from None
+        except Exception as error:
+            raise RuntimeError(
+                f"Agent sandbox command unconfirmed ({type(error).__name__})"
+            ) from None
+        finally:
+            self._calls.pop(key, None)

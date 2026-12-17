@@ -1,0 +1,161 @@
+"""Run the real SDK's Rift transport against a local WebSocket gateway."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from aiohttp import WSMsgType, web
+from aiohttp.test_utils import TestServer
+from pyromind_sdk.rift import RiftWsClient, load_rift_config
+
+from harness_adapter.pi_adapter.agent_workspace import _TRANSFER, AgentWorkspace
+
+
+@asynccontextmanager
+async def _workspace(
+    handler: Callable[[web.WebSocketResponse], Awaitable[None]],
+) -> AsyncIterator[AgentWorkspace]:
+    async def execute(request: web.Request) -> web.WebSocketResponse:
+        assert request.query["sandbox_id"] == "sb-agent"
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        assert await socket.receive_json() == {"type": "auth", "password": "test-cred"}
+        await socket.send_json({"type": "auth_ok"})
+        await handler(socket)
+        return socket
+
+    app = web.Application()
+    app.router.add_get("/v1/exec", execute)
+    async with TestServer(app) as server:
+        cfg = load_rift_config(str(server.make_url("/")), use_env_override=False)
+        client = RiftWsClient(cfg, "test-cred", "sb-agent")
+        yield AgentWorkspace("/workspace/.pyromind-agent/a", client)
+
+
+async def test_agent_rift_exec_requires_exit_and_never_replays() -> None:
+    commands = []
+    chunks = []
+
+    async def receive(data: bytes) -> None:
+        chunks.append(data)
+
+    async def execute(socket: web.WebSocketResponse) -> None:
+        request = await socket.receive_json()
+        assert request["argv"][:2] == ["/bin/bash", "-c"]
+        command = request["argv"][2]
+        commands.append(command)
+        assert await socket.receive_json() == {"type": "stdin_close"}
+        if command == "stream":
+            assert request["cwd"] == "/workspace/.pyromind-agent/a/sub"
+            assert request["env"] == {"VAR": "value"}
+        if command == "disconnect":
+            await socket.close()
+        elif command == "sensitive-command":
+            await socket.send_json({"type": "error", "message": "test-cred"})
+        else:
+            await socket.send_bytes(b"\x01out")
+            await socket.send_bytes(b"\x02err")
+            await socket.send_json({"type": "exit", "code": 7})
+
+    async with _workspace(execute) as workspace:
+        result = await asyncio.to_thread(workspace.execute_command, "sync")
+        assert (result.exit_code, result.stdout, result.stderr) == (7, "out", "err")
+        assert (
+            await workspace.execute_stream(
+                "stream", "sub", {"VAR": "value"}, 5, receive
+            )
+            == 7
+        )
+        assert chunks == [b"out", b"err"]
+        for command in ("disconnect", "sensitive-command"):
+            with pytest.raises(RuntimeError, match="unconfirmed") as exc:
+                await workspace.execute_stream(command, "/workspace", {}, 5, receive)
+            assert "test-cred" not in str(exc.value)
+            assert command not in str(exc.value)
+    assert commands == ["sync", "stream", "disconnect", "sensitive-command"]
+
+
+async def test_agent_rift_closes_tunnel_on_timeout_and_cancel() -> None:
+    started = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def execute(socket: web.WebSocketResponse) -> None:
+        await socket.receive_json()
+        await socket.receive_json()
+        started.set()
+        assert (await socket.receive()).type == WSMsgType.CLOSE
+        closed.set()
+
+    async with _workspace(execute) as workspace, asyncio.timeout(5):
+        result = await asyncio.to_thread(workspace.execute_command, "wait", timeout=0.3)
+        assert result.timeout_occurred and result.exit_code == -1
+        await closed.wait()
+        started.clear()
+        closed.clear()
+        task = asyncio.create_task(
+            workspace.execute_stream(
+                "wait", "/workspace", {}, 30, asyncio.Queue[bytes]().put
+            )
+        )
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await closed.wait()
+
+
+async def test_agent_rift_binary_file_round_trip(tmp_path: Path) -> None:
+    root = tmp_path / "mount"
+    root.mkdir()
+    chunks = []
+
+    async def transfer(socket: web.WebSocketResponse) -> None:
+        request = await socket.receive_json()
+        argv = request["argv"]
+        assert argv[:5] == ["python3", "-I", "-c", _TRANSFER, "/workspace"]
+        path = root / Path(argv[5]).relative_to("/workspace")
+        data = bytearray()
+        while (message := await socket.receive()).type == WSMsgType.BINARY:
+            assert message.data[0] == 0
+            chunks.append(len(message.data) - 1)
+            data.extend(message.data[1:])
+        assert message.json() == {"type": "stdin_close"}
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-I",
+            "-c",
+            _TRANSFER,
+            root,
+            path,
+            *argv[6:],
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        output, _ = await process.communicate(data)
+        if output:
+            await socket.send_bytes(b"\x01" + output)
+        await socket.send_json({"type": "exit", "code": process.returncode})
+
+    source = tmp_path / "source"
+    source.write_bytes(bytes(range(256)) * 3000)
+    target = tmp_path / "result"
+    async with _workspace(transfer) as workspace:
+        name = "files/a 'file'"
+        await asyncio.to_thread(workspace.checked_file_upload, source, name)
+        assert len(chunks) > 1
+        result = await asyncio.to_thread(workspace.file_download, name, target)
+        assert result.success and target.read_bytes() == source.read_bytes()
+        await asyncio.to_thread(workspace.write_file, name, b"")
+        assert (root / ".pyromind-agent/a" / name).read_bytes() == b""
+        with pytest.raises(ValueError):
+            await asyncio.to_thread(workspace.write_file, "/workspace/../out", b"x")
+        (root / "link").symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(RuntimeError, match="transfer failed"):
+            await asyncio.to_thread(workspace.write_file, "/workspace/link/out", b"x")
+        assert not (tmp_path / "out").exists()

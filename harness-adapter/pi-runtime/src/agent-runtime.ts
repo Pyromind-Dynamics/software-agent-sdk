@@ -25,6 +25,7 @@ import {
   type RunnerEvent,
 } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
+import { AgentSandbox } from "./sandbox-agent.js";
 import {
   createAskUserTool,
   InputWaitRegistry,
@@ -56,6 +57,7 @@ export class PiAgentRuntime {
   private executionSuspended = false;
   private suspensionRevision = 0;
   private readonly userInput = new InputWaitRegistry();
+  private readonly agentSandbox: AgentSandbox;
   private readonly outcome = new PiOutcomeNormalizer();
   private readonly finishedRuns = new Set<string>();
   private activeRunId: string | undefined;
@@ -79,9 +81,12 @@ export class PiAgentRuntime {
   constructor(
     private readonly peer: JsonlRpcPeer,
     private readonly sessionOptions: PiSessionOptions = {},
-  ) {}
+  ) {
+    this.agentSandbox = new AgentSandbox(peer);
+  }
 
   async handle(method: string, params: JsonObject): Promise<JsonValue> {
+    if (method === "sandbox.output") return this.agentSandbox.output(params);
     if (method === "chat.compose_execution_notice") {
       if (!this.composeExecutionNotice) throw new Error("model not ready");
       return this.composeExecutionNotice(params);
@@ -142,7 +147,7 @@ export class PiAgentRuntime {
     const { session, sessionId, execution, subagents, recorder, composeExecutionNotice } = await createPiSession(
       params,
       this.peer,
-      { ...this.sessionOptions, ...(askUserTool ? {
+      { ...this.sessionOptions, agentSandbox: this.agentSandbox, ...(askUserTool ? {
           askUserTool,
           createInteractiveTool: (tool) => createAskUserTool(
             this.peer, tool, this.userInput, () => !this.stageRunning(), undefined, tool.name,

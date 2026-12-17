@@ -67,6 +67,7 @@ export PYROMIND_RUN_ARCHIVES_ENABLED=1
 # Studio, Storage and Sandbox route by this environment and the request region.
 export APP_ENV="${APP_ENV:-prod}"
 export PYROMIND_PI_TERMINAL_BACKEND="${PYROMIND_PI_TERMINAL_BACKEND:-sandbox}"
+export PYROMIND_SANDBOX_TYPE="${PYROMIND_SANDBOX_TYPE:-auto}"
 export PYROMIND_AGENTGENOME_ENABLED=1
 export PYROMIND_PUBLIC_API_BASE="${PYROMIND_PUBLIC_API_BASE:-http://localhost:5173}"
 export PYROMIND_AGENT_ACCESS_KEY_REQUEST_SECRET

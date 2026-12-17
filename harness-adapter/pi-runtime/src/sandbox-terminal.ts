@@ -1532,6 +1532,9 @@ export class LazySandboxTerminalOperations implements BashOperations {
     const run = async (): Promise<TerminalExecResult> => {
       for (let attempt = 0; ; attempt += 1) {
         const endpoint = await this.resolveEndpoint(options);
+        if ("agent" in endpoint) {
+          return endpoint.agent.exec(this.endpoints, endpoint, command, resolveCwd(endpoint.workspacePath, cwd), options);
+        }
         if ("actorTarget" in endpoint) {
           return runActorCommand(
             endpoint, ["/bin/bash", "-c", command], resolveCwd(endpoint.workspacePath, cwd), options,
@@ -1688,7 +1691,8 @@ function isAborted(error: unknown): boolean {
 
 function endpointFailureCode(error: unknown): string | undefined {
   if (error instanceof Error && "code" in error &&
-      (error.code === "sandbox_authorization_required" || error.code === "fixed_actor_unavailable")) {
+      (error.code === "sandbox_authorization_required" || error.code === "fixed_actor_unavailable" ||
+       error.code === "agent_sandbox_unavailable")) {
     return error.code;
   }
   return undefined;

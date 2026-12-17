@@ -239,6 +239,9 @@ class ActorWorkspace(RemoteSandboxWorkspace):
             raise RuntimeError(f"Actor command failed (exit code {result.exit_code})")
         return result.stdout
 
+    def write_file(self, path: str, content: bytes) -> None:
+        self.transport.write_file(path, content)
+
     def _upload_file(self, source: Path, destination: str) -> None:
         parent = PurePosixPath(destination).parent
         if not parent.is_relative_to(self.storage_path) or ".." in parent.parts:

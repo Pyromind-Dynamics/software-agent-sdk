@@ -1,0 +1,211 @@
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+from pydantic import SecretStr
+from pyromind_sdk.client.base import PyroMindAPIError
+
+from harness_adapter.pi_adapter import agent_sandbox
+from harness_adapter.pi_adapter.agent_sandbox import (
+    AgentSandboxExecutionManager,
+    AgentSandboxUnavailable,
+)
+from harness_adapter.pi_adapter.agent_sandbox_client import (
+    AgentSandbox,
+    AgentSandboxClient,
+)
+from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
+from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
+from pyromind_runtime.domain.context import RequestContext
+
+
+@pytest.fixture
+def platform(tmp_path, monkeypatch):
+    monkeypatch.setattr(agent_sandbox, "_POLL_SECONDS", 0)
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", Mock())
+    monkeypatch.setenv("PYROMIND_SANDBOX_PREWARM", "1")
+    client = Mock(spec=AgentSandboxClient, base_url="https://sandbox.invalid")
+    client.connect.side_effect = lambda item: SimpleNamespace(sandbox_id=item.id)
+    instances = {}
+
+    def create(name, **kwargs):
+        sandbox = AgentSandbox(
+            id=f"sb-{name}",
+            name=name,
+            status="running",
+            rift_password=SecretStr("rift-secret"),
+        )
+        instances[sandbox.id] = sandbox
+        return sandbox.model_copy(update={"status": "pending"})
+
+    def transition(sandbox_id, interim, target):
+        item = instances[sandbox_id]
+        instances[sandbox_id] = item.model_copy(update={"status": target})
+        return item.model_copy(update={"status": interim})
+
+    client.create.side_effect = create
+    client.get.side_effect = instances.__getitem__
+    client.pause.side_effect = lambda sid: transition(sid, "stopping", "stopped")
+    client.resume.side_effect = lambda sid: transition(sid, "starting", "running")
+    factory = Mock(return_value=client)
+
+    def session(cid="first", user="alice", cluster="cn-east-1", token="login-secret"):
+        root = tmp_path / cid
+        context = ToolExecutionContext(
+            conversation_id=cid,
+            workspace_root=root,
+            request_context=RequestContext(
+                user_id=user, x_cluster=cluster, authorization=f"Bearer {token}"
+            ),
+            model_configuration={},
+        )
+        return context, PiSessionFiles(root)
+
+    return (
+        AgentSandboxExecutionManager(client_factory=factory),
+        factory,
+        client,
+        session,
+    )
+
+
+async def test_concurrent_prewarm_and_reentry_create_once_per_conversation(platform):
+    manager, factory, client, session = platform
+    context, files = session()
+    manager.prewarm(context, files)
+    warm = manager._prewarms[context.conversation_id]
+    worker = AgentSandboxExecutionManager(client_factory=factory)
+    async with asyncio.timeout(5):
+        first, same, other, bob, _ = await asyncio.gather(
+            manager.ensure(context, files),
+            worker.ensure(context, files),
+            manager.ensure(*session("second")),
+            manager.ensure(*session("third", "bob")),
+            warm,
+        )
+    assert same == first
+    assert len({e["sandbox_id"] for e in (first, other, bob)}) == 3
+    assert first["workspace_path"] == "/workspace/.pyromind-agent/first"
+    assert first["storage_path"] == "/workspace"
+    assert client.create.call_count == 3
+    assert {c.args[0].request_context.user_id for c in factory.call_args_list} == {
+        "alice",
+        "bob",
+    }
+    for secret in ("login-secret", "rift-secret"):
+        assert secret not in files.sandbox_path.read_text()
+        assert secret not in str(first)
+
+
+async def test_restart_and_token_rotation_check_owner_before_reuse_or_delete(platform):
+    manager, factory, client, session = platform
+    endpoint = await manager.ensure(*session())
+    restarted = AgentSandboxExecutionManager(client_factory=factory)
+    assert await restarted.ensure(*session()) == endpoint
+    assert await restarted.ensure(*session(token="second-secret")) == endpoint
+    assert (
+        factory.call_args.args[0].request_context.authorization
+        == "Bearer second-secret"
+    )
+    assert client.connect.await_count == 3
+    client.create.assert_called_once()
+    factory.reset_mock()
+    for mismatch in (
+        session(user="bob"),
+        session(cluster="cn-east-1#pre"),
+        session(cluster="us-west-1"),
+    ):
+        with pytest.raises(AgentSandboxUnavailable):
+            await restarted.ensure(*mismatch)
+        with pytest.raises(AgentSandboxUnavailable):
+            await restarted.delete(*mismatch)
+    with pytest.raises(SandboxAuthorizationRequired):
+        await restarted.ensure(*session(user="anonymous"))
+    factory.assert_not_called()
+
+
+async def test_pause_resume_wait_and_delete_order(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    endpoint = await manager.ensure(context, files)
+    sid = endpoint["sandbox_id"]
+    client.reset_mock()
+    await manager.pause(context, files)
+    assert client.method_calls == [call.get(sid), call.pause(sid), call.get(sid)]
+    assert files.load_sandbox()
+    client.reset_mock()
+    assert await manager.ensure(context, files) == endpoint
+    assert client.method_calls[:3] == [call.get(sid), call.resume(sid), call.get(sid)]
+    client.reset_mock()
+    client.delete.side_effect = PyroMindAPIError("busy", status_code=503)
+    with pytest.raises(PyroMindAPIError):
+        await manager.delete(context, files)
+    assert client.method_calls == [
+        call.get(sid),
+        call.pause(sid),
+        call.get(sid),
+        call.delete(sid),
+    ]
+    assert files.load_sandbox()
+    client.delete.side_effect = None
+    await manager.delete(context, files)
+    assert files.load_sandbox() is None
+    client.pause.assert_called_once_with(sid)
+
+
+async def test_failed_start_and_transient_lookup_do_not_create_duplicates(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    get = client.get.side_effect
+    client.get.side_effect = lambda sid: get(sid).model_copy(
+        update={"status": "failed"}
+    )
+    with pytest.raises(AgentSandboxUnavailable, match="failed"):
+        await manager.ensure(context, files)
+    record = files.load_sandbox()
+    assert record and record["sandbox_id"]
+    client.get.side_effect = PyroMindAPIError("unavailable", status_code=503)
+    with pytest.raises(AgentSandboxUnavailable):
+        await manager.ensure(context, files)
+    assert files.load_sandbox() == record
+    client.create.assert_called_once()
+    client.delete.assert_not_called()
+    client.connect.assert_not_awaited()
+
+
+async def test_unconfirmed_create_recovers_only_by_recorded_name(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    create = client.create.side_effect
+    client.create.side_effect = TimeoutError()
+    with pytest.raises(AgentSandboxUnavailable):
+        await manager.ensure(context, files)
+    name = client.create.call_args.kwargs["name"]
+    client.find_by_name.return_value = None
+    with pytest.raises(AgentSandboxUnavailable, match="unconfirmed"):
+        await manager.ensure(context, files)
+    recovered = create(name)
+    client.find_by_name.return_value = recovered
+    endpoint = await manager.ensure(context, files)
+    assert endpoint["sandbox_id"] == recovered.id
+    assert client.find_by_name.call_args_list == [call(name), call(name)]
+    client.create.assert_called_once()
+
+
+async def test_delayed_replacement_cannot_delete_the_new_sandbox(platform):
+    manager, factory, client, session = platform
+    context, files = session()
+    original = await manager.ensure(context, files)
+    old_id = original["sandbox_id"]
+    worker = AgentSandboxExecutionManager(client_factory=factory)
+    replacements = await asyncio.gather(
+        manager.ensure(context, files, replace=True, replace_id=old_id),
+        worker.ensure(context, files, replace=True, replace_id=old_id),
+    )
+    assert replacements[0] == replacements[1]
+    assert replacements[0]["sandbox_id"] != old_id
+    client.pause.assert_called_once_with(old_id)
+    client.delete.assert_called_once_with(old_id)
+    assert client.create.call_count == 2
