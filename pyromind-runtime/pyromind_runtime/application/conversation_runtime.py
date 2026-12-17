@@ -2608,6 +2608,113 @@ class ConversationRuntime:
         )
         return verified
 
+    @classmethod
+    def _iteration_blockers(
+        cls, snapshot: ConversationSnapshot, project: ProjectView
+    ) -> list[ExperimentExecutionView]:
+        return [
+            run
+            for run in snapshot.experiment_executions or ()
+            if run.project_id == project.project_id
+            and run.plan_sequence == project.plan_sequence
+            and run.state not in {"succeeded", "failed", "cancelled"}
+            and not cls._superseded_preparation(snapshot, project, run)
+        ]
+
+    @classmethod
+    def _waiting_training(
+        cls, snapshot: ConversationSnapshot, project: ProjectView
+    ) -> ExperimentExecutionView | None:
+        active = cls._iteration_blockers(snapshot, project)
+        if len(active) != 1:
+            return None
+        run = active[0]
+        if (
+            run.role_id != "main"
+            or run.state != "needs_input"
+            or run.report_state != "not_started"
+            or run.platform_task_id
+            or run.platform_task_ids
+            or run.recovered_training_task_id
+            or run.execution_outputs
+            or run.delivery_error
+            or run != cls._plan_attempt(snapshot, project, run.task_id)
+            or not any(
+                task.id == run.task_id and task.kind == "train_run"
+                for task in project.plan.tasks
+            )
+        ):
+            return None
+        for task in snapshot.external_tasks:
+            ref = task.correlation.execution if task.correlation else None
+            if task.status not in _TERMINAL_EXTERNAL_TASK_STATUSES or (
+                ref
+                and ref.project_id == project.project_id
+                and ref.plan_sequence == project.plan_sequence
+                and ref.task_id == run.task_id
+                and ref.attempt == (run.plan_attempt or 1)
+            ):
+                return None
+        return run
+
+    async def _verify_unsubmitted_training(
+        self,
+        store: FileProductStore,
+        project: ProjectView,
+        run: ExperimentExecutionView,
+        context: RequestContext,
+        *,
+        confirming: bool = False,
+    ) -> None:
+        # A missing callback is not proof of non-submission. Check all turns,
+        # including earlier attempts to resume the same logical training run.
+        cluster = self._project_cluster(context)
+        if not self._external_task_query or project.cluster != cluster:
+            raise ValueError("Cannot verify the original Studio training submission")
+        execution = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id=run.task_id,
+            attempt=run.plan_attempt or 1,
+        )
+        try:
+            addresses = await asyncio.to_thread(
+                store.training_out_ids, execution, cluster
+            )
+            if not addresses:
+                raise ValueError("Missing training addresses")
+            submitted = await self._external_task_query.has_tasks_for_out_ids(
+                addresses, context
+            )
+            latest_addresses = await asyncio.to_thread(
+                store.training_out_ids, execution, cluster
+            )
+        except Exception as exc:
+            raise ValueError(
+                "Could not verify the original training attempt in Studio; "
+                "retry this same-round revision after lookup recovers"
+            ) from exc
+        latest = store.load_snapshot()
+        if (
+            submitted
+            or latest_addresses != addresses
+            or (
+                confirming
+                and (
+                    latest.status in {"running", "closed", "deleting"}
+                    or latest.active_run_id
+                    or latest.automatic_turns_suspended
+                )
+            )
+            or latest.pending_inputs
+            or latest.pending_permissions
+            or latest.experiment_queue
+            or self._waiting_training(latest, project) != run
+        ):
+            raise ValueError(
+                "Training changed or was submitted; reconcile before revising"
+            )
+
     async def _set_iteration_plan(
         self,
         owner: PlanOwner,
@@ -2625,16 +2732,36 @@ class ConversationRuntime:
             if project is None:
                 raise ValueError("an iteration requires an activated Project")
             snapshot = store.load_snapshot()
-            active = [
-                run
-                for run in snapshot.experiment_executions or ()
-                if run.project_id == project.project_id
-                and run.plan_sequence == project.plan_sequence
-                and run.state not in {"succeeded", "failed", "cancelled"}
-                and not self._superseded_preparation(snapshot, project, run)
-            ]
+            current = await self._plan_io(self._preparations.store.get, owner)
+            waiting = self._waiting_training(snapshot, project)
+            if waiting and not (
+                request.revise_current_round
+                and not request.new_init
+                and project.reward_bundle
+                and request.reward_approval_id
+                and request.reward_approval_id != project.reward_bundle.approval_id
+                and (request.training_method or current.training_method) == "rubric_rl"
+                and any(
+                    task.id == request.entry_task_id and task.kind == "train_run"
+                    for task in request.plan.tasks
+                )
+                and (
+                    request.baseline_score
+                    or (
+                        current.phase == "ready"
+                        and current.reward_approval_id == request.reward_approval_id
+                    )
+                )
+            ):
+                raise ValueError(
+                    "To replace waiting training after a Reward fix, keep the Project "
+                    "and use revise_current_round=true with the approved "
+                    "reward_approval_id, the original predictions' baseline_score "
+                    "receipt and a fresh train_run entry task. Otherwise settle "
+                    "the current training first."
+                )
             if (
-                active
+                (self._iteration_blockers(snapshot, project) and not waiting)
                 or snapshot.pending_inputs
                 or snapshot.pending_permissions
                 or snapshot.experiment_queue
@@ -2643,7 +2770,6 @@ class ConversationRuntime:
                     "settle the current Project work before a new iteration"
                 )
             reader = None
-            current = await self._plan_io(self._preparations.store.get, owner)
             if (request.training_method or current.training_method) == "sft" or any(
                 task.training_data for task in request.plan.tasks
             ):
@@ -2664,12 +2790,17 @@ class ConversationRuntime:
                 verified_score = await self._iteration_reward_score(
                     owner, project, current, request, snapshot, context
                 )
+            if waiting:
+                await self._verify_unsubmitted_training(
+                    store, project, waiting, context
+                )
             updated = await self._plan_io(
                 self._preparations.set_iteration_plan,
                 owner,
                 request,
                 policy,
                 context.preparation_revision,
+                replaced_waiting_run_id=waiting.run_id if waiting else None,
                 verified_score=verified_score,
                 verified_init=verified_init,
                 training_verifier=reader.verify_training_data
@@ -2904,14 +3035,25 @@ class ConversationRuntime:
                     for item in snapshot.experiment_queue or ()
                 )
                 if pending_iteration and project is not None:
-                    blockers.extend(
-                        {"kind": "execution", "task_id": run.task_id}
-                        for run in snapshot.experiment_executions or ()
-                        if run.project_id == project.project_id
-                        and run.plan_sequence == project.plan_sequence
-                        and run.state not in {"succeeded", "failed", "cancelled"}
-                        and not self._superseded_preparation(snapshot, project, run)
-                    )
+                    previous = draft.plan_history[-1]
+                    if previous.replaced_in_round and previous.replaced_waiting_run_id:
+                        waiting = self._waiting_training(snapshot, project)
+                        if (
+                            not waiting
+                            or waiting.run_id != previous.replaced_waiting_run_id
+                        ):
+                            raise ValueError(
+                                "Original training changed; review the plan again"
+                            )
+                        if not blockers:
+                            await self._verify_unsubmitted_training(
+                                store, project, waiting, context, confirming=True
+                            )
+                    else:
+                        blockers.extend(
+                            {"kind": "execution", "task_id": run.task_id}
+                            for run in self._iteration_blockers(snapshot, project)
+                        )
                 if blockers:
                     raise _ProjectStartBlocked(blockers)
             if project is None or pending_iteration:

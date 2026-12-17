@@ -32,7 +32,11 @@ def normalized_collator(value: str | None) -> str | None:
 class TrainingDataSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    splits: dict[str, str]
+    splits: dict[str, str] = Field(
+        description="Files read by the training reader. When validation is only "
+        "used by checkpoint Watch, keep the training_validation resource input "
+        "but omit val here."
+    )
     train_fields: dict[str, str]
     # Preserve previously approved image isolation without offering it to planners.
     split_unit: SkipJsonSchema[Literal["record", "media"]] = "record"
@@ -45,7 +49,10 @@ class TrainingDataSpec(BaseModel):
         ),
     )
     group_fields: tuple[str, ...] = Field(
-        default=(), exclude_if=lambda value: not value
+        default=(),
+        exclude_if=lambda value: not value,
+        description="Optional scalar business IDs for grouping across splits. "
+        "Do not include image lists.",
     )
     message_media: Literal["inline", "top_level"] = Field(
         default="inline", exclude_if=lambda value: value == "inline"

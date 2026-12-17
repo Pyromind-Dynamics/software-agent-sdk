@@ -257,6 +257,7 @@ class Preparations:
         policy: PreparationPolicy,
         expected_revision: int,
         *,
+        replaced_waiting_run_id: str | None = None,
         verified_score: BaselineScore | None = None,
         verified_init: PreparationBaseline | None = None,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
@@ -306,7 +307,10 @@ class Preparations:
         history = (
             *history[:-1],
             history[-1].model_copy(
-                update={"replaced_in_round": request.revise_current_round}
+                update={
+                    "replaced_in_round": request.revise_current_round,
+                    "replaced_waiting_run_id": replaced_waiting_run_id,
+                }
             ),
         )
         bundle = current.iteration_bundle(request)

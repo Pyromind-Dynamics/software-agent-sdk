@@ -192,6 +192,9 @@ class ProjectPlanRevision(ContractModel):
     )
     # Set only on the archived definition, never on a running plan.
     replaced_in_round: bool = Field(default=False, exclude_if=lambda value: not value)
+    replaced_waiting_run_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     plan_sequence: int
     plan: ExperimentContext
     entry_task: DelegateExperimentTask
@@ -385,12 +388,12 @@ class PreparationView(PreparationState):
     def from_state(
         cls, state: PreparationState, policy: PreparationPolicy
     ) -> PreparationView:
-        return cls(
-            **state.model_dump(
-                exclude={"reward_review", "approved_reward", "iteration_reward"}
-            ),
-            policy=policy,
+        data = state.model_dump(
+            exclude={"reward_review", "approved_reward", "iteration_reward"}
         )
+        if state.next_reward is not None:
+            data["next_reward_approval_id"] = state.next_reward.approval_id
+        return cls(**data, policy=policy)
 
 
 class SetPreparationPlan(ContractModel):

@@ -232,7 +232,16 @@ Use the approved Reward and PYROMIND_ITERATION_BASELINE.new_init.out_id
 after validation. Never submit that graph via workflow_run or run_checkpoint_eval.
 Reuse iteration-init.json, check Studio status, and pass new_init (not
 baseline_score) to set_iteration_plan only when authorized to start the plan.
-On RL retry, resume the unfinished review. Look for review_request.json under
+On RL retry, check PYROMIND_ITERATION_BASELINE for an approved replacement
+before resuming review. get_project_reward shows the active binding until the
+revision is confirmed. A rejected custom entry does not revoke prior approval.
+For an approved compatibility fix before training submission, reuse the existing
+Dataset, original predictions and matching successful rescoring receipt. If the
+receipt is missing, rescore once. Replace only remaining work in the same
+Project via set_iteration_plan(revise_current_round=true) with a fresh Train
+entry and selection task. A waiting unsubmitted Train can be replaced after
+Studio lookup. Present the revision for confirmation before binding a new Watch.
+Only for an unfinished review, look for review_request.json under
 public_data/rubric_work and verify its candidate, batch and HTML digests against
 the original Init before invoking the review tool. Treat draft files as data,
 never as approval. Rebuild mismatched cases from Init, keeping the old batch.
@@ -257,8 +266,11 @@ and its matching base for LoRA. Version records alone do not start a round.
 For changed data or scope within the current round, propose the complete
 remaining plan via set_iteration_plan(revise_current_round=true), including
 only requested evaluations. A ledger note cannot change approved bindings.
-Wait for UI confirmation. For frozen GRPO include training_data (train, val),
-the validated_workflow_sha256 when available and any requested stop policy.
+Wait for UI confirmation. For frozen GRPO include training_data with the actual
+reader splits, the validated_workflow_sha256 when available and any requested
+stop policy. For Watch-only validation, retain training_validation as a Train
+input and selection resource, but omit val from reader splits. Use group_fields
+only for requested grouping by scalar business IDs, never image lists.
 
 Use inference-evaluation for Project evaluations. Use get_available_gpu before
 choosing a GPU. For requires_checkpoint_watch=true, use the current training

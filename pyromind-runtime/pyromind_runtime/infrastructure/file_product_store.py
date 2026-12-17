@@ -29,6 +29,7 @@ from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
     SignedTaskReference,
     TaskCorrelation,
     parse_task_correlation,
@@ -313,6 +314,34 @@ class FileProductStore:
                 path.parent.mkdir(mode=_DIR_MODE, exist_ok=True)
                 self._atomic_write(path, correlation.context_json())
         return correlation.model_copy(update={"signature": signature})
+
+    def training_out_ids(
+        self, execution: ProjectTaskReference, cluster: str
+    ) -> tuple[str, ...]:
+        """Each issuing turn has its own signed address for the same attempt."""
+        key = self._task_correlation_key_path().read_text()
+        conversation_id = self._load_metadata().conversation_id
+        addresses = []
+        for path in (self.directory / "task-correlations").glob("*"):
+            if len(path.name) != 32:
+                continue
+            data = json.loads(path.read_bytes())
+            if data.get("execution") != execution.model_dump():
+                continue
+            correlation = TaskCorrelation.model_validate(
+                {**data, "task_kind": "workflow_run"}
+            )
+            if (
+                correlation.conversation_id != conversation_id
+                or correlation.cluster != cluster
+                or correlation.context_id() != path.name
+            ):
+                raise ValueError("Invalid Studio training context")
+            signature = self._task_signature(correlation, key)
+            addresses.append(
+                correlation.model_copy(update={"signature": signature}).to_out_id()
+            )
+        return tuple(sorted(addresses))
 
     def issue_task_out_id(self, correlation: TaskCorrelation) -> str:
         return self.issue_task_correlation(correlation).to_out_id()

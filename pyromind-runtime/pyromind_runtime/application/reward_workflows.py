@@ -74,7 +74,10 @@ def validate_reward_workflow(workflow: JsonObject, bundle: RewardBundle) -> None
         else:
             raise ValueError(
                 f"Reward Custom Entry must be {bundle.studio_entry} "
-                "with positive weight on the training reward input"
+                "with positive weight on the training reward input. "
+                f"The current Reward {bundle.approval_id} is approved. "
+                "A different entry requires a reviewed bundle and confirmed "
+                "same-round plan revision; reuse the original Init predictions."
             )
 
 

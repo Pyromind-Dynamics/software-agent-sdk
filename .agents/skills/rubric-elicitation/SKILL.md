@@ -100,6 +100,7 @@ print(task.task_id, task.status)
 ```
 
 后续轮次用审核通过回执中的 `frozen_reward` 重评，保留原 Init 回执。成功后用 `set_iteration_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`（本轮审核返回的 approval_id）和 `baseline_score`（本次重评分的 run_id、字符串 task_id、output_dir）。沿用当前已绑定的奖励时省略 baseline_score。计划切换前 `get_project_reward` 仍表示当前生效版本。
+同轮训练提交前修复 Reward 入口时，先核对当前生效版本和 `PYROMIND_ITERATION_BASELINE` 中已批准待切换的版本，区分审批与入口绑定错误。已有同版重评分成功回执时直接复用，不重跑 Init、不重复复核。原训练处于 `needs_input` 且尚未提交时，用 `revise_current_round=true` 提交剩余训练和选模计划，复用已验收的数据与原验证集。确认后按新训练任务绑定 Watch，保留历史 Watch。
 
 首次准备时将 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json，产物目录为 `staging.storage`。等待回调后核对版本和逐项分差，将对训练的影响记录到路线依据。规则实现有误时修订候选，用原预测验证。
 首次准备用 `set_preparation_plan` 提交 `training_method="rubric_rl"` 和路线依据；Runtime 会绑定本会话已批准的 Reward 包。后续轮次在计划中保留来源模型、预测证据和对应奖励版本。

@@ -81,6 +81,19 @@ class PlatformWorkflowSubmission:
             },
         )
 
+    async def has_tasks_for_out_ids(
+        self, out_ids: tuple[str, ...], context: RequestContext
+    ) -> bool:
+        def lookup() -> bool:
+            with self._query_client(context) as client:
+                for out_id in out_ids:
+                    page = client.studio.list_tasks_by_out_id(out_id, limit=1)
+                    if page.items or page.next_cursor:
+                        return True
+            return False
+
+        return await asyncio.to_thread(lookup)
+
     async def query(self, task_id: str, context: RequestContext) -> JsonObject:
         def fetch():
             client = self._query_client(context)

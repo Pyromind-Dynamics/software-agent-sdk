@@ -33,4 +33,8 @@ class WorkflowSubmissionPort(Protocol):
 
 
 class ExternalTaskQueryPort(Protocol):
+    async def has_tasks_for_out_ids(
+        self, out_ids: tuple[str, ...], context: RequestContext
+    ) -> bool: ...
+
     async def query(self, task_id: str, context: RequestContext) -> JsonObject: ...

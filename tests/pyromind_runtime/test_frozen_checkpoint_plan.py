@@ -1,7 +1,7 @@
 import hashlib
 import json
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
@@ -16,21 +16,28 @@ from pyromind_runtime.application.model_evaluation_plan import (
 )
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.application.versions import Versions
-from pyromind_runtime.domain.commands import InputResponseCommand
+from pyromind_runtime.domain.commands import CreateProjectCommand, InputResponseCommand
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import PlanInput
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
     CaseReviewReceipt,
+    IterationReward,
     PreparationBaseline,
     PreparationState,
+    PreparationView,
     SetIterationPlan,
     SetPreparationPlan,
 )
 from pyromind_runtime.domain.reward_bundle import RewardBundle, RewardReview
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.domain.versions import SnapshotResult
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
@@ -508,3 +515,221 @@ def test_resume_legacy_iteration_review_keeps_active_reward_separate(frozen_plan
     unapproved = restored.model_copy(update={"next_reward_approval_id": None})
     with pytest.raises(ValueError, match="reward_approval_id"):
         unapproved.iteration_bundle(request)
+
+
+async def test_same_round_reward_revision_rechecks_unsubmitted_training(
+    frozen_plan, tmp_path, monkeypatch
+):
+    store, owner, policy = frozen_plan
+    scope = owner.conversation_id
+    initial = Preparations(store).set_plan(
+        owner, _request(), policy, 1, require_checkpoint_eval=True
+    )
+    original = store.activate(owner, initial.revision, "start", cluster="test")
+    current = store.get(owner)
+    candidate = original.reward_bundle.model_copy(
+        update={
+            "approval_id": "updated",
+            "manifest_digest": "c" * 64,
+        }
+    )
+    store.save_iteration_review(
+        owner,
+        current,
+        IterationReward(
+            approved=True,
+            case_review=CaseReviewReceipt(
+                request_id="new",
+                baseline_run_id="init",
+                batch_digest="d" * 64,
+                case_ids=("first",),
+            ),
+            reward_review=RewardReview(request_id="new", bundle=candidate),
+        ),
+    )
+    view = PreparationView.from_state(store.get(owner), policy)
+    assert view.next_reward_approval_id == "updated"
+    assert view.reward_approval_id == "review"
+    assert view.iteration_reward is None
+    context = RequestContext(
+        user_id=owner.user_id,
+        profile_id=owner.profile_id,
+        x_cluster="test",
+        preparation_revision=current.revision,
+    )
+    lookup = AsyncMock()
+    runtime = ConversationRuntime(
+        tmp_path / "conversations",
+        FakeAdapter(),
+        preparation_store=store,
+        external_task_query=lookup,
+    )
+    runtime.checkpoint_evaluations = CheckpointEvaluations(tmp_path)
+    monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+    monkeypatch.setattr(runtime, "_register_project_reward", Mock())
+    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda _: None)
+    monkeypatch.setattr(
+        runtime,
+        "dataset_replay_reader",
+        AsyncMock(return_value=Mock(verify_training_data=Mock(return_value={}))),
+    )
+    score = original.baseline.scoring.model_copy(
+        update={
+            "run_id": "rescored",
+            "task_id": "3248",
+            "reward_manifest_sha256": candidate.manifest_digest,
+        }
+    )
+    monkeypatch.setattr(
+        runtime, "_iteration_reward_score", AsyncMock(return_value=score)
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / "conversations"),
+                preparation_policy=policy,
+                tool_allowlist=("set_iteration_plan", "run_checkpoint_eval"),
+                command_allowlist=("enqueue_task",),
+            ),
+            context,
+        )
+        product = runtime._store(scope)
+        waiting = ExperimentExecutionView(
+            run_id=f"{original.project_id}:train:1",
+            project_id=original.project_id,
+            plan_sequence=current.revision,
+            task_id="train",
+            stage_id="train",
+            task_name="Train",
+            role_id="main",
+            state="needs_input",
+            report_state="not_started",
+        )
+        runtime._record_execution(product, waiting)
+        snapshot = product.load_snapshot()
+        for changes in (
+            {"state": "preparing"},
+            {"state": "running"},
+            {"platform_task_id": "active"},
+            {"platform_task_ids": ("active",)},
+            {"recovered_training_task_id": "restored"},
+            {"report_state": "queued"},
+            {"role_id": "worker"},
+        ):
+            updated = snapshot.model_copy(
+                update={"experiment_executions": (waiting.model_copy(update=changes),)}
+            )
+            assert runtime._waiting_training(updated, original) is None
+        ref = ProjectTaskReference(
+            project_id=original.project_id,
+            plan_sequence=current.revision,
+            task_id="train",
+            attempt=1,
+        )
+        expected = {
+            product.issue_task_out_id(
+                TaskCorrelation(
+                    conversation_id=scope,
+                    task_kind="workflow_run",
+                    cluster="test",
+                    execution=ref,
+                    origin_run_id=turn,
+                )
+            )
+            for turn in ("first", "resumed")
+        }
+        product.issue_task_out_id(
+            TaskCorrelation(
+                conversation_id=scope,
+                task_kind="workflow_run",
+                cluster="test",
+                execution=ref.model_copy(update={"attempt": 2}),
+            )
+        )
+        body = _request().model_dump(mode="json")
+        body.update(
+            entry_task_id="fixed",
+            reward_approval_id="updated",
+            baseline_score={
+                "run_id": str(uuid4()),
+                "task_id": "3248",
+                "output_dir": "/rescored",
+            },
+        )
+        plan = body["plan"]
+        plan["resources"].append(
+            {"id": "export", "name": "Export", "storage_path": "/workspace/train.jsonl"}
+        )
+        train = plan["tasks"][0]
+        train["id"] = "fixed"
+        train["inputs"].append({"name": "training_data", "resource_id": "export"})
+        train["training_data"] = {
+            "splits": {"train": "/workspace/train.jsonl"},
+            "train_fields": {"assistant_response_field": "gt"},
+        }
+
+        async def save():
+            return await runtime.preparation_call(
+                scope, "set_iteration_plan", body, context
+            )
+
+        with pytest.raises(ValueError, match="settle"):
+            await save()
+        body["revise_current_round"] = True
+        lookup.has_tasks_for_out_ids.side_effect = TimeoutError()
+        with pytest.raises(ValueError, match="Could not verify"):
+            await save()
+        lookup.has_tasks_for_out_ids.side_effect = None
+        lookup.has_tasks_for_out_ids.return_value = False
+        draft = await save()
+        assert set(lookup.has_tasks_for_out_ids.await_args.args[0]) == expected
+        assert store.project(owner) == original
+        assert (
+            store.get(owner).plan_history[-1].replaced_waiting_run_id == waiting.run_id
+        )
+        revision = draft["revision"]
+        assert isinstance(revision, int)
+        command = CreateProjectCommand(
+            command_id="confirm-revision",
+            expected_preparation_revision=revision,
+        )
+        lookup.has_tasks_for_out_ids.return_value = True
+        with pytest.raises(ValueError, match="was submitted"):
+            await runtime._create_project(scope, command, context)
+        assert store.project(owner) == original
+
+        def resume_during_lookup(addresses, context):
+            product.issue_task_out_id(
+                TaskCorrelation(
+                    conversation_id=scope,
+                    task_kind="workflow_run",
+                    cluster="test",
+                    execution=ref,
+                    origin_run_id="late-resume",
+                )
+            )
+            return False
+
+        lookup.has_tasks_for_out_ids.side_effect = resume_during_lookup
+        with pytest.raises(ValueError, match="Training changed"):
+            await runtime._create_project(scope, command, context)
+        assert store.project(owner) == original
+        lookup.has_tasks_for_out_ids.side_effect = None
+        lookup.has_tasks_for_out_ids.return_value = False
+        await runtime._create_project(scope, command, context)
+        await runtime._create_project(scope, command, context)
+        assert len(lookup.has_tasks_for_out_ids.await_args.args[0]) == 3
+        project = store.project(owner)
+        assert project.project_id == original.project_id
+        assert project.baseline.run_id == original.baseline.run_id
+        assert project.baseline.scoring.task_id == "3248"
+        assert project.reward_bundle == candidate
+        assert project.plan_history[-1].reward_bundle == original.reward_bundle
+        activated = product.load_snapshot()
+        assert waiting in (activated.experiment_executions or ())
+        assert len(activated.experiment_queue or ()) == 1
+    finally:
+        await runtime.close()

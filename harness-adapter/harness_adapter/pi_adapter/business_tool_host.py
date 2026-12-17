@@ -876,7 +876,9 @@ class PyromindBusinessToolHost:
             specs.append(
                 BusinessToolSpec(
                     GET_PROJECT_REWARD,
-                    "Get the Project's frozen Reward bundle and Studio entry.",
+                    "Get the active Project Reward and Studio entry. Check "
+                    "PYROMIND_ITERATION_BASELINE for an approved replacement "
+                    "before saving the plan revision.",
                     {"type": "object", "properties": {}, "additionalProperties": False},
                 ).as_dict()
             )

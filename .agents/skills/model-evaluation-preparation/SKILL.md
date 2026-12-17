@@ -176,8 +176,9 @@ Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用�
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
 同轮更换数据、训练配置或验收范围时，用 `set_iteration_plan(revise_current_round=true)`
 提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
-冻结 GRPO 的 Train 填 `training_data`（划分键 `train`、`val`，实际字段和 collator）；
-选模引用同一验证集。仅验证时报告依赖验证结果，省去独立测试及其依赖。
+冻结 GRPO 的 Train 在 `training_data.splits` 声明训练 reader 实际读取的文件，并填写实际字段和 collator。
+仅 Watch 评测读取验证集时，`splits` 只写 `train`，保留 Train 的 `training_validation` 输入和选模对同一固定验证集的引用。训练 reader 也读取验证集时再加 `val`。
+仅在用户要求分组隔离时填写 `group_fields`，只用标量业务字段，不填图片列表。仅验证时报告依赖验证结果，省去独立测试及其依赖。
 
 ## 可审阅计划
 

@@ -1,11 +1,34 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from harness_adapter import workflow_submission as module
 from pyromind_runtime.domain.context import RequestContext
+
+
+@pytest.mark.parametrize("found", [True, False])
+async def test_training_lookup_checks_addresses_until_a_match(monkeypatch, found):
+    seen = []
+
+    def page(out_id, limit):
+        seen.append(out_id)
+        assert limit == 1
+        return SimpleNamespace(
+            items=["job"] if found and out_id == "b" else [], next_cursor=None
+        )
+
+    client = SimpleNamespace(studio=SimpleNamespace(list_tasks_by_out_id=page))
+    monkeypatch.setattr(
+        module, "create_workflow_api_client", lambda **kwargs: nullcontext(client)
+    )
+    result = await module.PlatformWorkflowSubmission().has_tasks_for_out_ids(
+        ("a", "b", "c"), RequestContext(user_id="42", cookie="auth_token=ephemeral")
+    )
+    assert result is found
+    assert seen == (["a", "b"] if found else ["a", "b", "c"])
 
 
 async def test_query_preserves_platform_failure_details(monkeypatch):
