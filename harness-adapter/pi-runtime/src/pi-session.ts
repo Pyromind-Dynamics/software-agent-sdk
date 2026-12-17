@@ -773,7 +773,12 @@ function sandboxEndpointProvider(peer: JsonlRpcPeer, agent?: AgentSandbox): Sand
     };
     if (result.sandbox_type === "agent") {
       if (!agent) throw new Error("sandbox exec transport unavailable");
-      return { ...endpoint, agent };
+      const idlePauseSeconds = result.idle_pause_seconds;
+      if (idlePauseSeconds !== undefined &&
+          (typeof idlePauseSeconds !== "number" || !Number.isFinite(idlePauseSeconds) || idlePauseSeconds < 0)) {
+        throw new Error("invalid agent sandbox idle timeout");
+      }
+      return { ...endpoint, agent, idlePauseSeconds };
     }
     const actorTarget = optionalString(result, "actor_target");
     if (actorTarget) return { ...endpoint, actorTarget };

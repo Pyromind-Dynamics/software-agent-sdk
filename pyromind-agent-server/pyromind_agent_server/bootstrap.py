@@ -208,7 +208,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         os.getenv("PYROMIND_CONVERSATION_RELEASE_GRACE_SECONDS", "300")
     )
     resource_retention_seconds = int(
-        os.getenv("PYROMIND_SANDBOX_IDLE_DELETE_SECONDS", "1800")
+        os.getenv("PYROMIND_SANDBOX_IDLE_DELETE_SECONDS", "600")
     )
     max_active_conversations = int(os.getenv("PYROMIND_MAX_ACTIVE_CONVERSATIONS", "0"))
     # The harness reclaims idle conversations on its own timer. When the product

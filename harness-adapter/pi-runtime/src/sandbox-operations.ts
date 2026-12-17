@@ -25,6 +25,7 @@ interface EndpointBase {
 
 export interface AgentEndpoint extends EndpointBase {
   agent: AgentSandbox;
+  idlePauseSeconds?: number;
 }
 
 export interface ActorEndpoint extends EndpointBase {
@@ -63,23 +64,38 @@ export type SandboxEndpointProvider = (
 export class SandboxEndpointSession {
   private cached: Promise<SandboxEndpoint> | undefined;
   private next: SandboxEndpointRequest = { refresh: false };
+  private expiresAt = Infinity;
+  private agentId?: string;
 
   constructor(private readonly provider: SandboxEndpointProvider) {}
 
-  resolve(): Promise<SandboxEndpoint> {
-    if (this.cached === undefined) {
-      const options = this.next;
-      const requested = this.provider(options);
-      this.next = { refresh: false };
-      requested.catch(() => {
-        if (this.cached !== requested) return;
-        this.cached = undefined;
-        // Only a replacement scoped to the original sandbox is safe to retry.
-        if (options.replaceSandboxId) this.next = options;
-      });
-      this.cached = requested;
-    }
+  get currentRequest(): Promise<SandboxEndpoint> | undefined {
     return this.cached;
+  }
+
+  resolve(): Promise<SandboxEndpoint> {
+    const start = performance.now();
+    if (this.cached && start < this.expiresAt) return this.cached;
+    const options = this.next;
+    const requested = this.provider(options);
+    this.next = { refresh: false };
+    this.cached = requested;
+    this.expiresAt = Infinity;
+    requested.then(endpoint => {
+      if (this.cached !== requested || !("agent" in endpoint)) return;
+      this.agentId = endpoint.sandboxId;
+      if (endpoint.idlePauseSeconds && endpoint.idlePauseSeconds > 0) {
+        // Allow for dispatch latency before the control plane may pause this sandbox.
+        const ttl = endpoint.idlePauseSeconds * 1000;
+        this.expiresAt = start + ttl - Math.min(1000, ttl / 10);
+      }
+    }, () => {
+      if (this.cached !== requested) return;
+      this.cached = undefined;
+      // Only a replacement scoped to the original sandbox is safe to retry.
+      if (options.replaceSandboxId) this.next = options;
+    });
+    return requested;
   }
 
   invalidate(expected?: Promise<SandboxEndpoint>): void {
@@ -89,7 +105,8 @@ export class SandboxEndpointSession {
   }
 
   replaceSandbox(expected?: Promise<SandboxEndpoint>, sandboxId?: string): void {
-    if (expected && this.cached && this.cached !== expected) return;
+    // A long command may outlive an endpoint refresh for the same sandbox.
+    if (expected && this.cached && this.cached !== expected && !(sandboxId && this.agentId === sandboxId)) return;
     this.cached = undefined;
     this.next = { refresh: true, replace: true, ...(sandboxId ? { replaceSandboxId: sandboxId } : {}) };
   }

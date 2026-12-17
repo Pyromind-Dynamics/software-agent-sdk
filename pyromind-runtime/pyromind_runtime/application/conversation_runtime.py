@@ -14378,7 +14378,6 @@ class ConversationRuntime:
         if store.metadata_path.is_file():
             store.authorize(context.user_id, context.profile_id)
         self._ensure_evictor()
-        self._cancel_retention(conversation_id)
         existing = self._active.get(conversation_id)
         if existing is not None:
             existing.touch()
@@ -14805,6 +14804,7 @@ class ConversationRuntime:
                 if harness_event.type in {"workflow.modified", "run.finished"}:
                     active = self._active.get(handle.session_id)
                     if harness_event.type == "run.finished" and active is not None:
+                        active.touch()
                         try:
                             rows = await self._capture_plan_progress(active, store)
                             if rows is not None and harness_event.payload.get(
@@ -15359,15 +15359,19 @@ class ConversationRuntime:
     ) -> None:
         try:
             await asyncio.sleep(remaining)
-            retained = self._retained.get(conversation_id)
-            if retained is None:
-                return
-            logger.info(
-                "purging retained conversation %s harness=%s",
-                conversation_id,
-                retained.handle.harness_id,
-            )
-            await retained.adapter.purge(retained.handle, retained.context)
+            # An issued remote delete can outlive cancellation. A new attachment
+            # must wait for it to finish before it can reuse this workspace.
+            lock = self._activation_locks.setdefault(conversation_id, asyncio.Lock())
+            async with lock:
+                retained = self._retained.get(conversation_id)
+                if retained is None or retained.task is not asyncio.current_task():
+                    return
+                logger.info(
+                    "purging retained conversation %s harness=%s",
+                    conversation_id,
+                    retained.handle.harness_id,
+                )
+                await retained.adapter.purge(retained.handle, retained.context)
         except asyncio.CancelledError:
             raise
         except Exception:

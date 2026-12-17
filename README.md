@@ -59,10 +59,28 @@ Each conversation has its own instance and starts in
 `/workspace/.pyromind-agent/<conversation_id>`. The user's Storage at
 `/workspace` is shared across that user's conversations. Processes can
 access other files the user owns. Keep persistent results on this mount.
-Closing pauses the instance. Reopening resumes it until retention cleanup
-deletes it. If a create response is lost, the adapter looks up the recorded
-unique name before using any instance. Check that name in the platform console
-if creation stays unconfirmed.
+If a create response is lost, the adapter looks up the recorded unique name
+before using any instance. Check that name in the platform console if creation
+stays unconfirmed.
+
+#### Idle resource management
+
+- With a live session, the adapter pauses an Agent sandbox after 10 minutes
+  without sandbox activity (`PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS=600`).
+  This also covers conversations waiting for input or platform jobs. Commands
+  and file transfers keep the instance active until they finish, even without
+  output. Polling the conversation alone does not extend this timer.
+- By default, the server releases an eligible runner five minutes after a turn
+  finishes. Closing the runner also pauses its sandbox and frees compute.
+  Once released, the instance is due for deletion 10 minutes after the last
+  conversation access (`PYROMIND_SANDBOX_IDLE_DELETE_SECONDS=600`).
+- The next operation resumes the paused instance or creates a new one after
+  deletion. Both use the conversation's existing Storage directory. Keep
+  results there because the container's local filesystem can be lost on pause.
+
+Set either timeout to `0` to disable that specific timer. The timers run in
+the service process. A hard crash can leave resources for the platform or an
+operator to reclaim.
 
 Existing Agent and CUSTOM bindings retain their backend. To revisit a legacy
 fixed Actor workspace, use the original route with the development launcher

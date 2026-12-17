@@ -13,6 +13,7 @@ from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
 from pyromind_sdk.rift import RiftWsClient, load_rift_config
 
+from harness_adapter.pi_adapter import agent_workspace
 from harness_adapter.pi_adapter.agent_workspace import _TRANSFER, AgentWorkspace
 
 
@@ -107,6 +108,34 @@ async def test_agent_rift_closes_tunnel_on_timeout_and_cancel() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await closed.wait()
+
+
+async def test_silent_command_resets_idle_deadline_on_completion(monkeypatch):
+    now = 0
+    monkeypatch.setattr(agent_workspace, "monotonic", lambda: now)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def run(socket: web.WebSocketResponse) -> None:
+        await socket.receive_json()
+        await socket.receive_json()
+        started.set()
+        await finish.wait()
+        await socket.send_json({"type": "exit", "code": 0})
+
+    async with _workspace(run) as workspace, asyncio.timeout(5):
+        command = asyncio.create_task(
+            asyncio.to_thread(workspace.checked_command, "silent")
+        )
+        await started.wait()
+        now = 1200
+        assert workspace.activity.reserve_pause(600) == 600
+        finish.set()
+        await command
+        now += 599
+        assert workspace.activity.reserve_pause(600) == 1
+        now += 1
+        assert workspace.activity.reserve_pause(600) == 0
 
 
 async def test_agent_rift_binary_file_round_trip(tmp_path: Path) -> None:

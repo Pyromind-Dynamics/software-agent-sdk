@@ -1541,6 +1541,44 @@ async def test_reattach_before_retention_cancels_purge(tmp_path) -> None:
     await runtime.close()
 
 
+async def test_reactivation_waits_for_inflight_resource_purge(tmp_path, monkeypatch):
+    adapter = FakeAdapter()
+    runtime = ConversationRuntime(tmp_path, adapter, resource_retention_seconds=600)
+    started = asyncio.Event()
+    finish = asyncio.Event()
+    purge = adapter.purge
+
+    async def delayed_purge(handle, context):
+        started.set()
+        await finish.wait()
+        await purge(handle, context)
+
+    monkeypatch.setattr(adapter, "purge", delayed_purge)
+    await _create(runtime, tmp_path, "reactivate")
+    runtime._active["reactivate"].last_access -= 601
+    await runtime._release("reactivate", reason="idle")
+    try:
+        await asyncio.wait_for(started.wait(), timeout=3)
+        task = asyncio.create_task(
+            runtime.submit_command(
+                "reactivate",
+                UserMessageCommand(
+                    command_id="resume", content=(TextContent(text="hi"),)
+                ),
+                RequestContext(user_id="42"),
+            )
+        )
+        await asyncio.sleep(0)
+        assert not adapter.attached
+        finish.set()
+        await asyncio.wait_for(task, timeout=3)
+        assert adapter.purged == ["reactivate"]
+        assert adapter.attached == ["reactivate"]
+    finally:
+        finish.set()
+        await runtime.close()
+
+
 async def test_reads_do_not_reactivate_a_released_conversation(tmp_path) -> None:
     """Reads must not re-create a released session.
 

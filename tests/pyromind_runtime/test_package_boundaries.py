@@ -347,7 +347,9 @@ def test_pre_deployment_uses_platform_sandbox_for_pi_terminal() -> None:
     assert environment["PYROMIND_HARNESS_BACKEND"] == "pi"
     assert environment["APP_ENV"] == "pre"
     assert environment["PYROMIND_PI_TERMINAL_BACKEND"] == "sandbox"
-    assert environment["PYROMIND_SANDBOX_IDLE_DELETE_SECONDS"] == "1800"
+    assert environment["PYROMIND_CONVERSATION_RELEASE_GRACE_SECONDS"] == "300"
+    assert environment["PYROMIND_SANDBOX_IDLE_DELETE_SECONDS"] == "600"
+    assert environment["PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS"] == "600"
 
 
 def test_product_image_defaults_to_os_sandbox_for_pi_terminal() -> None:

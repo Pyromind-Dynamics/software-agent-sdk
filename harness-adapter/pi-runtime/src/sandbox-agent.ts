@@ -28,8 +28,12 @@ export class AgentSandbox {
     endpoints: SandboxEndpointSession, endpoint: AgentEndpoint,
     command: string, cwd: string, options: TerminalExecOptions,
   ): Promise<TerminalExecResult> {
-    const request = endpoints.resolve();
-    if (await request !== endpoint) throw new Error("sandbox endpoint has changed");
+    const request = endpoints.currentRequest;
+    const current = await request;
+    if (!request || !current || !("agent" in current) || current.sandboxId !== endpoint.sandboxId ||
+        current.workspacePath !== endpoint.workspacePath) {
+      throw new Error("sandbox endpoint has changed");
+    }
     options.signal?.throwIfAborted();
     const timeout = Math.ceil(options.timeout && options.timeout > 0 ? options.timeout : 300);
     if (timeout > 3600) throw new Error("sandbox timeout exceeds 3600 seconds");

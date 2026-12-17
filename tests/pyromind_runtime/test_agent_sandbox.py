@@ -209,3 +209,48 @@ async def test_delayed_replacement_cannot_delete_the_new_sandbox(platform):
     client.pause.assert_called_once_with(old_id)
     client.delete.assert_called_once_with(old_id)
     assert client.create.call_count == 2
+
+
+async def test_idle_pause_retries_and_resumes_the_same_sandbox(platform, monkeypatch):
+    _, factory, client, session = platform
+    monkeypatch.setenv("PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS", "1")
+    manager = AgentSandboxExecutionManager(client_factory=factory)
+    context, files = session()
+    endpoint = await manager.ensure(context, files)
+    assert endpoint["idle_pause_seconds"] == 1
+    sid = endpoint["sandbox_id"]
+    pause = client.pause.side_effect
+
+    def transient_failure(sandbox_id):
+        if client.pause.call_count == 1:
+            raise PyroMindAPIError("temporary failure", status_code=503)
+        return pause(sandbox_id)
+
+    client.pause.side_effect = transient_failure
+    await asyncio.wait_for(manager._idle_tasks[context.conversation_id], timeout=5)
+    assert client.pause.call_args_list == [call(sid), call(sid)]
+    assert manager.execution_workspace_path(context.conversation_id) is None
+    assert files.load_sandbox()["sandbox_id"] == sid
+    assert await manager.ensure(context, files) == endpoint
+    client.resume.assert_called_once_with(sid)
+    client.create.assert_called_once()
+    await manager.delete(context, files)
+    assert not manager._idle_tasks
+    assert files.load_sandbox() is None
+
+
+async def test_old_idle_timer_skips_reattached_conversation(platform, monkeypatch):
+    _, factory, client, session = platform
+    context, files = session()
+    monkeypatch.setenv("PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS", "1")
+    first = AgentSandboxExecutionManager(client_factory=factory)
+    original = await first.ensure(context, files)
+    monkeypatch.setenv("PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS", "0")
+    second = AgentSandboxExecutionManager(client_factory=factory)
+    current = await second.ensure(context, files)
+    assert current["sandbox_id"] == original["sandbox_id"]
+    assert not second._idle_tasks
+    await asyncio.wait_for(first._idle_tasks[context.conversation_id], timeout=4)
+    client.pause.assert_not_called()
+    client.delete.assert_not_called()
+    await second.delete(context, files)

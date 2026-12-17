@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from threading import Lock
+from time import monotonic
 from typing import BinaryIO
 
 from pydantic import PrivateAttr
@@ -46,12 +49,62 @@ else:
 """
 
 
+class SandboxActivity:
+    """Rift calls may run on the runner loop or in synchronous tool threads."""
+
+    def __init__(self) -> None:
+        self._lock = Lock()
+        self._running = 0
+        self._last_used = monotonic()
+        self._retiring = False
+
+    def touch(self) -> None:
+        with self._lock:
+            self._last_used = monotonic()
+
+    @asynccontextmanager
+    async def using(self) -> AsyncIterator[None]:
+        with self._lock:
+            if self._retiring:
+                raise RuntimeError("Agent sandbox is being paused")
+            self._running += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._running -= 1
+                self._last_used = monotonic()
+
+    def reserve_pause(self, idle_seconds: float) -> float:
+        """Return the delay until the next check, or claim the idle workspace."""
+        with self._lock:
+            if self._running:
+                return idle_seconds
+            remaining = self._last_used + idle_seconds - monotonic()
+            if remaining > 0:
+                return remaining
+            self._retiring = True
+            return 0
+
+
 class AgentWorkspace(RemoteSandboxWorkspace):
     _client: RiftWsClient = PrivateAttr()
+    _activity: SandboxActivity = PrivateAttr()
 
-    def __init__(self, working_dir: str, client: RiftWsClient) -> None:
+    def __init__(
+        self,
+        working_dir: str,
+        client: RiftWsClient,
+        *,
+        activity: SandboxActivity | None = None,
+    ) -> None:
         super().__init__(working_dir=working_dir)
         self._client = client
+        self._activity = activity or SandboxActivity()
+
+    @property
+    def activity(self) -> SandboxActivity:
+        return self._activity
 
     @property
     def sandbox_id(self) -> str:
@@ -74,7 +127,7 @@ class AgentWorkspace(RemoteSandboxWorkspace):
         stdout, stderr = bytearray(), bytearray()
         code = None
         try:
-            async with asyncio.timeout(timeout):
+            async with self._activity.using(), asyncio.timeout(timeout):
                 session = await self._client.open_exec(
                     argv, cwd=cwd, env=env, stdin=stdin is not None
                 )

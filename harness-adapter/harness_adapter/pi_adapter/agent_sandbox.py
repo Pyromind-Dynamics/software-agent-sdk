@@ -8,7 +8,7 @@ import logging
 import os
 import secrets
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,7 +21,7 @@ from harness_adapter.pi_adapter.agent_sandbox_client import (
     AgentSandbox,
     AgentSandboxClient,
 )
-from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace, SandboxActivity
 from harness_adapter.pi_adapter.business_tool_host import (
     ToolExecutionContext,
     _auth_token,
@@ -70,6 +70,7 @@ class _Binding:
     fingerprint: str
     workspace: AgentWorkspace
     base_url: str
+    attachment_id: str
     python: str | None = None
     debug_path: str | None = None
 
@@ -198,6 +199,80 @@ class AgentSandboxExecutionManager:
         self._client_factory = client_factory
         self._bindings: dict[str, _Binding] = {}
         self._prewarms: dict[str, asyncio.Task[None]] = {}
+        self._idle_seconds = max(
+            0, int(os.getenv("PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS", "600"))
+        )
+        self._idle_tasks: dict[str, asyncio.Task[None]] = {}
+
+    def _cancel_idle_pause(self, key: str) -> None:
+        if task := self._idle_tasks.pop(key, None):
+            task.cancel()
+
+    def _watch_idle(
+        self,
+        key: str,
+        files: PiSessionFiles,
+        client: AgentSandboxClient,
+        activity: SandboxActivity,
+        record: dict[str, Any],
+    ) -> str:
+        # Only the latest attachment may pause this instance, including after
+        # a conversation moves to another worker.
+        attachment_id = secrets.token_hex(16)
+        files.save_sandbox({**record, "attachment_id": attachment_id})
+        self._cancel_idle_pause(key)
+        if not self._idle_seconds:
+            return attachment_id
+
+        async def check_idle() -> float:
+            if not files.directory.is_dir():
+                return 0
+            async with _lock(files):
+                latest = files.load_sandbox() or {}
+                if latest.get("attachment_id") != attachment_id or any(
+                    latest.get(field) != record[field]
+                    for field in ("sandbox_id", "sandbox_type", "owner")
+                ):
+                    return 0
+                remaining = activity.reserve_pause(self._idle_seconds)
+                if remaining > 0:
+                    return remaining
+                self._bindings.pop(key, None)
+                current = await _lookup(client, files, latest)
+                if current:
+                    await self._stop(client, current, files, delete=False)
+                    logger.info(
+                        "Paused idle Agent sandbox conversation_id=%s sandbox_id=%s",
+                        key,
+                        current.id,
+                    )
+                return 0
+
+        self._idle_tasks[key] = asyncio.create_task(
+            self._idle_loop(key, check_idle), name=f"agent-idle-{key}"
+        )
+        return attachment_id
+
+    async def _idle_loop(
+        self, key: str, check_idle: Callable[[], Awaitable[float]]
+    ) -> None:
+        delay = float(self._idle_seconds)
+        try:
+            while delay > 0:
+                await asyncio.sleep(delay)
+                try:
+                    delay = await check_idle()
+                except Exception as error:
+                    delay = min(60, self._idle_seconds)
+                    logger.warning(
+                        "Idle pause failed conversation_id=%s error=%s retry_in=%ss",
+                        key,
+                        type(error).__name__,
+                        delay,
+                    )
+        finally:
+            if self._idle_tasks.get(key) is asyncio.current_task():
+                self._idle_tasks.pop(key, None)
 
     async def _create(
         self,
@@ -280,8 +355,10 @@ class AgentSandboxExecutionManager:
             and replace_id is None
             and pending is None
             and cached.fingerprint == fingerprint
+            and cached.attachment_id == record.get("attachment_id")
             and cached.workspace.sandbox_id == record.get("sandbox_id")
         ):
+            cached.workspace.activity.touch()
             return cached
         self._bindings.pop(key, None)
         client = await asyncio.to_thread(self._client_factory, context)
@@ -291,6 +368,13 @@ class AgentSandboxExecutionManager:
             current = None
         if current is None:
             current = await self._create(client, context, files)
+        activity = (
+            cached.workspace.activity
+            if cached and cached.workspace.sandbox_id == current.id
+            else SandboxActivity()
+        )
+        record = _record(context, files)
+        attachment_id = self._watch_idle(key, files, client, activity, record)
         await context.record_resource("sandbox", current.id)
         if current.status in {"pausing", "stopping"}:
             current = await _wait(client, current, "stopped")
@@ -300,7 +384,9 @@ class AgentSandboxExecutionManager:
         if not current.rift_password:
             current = await asyncio.to_thread(client.get, current.id)
         workspace = AgentWorkspace(
-            working_dir=actor_workspace_path(key), client=await client.connect(current)
+            working_dir=actor_workspace_path(key),
+            client=await client.connect(current),
+            activity=activity,
         )
         await asyncio.to_thread(
             prepare_actor_workspace, workspace, pending or {}, self._roots
@@ -312,7 +398,8 @@ class AgentSandboxExecutionManager:
             files.save_sandbox({**ready, "workspace_ready": True})
         if pending and pending == files.load_pending_sandbox_staging():
             files.clear_pending_sandbox_staging()
-        binding = _Binding(fingerprint, workspace, client.base_url)
+        activity.touch()
+        binding = _Binding(fingerprint, workspace, client.base_url, attachment_id)
         self._bindings[key] = binding
         return binding
 
@@ -350,6 +437,7 @@ class AgentSandboxExecutionManager:
         workspace = binding.workspace
         return {
             "sandbox_type": "agent",
+            "idle_pause_seconds": self._idle_seconds,
             "base_url": binding.base_url,
             "sandbox_id": workspace.sandbox_id,
             "workspace_path": workspace.working_dir,
@@ -435,6 +523,8 @@ class AgentSandboxExecutionManager:
             await asyncio.shield(task)
         async with _lock(files):
             if not files.load_sandbox():
+                self._cancel_idle_pause(key)
+                self._bindings.pop(key, None)
                 return
             record = _record(context, files)
             self._bindings.pop(key, None)
@@ -442,6 +532,7 @@ class AgentSandboxExecutionManager:
             current = await _lookup(client, files, record)
             if current:
                 await self._stop(client, current, files, delete=delete)
+            self._cancel_idle_pause(key)
 
     async def pause(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
         await self._release(context, files, delete=False)

@@ -23,7 +23,7 @@ test("agent endpoint uses SDK exec for commands and chunked binary files without
     calls.push(method);
     if (method === "sandbox.ensure") return {
       sandbox_type: "agent", base_url: "https://example.invalid", sandbox_id: "sb-1",
-      workspace_path: workspace, storage_path: join(root, "storage"),
+      workspace_path: workspace, storage_path: join(root, "storage"), idle_pause_seconds: 600,
     };
     assert.equal(method, "sandbox.exec");
     assert.equal(params.sandbox_id, "sb-1");
@@ -44,11 +44,15 @@ test("agent endpoint uses SDK exec for commands and chunked binary files without
   });
   await runtime.handle("start", { ...config, terminal_environment: { MODE: "test" } });
   assert.deepEqual(calls, []);
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
   const path = "public_data/a 'quoted'/file.bin";
   const content = randomBytes(65537).toString("base64");
   await runtime.handle("execution.write", { path, content });
   assert.deepEqual(calls, ["sandbox.ensure", "sandbox.exec", "sandbox.exec"]);
+  now = 600_000;
   assert.deepEqual(await runtime.handle("execution.read", { path, limit: 65537 }), { content });
+  assert.deepEqual(calls.slice(3), ["sandbox.ensure", "sandbox.exec"]);
   await assert.rejects(runtime.handle("execution.read", { path, limit: 65536 }), /size limit/);
   await runtime.handle("execution.write", { path, content: "" });
   assert.deepEqual(await runtime.handle("execution.read", { path, limit: 1 }), { content: "" });
@@ -105,6 +109,47 @@ test("concurrent agent executions route chunks by ID and never replay an interru
   await endpoints.resolve();
   assert.deepEqual(requests, [{ refresh: false }, { refresh: true, replace: true, replaceSandboxId: "sb-1" }]);
   assert.deepEqual(calls, ["sandbox.exec", "sandbox.exec", "sandbox.cancel"]);
+});
+
+test("idle agent rechecks are shared and finish before short command deadlines begin", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  const timer = t.mock.method(AbortSignal, "timeout");
+  const requests: SandboxEndpointRequest[] = [];
+  const resume = Promise.withResolvers<void>();
+  const resuming = Promise.withResolvers<void>();
+  const agent = new AgentSandbox({
+    async request(method, params) {
+      assert.equal(method, "sandbox.exec");
+      assert.equal(params.timeout, 1);
+      return { exit_code: 0 };
+    },
+  });
+  const endpoints = new SandboxEndpointSession(async request => {
+    requests.push(request);
+    if (requests.length === 2) {
+      resuming.resolve();
+      await resume.promise;
+    }
+    return { agent, sandboxId: "sb-1", baseUrl: "https://example.invalid", workspacePath: "/workspace/chat",
+      storagePath: "/workspace", idlePauseSeconds: requests.length < 3 ? 600 : 0 };
+  });
+  const run = () => new LazySandboxTerminalOperations(endpoints).exec("pwd", ".", { timeout: 1, onData() {} });
+  await endpoints.resolve();
+  now += 600_000;
+  const both = Promise.all([run(), run()]);
+  await resuming.promise;
+  assert.equal(timer.mock.callCount(), 0);
+  now += 610_000;
+  resume.resolve();
+  await both;
+  assert.equal(timer.mock.callCount(), 2);
+  assert.deepEqual(requests, [{ refresh: false }, { refresh: false }]);
+
+  await run();
+  now += 600_000;
+  await run();
+  assert.equal(requests.length, 3);
 });
 
 test("agent sandbox provisioning errors are not retried", async () => {
