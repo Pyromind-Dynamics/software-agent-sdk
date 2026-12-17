@@ -449,6 +449,9 @@ def test_multimodal_records_follow_source_sample_identity(
         report = verify(source, output, fixed, tmp_path, train_fields=fields)
         assert report["train_rows"] == len(train)
         assert report["val_rows"] == len(val)
+        if change in {"cross_split", "fixed_validation"}:
+            assert report["image_overlap"]["shared_images"] == 1
+            assert report["image_overlap"]["ratio"] == 1
 
 
 @pytest.mark.parametrize("order", ["images", "questions"])

@@ -180,7 +180,18 @@ class SQLiteVersionStore:
             "r": "SELECT COALESCE(MAX(rowid), 0) + 1 FROM runs",
             "v": "SELECT COALESCE(MAX(rowid), 0) + 1 FROM artifact_versions",
         }
-        return f"{prefix}{db.execute(queries[prefix]).fetchone()[0]}"
+        number = db.execute(queries[prefix]).fetchone()[0]
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='id_watermarks'"
+        ).fetchone():
+            row = db.execute(
+                "SELECT last FROM id_watermarks WHERE kind=?", (prefix,)
+            ).fetchone()
+            number = max(number, row[0] + 1 if row else 1)
+            db.execute(
+                "INSERT OR REPLACE INTO id_watermarks VALUES (?,?)", (prefix, number)
+            )
+        return f"{prefix}{number}"
 
     def bound_project(self, conversation_id: str) -> VersionProject | None:
         with self.connection() as db:
@@ -562,6 +573,87 @@ class SQLiteVersionStore:
                 "UPDATE runs SET source_json=? WHERE id=?",
                 (source.model_dump_json(), run_id),
             )
+
+    def purge(
+        self,
+        conversation_id: str,
+        user_id: str,
+        *,
+        version_ids: set[str] | None = None,
+        task_ids: set[str] | None = None,
+    ) -> None:
+        # Maintenance is the only writer allowed to delete finalized rows. DDL
+        # and data roll back together. BEGIN IMMEDIATE excludes all other writers.
+        with self.connection(write=True) as db:
+            row = db.execute(
+                "SELECT * FROM projects WHERE conversation_id=? AND owner_user_id=?",
+                (conversation_id, user_id),
+            ).fetchone()
+            if row is None:
+                return
+            project = _project(row)
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS id_watermarks "
+                "(kind TEXT PRIMARY KEY,last INTEGER NOT NULL)"
+            )
+            for prefix, table in (
+                ("p", "projects"),
+                ("v", "artifact_versions"),
+                ("r", "runs"),
+            ):
+                db.execute(
+                    "INSERT OR IGNORE INTO id_watermarks "
+                    f"SELECT ?,COALESCE(MAX(rowid),0) FROM {table}",
+                    (prefix,),
+                )
+            triggers = list(
+                db.execute(
+                    "SELECT name,sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name IN ('retain_versions','retain_runs')"
+                )
+            )
+            for trigger in triggers:
+                db.execute("DROP TRIGGER " + trigger["name"])
+            if version_ids is None:
+                for table in ("artifact_versions", "runs", "projects"):
+                    field = "id" if table == "projects" else "project_id"
+                    db.execute(f"DELETE FROM {table} WHERE {field}=?", (project.id,))
+            else:
+                context = project.context
+                for version in version_ids:
+                    db.execute(
+                        "DELETE FROM artifact_versions WHERE project_id=? AND id=?",
+                        (project.id, version),
+                    )
+                for task in task_ids or ():
+                    db.execute(
+                        """DELETE FROM runs WHERE project_id=?
+                       AND json_extract(source_json,'$.task_id')=?
+                       AND NOT EXISTS (SELECT 1 FROM artifact_versions
+                       WHERE producer_run_id=runs.id)""",
+                        (project.id, task),
+                    )
+                self._update_context(
+                    db,
+                    project,
+                    context.model_copy(
+                        update={
+                            "selected_versions": {
+                                k: v
+                                for k, v in context.selected_versions.items()
+                                if v not in version_ids
+                            },
+                            "selection_history": [
+                                s
+                                for s in context.selection_history
+                                if s.to not in version_ids
+                                and s.previous not in version_ids
+                            ],
+                        }
+                    ),
+                )
+            for trigger in triggers:
+                db.execute(trigger["sql"])
 
     def recovery_scopes(self) -> list[str]:
         with self.connection() as db:

@@ -31,6 +31,13 @@ from pyromind_agent_server.echomind_storage import ProjectLease, ProjectLeaseTim
 from pyromind_agent_server.profiles import DEFAULT_PRODUCT_PROFILE, ConversationProfile
 from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.conversation_storage_cleanup import (
+    ConversationStorageCleanupStatus,
+)
+from pyromind_runtime.application.conversation_storage_inventory import (
+    ConversationStorageInventory,
+)
+from pyromind_runtime.domain.cleanup import ScopeKind
 from pyromind_runtime.domain.commands import CommandReceipt, ProductCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.echomind_chat import MANAGER_PROFILE
@@ -323,14 +330,157 @@ def create_product_router(
 
     if profile.profile_id == MANAGER_PROFILE:
 
-        @router.delete("/{conversation_id}")
-        async def delete_conversation(
-            conversation_id: str, request: Request
-        ) -> dict[str, bool]:
+        @router.get("/{conversation_id}/lifecycle/{kind}/{target}")
+        @router.post("/{conversation_id}/lifecycle/{kind}/{target}")
+        async def lifecycle(
+            conversation_id: str, kind: ScopeKind, target: str, request: Request
+        ):
             await asyncio.to_thread(_require_profile, request, conversation_id, profile)
+            confirmation = (
+                request.headers.get("X-Cleanup-Confirmation", "")
+                if request.method == "POST"
+                else None
+            )
+            try:
+                scope = await get_product_runtime(request).manage_lifecycle(
+                    conversation_id, context_for(request), kind, target, confirmation
+                )
+            except ProductRuntimeError as exc:
+                raise _product_error(exc) from exc
+            except (PermissionError, FileNotFoundError, ProductStoreError):
+                raise _not_found(conversation_id) from None
+            except ValueError:
+                raise HTTPException(
+                    409, "轮次不可独立清理、存在待确认计划或项目状态已变化。"
+                ) from None
+            except RuntimeError:
+                raise HTTPException(
+                    409, "清理未完成，请检查登录状态和平台资源后重试。"
+                ) from None
+            return {
+                "online": scope.online,
+                "resources": scope.resources,
+                "blocked": scope.blocked,
+                "confirmation": scope.confirmation(),
+                "estimated_bytes": scope.estimated_bytes,
+                "delete_paths": scope.owned,
+                "retained_paths": scope.protected if kind != "offline" else (),
+                "unknown_paths": scope.unknown,
+            }
+
+        @router.get("/{conversation_id}/deletion/preview")
+        async def preview_storage_cleanup(
+            conversation_id: str, request: Request
+        ) -> ConversationStorageInventory:
+            await asyncio.to_thread(_require_profile, request, conversation_id, profile)
+            try:
+                return await get_product_runtime(
+                    request
+                ).preview_echomind_storage_cleanup(
+                    conversation_id, context_for(request)
+                )
+            except ProductRuntimeError as exc:
+                raise _product_error(exc) from exc
+            except (FileNotFoundError, PermissionError, ProductStoreError) as exc:
+                raise _not_found(conversation_id) from exc
+            except ValueError:
+                raise HTTPException(
+                    409, "项目正在更新或集群不匹配，无法确认清理范围。"
+                ) from None
+
+        @router.get(
+            "/{conversation_id}/deletion",
+            response_model=ConversationStorageCleanupStatus,
+        )
+        async def get_storage_cleanup_status(
+            conversation_id: str, request: Request
+        ) -> ConversationStorageCleanupStatus:
             context = context_for(request)
             try:
-                await get_product_runtime(request).delete_echomind_conversation(
+                return await get_product_runtime(
+                    request
+                ).get_echomind_storage_cleanup_status(conversation_id, context)
+            except ProductRuntimeError as exc:
+                raise _product_error(exc) from exc
+            except (FileNotFoundError, PermissionError, ProductStoreError) as exc:
+                raise _not_found(conversation_id) from exc
+
+        @router.delete("/{conversation_id}", response_model=None)
+        async def delete_conversation(
+            conversation_id: str,
+            request: Request,
+            cleanup: Annotated[str | None, Query()] = None,
+        ) -> dict[str, bool] | Response:
+            context = context_for(request)
+            runtime = get_product_runtime(request)
+            if cleanup is not None:
+                if cleanup != "storage":
+                    raise HTTPException(
+                        status.HTTP_400_BAD_REQUEST,
+                        detail=f"Unsupported cleanup mode: {cleanup}",
+                    )
+                has_record = await asyncio.to_thread(
+                    runtime.has_storage_cleanup_record,
+                    conversation_id,
+                    context.user_id,
+                )
+                if not has_record:
+                    await asyncio.to_thread(
+                        _require_profile, request, conversation_id, profile
+                    )
+                try:
+                    conversations_dir = get_conversation_service(
+                        request
+                    ).conversations_dir
+                    (
+                        result,
+                        already_completed,
+                    ) = await runtime.start_echomind_storage_cleanup(
+                        conversation_id,
+                        context,
+                        project_guard=partial(
+                            _guard_project_deletion,
+                            conversations_dir,
+                            conversation_id,
+                            context.user_id,
+                        ),
+                        confirmation=request.headers.get("X-Cleanup-Confirmation"),
+                        persisted_cluster_lookup=partial(
+                            _persisted_project_cluster,
+                            conversations_dir,
+                            conversation_id,
+                            context.user_id,
+                        ),
+                    )
+                except ProductRuntimeError as exc:
+                    raise _product_error(exc) from exc
+                except ProjectLeaseTimeout as exc:
+                    raise HTTPException(
+                        status.HTTP_409_CONFLICT,
+                        detail="关联 Project 正在更新，请稍后重试删除。",
+                    ) from exc
+                except (
+                    FileNotFoundError,
+                    PermissionError,
+                    ProductStoreError,
+                    ValueError,
+                ) as exc:
+                    raise _not_found(conversation_id) from exc
+                except RuntimeError as exc:
+                    raise HTTPException(
+                        409, "下线或清理未完成，请检查登录状态和资源后重试。"
+                    ) from exc
+                return JSONResponse(
+                    status_code=(
+                        status.HTTP_200_OK
+                        if already_completed
+                        else status.HTTP_202_ACCEPTED
+                    ),
+                    content=result.model_dump(mode="json"),
+                )
+            await asyncio.to_thread(_require_profile, request, conversation_id, profile)
+            try:
+                await runtime.delete_echomind_conversation(
                     conversation_id,
                     context,
                     project_guard=partial(
@@ -663,6 +813,16 @@ def _not_found(conversation_id: str) -> HTTPException:
     )
 
 
+def _persisted_project_cluster(
+    conversations_dir: Path, conversation_id: str, user_id: str
+) -> str | None:
+    store = ProjectStore.for_conversations_dir(conversations_dir)
+    for item in store.list(owner_user_id=user_id):
+        if item.conversation_id == conversation_id and item.cluster:
+            return item.cluster
+    return None
+
+
 @contextmanager
 def _guard_project_deletion(
     conversations_dir: Path, conversation_id: str, user_id: str
@@ -710,6 +870,7 @@ def _product_error(error: ProductRuntimeError) -> HTTPException:
     status_code = {
         "plan_store_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
         "reward_review_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
+        "storage_cleanup_unavailable": status.HTTP_503_SERVICE_UNAVAILABLE,
         "conversation_not_found": status.HTTP_404_NOT_FOUND,
         "checkpoint_not_found": status.HTTP_404_NOT_FOUND,
         "capacity_exceeded": status.HTTP_429_TOO_MANY_REQUESTS,

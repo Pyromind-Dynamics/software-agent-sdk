@@ -7,6 +7,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from pyromind_runtime.domain.experiment_plans import (
+    ExperimentContext,
     PlanConflictError,
     PlanOwner,
 )
@@ -378,6 +379,7 @@ class SQLPreparationStore:
             conversation_id=row["conversation_id"],
             cluster=row["cluster"],
             plan_sequence=previous.plan_sequence if previous else state.active_sequence,
+            deleted_rounds=state.deleted_rounds,
             plan=previous.plan if previous else state.plan,
             creation_command_id=row["creation_command_id"],
             baseline=active_baseline,
@@ -403,6 +405,65 @@ class SQLPreparationStore:
                 if row and row["creation_command_id"]
                 else None
             )
+
+    def storage_reference_plans(
+        self, owner: PlanOwner
+    ) -> tuple[ExperimentContext | None, tuple[ExperimentContext, ...]]:
+        with self.engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(projects.c.owner_key, preparations.c.document)
+                .join(projects, projects.c.owner_key == preparations.c.owner_key)
+                .where(projects.c.user_id == owner.user_id)
+            )
+            key = owner_key(owner)
+            current = None
+            others = []
+            for recorded_key, document in rows:
+                state = PreparationState.model_validate(document)
+                plan = state.plan
+                if recorded_key != key:
+                    others.extend(r.plan for r in state.plan_history)
+                if recorded_key == key:
+                    current = plan
+                elif plan is not None:
+                    others.append(plan)
+            return current, tuple(others)
+
+    def cleanup_plan(
+        self,
+        owner: PlanOwner,
+        *,
+        expected_revision: int | None = None,
+        remaining: PreparationState | None = None,
+    ) -> None:
+        with write_transaction(self.engine) as conn:
+            key = owner_key(owner)
+            if remaining is None:
+                conn.execute(
+                    preparations.delete().where(preparations.c.owner_key == key)
+                )
+                conn.execute(projects.delete().where(projects.c.owner_key == key))
+                return
+            row = self._row(conn, owner)
+            if row["revision"] != expected_revision:
+                raise PlanConflictError("计划已更新，请重新预览。")
+            payload = remaining.model_dump(mode="json")
+            validate_persisted_payload(payload)
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == key)
+                .values(
+                    revision=remaining.revision,
+                    document=payload,
+                    project_id=remaining.project_id,
+                )
+            )
+            if remaining.plan is None:
+                conn.execute(
+                    projects.update()
+                    .where(projects.c.owner_key == key)
+                    .values(creation_command_id=None, workflow_plan_path=None)
+                )
 
     def approve_project_extension(
         self, owner: PlanOwner, expected_version: int
@@ -534,6 +595,7 @@ class SQLPreparationStore:
                 conversation_id=owner.conversation_id,
                 cluster=cluster,
                 plan_sequence=expected_revision,
+                deleted_rounds=view.deleted_rounds,
                 plan=view.plan,
                 creation_command_id=command_id,
                 baseline=view.baseline,

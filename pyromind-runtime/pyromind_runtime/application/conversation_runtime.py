@@ -47,6 +47,22 @@ from pyromind_runtime.application.checkpoint_summary import (
 from pyromind_runtime.application.consolidation_repairs import (
     consolidation_repair_active,
 )
+from pyromind_runtime.application.conversation_storage_cleanup import (
+    ConversationStorageCleanupStatus,
+    SQLiteStorageCleanupStore,
+    StorageCleanupItem,
+    StorageDeleter,
+    _path_overlaps,
+    build_storage_cleanup_items,
+    cleanup_local_conversation_files,
+    execute_storage_cleanup_job,
+    resolve_persisted_conversation_cluster,
+)
+from pyromind_runtime.application.conversation_storage_inventory import (
+    ConversationStorageInventory,
+    _input_paths,
+    conversation_storage_inventory,
+)
 from pyromind_runtime.application.dashboard_authoring import (
     DashboardAuthoringService,
     DashboardAuthoringTool,
@@ -233,6 +249,11 @@ from pyromind_runtime.application.reward_workflows import (
     training_workflow,
     validate_reward_workflow,
 )
+from pyromind_runtime.application.round_cleanup import (
+    filtered,
+    remove_plan,
+    round_scope,
+)
 from pyromind_runtime.application.sdk_execution_metadata import (
     AcceptedNodeOutputReader,
     IndependentReplayNeedsStudio,
@@ -276,6 +297,7 @@ from pyromind_runtime.domain.batch_schedule import (
     BatchScheduleState,
 )
 from pyromind_runtime.domain.capabilities import HarnessCapabilities, ResourceLimits
+from pyromind_runtime.domain.cleanup import CleanupScope, ScopeKind
 from pyromind_runtime.domain.commands import (
     CancelCommand,
     CommandReceipt,
@@ -401,6 +423,7 @@ from pyromind_runtime.domain.stage_analysis import (
 )
 from pyromind_runtime.domain.storage_paths import (
     from_storage_api_path,
+    is_adopted_model_path,
     normalize_workspace_path,
     resolve_conversation_storage_path,
     to_storage_api_path,
@@ -649,6 +672,11 @@ class ConversationRuntime:
         | None = None,
         observation_storage_factory: Callable[[RequestContext], EvaluationStorage]
         | None = None,
+        storage_cleanup_store: SQLiteStorageCleanupStore | None = None,
+        storage_deleter_factory: Callable[
+            [str, str, RequestContext | None], StorageDeleter
+        ]
+        | None = None,
     ) -> None:
         self._project_flywheel = project_flywheel
         self._graph_repair_submitter = graph_repair_submitter
@@ -710,6 +738,14 @@ class ConversationRuntime:
         )
         self._dashboard_schedule_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._dashboard_automatic_evidence: dict[tuple[str, str], str] = {}
+        self._storage_cleanup_store = (
+            storage_cleanup_store
+            or SQLiteStorageCleanupStore(
+                self.conversation_root / ".storage-cleanup.sqlite3"
+            )
+        )
+        self._storage_deleter_factory = storage_deleter_factory
+        self._storage_cleanup_tasks: dict[str, asyncio.Task[None]] = {}
         self._projector = ProductEventProjector()
         self._user_input = UserInputCoordinator(publish=self._publish)
         self._input_response_tasks: set[asyncio.Task[CommandReceipt]] = set()
@@ -15169,6 +15205,11 @@ class ConversationRuntime:
             wakeup.set()
         await asyncio.gather(*tuple(self._input_response_tasks), return_exceptions=True)
         await asyncio.gather(*tuple(self._observation_replays), return_exceptions=True)
+        cleanup_tasks = tuple(self._storage_cleanup_tasks.values())
+        self._storage_cleanup_tasks.clear()
+        for task in cleanup_tasks:
+            task.cancel()
+        await asyncio.gather(*cleanup_tasks, return_exceptions=True)
         retries = tuple(self._notification_retries.values())
         for retry in retries:
             retry.cancel()
@@ -15200,6 +15241,589 @@ class ConversationRuntime:
                 await asyncio.to_thread(self._observer.close)
             except Exception:
                 logger.exception("Execution observation close failed")
+
+    async def manage_lifecycle(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        kind: ScopeKind,
+        target: str,
+        confirmation: str | None = None,
+    ) -> CleanupScope:
+        if context.profile_id != MANAGER_PROFILE or kind == "project":
+            raise PermissionError("Unsupported lifecycle scope")
+        store = await self._authorized_store(conversation_id, context)
+        async with self._project_creation_locks.setdefault(
+            conversation_id, asyncio.Lock()
+        ):
+            return await asyncio.to_thread(
+                self._manage_lifecycle, store, context, kind, target, confirmation
+            )
+
+    def _manage_lifecycle(
+        self,
+        store: FileProductStore,
+        context: RequestContext,
+        kind: ScopeKind,
+        target: str,
+        confirmation: str | None,
+    ) -> CleanupScope:
+        owner = store.plan_owner()
+        cid = owner.conversation_id
+        lifecycle = self._flywheel().lifecycle
+        with (
+            lifecycle.locked(cid, context, kind, target) as scope,
+            store.lock_cleanup(context.user_id, MANAGER_PROFILE) as snapshot,
+        ):
+            if kind == "offline":
+                if confirmation is not None:
+                    self._check_cleanup(scope, confirmation)
+                    lifecycle.offline(scope, context)
+                return scope
+            prep = self._preparations
+            state = (
+                prep.store.get(owner)
+                if prep
+                and (kind == "development" or store.preparation_policy() is not None)
+                else PreparationState()
+            )
+            others = prep.store.storage_reference_plans(owner)[1] if prep else ()
+            sequences: set[int] = set()
+            remaining = None
+            if kind == "development":
+                if not target.isdecimal() or not prep:
+                    raise ValueError("无效的研发轮次。")
+                remaining, sequences = remove_plan(state, int(target))
+            if (
+                snapshot.status in ("running", "waiting_for_external_task")
+                or snapshot.active_run_id
+                or snapshot.experiment_queue
+                or any(
+                    t.status in ("pending", "waiting", "running")
+                    for t in snapshot.external_tasks
+                )
+                or any(j.status == "queued" for j in snapshot.stage_analyses)
+            ):
+                scope = scope.model_copy(
+                    update={"blocked": "当前会话仍在执行任务，请完成后再清理。"}
+                )
+            scope, version_ids, tasks = round_scope(
+                scope,
+                snapshot,
+                state,
+                {p for other in others for p in _input_paths(other)},
+                sequences,
+                self.versions.store if self.versions else None,
+                context.user_id,
+            )
+            if confirmation is None:
+                return scope
+            self._check_cleanup(scope, confirmation)
+            if scope.owned:
+                cluster = resolve_persisted_conversation_cluster(
+                    snapshot,
+                    project_store_cluster=store.load_x_cluster(),
+                    preparation_cluster=project.cluster
+                    if prep and (project := prep.store.identity(owner))
+                    else None,
+                )
+                if not cluster or not self._storage_deleter_factory:
+                    raise ValueError("缺少已确认的集群或 Storage 服务。")
+                storage = self._storage_deleter_factory(
+                    context.user_id, cluster, context
+                )
+                for path in scope.owned:
+                    storage.delete_path(path)
+            if kind == "flywheel":
+                lifecycle.remove_run(scope)
+            elif prep and remaining:
+                lifecycle.discard_development(scope)
+                if self.versions:
+                    self.versions.store.purge(
+                        cid, context.user_id, version_ids=version_ids, task_ids=tasks
+                    )
+                if self._experiment_index:
+                    self._experiment_index.purge(owner, tasks)
+                prep.store.cleanup_plan(
+                    owner, expected_revision=state.revision, remaining=remaining
+                )
+                store.append(
+                    ProductEvent(
+                        conversation_id=cid,
+                        type="project.changed",
+                        payload={
+                            "deleted_sequences": [n for n in sorted(sequences)],
+                            "removed_tasks": [t for t in sorted(tasks)],
+                        },
+                    )
+                )
+            return scope
+
+    @staticmethod
+    def _check_cleanup(scope: CleanupScope, confirmation: str | None) -> None:
+        if scope.blocked:
+            raise ProductRuntimeError("conversation_busy", scope.blocked)
+        if not confirmation or confirmation != scope.confirmation():
+            raise ProductRuntimeError(
+                "conversation_busy", "清理范围已变化，请重新预览后确认。"
+            )
+
+    def _cleanup_inventory(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        inventory: ConversationStorageInventory,
+        scope: CleanupScope,
+    ) -> ConversationStorageInventory:
+        protected = set(inventory.plan_input_paths)
+        if self._preparations and store.preparation_policy() is not None:
+            state = self._preparations.store.get(store.plan_owner())
+            protected.update(
+                p for r in state.plan_history for p in _input_paths(r.plan)
+            )
+        references = set(inventory.referenced_by_other_plans)
+        candidates = {
+            inventory.workspace,
+            *inventory.registered_outside_workspace,
+            *scope.owned,
+        }
+        external = set(scope.protected)
+        if self._preparations:
+            _, others = self._preparations.store.storage_reference_plans(
+                store.plan_owner()
+            )
+            external.update(p for other in others for p in _input_paths(other))
+        references.update(
+            p
+            for p in external
+            if is_adopted_model_path(p) or _path_overlaps(p, candidates)
+        )
+        inventory = inventory.model_copy(
+            update={
+                "plan_input_paths": tuple(sorted(protected)),
+                "referenced_by_other_plans": tuple(sorted(references)),
+            }
+        )
+        items, _ = build_storage_cleanup_items(snapshot, inventory)
+        safe = filtered(
+            scope.model_copy(
+                update={"protected": tuple(sorted(references | protected))}
+            )
+        )
+        paths = set(safe.owned) | {i.path for i in items if i.action == "delete"}
+        unknown = set(safe.unknown) | {
+            i.path for i in items if i.status == "unverified"
+        }
+        check = scope.model_copy(
+            update={
+                "owned": tuple(sorted(paths)),
+                "revision": str(snapshot.through_seq),
+                "protected": tuple(sorted(references | protected)),
+            }
+        )
+        return inventory.model_copy(
+            update={
+                "online": scope.online,
+                "resources": scope.resources,
+                "blocked": scope.blocked,
+                "confirmation": check.confirmation(),
+                "delete_paths": check.owned,
+                "unknown_paths": tuple(sorted(unknown)),
+            }
+        )
+
+    async def preview_echomind_storage_cleanup(
+        self, conversation_id: str, context: RequestContext
+    ) -> ConversationStorageInventory:
+        store = await self._authorized_store(conversation_id, context)
+        snapshot = await asyncio.to_thread(store.load_snapshot)
+        plan, other_plans = (
+            await self._plan_io(
+                self._preparations.store.storage_reference_plans, store.plan_owner()
+            )
+            if self._preparations is not None
+            else (None, ())
+        )
+        if plan is None and snapshot.project:
+            plan = snapshot.project.plan
+        if plan is None and snapshot.preparation:
+            plan = snapshot.preparation.plan
+        inventory = conversation_storage_inventory(snapshot, plan, other_plans)
+        if not self._project_flywheel:
+            return inventory
+        lifecycle = self._project_flywheel.lifecycle
+
+        def preview():
+            with lifecycle.locked(
+                conversation_id, context, "project", conversation_id
+            ) as scope:
+                return self._cleanup_inventory(store, snapshot, inventory, scope)
+
+        return await asyncio.to_thread(preview)
+
+    async def get_echomind_storage_cleanup_status(
+        self, conversation_id: str, context: RequestContext
+    ) -> ConversationStorageCleanupStatus:
+        if context.profile_id != MANAGER_PROFILE:
+            raise PermissionError("deletion requires the EchoMind conversation owner")
+        record = await asyncio.to_thread(
+            self._storage_cleanup_store.get,
+            conversation_id,
+            owner_user_id=context.user_id,
+            profile_id=MANAGER_PROFILE,
+        )
+        if record is None:
+            raise FileNotFoundError(conversation_id)
+        return record.to_public()
+
+    def has_storage_cleanup_record(self, conversation_id: str, user_id: str) -> bool:
+        return (
+            self._storage_cleanup_store.get(
+                conversation_id,
+                owner_user_id=user_id,
+                profile_id=MANAGER_PROFILE,
+            )
+            is not None
+        )
+
+    async def start_echomind_storage_cleanup(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        *,
+        project_guard: Callable[[], contextlib.AbstractContextManager[None]]
+        | None = None,
+        persisted_cluster_lookup: Callable[[], str | None] | None = None,
+        confirmation: str | None = None,
+    ) -> tuple[ConversationStorageCleanupStatus, bool]:
+        if context.profile_id != MANAGER_PROFILE:
+            raise PermissionError("deletion requires the EchoMind conversation owner")
+        if self._storage_deleter_factory is None:
+            raise ProductRuntimeError(
+                "storage_cleanup_unavailable",
+                "Storage 清理服务未配置。",
+            )
+        async with self._project_creation_locks.setdefault(
+            conversation_id, asyncio.Lock()
+        ):
+            existing = await asyncio.to_thread(
+                self._storage_cleanup_store.get, conversation_id
+            )
+            if existing is not None:
+                if existing.owner_user_id != context.user_id:
+                    raise PermissionError(
+                        "conversation does not belong to current user"
+                    )
+                if existing.status == "completed":
+                    return existing.to_public(), True
+                record, should_schedule = await asyncio.to_thread(
+                    self._storage_cleanup_store.create_or_resume,
+                    conversation_id=conversation_id,
+                    owner_user_id=existing.owner_user_id,
+                    profile_id=existing.profile_id,
+                    cluster=existing.cluster,
+                    items=existing.items,
+                    protected_paths=existing.protected_paths,
+                )
+                if should_schedule:
+                    self._schedule_storage_cleanup(
+                        conversation_id,
+                        owner_user_id=record.owner_user_id,
+                        cluster=record.cluster,
+                        context=context,
+                    )
+                return record.to_public(), False
+
+            store = self._store(conversation_id)
+            await asyncio.to_thread(
+                store.authorize, context.user_id, MANAGER_PROFILE, include_archived=True
+            )
+            async with store.lock_chat_creation():
+                expected_command_bytes = (
+                    await asyncio.to_thread(store.commands_path.stat)
+                ).st_size
+                chat = self._store(CHAT_PREFIX + conversation_id)
+                expected_sequence = 0
+                main_snapshot: ConversationSnapshot | None = None
+                sessions = (store, chat) if chat.metadata_path.is_file() else (store,)
+                for session in sessions:
+                    snapshot = await asyncio.to_thread(session.load_snapshot)
+                    if session is store:
+                        expected_sequence = snapshot.through_seq
+                        main_snapshot = snapshot
+                    active = self._active.get(snapshot.conversation_id)
+                    if (
+                        snapshot.active_run_id
+                        or snapshot.status in {"running", "waiting_for_external_task"}
+                        or snapshot.experiment_queue
+                        or any(
+                            task.status in {"pending", "running", "waiting"}
+                            for task in snapshot.external_tasks
+                        )
+                        or any(
+                            job.status == "queued" for job in snapshot.stage_analyses
+                        )
+                        or (active and not self._is_releasable(active))
+                    ):
+                        raise ProductRuntimeError(
+                            "conversation_busy",
+                            "会话仍有正在执行或排队的任务，请结束任务后再删除。",
+                        )
+
+                assert main_snapshot is not None
+                plan, other_plans = (
+                    await self._plan_io(
+                        self._preparations.store.storage_reference_plans,
+                        store.plan_owner(),
+                    )
+                    if self._preparations is not None
+                    else (None, ())
+                )
+                if plan is None and main_snapshot.project:
+                    plan = main_snapshot.project.plan
+                if plan is None and main_snapshot.preparation:
+                    plan = main_snapshot.preparation.plan
+                inventory = conversation_storage_inventory(
+                    main_snapshot, plan, other_plans
+                )
+                items, protected_in_workspace = build_storage_cleanup_items(
+                    main_snapshot, inventory
+                )
+
+                prep_cluster: str | None = None
+                if self._preparations is not None:
+                    prep_proj = await self._plan_io(
+                        self._preparations.store.project, store.plan_owner()
+                    )
+                    if prep_proj is not None and prep_proj.cluster:
+                        prep_cluster = prep_proj.cluster
+                project_store_cluster = (
+                    await asyncio.to_thread(persisted_cluster_lookup)
+                    if persisted_cluster_lookup is not None
+                    else None
+                )
+                cluster = resolve_persisted_conversation_cluster(
+                    main_snapshot,
+                    preparation_cluster=prep_cluster,
+                    project_store_cluster=project_store_cluster,
+                )
+                if not cluster:
+                    raise ProductRuntimeError(
+                        "storage_cleanup_missing_cluster",
+                        "无法确认会话所属的持久化集群，已取消 Storage 清理。",
+                    )
+                if self._project_flywheel:
+                    inventory = await self.preview_echomind_storage_cleanup(
+                        conversation_id, context
+                    )
+                    if (
+                        inventory.blocked
+                        or not confirmation
+                        or inventory.confirmation != confirmation
+                    ):
+                        raise ProductRuntimeError(
+                            "conversation_busy",
+                            inventory.blocked or "清理范围已变化，请重新预览。",
+                        )
+                    self._storage_deleter_factory(context.user_id, cluster, context)
+                    items, protected_in_workspace = build_storage_cleanup_items(
+                        main_snapshot, inventory
+                    )
+                    paths = {item.path for item in items}
+                    items += tuple(
+                        StorageCleanupItem(
+                            path=p,
+                            kind="registered_outside_workspace",
+                            action="delete",
+                            status="pending",
+                        )
+                        for p in inventory.delete_paths
+                        if p not in paths
+                    )
+                record, _ = await asyncio.to_thread(
+                    self._storage_cleanup_store.create_or_resume,
+                    conversation_id=conversation_id,
+                    owner_user_id=context.user_id,
+                    profile_id=MANAGER_PROFILE,
+                    cluster=cluster,
+                    items=items,
+                    protected_paths=protected_in_workspace,
+                    initial_status="admitting",
+                )
+
+                def lock_and_archive() -> bool:
+                    with contextlib.ExitStack() as leases:
+                        if self._project_flywheel:
+                            lifecycle = self._project_flywheel.lifecycle
+                            scope = leases.enter_context(
+                                lifecycle.locked(
+                                    conversation_id, context, "project", conversation_id
+                                )
+                            )
+                            fresh = leases.enter_context(
+                                store.lock_cleanup(context.user_id, MANAGER_PROFILE)
+                            )
+                            check = self._cleanup_inventory(
+                                store,
+                                fresh,
+                                conversation_storage_inventory(
+                                    fresh, plan, other_plans
+                                ),
+                                scope,
+                            )
+                            if check.blocked or check.confirmation != confirmation:
+                                raise ProductRuntimeError(
+                                    "conversation_busy",
+                                    check.blocked or "清理范围已变化，请重新预览。",
+                                )
+                            lifecycle.offline(scope, context)
+                        elif project_guard:
+                            leases.enter_context(project_guard())
+                        if store.is_workspace_archived():
+                            return True
+                        return store.archive_workspace(
+                            context.user_id,
+                            MANAGER_PROFILE,
+                            expected_sequence=expected_sequence,
+                            expected_command_bytes=expected_command_bytes,
+                        )
+
+                archive_task = asyncio.create_task(asyncio.to_thread(lock_and_archive))
+                try:
+                    archived = await asyncio.shield(archive_task)
+                except asyncio.CancelledError:
+                    await asyncio.gather(archive_task, return_exceptions=True)
+                    await asyncio.to_thread(
+                        self._storage_cleanup_store.rollback_unstarted,
+                        conversation_id,
+                    )
+                    raise
+                except Exception:
+                    await asyncio.to_thread(
+                        self._storage_cleanup_store.rollback_unstarted,
+                        conversation_id,
+                    )
+                    raise
+                if not archived:
+                    await asyncio.to_thread(
+                        self._storage_cleanup_store.rollback_unstarted,
+                        conversation_id,
+                    )
+                    raise ProductRuntimeError(
+                        "conversation_busy", "会话状态刚刚发生变化，请重试删除。"
+                    )
+
+                admitted = await asyncio.to_thread(
+                    self._storage_cleanup_store.confirm_admitted,
+                    conversation_id,
+                )
+                assert admitted is not None
+                self._schedule_storage_cleanup(
+                    conversation_id,
+                    owner_user_id=admitted.owner_user_id,
+                    cluster=admitted.cluster,
+                    context=context,
+                )
+                return admitted.to_public(), False
+
+    def _schedule_storage_cleanup(
+        self,
+        conversation_id: str,
+        *,
+        owner_user_id: str,
+        cluster: str,
+        context: RequestContext | None,
+    ) -> None:
+        if self._closing or self._storage_deleter_factory is None:
+            return
+        running = self._storage_cleanup_tasks.get(conversation_id)
+        if running is not None and not running.done():
+            return
+        factory = self._storage_deleter_factory
+
+        def finish_local() -> None:
+            store = self._store(conversation_id)
+            if not store.is_workspace_archived(owner_user_id=owner_user_id):
+                raise PermissionError("会话归属校验失败。")
+            owner = store.plan_owner()
+            if self._project_flywheel:
+                self._project_flywheel.lifecycle.purge_archived(
+                    conversation_id, owner_user_id
+                )
+            if self.versions:
+                self.versions.store.purge(conversation_id, owner_user_id)
+            if self._experiment_index:
+                self._experiment_index.purge(owner)
+            if self._preparations:
+                self._preparations.store.cleanup_plan(owner)
+            cleanup_local_conversation_files(
+                self.conversation_root, conversation_id, chat_prefix=CHAT_PREFIX
+            )
+
+        async def _run() -> None:
+            try:
+                deleter = factory(owner_user_id, cluster, context)
+                await asyncio.to_thread(
+                    execute_storage_cleanup_job,
+                    self._storage_cleanup_store,
+                    conversation_id,
+                    deleter,
+                    local_cleaner=finish_local,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception(
+                    "Storage cleanup failed for conversation %s", conversation_id
+                )
+                await asyncio.to_thread(
+                    self._storage_cleanup_store.mark_failed,
+                    conversation_id,
+                    str(exc).strip() or exc.__class__.__name__,
+                )
+            finally:
+                if self._storage_cleanup_tasks.get(conversation_id) is task:
+                    self._storage_cleanup_tasks.pop(conversation_id, None)
+
+        task = asyncio.create_task(_run())
+        self._storage_cleanup_tasks[conversation_id] = task
+
+    def recover_storage_cleanups(self) -> int:
+        if self._storage_deleter_factory is None:
+            return 0
+        # Reconcile any interrupted pre-admission records: only promote to
+        # pending if the workspace was actually archived; otherwise discard.
+        for admitting in self._storage_cleanup_store.list_admitting():
+            store = self._store(admitting.conversation_id)
+            if store.metadata_path.is_file() and store.is_workspace_archived():
+                self._storage_cleanup_store.confirm_admitted(admitting.conversation_id)
+            else:
+                self._storage_cleanup_store.rollback_unstarted(
+                    admitting.conversation_id
+                )
+
+        recovered = 0
+        for record in self._storage_cleanup_store.list_incomplete():
+            if record.status == "running":
+                reset = self._storage_cleanup_store.reset_interrupted_to_pending(
+                    record.conversation_id
+                )
+                if reset is None:
+                    # Another live worker (e.g. scheduled CLI) still owns the lease.
+                    continue
+            if self._project_flywheel:
+                self._storage_cleanup_store.mark_failed(
+                    record.conversation_id, "服务已重启，请登录后重试清理。"
+                )
+                continue
+            self._schedule_storage_cleanup(
+                record.conversation_id,
+                owner_user_id=record.owner_user_id,
+                cluster=record.cluster,
+                context=None,
+            )
+            recovered += 1
+        return recovered
 
     async def delete_echomind_conversation(
         self,
@@ -15366,6 +15990,30 @@ class ConversationRuntime:
                     )
                 summaries.append(summary)
             if context.profile_id == MANAGER_PROFILE:
+                incomplete = await asyncio.to_thread(
+                    self._storage_cleanup_store.unfinished_for,
+                    context.user_id,
+                    MANAGER_PROFILE,
+                )
+                present = {s.conversation_id for s in summaries}
+                for cid, cluster, status in incomplete:
+                    if cid not in present:
+                        summaries.append(
+                            ConversationSummary(
+                                conversation_id=cid,
+                                cluster=cluster,
+                                through_seq=0,
+                                status="closed",
+                                cleanup_pending=True,
+                                title=(
+                                    "清理失败，点击重试"
+                                    if status == "failed"
+                                    else "正在清理"
+                                )
+                                + " · "
+                                + cid[:8],
+                            )
+                        )
                 unknown = datetime.min.replace(tzinfo=UTC)
                 summaries.sort(
                     key=lambda item: item.last_message_at or item.created_at or unknown,

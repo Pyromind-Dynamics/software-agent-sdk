@@ -1,9 +1,11 @@
+from contextlib import AbstractContextManager
 from typing import Protocol
 
 from pyromind_runtime.domain.batch_schedule import (
     BatchScheduleConfig,
     BatchScheduleState,
 )
+from pyromind_runtime.domain.cleanup import CleanupScope, ScopeKind
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_deployments import (
@@ -20,7 +22,20 @@ from pyromind_runtime.domain.project_storage import (
 )
 
 
+class Lifecycle(Protocol):
+    def locked(
+        self, conversation: str, context: RequestContext, kind: ScopeKind, target: str
+    ) -> AbstractContextManager[CleanupScope]: ...
+    def offline(self, scope: CleanupScope, context: RequestContext) -> None: ...
+    def discard_development(self, scope: CleanupScope) -> None: ...
+    def remove_run(self, scope: CleanupScope) -> None: ...
+    def purge_archived(self, conversation: str, owner: str) -> None: ...
+
+
 class ProjectFlywheel(Protocol):
+    @property
+    def lifecycle(self) -> Lifecycle: ...
+
     def storage_binding(
         self, project_id: str, context: RequestContext
     ) -> ProjectStorageBinding | None: ...

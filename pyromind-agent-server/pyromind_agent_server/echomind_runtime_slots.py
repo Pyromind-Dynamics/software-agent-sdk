@@ -235,6 +235,7 @@ class TracerBufferConfig(BaseModel):
 
 
 class TracerRuntime(BaseModel):
+    project_owned: bool | None = Field(default=None, exclude_if=lambda v: v is None)
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     provider: str = Field(default="echomind", min_length=1, max_length=128)
@@ -1354,6 +1355,7 @@ def _tracer_runtime(
     resource_id: str, request: RuntimeSlotEnsureRequest
 ) -> TracerRuntime:
     return TracerRuntime(
+        project_owned=request.attach_existing_tracer_id is None,
         resource_id=resource_id,
         admin_secret_ref=f"secret://echomind/{resource_id}/admin",
         proxy_secret_ref=f"secret://echomind/{resource_id}/proxy",

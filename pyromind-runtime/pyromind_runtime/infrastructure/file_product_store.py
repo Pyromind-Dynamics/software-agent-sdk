@@ -713,6 +713,14 @@ class FileProductStore:
     def harness_capabilities(self) -> HarnessCapabilities:
         return self._load_metadata().capabilities
 
+    @contextmanager
+    def lock_cleanup(
+        self, user_id: str, profile_id: str
+    ) -> Iterator[ConversationSnapshot]:
+        with self._lock():
+            self.authorize(user_id, profile_id)
+            yield self.load_snapshot()
+
     def load_snapshot(self) -> ConversationSnapshot:
         with self._lock():
             metadata = self._load_metadata()

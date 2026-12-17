@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from pyromind_common.platform.paths import to_storage_api_path
 
@@ -33,7 +34,8 @@ class TrainingDataSpec(BaseModel):
 
     splits: dict[str, str]
     train_fields: dict[str, str]
-    split_unit: Literal["record", "media"]
+    # Preserve previously approved image isolation without offering it to planners.
+    split_unit: SkipJsonSchema[Literal["record", "media"]] = "record"
     allow_train_oversampling: bool = Field(
         default=False,
         exclude_if=lambda value: not value,

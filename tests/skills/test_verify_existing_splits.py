@@ -13,7 +13,7 @@ VERIFIER = (
 )
 
 
-@pytest.mark.parametrize("problem", [None, "overlap", "missing"])
+@pytest.mark.parametrize("problem", [None, "overlap", "new_question", "missing"])
 def test_verify_existing_splits_reads_relative_media_in_place(tmp_path, problem):
     command = [
         sys.executable,
@@ -29,11 +29,14 @@ def test_verify_existing_splits_reads_relative_media_in_place(tmp_path, problem)
         directory.mkdir()
         image = directory / "sample.jpg"
         if not (split == "test" and problem == "missing"):
-            content = "train" if split == "test" and problem == "overlap" else split
+            shared = split == "test" and problem in {"overlap", "new_question"}
+            content = "train" if shared else split
             image.write_bytes(content.encode())
+        changed = split == "test" and problem == "new_question"
+        prompt = "New question" if changed else "Choose"
         manifest = directory / "messages.jsonl"
         manifest.write_text(
-            json.dumps({"images": ["sample.jpg"], "user_prompt": "Choose", "gt": "A"})
+            json.dumps({"images": ["sample.jpg"], "user_prompt": prompt, "gt": "A"})
             + "\n"
         )
         originals[manifest] = manifest.read_bytes()
@@ -42,7 +45,7 @@ def test_verify_existing_splits_reads_relative_media_in_place(tmp_path, problem)
     result = subprocess.run(command, capture_output=True, text=True, check=False)
 
     assert all(path.read_bytes() == content for path, content in originals.items())
-    if problem is not None:
+    if problem in {"overlap", "missing"}:
         assert result.returncode == 1
         assert "test (messages.jsonl) row 1" in result.stderr
         if problem == "overlap":
@@ -54,6 +57,16 @@ def test_verify_existing_splits_reads_relative_media_in_place(tmp_path, problem)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert report["schema_version"] == 1
+    if problem == "new_question":
+        assert report["unique_images"] == 2
+        assert report["image_overlap"]["shared_images"] == 1
+        assert report["image_overlap"]["ratio"] == 0.5
+        assert report["image_overlap"]["warning"]
+        override = subprocess.run(
+            [*command, "--split-unit", "media"], capture_output=True, text=True
+        )
+        assert override.returncode != 0
+        assert "--split-unit" in override.stderr
     assert {split: row["n_records"] for split, row in report["splits"].items()} == {
         "train": 1,
         "val": 1,
@@ -217,12 +230,9 @@ def test_media_split_policy_detects_one_shared_image_in_different_image_groups(
     }
     with pytest.raises(ValueError, match="Image also appears in train"):
         verify(paths, tmp_path, split_unit="media", decode_images=True)
-    assert (
-        verify(paths, tmp_path, split_unit="record", decode_images=True)[
-            "unique_images"
-        ]
-        == 3
-    )
+    report = verify(paths, tmp_path, decode_images=True)
+    assert report["unique_images"] == 3
+    assert report["image_overlap"]["ratio"] == pytest.approx(1 / 3)
 
 
 def test_existing_text_inputs_use_configured_fields_without_optional_splits(tmp_path):

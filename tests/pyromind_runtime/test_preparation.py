@@ -34,6 +34,7 @@ from pyromind_runtime.domain.preparation import (
     PreparationPolicy,
     PreparationState,
     PreparationView,
+    SetIterationPlan,
     SetPreparationPlan,
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
@@ -156,6 +157,29 @@ def test_plan_submission_schema():
         schema["$defs"]["ExperimentContext"]["required"]
     )
     assert {"kind", "stage_id"} <= set(schema["$defs"]["ExperimentTask"]["required"])
+
+
+@pytest.mark.parametrize("tool", [SetPreparationPlan, SetIterationPlan])
+def test_new_plans_use_input_identity_without_agent_choice(tool, ready_request):
+    schema = tool.model_json_schema()["$defs"]["TrainingDataSpec"]
+    assert "split_unit" not in schema["properties"]
+    body = ready_request.model_dump(mode="json")
+    body["plan"]["stages"][0]["kind"] = "train"
+    task = body["plan"]["tasks"][0]
+    task["kind"] = "train_run"
+    task["training_data"] = {
+        "splits": {"train": "/workspace/train.jsonl"},
+        "train_fields": {"messages_field": "messages"},
+    }
+    spec = tool.model_validate(body).plan.tasks[0].training_data
+    assert spec.split_unit == "record"
+    task["training_data"]["split_unit"] = "media"
+    with pytest.raises(ValueError, match="split_unit"):
+        tool.model_validate(body)
+    # Previously confirmed plans keep their original constraints when reloaded.
+    legacy = ExperimentContext.model_validate(body["plan"])
+    assert legacy.tasks[0].training_data is not None
+    assert legacy.tasks[0].training_data.split_unit == "media"
 
 
 def test_submit_plan_exposes_review_state_without_checklist(

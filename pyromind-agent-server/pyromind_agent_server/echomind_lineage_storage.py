@@ -329,6 +329,25 @@ class ArchiveOutbox:
             return "error"
         return "pending"
 
+    def discard_run(self, run_id: str) -> None:
+        self._discard_prefix(f"runs/{UUID(run_id)}")
+
+    def discard_development(self, prefix: str) -> None:
+        parts = prefix.split("/")
+        if (
+            len(parts) != 3
+            or parts[0] != "dev"
+            or any(p in ("", ".", "..") for p in parts)
+        ):
+            raise ValueError("无效的研发轮次归档路径。")
+        self._discard_prefix(prefix)
+
+    def _discard_prefix(self, prefix: str) -> None:
+        if not self.db.exists():
+            return
+        with self._connection() as db:
+            db.execute("DELETE FROM objects WHERE " + _PREFIX, (prefix, prefix, prefix))
+
     def due(self) -> bool:
         if not self.db.exists():
             return False

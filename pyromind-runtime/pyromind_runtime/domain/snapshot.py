@@ -367,6 +367,7 @@ class ConversationSnapshot(ContractModel):
 
 
 class ConversationSummary(ContractModel):
+    cleanup_pending: bool = Field(default=False, exclude_if=lambda v: not v)
     conversation_id: str = Field(min_length=1)
     status: ConversationStatus
     through_seq: int = Field(ge=0)

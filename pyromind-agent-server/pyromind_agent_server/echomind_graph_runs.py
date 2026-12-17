@@ -266,9 +266,28 @@ class ActiveGraphRunExistsError(RuntimeError):
     pass
 
 
+class DeletedRuns(BaseModel):
+    rounds: dict[str, int] = Field(default_factory=dict)
+    consumed: set[str] = Field(default_factory=set)
+
+
 class GraphRunStore:
     def __init__(self, projects_root: Path | str) -> None:
         self.projects_root = Path(projects_root)
+
+    def deleted(self, project_id: str) -> DeletedRuns:
+        path = project_directory(self.projects_root, project_id) / "deleted_runs.json"
+        return read_model(path, DeletedRuns) if path.exists() else DeletedRuns()
+
+    def remember_deleted(self, run: GraphRun) -> None:
+        deleted = self.deleted(run.project_id)
+        deleted.rounds[run.run_id] = run.round_no
+        if run.batch_idempotency_key:
+            deleted.consumed.add(run.batch_idempotency_key)
+        write_model(
+            project_directory(self.projects_root, run.project_id) / "deleted_runs.json",
+            deleted,
+        )
 
     def create(
         self,
@@ -305,7 +324,20 @@ class GraphRunStore:
             )
 
         runs = self.list(project_id)
-        next_round = max((run.round_no for run in runs), default=0) + 1
+        deleted = self.deleted(project_id)
+        if (
+            run_id in deleted.rounds
+            or f"{project_id}:{source_tracer_resource_id}:{source_batch_id}"
+            in deleted.consumed
+        ):
+            raise ValueError("已清理的飞轮批次不可重复消费。")
+        next_round = (
+            max(
+                max((run.round_no for run in runs), default=0),
+                max(deleted.rounds.values(), default=0),
+            )
+            + 1
+        )
         run = GraphRun(
             run_id=run_id or str(uuid4()),
             project_id=project_id,

@@ -721,7 +721,6 @@ def _check_training_data(
         spec = training_data or TrainingDataSpec(
             splits=splits,
             train_fields=fields,
-            split_unit="record" if grpo else "media",
             message_media="top_level" if messages and collator_entry else "inline",
             collator_entry=collator_entry,
         )

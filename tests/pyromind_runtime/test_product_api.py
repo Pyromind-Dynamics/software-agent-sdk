@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+import sqlalchemy as sa
 from fastapi import FastAPI
 from pydantic import JsonValue, SecretStr
 
@@ -78,11 +79,18 @@ from pyromind_runtime.domain.echomind_chat import CHAT_PREFIX, CHAT_PROFILE
 from pyromind_runtime.domain.echomind_resources import RuntimeResourceProposalArguments
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.experiment_plans import (
+    ExperimentContext,
+    PlanOwner,
+    PlanResource,
+)
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
+from pyromind_runtime.infrastructure.sql_project_store import metadata
 from pyromind_runtime.infrastructure.sqlite_version_store import SQLiteVersionStore
 from pyromind_runtime.ports.harness import SessionSpec
 from pyromind_runtime.ports.storage import EvaluationStorageMissingError
@@ -131,7 +139,12 @@ async def test_composed_app_mounts_product_router(tmp_path) -> None:
 
 async def test_delete_echomind_conversation_archives_its_projects(tmp_path) -> None:
     root = tmp_path / "sessions"
-    runtime = ConversationRuntime(root, {"pi": FakeAdapter()})
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'experiments.sqlite3'}")
+    metadata.create_all(engine)
+    preparations = SQLPreparationStore(engine)
+    runtime = ConversationRuntime(
+        root, {"pi": FakeAdapter()}, preparation_store=preparations
+    )
     app = _app(tmp_path, runtime)
     app.state.conversation_service = ProductServiceContext(conversations_dir=root)
     app.include_router(create_product_router(ECHOMIND_PRODUCT_PROFILE))
@@ -192,6 +205,76 @@ async def test_delete_echomind_conversation_archives_its_projects(tmp_path) -> N
         transport=transport, base_url="http://test", headers=headers
     ) as client:
         path = f"{base}/{conversation_id}"
+        preview_url = f"{path}/deletion/preview"
+        report_path = f"/.pyromind-agent/{conversation_id}/report.json"
+        prediction_path = "/evaluations/run-1/predictions.jsonl"
+        for identity, user, paths in (
+            (conversation_id, "42", ("/datasets/original.jsonl",)),
+            (unrelated_id, "42", (report_path,)),
+            (uuid4().hex, "7", (prediction_path,)),
+        ):
+            owner = PlanOwner(
+                conversation_id=identity,
+                user_id=user,
+                profile_id=ECHOMIND_PRODUCT_PROFILE.profile_id,
+            )
+            preparations.initialize(owner)
+            preparations.ensure_identity(owner, "us-west-1#pre")
+            original = preparations.get(owner)
+            plan = ExperimentContext(
+                resources=tuple(
+                    PlanResource(
+                        id=str(i), name="Input", storage_path=f"/workspace{entry}"
+                    )
+                    for i, entry in enumerate(paths)
+                )
+            )
+            preparations.save(
+                owner,
+                original.model_copy(update={"plan": plan, "phase": "ready"}),
+                original.revision,
+            )
+        assert (
+            await client.get(
+                preview_url,
+                headers={
+                    "x-pyromind-debug-user-id": "7",
+                },
+            )
+        ).status_code == 404
+        store.append(
+            ProductEvent(
+                conversation_id=conversation_id,
+                type="experiment_execution.changed",
+                payload={
+                    "execution": {
+                        "run_id": "run-1",
+                        "project_id": first,
+                        "task_id": "test",
+                        "task_name": "Test",
+                        "role_id": "main",
+                        "state": "succeeded",
+                        "report_state": "ready",
+                        "execution_outputs": {
+                            "report": f"/workspace{report_path}",
+                            "predictions": f"/workspace{prediction_path}",
+                            "invalid": "/workspace/../exports",
+                        },
+                    }
+                },
+            )
+        )
+        preview = await client.get(preview_url)
+        assert preview.status_code == 200
+        assert preview.json() == {
+            "workspace": f"/.pyromind-agent/{conversation_id}",
+            "registered_in_workspace": [report_path],
+            "registered_outside_workspace": [prediction_path],
+            "plan_input_paths": ["/datasets/original.jsonl"],
+            "referenced_by_other_plans": [report_path],
+        }
+        assert (await client.delete(f"{path}?cleanup=storage")).status_code == 503
+        assert not store.is_workspace_archived()
         assert (
             await client.delete(path, headers={"x-pyromind-debug-user-id": "7"})
         ).status_code == 404

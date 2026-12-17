@@ -180,7 +180,9 @@ def test_inline_message_images_keep_source_traceability_and_media_order(tmp_path
 
 
 @pytest.mark.parametrize("fixed", [False, True])
-def test_jsonl_replay_preserves_record_splits_with_shared_images(tmp_path, fixed):
+def test_jsonl_replay_preserves_record_splits_with_shared_images(
+    tmp_path, fixed, train_reader_probe
+):
     image = tmp_path / "shared.png"
     Image.new("RGB", (2, 2), "red").save(image)
     source = tmp_path / "source.jsonl"
@@ -196,14 +198,22 @@ def test_jsonl_replay_preserves_record_splits_with_shared_images(tmp_path, fixed
     output.mkdir()
     _jsonl(output / "train_messages.jsonl", [_message(prompts[0], [image])])
     _jsonl(output / "val_messages.jsonl", [_message(prompts[1], [image])])
-    options = ["--read-only", "--approved-source", str(source)]
+    options = []
     frozen = tmp_path / "fixed.jsonl"
     if fixed:
         frozen.write_bytes((output / "val_messages.jsonl").read_bytes())
         options.extend(["--fixed-validation", str(frozen)])
     result = _run(source, output, *options)
     assert result.returncode == 0, result.stderr
-    proof = json.loads(result.stdout)
+    assert "image_overlap" in result.stderr
+    saved = json.loads((output / "verification.json").read_bytes())
+    assert "image_overlap" not in saved
+    options.extend(["--read-only", "--approved-source", str(source)])
+    live = _run(source, output, *options)
+    assert live.returncode == 0, live.stderr
+    proof = json.loads(live.stdout)
+    proof["train_reader_probe"] = train_reader_probe.model_dump()
+    _finish_live_verification(json.dumps(proof))
     assert (proof["train_rows"], proof["val_rows"]) == (1, 1)
     _jsonl(output / "val_messages.jsonl", [_message(prompts[0], [image])])
     if fixed:

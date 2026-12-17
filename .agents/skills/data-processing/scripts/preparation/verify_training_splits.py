@@ -285,6 +285,39 @@ def media_aliases(shas: list[str], texts: list[str]) -> set[str]:
     return aliases
 
 
+class ImageOverlap:
+    """Track shared image content independently of duplicate model inputs."""
+
+    def __init__(self) -> None:
+        self.seen: dict[str, str] = {}
+        self.shared: set[str] = set()
+
+    def observe(self, aliases: set[str], split: str, *, disjoint: bool = False) -> None:
+        for alias in aliases:
+            if not alias.startswith("image:"):
+                continue
+            previous = self.seen.setdefault(alias, split)
+            if previous != split:
+                if disjoint:
+                    raise ValueError(f"Image also appears in {previous}")
+                self.shared.add(alias)
+
+    def report(self) -> dict:
+        if not self.shared:
+            return {}
+        return {
+            "image_overlap": {
+                "shared_images": len(self.shared),
+                "unique_images": len(self.seen),
+                "ratio": len(self.shared) / len(self.seen),
+                "warning": (
+                    "Scores on shared images may overstate generalization "
+                    "to unseen images."
+                ),
+            }
+        }
+
+
 def project_source_row(row: dict, fields: dict[str, str]) -> dict:
     row = dict(row)
     if image_path_field := fields.get("image_path_field"):
@@ -835,6 +868,7 @@ def verify(
     fingerprints: dict[str, str] = {}
     seen_train: dict[str, str | None] = {}
     seen_val: set[str] = set()
+    overlap = ImageOverlap()
     fixed_records: list[tuple[str, str]] | None = None
     for split in assigned:
         path = output / f"{split}_messages.jsonl"
@@ -873,6 +907,7 @@ def verify(
                     fields,
                     message_media=message_media,
                 )
+                overlap.observe(aliases, split)
                 media = {a for a in aliases if a.startswith("media:")}
                 joint = {
                     expected[a]
@@ -995,6 +1030,7 @@ def verify(
         "val_sha256": fingerprints.get("val"),
         "train_rows": len(assigned["train"]),
         "val_rows": len(assigned.get("val", [])),
+        **overlap.report(),
     }
 
 
@@ -1082,7 +1118,7 @@ def verify_existing_splits(
     answer_field: str = "gt",
     *,
     train_fields: dict[str, str] | None = None,
-    split_unit: str = "media",
+    split_unit: str = "record",
     decode_images: bool = False,
     group_fields: tuple[str, ...] = (),
     message_media: str = "inline",
@@ -1090,9 +1126,8 @@ def verify_existing_splits(
 ) -> dict:
     """Read existing training inputs without changing files or official splits.
 
-    ``media`` isolates each image across splits; ``record`` isolates image/question
-    inputs and permits shared images with different questions. Decoding is explicit
-    so metadata-only checks remain usable in environments without Pillow.
+    Always check model inputs. Older plans may also require disjoint images.
+    Decoding is explicit so metadata-only checks remain usable without Pillow.
     """
     if "train" not in splits or any(
         name not in {"train", "val", "test"} for name in splits
@@ -1109,7 +1144,7 @@ def verify_existing_splits(
     mount = mount.resolve(strict=True)
     seen_records: dict[str, tuple[str, int]] = {}
     seen_answers: dict[str, str] = {}
-    seen_media: dict[str, str] = {}
+    overlap = ImageOverlap()
     seen_groups: dict[str, str] = {}
     media_fingerprints: dict[str, str] = {}
     summary = {}
@@ -1181,12 +1216,7 @@ def verify_existing_splits(
                     previous_split = seen_groups.setdefault(digest(values), split)
                     if previous_split != split:
                         raise ValueError(f"Group also appears in {previous_split}")
-                if split_unit == "media":
-                    groups = {value for value in aliases if value.startswith("image:")}
-                    for group in groups:
-                        previous_split = seen_media.setdefault(group, split)
-                        if previous_split != split:
-                            raise ValueError(f"Image also appears in {previous_split}")
+                overlap.observe(aliases, split, disjoint=split_unit == "media")
         except (OSError, ValueError) as exc:
             raise ValueError(f"{split} ({path.name}) row {count or 1}: {exc}") from exc
         if count == 0:
@@ -1199,7 +1229,8 @@ def verify_existing_splits(
         "group_count": len(seen_groups),
         "message_media": message_media,
         "image_validation": "decoded" if decode_images else "bytes",
-        "unique_images": image_sha.cache_info().currsize,
+        "unique_images": len(overlap.seen),
+        **overlap.report(),
         "media_sha256": digest(sorted(media_fingerprints.items())),
         "train_fields": train_fields,
         "splits": summary,
@@ -1217,7 +1248,8 @@ def _existing_splits_cli() -> None:
     parser.add_argument("--prompt-field", default="user_prompt")
     parser.add_argument("--answer-field", default="gt")
     parser.add_argument("--train-fields", type=json.loads)
-    parser.add_argument("--split-unit", choices=("media", "record"), default="media")
+    # Accept the old explicit default, but never select image isolation in the CLI.
+    parser.add_argument("--split-unit", choices=("record",), help=argparse.SUPPRESS)
     parser.add_argument("--decode-images", action="store_true")
     parser.add_argument("--allow-train-oversampling", action="store_true")
     parser.add_argument("--group-fields", type=json.loads, default=[])
@@ -1237,7 +1269,6 @@ def _existing_splits_cli() -> None:
             args.answer_field,
             train_fields=args.train_fields,
             allow_train_oversampling=args.allow_train_oversampling,
-            split_unit=args.split_unit,
             decode_images=args.decode_images,
             group_fields=tuple(args.group_fields),
             message_media=args.message_media,
@@ -1311,6 +1342,9 @@ def main() -> None:
         allow_train_oversampling=args.allow_train_oversampling,
         message_media=args.message_media,
     )
+    # Both stored and live replay receipts have a strict, versioned schema.
+    if overlap := receipt.pop("image_overlap", None):
+        print(json.dumps({"image_overlap": overlap}), file=sys.stderr)
     if args.read_only:
         if args.approved_source:
             receipt["approved_source_member"] = approved_members(

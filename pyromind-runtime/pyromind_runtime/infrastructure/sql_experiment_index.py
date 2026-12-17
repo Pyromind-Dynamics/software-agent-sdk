@@ -16,7 +16,7 @@ from pyromind_runtime.infrastructure.sql_project_store import owner_key
 
 
 metadata = sa.MetaData()
-options = dict(mysql_engine="InnoDB", mysql_charset="utf8mb4")
+
 
 experiment_versions = sa.Table(
     "experiment_version_index",
@@ -35,7 +35,8 @@ experiment_versions = sa.Table(
     sa.Column("archive_ref", sa.Text, nullable=False),
     sa.Column("document", sa.JSON, nullable=False),
     sa.Index("ix_experiment_versions_owner", "owner_key", "project_id"),
-    **options,
+    mysql_engine="InnoDB",
+    mysql_charset="utf8mb4",
 )
 
 experiment_metric_rows = sa.Table(
@@ -59,13 +60,38 @@ experiment_metric_rows = sa.Table(
     sa.Column("value", sa.Double, nullable=False),
     sa.Column("selected", sa.Boolean, nullable=False),
     sa.Index("ix_experiment_metrics_version", "index_id"),
-    **options,
+    mysql_engine="InnoDB",
+    mysql_charset="utf8mb4",
 )
 
 
 class SQLExperimentIndex:
     def __init__(self, engine: Engine):
         self.engine = engine
+
+    def purge(self, owner: PlanOwner, task_ids: set[str] | None = None) -> None:
+        with write_transaction(self.engine) as conn:
+            rows = conn.execute(
+                sa.select(
+                    experiment_versions.c.index_id, experiment_versions.c.document
+                ).where(experiment_versions.c.owner_key == owner_key(owner))
+            )
+            ids = [
+                key
+                for key, doc in rows
+                if task_ids is None or doc["execution"].get("task_id") in task_ids
+            ]
+            if ids:
+                conn.execute(
+                    experiment_metric_rows.delete().where(
+                        experiment_metric_rows.c.index_id.in_(ids)
+                    )
+                )
+                conn.execute(
+                    experiment_versions.delete().where(
+                        experiment_versions.c.index_id.in_(ids)
+                    )
+                )
 
     def save(
         self,

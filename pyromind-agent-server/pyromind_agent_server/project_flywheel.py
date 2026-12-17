@@ -17,6 +17,7 @@ from pyromind_agent_server.echomind_batch_archive import archive_tracer_batch
 from pyromind_agent_server.echomind_batch_schedule import PlatformBatchScheduleRuntime
 from pyromind_agent_server.echomind_deployments import build_manual_deployment_service
 from pyromind_agent_server.echomind_graph_runs import GraphRunStore
+from pyromind_agent_server.echomind_lifecycle import ProjectLifecycle
 from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
 from pyromind_agent_server.echomind_platform_tracer import is_platform_tracer_script
 from pyromind_agent_server.echomind_platform_tracer_batches import (
@@ -44,6 +45,7 @@ from pyromind_agent_server.echomind_storage import (
     read_model,
     write_model,
 )
+from pyromind_agent_server.echomind_storage_cleanup import build_storage_deleter
 from pyromind_agent_server.echomind_tracer_admin import load_tracer_admin_key
 from pyromind_agent_server.evaluation_storage import build_evaluation_storage
 from pyromind_common.sdk.utils.cipher import Cipher
@@ -108,6 +110,7 @@ class ProjectFlywheelServices:
         self.cipher = cipher
         self.recorded_storage = recorded_storage
         self.projects = ProjectStore(projects_root)
+        self.lifecycle = ProjectLifecycle(self)
         self.report_service = ProjectModelReports(
             GraphModelReportStore(
                 projects_root,
@@ -580,12 +583,23 @@ class ProjectFlywheelServices:
         self, project_id: str, request: DeploymentRequest, context: RequestContext
     ) -> DeploymentRecord:
         context = self._context(project_id, context)
+
+        def resolve(pid: str, candidate_id: str) -> DeploymentCandidate:
+            selected = self._candidate(pid, candidate_id)
+            storage = build_storage_deleter(
+                owner_user_id=context.user_id,
+                cluster=context.x_cluster or "",
+                request=context,
+            )
+            uri = storage.persist_model(pid, candidate_id, selected.model_uri)
+            return selected.model_copy(update={"model_uri": uri})
+
         with build_manual_deployment_service(
             projects_root=self.root,
             project_id=project_id,
             context=context,
             credential_store=self.credential_store,
-            resolve_candidate=self._candidate,
+            resolve_candidate=resolve,
             cipher=self.cipher,
         ) as service:
             return service.start(project_id, request)

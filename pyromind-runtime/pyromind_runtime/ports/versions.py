@@ -18,6 +18,15 @@ from pyromind_runtime.domain.versions import (
 class VersionStore(Protocol):
     """Product Store sub-port for the version ledger."""
 
+    def purge(
+        self,
+        conversation_id: str,
+        user_id: str,
+        *,
+        version_ids: set[str] | None = None,
+        task_ids: set[str] | None = None,
+    ) -> None: ...
+
     def recovery_scopes(self) -> list[str]: ...
 
     def bound_project(self, conversation_id: str) -> VersionProject | None:

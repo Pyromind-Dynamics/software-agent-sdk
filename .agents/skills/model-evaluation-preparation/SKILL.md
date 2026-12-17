@@ -25,7 +25,8 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 ## 训练前 Init
 
-训练后要比较 checkpoint 时，先选定一份与训练数据隔离的固定验证集。SFT、规则 RL 和冻结 Reward 的 RL 都遵循此约定。
+训练后要比较 checkpoint 时，先选定一份与训练集没有重复模型输入的固定验证集。SFT、规则 RL 和冻结 Reward 的 RL 都遵循此约定。
+同图不同问允许跨集，报告共图比例和泄漏风险。仅当用户明确要求在未见图片上评测时，另行核对图片隔离，调整划分前先确认。
 基模 Init 和每个 checkpoint 都使用这份完整清单、相同输入映射和任务指令。
 基模用于筛选训练错例的预测单独保存，不用训练集或其中的错例替换验证集。
 若用户指定的基模评测集文件名为 `test.jsonl`，且用途是比较各轮候选，就按固定验证集使用，
@@ -175,7 +176,7 @@ Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用�
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
 同轮更换数据、训练配置或验收范围时，用 `set_iteration_plan(revise_current_round=true)`
 提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
-冻结 GRPO 的 Train 填 `training_data`（划分键 `train`、`val`，实际字段、collator 和划分单位）；
+冻结 GRPO 的 Train 填 `training_data`（划分键 `train`、`val`，实际字段和 collator）；
 选模引用同一验证集。仅验证时报告依赖验证结果，省去独立测试及其依赖。
 
 ## 可审阅计划
@@ -215,12 +216,11 @@ SFT 任务用 `training_data` 声明实际训练输入，例如：
 Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；存在性在依赖完成后核验，不填“由 Dataset 产出”等描述。
 
 ```json
-{"splits":{"train":"/workspace/datasets/run/train.jsonl","val":"/workspace/datasets/run/val.jsonl"},"train_fields":{"image_field":"images","user_prompt_field":"user_prompt","assistant_response_field":"response"},"split_unit":"record"}
+{"splits":{"train":"/workspace/datasets/run/train.jsonl","val":"/workspace/datasets/run/val.jsonl"},"train_fields":{"image_field":"images","user_prompt_field":"user_prompt","assistant_response_field":"response"}}
 ```
 
 `train_fields` 对应实际训练读取字段；消息格式用 `{"messages_field":"messages"}`。
-`split_unit="record"` 按模型输入判重，包括图片顺序、system 和历史上下文，不用 ID 或最终答案区分相同输入；任务要求图片跨集隔离时用 `"media"`。
-可选 `group_fields` 指定业务隔离组，多字段组成联合分组键；不声明时不额外按业务 ID 隔离。
+校验脚本统一按实际输入判重，含图片顺序、系统提示和对话历史，忽略 ID 和最终答案。仅按用户明确要求用 `group_fields` 追加业务分组隔离。
 提示字段按实际读取器配置，可省略或留空，不补造问题。自定义 collator 使用独立图片列时，声明 `collator_entry` 与 `message_media="top_level"`，并在 Dataset 的 `run_pipeline_locally` / `prepare_pipeline` 中传相同 `message_media`。
 该配置核验结构和实际提交入口，不执行任意自定义 collator，也不替代模型 processor 的训练兼容性试跑。
 `training_data.splits` 只声明训练实际读取的划分，val/test 可省略。仅 Eval 读取验证集时，Train 仍在 `inputs` 引用 `training_validation`。已有数据由 Runtime 在 Prepare 只读校验；

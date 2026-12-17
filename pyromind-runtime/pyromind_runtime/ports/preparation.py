@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.experiment_plans import PlanOwner
+from pyromind_runtime.domain.experiment_plans import ExperimentContext, PlanOwner
 from pyromind_runtime.domain.preparation import (
     IterationReward,
     PreparationState,
@@ -51,6 +51,18 @@ class PreparationStore(Protocol):
     def invalidate(self, owner: PlanOwner, command_id: str) -> int | None: ...
 
     def project(self, owner: PlanOwner) -> ProjectView | None: ...
+
+    def storage_reference_plans(
+        self, owner: PlanOwner
+    ) -> tuple[ExperimentContext | None, tuple[ExperimentContext, ...]]: ...
+
+    def cleanup_plan(
+        self,
+        owner: PlanOwner,
+        *,
+        expected_revision: int | None = None,
+        remaining: PreparationState | None = None,
+    ) -> None: ...
 
     def approve_project_extension(
         self, owner: PlanOwner, expected_version: int

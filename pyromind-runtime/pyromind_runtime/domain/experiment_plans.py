@@ -166,7 +166,8 @@ class ExperimentTask(ContractModel):
     training_data: TrainingDataSpec | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="SFT or GRPO files, reader fields and split isolation rule. "
+        description="SFT or GRPO files and reader fields. "
+        "Duplicates are checked by model input. "
         "Required for SFT and same-round frozen GRPO revisions. "
         "Runtime verifies existing inputs before review.",
     )

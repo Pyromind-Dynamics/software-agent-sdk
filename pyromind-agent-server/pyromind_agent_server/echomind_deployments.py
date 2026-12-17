@@ -536,6 +536,7 @@ class PlatformDeploymentProvider:
         ):
             raise ValueError("Candidate Tracer no longer matches the verified stack")
         return TracerRuntime(
+            project_owned=True,
             resource_id=resource_id,
             endpoint=self.platform.endpoint(resource_id),
             admin_secret_ref=f"secret://echomind/{resource_id}/admin",
@@ -624,6 +625,56 @@ class PlatformDeploymentProvider:
         return _remove_resource(
             inference_api.delete, inference_api.get_job, target.resource_id
         )
+
+    @_private_sdk_request()
+    def offline(self, slot: RuntimeSlot, *, switched: bool) -> None:
+        """Release only proven, unshared resources. A missing job is a safe retry."""
+        serving, tracer = slot.serving_inference, slot.tracer
+        shared_inference, shared_tracer = set(), set()
+        for path in self.slots.projects_root.glob("*/runtime_slot.json"):
+            if path.parent.name == self.project_id:
+                continue
+            other = self.slots.load(path.parent.name)
+            if other.serving_inference:
+                shared_inference.add(other.serving_inference.resource_id)
+            if other.tracer:
+                shared_tracer.add(other.tracer.resource_id)
+                shared_inference.add(other.tracer.target_inference_resource_id)
+        if tracer and (tid := tracer.resource_id) and tid not in shared_tracer:
+            api = self.platform.client.echomind
+            job = _read_resource(api.get_job, tid)
+            if job and (
+                tracer.project_owned is True
+                or (
+                    tracer.project_owned is None
+                    and (switched or job.name == f"echomind-project-{self.project_id}")
+                )
+            ):
+                if job.job_id != tid or (
+                    job.api_url
+                    and serving
+                    and not _same_endpoint(job.api_url, serving.endpoint)
+                ):
+                    raise DeploymentConflictError("Tracer binding changed")
+                if not _remove_resource(api.delete, api.get_job, tid):
+                    raise DeploymentConflictError("Tracer is still stopping")
+        if (
+            serving
+            and (iid := serving.resource_id)
+            and iid not in shared_inference
+            and (slot.serving_inference_create or switched)
+        ):
+            inference = self.platform.client.inference
+            live = _read_resource(inference.get_job, iid)
+            if live:
+                if live.id != iid or live.model_path != serving.model_uri:
+                    raise DeploymentConflictError("Inference binding changed")
+                if self._inference_has_tracer(live, None):
+                    raise DeploymentConflictError(
+                        "Inference is still referenced by a Tracer"
+                    )
+                if not _remove_resource(inference.delete, inference.get_job, iid):
+                    raise DeploymentConflictError("Inference is still stopping")
 
     def _reserved_resource_ids(
         self, protected: DeploymentTarget

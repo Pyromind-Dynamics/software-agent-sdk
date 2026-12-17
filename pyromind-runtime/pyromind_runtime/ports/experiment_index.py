@@ -7,6 +7,8 @@ from pyromind_runtime.domain.experiments import ExperimentVersion
 
 
 class ExperimentIndex(Protocol):
+    def purge(self, owner: PlanOwner, task_ids: set[str] | None = None) -> None: ...
+
     def save(
         self,
         owner: PlanOwner,

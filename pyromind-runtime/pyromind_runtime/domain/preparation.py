@@ -231,9 +231,12 @@ class IterationRewardReview(ContractModel):
 class PreparationState(ContractModel):
     """Durable plan and review state."""
 
+    deleted_rounds: tuple[int, ...] = Field(default=(), exclude_if=lambda v: not v)
+    restored_sequence: int | None = Field(default=None, exclude_if=lambda v: v is None)
+
     @property
     def active_sequence(self) -> int:
-        return self.active_plan_sequence or self.revision
+        return self.restored_sequence or self.active_plan_sequence or self.revision
 
     iteration_reward_review: IterationRewardReview | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -417,6 +420,17 @@ class SetPreparationPlan(ContractModel):
         description="Defaults to this conversation's approved Reward for rubric_rl.",
     )
 
+    @field_validator("plan")
+    @classmethod
+    def check_training_inputs(cls, plan: ExperimentContext) -> ExperimentContext:
+        for task in plan.tasks:
+            if task.training_data and task.training_data.split_unit != "record":
+                raise ValueError(
+                    "Omit split_unit. Training data is checked by model input. "
+                    "Different questions on a shared image are allowed."
+                )
+        return plan
+
     @classmethod
     def __get_pydantic_json_schema__(
         cls, core_schema: CoreSchema, handler: GetJsonSchemaHandler
@@ -456,6 +470,7 @@ def deferred_training(previous: ExperimentContext, plan: ExperimentContext) -> b
 
 
 class ProjectView(ContractModel):
+    deleted_rounds: tuple[int, ...] = Field(default=(), exclude_if=lambda v: not v)
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     plan_extension_version: int = Field(
         default=0, ge=0, exclude_if=lambda value: value == 0

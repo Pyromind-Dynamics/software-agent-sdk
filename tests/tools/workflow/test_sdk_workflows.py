@@ -1912,9 +1912,11 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
                         "group_fields": ["document"]
                         if problem == "group_overlap"
                         else [],
-                        "split_unit": "media"
-                        if problem == "media_isolation"
-                        else "record",
+                        **(
+                            {"split_unit": "media"}
+                            if problem == "media_isolation"
+                            else {}
+                        ),
                     },
                 }
             ]
@@ -1961,6 +1963,8 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
         )
     elif problem == "changed_reader":
         graph["nodes"][0]["data"]["config"]["system_prompt_field"] = "system"
+    if problem is None:
+        sdk_workflows._check_sft_training_data(graph)
     if problem:
         with pytest.raises(ValueError):
             submit_workflow(direct_sdk, graph, out_id="signed-context")

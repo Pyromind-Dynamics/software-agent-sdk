@@ -6,8 +6,17 @@ from pathlib import PurePosixPath
 
 
 AGENT_STORAGE_ROOT = "/.pyromind-agent"
+ADOPTED_MODEL_ROOT = "/datasets/echomind"
 PUBLIC_WORKSPACE_DIRNAME = "public_data"
 WORKSPACE_ROOT = "/workspace"
+
+
+def is_adopted_model_path(path: str) -> bool:
+    """Recognize current and legacy model directories in Storage API paths."""
+    location = PurePosixPath(path)
+    return location.is_relative_to(ADOPTED_MODEL_ROOT) or location.is_relative_to(
+        "/models/echomind"
+    )
 
 
 class StoragePathError(ValueError):

@@ -493,7 +493,7 @@ class Preparations:
                     raise ValueError(
                         f"{'SFT' if training_method == 'sft' else 'Train'} task "
                         f"{planned.id} requires training_data: "
-                        "files, reader fields and split_unit"
+                        "files and reader fields"
                     )
                 if training_method == "rubric_rl":
                     validate_frozen_validation(plan, planned)
@@ -552,6 +552,7 @@ class Preparations:
         updated = current.model_copy(
             update={
                 "plan": plan,
+                "restored_sequence": None,
                 "entry_task": entry,
                 "phase": "ready",
                 "review_pending": False,

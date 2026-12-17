@@ -51,6 +51,7 @@ from pyromind_agent_server.echomind_runtime_scheduler import (
     RuntimeGraphPoller,
 )
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
+from pyromind_agent_server.echomind_storage_cleanup import build_storage_deleter
 from pyromind_agent_server.echomind_tracer_admin import build_tracer_admin_cipher
 from pyromind_agent_server.echomind_tracer_observations import TracerObservationReader
 from pyromind_agent_server.evaluation_storage import (
@@ -232,6 +233,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         )
     preparation_store = build_experiment_plan_store()
     projects_root = Path(service.conversations_dir).parent / "projects"
+    credential_store = build_runtime_credential_store(projects_root, config)
     runtime = ConversationRuntime(
         service.conversations_dir,
         adapters,
@@ -270,10 +272,18 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
             recorded_storage=recorded_storage,
             projects_root=projects_root,
             conversations_dir=service.conversations_dir,
-            credential_store=build_runtime_credential_store(projects_root, config),
+            credential_store=credential_store,
             cipher=build_tracer_admin_cipher(config),
         ),
+        storage_deleter_factory=lambda owner_user_id, cluster, request: (
+            build_storage_deleter(
+                owner_user_id=owner_user_id,
+                cluster=cluster,
+                request=request,
+            )
+        ),
     )
+    runtime.recover_storage_cleanups()
     if os.getenv("PYROMIND_TASK_MONITOR_ENABLED", "1") == "1":
         runtime.task_monitor = TaskMonitor(
             SQLiteTaskMonitorStore(service.conversations_dir / ".task-monitor.sqlite3"),

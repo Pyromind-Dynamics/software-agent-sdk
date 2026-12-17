@@ -4,6 +4,8 @@ from typing import Literal
 
 
 type ProductErrorCode = Literal[
+    "storage_cleanup_unavailable",
+    "storage_cleanup_missing_cluster",
     "legacy_harness_retired",
     "plan_store_unavailable",
     "conversation_not_found",

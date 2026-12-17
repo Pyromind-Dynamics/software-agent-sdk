@@ -299,6 +299,31 @@ class SnapshotProjector:
         )
         return snapshot.model_copy(update={"experiment_queue": queue})
 
+    def _on_project_changed(
+        self, snapshot: ConversationSnapshot, event: ProductEvent
+    ) -> ConversationSnapshot:
+        deleted = event.payload.get("deleted_sequences")
+        if not isinstance(deleted, list):
+            return snapshot
+        task_ids = event.payload.get("removed_tasks")
+        if not isinstance(task_ids, list):
+            task_ids = []
+        return snapshot.model_copy(
+            update={
+                "experiment_executions": tuple(
+                    r
+                    for r in snapshot.experiment_executions or ()
+                    if r.plan_sequence not in deleted
+                ),
+                "stage_analyses": tuple(
+                    j for j in snapshot.stage_analyses if j.plan_sequence not in deleted
+                ),
+                "external_tasks": tuple(
+                    t for t in snapshot.external_tasks if t.task_id not in task_ids
+                ),
+            }
+        )
+
     def _on_project_stage_analysis_changed(
         self, snapshot: ConversationSnapshot, event: ProductEvent
     ) -> ConversationSnapshot:
