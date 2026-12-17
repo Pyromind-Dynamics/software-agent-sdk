@@ -4,6 +4,8 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
+from alembic import command
+from alembic.config import Config
 from sqlalchemy.engine import URL, make_url
 
 from pyromind_runtime.infrastructure.sql_database import create_database_engine
@@ -11,6 +13,7 @@ from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PRE2_SQLITE_PATH = "/workspace/experiments/experiments.sqlite3"
 
 
 def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | None:
@@ -51,6 +54,18 @@ def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | 
     return url
 
 
+def upgrade_plan_database(url: URL) -> None:
+    config = Config()
+    config.set_main_option(
+        "script_location", str(Path(__file__).with_name("plan_migrations"))
+    )
+    config.attributes["database_url"] = url
+    command.upgrade(config, "head")
+
+
 def build_experiment_plan_store() -> SQLPreparationStore | None:
     url = resolve_database_url()
+    if url is None and os.getenv("APP_ENV") == "pre2":
+        url = URL.create("sqlite", database=PRE2_SQLITE_PATH)
+        upgrade_plan_database(url)
     return SQLPreparationStore(create_database_engine(url)) if url else None
