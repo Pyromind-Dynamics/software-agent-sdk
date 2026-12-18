@@ -422,6 +422,7 @@ from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisResult,
 )
 from pyromind_runtime.domain.storage_paths import (
+    AGENT_STORAGE_ROOT,
     from_storage_api_path,
     is_adopted_model_path,
     normalize_workspace_path,
@@ -15517,20 +15518,32 @@ class ConversationRuntime:
         inventory: ConversationStorageInventory,
         scope: CleanupScope,
     ) -> ConversationStorageInventory:
+        # Only a confirmed whole-project deletion owns these directories.
+        # Plan inputs and references (including other conversations) inside
+        # them must not split a directory delete into individual requests.
+        roots = {inventory.workspace} | {
+            f"{AGENT_STORAGE_ROOT}/projects/{UUID(pid)}" for pid in scope.projects
+        }
+
+        def outside_roots(path: str) -> bool:
+            return not _path_overlaps(path, roots)
+
         protected = set(inventory.plan_input_paths)
         if self._preparations and store.preparation_policy() is not None:
             state = self._preparations.store.get(store.plan_owner())
             protected.update(
                 p for r in state.plan_history for p in _input_paths(r.plan)
             )
-        references = set(inventory.referenced_by_other_plans)
-        candidates = {
-            inventory.workspace,
-            *inventory.registered_outside_workspace,
-            *scope.owned,
+        protected = {p for p in protected if outside_roots(p)}
+        references = {
+            p for p in inventory.referenced_by_other_plans if outside_roots(p)
         }
+        outside_outputs = tuple(
+            filter(outside_roots, inventory.registered_outside_workspace)
+        )
+        candidates = set(outside_outputs).union(filter(outside_roots, scope.owned))
         external = set(scope.protected)
-        if self._preparations:
+        if candidates and self._preparations:
             _, others = self._preparations.store.storage_reference_plans(
                 store.plan_owner()
             )
@@ -15538,12 +15551,14 @@ class ConversationRuntime:
         references.update(
             p
             for p in external
-            if is_adopted_model_path(p) or _path_overlaps(p, candidates)
+            if is_adopted_model_path(p)
+            or (outside_roots(p) and _path_overlaps(p, candidates))
         )
         inventory = inventory.model_copy(
             update={
                 "plan_input_paths": tuple(sorted(protected)),
                 "referenced_by_other_plans": tuple(sorted(references)),
+                "registered_outside_workspace": outside_outputs,
             }
         )
         items, _ = build_storage_cleanup_items(snapshot, inventory)
@@ -15552,8 +15567,9 @@ class ConversationRuntime:
                 update={"protected": tuple(sorted(references | protected))}
             )
         )
-        paths = set(safe.owned) | {i.path for i in items if i.action == "delete"}
-        unknown = set(safe.unknown) | {
+        paths = {p for p in safe.owned if p in roots or outside_roots(p)}
+        paths.update(i.path for i in items if i.action == "delete")
+        unknown = {p for p in safe.unknown if outside_roots(p)} | {
             i.path for i in items if i.status == "unverified"
         }
         check = scope.model_copy(
@@ -15731,13 +15747,6 @@ class ConversationRuntime:
                     plan = main_snapshot.project.plan
                 if plan is None and main_snapshot.preparation:
                     plan = main_snapshot.preparation.plan
-                inventory = conversation_storage_inventory(
-                    main_snapshot, plan, other_plans
-                )
-                items, protected_in_workspace = build_storage_cleanup_items(
-                    main_snapshot, inventory
-                )
-
                 prep_cluster: str | None = None
                 if self._preparations is not None:
                     prep_proj = await self._plan_io(
@@ -15774,9 +15783,14 @@ class ConversationRuntime:
                             inventory.blocked or "清理范围已变化，请重新预览。",
                         )
                     self._storage_deleter_factory(context.user_id, cluster, context)
-                    items, protected_in_workspace = build_storage_cleanup_items(
-                        main_snapshot, inventory
+                else:
+                    inventory = conversation_storage_inventory(
+                        main_snapshot, plan, other_plans
                     )
+                items, protected_in_workspace = build_storage_cleanup_items(
+                    main_snapshot, inventory
+                )
+                if inventory.delete_paths:
                     paths = {item.path for item in items}
                     items += tuple(
                         StorageCleanupItem(

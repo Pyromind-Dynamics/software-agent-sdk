@@ -25,7 +25,11 @@ from pyromind_runtime.domain.echomind_deployments import (
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
-from pyromind_runtime.domain.experiment_plans import PlanConflictError
+from pyromind_runtime.domain.experiment_plans import (
+    ExperimentContext,
+    PlanConflictError,
+    PlanResource,
+)
 
 from .test_conversation_storage_cleanup import FakeDeleter, _seed_conversation
 from .test_iteration_plan import next_request
@@ -235,6 +239,57 @@ async def test_flywheel_round_and_project_cleanup(flywheel):
     assert status.status == "completed", status.error
     assert not (service.root / pid).exists()
     assert store.is_workspace_archived()
+    await runtime.close()
+
+
+async def test_confirmed_project_cleanup_deletes_private_directories_once(
+    flywheel, preparation_setup
+):
+    runtime, _, pid, cid, context, storage, store = setup_project(flywheel)
+    sql, other, _ = preparation_setup
+    runtime._preparations = Preparations(sql)
+    workspace = f"/.pyromind-agent/{cid}"
+    archive = f"/.pyromind-agent/projects/{pid}"
+    predictions = f"{workspace}/public_data/init/predictions.jsonl"
+    raw = "/datasets/source/train.jsonl"
+    neighbor = f"{workspace}-other/public_data/train.jsonl"
+    for owner, paths in (
+        (store.plan_owner(), (raw, neighbor, f"{workspace}/public_data/train.jsonl")),
+        (other, (predictions, f"{archive}/dev/report.json")),
+    ):
+        sql.initialize(owner)
+        sql.ensure_identity(owner, context.x_cluster)
+        state = sql.get(owner)
+        plan = ExperimentContext(
+            resources=tuple(
+                PlanResource(id=str(i), name="Input", storage_path="/workspace" + path)
+                for i, path in enumerate(paths)
+            )
+        )
+        sql.save(
+            owner,
+            state.model_copy(update={"plan": plan, "phase": "ready"}),
+            state.revision,
+        )
+
+    other_plan = sql.get(other).plan
+    preview = await runtime.preview_echomind_storage_cleanup(cid, context)
+    assert set(preview.delete_paths) == {workspace, archive}
+    assert set(preview.plan_input_paths) == {raw, neighbor}
+    assert not preview.referenced_by_other_plans
+    await runtime.start_echomind_storage_cleanup(
+        cid,
+        context,
+        confirmation=preview.confirmation,
+        persisted_cluster_lookup=store.load_x_cluster,
+    )
+    if task := runtime._storage_cleanup_tasks.get(cid):
+        await task
+    status = await runtime.get_echomind_storage_cleanup_status(cid, context)
+    assert status.status == "completed", status.error
+    assert sorted(storage.calls) == sorted([(workspace, ()), (archive, ())])
+    assert {i.path for i in status.items if i.action == "retain"} == {raw, neighbor}
+    assert sql.get(other).plan == other_plan
     await runtime.close()
 
 
