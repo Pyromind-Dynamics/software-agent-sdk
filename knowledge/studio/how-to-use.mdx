@@ -3,7 +3,7 @@ title: Studio
 description: 在 PyroMind 控制台使用 Training Studio 创建、编辑、保存和运行可视化工作流。
 ---
 
-Training Studio 是 PyroMind 控制台提供的可视化工作流编辑器。您可在画布中编排数据、模型、配置、训练、评估及推理节点，并将工作流保存为可复用的 JSON 文件。
+Training Studio 是 PyroMind 控制台提供的可视化工作流编辑器。您可以在画布中编排数据、模型、配置、训练、评估及推理节点。EchoMind 和 SDK 使用 Python DSL 在 `workflow.py` 中描述节点、参数与连线。
 
 ## 前置条件
 
@@ -37,23 +37,23 @@ Training Studio 是 PyroMind 控制台提供的可视化工作流编辑器。您
 
 1. **准备运行环境**：创建并进入 [JupyterLab 实例](/zh/docs/jupyterlab/how-to-use)，安装 `pyromind-sdk`，并配置 `PYROMIND_API_KEY`。
 2. **创建自定义节点**：可在 Studio 页面通过向导创建节点，亦可在 JupyterLab 中通过 SDK 注册节点。详见 [添加自定义节点](/zh/docs/studio/custom-nodes)。
-3. **打开 Studio 画布**：进入 **Studio**，新建空白工作流，或导入既有 JSON 工作流作为起点。
+3. 在 **Studio** 新建空白工作流，或打开已保存的工作流。
 4. **添加系统节点**：自节点库添加数据、模型、配置、训练、推理或工具类节点。
 5. **添加自定义节点**：在节点库中检索已注册节点，将其拖入画布，并接入上下游节点。
 6. **连接数据流**：将上游节点输出连接至下游节点输入。例如，将数据预处理节点输出连接至数据集配置节点，再连接至训练节点。
 7. **配置参数**：填写数据路径、模型路径、输出路径、GPU 数量、GPU 型号及训练超参数。
-8. **保存工作流**：单击 **Save** 保存至服务端，或单击 **Export Json** 导出本地备份。
+8. 单击 **Save** 保存工作流至服务端。
 9. **运行与监控**：单击 **Run** 提交任务，在 **Task management** 中查看任务状态、任务详情、节点费用、日志及输出。
-10. **复用结果**：任务完成后，打开结果工作流查看节点输出；可克隆工作流继续迭代，或导出 JSON 供团队共享。
+10. 任务完成后，打开结果工作流查看节点输出。可克隆工作流继续迭代，或与团队共享对应的 DSL 源文件。
 
 常见应用场景如下：
 
 | 目标 | 推荐流程 |
 |------|----------|
-| 使用系统节点完成训练 | 导入示例 JSON → 修改数据与模型参数 → 保存 → 运行 |
+| 使用系统节点完成训练 | 选择 DSL 示例 → 修改数据与模型参数 → 校验 → 提交 |
 | 在训练前加入自定义预处理 | 创建自定义预处理节点 → 在 Studio 中添加节点 → 接入数据配置节点上游 → 运行 |
 | 在推理后加入自定义后处理 | 创建自定义后处理节点 → 接入推理节点输出下游 → 保存并运行 |
-| 复用团队工作流 | 导入 JSON 或打开服务端工作流 → 修改参数 → 通过 **Save As** 另存为新工作流 |
+| 复用团队工作流 | 复制团队的 DSL 并按需调整，或在画布打开服务端工作流后通过 **Save As** 另存 |
 
 ### 工作流基本操作演示
 
@@ -66,20 +66,26 @@ Training Studio 是 PyroMind 控制台提供的可视化工作流编辑器。您
 
 ## 第二步：创建或打开工作流
 
-### Example Workflows
+### 工作流 DSL 示例
 
-Studio 提供一组官方示例工作流。建议先导入示例，再依据实际数据、模型及资源配置调整相关参数。
+按任务选择示例。每个示例独立使用，路径、字段映射和训练参数需按实际任务调整。
 
-| 示例工作流 | 适用场景 | 下载 | 详细说明 |
-|------------|----------|------|----------|
-| Dataset Processing | 加载、转换和预处理数据集，生成可用于训练的数据配置。 | <a href="/resource/studio/jsons/dataset-processing.json" target="_blank" rel="noreferrer">dataset-processing</a> | [加载和预处理数据集](/zh/docs/studio/load-preprocess-dataset) |
-| SFT | 通过监督微调训练基线模型，并在训练完成后执行快速验证。 | <a href="/resource/studio/jsons/SFT.json" target="_blank" rel="noreferrer">SFT</a> | [SFT 监督微调](/zh/docs/studio/sft-training) |
-| DPO | 在 SFT 模型基础上，基于偏好对数据执行直接偏好优化。 | <a href="/resource/studio/jsons/DPO.json" target="_blank" rel="noreferrer">DPO</a> | [DPO 偏好对齐](/zh/docs/studio/dpo-training) |
-| GRPO | 在 SFT 模型基础上接入 reward 配置，执行 GRPO 强化学习训练。 | <a href="/resource/studio/jsons/GRPO.json" target="_blank" rel="noreferrer">GRPO</a> | [GRPO 强化学习训练](/zh/docs/studio/grpo-training) |
-| Validate-Reward | 在启动 GRPO 前，使用少量样本验证 reward 函数评分是否符合预期。 | <a href="/resource/studio/jsons/Validate-Reward.json" target="_blank" rel="noreferrer">Validate-Reward</a> | [编写 reward 函数](/zh/docs/studio/reward-function#验证-reward-函数) |
-| Benchmark | 对训练后的模型执行批量评估，并输出指标结果。 | <a href="/resource/studio/jsons/Benchmark.json" target="_blank" rel="noreferrer">Benchmark</a> | [模型的验证](/zh/docs/studio/model-validation) |
+| DSL 示例 | 适用场景 |
+|----------|----------|
+| [数据集处理](/zh/docs/studio/load-preprocess-dataset#dsl-示例) | 配置数据路径和字段映射，校验并预览样本。 |
+| [SFT 监督微调](/zh/docs/studio/sft-training#dsl-示例) | 训练基线模型，合并 LoRA 权重并进行快速验证。 |
+| [DPO 偏好对齐](/zh/docs/studio/dpo-training#dsl-示例) | 使用首选和拒绝回答对继续训练 SFT 模型。 |
+| [GRPO 强化学习](/zh/docs/studio/grpo-training#dsl-示例) | 接入奖励函数，按同一输入下候选回答的相对得分优化模型。 |
+| [Reward 验证](/zh/docs/studio/reward-function#dsl-示例) | 训练前用少量样本验证奖励函数的打分。 |
+| [Benchmark 评估](/zh/docs/studio/model-validation#dsl-示例) | 在固定评估集上批量推理并输出指标报告。 |
 
-导入示例后，请重点核对数据路径、模型路径、输出路径、GPU 型号、GPU 数量及训练超参数。**请勿直接使用示例参数提交生产任务。**
+### 编写和校验 DSL
+
+1. 在 `workflow.py` 中直接声明节点，每个节点使用唯一的 `id`。参数可填具体值，或引用上游节点的输出，如 `model_path=base.model_path`。无需导入节点类或在本地执行该文件。
+2. 核对数据、模型和输出路径。示例中的 `GPU_MODEL` 是占位符，需按当前集群可用型号替换，并核对 GPU 数量和训练参数。
+3. EchoMind 默认将画布 DSL 写入 `public_data/workflow_canvas/workflow.py`。用 [`validate_workflow_dsl`](../sdk/agent-operations.mdx#工作流校验) 校验，修改后重新校验。需要执行时，使用同一次校验的源文件和回执[提交工作流](../sdk/agent-operations.mdx#提交工作流)。
+
+独立 SDK 脚本可参见 [执行训练工作流](/zh/docs/sdk/training-workflow)。手动搭建时，可按教程的节点和连线在画布上配置。
 
 ### 新建空白工作流
 
@@ -88,23 +94,13 @@ Studio 提供一组官方示例工作流。建议先导入示例，再依据实�
 3. 将节点添加至画布。
 4. 配置节点参数，并连接输入/输出端口。
 
-### 导入工作流 JSON
-
-您可导入本地 JSON 文件，或将 JSON 文件拖拽至画布。
-
-1. 自 [Example Workflows](#example-workflows) 下载示例工作流 JSON 文件。
-2. 在 Studio 中打开工作流菜单。
-3. 单击 **Import from json**，并选择目标 JSON 文件。
-
-![Studio 导入工作流](/resource/studio/imgs/studio_import.png)
-
 ### 从图片导入工作流
 
 若工作流图片中包含可解析的工作流数据，可单击 **Import from Image**，选择图片并恢复对应画布。
 
 ### 管理已保存工作流
 
-单击 **Import from json** 或工作流列表入口后，可检索服务端已保存的工作流。
+打开工作流列表，可检索服务端已保存的工作流。
 
 ![Studio 工作流列表](/resource/studio/imgs/studio_workflow_list.png)
 
@@ -247,12 +243,9 @@ Studio 支持将工作流保存至服务端，亦支持导出为本地文件或�
 | 操作 | 说明 |
 |------|------|
 | **New** | 新建空白工作流标签页。 |
-| **Import from json** | 自本地 JSON 文件导入完整工作流；亦可将 JSON 文件拖拽至画布。 |
 | **Import from Image** | 自包含工作流数据的图片中恢复画布。 |
-| **Import workflow data** | 粘贴 `nodes` 与 `edges` 格式的工作流 JSON 数据并导入。 |
 | **Save** | 保存当前工作流；若为首次保存，须输入文件名。 |
-| **Save As** | 将当前工作流另存为新的服务端 JSON 文件。 |
-| **Export Json** | 将当前工作流导出为本地 JSON 文件；后续可通过 **Import from json** 再次导入。 |
+| **Save As** | 在服务端另存为新工作流。 |
 | **Export Image** | 将当前画布导出为 PNG 图片，适用于文档记录、共享或连线排查。 |
 | **Export Core Node** | 导出核心节点相关信息，用于复用节点配置或排查节点定义问题。 |
 | **Export All Node Images** | 批量导出当前画布中全部节点的图片。 |
@@ -358,7 +351,7 @@ Studio 支持将工作流保存至服务端，亦支持导出为本地文件或�
 
 ### 为什么无法修改某个工作流？
 
-任务结果工作流及标记为只读的工作流不可直接编辑。您可克隆该工作流，或导出 JSON 后重新导入为新工作流。
+任务结果工作流及标记为只读的工作流不可直接编辑。可克隆该工作流，或复制对应的 DSL 源文件并在副本上修改。
 
 ### 为什么节点无法连接？
 

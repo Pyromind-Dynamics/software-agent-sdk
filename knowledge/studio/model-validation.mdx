@@ -13,17 +13,35 @@ description: 在 Studio 中验证 SFT / DPO / GRPO 训练后的模型效果，�
 | 方式 | 适用场景 |
 |------|----------|
 | Benchmark 工作流 | 在固定评估集上批量调用推理 API，输出准确率等指标报告（推荐） |
-| SFT 内置快速验证 | 训练完成后通过 **Merge LoRA** → **Inference (VLLM)** → **LLM Test** 快速抽检（见 [SFT 监督微调 — 训练后快速验证](/zh/docs/studio/sft-training#训练后快速验证)） |
+| SFT 训练后快速验证 | 训练完成后通过 **Merge LoRA** → **Inference (VLLM)** → **LLM Test** 快速抽检（见 [SFT 监督微调 — 训练后快速验证](/zh/docs/studio/sft-training#训练后快速验证)） |
 | 验证集分支 | 在工作流中保留验证集，对比预测与标签 |
 | 人工抽检 | 检查格式、逻辑与安全等难以自动量化的方面 |
 
 ## 使用 Benchmark 工作流评估
 
-### 导入工作流
+### DSL 示例
 
-1. 下载 Benchmark 工作流：<a href="/resource/studio/jsons/Benchmark.json" target="_blank" rel="noreferrer">Benchmark</a>
-2. 将 JSON 文件拖入 Studio 画布。
-3. 按下方说明配置各节点参数。
+以下示例用已转换的 GSM8K 评估集抽检 10 条样本。替换文件路径、待评估模型目录和报告输出目录，将 `GPU_MODEL` 改为集群可用型号，再[校验 DSL](/zh/docs/studio/how-to-use#编写和校验-dsl)。
+
+```python
+fields = DatasetConfigBuilderTextNode(id="01", user_prompt_field="question", assistant_response_field="answer")
+data = DatasetConfigBuilderNode(
+    id="02", train_data_path="/workspace/datasets/gsm8k/test.jsonl",
+    dataset_kind_config=fields.dataset_kind_config,
+)
+inference = VLLMInference(
+    id="03", model_path="/workspace/models/sft-merged", port=3000,
+    gpu_count=1, gpu_product="GPU_MODEL",
+)
+metric = MetricsConfigBuilderNode(id="04", entry="compute_gsm8k", name="acc")
+benchmark = ModelEvalApiNode(
+    id="05", endpoint=inference.endpoint, endpoint_api_key="empty", endpoint_model="default",
+    dataset_config=data.dataset_config, metrics_config=metric.metrics_config,
+    output_path="/workspace/evaluation/gsm8k/sft", max_samples=10,
+)
+```
+
+这里的 `train_data_path` 是数据配置节点的文件入口，传入的是评估集。全量评估时设置 `max_samples=0`，不同模型使用独立的报告目录。
 
 ![Benchmark 评估工作流](/resource/studio/imgs/Benchmark.png)
 
@@ -83,7 +101,7 @@ flowchart TB
 | `user_prompt_field` | 输入字段（GSM8K 示例：`question`） |
 | `assistant_response_field` | 标签字段（GSM8K 示例：`answer`） |
 
-将 **Join Path** 拼接后的路径连接到 **Dataset Config Builder** 的 `train_data_path`。
+将评估用 JSONL 的实际路径传给 **Dataset Config Builder** 的 `train_data_path`。若源文件为 Parquet，先按[格式转换步骤](/zh/docs/studio/load-preprocess-dataset#预处理与格式转换)生成 JSONL。
 
 **推理服务** — 在 **Inference (VLLM)** 节点中配置：
 
@@ -190,7 +208,7 @@ def compute_accuracy(
 
 ## 训练后快速验证
 
-SFT 工作流内置训练后快速验证链路，详见 [SFT 监督微调 — 训练后快速验证](/zh/docs/studio/sft-training#训练后快速验证)。
+可在 SFT 权重合并后追加推理和抽检节点，详见 [SFT 监督微调 — 训练后快速验证](/zh/docs/studio/sft-training#训练后快速验证)。
 
 ## 其他验证方式
 

@@ -12,11 +12,30 @@ description: 在 SFT 模型基础上，使用 DPO（直接偏好优化）工作�
 
 **DPO（Direct Preference Optimization）** 直接利用偏好对数据优化模型，无需单独训练 reward 模型。相比 GRPO，DPO 更适合已有明确偏好标注（chosen vs rejected）的场景。
 
-## 导入 DPO 工作流
+## DSL 示例
 
-1. 下载 DPO 工作流：<a href="/resource/studio/jsons/DPO.json" target="_blank" rel="noreferrer">DPO</a>
-2. 将 JSON 文件拖入 Studio 画布。
-3. 按下方说明配置各节点参数。
+以下示例从合并后的 SFT 模型开始单卡 LoRA 训练。核对偏好对的字段名、模型目录和输出路径，将 `GPU_MODEL` 替换为集群可用型号，再[校验 DSL](/zh/docs/studio/how-to-use#编写和校验-dsl)。
+
+```python
+fields = DatasetConfigBuilderTextNode(
+    id="01", user_prompt_field="user_prompt",
+    assistant_response_field="gt", rejected_field="rejected_answer",
+)
+data = DatasetConfigBuilderNode(
+    id="02", train_data_path="/workspace/datasets/alpaca-gpt4-llm-demo/alpaca_gpt4_demo.dpo.jsonl",
+    dataset_kind_config=fields.dataset_kind_config,
+)
+model = ModelConfigBuilderNode(id="03", model_path="/workspace/models/sft-merged")
+lora = LoraConfigBuilderNode(id="04", lora_rank=8)
+params = TrainingConfigBuilderNode(id="05", learning_rate=0.000001, save_total_limit=300)
+launch = AccelerateConfigBuilderNode(id="06", zero_stage=0)
+train = ModelTrainDPONode(
+    id="07", output_path="/workspace/training/dpo", gpu_count=1, gpu_product="GPU_MODEL",
+    dataset_config=data.dataset_config, model_config=model.model_config,
+    training_config=params.training_config, lora_config=lora.lora_config,
+    accelerate_config=launch.accelerate_config,
+)
+```
 
 ![DPO 训练工作流](/resource/studio/imgs/DPO.png)
 
@@ -42,7 +61,7 @@ DPO 工作流与 SFT 工作流结构类似，训练执行节点替换为 **DPO T
 | Dataset Config Builder | 汇总数据路径与 `dataset_kind_config` |
 | Model Config Builder | 加载 SFT checkpoint 作为初始策略（`model_path`） |
 | Lora Config Builder | LoRA rank、dropout、目标模块等 |
-| Training Config Builder | DPO 超参数（默认学习率 `1e-6`，batch size 2） |
+| Training Config Builder | DPO 超参数（示例学习率 `1e-6`，默认 batch size 2） |
 | DPO Training | 执行 DPO 偏好优化训练 |
 
 ## 典型连接方式
@@ -91,7 +110,7 @@ flowchart TB
 |------|------|------|
 | 初始模型 | Model Config Builder | SFT checkpoint 路径填入 `model_path` |
 | LoRA | Lora Config Builder | `lora_rank` 默认 8，推荐开启以降低显存占用 |
-| 学习率 | Training Config Builder | 通常低于 SFT 阶段（默认 `1e-6`） |
+| 学习率 | Training Config Builder | 通常低于 SFT 阶段（示例取 `1e-6`） |
 | Batch size | Training Config Builder | DPO 需同时加载 chosen 与 rejected，默认 batch size 2 |
 | 输出路径 | DPO Training | 设置 `output_path` 保存 checkpoint |
 

@@ -30,7 +30,7 @@ Reward 设计应满足：
 
 GRPO 工作流通过 **Reward Item Builder** 与 **Reward Config Builder** 节点挂载 reward 逻辑：
 
-1. 打开 GRPO 工作流（<a href="/resource/studio/jsons/GRPO.json" target="_blank" rel="noreferrer">GRPO</a>）。
+1. 参考 [GRPO 工作流 DSL](/zh/docs/studio/grpo-training#dsl-示例) 中的奖励节点配置。
 2. 在 **Reward Item Builder** 节点中配置每个 reward 项：
 
 | 参数 | 说明 |
@@ -50,7 +50,7 @@ GRPO 工作流通过 **Reward Item Builder** 与 **Reward Config Builder** 节�
 
 ### 内置 reward（System Entry）
 
-GRPO 工作流默认包含两个 **Reward Item Builder (System Entry)** 节点（Geometry VQA 场景）：
+Geometry VQA 示例使用两个 **Reward Item Builder (System Entry)** 节点。
 
 | `name` | `entry` | 说明 |
 |--------|---------|------|
@@ -108,11 +108,24 @@ def geometry_vqa_answer_reward(
 
 在启动 GRPO 训练前，推荐使用 **Validate-Reward** 工作流，用少量样本快速验证 reward 配置与打分逻辑是否正确。
 
-### 导入工作流
+### DSL 示例
 
-1. 下载 Validate-Reward 工作流：<a href="/resource/studio/jsons/Validate-Reward.json" target="_blank" rel="noreferrer">Validate-Reward</a>
-2. 将 JSON 文件拖入 Studio 画布。
-3. 按下方说明配置各节点并运行。
+以下示例使用与 GRPO 训练一致的两个内置奖励项。两条回答的格式相同，第一条答案正确，第二条错误，便于单独检查答案得分。
+
+```python
+format_score = RewardItemBuilderNode(id="01", entry="geometry_vqa_thinking_reward", name="thinking_tags")
+answer_score = RewardItemBuilderNode(id="02", entry="geometry_vqa_answer_reward", name="answer_acc")
+reward = RewardConfigBuilderNode(
+    id="03", reward_item_1=format_score.reward_item, reward_item_2=answer_score.reward_item,
+)
+check = ModelValidateRewardNode(
+    id="04", reward_config=reward.reward_config,
+    ground_truths="<think>...</think><answer>22</answer>\n<think>...</think><answer>2</answer>",
+    completions="<think>...</think><answer>22</answer>\n<think>...</think><answer>12</answer>",
+)
+```
+
+按 [DSL 校验步骤](/zh/docs/studio/how-to-use#编写和校验-dsl) 检查后运行，查看 `check.status` 和 `check.scores`。验证自定义函数时，用 `RewardItemBuilderCustomNode` 替换对应的内置节点，并填写实际函数入口。
 
 ![Validate-Reward 工作流](/resource/studio/imgs/Validate-Reward.png)
 
@@ -120,7 +133,7 @@ def geometry_vqa_answer_reward(
 
 | 节点 | 说明 |
 |------|------|
-| Reward Item Builder (Custom Entry) | 配置待验证的 reward 项（`entry`、`name`、`weight`） |
+| Reward Item Builder (System Entry / Custom Entry) | 配置待验证的 reward 项（`entry`、`name`、`weight`） |
 | Reward Config Builder | 组合多个 reward 项，生成 `reward_config` |
 | Validate Reward | 加载 reward 配置，对给定 `ground_truths` 与 `completions` 计算分数 |
 | Primitive | 提供测试用的 `ground_truths` 或 `completions` 文本（也可直接在 **Validate Reward** 节点中填写） |
@@ -138,7 +151,7 @@ flowchart LR
 
 ### 配置与运行
 
-1. 在 **Reward Item Builder (Custom Entry)** 中填写自定义 reward 的 `entry` 与 `name`（示例工作流包含 `think_reward` 与 `answer_reward` 两项）。
+1. 在 **Reward Item Builder** 中核对 `entry`、`name` 和 `weight`，确保与训练时一致。
 2. 将 **Reward Item Builder** 的输出连接到 **Reward Config Builder** 的 `reward_item_1`、`reward_item_2` 等输入。
 3. 在 **Validate Reward** 节点或 **Primitive** 节点中填写测试数据：
    - `ground_truths` — 标准答案，每行一条样本
@@ -155,11 +168,11 @@ flowchart LR
 <think>...</think><answer>2</answer>
 
 # completions（两行，第一条答案正确，第二条答案错误）
-<answer>22</answer>
+<think>...</think><answer>22</answer>
 <think>...</think><answer>12</answer>
 ```
 
-运行后，`scores` 中第一条样本的 `answer_reward` 应高于第二条，说明 reward 能区分正确与错误输出。确认无误后，再将相同的 **Reward Item Builder** 配置复制到 [GRPO 工作流](/zh/docs/studio/grpo-training) 中使用。
+运行后，检查第一条样本的答案得分是否高于第二条。确认无误后，将相同的 **Reward Item Builder** 配置用于 [GRPO 工作流](/zh/docs/studio/grpo-training#dsl-示例)。
 
 ## 下一步
 

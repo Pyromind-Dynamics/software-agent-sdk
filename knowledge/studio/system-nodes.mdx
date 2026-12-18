@@ -15,7 +15,7 @@ description: 了解 Training Studio 内置系统节点的功能、连接方式�
 
 - **输入/输出端口** — 与其他节点传递数据集、模型路径、配置对象等
 - **属性面板** — 在右侧配置路径、超参数、资源等
-- **nodeType** — 节点类型标识（导入工作流 JSON 时可见）
+- **nodeType** — DSL 中使用的节点类型名，如 `ModelConfigBuilderNode`
 
 <Note>
 除系统节点外，您还可以通过 [添加自定义节点](/zh/docs/studio/custom-nodes) 扩展节点库。Config Builder 类节点通常由平台预注册，与系统节点一样可直接使用。
@@ -82,35 +82,29 @@ description: 了解 Training Studio 内置系统节点的功能、连接方式�
 
 ## 典型连接方式
 
-各场景的节点连线、端口对照与工作流截图详见对应教程：
+DSL 使用上游节点的输出作为下游输入。例如，以下片段将基座模型的缓存路径传入模型配置节点。
 
-| 场景 | 教程 |
-|------|------|
-| 数据集处理 | [加载和预处理数据集](/zh/docs/studio/load-preprocess-dataset) |
-| SFT 训练 | [SFT 监督微调 — 典型连接方式](/zh/docs/studio/sft-training#典型连接方式) |
-| DPO 训练 | [DPO 偏好对齐 — 典型连接方式](/zh/docs/studio/dpo-training#典型连接方式) |
-| GRPO 训练 | [GRPO 强化学习训练 — 典型连接方式](/zh/docs/studio/grpo-training#典型连接方式) |
-| Reward 验证 | [编写 reward 函数 — 验证 reward 函数](/zh/docs/studio/reward-function#验证-reward-函数) |
-| 模型评估 | [模型的验证 — Benchmark 工作流](/zh/docs/studio/model-validation#使用-benchmark-工作流评估) |
+```python
+base = CloneAndCacheModel(id="01", model="Qwen/Qwen3-0.6B", target_path="/workspace/models/")
+model = ModelConfigBuilderNode(id="02", model_path=base.model_path)
+```
+
+各教程包含 DSL 示例、节点连线和端口说明。编写与校验步骤见 [Studio 使用方式](/zh/docs/studio/how-to-use#编写和校验-dsl)。
+
+| 场景 | DSL 示例 | 连接与配置 |
+|------|----------|------------|
+| 数据集处理 | [数据集校验](/zh/docs/studio/load-preprocess-dataset#dsl-示例) | [加载和预处理数据集](/zh/docs/studio/load-preprocess-dataset#配置数据集节点) |
+| SFT 训练 | [监督微调](/zh/docs/studio/sft-training#dsl-示例) | [SFT 节点连接](/zh/docs/studio/sft-training#典型连接方式) |
+| DPO 训练 | [偏好对齐](/zh/docs/studio/dpo-training#dsl-示例) | [DPO 节点连接](/zh/docs/studio/dpo-training#典型连接方式) |
+| GRPO 训练 | [强化学习](/zh/docs/studio/grpo-training#dsl-示例) | [GRPO 节点连接](/zh/docs/studio/grpo-training#典型连接方式) |
+| Reward 验证 | [奖励打分](/zh/docs/studio/reward-function#dsl-示例) | [验证 reward 函数](/zh/docs/studio/reward-function#验证-reward-函数) |
+| 模型评估 | [Benchmark](/zh/docs/studio/model-validation#dsl-示例) | [批量评估](/zh/docs/studio/model-validation#使用-benchmark-工作流评估) |
 
 工作流采用 **Config Builder** 模式：各 Builder 输出 YAML 字符串，再汇入训练或评估节点。**Dataset Kind Config Builder** 负责字段映射，其 `dataset_kind_config` 输出连接到 **Dataset Config Builder** 的同名输入。
 
-## 示例工作流
-
-导入以下 JSON 到 Studio 画布，即可查看各节点的实际连线与默认参数。配置步骤与连接说明见上表对应教程。
-
-| 场景 | 工作流 JSON | 教程 |
-|------|-------------|------|
-| 数据集处理 | <a href="/resource/studio/jsons/dataset-processing.json" target="_blank" rel="noreferrer">dataset-processing</a> | [加载和预处理数据集](/zh/docs/studio/load-preprocess-dataset) |
-| SFT 训练 | <a href="/resource/studio/jsons/SFT.json" target="_blank" rel="noreferrer">SFT</a> | [SFT 监督微调](/zh/docs/studio/sft-training) |
-| DPO 训练 | <a href="/resource/studio/jsons/DPO.json" target="_blank" rel="noreferrer">DPO</a> | [DPO 偏好对齐](/zh/docs/studio/dpo-training) |
-| GRPO 训练 | <a href="/resource/studio/jsons/GRPO.json" target="_blank" rel="noreferrer">GRPO</a> | [GRPO 强化学习训练](/zh/docs/studio/grpo-training) |
-| Reward 验证 | <a href="/resource/studio/jsons/Validate-Reward.json" target="_blank" rel="noreferrer">Validate-Reward</a> | [编写 reward 函数](/zh/docs/studio/reward-function) |
-| 模型评估 | <a href="/resource/studio/jsons/Benchmark.json" target="_blank" rel="noreferrer">Benchmark</a> | [模型的验证](/zh/docs/studio/model-validation) |
-
 ## 使用建议
 
-1. **先导入示例再修改**：从官方 JSON 入手，在属性面板中调整路径与超参，比从零连线更高效。
+1. 从对应的 DSL 示例开始，按实际数据、模型与资源调整路径和参数，再校验工作流。
 2. **确认端口类型匹配**：Config Builder 的字符串输出应连接到训练节点的对应 config 输入。
 3. **模型路径直接连线**：**Clone Model** 的 `model_path` 可直接连接到 **Model Config Builder** 的 `model_path`，无需中间转换节点。
 4. **模型与 LoRA 分开配置**：`model_path` 在 **Model Config Builder** 中设置，LoRA 参数在 **Lora Config Builder** 中设置；训练完成后可用 **Merge LoRA** 合并权重。
