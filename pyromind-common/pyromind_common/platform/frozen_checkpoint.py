@@ -5,15 +5,14 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
-import sys
-from pathlib import Path
+
+from pyromind_common.platform.paths import platform_skills_root
 
 
 def frozen_checkpoint_script(
     binding: dict[str, str], *, descriptor: dict | None = None
 ) -> str:
-    root = vars(sys).get("_MEIPASS") or Path(__file__).resolve().parents[3]
-    scripts = Path(root) / ".agents/skills/inference-evaluation/scripts"
+    scripts = platform_skills_root() / "inference-evaluation/scripts"
     loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
     inference = (scripts / "evaluate_inference.py").read_text(encoding="utf-8")
     # Only include the same input adapter used for baseline inference. In

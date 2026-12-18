@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
-from pathlib import PurePosixPath
+import os
+import sys
+from pathlib import Path, PurePosixPath
 
 
 WORKSPACE_ROOT = "/workspace"
 PUBLIC_WORKSPACE_DIRNAME = "public_data"
+
+
+def platform_skills_root() -> Path:
+    if bundled := vars(sys).get("_MEIPASS"):
+        return Path(bundled) / ".agents/skills"
+    if configured := os.getenv("PYROMIND_SKILLS_PATH"):
+        return Path(configured).expanduser().resolve()
+    return Path(__file__).resolve().parents[3] / ".agents/skills"
 
 
 class StoragePathError(ValueError):

@@ -14,6 +14,33 @@ from packaging.requirements import Requirement
 from harness_adapter.pi_adapter import platform_helper_bundle as bundle
 
 
+def test_helper_wheel_uses_configured_skills_directory(tmp_path, monkeypatch):
+    skills = tmp_path / "agent-server/.agents/skills"
+    verifier = skills / "data-processing/scripts/preparation/verify_training_splits.py"
+    verifier.parent.mkdir(parents=True)
+    verifier.write_bytes(b"# installed verifier\n")
+    monkeypatch.setenv("PYROMIND_SKILLS_PATH", str(skills))
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+from pathlib import Path
+from harness_adapter.pi_adapter import platform_helper_bundle
+
+platform_helper_bundle.build_platform_helper_wheel(Path.cwd())
+""",
+        ],
+        cwd=tmp_path,
+        check=True,
+    )
+    with ZipFile(next(tmp_path.glob("*.whl"))) as archive:
+        assert (
+            archive.read("pyromind_common/platform/_training_verifier.py")
+            == verifier.read_bytes()
+        )
+
+
 def test_helper_wheel_installs_and_imports_without_host_packages(tmp_path):
     wheel = bundle.build_platform_helper_wheel(tmp_path / "wheels")
     installed = tmp_path / "installed"

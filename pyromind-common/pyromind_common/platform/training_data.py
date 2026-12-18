@@ -4,22 +4,20 @@ from __future__ import annotations
 
 import json
 import runpy
-import sys
 from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
-from pyromind_common.platform.paths import to_storage_api_path
+from pyromind_common.platform.paths import platform_skills_root, to_storage_api_path
 
 
 VERIFIER = Path(__file__).with_name("_training_verifier.py")
 if not VERIFIER.is_file():
-    _root = vars(sys).get("_MEIPASS") or Path(__file__).resolve().parents[3]
     VERIFIER = (
-        Path(_root)
-        / ".agents/skills/data-processing/scripts/preparation/verify_training_splits.py"
+        platform_skills_root()
+        / "data-processing/scripts/preparation/verify_training_splits.py"
     )
 
 
