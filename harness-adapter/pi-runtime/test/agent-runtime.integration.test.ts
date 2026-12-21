@@ -156,15 +156,17 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   assert.doesNotMatch(JSON.stringify(requests.at(-1)?.tools), /inspect_workflow_task/);
 });
 
-for (const stop of [true, false]) {
-  test(`Eval scorer can ${stop ? "stop" : "continue past three revisions"} after validation errors`, async (context) => {
+for (const mode of ["stop", "repeat", "revise"]) {
+  const stop = mode === "stop";
+  const repeat = mode === "repeat";
+  test(`Eval scorer handles ${mode} after validation errors`, async (context) => {
     let calls = 0;
     const server = createServer(async (request, response) => {
       const body = await readJson(request);
       calls++;
       assert.match(JSON.stringify(body), /Local inference supports requests without credentials/);
       if (calls > 1) assert.match(JSON.stringify(body), /STOP/);
-      sendText(response, stop && calls > 1 ? "STOP" : `print(${calls})`);
+      sendText(response, stop && calls > 1 ? "STOP" : `print(${repeat ? 1 : calls})`);
     });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     context.after(() => server.close());
@@ -185,9 +187,9 @@ for (const stop of [true, false]) {
       },
       evidence: { script_exists: false },
     }, peer);
-    assert.equal(result.phase, stop ? "failed" : "submitted");
-    assert.equal(scripts, stop ? 1 : 4);
-    assert.equal(calls, stop ? 2 : 4);
+    assert.equal(result.phase, stop || repeat ? "failed" : "submitted");
+    assert.equal(scripts, stop ? 1 : repeat ? 2 : 4);
+    assert.equal(calls, stop || repeat ? 2 : 4);
   });
 }
 

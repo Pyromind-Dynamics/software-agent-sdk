@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock
 
 import httpx
 import pytest
@@ -30,6 +30,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     SDK_REMOTE_STORAGE_TOOL_NAMES,
     PlatformSDKSetupError,
 )
+from harness_adapter.pi_adapter.sdk_reads import Query
 from pyromind_agent_server.agent_profiles.pyromind import PYROMIND_TOOL_ALLOWLIST
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalRequest
 from pyromind_common.platform.workflows import submit_validated_workflow
@@ -1150,6 +1151,8 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     )
     fields = tools["run_checkpoint_eval"]["input_schema"]["properties"]
     assert fields["operation"]["enum"] == ["submit", "inspect", "watch", "retry_failed"]
+    assert fields["recipe"]["maxLength"] == 128
+    assert "rubric" in fields["recipe"]["description"]
     assert fields["step"]["type"] == "integer" and fields["step"]["minimum"] == 0
     assert fields["gpu_product"]["type"] == "string"
     assert "frozen_reward" not in fields
@@ -1300,7 +1303,7 @@ async def test_eval_watch_registers_before_exchanging_platform_credentials(
 
 
 @pytest.fixture
-async def watched_checkpoint(eval_session, watch_request):
+async def registered_watch(eval_session, watch_request):
     adapter, session, ledger, _ = eval_session
     adapter._configure_checkpoint_watch = AsyncMock(return_value="eval-stage")
     adapter._checkpoint_comparison_criteria = AsyncMock(
@@ -1308,6 +1311,13 @@ async def watched_checkpoint(eval_session, watch_request):
     )
     await adapter._checkpoint_eval(session, watch_request)
     (watch,) = ledger.watches(session.context.user_id, session.context.x_cluster)
+    return watch
+
+
+@pytest.fixture
+async def watched_checkpoint(eval_session, registered_watch):
+    _, _, ledger, _ = eval_session
+    watch = registered_watch
     path = "/workspace/checkpoints/checkpoint-10"
     evidence = {
         "training_run": "train",
@@ -1321,10 +1331,10 @@ async def watched_checkpoint(eval_session, watch_request):
 
 
 async def test_merged_checkpoint_scorer_gets_approved_selection_without_init_files(
-    eval_session, watched_checkpoint, monkeypatch
+    eval_session, registered_watch, monkeypatch
 ):
     adapter, session, ledger, _ = eval_session
-    watch, _, _ = watched_checkpoint
+    watch = registered_watch
     criteria = {
         "selection": "Maximize macro F1",
         "baseline": {"metrics_path": "/baseline/metrics.json"},
@@ -1353,6 +1363,53 @@ async def test_merged_checkpoint_scorer_gets_approved_selection_without_init_fil
     evidence = runner.await_args.args[2]
     assert evidence["approved_comparison"] == criteria
     work.storage.read.assert_called_once_with("/val.jsonl")
+
+
+async def test_follower_waits_then_uses_verified_scorer_without_agent(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, _, pilot = watched_checkpoint
+    baseline = {
+        "evaluation_config_path": "/init/evaluation_config.json",
+        "dataset_sha256": "c" * 64,
+    }
+    adapter._checkpoint_comparison_criteria = AsyncMock(
+        return_value={"baseline": baseline}
+    )
+    work = Mock()
+    work.read.return_value = {}
+    work.submit.return_value = {"phase": "submitted", "run_id": 99}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=MagicMock())
+    )
+    runner = AsyncMock()
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    request = {
+        **watch["config"],
+        "operation": "submit",
+        "step": 20,
+        "checkpoint": "/workspace/checkpoints/checkpoint-20",
+        "model_path": "/workspace/checkpoints/checkpoint-20/merged",
+    }
+    request.pop("managed")
+    waiting = await adapter._checkpoint_eval(session, request)
+    assert waiting["pilot_attempt_id"] == pilot
+    work.submit.assert_not_called()
+    ledger.record(
+        pilot,
+        {
+            "phase": "waiting_report",
+            "scoring_verified": True,
+            "script_sha256": "a" * 64,
+            "run_id": 98,
+        },
+    )
+    assert (await adapter._checkpoint_eval(session, request))["run_id"] == 99
+    assert work.submit.call_args.kwargs["verified_script_sha256"] == "a" * 64
+    assert work.submit.call_args.kwargs["init_baseline"] == baseline
+    runner.assert_not_awaited()
 
 
 async def test_checkpoint_summary_waits_for_every_platform_eval_and_retry(
@@ -2011,3 +2068,236 @@ async def test_sdk_install_diagnostics_reach_terminal_with_secrets_masked(
     for secret in ("private-platform-key", "private-password", "private-query"):
         assert secret not in str(caught.value) + caplog.text
     prepare.assert_awaited_once()
+
+
+async def test_verified_pilot_publishes_after_queued_submissions(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, evidence, pilot = watched_checkpoint
+    path = "/workspace/checkpoints/checkpoint-20"
+    register_ready(
+        ledger,
+        watch,
+        {**evidence, "step": 20, "checkpoint": path, "model_path": path},
+        directory=path,
+    )
+    ledger.record(
+        pilot,
+        {
+            "phase": "waiting_report",
+            "scoring_verified": True,
+            "script_sha256": "a" * 64,
+            "run_id": 98,
+        },
+    )
+    actions = []
+
+    async def evaluate(_, arguments):
+        if arguments["operation"] == "submit":
+            actions.append(("submit", arguments["step"]))
+            return {"phase": "submitted", "run_id": 99}
+        actions.append(("inspect", arguments["attempt_id"]))
+        return {"phase": "report_ready", "run_id": 98}
+
+    monkeypatch.setattr(adapter, "_checkpoint_eval", evaluate)
+    monkeypatch.setattr(
+        session.eval_wakeup, "wait", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._reconcile_eval_attempts(session, ledger)
+    assert actions == [("submit", 20), ("inspect", pilot)]
+
+
+@pytest.fixture
+def read_session(sdk_session):
+    adapter, session, host = sdk_session
+    session.context = replace(session.context, profile_id="echomind")
+    session.config.update(
+        profile_id="echomind", tool_allowlist=["terminal", "sdk_query", "sdk_describe"]
+    )
+    scope = AsyncMock(
+        return_value={
+            "cluster": session.context.x_cluster,
+            "executions": [{"task_id": "train", "platform_task_ids": ["owned"]}],
+        }
+    )
+    adapter.set_sdk_read_scope(scope)
+    return adapter, session, host, scope
+
+
+async def test_sdk_local_tools_have_no_submission_environment(
+    read_session, monkeypatch
+):
+    adapter, session, host, scope = read_session
+    forbidden = AsyncMock(side_effect=AssertionError("no SDK grants for offline use"))
+    monkeypatch.setattr(host, "sdk_environment", forbidden)
+    adapter.set_sdk_context_provider(forbidden)
+    assert {"sdk_describe", "sdk_query"} <= {
+        s["name"] for s in adapter._tool_specs(session)
+    }
+    assert await adapter._runner_request(session, "platform.sdk_interpreter", {}) == {
+        "path": "/prepared/sdk/bin/python"
+    }
+    params = {
+        "tool_name": "sdk_describe",
+        "arguments": {
+            "symbols": [
+                "pyromind_common.platform.preparation._build_dataflow_command",
+                "PipelineOptions",
+                "_prepare_pipeline_inputs",
+                "StudioClient.get_task",
+            ]
+        },
+    }
+    result = await adapter._runner_request(session, "tool.execute", params)
+    assert not result["is_error"]
+    symbols = json.loads(result["content"][0]["text"])["symbols"]
+    assert "get_task(" in symbols["StudioClient.get_task"]["signature"]
+    assert "fields" in symbols["PipelineOptions"]
+    assert "prepare_pipeline" in symbols["_prepare_pipeline_inputs"]["candidates"]
+    assert "scene_core" in next(iter(symbols.values()))["definition"]
+    forbidden.assert_not_called()
+    scope.assert_awaited_once()
+    with pytest.raises(PermissionError):
+        await adapter._runner_request(
+            session, "tool.execute", {**params, "origin": {"type": "subagent"}}
+        )
+    monkeypatch.setenv("PYROMIND_SDK_LOCAL", "0")
+    with pytest.raises(PermissionError):
+        await adapter._runner_request(session, "platform.sdk_interpreter", {})
+    with pytest.raises(PermissionError):
+        await adapter._runner_request(session, "tool.execute", params)
+
+
+async def test_sdk_queries_reauthorize_and_only_join_inflight(
+    read_session, monkeypatch
+):
+    adapter, session, host, scope = read_session
+
+    async def call(**arguments):
+        return await adapter._runner_request(
+            session, "tool.execute", {"tool_name": "sdk_query", "arguments": arguments}
+        )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def read(context, request):
+        loop.call_soon_threadsafe(started.set)
+        asyncio.run_coroutine_threadsafe(release.wait(), loop).result(3)
+        return '{"status":"running"}', {"platform": 10}
+
+    mock = Mock(side_effect=read)
+    monkeypatch.setattr(host, "sdk_read", mock)
+    assert (await call(operation="get_task", task_id="foreign"))["is_error"]
+    assert (await call(operation="get_task", task_id="owned", url="invalid"))[
+        "is_error"
+    ]
+    assert (await call(operation="create"))["is_error"]
+    assert (await call(operation="get_task", task_id="../foreign"))["is_error"]
+    assert not (await call(operation="context"))["is_error"]
+    mock.assert_not_called()
+    args = {"operation": "get_task", "task_id": "owned"}
+    first = asyncio.create_task(call(**args))
+    await asyncio.wait_for(started.wait(), 3)
+    second = asyncio.create_task(call(**args))
+    await asyncio.sleep(0)
+    release.set()
+    results = await asyncio.gather(first, second)
+    assert [r["details"]["joined"] for r in results] == [False, True]
+    assert mock.call_count == 1
+    assert not (await call(**args))["is_error"]
+    assert mock.call_count == 2
+    scope.side_effect = PermissionError("request-token")
+    refused = await call(**args)
+    assert refused["is_error"] and "request-token" not in str(refused)
+    assert mock.call_count == 2
+    monkeypatch.setenv("PYROMIND_SDK_QUERY", "0")
+    with pytest.raises(PermissionError):
+        await call(**args)
+
+
+def test_sdk_read_receipts_keep_all_pages_and_hide_credentials(
+    read_session, monkeypatch
+):
+    _, _, host, _ = read_session
+    client = MagicMock()
+    client.studio.api_key = "private-key"
+    client.studio.cluster = "cn-east-1#pre2"
+    client.studio.list_tasks_by_out_id.side_effect = [
+        SimpleNamespace(
+            items=[SimpleNamespace(task_id=t, status="ok", out_id="original")],
+            next_cursor=cursor,
+        )
+        for t, cursor in [("first", "next"), ("second", None)]
+    ]
+    monkeypatch.setattr(
+        host_module, "create_workflow_api_client", lambda **kwargs: nullcontext(client)
+    )
+    adapter, session, _, _ = read_session
+    context = adapter._control_tool_context(session)
+    receipt = Query(operation="list_tasks_by_out_id", out_id="original")
+    text, _ = host.sdk_read(context, receipt)
+    assert [row["task_id"] for row in json.loads(text)["items"]] == ["first", "second"]
+    client.studio.get_node_info.return_value = {
+        "A": {"token": "sensitive", "data": "private-key"},
+        "B": {},
+    }
+    text, _ = host.sdk_read(context, Query(operation="get_node_info", names=["A", "A"]))
+    client.studio.get_node_info.assert_called_once_with("A")
+    assert "private-key" not in text and "sensitive" not in text
+    assert list(json.loads(text)["nodes"]) == ["A"]
+
+
+async def test_checkpoint_status_reads_receipts_without_running_inspection(
+    read_session, monkeypatch
+):
+    adapter, session, host, _ = read_session
+    session.config["tool_allowlist"].append("run_checkpoint_eval")
+    ledger = MagicMock()
+    ledger.attempts.return_value = [
+        {
+            "kind": "checkpoint",
+            "id": "attempt",
+            "step": 50,
+            "status": "running",
+            "config": {"token": "sensitive"},
+        }
+    ]
+    monkeypatch.setattr(adapter, "_checkpoint_store", ledger)
+    monkeypatch.setattr(
+        host, "sdk_environment", AsyncMock(side_effect=AssertionError())
+    )
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "sdk_query", "arguments": {"operation": "checkpoint_status"}},
+    )
+    receipt = json.loads(result["content"][0]["text"])
+    assert receipt["source"] == "recorded"
+    assert receipt["attempts"][0]["step"] == 50
+    assert "sensitive" not in str(result)
+    ledger.record.assert_not_called()
+
+
+def test_validation_only_reuses_successful_identical_local_checks(monkeypatch):
+    validator = host_module.RewardChecks()
+    reward = Mock()
+    reward.model_dump.return_value = {"manifest_digest": "A"}
+    converter = Mock(return_value={"nodes": [], "edges": []})
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.business_tools.DslConverter.from_python", converter
+    )
+    assert not validator.check("project", "source", "name", reward)
+    assert validator.check("project", "source", "name", reward)
+    assert not validator.check("project", "changed", "name", reward)
+    assert not validator.check("other", "source", "name", reward)
+    reward.model_dump.return_value = {"manifest_digest": "B"}
+    assert not validator.check("project", "source", "name", reward)
+    converter.side_effect = ValueError("invalid")
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            validator.check("project", "invalid", "name", reward)
+    assert converter.call_count == 6

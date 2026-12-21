@@ -21,6 +21,12 @@ class TaskStatus:
     error_summary: str | None = None
 
 
+class TaskQueryUnavailable(Exception):
+    def __init__(self, retry_after: float = 0) -> None:
+        super().__init__("Status service temporarily unavailable")
+        self.retry_after = retry_after
+
+
 class TaskStatusQuery(Protocol):
     async def query(self, task_id: str, context: RequestContext) -> TaskStatus: ...
 
@@ -29,6 +35,8 @@ class TaskMonitorStore(Protocol):
     def register(self, conversation_id: str, task_id: str, due_at: float) -> None: ...
 
     def claim(self, now: float, lease_seconds: float) -> TaskCheck | None: ...
+
+    def owns(self, task: TaskCheck, now: float) -> bool: ...
 
     def postpone(self, task: TaskCheck, due_at: float, failures: int) -> None: ...
 

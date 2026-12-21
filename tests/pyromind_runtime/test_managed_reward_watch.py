@@ -500,3 +500,18 @@ async def test_frozen_retry_restores_descriptor_without_changing_protocol(
         "attempt": 2,
     }
     assert ledger.watches(watch["owner"], watch["route"]) == [watch]
+
+
+async def test_watch_defaults_bound_to_current_training_attempt(
+    managed_reward, evaluation_project, monkeypatch
+):
+    runtime, context, project, store = evaluation_project
+    run = managed_reward["training_run"]
+    defaults = runtime.checkpoint_watch_defaults
+    result = await defaults(project.conversation_id, context, run)
+    assert result["training_node"] == "train"
+    assert result["node_id"] == "eval"
+    assert result["sample_data"] == managed_reward["config"]["sample_data"]
+    assert not await defaults(project.conversation_id, context, run + "0")
+    monkeypatch.setattr(type(store), "permits_tool", lambda *_: False)
+    assert not await defaults(project.conversation_id, context, run)

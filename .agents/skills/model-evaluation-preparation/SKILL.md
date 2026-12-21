@@ -55,7 +55,7 @@ PY
 
 需要核对 GPU 可用性时，按 inference-evaluation 约定调用
 `get_available_gpu`；已知会话集群时传完整 `expected_cluster`。
-复用本轮预检结果。预检只查询资源，Prepare Init 仍由 Main Agent 按上述 Studio 流程执行。
+规划时只查一次资源快照，暂无可用卡时继续准备。实际提交 GPU 任务前用 `wait_for_available=true` 复核资源。预检只查询资源，Prepare Init 仍由 Main Agent 按上述 Studio 流程执行。
 
 有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 

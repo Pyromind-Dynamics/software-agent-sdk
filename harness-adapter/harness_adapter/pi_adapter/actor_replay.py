@@ -20,6 +20,7 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorWorkspace,
     _transient,
 )
+from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
 from pyromind_common.platform.dataset_replay import (
     MAX_DECODE_BYTES,
     MAX_DECODE_IMAGES,
@@ -97,7 +98,9 @@ finally:
 
 @dataclass(frozen=True)
 class RecordedActorReplayReader:
-    workspace: ActorWorkspace
+    """Use the conversation mount and server-owned verifier on any remote backend."""
+
+    workspace: RemoteSandboxWorkspace
     max_read_bytes: int = _MAX_READ_BYTES
     timeout: float = 30
 
@@ -125,7 +128,7 @@ class RecordedActorReplayReader:
             try:
                 result = self.workspace.execute_command(command, timeout=self.timeout)
                 break
-            except ActorStartupUnconfirmed as exc:
+            except (ActorStartupUnconfirmed, RuntimeError) as exc:
                 raise EvaluationStorageUnavailableError(
                     "Replay workspace read could not be confirmed"
                 ) from exc
@@ -207,6 +210,8 @@ class RecordedActorReplayReader:
 
     def read(self, path: str) -> bytes:
         mounted = self._artifact_path(path)
+        if not isinstance(self.workspace, ActorWorkspace):
+            return self._read_mounted_bytes(mounted, self.max_read_bytes)
         digest = self._inspect("read", mounted, self.max_read_bytes)
         content: bytes | None = None
         try:
@@ -256,7 +261,12 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)
-        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
+        except (
+            ActorStartupUnconfirmed,
+            RuntimeError,
+            httpx.HTTPError,
+            TimeoutError,
+        ) as exc:
             raise EvaluationStorageUnavailableError("采集工作区暂不可用。") from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError("准备采集批次超时。")
@@ -283,7 +293,12 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)
-        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
+        except (
+            ActorStartupUnconfirmed,
+            RuntimeError,
+            httpx.HTTPError,
+            TimeoutError,
+        ) as exc:
             raise EvaluationStorageUnavailableError("PCB 选图工作区不可用") from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError("PCB 图片分组或评测集校验超时")
@@ -302,7 +317,8 @@ class RecordedActorReplayReader:
                 "sh",
                 "-c",
                 'for py in "$PYROMIND_SDK_PYTHON" /workspace/.conda/bin/python '
-                "/opt/pyromind/dataflow-venv/bin/python python3; do "
+                "/opt/pyromind/dataflow-venv/bin/python "
+                "/opt/pyromind/sdk-venv/bin/python python3; do "
                 '[ -n "$py" ] || continue; '
                 '"$py" -I -c "from PIL import Image" >/dev/null 2>&1 || continue; '
                 'exec "$py" "$@"; done; '
@@ -313,17 +329,52 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(command, timeout=180)
-        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
+        except (
+            ActorStartupUnconfirmed,
+            RuntimeError,
+            httpx.HTTPError,
+            TimeoutError,
+        ) as exc:
             raise EvaluationStorageUnavailableError(
-                "Training data verification is unavailable"
+                "Training verification could not reach the conversation sandbox"
             ) from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError(
                 "Training data verification timed out"
             )
         if result.exit_code or "[Actor output truncated]" in result.stdout:
-            raise ValueError(result.stderr or "Training data verification failed")
-        return json.loads(result.stdout)
+            detail = (result.stderr or result.stdout).strip()
+            if "training_image_decoder_missing" in detail:
+                raise EvaluationStorageUnavailableError(
+                    "Pillow is unavailable in the training sandbox"
+                )
+            raise ValueError(detail[-1500:] or "Training data verification failed")
+        try:
+            receipt = json.loads(result.stdout)
+        except ValueError as exc:
+            raise EvaluationStorageUnavailableError(
+                "Invalid training verification receipt from sandbox"
+            ) from exc
+        if (
+            not isinstance(receipt, dict)
+            or not isinstance(receipt.get("splits"), dict)
+            or set(receipt["splits"]) != set(spec.splits)
+            or receipt.get("image_validation") != "decoded"
+            or receipt.get("train_fields") != spec.train_fields
+            or not re.fullmatch("[0-9a-f]{64}", str(receipt.get("media_sha256")))
+            or any(
+                not isinstance(item, dict)
+                or type(item.get("n_records")) is not int
+                or item["n_records"] < 1
+                or item.get("file") != str(self._mounted(spec.splits[name]))
+                or not re.fullmatch("[0-9a-f]{64}", str(item.get("sha256")))
+                for name, item in receipt["splits"].items()
+            )
+        ):
+            raise EvaluationStorageUnavailableError(
+                "Incomplete training verification receipt from sandbox"
+            )
+        return receipt
 
     def verify_splits(self, paths: DatasetReplayPaths) -> tuple[int, str, str]:
         for path in (paths.source_batch, paths.approved_source, paths.fixed_validation):
@@ -343,7 +394,12 @@ class RecordedActorReplayReader:
                     f"umask 077; set -C; {verifier} > {shlex.quote(str(output))}",
                     timeout=180,
                 )
-            except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError) as exc:
+            except (
+                ActorStartupUnconfirmed,
+                RuntimeError,
+                httpx.HTTPError,
+                TimeoutError,
+            ) as exc:
                 raise EvaluationStorageUnavailableError(
                     "Replay workspace is unavailable"
                 ) from exc
@@ -357,7 +413,11 @@ class RecordedActorReplayReader:
             return result.exit_code, content.decode("utf-8"), result.stderr
         finally:
             with suppress(
-                ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError, ValueError
+                ActorStartupUnconfirmed,
+                RuntimeError,
+                httpx.HTTPError,
+                TimeoutError,
+                ValueError,
             ):
                 self.workspace.execute_command(
                     shlex.join(["rm", "-f", "--", str(output)]), timeout=self.timeout

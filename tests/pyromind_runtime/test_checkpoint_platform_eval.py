@@ -30,6 +30,7 @@ from pyromind_common.platform.evaluation_jobs import (
     check_evaluation_routes,
     executable_evaluation_script,
     rank_checkpoint_reports,
+    report_layout,
     report_media_paths,
     restore_default_atif_manifest,
     sample_ids_digest,
@@ -384,9 +385,18 @@ def test_platform_predictions_match_the_bound_storage_sample_ids(environment, la
         '{"id":"one"}\n' + json.dumps({"id": last_id}) + "\n"
     ).encode()
 
-    result = work.inspect(client)
+    storage["/evaluations/output/runs/8/.runner/config.json"] = json.dumps(
+        {"run_id": 8, "extra_params": {"model_path": request.model_path}}
+    ).encode()
+    storage["/evaluations/output/runs/8/metrics.json"] = b'{"accuracy":0.6}'
+    result = work.inspect(client, defer_report=True)
 
     if last_id == "two":
+        assert result["phase"] == "waiting_report"
+        assert work.read()["scoring_verified"] and result["verified_sample_ids_sha256"]
+        client.evaluations.update_job.assert_not_called()
+        result = work.inspect(client, defer_report=True)
+        client.evaluations.update_job.assert_called_once()
         assert (
             result["phase"] == "report_ready" and result["verified_sample_ids_sha256"]
         )
@@ -954,11 +964,13 @@ def test_sandbox_browser_receipt_precedes_eval_submission_and_report_delivery(
     assert result["report_browser_validation"] == browser.return_value
 
 
+@pytest.mark.parametrize("layout", ["defect", "pcb"])
 def test_legacy_pcb_chat_selects_multimodal_report_before_browser_validation(
     environment,
+    layout,
 ):
     request, _, create, client = environment
-    work = create(request.model_copy(update={"layout": "defect"}))
+    work = create(request.model_copy(update={"layout": layout}))
     browser = Mock(return_value={"engine": "chromium", "sample_count": 1})
     work.submit(client, "pass", validate_html=browser)
     client.evaluations.get_run.return_value = {
@@ -2591,3 +2603,497 @@ def test_frozen_worker_before_label_mapping_stays_pinned(
     fresh.script.write_text(old + "\npass")
     with pytest.raises(InvalidEvaluationScript, match="stored script"):
         fresh.restore_script()
+
+
+def test_verified_scorer_ignores_unverified_edits_and_fails_closed(environment):
+    request, storage, create, client = environment
+    first = create(request)
+    checksum = first.submit(client, "print('approved')")["script_sha256"]
+    first.script.write_text("print('changed')")
+    second = create(
+        request.model_copy(update={"step": 2, "checkpoint": "/workspace/ck-2"})
+    )
+    later = second.submit(client, None, verified_script_sha256=checksum)
+    assert later["script_sha256"] == checksum
+    third = create(
+        request.model_copy(update={"step": 3, "checkpoint": "/workspace/ck-3"})
+    )
+    storage[f"{first.storage_root}/versions/{checksum}/score.py"] = b"pass"
+    with pytest.raises(ValueError, match="missing or changed"):
+        third.submit(client, None, verified_script_sha256=checksum)
+    assert client.evaluations.create_job.call_count == 2
+
+
+def test_report_rewrites_bound_parent_image_for_both_views(environment):
+    request, storage, create, client = environment
+    storage["/data/valid.jsonl"] = b'{"id":"x","images":["p.png"]}'
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    path = "/workspace/evaluations/output/runs/8/atif/example.json"
+    asset = "../../../../../data/p.png"
+    record = {
+        "path": path,
+        "atif": {
+            "steps": [
+                {
+                    "source": "user",
+                    "message": [{"type": "image", "source": {"path": asset}}],
+                }
+            ]
+        },
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [record]}
+    browser = Mock(return_value={"engine": "chromium"})
+    client.evaluations.read_asset.side_effect = PyroMindAPIError(
+        "missing", status_code=404
+    )
+    failed = work.inspect(client, validate_html=browser)
+    assert (
+        failed["phase"] == "waiting_report"
+        and failed["report_error_code"] == "report_media"
+    )
+    assert failed["report_retry_at"] and failed["report_failures"] == 1
+    browser.assert_not_called()
+    storage["/data/p.png"] = b"example"
+    result = work.inspect(client, validate_html=browser)
+    assert result["phase"] == "report_ready" and "report_retry_at" not in result
+    candidate = browser.call_args.args[0]
+    key = f"{path}:{asset}"
+    target = candidate.storage_assets[key]
+    assert target.startswith("workspace-assets/") and ".." not in target
+    assert (
+        candidate.hosted_asset_paths[key]
+        == f"/workspace/evaluations/reports/run-8/{target}"
+    )
+    assert storage[f"/evaluations/reports/run-8/{target}"] == b"example"
+    assert client.evaluations.create_run.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "step = 66 if not step else step",
+        "require(step == 66)",
+        "model='/work/checkpoint-66/merged'",
+    ],
+)
+def test_checkpoint_scripts_must_be_portable(environment, code):
+    from pyromind_common.platform.evaluation_jobs import validate_checkpoint_binding
+
+    request, _, _, _ = environment
+    with pytest.raises(ValueError, match="reusable"):
+        validate_checkpoint_binding(code, request)
+    validate_checkpoint_binding("step = config['checkpoint_step']", request)
+
+
+def test_trusted_pre_descriptor_worker_is_pinned_across_restart(frozen_eval):
+    from pyromind_common.platform.frozen_checkpoint import previous_descriptor_worker
+
+    work, _, _, _ = frozen_eval
+    legacy = previous_descriptor_worker(work.script.read_text())
+    assert legacy and "_uploaded_sample_data" not in legacy
+    checksum = hashlib.sha256(legacy.encode()).hexdigest()
+    assert work._ensure_frozen_script(legacy, pinned=checksum) == legacy
+    with pytest.raises(InvalidEvaluationScript, match="stored script"):
+        work._ensure_frozen_script(legacy + "\npass", pinned=checksum)
+
+
+def test_checkpoint_init_is_only_a_fallback_for_missing_runner_keys(
+    environment, tmp_path
+):
+    request, storage, create, client = environment
+    raw = storage["/data/valid.jsonl"] = b'{"id":"one"}\n'
+    sha = hashlib.sha256(raw).hexdigest()
+    path = "/init/evaluation_config.json"
+    storage[path] = json.dumps(
+        {
+            "mode": "baseline_predictions",
+            "baseline_dataset_sha256": sha,
+            "generation": {
+                "max_tokens": 1024,
+                "temperature": 0.0,
+                "workers": 4,
+                "limit": 0,
+            },
+        }
+    ).encode()
+    work = create(request)
+    source = (
+        "def score(path):\n"
+        "    config = echomind_read_runner_config(path)\n"
+        "    echomind_load_samples(config['sample_data'])\n"
+        "    echomind_openai_endpoint(config)\n"
+    )
+    work.submit(
+        client,
+        source,
+        require_sample_loader=True,
+        init_baseline={"evaluation_config_path": path, "dataset_sha256": sha},
+    )
+    job = client.evaluations.create_job.call_args.args[0]
+    namespace = {}
+    exec(job.script_content, namespace)
+    filename = tmp_path / "config.json"
+
+    def read(runner, nested=False):
+        config = {
+            "sample_data": request.sample_data,
+            "extra_params": dict(job.extra_params),
+        }
+        if nested:
+            config["extra_params"].update(runner)
+        else:
+            config.update(runner)
+        filename.write_text(json.dumps(config))
+        result = namespace["echomind_read_runner_config"](filename)
+        return {
+            k: result[k] for k in ("generation", "generation_config") if k in result
+        }
+
+    assert read({}) == {
+        "generation": {"max_tokens": 1024, "temperature": 0.0, "workers": 4}
+    }
+    for supplied in (
+        {"generation": {"max_tokens": 16}},
+        {"generation_config": {"temperature": 0.1}},
+        {"generation": {}, "generation_config": {"limit": 0}},
+        {"generation": {}},
+        {"generation_config": None},
+    ):
+        assert read(supplied) == supplied
+        assert read(supplied, nested=True) == supplied
+
+
+def test_checkpoint_never_guesses_init_generation(environment):
+    from pyromind_common.platform.evaluation_jobs import _init_generation
+
+    _, storage, _, _ = environment
+    path = "/init/evaluation_config.json"
+    sha = "a" * 64
+    baseline = {"evaluation_config_path": path, "dataset_sha256": sha}
+    assert _init_generation(storage, baseline, sha) is None
+    config = {
+        "mode": "baseline_predictions",
+        "baseline_dataset_sha256": sha,
+        "generation": {"limit": 20, "max_tokens": 512},
+    }
+    storage[path] = json.dumps(config).encode()
+    assert _init_generation(storage, baseline, "b" * 64) is None
+    assert _init_generation(storage, baseline, sha) == config["generation"]
+    for replacement in (
+        {"baseline_dataset_sha256": "b" * 64},
+        {"mode": "other"},
+        {"generation": {}},
+        {"generation": {"max_tokens": -1}},
+    ):
+        storage[path] = json.dumps({**config, **replacement}).encode()
+        assert _init_generation(storage, baseline, sha) is None
+    storage[path] = b"not JSON"
+    assert _init_generation(storage, baseline, sha) is None
+
+
+def test_pre_generation_worker_stays_pinned(frozen_eval):
+    from pyromind_common.platform.frozen_checkpoint import previous_generation_worker
+
+    work, _, _, _ = frozen_eval
+    legacy = previous_generation_worker(work.script.read_text())
+    assert legacy and "echomind_init_generation" not in legacy
+    checksum = hashlib.sha256(legacy.encode()).hexdigest()
+    assert work._ensure_frozen_script(legacy, pinned=checksum) == legacy
+
+
+def _proxy_before_dispatch():
+    from requests.exceptions import ProxyError
+    from urllib3.exceptions import MaxRetryError, ProxyError as ProxyConnectError
+
+    transport = ProxyConnectError(
+        "Unable to connect to proxy", ConnectionResetError(54, "reset")
+    )
+    try:
+        raise ProxyError(MaxRetryError(Mock(), "/evaluations/jobs", transport))
+    except ProxyError:
+        try:
+            raise PyroMindAPIError("sensitive proxy details", status_code=None)
+        except PyroMindAPIError as error:
+            return error
+
+
+@pytest.mark.parametrize("stage", ["create_job", "create_run"])
+def test_connect_reset_retries_only_after_exact_empty_lookup(
+    environment, stage, monkeypatch
+):
+    from pyromind_common.platform import evaluation_jobs
+
+    request, storage, create, client = environment
+    storage["/data/valid.jsonl"] = b'{"id":"a"}\n'
+    work = create(request)
+    api = client.evaluations
+    send = getattr(api, stage)
+    send.side_effect = [_proxy_before_dispatch(), send.return_value]
+    lookup = api.list_jobs if stage == "create_job" else api.list_runs
+    lookup.return_value = {"items": [], "total": 0}
+    monkeypatch.setattr(evaluation_jobs.time, "time", lambda: 1000.0)
+    result = work.submit(client, "pass")
+    assert result["submission_failure"]["delivery"] == "not_sent"
+    assert result["error"] == "ProxyError"
+    assert "sensitive" not in work.receipt.read_text()
+    assert create(request).submit(client, None)["submission_retry_at"] == 1005
+    lookup.assert_not_called()
+    monkeypatch.setattr(evaluation_jobs.time, "time", lambda: 1010.0)
+    result = create(request).submit(client, None)
+    assert result["run_id"] == 8
+    assert "submission_failure" not in result and "submission_retry_at" not in result
+    assert send.call_count == 2
+    if stage == "create_job":
+        lookup.assert_called_once_with(out_id=result["out_id"])
+        assert api.create_job.call_args_list[0] == api.create_job.call_args_list[1]
+        api.create_run.assert_called_once_with(31)
+    else:
+        lookup.assert_called_once_with(31)
+        api.create_job.assert_called_once()
+    assert work.submit(client, None) == result
+    assert send.call_count == 2
+
+
+def test_connect_retry_adopts_existing_job_and_blocks_partial_lookup(environment):
+    request, _, create, client = environment
+    work = create(request)
+    api = client.evaluations
+    api.create_job.side_effect = _proxy_before_dispatch()
+    result = work.submit(client, "pass")
+    receipt = work.read()
+    receipt["submission_retry_at"] = 0
+    write_receipt(work.receipt, receipt)
+    item = {"id": 77, "name": work.job_name, "out_id": result["out_id"]}
+    for page in (
+        {"items": []},
+        {"items": [], "total": 2},
+        {"items": [item, item], "total": 2},
+        {"items": [{**item, "out_id": "other"}], "total": 1},
+    ):
+        api.list_jobs.return_value = page
+        assert "ambiguous" in work.submit(client, None)["reason"]
+        api.create_job.assert_called_once()
+        api.create_run.assert_not_called()
+    api.list_jobs.return_value = {"items": [item], "total": 1}
+    assert work.submit(client, None)["job_id"] == 77
+    api.create_job.assert_called_once()
+    api.create_run.assert_called_once_with(77)
+
+
+def test_connect_retry_crash_does_not_leave_permission_to_repost(environment):
+    request, _, create, client = environment
+    work = create(request)
+    api = client.evaluations
+    api.create_job.side_effect = [_proxy_before_dispatch(), TimeoutError]
+    work.submit(client, "pass")
+    receipt = work.read()
+    receipt["submission_retry_at"] = 0
+    write_receipt(work.receipt, receipt)
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    with pytest.raises(TimeoutError):
+        work.submit(client, None)
+    assert "submission_failure" not in work.read()
+    assert create(request).submit(client, None)["phase"] == "creating_job"
+    assert api.create_job.call_count == 2
+
+
+def test_read_timeout_or_unclassified_proxy_failure_never_authorizes_post(environment):
+    from requests.exceptions import ProxyError, ReadTimeout
+
+    from pyromind_common.platform.evaluation_jobs import evaluation_sdk_failure
+
+    for cause in (ReadTimeout(), ProxyError("reset"), ConnectionResetError()):
+        error = PyroMindAPIError("Unable to connect to proxy", status_code=None)
+        error.__context__ = cause
+        assert "delivery" not in evaluation_sdk_failure(error, "create_job")
+
+
+def test_checkpoint_wait_distinguishes_submission_from_script_gate():
+    from pyromind_runtime.application.checkpoint_summary import (
+        checkpoint_submission_blocker,
+    )
+
+    receipt = {"phase": "creating_job", "submission_failure": {"delivery": "not_sent"}}
+    assert "自动重试" in str(checkpoint_submission_blocker(receipt))
+    assert "暂不重复提交" in str(
+        checkpoint_submission_blocker({"phase": "creating_run"})
+    )
+    follower = {
+        "phase": "waiting_submission",
+        "reason": "awaiting_checkpoint_script_verification",
+        "pilot_step": 88,
+    }
+    assert "88" in str(checkpoint_submission_blocker(follower))
+
+
+def test_installed_sdk_keeps_proxy_connect_evidence(monkeypatch):
+    from pyromind_common.platform.evaluation_jobs import evaluation_sdk_failure
+
+    # Exercise requests -> urllib3 -> SDK exception wrapping without network I/O.
+    connect = Mock(side_effect=ConnectionResetError(54, "Connection reset by peer"))
+    monkeypatch.setattr("urllib3.connection.HTTPSConnection._new_conn", connect)
+    with EvaluationClient(
+        api_key="offline-test",
+        base_url="https://example.invalid/api/v1",
+        cluster="cn-east-1",
+        timeout=2,
+        max_retries=0,
+    ) as api:
+        monkeypatch.setattr(api, "_tokens", None)
+        api.session.trust_env = False
+        api.session.proxies = {"https": "http://127.0.0.1:1"}
+        with pytest.raises(PyroMindAPIError) as caught:
+            api.post("/evaluations/jobs", json_data={})
+    connect.assert_called_once()
+    failure = evaluation_sdk_failure(caught.value, "create_job")
+    assert failure["error"] == "ProxyError"
+    assert failure["delivery"] == "not_sent"
+
+
+def test_connect_retry_backoff_is_durable_and_capped(environment, monkeypatch):
+    from pyromind_common.platform import evaluation_jobs
+
+    request, _, create, client = environment
+    now = 1000
+    monkeypatch.setattr(evaluation_jobs.time, "time", lambda: now)
+    api = client.evaluations
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    api.create_job.side_effect = [_proxy_before_dispatch() for _ in range(5)]
+    for n, delay in enumerate((5, 15, 60, 300, 300), 1):
+        result = create(request).submit(client, "pass" if n == 1 else None)
+        assert result["submission_retry_at"] == now + delay
+        now += delay - 1
+        create(request).submit(client, None)
+        assert api.create_job.call_count == n
+        now += 1
+    api.create_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("role", "content"), [("role", "content"), ("source", "message")]
+)
+def test_pcb_comparison_keeps_both_message_images(role, content):
+    parts = [
+        {"type": "image", "source": {"path": f"assets/{name}.jpg"}}
+        for name in ("reference", "test")
+    ]
+    record = {"atif": {"steps": [{role: "user", content: parts}]}}
+    assert report_layout("pcb", [record]) == "multimodal"
+    native = {"atif": {"steps": [], "extra": {"image": "assets/input.jpg"}}}
+    assert report_layout("pcb", [native]) == "pcb"
+
+
+@pytest.mark.parametrize("scenario", ["legacy", "edited", "response_lost", "invalid"])
+def test_inspect_old_pcb_only_refreshes_unmodified_report(environment, scenario):
+    request, storage, create, client = environment
+    work = create(request)
+    initial = work.submit(client, "pass")
+    record = {
+        "path": "/workspace/evaluations/output/runs/8/trajectory.json",
+        "atif": {
+            "steps": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"path": f"assets/{i}.jpg"}}
+                        for i in range(2)
+                    ],
+                }
+            ]
+        },
+    }
+    path = "/evaluations/reports/run-8/report.html"
+    old_local = render_evaluation("pcb", [record], hosted=False)
+    old_hosted = render_evaluation("pcb", [record], hosted=True)
+    storage[path] = old_local.encode()
+    platform_path = "/evaluations/jobs/31/report.html"
+    storage[platform_path] = old_hosted.encode()
+    if scenario == "edited":
+        storage[platform_path] = b"user-edited HTML"
+    if scenario == "response_lost":
+        storage[platform_path] = render_evaluation(
+            "multimodal", [record], hosted=True
+        ).encode()
+    client.evaluations.get_job.return_value = {
+        "out_id": initial["out_id"],
+        "html_template": "/workspace" + platform_path,
+    }
+    old_hash = hashlib.sha256(old_hosted.encode()).hexdigest()
+    state = {
+        **initial,
+        "phase": "report_ready",
+        "report_path": path,
+        "report_layout": "pcb",
+        "scoring_verified": True,
+        "aggregate_metrics": {"micro_f1": 0.5},
+        "hosted_template_sha256": old_hash,
+        "report_browser_validation": {
+            "engine": "chromium",
+            "sha256": {
+                "hosted": old_hash,
+                "local": hashlib.sha256(old_local.encode()).hexdigest(),
+            },
+        },
+    }
+    work.receipt.write_text(json.dumps(state))
+    browser = Mock(return_value={"verified_message_images": {"hosted": 2, "local": 2}})
+    if scenario == "invalid":
+        browser.side_effect = InvalidEvaluationHtml("Missing message image")
+    result = work.inspect(client, validate_html=browser)
+    assert result["phase"] == "report_ready" and result["run_id"] == 8
+    assert result["aggregate_metrics"] == state["aggregate_metrics"]
+    assert result["scoring_verified"]
+    client.evaluations.create_run.assert_called_once()
+    client.evaluations.create_job.assert_called_once()
+    client.evaluations.get_run.assert_not_called()
+    if scenario in {"edited", "invalid"}:
+        assert work.read() == state
+        assert storage[path] == old_local.encode()
+        client.evaluations.update_job.assert_not_called()
+        return
+    assert result["report_layout"] == "multimodal"
+    assert storage[path] == browser.call_args.args[0].local.encode()
+    assert work.inspect(client, validate_html=browser) == result
+    browser.assert_called_once()
+    assert client.evaluations.update_job.call_count == int(scenario == "legacy")
+
+
+def test_completed_report_upgrade_cannot_replace_scoring(tmp_path):
+    store = CheckpointEvaluations(tmp_path)
+    key, _ = store.register(
+        owner="user",
+        conversation="chat",
+        project="project",
+        route="pre2",
+        training_run="train",
+        node="eval",
+        checkpoint="/workspace/model",
+        step=10,
+        kind="checkpoint",
+        attempt=1,
+        config={},
+    )
+    old = {
+        "phase": "report_ready",
+        "run_id": 8,
+        "report_layout": "pcb",
+        "aggregate_metrics": {"micro_f1": 0.5},
+    }
+    store.record(key, old)
+    new = {
+        **old,
+        "report_layout": "multimodal",
+        "hosted_template_sha256": "f" * 64,
+        "report_browser_validation": {
+            "verified_message_images": {"hosted": 2, "local": 2}
+        },
+    }
+    store.record(key, {**new, "aggregate_metrics": {"micro_f1": 1.0}})
+    assert store.terminal_receipt(key) == old
+    store.record(key, new)
+    assert store.terminal_receipt(key) == new

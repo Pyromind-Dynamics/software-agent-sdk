@@ -213,8 +213,22 @@ class CheckpointEvaluations:
                 "UPDATE eval_attempt SET receipt=?, status=?, "
                 "workflow_id=coalesce(?,workflow_id), "
                 "updated_at=unixepoch() WHERE id=? "
+                "AND (receipt!=?1 OR status!=?2) "
+                "AND (json_extract(?1,'$.pilot_attempt_id') IS NULL OR "
+                "(json_extract(receipt,'$.job_id') IS NULL AND "
+                "json_extract(receipt,'$.run_id') IS NULL AND "
+                "coalesce(json_extract(receipt,'$.phase'),'') NOT IN "
+                "('creating_job','creating_run'))) "
                 "AND (status NOT IN ('completed','failed') "
-                "OR (status='completed' AND ?))",
+                "OR (status='completed' AND ?) "
+                # An inspected legacy report may change presentation only.
+                "OR (status='completed' "
+                "AND json_extract(receipt,'$.report_layout')='pcb' "
+                "AND json_extract(?1,'$.report_layout')='multimodal' "
+                "AND json_remove(receipt,'$.report_layout',"
+                "'$.report_browser_validation',"
+                "'$.hosted_template_sha256')=json_remove(?1,'$.report_layout',"
+                "'$.report_browser_validation','$.hosted_template_sha256')))",
                 (
                     json.dumps(receipt, ensure_ascii=False),
                     status,

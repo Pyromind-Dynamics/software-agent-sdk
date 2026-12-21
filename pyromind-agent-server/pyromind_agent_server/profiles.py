@@ -83,6 +83,7 @@ _PREPARATION_SKILLS = (
 )
 _PREPARATION_TOOLS = (
     "read",
+    "inspect_inputs",
     "find",
     "grep",
     "write",
@@ -91,6 +92,8 @@ _PREPARATION_TOOLS = (
     "ask_user",
     "subagent",
     "set_preparation_plan",
+    "sdk_describe",
+    "sdk_query",
     "get_available_gpu",
     "run_checkpoint_eval",
     "validate_workflow_dsl",

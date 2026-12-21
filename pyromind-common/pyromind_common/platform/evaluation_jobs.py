@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import time
 from collections.abc import Callable
 from importlib.metadata import version
 from inspect import getsource
@@ -26,7 +27,14 @@ from pyflakes.messages import (
 from pyromind_sdk import EvaluationJobCreateRequest, PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.token import TokenError
+from requests.exceptions import ConnectTimeout, ProxyError, RequestException
+from urllib3.exceptions import (
+    MaxRetryError,
+    NewConnectionError,
+    ProxyError as ProxyConnectError,
+)
 
+from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_common.platform.evaluation_dataset_loader import (
     echomind_extract_json_object,
     echomind_load_samples,
@@ -40,9 +48,13 @@ from pyromind_common.platform.evaluation_html import (
     InvalidEvaluationHtml,
     Layout,
     render_evaluation,
+    report_error_kind,
+    stored_report_inputs,
 )
 from pyromind_common.platform.frozen_checkpoint import (
     frozen_checkpoint_script,
+    previous_descriptor_worker,
+    previous_generation_worker,
     previous_label_worker,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
@@ -101,6 +113,24 @@ def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> 
         "error": type(error.__cause__ or error).__name__,
     }
     if isinstance(error, PyroMindAPIError):
+        # SDK raises inside an except block without an explicit "from".
+        cause = error.__cause__ or error.__context__
+        if isinstance(cause, RequestException) and error.status_code is None:
+            detail["error"] = type(cause).__name__
+            transport = cause.args[0] if cause.args else None
+            reason = transport.reason if isinstance(transport, MaxRetryError) else None
+            # Only retry failures before the HTTP request was sent. A reset
+            # reading a response or a 5xx can already have created the resource.
+            if (
+                isinstance(cause, ConnectTimeout)
+                or isinstance(reason, NewConnectionError)
+                or (
+                    isinstance(cause, ProxyError)
+                    and isinstance(reason, ProxyConnectError)
+                    and reason.args[0] == "Unable to connect to proxy"
+                )
+            ):
+                detail["delivery"] = "not_sent"
         detail.update(
             http_status=error.status_code,
             error_code=error.error_code,
@@ -109,6 +139,14 @@ def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> 
     elif match := re.search(r"\(HTTP ([1-5]\d\d)\)", str(error)):
         detail["http_status"] = int(match.group(1))
     return detail
+
+
+def _schedule_connect_retry(state: dict, failure: dict) -> None:
+    state["submission_failure"] = failure
+    if failure.get("delivery") == "not_sent":
+        count = state.get("connect_failures", 0) + 1
+        state["connect_failures"] = count
+        state["submission_retry_at"] = time.time() + (5, 15, 60, 300)[min(count - 1, 3)]
 
 
 def _available_gpu_products(client: PyroMindAPIClient) -> list[str]:
@@ -342,6 +380,24 @@ def write_receipt(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
+def _report_failure(previous: dict, error: InvalidEvaluationHtml) -> dict:
+    # Wall clock for persisted scheduling across restarts. A deliberate inspect
+    # can still reconcile the existing Run immediately.
+    message = str(error)[:500]
+    code = report_error_kind(message)
+    same = previous.get("report_error_code") == code
+    failures = int(previous.get("report_failures", 0)) + 1 if same else 1
+    delays = (
+        (60, 300, 900, 1800) if code == "browser_environment" else (15, 60, 300, 900)
+    )
+    return {
+        "error": message,
+        "report_error_code": code,
+        "report_failures": failures,
+        "report_retry_at": int(time.time()) + delays[min(failures - 1, 3)],
+    }
+
+
 def sample_envelope(sample_data: str) -> dict | str:
     if sample_data.lstrip().startswith("{"):
         try:
@@ -455,6 +511,37 @@ def _mounted_evaluation_dataset(
     return rows, raw
 
 
+def _init_generation(
+    storage: EvaluationStorage, baseline: dict, dataset_sha256: str
+) -> dict | None:
+    """Only trust the completed Init for this exact validation dataset."""
+    path = baseline.get("evaluation_config_path")
+    if not path or baseline.get("dataset_sha256") != dataset_sha256:
+        return None
+    try:
+        config = json.loads(storage.read(path))
+        if (
+            not isinstance(config, dict)
+            or config.get("mode") != "baseline_predictions"
+            or config.get("baseline_dataset_sha256") != dataset_sha256
+            or not config.get("generation")
+        ):
+            return None
+        options = GenerationOptions.model_validate(config["generation"])
+    except (
+        EvaluationStorageMissingError,
+        EvaluationStorageUnavailableError,
+        ValueError,
+    ):
+        # A runner with its own parameters can still score without an Init file.
+        return None
+    generation = options.model_dump(exclude_unset=True)
+    # Init uses zero for unlimited. Custom scorers may treat it as zero samples.
+    if not options.limit:
+        generation.pop("limit", None)
+    return generation or None
+
+
 def source_sample_identity(
     storage: EvaluationStorage,
     sample_data: str,
@@ -489,6 +576,7 @@ def _sample_identity(
     if not rows:
         return {}
     return {
+        "dataset_sha256": hashlib.sha256(raw).hexdigest(),
         "expected_sample_count": len(rows),
         "expected_sample_ids_sha256": ids,
         **binding,
@@ -547,11 +635,19 @@ def verified_run_identity(
     field = "model_path" if request.inference_mode == "local" else "model"
     if options.get(field) != getattr(request, field):
         raise ValueError("Platform Eval runner configuration uses a different model")
-    if request.frozen_reward and (
+    if (
+        request.frozen_reward
+        or (request.kind == "checkpoint" and "checkpoint_step" in options)
+    ) and (
         options.get("checkpoint_step") != request.step
-        or options.get("checkpoint_path") != request.checkpoint
+        or (request.frozen_reward or "checkpoint_path" in options)
+        and options.get("checkpoint_path") != request.checkpoint
     ):
-        raise ValueError("Frozen Eval runner uses a different checkpoint")
+        raise ValueError(
+            "Frozen Eval runner uses a different checkpoint"
+            if request.frozen_reward
+            else "Eval runner uses a different checkpoint"
+        )
     return {
         "run_id": run_id,
         "training_run": request.training_run,
@@ -855,6 +951,52 @@ def executable_evaluation_script(
     return content
 
 
+def validate_checkpoint_binding(content: str, request: CheckpointEvalRequest) -> None:
+    """Reject candidate-specific constants before uploading a shared scorer."""
+    if request.kind != "checkpoint" or request.step is None or request.frozen_reward:
+        return
+    step_names = {"step", "checkpoint_step", "ckpt_step", "global_step"}
+
+    def is_step(node):
+        return (
+            isinstance(node, ast.Name)
+            and node.id in step_names
+            or isinstance(node, ast.Subscript)
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value in step_names
+        )
+
+    def literal_number(node):
+        return isinstance(node, ast.Constant) and type(node.value) is int
+
+    def pinned(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return (
+                node.value in {request.checkpoint, request.model_path}
+                or re.search(r"(?:^|/)checkpoint[-_]\d+(?:/|$)", node.value) is not None
+            )
+        if isinstance(node, ast.Compare) and is_step(node.left):
+            return any(
+                isinstance(op, (ast.Eq, ast.NotEq)) and literal_number(value)
+                for op, value in zip(node.ops, node.comparators, strict=True)
+            )
+        if isinstance(node, ast.Assign) and any(is_step(t) for t in node.targets):
+            value = node.value
+            return (
+                literal_number(value)
+                or isinstance(value, ast.IfExp)
+                and (literal_number(value.body) or literal_number(value.orelse))
+            )
+        return False
+
+    if any(pinned(node) for node in ast.walk(ast.parse(content))):
+        raise InvalidEvaluationScript(
+            "Checkpoint scoring must be reusable. Read checkpoint_step, "
+            "checkpoint_path and model_path from echomind_read_runner_config. "
+            "Remove hard-coded checkpoint paths, steps and numeric fallbacks."
+        )
+
+
 def validated_submission_script(
     script: str | None,
     *,
@@ -1025,6 +1167,7 @@ class CheckpointEvaluation:
                 return True
             try:
                 content = executable_evaluation_script(original)
+                validate_checkpoint_binding(content, self.request)
             except InvalidEvaluationScript:
                 return False
             if digest(content) == exclude_sha256:
@@ -1056,6 +1199,12 @@ class CheckpointEvaluation:
                         frozen_checkpoint_script(binding), require_sample_loader=True
                     )
                 )
+            trusted += [
+                old for script in trusted if (old := previous_generation_worker(script))
+            ]
+            trusted += [
+                old for script in trusted if (old := previous_descriptor_worker(script))
+            ]
             versions = [
                 *trusted,
                 *(old for script in trusted if (old := previous_label_worker(script))),
@@ -1115,7 +1264,15 @@ class CheckpointEvaluation:
         jobs = client.evaluations.list_jobs(
             out_id=receipt.get("out_id"), search_key=self.job_name
         )["items"]
-        matches = [job for job in jobs if job["name"] == self.job_name]
+        matches = [
+            job
+            for job in jobs
+            if job["name"] == self.job_name
+            and (
+                not receipt.get("out_id")
+                or job.get("out_id", receipt["out_id"]) == receipt["out_id"]
+            )
+        ]
         return matches[0]["id"] if len(matches) == 1 else None
 
     def submit(
@@ -1127,6 +1284,9 @@ class CheckpointEvaluation:
         use_repair_script: bool = False,
         validate_html: Callable[[EvaluationHtml], dict] | None = None,
         require_sample_loader: bool = False,
+        verified_script_sha256: str | None = None,
+        verified_dataset_sha256: str | None = None,
+        init_baseline: dict | None = None,
     ) -> dict:
         state: dict[str, Any] = self.read()
         if state.get("run_id"):
@@ -1139,7 +1299,23 @@ class CheckpointEvaluation:
                     raise InvalidEvaluationScript(
                         "Frozen Reward evaluation does not accept custom scripts"
                     )
-                content = self._ensure_frozen_script(original, pinned=checksum)
+                content = self._ensure_frozen_script(
+                    original, pinned=checksum or verified_script_sha256
+                )
+            elif verified_script_sha256 and not state.get("job_id"):
+                # Resolve by immutable digest under the script lock. A later edit
+                # to the shared score.py is never evidence of a successful Run.
+                content = (
+                    original
+                    if digest(original) == verified_script_sha256
+                    else self.previous_script(verified_script_sha256)
+                )
+                if not content or digest(content) != verified_script_sha256:
+                    raise InvalidEvaluationScript(
+                        "Verified scoring script is missing or changed"
+                    )
+                executable_evaluation_script(content)
+                validate_checkpoint_binding(content, self.request)
             elif checksum and state.get("phase") != "waiting_submission":
                 content = self.previous_script(checksum)
                 if not content and not state.get("job_id"):
@@ -1149,6 +1325,8 @@ class CheckpointEvaluation:
             else:
                 try:
                     content = executable_evaluation_script(original)
+                    if require_sample_loader:
+                        validate_checkpoint_binding(content, self.request)
                 except InvalidEvaluationScript:
                     content = ""
                 if (
@@ -1162,26 +1340,74 @@ class CheckpointEvaluation:
                         require_sample_loader=require_sample_loader,
                         use_repair_script=use_repair_script,
                     )
+                if require_sample_loader:
+                    validate_checkpoint_binding(content, self.request)
                 if content != original or not self.script.is_file():
                     self._store_script(content, upload=content != original)
+            if verified_script_sha256 and digest(content) != verified_script_sha256:
+                raise InvalidEvaluationScript(
+                    "Verified scoring script does not match this checkpoint"
+                )
         api = client.evaluations
         with FileLock(str(self.receipt) + ".lock"):
             state = self.read()
             if state.get("run_id"):
                 return state
             placeholder_path = f"{self.storage_root}/{self.key}/report.html"
+            failure = state.get("submission_failure", {})
+            unsent = failure.get("delivery") == "not_sent"
+            if unsent and state.get("submission_retry_at", 0) > time.time():
+                return state
+            out_id = "echomind-eval-" + self.key
             if state.get("phase") == "creating_job":
-                job_id = self.find_submitted_job(client, state)
-                if job_id is None:
-                    return {**state, "reason": "Job submission awaits reconciliation"}
-                state.pop("submission_failure", None)
-                state.update(job_id=job_id, phase="job_created")
-                write_receipt(self.receipt, state)
+                if (
+                    unsent
+                    and failure.get("stage") == "create_job"
+                    and state.get("out_id") == out_id
+                ):
+                    # Use the full stable ID, without a fuzzy name filter. An
+                    # ambiguous or incomplete page is never permission to POST.
+                    page = api.list_jobs(out_id=out_id)
+                    jobs = page["items"]
+                    if not jobs and page.get("total") == 0:
+                        job_id = None
+                    elif (
+                        len(jobs) == 1
+                        and page.get("total") == 1
+                        and jobs[0].get("out_id") == out_id
+                        and jobs[0].get("name") == self.job_name
+                    ):
+                        job_id = jobs[0]["id"]
+                    else:
+                        return {**state, "reason": "Eval Job lookup is ambiguous"}
+                else:
+                    job_id = self.find_submitted_job(client, state)
+                    if job_id is None:
+                        return {
+                            **state,
+                            "reason": "Job submission awaits reconciliation",
+                        }
+                if job_id is not None:
+                    state.pop("submission_failure", None)
+                    state.pop("connect_failures", None)
+                    state.pop("submission_retry_at", None)
+                    state.update(job_id=job_id, phase="job_created")
+                    write_receipt(self.receipt, state)
+            recovered_run = None
             if state.get("phase") == "creating_run":
-                runs = api.list_runs(state["job_id"])["items"]
-                if len(runs) != 1:
+                page = api.list_runs(state["job_id"])
+                runs = page["items"]
+                if len(runs) == 1 and page.get("total", 1) == 1:
+                    recovered_run = runs[0]
+                elif not (
+                    unsent
+                    and failure.get("stage") == "create_run"
+                    and not runs
+                    and page.get("total") == 0
+                ):
                     return {**state, "reason": "Run submission awaits reconciliation"}
-                run = runs[0]
+            if recovered_run is not None:
+                run = recovered_run
             else:
                 if self.request.inference_mode == "local":
                     try:
@@ -1203,6 +1429,26 @@ class CheckpointEvaluation:
                             if require_sample_loader or self.request.frozen_reward
                             else {}
                         )
+                        if (
+                            verified_dataset_sha256
+                            and dataset_identity.get("dataset_sha256")
+                            != verified_dataset_sha256
+                        ):
+                            raise InvalidEvaluationScript(
+                                "The dataset has changed since checkpoint verification"
+                            )
+                        params = self.inference_params()
+                        if (
+                            init_baseline
+                            and self.request.kind == "checkpoint"
+                            and not self.request.frozen_reward
+                            and (dataset_sha := dataset_identity.get("dataset_sha256"))
+                        ):
+                            generation = _init_generation(
+                                self.storage, init_baseline, dataset_sha
+                            )
+                            if generation is not None:
+                                params["echomind_init_generation"] = generation
                         placeholder = render_evaluation(
                             self.request.layout, [], hosted=True, placeholder=True
                         )
@@ -1224,13 +1470,23 @@ class CheckpointEvaluation:
                             **state,
                             "phase": "waiting_submission",
                             "reason": "Platform HTML validation failed",
-                            "error": str(error),
+                            **_report_failure(state, error),
                         }
                         write_receipt(self.receipt, state)
                         return state
                     self.storage.write(placeholder_path, placeholder.encode())
-                    out_id = "echomind-eval-" + self.key
+                    if state.get("dataset_sha256") and state[
+                        "dataset_sha256"
+                    ] != dataset_identity.get("dataset_sha256"):
+                        raise InvalidEvaluationScript(
+                            "The dataset changed during Eval submission recovery"
+                        )
                     state = {
+                        **(
+                            {"connect_failures": state["connect_failures"]}
+                            if state.get("connect_failures")
+                            else {}
+                        ),
                         "phase": "creating_job",
                         "out_id": out_id,
                         "script_sha256": digest(content),
@@ -1256,7 +1512,7 @@ class CheckpointEvaluation:
                                 sample_data=self.request.sample_data,
                                 html_template_name="report.html",
                                 html_template=placeholder,
-                                extra_params=self.inference_params(),
+                                extra_params=params,
                             )
                         )
                     except TokenError as error:
@@ -1267,11 +1523,16 @@ class CheckpointEvaluation:
                         return {**state, **evaluation_sdk_failure(error, "create_job")}
                     except PyroMindAPIError as error:
                         failure = evaluation_sdk_failure(error, "create_job")
-                        state["submission_failure"] = failure
+                        _schedule_connect_retry(state, failure)
                         write_receipt(self.receipt, state)
                         return {**state, **failure}
+                    state.pop("connect_failures", None)
                     state.update(job_id=job["id"], phase="job_created")
                     write_receipt(self.receipt, state)
+                # Consume the previous proof before dispatch. A crash after
+                # this write must go back to reconciliation, never a blind POST.
+                state.pop("submission_failure", None)
+                state.pop("submission_retry_at", None)
                 state["phase"] = "creating_run"
                 write_receipt(self.receipt, state)
                 try:
@@ -1282,10 +1543,12 @@ class CheckpointEvaluation:
                     return {**state, **evaluation_sdk_failure(error, "create_run")}
                 except PyroMindAPIError as error:
                     failure = evaluation_sdk_failure(error, "create_run")
-                    state["submission_failure"] = failure
+                    _schedule_connect_retry(state, failure)
                     write_receipt(self.receipt, state)
                     return {**state, **failure}
             state.pop("submission_failure", None)
+            state.pop("submission_retry_at", None)
+            state.pop("connect_failures", None)
             state.update(
                 run_id=run["id"], workflow_id=run.get("workflow_id"), phase="submitted"
             )
@@ -1298,6 +1561,68 @@ class CheckpointEvaluation:
             write_receipt(self.receipt, state)
             return state
 
+    def _refresh_pcb_report(
+        self,
+        client: PyroMindAPIClient,
+        state: dict,
+        validate_html: Callable[[EvaluationHtml], dict],
+    ) -> dict:
+        """Upgrade an old chat report on inspection without reopening its Run."""
+        proof = state.get("report_browser_validation") or {}
+        checksums = proof.get("sha256") or {}
+        output = f"/evaluations/reports/run-{state['run_id']}"
+        path = f"{output}/report.html"
+        if (
+            state.get("report_layout") != "pcb"
+            or "verified_message_images" in proof
+            or proof.get("engine") != "chromium"
+            or state.get("report_path") != path
+            or not state.get("job_id")
+            or not state.get("out_id")
+            or not checksums.get("hosted")
+            or checksums["hosted"] != state.get("hosted_template_sha256")
+        ):
+            return state
+
+        old = self.storage.read(path).decode()
+        if digest(old) != checksums.get("local"):
+            return state
+        assets, records = stored_report_inputs(old)
+        if report_layout("pcb", records) != "multimodal":
+            return state
+        hosted_paths = _hosted_paths(state["run_id"], output, assets)
+        local = render_evaluation(
+            "multimodal", records, hosted=False, storage_assets=assets
+        )
+        hosted = render_evaluation(
+            "multimodal", records, hosted=True, storage_assets=hosted_paths
+        )
+        job = client.evaluations.get_job(state["job_id"])
+        current = job.get("html_template")
+        if job.get("out_id") != state["out_id"] or not isinstance(current, str):
+            return state
+        if current.startswith("/"):
+            current = self.storage.read(to_storage_api_path(current)).decode()
+        # A previous update may have succeeded even if the response timed out.
+        if digest(current) not in {checksums["hosted"], digest(hosted)}:
+            return state
+        validation = validate_html(
+            EvaluationHtml(hosted, local, records, output, assets, hosted_paths)
+        )
+        if current != hosted:
+            client.evaluations.update_job(
+                state["job_id"],
+                {"html_template_name": "report.html", "html_template": hosted},
+            )
+        self.storage.write(path, local.encode())
+        state.update(
+            report_layout="multimodal",
+            report_browser_validation=validation,
+            hosted_template_sha256=digest(hosted),
+        )
+        write_receipt(self.receipt, state)
+        return state
+
     def inspect(
         self,
         client: PyroMindAPIClient,
@@ -1305,9 +1630,12 @@ class CheckpointEvaluation:
         status_changed: Callable[[dict], None] | None = None,
         validate_html: Callable[[EvaluationHtml], dict] | None = None,
         copy_assets: Callable[[dict[str, str]], set[str]] | None = None,
+        defer_report: bool = False,
     ) -> dict:
         with FileLock(str(self.receipt) + ".lock"):
-            return self._inspect(client, status_changed, validate_html, copy_assets)
+            return self._inspect(
+                client, status_changed, validate_html, copy_assets, defer_report
+            )
 
     def _inspect(
         self,
@@ -1315,6 +1643,7 @@ class CheckpointEvaluation:
         status_changed: Callable[[dict], None] | None,
         validate_html: Callable[[EvaluationHtml], dict] | None,
         copy_assets: Callable[[dict[str, str]], set[str]] | None,
+        defer_report: bool,
     ) -> dict:
         state = self.read()
         if state.get("phase") == "report_ready":
@@ -1330,6 +1659,20 @@ class CheckpointEvaluation:
                 )
                 state.pop("verified_execution", None)
                 write_receipt(self.receipt, state)
+            else:
+                if validate_html and state.get("report_layout") == "pcb":
+                    try:
+                        return self._refresh_pcb_report(client, state, validate_html)
+                    except (
+                        EvaluationStorageMissingError,
+                        EvaluationStorageUnavailableError,
+                        InvalidEvaluationHtml,
+                        PyroMindAPIError,
+                        TokenError,
+                        ValueError,
+                    ) as exc:
+                        # Retry publication on inspection, never scoring.
+                        return {**state, "report_refresh_error": type(exc).__name__}
             return state
         if not state.get("run_id"):
             return state
@@ -1358,6 +1701,7 @@ class CheckpointEvaluation:
             "task_status": run.get("task_status"),
             "live": run.get("live"),
         }
+        result.pop("scoring_verified", None)
         for field in ("workflow_id", "task_id"):
             if run.get(field):
                 result[field] = run[field]
@@ -1521,33 +1865,74 @@ class CheckpointEvaluation:
                         **(reported if isinstance(reported, dict) else {}),
                         **identity,
                     }
+            # Scoring and publishing have distinct completion conditions. In
+            # particular a browser outage does not invalidate verified inference.
+            if aggregate and identity and expected and measured == expected:
+                result["scoring_verified"] = True
+                if defer_report and not state.get("scoring_verified"):
+                    # Yield the session lock once so queued checkpoints can
+                    # reuse the verified scorer before media and HTML upload.
+                    result.update(
+                        phase="waiting_report",
+                        reason="Scoring verified; report pending",
+                    )
+                    write_receipt(self.receipt, result)
+                    return result
             storage_assets, missing_assets = stage_report_assets(
                 client,
                 self.storage,
                 state["run_id"],
                 output,
                 records,
+                sample_data=self.request.sample_data,
+                dataset_sha256=state.get("dataset_sha256"),
                 copy_assets=copy_assets,
             )
+            if missing_assets:
+                for index, record in enumerate(records, 1):
+                    for asset in report_media_paths([record], include_relative=True):
+                        if (
+                            ".." in PurePosixPath(asset).parts
+                            and f"{record['path']}:{asset}" not in storage_assets
+                        ):
+                            raise InvalidEvaluationHtml(
+                                f"Missing message image at sample {index}: "
+                                f"{asset[:160]}"
+                            )
             report = render_evaluation(
                 layout,
                 records,
                 hosted=False,
                 storage_assets=storage_assets,
             )
-            hosted_asset_paths = {
-                key: path
-                for key in storage_assets
-                if (
-                    path := _published_eval_asset(
-                        state["run_id"], key.rsplit(":", 1)[-1]
-                    )
-                )
-            }
+            hosted_asset_paths = _hosted_paths(state["run_id"], output, storage_assets)
             template = render_evaluation(
                 layout, records, hosted=True, storage_assets=hosted_asset_paths
             )
-            if validate_html:
+            # A failed platform PATCH does not require Chromium or three
+            # uploads again when the stored document and the browser proof
+            # still match. Media must always be decoded again if present.
+            proof = state.get("report_browser_validation") or {}
+            published = False
+            if (
+                state.get("platform_html_update_error")
+                and not storage_assets
+                and not missing_assets
+                and state.get("published_local_sha256") == digest(report)
+                and proof.get("engine") == "chromium"
+                and proof.get("sample_count") == len(records)
+                and proof.get("sha256")
+                == {"local": digest(report), "hosted": digest(template)}
+            ):
+                try:
+                    published = self.storage.read(html_path) == report.encode()
+                except (
+                    EvaluationStorageMissingError,
+                    EvaluationStorageUnavailableError,
+                    EvaluationStorageTooLargeError,
+                ):
+                    pass
+            if validate_html and not published:
                 result["report_browser_validation"] = validate_html(
                     EvaluationHtml(
                         template,
@@ -1558,19 +1943,21 @@ class CheckpointEvaluation:
                         hosted_asset_paths,
                     )
                 )
-            self.storage.write(
-                output + "/metrics.json",
-                json.dumps(aggregate or metrics, ensure_ascii=False).encode(),
-            )
-            self.storage.write(
-                output + "/atifs.json", json.dumps(records, ensure_ascii=False).encode()
-            )
-            self.storage.write(html_path, report.encode())
+            if not published:
+                self.storage.write(
+                    output + "/metrics.json",
+                    json.dumps(aggregate or metrics, ensure_ascii=False).encode(),
+                )
+                self.storage.write(
+                    output + "/atifs.json",
+                    json.dumps(records, ensure_ascii=False).encode(),
+                )
+                self.storage.write(html_path, report.encode())
         except InvalidEvaluationHtml as error:
             result.update(
                 phase="waiting_report",
                 reason="Report HTML validation failed",
-                error=str(error),
+                **_report_failure(state, error),
             )
             write_receipt(self.receipt, result)
             return result
@@ -1604,6 +1991,7 @@ class CheckpointEvaluation:
                 result.update(
                     phase="waiting_report",
                     reason="Storage report ready; platform HTML update pending",
+                    published_local_sha256=digest(report),
                     report_path=html_path,
                     platform_html_update_error=evaluation_sdk_failure(
                         error, "update_job"
@@ -1621,6 +2009,10 @@ class CheckpointEvaluation:
             "error_code",
             "trace_id",
             "platform_html_update_error",
+            "report_error_code",
+            "report_failures",
+            "report_retry_at",
+            "published_local_sha256",
         ):
             result.pop(field, None)
         result.update(
@@ -1661,7 +2053,39 @@ class CheckpointEvaluation:
         return result
 
 
+def _hosted_paths(
+    run_id: int, output: str, storage_assets: dict[str, str]
+) -> dict[str, str]:
+    hosted_asset_paths = {
+        key: path
+        for key in storage_assets
+        if (path := _published_eval_asset(run_id, key.rsplit(":", 1)[-1]))
+    }
+    # Hosted ATIF is injected by the platform and still contains
+    # the original reference. Redirect only exact per-record matches.
+    for key, target in storage_assets.items():
+        if ".." in PurePosixPath(key.rsplit(":", 1)[-1]).parts:
+            hosted_asset_paths[key] = f"/workspace{output}/{target}"
+    return hosted_asset_paths
+
+
 def report_layout(requested: Layout, records: list[dict]) -> Layout:
+    if requested == "pcb":
+        # The PCB inspector reads extra.image or load_sample, not chat
+        # attachments. In particular a comparison can have two input images.
+        for record in records:
+            for step in record["atif"]["steps"]:
+                if not isinstance(step, dict):
+                    continue
+                if (step.get("source") or step.get("role")) != "user":
+                    continue
+                message = step.get("message", step.get("content"))
+                if isinstance(message, list) and any(
+                    isinstance(part, dict)
+                    and part.get("type") in {"image", "image_url", "input_image"}
+                    for part in message
+                ):
+                    return "multimodal"
     if requested != "defect":
         return requested
 
@@ -1685,7 +2109,7 @@ def report_layout(requested: Layout, records: list[dict]) -> Layout:
 
     if all(has_defect_comparison(record["atif"]) for record in records):
         return requested
-    if report_media_paths(records):
+    if report_media_paths(records, include_relative=True):
         return "multimodal"
     if any(
         sum(
@@ -1700,7 +2124,9 @@ def report_layout(requested: Layout, records: list[dict]) -> Layout:
     return "single-turn"
 
 
-def report_media_paths(records: list[dict]) -> set[str]:
+def report_media_paths(
+    records: list[dict], *, include_relative: bool = False
+) -> set[str]:
     """Read explicit media objects from the run or its user Storage."""
     result: set[str] = set()
     keys = {"image", "url", "src", "path", "image_url", "screenshot"}
@@ -1722,7 +2148,10 @@ def report_media_paths(records: list[dict]) -> set[str]:
                 (image or path.suffix.lower() in suffixes)
                 and (not path.is_absolute() or item.startswith("/workspace/"))
                 and str(path) == item
-                and ".." not in path.parts
+                and (
+                    ".." not in path.parts
+                    or (include_relative and not path.is_absolute())
+                )
                 and ":" not in item
                 and chr(92) not in item
                 and item == item.strip()
@@ -1745,6 +2174,66 @@ def report_media_paths(records: list[dict]) -> set[str]:
     return result
 
 
+def _dataset_images(
+    storage: EvaluationStorage, sample_data: str, checksum: str | None
+) -> set[str]:
+    """Only expose the concrete files listed as images in the bound samples."""
+    envelope = sample_envelope(sample_data)
+    source = evaluation_sample_source(envelope)
+    if not isinstance(source, str) or not source.startswith("/workspace/"):
+        return set()
+    rows, raw = _mounted_evaluation_dataset(storage, sample_data)
+    if checksum and hashlib.sha256(raw).hexdigest() != checksum:
+        raise InvalidEvaluationHtml(
+            "Message image dataset has changed since submission"
+        )
+    mapping = envelope.get("dataset_mapping") if isinstance(envelope, dict) else None
+    keys = {"image", "images", "image_path", "image_paths", "image_url", "media"}
+    if isinstance(mapping, dict) and isinstance(mapping.get("media_field"), str):
+        keys.add(mapping["media_field"])
+    images = set()
+
+    def collect(value):
+        if isinstance(value, list):
+            for item in value:
+                collect(item)
+        elif isinstance(value, dict):
+            for key in ("src", "source", "path", "url", "image", "image_url"):
+                collect(value.get(key))
+        elif (
+            isinstance(value, str)
+            and value
+            and ":" not in value
+            and chr(92) not in value
+        ):
+            resolved = _resolve_media(PurePosixPath(source).parent, value)
+            if resolved:
+                images.add(resolved)
+
+    for row in rows:
+        for key in keys:
+            collect(row.get(key))
+    return images
+
+
+def _resolve_media(parent: PurePosixPath, asset: str) -> str | None:
+    path = PurePosixPath(asset)
+    if path.is_absolute():
+        return (
+            str(path)
+            if path.is_relative_to("/workspace") and ".." not in path.parts
+            else None
+        )
+    for part in path.parts:
+        if part == "..":
+            if parent == PurePosixPath("/workspace"):
+                return None
+            parent = parent.parent
+        else:
+            parent /= part
+    return str(parent) if parent.is_relative_to("/workspace") else None
+
+
 def stage_report_assets(
     client: PyroMindAPIClient,
     storage: EvaluationStorage,
@@ -1752,18 +2241,38 @@ def stage_report_assets(
     output: str,
     records: list[dict],
     *,
+    sample_data: str = "",
+    dataset_sha256: str | None = None,
     copy_assets: Callable[[dict[str, str]], set[str]] | None = None,
 ) -> tuple[dict[str, str], int]:
     targets: dict[str, str] = {}
     references: dict[str, str] = {}
     run_assets: dict[str, str] = {}
     run_root = PurePosixPath(f"/workspace/evaluations/output/runs/{run_id}")
-    for record in records:
+    dataset_images = None
+    for index, record in enumerate(records, 1):
         atif_path = PurePosixPath(str(record.get("path") or ""))
-        for asset in sorted(report_media_paths([record])):
+        for asset in sorted(report_media_paths([record], include_relative=True)):
             path = PurePosixPath(asset)
             reference = asset
-            if published := _published_eval_asset(run_id, asset):
+            if ".." in path.parts:
+                resolved = None
+                if atif_path.is_relative_to(run_root) and ".." not in atif_path.parts:
+                    resolved = _resolve_media(atif_path.parent, asset)
+                if resolved and not PurePosixPath(resolved).is_relative_to(run_root):
+                    if dataset_images is None:
+                        dataset_images = _dataset_images(
+                            storage, sample_data, dataset_sha256
+                        )
+                    if resolved not in dataset_images:
+                        resolved = None
+                if not resolved:
+                    raise InvalidEvaluationHtml(
+                        "Message image outside this run or its bound dataset "
+                        f"at sample {index}: {asset[:160]}"
+                    )
+                path = PurePosixPath(resolved)
+            elif published := _published_eval_asset(run_id, asset):
                 path = PurePosixPath(published)
             elif not path.is_absolute() and atif_path.is_relative_to("/workspace"):
                 if ".." not in atif_path.parts:
@@ -1782,7 +2291,7 @@ def stage_report_assets(
                 else reference
             )
             targets[source] = target
-            if not PurePosixPath(asset).is_absolute() and asset.startswith("assets/"):
+            if ".." not in PurePosixPath(asset).parts and asset.startswith("assets/"):
                 run_assets[source] = f"/evaluations/output/runs/{run_id}/{asset}"
             key = (
                 reference

@@ -224,6 +224,8 @@ class DatasetWorkflowSpec(TrainWorkflowSpec):
 
 
 class PlatformDatasetRuntimeExecutor:
+    poll_is_read_only = True
+
     def __init__(
         self,
         *,
@@ -695,6 +697,8 @@ class HttpTracerBatchController:
 
 
 class DatasetRuntimeExecutor:
+    poll_is_read_only = True
+
     def __init__(
         self,
         *,

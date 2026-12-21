@@ -188,3 +188,81 @@ async def test_agent_rift_binary_file_round_trip(tmp_path: Path) -> None:
         with pytest.raises(RuntimeError, match="transfer failed"):
             await asyncio.to_thread(workspace.write_file, "/workspace/link/out", b"x")
         assert not (tmp_path / "out").exists()
+
+
+async def test_training_verifier_round_trip_through_rift(tmp_path, monkeypatch):
+    """Send the real verifier and its receipt through the SDK execution stream."""
+    import json
+
+    from PIL import Image
+
+    from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
+    from pyromind_common.platform.training_data import TrainingDataSpec
+
+    root = tmp_path.resolve()
+    folder = root / ".pyromind-agent/a/public_data/init"
+    folder.mkdir(parents=True)
+    monkeypatch.setattr(AgentWorkspace, "storage_path", property(lambda _: str(root)))
+    rows = [
+        {"prompt": "template", "images": ["ref.png"], "answer": "reference"},
+        {"prompt": "detect", "images": ["ref.png", "target.png"], "answer": "defect"},
+    ]
+    (folder / "train.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    Image.new("RGB", (2, 2), "red").save(folder / "ref.png")
+    Image.new("RGB", (2, 2), "green").save(folder / "target.png")
+    spec = TrainingDataSpec(
+        splits={"train": "/workspace/.pyromind-agent/a/public_data/init/train.jsonl"},
+        train_fields={
+            "image_field": "images",
+            "user_prompt_field": "prompt",
+            "assistant_response_field": "answer",
+        },
+    )
+    calls = []
+
+    async def execute(socket: web.WebSocketResponse):
+        request = await socket.receive_json()
+        assert await socket.receive_json() == {"type": "stdin_close"}
+        assert request["argv"][:2] == ["/bin/bash", "-c"]
+        calls.append(request["argv"][2])
+        proc = await asyncio.create_subprocess_exec(
+            *request["argv"],
+            cwd=folder,
+            env={"PATH": "/usr/bin:/bin", "PYROMIND_SDK_PYTHON": sys.executable},
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await proc.communicate()
+        if stdout:
+            await socket.send_bytes(b"\x01" + stdout)
+        if stderr:
+            await socket.send_bytes(b"\x02" + stderr)
+        await socket.send_json({"type": "exit", "code": proc.returncode})
+
+    async with _workspace(execute) as remote:
+        workspace = AgentWorkspace(str(root / ".pyromind-agent/a"), remote._client)
+        reader = RecordedActorReplayReader(workspace)
+        result = await asyncio.to_thread(reader.verify_training_data, spec)
+        assert result["image_validation"] == "decoded"
+        assert result["splits"]["train"]["n_records"] == 2
+        (folder / "target.png").unlink()
+        with pytest.raises(ValueError, match="target.png"):
+            await asyncio.to_thread(reader.verify_training_data, spec)
+        assert len(calls) == 2
+
+
+async def test_rift_deadline_distinct_from_connection_loss():
+    calls = []
+
+    async def execute(socket: web.WebSocketResponse) -> None:
+        calls.append(await socket.receive_json())
+        await socket.receive_json()
+        await socket.receive()
+
+    async with _workspace(execute) as workspace:
+        with pytest.raises(agent_workspace.AgentCommandTimeout):
+            await workspace.execute_stream(
+                "silent", ".", {}, 1, asyncio.Queue[bytes]().put
+            )
+        assert not workspace.connected
+    assert len(calls) == 1

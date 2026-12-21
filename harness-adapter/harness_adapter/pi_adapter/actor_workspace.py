@@ -69,9 +69,9 @@ class ActorTransport:
             timeout=30,
         )
 
-    def ready(self) -> None:
+    def ready(self, *, timeout: float = _RECONNECT_TIMEOUT) -> None:
         with self._client() as client:
-            self._request(client, "readyz")
+            self._request(client, "readyz", deadline=time.monotonic() + timeout)
 
     def _request(
         self,

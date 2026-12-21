@@ -20,6 +20,9 @@ class UserMessageCommand(ContractModel):
     workflow_xyflow: JsonObject | None = None
     # Preserve fingerprints of previously recorded ordinary messages.
     immediate: bool = Field(default=False, exclude_if=lambda value: not value)
+    train_recheck_run_id: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None
+    )
 
 
 class EnqueueTaskCommand(ContractModel):

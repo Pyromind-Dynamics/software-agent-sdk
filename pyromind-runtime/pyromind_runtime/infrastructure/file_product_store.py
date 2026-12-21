@@ -9,6 +9,8 @@ import os
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
+from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from pydantic import Field, TypeAdapter, ValidationError, model_serializer
@@ -37,6 +39,32 @@ from pyromind_runtime.domain.task_correlation import (
 )
 from pyromind_runtime.domain.user_input import UserInputResolution
 from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
+
+
+@lru_cache(maxsize=32)
+def _legacy_operation_times(
+    path: Path, inode: int, conversation_id: str, sequences: tuple[int, ...]
+) -> dict[int, tuple[str, str, datetime]]:
+    # Only immutable prefixes of the append-only log are cached. Never retain
+    # arguments, output, or other event data when opening an old conversation.
+    wanted = set(sequences)
+    times = {}
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_ino != inode:
+            return {}
+        for seq, line in enumerate(stream, 1):
+            if seq not in wanted:
+                continue
+            event = ProductEvent.model_validate_json(line)
+            if event.seq != seq or event.conversation_id != conversation_id:
+                return {}
+            key = event.payload.get("operation_id")
+            if isinstance(key, str):
+                times[seq] = (key, event.type, event.occurred_at)
+            wanted.remove(seq)
+            if not wanted:
+                break
+    return times
 
 
 _DIR_MODE = 0o700
@@ -1191,6 +1219,65 @@ class FileProductStore:
         reconciled = metadata.model_copy(update={"last_sequence": len(events)})
         self._atomic_write(self.metadata_path, reconciled.model_dump_json())
         return reconciled
+
+    @staticmethod
+    def needs_operation_times(snapshot: ConversationSnapshot) -> bool:
+        return any(
+            item.kind == "operation"
+            and item.category != "observation"
+            and (
+                item.started_at is None
+                or (item.completed_seq and item.completed_at is None)
+            )
+            for item in snapshot.timeline
+        )
+
+    def with_operation_times(
+        self, snapshot: ConversationSnapshot
+    ) -> ConversationSnapshot:
+        """Enrich only the requested view, without replaying or rewriting old state."""
+        missing = {}
+        for item in snapshot.timeline:
+            if item.kind != "operation" or item.category == "observation":
+                continue
+            if item.started_at is None:
+                missing[item.started_seq] = (
+                    item.item_id,
+                    "operation.started",
+                    "started_at",
+                )
+            if item.completed_seq and item.completed_at is None:
+                missing[item.completed_seq] = (
+                    item.item_id,
+                    f"operation.{item.status}",
+                    "completed_at",
+                )
+        if not missing:
+            return snapshot
+        try:
+            times = _legacy_operation_times(
+                self.events_path,
+                self.events_path.stat().st_ino,
+                snapshot.conversation_id,
+                tuple(missing),
+            )
+        except (OSError, ValueError):
+            return snapshot
+        updates: dict[str, dict[str, datetime]] = {}
+        for seq, (key, kind, timestamp) in times.items():
+            expected_key, expected_kind, field = missing[seq]
+            if key == expected_key and kind == expected_kind:
+                updates.setdefault(key, {})[field] = timestamp
+        return snapshot.model_copy(
+            update={
+                "timeline": tuple(
+                    item.model_copy(update=updates[item.item_id])
+                    if item.kind == "operation" and item.item_id in updates
+                    else item
+                    for item in snapshot.timeline
+                )
+            }
+        )
 
     def _read_snapshot(self, metadata: _Metadata) -> ConversationSnapshot | None:
         try:

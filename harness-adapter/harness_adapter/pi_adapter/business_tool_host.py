@@ -19,9 +19,11 @@ import httpx
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from harness_adapter.pi_adapter import sdk_reads
 from harness_adapter.pi_adapter.actor_workspace import ActorStartupUnconfirmed
 from harness_adapter.pi_adapter.business_tools import (
     ProjectRewardReader,
+    RewardChecks,
     execute_validation_tool,
     validation_tool_spec,
 )
@@ -694,6 +696,7 @@ class PyromindBusinessToolHost:
             else None
         )
         self._pipeline_runs = pipeline_runs
+        self._reward_checks = RewardChecks()
         self.version_call: VersionCall | None = None
         self.training_artifact_hook: Callable[..., Awaitable[int]] | None = None
         self.execution_call: ExecutionCall | None = None
@@ -801,6 +804,29 @@ class PyromindBusinessToolHost:
             sandbox_dataflow_environment(context.request_context.x_cluster)
         )
         return environment
+
+    def sdk_read(
+        self, context: ToolExecutionContext, request: sdk_reads.Query
+    ) -> tuple[str, dict[str, int]]:
+        env, cluster = _execution_target(context)
+        actor = context.request_context
+        started = time.monotonic()
+        with create_workflow_api_client(
+            env=env,
+            cluster=cluster,
+            auth_token=_auth_token(actor),
+            headers=_forward_headers(actor, include_cookie=True),
+            cache_access_key=True,
+        ) as client:
+            if client.studio.cluster != actor.x_cluster:
+                raise PermissionError("SDK read cluster mismatch")
+            ready = time.monotonic()
+            data = sdk_reads.read_platform(client, request)
+            finished = time.monotonic()
+            return sdk_reads.bounded_output(data, client.studio.api_key), {
+                "credentials": round((ready - started) * 1000),
+                "platform": round((finished - ready) * 1000),
+            }
 
     async def sdk_environment(self, context: ToolExecutionContext) -> dict[str, str]:
         auth_token = _auth_token(context.request_context)
@@ -1171,15 +1197,27 @@ class PyromindBusinessToolHost:
                 context.workspace or LocalWorkspace(working_dir=context.workspace_root),
                 arguments,
                 context.request_context,
-                **({"reward": reward} if reward is not None else {}),
+                **(
+                    {
+                        "reward": reward,
+                        "checks": self._reward_checks,
+                        "conversation_id": context.conversation_id,
+                    }
+                    if reward is not None
+                    else {}
+                ),
             )
             if (
                 context.sdk_submissions_enabled
                 and origin.type == "main"
                 and raw["details"].get("valid") is True
             ):
+                publish_started = time.monotonic()
                 artifact = await self._publish_validated_workflow(
                     raw["details"], context
+                )
+                raw["details"].setdefault("timings_ms", {})["publish"] = round(
+                    (time.monotonic() - publish_started) * 1000
                 )
                 raw["details"].update(artifact)
                 if "artifact_unavailable" in artifact:

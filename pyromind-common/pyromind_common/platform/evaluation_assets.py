@@ -12,7 +12,8 @@ copied = []
 for name, target in json.loads(sys.argv[2]).items():
     source = (root / name.lstrip("/")).resolve()
     destination = root / target.lstrip("/")
-    if (not source.is_relative_to(root) or not source.is_file()
+    if (source != root / name.lstrip("/") or not source.is_relative_to(root)
+            or not source.is_file()
             or not destination.is_relative_to(root / "evaluations" / "reports")
             or destination.resolve() != destination):
         continue

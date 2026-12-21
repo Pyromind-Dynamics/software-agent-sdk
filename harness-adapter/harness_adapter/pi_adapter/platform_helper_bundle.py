@@ -10,8 +10,10 @@ import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib.resources import files
 from pathlib import Path
+from threading import Lock
 from zipfile import ZipInfo
 
 from wheel.wheelfile import WheelFile
@@ -64,22 +66,40 @@ class PlatformHelperWheel:
     version: str
 
 
+_wheel_lock = Lock()
+
+
 def build_platform_helper_wheel(directory: Path) -> PlatformHelperWheel:
+    # Only cache public helper bytes, never the caller's directory or credentials.
+    # Read content on every call so edits also invalidate an in-process cache.
     root = files("pyromind_common")
     sources: dict[str, bytes] = {}
     digest = hashlib.sha256("\n".join(_REQUIREMENTS).encode())
     for relative in HELPER_SOURCE_FILES:
         source = root.joinpath(relative).read_bytes()
-        ast.parse(source, filename=relative, feature_version=(3, 10))
         name = "pyromind_common/" + relative
         sources[name] = source
         digest.update(name.encode() + b"\0" + source + b"\0")
     verifier = VERIFIER.read_bytes()
-    ast.parse(verifier, filename="_training_verifier.py", feature_version=(3, 10))
     name = "pyromind_common/platform/_training_verifier.py"
     sources[name] = verifier
     digest.update(name.encode() + b"\0" + verifier + b"\0")
     version = "0.1.0+" + digest.hexdigest()[:16]
+    with _wheel_lock:
+        name, payload = _wheel_bytes(version, tuple(sources.items()))
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_bytes(payload)
+    return PlatformHelperWheel(path=path, version=version)
+
+
+@lru_cache(maxsize=1)
+def _wheel_bytes(
+    version: str, inputs: tuple[tuple[str, bytes], ...]
+) -> tuple[str, bytes]:
+    sources = dict(inputs)
+    for name, source in inputs:
+        ast.parse(source, filename=name, feature_version=(3, 10))
     distribution = HELPER_DISTRIBUTION.replace("-", "_")
     metadata_root = f"{distribution}-{version}.dist-info"
     metadata = (
@@ -98,14 +118,14 @@ def build_platform_helper_wheel(directory: Path) -> PlatformHelperWheel:
         b"Root-Is-Purelib: true\n"
         b"Tag: py3-none-any\n"
     )
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{distribution}-{version}-py3-none-any.whl"
-    with WheelFile(path, "w") as wheel:
-        for name, data in sorted(sources.items()):
-            info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
-            info.external_attr = 0o644 << 16
-            wheel.writestr(info, data)
-    return PlatformHelperWheel(path=path, version=version)
+    with tempfile.TemporaryDirectory() as staging:
+        path = Path(staging) / f"{distribution}-{version}-py3-none-any.whl"
+        with WheelFile(path, "w") as wheel:
+            for name, data in sorted(sources.items()):
+                info = ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+                info.external_attr = 0o644 << 16
+                wheel.writestr(info, data)
+        return path.name, path.read_bytes()
 
 
 def prepare_host_sdk() -> str:

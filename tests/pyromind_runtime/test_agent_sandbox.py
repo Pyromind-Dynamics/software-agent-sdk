@@ -1,12 +1,13 @@
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, call
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
 from pydantic import SecretStr
 from pyromind_sdk.client.base import PyroMindAPIError
 
 from harness_adapter.pi_adapter import agent_sandbox, sandbox_lifecycle
+from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
 from harness_adapter.pi_adapter.agent_sandbox import (
     AgentSandboxExecutionManager,
     AgentSandboxUnavailable,
@@ -15,6 +16,7 @@ from harness_adapter.pi_adapter.agent_sandbox_client import (
     AgentSandbox,
     AgentSandboxClient,
 )
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
@@ -375,3 +377,140 @@ async def test_recovery_uses_existing_access_without_saving_secrets(
     client.delete.assert_called_once()
     assert not files.load_sandbox()
     assert api.call_args.kwargs["cluster"] == "cn-east-1"
+
+
+async def test_training_uses_the_authorized_mount_across_pause_and_restart(
+    platform, tmp_path, monkeypatch
+):
+    from dataclasses import replace
+
+    from harness_adapter.pi_adapter.adapter import PiAdapter
+    from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+    from pyromind_runtime.domain.capabilities import HarnessCapabilities
+    from pyromind_runtime.domain.snapshot import ConversationSnapshot
+    from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+
+    manager, factory, client, session = platform
+    tool, files = session(cluster="cn-east-1#pre2")
+    context = tool.request_context
+    key = tool.conversation_id
+    files.initialize({})
+    store = FileProductStore(tool.workspace_root)
+    store.create(
+        ConversationSnapshot(conversation_id=key, capabilities=HarnessCapabilities()),
+        user_id=context.user_id,
+    )
+    store.save_x_cluster(context.x_cluster)
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "auto")
+    adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
+    adapter._agent_sandbox = manager
+    runtime = ConversationRuntime(tmp_path, adapter)
+
+    async def active(ctx=context):
+        return await runtime.dataset_replay_reader(key, ctx, for_training=True)
+
+    assert await runtime.dataset_replay_reader(key, context) is None
+    assert runtime.recorded_workflow_storage(key, context) is None
+    assert await active(replace(context, x_cluster="cn-east-1")) is None
+    with pytest.raises(PermissionError):
+        await active(replace(context, user_id="another"))
+    with pytest.raises(ValueError, match="Sign in"):
+        await active(replace(context, authorization=None))
+    client.create.assert_not_called()
+    reader = await active()
+    assert isinstance(reader, RecordedActorReplayReader)
+    workspace = manager.recorded_workspace(tool, files)
+    assert workspace is not None
+    assert reader.workspace is workspace
+    passive = await runtime.dataset_replay_reader(key, context)
+    assert isinstance(passive, RecordedActorReplayReader)
+    assert passive.workspace is workspace
+    workflow = runtime.recorded_workflow_storage(key, context)
+    assert isinstance(workflow, RecordedActorReplayReader)
+    assert workflow.workspace is workspace
+    assert (
+        runtime.recorded_workflow_storage(
+            key, replace(context, authorization="Bearer new")
+        )
+        is None
+    )
+    with pytest.raises(ValueError, match="source conversation"):
+        reader.file_sha256("/workspace/.pyromind-agent/other/train.jsonl")
+    await manager.pause(tool, files)
+    assert await runtime.dataset_replay_reader(key, context) is None
+    client.resume.assert_not_called()
+    restarted = AgentSandboxExecutionManager(client_factory=factory)
+    adapter._agent_sandbox = restarted
+    restored = await active()
+    assert isinstance(restored, RecordedActorReplayReader)
+    assert isinstance(restored.workspace, AgentWorkspace)
+    assert restored.workspace.sandbox_id == workspace.sandbox_id
+    client.resume.assert_called_once()
+    assert client.create.call_count == 1
+    changed = files.load_sandbox()
+    files.save_sandbox({**changed, "attachment_id": "other"})
+    assert runtime.recorded_workflow_storage(key, context) is None
+    files.save_sandbox({**changed, "owner": "other"})
+    with pytest.raises(AgentSandboxUnavailable, match="ownership"):
+        await active()
+    client.create.assert_called_once()
+
+
+async def test_unconfirmed_agent_command_reattaches_without_replaying(platform):
+    manager, _, client, session = platform
+    tool, files = session()
+    workspace = await manager.workspace(tool, files)
+    workspace._client.open_exec = AsyncMock(side_effect=ConnectionError("gateway"))
+    with pytest.raises(RuntimeError, match="unconfirmed"):
+        await asyncio.to_thread(workspace.execute_command, "true")
+    workspace._client.open_exec.assert_awaited_once()
+    assert manager.recorded_workspace(tool, files) is None
+    fresh = await manager.workspace(tool, files)
+    assert fresh is not workspace and fresh.sandbox_id == workspace.sandbox_id
+    client.create.assert_called_once()
+
+
+async def test_sdk_prewarm_shared_without_blocking_local_commands(
+    platform, monkeypatch
+):
+    from threading import Event
+
+    manager, _, _, session = platform
+    context, files = session()
+    started, release = Event(), Event()
+
+    def prepare(workspace, cluster):
+        started.set()
+        assert release.wait(5)
+        return "/opt/sdk/bin/python"
+
+    setup = Mock(side_effect=prepare)
+    monkeypatch.setattr(agent_sandbox, "_prepare_sdk", setup)
+    manager.prewarm(context, files, prepare_sdk=True)
+    warm = manager._prewarms[context.conversation_id]
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        first = asyncio.create_task(manager.sdk_python(context, files))
+        await asyncio.wait_for(manager.workspace(context, files), timeout=2)
+    finally:
+        release.set()
+    await warm
+    assert await first == "/opt/sdk/bin/python"
+    assert await manager.sdk_python(context, files) == "/opt/sdk/bin/python"
+    setup.assert_called_once()
+    await manager.ensure(context, files, refresh=True)
+    assert await manager.sdk_python(context, files) == "/opt/sdk/bin/python"
+    assert setup.call_count == 2
+    await manager.shutdown()
+
+
+async def test_failed_sdk_prewarm_can_retry_on_demand(platform, monkeypatch):
+    manager, _, _, session = platform
+    context, files = session()
+    setup = Mock(side_effect=[RuntimeError("failed"), "/opt/sdk/python"])
+    monkeypatch.setattr(agent_sandbox, "_prepare_sdk", setup)
+    manager.prewarm(context, files, prepare_sdk=True)
+    await manager._prewarms[context.conversation_id]
+    assert await manager.sdk_python(context, files) == "/opt/sdk/python"
+    assert setup.call_count == 2
+    await manager.shutdown()

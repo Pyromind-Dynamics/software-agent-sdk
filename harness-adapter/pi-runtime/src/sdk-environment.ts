@@ -83,7 +83,7 @@ export function platformSdkNetworkDomains(environment?: NodeJS.ProcessEnv): stri
 }
 
 export async function platformSdkReadRoots(environment?: NodeJS.ProcessEnv): Promise<string[]> {
-  const executable = environment?.PYROMIND_API_KEY && environment.PYROMIND_SDK_PYTHON;
+  const executable = environment?.PYROMIND_SDK_PYTHON;
   if (!executable) return [];
   return [dirname(dirname(executable)), dirname(dirname(await realpath(executable)))];
 }

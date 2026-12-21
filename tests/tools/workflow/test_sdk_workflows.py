@@ -345,6 +345,14 @@ def test_dataset_studio_saves_its_accepted_project_receipt(
     assert len(studio_http.requests) == 1
 
 
+def test_project_task_out_id_explains_offline_context(monkeypatch):
+    monkeypatch.delenv("PYROMIND_PROJECT_EXECUTIONS", raising=False)
+    with pytest.raises(ValueError, match="mode=platform.*sdk_local"):
+        project_task_out_id(
+            project_id="project", task_id="train", attempt=1, task_kind="workflow_run"
+        )
+
+
 @pytest.mark.parametrize("case", ["current", "project", "task", "attempt"])
 def test_project_task_out_id_requires_exact_current_identity(case, monkeypatch):
     entry = {

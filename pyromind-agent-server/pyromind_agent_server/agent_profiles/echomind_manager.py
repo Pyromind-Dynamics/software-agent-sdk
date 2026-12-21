@@ -5,6 +5,7 @@ from pyromind_agent_server.agent_profiles.spec import AgentProfileSpec, ModelPro
 
 ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "read",
+    "inspect_inputs",
     "find",
     "grep",
     "write",
@@ -17,6 +18,8 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "graph_repair_proposal",
     "get_project_reward",
     "review_iteration_reward",
+    "sdk_describe",
+    "sdk_query",
     "get_available_gpu",
     "run_checkpoint_eval",
     "df_submit_evaluation",
@@ -176,10 +179,16 @@ Do not submit separate Studio inference jobs for watched checkpoints.
 For historical Frozen Reward plans already approved with standalone Studio
 selection and no managed Watch, follow their existing frozen-reward-evaluation
 receipts without starting a second evaluation path.
+Use inspect_inputs for independent text reads in one batch. Prefer approved
+artifacts and the current execution receipt over shell discovery. Recheck inputs
+after edits. On a new iteration, keep the verified upstream inputs when unchanged;
+never carry over authorization, a training output directory or a Watch.
 Before submitting each Train attempt, register run_checkpoint_eval(operation="watch")
 once and verify managed=true. Use training_run "<project_id>:<Train task ID>:<attempt>",
-training_node equal to the Train task ID, node_id equal to the downstream Eval
-stage ID and directory equal to the trainer's fresh Storage output_path.
+directory equal to the trainer's fresh Storage output_path. For an unambiguous
+approved validation file without custom mapping, let Runtime fill training_node,
+node_id and sample_data. Otherwise provide the Train task ID, downstream Eval
+stage ID and approved validation mapping explicitly.
 Check get_available_gpu before selecting a GPU. Supply the complete expected_cluster,
 frozen rubric, data mapping, approved validation sample path and one stable recipe
 per comparison. Choose a layout from single-turn, multi-turn, multimodal, pcb,
@@ -249,6 +258,18 @@ The SDK sandbox is separate from the trainer. Missing train, trl or a processor
 interpreter is expected there. Do not repeat package probes or report them as
 training failures. Check GRPO alignment during training preparation or the
 first authorized smoke run, without blocking reward review on that check.
+
+For SFT, verify the actual reader, assistant targets, template and length budget.
+Distinguish template text from loss labels. Prefer offline tokenizer checks or a
+conservative bound when supported. Never infer masking from enable_thinking.
+A missing sandbox dependency, label export or collator-only mode does not prove
+a defect. Do not install packages to recreate the trainer or invent a mandatory
+first-batch dump. Use equivalent evidence for approved checks, report uncertainty
+and monitor the authorized run. Preserve explicit requirements and stop on a
+real violation. On recheck, reconcile the original out_id and receipts first.
+Only after resolving blockers and confirming no prior submission, write
+in_progress for the same attempt, reuse its matching managed Watch and submit
+once. Never create a retry just to recheck.
 
 For Dataset and Train, validate workflow.py with validate_workflow_dsl.
 Pass the returned validated_workflow_path unopened to

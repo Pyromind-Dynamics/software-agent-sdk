@@ -9,7 +9,7 @@ import os
 import secrets
 import tempfile
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,7 @@ class _Binding:
     workspace: AgentWorkspace
     base_url: str
     attachment_id: str
+    sdk_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     python: str | None = None
     debug_path: str | None = None
 
@@ -363,6 +364,26 @@ class AgentSandboxExecutionManager:
                     raise
             files.clear_sandbox()
 
+    def recorded_workspace(
+        self, context: ToolExecutionContext, files: PiSessionFiles
+    ) -> AgentWorkspace | None:
+        """Passive storage access must never create, resume or adopt a sandbox."""
+        if self._closing or not _auth_token(context.request_context):
+            return None
+        binding = self._bindings.get(context.conversation_id)
+        if not binding or binding.fingerprint != _credential_fingerprint(context):
+            return None
+        record = _record(context, files)
+        if (
+            not record.get("workspace_ready")
+            or record.get("attachment_id") != binding.attachment_id
+            or record.get("sandbox_id") != binding.workspace.sandbox_id
+            or files.load_pending_sandbox_staging() is not None
+            or not binding.workspace.connected
+        ):
+            return None
+        return binding.workspace
+
     async def _attach(
         self,
         context: ToolExecutionContext,
@@ -381,6 +402,7 @@ class AgentSandboxExecutionManager:
         if (
             cached
             and not refresh
+            and cached.workspace.connected
             and replace_id is None
             and pending is None
             and cached.fingerprint == fingerprint
@@ -488,10 +510,17 @@ class AgentSandboxExecutionManager:
     ) -> str:
         async with _lock(files):
             binding = await self._attach(context, files)
+        # Preparing dependencies must not hold the conversation file lock:
+        # a local command can run through its own Rift tunnel in parallel.
+        async with binding.sdk_lock:
             if not binding.python:
-                binding.python = await asyncio.to_thread(
-                    _prepare_sdk, binding.workspace, _execution_target(context)[1]
-                )
+                async with binding.workspace.activity.using():
+                    python = await asyncio.to_thread(
+                        _prepare_sdk, binding.workspace, _execution_target(context)[1]
+                    )
+                if self._bindings.get(context.conversation_id) is not binding:
+                    raise AgentSandboxUnavailable("Sandbox changed during SDK setup")
+                binding.python = python
             return binding.python
 
     async def debug_state_path(
@@ -522,7 +551,13 @@ class AgentSandboxExecutionManager:
     ) -> None:
         await self.debug_state_path(context, files, push=True)
 
-    def prewarm(self, context: ToolExecutionContext, files: PiSessionFiles) -> None:
+    def prewarm(
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        prepare_sdk: bool = False,
+    ) -> None:
         key = context.conversation_id
         if (
             self._closing
@@ -533,12 +568,16 @@ class AgentSandboxExecutionManager:
 
         async def warm() -> None:
             try:
-                await self.ensure(context, files)
-            except SandboxEndpointError as error:
+                if prepare_sdk:
+                    # Warm only the interpreter, never credentials or project state.
+                    await self.sdk_python(context, files)
+                else:
+                    await self.ensure(context, files)
+            except Exception as error:
                 logger.warning(
                     "Agent sandbox prewarm failed conversation_id=%s error=%s",
                     key,
-                    error,
+                    type(error).__name__,
                 )
             finally:
                 self._prewarms.pop(key, None)

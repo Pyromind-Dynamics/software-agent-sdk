@@ -1,3 +1,4 @@
+import type { IdleSummary } from "./idle-summary.js";
 import type { ObservationRecorder, WorkflowCallbackObservation, WorkflowDiagnosisResult } from "./observability/recorder.js";
 import type { SubagentHost } from "./subagent-host.js";
 import { subagentLiveness } from "./subagent-liveness.js";
@@ -36,6 +37,7 @@ import {
 import type { WorkflowExecution } from "./workflow-execution.js";
 
 export class PiAgentRuntime {
+  private idleSummary?: IdleSummary;
   private recorder?: ObservationRecorder;
   private subagents?: SubagentHost;
   private diagnosisAbort?: AbortController;
@@ -144,7 +146,7 @@ export class PiAgentRuntime {
     this.queueUserMessages = params.queue_user_messages === true;
     const askUserTool = this.createAskUserTool(params.user_input);
     let handingOffProject = false;
-    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice } = await createPiSession(
+    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary } = await createPiSession(
       params,
       this.peer,
       { ...this.sessionOptions, agentSandbox: this.agentSandbox, ...(askUserTool ? {
@@ -162,6 +164,7 @@ export class PiAgentRuntime {
         currentUserCommandId: () => this.latestUserCommandId,
       },
     );
+    this.idleSummary = idleSummary;
     this.recorder = recorder;
     this.execution = execution;
     this.subagents = subagents;
@@ -280,7 +283,11 @@ export class PiAgentRuntime {
     session.agent.finishTurn = async (turn, signal) => {
       const decision = await finishTurn?.(turn, signal) ?? undefined;
       if (decision?.action === "end" || signal?.aborted) return decision;
-      return await this.waitingForExternalTask(signal) ? { action: "end" } : decision;
+      if (!await this.waitingForExternalTask(signal)) return decision;
+      if (!this.cancelling && !this.executionSuspended && !signal?.aborted) {
+        void this.idleSummary?.prepare(session).catch(() => this.recorder?.gap("idle_summary_failed"));
+      }
+      return { action: "end" };
     };
     const beforeToolCall = session.agent.beforeToolCall;
     session.agent.beforeToolCall = async (call, signal) => {
@@ -528,6 +535,7 @@ export class PiAgentRuntime {
   }
 
   private async cancel(): Promise<JsonValue> {
+    this.idleSummary?.cancel();
     this.cancelling = true;
     if (this.queueUserMessages || this.hasDelegatedRoles || this.userInput.hasActive()) {
       this.executionSuspended = true;
@@ -569,6 +577,7 @@ export class PiAgentRuntime {
    * they belong to the control plane.
    */
   private async suspendRun(): Promise<JsonValue> {
+    this.idleSummary?.cancel();
     this.executionSuspended = true;
     this.suspensionRevision++;
     if (this.activeRunId) this.cancelledRuns.add(this.activeRunId);
@@ -831,6 +840,7 @@ export class PiAgentRuntime {
   }
 
   private async close(): Promise<JsonValue> {
+    this.idleSummary?.cancel();
     this.executionSuspended = true;
     this.suspensionRevision++;
     if (this.activeRunId) this.cancelledRuns.add(this.activeRunId);

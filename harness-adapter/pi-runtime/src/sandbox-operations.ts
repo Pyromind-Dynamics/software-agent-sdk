@@ -73,6 +73,12 @@ export class SandboxEndpointSession {
     return this.cached;
   }
 
+  // After an unconfirmed command, attach the replacement before asking the
+  // host for an interpreter. Otherwise it prepares the discarded sandbox first.
+  async prepareAgent(signal?: AbortSignal): Promise<void> {
+    if (this.agentId) await bounded(this.resolve(), Infinity, signal);
+  }
+
   resolve(): Promise<SandboxEndpoint> {
     const start = performance.now();
     if (this.cached && start < this.expiresAt) return this.cached;

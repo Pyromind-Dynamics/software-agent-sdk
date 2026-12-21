@@ -277,14 +277,18 @@ class DevelopmentStorageReader(Protocol):
 @runtime_checkable
 class WorkflowStorageProvider(Protocol):
     def recorded_workflow_storage(
-        self, conversation_id: str
+        self, conversation_id: str, *, context: RequestContext | None = None
     ) -> WorkflowStorageReader | None: ...
 
 
 @runtime_checkable
 class DatasetReplayProvider(Protocol):
     async def dataset_replay_reader(
-        self, conversation_id: str
+        self,
+        conversation_id: str,
+        *,
+        context: RequestContext | None = None,
+        for_training: bool = False,
     ) -> DatasetReplayReader | None: ...
 
 

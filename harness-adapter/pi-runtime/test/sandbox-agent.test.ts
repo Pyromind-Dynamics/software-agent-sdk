@@ -162,3 +162,44 @@ test("agent sandbox provisioning errors are not retried", async () => {
     error => error instanceof SandboxTerminalExecutionError && error.execution.error_code === "agent_sandbox_unavailable");
   assert.equal(attempts, 1);
 });
+
+test("55s RPC deadline is distinct from disconnect, no replay, replacement before SDK", async () => {
+  const { createTerminalTool } = await import("../src/terminal-tool.js");
+  const order: string[] = [];
+  let id = "old";
+  const agent = new AgentSandbox({
+    async request(method, params) {
+      assert.equal(method, "sandbox.exec");
+      assert.equal(params.timeout, 55);
+      order.push("exec:" + params.sandbox_id);
+      if (params.sandbox_id === "old") return { error_code: "execution_timeout" };
+      return { exit_code: 0 };
+    },
+  });
+  const endpoints = new SandboxEndpointSession(async request => {
+    if (request.replace) {
+      assert.equal(request.replaceSandboxId, "old");
+      id = "new";
+    }
+    order.push("attach:" + id);
+    return { agent, sandboxId: id, baseUrl: "https://example.invalid", workspacePath: "/workspace/chat", storagePath: "/workspace" };
+  });
+  await endpoints.resolve();
+  const tool = createTerminalTool(".", {
+    operations: new LazySandboxTerminalOperations(endpoints),
+    prepareAgent: signal => endpoints.prepareAgent(signal),
+    environmentProvider: async () => {
+      order.push("sdk:" + id);
+      return { PYROMIND_API_KEY: "fake" };
+    },
+  });
+  const first = await tool.execute("first", { command: "python prepare.py", timeout: 55 });
+  assert.equal(first.details.timedOut, true);
+  assert.equal(first.details.error_code, "execution_timeout");
+  assert.equal(first.details.execution?.stopped, false);
+  assert.equal(first.details.resultCategory, "failure");
+  assert.match(JSON.stringify(first.content), /55s/);
+  const second = await tool.execute("second", { command: "python check.py", timeout: 55 });
+  assert.equal(second.details.resultCategory, "success");
+  assert.deepEqual(order, ["attach:old", "sdk:old", "exec:old", "attach:new", "sdk:new", "exec:new"]);
+});

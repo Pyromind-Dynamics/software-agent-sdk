@@ -6,7 +6,6 @@ import hashlib
 import json
 import mimetypes
 import os
-import re
 import sys
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -43,6 +42,70 @@ def javascript(value):
     return json.dumps(value, ensure_ascii=False).replace("<", r"\u003c")
 
 
+CHECK_SAMPLE = r"""async (view, {index, reply, images}) => {
+    const select = document.querySelector("#eval-sample");
+    if (index) {
+        select.selectedIndex = index;
+        select.dispatchEvent(new Event("change", {bubbles: true}));
+    }
+    const rendered = () => view.dataset.renderedSample === String(index);
+    const failed = () => view.dataset.renderError === "true";
+    if (!rendered() && !failed()) {
+        await new Promise(resolve => {
+            const done = () => {
+                observer.disconnect(); clearTimeout(timer); resolve();
+            };
+            const observer = new MutationObserver(() => {
+                if (rendered() || failed()) done();
+            });
+            const timer = setTimeout(done, 7000);
+            observer.observe(view, {attributes: true});
+        });
+    }
+    if (failed() || !rendered()) return "Report did not render";
+    const child = view.firstElementChild;
+    const rect = child?.getBoundingClientRect();
+    if (!rect?.width || !rect.height ||
+        getComputedStyle(child).visibility !== "visible")
+        return "Report is not visible";
+    const stats = view.querySelector(".df-stats");
+    if (stats) {
+        if (/\b(NaN|undefined)\b/.test(stats.textContent))
+            return "Invalid defect statistics";
+        if (!view.querySelector(".df-card")) return "Missing defect comparison";
+    }
+    if (view.querySelector(".conv")) {
+        const replies = view.querySelectorAll(".conv-msg.role-assistant .conv-text");
+        if (reply && !Array.from(replies)
+            .some(node => node.textContent.trim())) return "Missing model reply";
+        if (view.querySelector(".conv-media-missing"))
+            return "Unavailable message media";
+    }
+    const media = Array.from(view.querySelectorAll("img"));
+    if (!media.length) return images ? "Missing message image" : null;
+    let timeout;
+    const deadline = new Promise(resolve => {
+        timeout = setTimeout(() => resolve(false), 7000);
+    });
+    const decoded = Promise.all(media.map(image => {
+        image.loading = "eager";
+        return image.decode().then(() => image.naturalWidth > 0, () => false);
+    })).then(results => results.every(Boolean));
+    const ok = await Promise.race([decoded, deadline])
+        .finally(() => clearTimeout(timeout));
+    if (!ok) return "A visible image could not be opened";
+    const inputs = view.querySelector(".conv")
+        ? view.querySelectorAll(".conv-msg.role-user img") : media;
+    const visible = Array.from(inputs).filter(image => {
+        const rect = image.getBoundingClientRect();
+        return rect.width && rect.height &&
+            getComputedStyle(image).visibility === "visible";
+    });
+    if (images > visible.length) return "Missing message image";
+    return null;
+}"""
+
+
 @contextmanager
 def report_browser():
     with (
@@ -66,6 +129,23 @@ def report_browser():
         ):
             environment["FONTCONFIG_FILE"] = str(fallback_fonts)
         chromium = environment.get("PYROMIND_REPORT_CHROMIUM")
+        if (
+            not chromium
+            and not environment.get("PLAYWRIGHT_BROWSERS_PATH")
+            and not Path(p.chromium.executable_path).is_file()
+        ):
+            chromium = next(
+                (
+                    name
+                    for name in (
+                        "/usr/bin/chromium",
+                        "/usr/bin/chromium-browser",
+                        "/opt/google/chrome/chrome",
+                    )
+                    if os.access(name, os.X_OK)
+                ),
+                None,
+            )
         with p.chromium.launch(
             headless=True,
             executable_path=chromium,
@@ -142,74 +222,36 @@ def validate(directory: Path) -> dict:
         viewer = frame.locator("#view")
         select = frame.locator("#eval-sample")
         expect(select.locator("option")).to_have_count(count)
-        for index in range(count):
-            if index:
-                select.select_option(index=index)
-            expect(viewer).to_have_attribute("data-rendered-sample", str(index))
-            expect(viewer.locator(":scope > *").first).to_be_visible()
-            expect(viewer).not_to_have_attribute("data-render-error", "true")
-            stats = viewer.locator(".df-stats")
-            if stats.count():
-                if re.search(r"\b(NaN|undefined)\b", stats.text_content() or ""):
-                    raise ValueError(
-                        f"Invalid defect statistics for sample {index + 1}"
+        # Keep the full sweep, including decode(), in the frame. One RPC per
+        # sample also avoids transferring the entire ATIF corpus a second time.
+        image_count = 0
+        for index, record in enumerate(spec["records"]):
+            reply = False
+            images = 0
+            for step in record["atif"]["steps"]:
+                if not isinstance(step, dict):
+                    continue
+                role = step.get("source") or step.get("role")
+                content = step.get("message", step.get("content"))
+                if (
+                    role in ("agent", "assistant")
+                    and isinstance(content, str)
+                    and content.strip()
+                ):
+                    reply = True
+                if role == "user" and isinstance(content, list):
+                    images += sum(
+                        isinstance(item, dict) and item.get("type") in IMAGE_TYPES
+                        for item in content
                     )
-                if not viewer.locator(".df-card").count():
-                    raise ValueError(
-                        f"Missing defect comparison for sample {index + 1}"
-                    )
-            if viewer.locator(".conv").count():
-                steps = spec["records"][index]["atif"]["steps"]
-                for step in steps:
-                    if not isinstance(step, dict):
-                        continue
-                    role = step.get("source") or step.get("role")
-                    content = step.get("message", step.get("content"))
-                    if (
-                        role in ("agent", "assistant")
-                        and isinstance(content, str)
-                        and content.strip()
-                        and not any(
-                            text.strip()
-                            for text in viewer.locator(
-                                ".conv-msg.role-assistant .conv-text"
-                            ).all_text_contents()
-                        )
-                    ):
-                        raise ValueError(f"Missing model reply for sample {index + 1}")
-                    if (
-                        role == "user"
-                        and isinstance(content, list)
-                        and any(
-                            isinstance(part, dict) and part.get("type") in IMAGE_TYPES
-                            for part in content
-                        )
-                        and not viewer.locator(".conv-msg.role-user img").count()
-                    ):
-                        raise ValueError(
-                            f"Missing message image for sample {index + 1}"
-                        )
-                if viewer.locator(".conv-media-missing").count():
-                    raise ValueError(
-                        f"Unavailable message media for sample {index + 1}"
-                    )
-            if not viewer.locator("img").evaluate_all(
-                """images => {
-                    images.forEach(image => { image.loading = "eager"; });
-                    let timeout;
-                    const decoded = Promise.all(images.map(image => image.decode()
-                        .then(() => true, () => false)))
-                        .then(results => results.every(Boolean));
-                    const deadline = new Promise(resolve => {
-                        timeout = setTimeout(() => resolve(false), 7000);
-                    });
-                    return Promise.race([decoded, deadline])
-                        .finally(() => clearTimeout(timeout));
-                }"""
-            ):
-                raise ValueError(
-                    f"A visible image could not be opened for sample {index + 1}"
-                )
+            error = viewer.evaluate(
+                CHECK_SAMPLE,
+                {"index": index, "reply": reply, "images": images},
+            )
+            if error:
+                raise ValueError(f"{error} for sample {index + 1}")
+            image_count += images
+        return image_count
 
     with report_browser() as browser:
         page = browser.new_page(viewport={"width": 1280, "height": 900})
@@ -220,10 +262,11 @@ def validate(directory: Path) -> dict:
         page.goto(ORIGIN + "/hosted.html")
         expect(page.locator("#view")).to_have_text("等待评测结果")
         page.goto(ORIGIN + "/cloud.html")
+        validated_images = {}
         if count:
-            check_samples(page.frame_locator("iframe"))
+            validated_images["hosted"] = check_samples(page.frame_locator("iframe"))
             page.goto(ORIGIN + "/report.html")
-            check_samples(page)
+            validated_images["local"] = check_samples(page)
         else:
             expect(page.frame_locator("iframe").locator("#view")).to_have_text(
                 "等待评测结果"
@@ -235,6 +278,7 @@ def validate(directory: Path) -> dict:
             "browser_version": browser.version,
             "sha256": digests,
             "sample_count": count,
+            "verified_message_images": validated_images,
         }
 
 

@@ -20,9 +20,26 @@ from pyromind_runtime.ports.storage import (
 
 
 def checkpoint_submission_blocker(receipt: dict) -> str | None:
-    if receipt.get("phase") != "waiting_submission":
+    phase = receipt.get("phase")
+    if phase in {"creating_job", "creating_run"}:
+        target = "Eval Job" if phase == "creating_job" else "Eval Run"
+        failure = receipt.get("submission_failure") or {}
+        if "ambiguous" in str(receipt.get("reason", "")):
+            return f"{target} 查询结果不唯一，已暂停提交以避免重复。"
+        if failure.get("delivery") == "not_sent":
+            return f"{target} 建连失败，请求未发出。系统将核对平台记录后自动重试。"
+        status = failure.get("http_status")
+        hint = f"（HTTP {status}）" if status else ""
+        return f"{target} 提交结果待确认{hint}，正在核对平台回执，暂不重复提交。"
+    if phase != "waiting_submission":
         return None
     reason = receipt.get("reason")
+    if reason == "awaiting_checkpoint_script_verification":
+        return (
+            f"等待第 {receipt['pilot_step']} 步的评分脚本通过验证。"
+            if receipt.get("pilot_step") is not None
+            else "等待首个检查点的评分脚本通过验证。"
+        )
     if reason == "evaluation_input_binding_mismatch":
         return "评测尚未提交，请核对当前训练轮次、检查点模型和已批准的评测数据与配置。"
     if reason == "The bound evaluation dataset is unavailable":

@@ -272,3 +272,43 @@ def test_prepare_requires_the_validated_workflow_instead_of_reparsing(monkeypatc
         module.PlatformWorkflowSubmission._prepare(
             "/project/workflow.py", RequestContext(user_id="42")
         )
+
+
+def test_preparation_defers_only_live_inventory_until_after_version_resolution(
+    monkeypatch,
+):
+    from harness_adapter import workflow_validation as validation
+
+    graph = {"nodes": [], "edges": []}
+    calls = []
+    monkeypatch.setattr(module, "download_file_from_pyromind", lambda **kw: b"workflow")
+    monkeypatch.setattr(
+        validation.StructureValidationExecutor,
+        "__call__",
+        lambda *_: validation.ValidateWorkflowDslObservation.from_text(
+            text="ok", valid=True, raw_response={"data": {"workflow": graph}}
+        ),
+    )
+
+    def inventory(self, workflow, **kwargs):
+        calls.append(workflow)
+        return validation.WorkflowResourceValidationObservation.from_text(
+            text="ok", valid=True
+        )
+
+    monkeypatch.setattr(
+        validation.ResourceValidatedWorkflowDslExecutor, "validate_resources", inventory
+    )
+    context = RequestContext(user_id="42")
+    prepared = module.PlatformWorkflowSubmission._prepare(
+        "/project/workflow.py", context
+    )
+    assert prepared["workflow"] == graph
+    assert calls == []
+    resolved = {**graph, "name": "resolved"}
+    module.PlatformWorkflowSubmission._validate_resources(resolved, context)
+    assert calls == [resolved]
+    validation.ResourceValidatedWorkflowDslExecutor()(
+        module.ValidateWorkflowDslAction(dsl="workflow", name="tool")
+    )
+    assert calls == [resolved, graph]

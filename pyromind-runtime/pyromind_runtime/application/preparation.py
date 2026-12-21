@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Callable
+from graphlib import CycleError, TopologicalSorter
 from pathlib import PurePosixPath
 
 from pyromind_common.platform.paths import to_storage_api_path
-from pyromind_common.platform.training_data import TrainingDataSpec
+from pyromind_common.platform.training_data import VERIFIER, TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     validate_checkpoint_plan,
     validate_evaluation_task_bindings,
@@ -187,6 +190,112 @@ def validate_baseline_route(
         require_frozen_baseline_score(baseline, current.approved_reward)
 
 
+def iteration_dependencies(
+    before: ExperimentContext, after: ExperimentContext
+) -> JsonObject:
+    """Explain equivalent declared inputs. Never authorize output reuse from a plan."""
+
+    def signatures(plan: ExperimentContext) -> dict[str, str]:
+        resources = {
+            r.id: r.model_dump(mode="json", exclude={"id"}) for r in plan.resources
+        }
+        stages = {s.id: s.model_dump(mode="json", exclude={"id"}) for s in plan.stages}
+        nodes = {task.id: task for task in plan.tasks}
+        dependencies = {
+            task.id: {item.task_id for item in task.inputs if item.task_id}
+            for task in plan.tasks
+        }
+        for edge in plan.edges:
+            parents = {t.id for t in plan.tasks if t.stage_id == edge.source}
+            for node in plan.tasks:
+                if node.stage_id == edge.target:
+                    dependencies[node.id].update(parents)
+        accepted: dict[str, str] = {}
+        try:
+            order = tuple(TopologicalSorter(dependencies).static_order())
+        except CycleError:
+            return {}
+        for key in order:
+            node = nodes.get(key)
+            if (
+                node is None
+                or node.stage_id not in stages
+                or dependencies[key] - accepted.keys()
+            ):
+                continue
+            if any(
+                i.resource_id and i.resource_id not in resources for i in node.inputs
+            ):
+                continue
+            value = [
+                plan.goal,
+                plan.constraints,
+                stages[node.stage_id],
+                node.model_dump(mode="json", exclude={"id", "stage_id", "inputs"}),
+                [
+                    (
+                        i.name,
+                        i.output_name,
+                        i.evaluation_role,
+                        resources.get(i.resource_id)
+                        if i.resource_id
+                        else accepted.get(i.task_id or ""),
+                    )
+                    for i in node.inputs
+                ],
+                sorted(accepted[parent] for parent in dependencies[key]),
+            ]
+            accepted[key] = hashlib.sha256(
+                json.dumps(value, sort_keys=True).encode()
+            ).hexdigest()
+        return accepted
+
+    previous = signatures(before)
+    current = signatures(after)
+    by_digest: dict[str, list[str]] = {}
+    for key, digest in previous.items():
+        by_digest.setdefault(digest, []).append(key)
+    result: JsonObject = {}
+    for task in after.tasks:
+        sources = by_digest.get(current.get(task.id, ""), [])
+        result[task.id] = (
+            {"same_declaration_as": sources[0]}
+            if len(sources) == 1
+            else {"changed_or_unknown": True}
+        )
+    return result
+
+
+def reuse_training_check(
+    previous: JsonObject | None,
+    spec: TrainingDataSpec,
+    digest: Callable[[str], str] | None,
+    version: str,
+) -> JsonObject | None:
+    # Split hashes alone cannot prove that referenced media have not changed.
+    if (
+        not previous
+        or not digest
+        or previous.get("verifier_sha256") != version
+        or previous.get("unique_images") != 0
+        or previous.get("media_sha256") != hashlib.sha256(b"[]").hexdigest()
+    ):
+        return None
+    rows = previous.get("splits")
+    if not isinstance(rows, dict) or set(rows) != set(spec.splits):
+        return None
+    for name, path in spec.splits.items():
+        row = rows[name]
+        if not isinstance(row, dict) or not row.get("sha256"):
+            return None
+        try:
+            if digest(to_storage_api_path(path)) != row["sha256"]:
+                return None
+        except (OSError, ValueError, LookupError, EvaluationStorageUnavailableError):
+            return None
+    return previous.copy()
+
+
 class Preparations:
     def __init__(self, store: PreparationStore):
         self.store = store
@@ -261,6 +370,7 @@ class Preparations:
         verified_score: BaselineScore | None = None,
         verified_init: PreparationBaseline | None = None,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
+        training_digest: Callable[[str], str] | None = None,
         require_checkpoint_eval: bool = False,
     ) -> PreparationState:
         current = self.store.get(owner)
@@ -365,6 +475,7 @@ class Preparations:
             request,
             policy,
             training_verifier=training_verifier,
+            training_digest=training_digest,
             require_checkpoint_eval=require_checkpoint_eval,
         ).model_copy(
             update={
@@ -386,6 +497,7 @@ class Preparations:
         policy: PreparationPolicy,
         *,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
+        training_digest: Callable[[str], str] | None = None,
         require_checkpoint_eval: bool = False,
     ) -> PreparationState:
         if not request.plan.goal.strip() or not request.plan.stages:
@@ -476,7 +588,15 @@ class Preparations:
                 )
             if stage_kinds.get(planned.stage_id) == "dataset":
                 dataset_oversampling_policy(plan, planned.id)
-        training_checks = {}
+        training_checks: dict[str, JsonObject] = {}
+        checked: dict[str, JsonObject] = {}
+        # Iterations must assign fresh task IDs. Match the exact validated
+        # training spec within this project, never a task name or modality.
+        previous = {
+            task.training_data.model_dump_json(): current.training_data_checks[task.id]
+            for task in (current.plan.tasks if current.plan else ())
+            if task.training_data and task.id in current.training_data_checks
+        }
         if (
             training_method == "sft"
             or any(t.training_data for t in plan.tasks)
@@ -529,11 +649,34 @@ class Preparations:
                     )
                 if training_verifier is None:
                     raise ValueError(
-                        "Training data verification is unavailable; "
-                        "keep the plan pending"
+                        "Training data reader unavailable in this workspace. "
+                        "The files have not been checked. Keep the plan pending."
                     )
                 try:
-                    training_checks[planned.id] = training_verifier(spec)
+                    key = spec.model_dump_json()
+                    if key not in checked:
+                        version = hashlib.sha256(VERIFIER.read_bytes()).hexdigest()
+                        cached = None
+                        if (
+                            isinstance(request, SetIterationPlan)
+                            and not request.new_init
+                            and key in previous
+                        ):
+                            cached = reuse_training_check(
+                                previous[key],
+                                spec,
+                                training_digest,
+                                version,
+                            )
+                        result = (
+                            cached if cached is not None else training_verifier(spec)
+                        )
+                        checked[key] = (
+                            {**result, "verifier_sha256": version}
+                            if "media_sha256" in result
+                            else result
+                        )
+                    training_checks[planned.id] = checked[key]
                 except EvaluationStorageUnavailableError as exc:
                     raise ValueError(str(exc)) from exc
         if managed_eval:

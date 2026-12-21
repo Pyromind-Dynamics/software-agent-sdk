@@ -110,6 +110,12 @@ class TimelineOperation(TimelineEntry):
     kind: Literal["operation"] = "operation"
     item_id: str = Field(min_length=1)
     started_seq: int = Field(ge=1)
+    started_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    completed_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     completed_seq: int | None = Field(default=None, ge=1)
     name: str = Field(min_length=1)
     category: Literal["tool", "subagent", "observation"] = "tool"
@@ -282,11 +288,17 @@ class TaskRunProgress(ContractModel):
 
 
 class SubagentActivity(ContractModel):
+    started_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     job_id: str
     role: str
     task_name: str
     phase: Literal["delivery", "analysis"]
     tool: str | None = None
+    tool_started_at: AwareDatetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ConversationSnapshot(ContractModel):
@@ -323,6 +335,10 @@ class ConversationSnapshot(ContractModel):
     )
     stage_analyses: tuple[StageAnalysisJob, ...] = Field(
         default=(), exclude_if=lambda value: not value
+    )
+    # Computed for the requesting owner. Never inferred from free-form reasons.
+    train_recheck_run_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
     )
     experiment_queue: tuple[JsonObject, ...] | None = None
     task_origins: dict[str, str] = Field(

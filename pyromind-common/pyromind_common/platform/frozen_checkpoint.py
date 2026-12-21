@@ -54,6 +54,29 @@ def frozen_checkpoint_script(
     )
 
 
+def previous_generation_worker(trusted: str) -> str | None:
+    """Reproduce workers pinned before the optional Init generation fallback."""
+    start, marker, rest = trusted.partition("        # Preserve both runner aliases")
+    _, assignment, end = rest.partition("    return config\n")
+    return start + assignment + end if marker and assignment else None
+
+
+def previous_descriptor_worker(trusted: str) -> str | None:
+    """Rebuild pre-unwrapping code from the trusted worker for pinned retries."""
+    start, marker, rest = trusted.partition(
+        "    # The platform can upload the descriptor"
+    )
+    _, assignment, end = rest.partition('    config["sample_data"] = sample_data')
+    if not marker or not assignment:
+        return None
+    return (start + assignment + end).replace(
+        "    # Re-read the upload at execution to verify the frozen binding.\n"
+        '    sample_data = config.get("_uploaded_sample_data", config["sample_data"])',
+        '    sample_data = config["sample_data"]',
+        1,
+    )
+
+
 def previous_label_worker(trusted: str) -> str | None:
     """Reproduce the pre-mapping scorer from trusted code, never from storage."""
     start, marker, rest = trusted.partition("    def parse_record(raw, context):")
@@ -213,7 +236,8 @@ def trajectory(path, row, messages):
 def run(config, binding, mount=Path("/workspace")):
     configure_judge(binding, mount)
     reward, spec, prompt = load_reward(binding, mount)
-    sample_data = config["sample_data"]
+    # Re-read the upload at execution to verify the frozen binding.
+    sample_data = config.get("_uploaded_sample_data", config["sample_data"])
 """
 
 _INFERENCE = r"""    dataset = Path(evaluation_sample_source(sample_data))

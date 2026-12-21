@@ -68,6 +68,7 @@ export interface CreateToolsOptions {
   toolContext?: () => JsonObject;
   terminalEnvironment?: Record<string, string>;
   platformSdkEnvironment?: TerminalEnvironmentProvider;
+  interpreterProvider?: TerminalEnvironmentProvider;
   terminalTimeouts?: SandboxTerminalTimeouts;
   /** Base64 characters one staging line carries; see the sandbox transport. */
   scriptChunkChars?: number;
@@ -196,6 +197,7 @@ export async function createTools(
   const terminal = createTerminalTool(workspaceRoot, {
     ...terminalOptions,
     environmentProvider: options.platformSdkEnvironment,
+    interpreterProvider: options.platformSdkEnvironment ? options.interpreterProvider : undefined,
   });
   if (options.platformSdkEnvironment) {
     options.onChildTerminalReady?.(createTerminalTool(workspaceRoot, terminalOptions));
@@ -311,6 +313,7 @@ async function createSandboxTools(
     };
     const tools = createSandboxLaneTools(peer, laneWorkspace, access, fileClient, {
       ...options,
+      prepareAgent: signal => endpoints.prepareAgent(signal),
       platformSdkEnvironment: owner === "main" ? options.platformSdkEnvironment : undefined,
     });
     return { tools, access, terminal };
@@ -327,7 +330,7 @@ function createSandboxLaneTools(
   sandboxCwd: string,
   access: ExecutionAccess,
   fileClient: FallbackSandboxFileClient,
-  options: CreateToolsOptions,
+  options: CreateToolsOptions & { prepareAgent: (signal?: AbortSignal) => Promise<void> },
 ): AgentTool[] {
   // The Pi file tool keeps a probe cache. Keep it within a single call and
   // pass the caller's abort signal through both file transports.
@@ -346,7 +349,9 @@ function createSandboxLaneTools(
   const edit = fileTool((files) => createCodingEditTool(sandboxCwd, { operations: files.edit }));
   const terminal = createTerminalTool(sandboxCwd, {
     operations: access.operations,
+    prepareAgent: options.prepareAgent,
     environmentProvider: options.platformSdkEnvironment,
+    interpreterProvider: options.platformSdkEnvironment ? options.interpreterProvider : undefined,
     exposeSessionEnvironment: false,
     spawnHook: ({ command }) => {
       if (writesProjectPlan(command)) {
@@ -378,7 +383,10 @@ function createSandboxLaneTools(
       " For Studio workflows, pass validated_workflow_path from validate_workflow_dsl unchanged to submit_validated_workflow." +
       " When checking a model processor or multimodal token lengths, use the separate " +
       "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
-      "PYROMIND_SDK_PYTHON is for platform operations and data pipelines.";
+      "PYROMIND_SDK_PYTHON is for platform operations and data pipelines. " +
+      "For dataset scans, image validation, hashing, or staging many files, omit timeout (300s by default) " +
+      "or allow a longer budget. Read each source once and reuse validated outputs. " +
+      "After a timeout check persisted progress before resuming; never blindly replay a submission.";
   }
   return [
     bindPathTool(
@@ -502,11 +510,24 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
       prepareArguments: (args: unknown) => decodeObjectArgument(args, "plan"),
     }),
     async execute(id, args, signal, onUpdate) {
+      if (config.name !== "get_available_gpu") return executeChild(id, args, signal);
+      const started = performance.now();
+      let waitMs = 0, probes = 1;
       let result = await executeChild(id, args, signal);
-      if (config.name !== "get_available_gpu" ||
-          (isRecord(args) && args.wait_for_available === false) ||
+      const measured = () => ({
+        ...result,
+        details: {
+          ...result.details, gpu_probes: probes,
+          timings_ms: { gpu_wait: Math.round(waitMs), gpu_probe: Math.round(performance.now() - started - waitMs) },
+        },
+      });
+      const fields = config.inputSchema.properties;
+      const wait = isRecord(fields) ? fields.wait_for_available : undefined;
+      const explicit = isRecord(args) ? args.wait_for_available : undefined;
+      const shouldWait = explicit ?? !(isRecord(wait) && wait.default === false);
+      if (!shouldWait ||
           !Array.isArray(result.details.gpu) || result.details.gpu.length > 0) {
-        return result;
+        return measured();
       }
 
       onUpdate?.({
@@ -517,10 +538,13 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
         details: { status: "waiting_for_gpu" },
       });
       do {
+        const before = performance.now();
         await timers.setTimeout(GPU_POLL_INTERVAL_SECONDS * 1_000, undefined, { signal });
+        waitMs += performance.now() - before;
+        probes++;
         result = await executeChild(id, args, signal);
       } while (shouldRetryGpuProbe(result.details.gpu));
-      return result;
+      return measured();
     },
   };
 }

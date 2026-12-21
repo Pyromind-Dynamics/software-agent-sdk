@@ -548,6 +548,7 @@ class SnapshotProjector:
             else None,
             item_id=operation_id,
             started_seq=event.seq,
+            started_at=event.occurred_at,
             name=self._string(event.payload, "name", default="operation"),
             category=cast(_OperationCategory, category),
             thought=self._content(event.payload, key="thought"),
@@ -635,6 +636,7 @@ class SnapshotProjector:
             update["error_code"] = error_code if isinstance(error_code, str) else None
         if terminal:
             update["completed_seq"] = event.seq
+            update["completed_at"] = event.occurred_at
             update["status"] = "failed" if failed else "completed"
         return self._replace(snapshot, item.model_copy(update=update))
 

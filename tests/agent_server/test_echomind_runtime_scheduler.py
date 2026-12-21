@@ -2061,3 +2061,35 @@ def test_prepared_lineage_rejects_sensitive_payload_and_survives_storage_failure
     scheduler.recover_all()
     assert not pending.exists()
     assert backend.submit_count == 1
+
+
+def test_cancel_during_unlocked_poll_discards_stale_result(tmp_path, monkeypatch):
+    root = tmp_path / "projects"
+    project, published = _published_project(root, train_runtime=True)
+    backend = _SchedulerTrainBackend()
+    scheduler = RuntimeGraphScheduler(
+        projects_root=root,
+        executors={
+            "train_runtime": TrainRuntimeExecutor(
+                projects_root=str(root), backend=backend
+            )
+        },
+    )
+    started = scheduler.start(
+        project=project,
+        published=published,
+        request_id="poll-race",
+        inputs=_run_inputs("batch-1"),
+    )
+    query = backend.query_task
+
+    def cancel_before_reply(**kwargs):
+        result = query(**kwargs)
+        scheduler.cancel(project=project, run_id=started.run_id)
+        return result
+
+    monkeypatch.setattr(backend, "query_task", cancel_before_reply)
+    assert (
+        scheduler.recover(project=project, run_id=started.run_id).status == "canceled"
+    )
+    assert backend.submit_count == 1

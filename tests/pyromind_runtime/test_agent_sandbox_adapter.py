@@ -114,3 +114,28 @@ async def test_agent_rpc_routes_output_and_cancellation_only_to_bound_instance(
     assert result == {"cancelled": True}
     with pytest.raises(RuntimeError, match="cancelled"):
         await task
+
+
+async def test_agent_timeout_preserves_unconfirmed_status(agent_session, monkeypatch):
+    from harness_adapter.pi_adapter.agent_workspace import AgentCommandTimeout
+
+    adapter, session = agent_session
+    workspace = Mock(spec=AgentWorkspace, sandbox_id="sb-chat")
+    workspace.execute_stream.side_effect = AgentCommandTimeout("sensitive")
+    monkeypatch.setattr(
+        adapter._agent_sandbox, "workspace", AsyncMock(return_value=workspace)
+    )
+    result = await adapter._runner_request(
+        session,
+        "sandbox.exec",
+        {
+            "execution_id": str(uuid4()),
+            "sandbox_id": "sb-chat",
+            "command": "data.py",
+            "cwd": "/workspace",
+            "env": {},
+            "timeout": 55,
+        },
+    )
+    assert result == {"error_code": "execution_timeout"}
+    workspace.execute_stream.assert_awaited_once()

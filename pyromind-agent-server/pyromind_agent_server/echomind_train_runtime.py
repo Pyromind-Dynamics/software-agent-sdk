@@ -169,6 +169,8 @@ class TrainWorkflowBackend(Protocol):
 
 
 class TrainRuntimeExecutor:
+    poll_is_read_only = True
+
     def __init__(
         self,
         *,

@@ -234,6 +234,88 @@ def _plan_run_id(
     return first if all(run.run_id == first for run in runs) else None
 
 
+_TRAIN_BLOCK_GUIDANCE = (
+    "For an unsubmitted Train, blocked requires next_action as an object with "
+    "status, reason (specific corrective action) and evidence. Use check_failed "
+    "for an observed violation, platform_error for a concrete platform or Watch "
+    "error, submission_uncertain for an unresolved receipt, user_decision for "
+    "a real user choice, or required_check with evidence quoting the exact "
+    "approved requirement. An unavailable optional diagnostic is not a failed "
+    "check. Keep in_progress, verify the actual requirement using available "
+    "evidence and continue this attempt. Never bypass a required check or "
+    "resubmit an uncertain job."
+)
+_TRAIN_BLOCK_STATUSES = (
+    "check_failed",
+    "platform_error",
+    "submission_uncertain",
+    "user_decision",
+    "required_check",
+)
+
+
+def validate_train_blocks(
+    project: ProjectView, rows: list, snapshot: ConversationSnapshot
+) -> None:
+    """Validate new pre-submit decisions without rewriting historical ledgers."""
+    stages = {s.id for s in project.plan.stages if s.kind == "train" and s.enabled}
+    trains = {
+        t.id: t
+        for t in project.plan.tasks
+        if t.stage_id in stages and t.kind == "train_run"
+    }
+    for row in rows:
+        if not isinstance(row, dict) or row.get("business_status") != "blocked":
+            continue
+        task_id = row.get("id")
+        task = trains.get(task_id) if isinstance(task_id, str) else None
+        if not task or task.id in project.superseded_task_ids:
+            continue
+        attempt = row.get("attempt", row.get("plan_attempt", 1))
+        previous = next(
+            (
+                run
+                for run in snapshot.experiment_executions or ()
+                if run.project_id == project.project_id
+                and run.plan_sequence == project.plan_sequence
+                and run.role_id == "main"
+                and run.task_id == task.id
+                and (run.plan_attempt or 1) == attempt
+            ),
+            None,
+        )
+        action = row.get("next_action")
+        if previous and (
+            previous.platform_task_id
+            or previous.platform_task_ids
+            or (
+                previous.state == "needs_input"
+                and isinstance(action, str)
+                and action == previous.waiting_reason
+            )
+        ):
+            continue
+        if (
+            not isinstance(action, dict)
+            or action.get("status") not in _TRAIN_BLOCK_STATUSES
+        ):
+            raise ValueError(_TRAIN_BLOCK_GUIDANCE)
+        for field in ("reason", "evidence"):
+            if not isinstance(action.get(field), str) or not action[field].strip():
+                raise ValueError(_TRAIN_BLOCK_GUIDANCE)
+        if action["status"] == "required_check":
+            approved = (
+                project.plan.goal,
+                *project.plan.constraints,
+                task.description,
+                *(condition.description for condition in task.completion_conditions),
+            )
+            if not any(action["evidence"].strip() in text for text in approved):
+                raise ValueError(
+                    "Unrecognized Train requirement. " + _TRAIN_BLOCK_GUIDANCE
+                )
+
+
 def plan_executions(
     project: ProjectView,
     rows: list,
@@ -297,6 +379,12 @@ def plan_executions(
             if submitted is not None:
                 yield submitted
                 continue
+        if (
+            stage.kind == "train"
+            and isinstance(action, dict)
+            and action.get("status") in _TRAIN_BLOCK_STATUSES
+        ):
+            action = action.get("reason")
         run = ExperimentExecutionView(
             run_id=run_id,
             project_id=project.project_id,
@@ -314,8 +402,8 @@ def plan_executions(
             waiting_reason=(
                 INVALID_PLAN_STATUS
                 if state is None
-                else row.get("next_action")
-                if status == "blocked" and isinstance(row.get("next_action"), str)
+                else action
+                if status == "blocked" and isinstance(action, str)
                 else None
             ),
         )
@@ -1110,6 +1198,7 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "(record platform_task_id). Use blocked when progress requires intervention "
         "(record why in next_action). Use completed after verifying execution outputs "
         "and failed after a confirmed failure. "
+        f"{_TRAIN_BLOCK_GUIDANCE} "
         "For analysis tasks with a declared report, keep pending when adding "
         "evidence_paths. "
         "The Runtime confirms analysis completion after report registration. "

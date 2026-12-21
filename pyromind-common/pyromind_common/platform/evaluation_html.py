@@ -30,6 +30,41 @@ SCRIPTS = (
 )
 
 
+def report_error_kind(error: str) -> str:
+    detail = error.casefold()
+    if any(
+        tag in detail
+        for tag in (
+            "playwright is unavailable",
+            "chromium is unavailable",
+            "could not initialize",
+            "sandbox fonts",
+            "javascript validator could not start",
+            "browser executable",
+            "browser runtime",
+        )
+    ):
+        return "browser_environment"
+    if any(
+        tag in detail
+        for tag in ("message media", "message image", "visible image", "image asset")
+    ):
+        return "report_media"
+    if any(
+        tag in detail
+        for tag in (
+            "sandbox",
+            "workspace",
+            "timed out",
+            "timeout",
+            "connection",
+            "http",
+        )
+    ):
+        return "browser_transport"
+    return "report_content"
+
+
 class InvalidEvaluationHtml(ValueError):
     pass
 
@@ -98,6 +133,20 @@ def _check_report_javascript(source: str) -> None:
             "JavaScript checker rejected the bundled template",
         )
         raise InvalidEvaluationHtml(detail)
+
+
+def stored_report_inputs(html: str) -> tuple[dict, list[dict]]:
+    """Recover only the inert JSON blocks from an authenticated local report."""
+    document = _ReportDocument()
+    document.feed(html)
+    document.close()
+    blocks = {
+        attrs["id"]: json.loads(content)
+        for attrs, content in document.scripts
+        if attrs.get("type") == "application/json"
+        and attrs.get("id") in ("config", "records")
+    }
+    return blocks["config"]["storageAssets"], blocks["records"]
 
 
 def validate_evaluation_html(

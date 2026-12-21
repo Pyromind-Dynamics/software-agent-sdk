@@ -56,22 +56,29 @@ export class AgentSandbox {
     const deadline = AbortSignal.timeout((timeout + 10) * 1000);
     const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
     const evidence = { execution_id: id, remote_run_dir: "", started: true };
+    const started = performance.now();
+    const timings = () => ({ sandbox_exec: Math.round(performance.now() - started) });
+    let timedOut = false;
     this.outputs.set(id, options.onData);
     try {
       const reply = await this.peer.request("sandbox.exec", params, signal);
+      timedOut = isRecord(reply) && reply.error_code === "execution_timeout";
       if (!isRecord(reply) || typeof reply.exit_code !== "number" || !Number.isSafeInteger(reply.exit_code)) {
         throw new Error("missing sandbox exit code");
       }
-      return { exitCode: reply.exit_code, execution: { ...evidence, phase: "finished", stopped: true } };
+      return { exitCode: reply.exit_code, execution: { ...evidence, phase: "finished", stopped: true, timings_ms: timings() } };
     } catch {
       // The SDK may have dispatched the command even if its reply never arrived.
       endpoints.replaceSandbox(request, endpoint.sandboxId);
       if (signal.aborted) {
         void this.peer.request("sandbox.cancel", { execution_id: id }, AbortSignal.timeout(5000)).catch(() => {});
       }
-      const reason = options.signal?.aborted ? "aborted" : deadline.aborted ? "execution_timeout" : "connection_lost";
-      throw new SandboxTerminalExecutionError(`Sandbox command outcome unconfirmed (${reason}). Do not replay.`, {
-        ...evidence, phase: "observing", stopped: false, error_code: reason,
+      const reason = options.signal?.aborted ? "aborted" : timedOut || deadline.aborted ? "execution_timeout" : "connection_lost";
+      const message = reason === "execution_timeout"
+        ? `Sandbox command exceeded its ${timeout}s limit. Check outputs and platform receipts before deciding whether to retry.`
+        : "Sandbox command outcome unconfirmed.";
+      throw new SandboxTerminalExecutionError(`${message} (${reason}). Do not replay.`, {
+        ...evidence, phase: "observing", stopped: false, error_code: reason, timings_ms: timings(),
       });
     } finally {
       this.outputs.delete(id);

@@ -1188,3 +1188,60 @@ def test_catalog_error_explains_supported_tasks_and_allows_correction(
         }
     )
     validate_workflow_catalog(policy, corrected)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_reuse_verification_for_fresh_iteration_task_id(
+    preparation_setup, ready_request, changed
+):
+    from hashlib import sha256
+
+    from pyromind_runtime.domain.preparation import SetIterationPlan
+
+    store, owner, policy = preparation_setup
+    body = ready_request.model_dump()
+    body["training_method"] = "sft"
+    body["plan"]["stages"][0]["kind"] = "train"
+    body["plan"]["resources"][0]["storage_path"] = "/workspace/data"
+    body["plan"]["tasks"][0]["training_data"] = {
+        "splits": {"train": "/workspace/data/train.jsonl"},
+        "train_fields": {"messages_field": "messages"},
+        "split_unit": "record",
+    }
+    policy = policy.model_copy(
+        update={
+            "workflow_nodes": (
+                policy.workflow_nodes[0].model_copy(update={"id": "train"}),
+            )
+        }
+    )
+    service = Preparations(store)
+    calls = []
+
+    def verify(spec):
+        calls.append(spec)
+        return {
+            "splits": {"train": {"sha256": "abc", "n_records": 1}},
+            "unique_images": 0,
+            "media_sha256": sha256(b"[]").hexdigest(),
+        }
+
+    first = service.set_plan(
+        owner,
+        SetPreparationPlan.model_validate(body),
+        policy,
+        0,
+        training_verifier=verify,
+    )
+    store.activate(owner, first.revision, "first")
+    body["entry_task_id"] = "second"
+    body["plan"]["tasks"][0]["id"] = "second"
+    service.set_iteration_plan(
+        owner,
+        SetIterationPlan.model_validate(body),
+        policy,
+        first.revision,
+        training_verifier=verify,
+        training_digest=lambda _: "new" if changed else "abc",
+    )
+    assert len(calls) == (2 if changed else 1)

@@ -147,6 +147,7 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
                 ),
             )
             native = {
+                "inspect_inputs",
                 "read",
                 "find",
                 "grep",
@@ -165,7 +166,12 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             # This test uses debug identity without the platform session
             # credential required to expose the EchoMind SDK tools.
             expected_tools = set(session.config["tool_allowlist"]) - native
-            echo_sdk_tools = {"get_available_gpu", "run_checkpoint_eval"}
+            echo_sdk_tools = {
+                "get_available_gpu",
+                "run_checkpoint_eval",
+                "sdk_query",
+                "sdk_describe",
+            }
             assert echo_sdk_tools <= expected_tools
             reviews = [
                 spec["name"]

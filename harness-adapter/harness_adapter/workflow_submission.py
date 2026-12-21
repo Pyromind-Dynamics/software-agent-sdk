@@ -144,9 +144,9 @@ class PlatformWorkflowSubmission:
         )
         dsl = source.decode("utf-8")
         name = path.stem
-        validation = ResourceValidatedWorkflowDslExecutor(headers=headers)(
-            ValidateWorkflowDslAction(dsl=dsl, name=name)
-        )
+        validation = ResourceValidatedWorkflowDslExecutor(
+            headers=headers, defer_resource_check=True
+        )(ValidateWorkflowDslAction(dsl=dsl, name=name))
         if validation.is_error or validation.valid is not True:
             raise ValueError(validation.text or "workflow DSL validation failed")
         workflow = getattr(validation, "validated_workflow", None)

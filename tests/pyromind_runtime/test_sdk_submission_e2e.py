@@ -110,7 +110,13 @@ async def test_sdk_submission_adopts_early_callback_and_resumes_original_main(
             stream(
                 "terminal",
                 {
-                    "command": '"$PYROMIND_SDK_PYTHON" -c ' + shlex.quote(script),
+                    **({"mode": "platform"} if profile == "echomind" else {}),
+                    "command": (
+                        "python -c "
+                        if profile == "echomind"
+                        else '"$PYROMIND_SDK_PYTHON" -c '
+                    )
+                    + shlex.quote(script),
                     "timeout": 60,
                 },
                 call="sdk-direct-submit",

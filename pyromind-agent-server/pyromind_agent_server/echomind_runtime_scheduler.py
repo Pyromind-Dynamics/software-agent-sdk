@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from contextvars import copy_context
 from pathlib import Path
 from typing import Any, Protocol
 from uuid import UUID, uuid4, uuid5
@@ -64,6 +67,7 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeStageContext,
     RuntimeSubmissionNotAttemptedError,
     RuntimeUpstreamTask,
+    StagePollResult,
     StageSubmissionResult,
     utc_now,
 )
@@ -247,11 +251,61 @@ class RuntimeGraphScheduler:
         published: PublishedGraph,
         run_id: str,
     ) -> GraphRun:
-        with self._lease(project.project.project_id):
+        project_id = project.project.project_id
+        with self._lease(project_id):
+            run = self.graph_run_store.load(project_id=project_id, run_id=run_id)
+            self._validate_loaded_run(project=project, published=published, run=run)
+            stages = (
+                self.stage_run_store.list_for_graph_run(
+                    project_id=project_id, graph_run_id=run_id
+                )
+                if run.status == "waiting_external"
+                else []
+            )
+            stage = next(
+                (item for item in stages if item.status == "waiting_external"), None
+            )
+            task = _latest_active_task(stage) if stage else None
+            executor = (
+                self.executor_registry.get(stage.executor)
+                if stage and task and task.provider_run_id
+                else None
+            )
+            # Only explicitly read-only executors may release the project lease.
+            # Submission, cancellation and finalization remain under the lease.
+            if (
+                stage is None
+                or task is None
+                or task.requires_request_credentials
+                or executor is None
+                or not getattr(executor, "poll_is_read_only", False)
+            ):
+                return self._advance_locked(
+                    project=project, published=published, run_id=run_id
+                )
+            context = self._resolved_stage_context(published, run, stage)
+
+        started = time.monotonic()
+        result: StagePollResult | Exception
+        try:
+            result = executor.poll(context, task)
+        except Exception as exc:
+            result = exc
+        logger.info(
+            "graph.poll_ms=%.1f run_id=%s", (time.monotonic() - started) * 1000, run_id
+        )
+        with self._lease(project_id):
+            current = self.graph_run_store.load(project_id=project_id, run_id=run_id)
+            if current != run or stages != self.stage_run_store.list_for_graph_run(
+                project_id=project_id, graph_run_id=run_id
+            ):
+                # A callback, cancellation or new attempt won the race.
+                return current
             return self._advance_locked(
                 project=project,
                 published=published,
                 run_id=run_id,
+                prefetched=(stage.run_id, result),
             )
 
     def get_repair_handoff(
@@ -959,35 +1013,33 @@ class RuntimeGraphScheduler:
     def recover_all(self) -> list[GraphRun]:
         if not self.projects_root.is_dir():
             return []
-        project_store = self.project_store
-        recovered: list[GraphRun] = []
-        for project_dir in sorted(self.projects_root.iterdir()):
-            if not project_dir.is_dir():
-                continue
+
+        def recover_project(path: Path) -> GraphRun | None:
             try:
-                project = project_store.load(
-                    project_dir.name,
-                    owner_user_id=None,
-                )
+                project = self.project_store.load(path.name, owner_user_id=None)
                 recover_pending_lineage(self.projects_root, project.project.project_id)
                 run = self.graph_run_store.active(project.project.project_id)
                 if run is None or run.status == "paused":
-                    continue
-                recovered.append(
-                    self.recover(
-                        project=project,
-                        run_id=run.run_id,
-                    )
-                )
+                    return None
+                return self.recover(project=project, run_id=run.run_id)
             except (OSError, ValueError, RuntimeSchedulerError):
-                continue
+                return None
             except Exception as exc:
                 logger.warning(
                     "EchoMind Project recovery failed: project=%s error=%s",
-                    project_dir.name,
+                    path.name,
                     type(exc).__name__,
                 )
-        return recovered
+                return None
+
+        projects = [p for p in sorted(self.projects_root.iterdir()) if p.is_dir()]
+        with ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="graph-recovery"
+        ) as pool:
+            pending = [
+                pool.submit(copy_context().run, recover_project, p) for p in projects
+            ]
+            return [run for job in pending if (run := job.result()) is not None]
 
     def dispatch_ready_batches(
         self,
@@ -1136,6 +1188,7 @@ class RuntimeGraphScheduler:
         project: ProjectInfo,
         published: PublishedGraph,
         run_id: str,
+        prefetched: tuple[str, StagePollResult | Exception] | None = None,
     ) -> GraphRun:
         run = self.graph_run_store.load(
             project_id=project.project.project_id,
@@ -1185,6 +1238,7 @@ class RuntimeGraphScheduler:
             for stage in waiting:
                 polled_stages.add(stage.run_id)
                 polled = self._poll_waiting_stage(
+                    prefetched=prefetched,
                     published=published,
                     run=run,
                     stage=stage,
@@ -1383,6 +1437,7 @@ class RuntimeGraphScheduler:
         published: PublishedGraph,
         run: GraphRun,
         stage: StageRun,
+        prefetched: tuple[str, StagePollResult | Exception] | None = None,
     ) -> GraphRun | None:
         task = _latest_active_task(stage)
         if task is None:
@@ -1404,7 +1459,12 @@ class RuntimeGraphScheduler:
         if task.requires_request_credentials:
             task = task.model_copy(update={"requires_request_credentials": False})
         try:
-            polled = executor.poll(context, task)
+            if prefetched is not None and prefetched[0] == stage.run_id:
+                if isinstance(prefetched[1], Exception):
+                    raise prefetched[1]
+                polled = prefetched[1]
+            else:
+                polled = executor.poll(context, task)
         except RuntimeCredentialUnavailableError as exc:
             return self._wait_for_task(
                 run=run,

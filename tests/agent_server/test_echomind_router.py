@@ -119,9 +119,12 @@ async def test_observations_use_the_stored_project_id(
 def test_echomind_manager_planning_and_development_capabilities_are_explicit():
     assert ECHOMIND_PRODUCT_PROFILE.profile_id == "echomind"
     assert set(ECHOMIND_PRODUCT_PROFILE.tool_allowlist or ()) == {
+        "sdk_describe",
+        "sdk_query",
         "get_available_gpu",
         "run_checkpoint_eval",
         "read",
+        "inspect_inputs",
         "find",
         "grep",
         "write",

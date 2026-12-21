@@ -316,11 +316,13 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.checkpoint_training_graph,
         runtime.checkpoint_evaluation_changed,
         failed=runtime.queue_evaluation_failure,
+        defaults=runtime.checkpoint_watch_defaults,
         criteria=runtime.checkpoint_comparison_criteria,
         activity=runtime.checkpoint_subagent_activity,
         validate=runtime.validate_native_evaluation_submission,
     )
     pi_adapter.set_sdk_context_provider(runtime.platform_sdk_context)
+    pi_adapter.set_sdk_read_scope(runtime.platform_sdk_read_scope)
     pi_adapter.set_echo_chat_handler(
         runtime.echomind_chat.call, runtime.echomind_chat.model_history
     )
@@ -515,7 +517,8 @@ def install_product_api(app: FastAPI) -> FastAPI:
         runtime = ensure_product_runtime(app)
         if runtime is None or runtime.task_monitor is None:
             raise HTTPException(503, "Task monitoring is unavailable")
-        checked = await runtime.task_monitor.check_due(limit=1)
+        limit = int(os.getenv("PYROMIND_TASK_MONITOR_BATCH", "4"))
+        checked = await runtime.task_monitor.check_due(limit=max(1, min(limit, 16)))
         return {"checked": checked}
 
     @asynccontextmanager

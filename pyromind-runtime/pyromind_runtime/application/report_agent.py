@@ -164,6 +164,8 @@ async def prepare_report_outputs(
     presentation: JsonObject | None = None,
     on_presentation: Callable[[JsonObject], None] | None = None,
 ) -> dict[str, str] | None:
+    if is_current is not None and not await asyncio.to_thread(is_current):
+        return None
     preparation_started = StageTimestamp.now()
     primary = task.report_output
     assert primary is not None
@@ -606,27 +608,50 @@ async def prepare_report_outputs(
                 path,
             ),
         )
-        for path in (
-            ranked[:_MAX_PREFETCH_FILES]
-            if isinstance(storage, EvidenceRangeReader)
-            else ()
-        ):
-            if is_current is not None and not await asyncio.to_thread(is_current):
-                return None
+
+        async def first_page(path: str) -> tuple[bytes | None, JsonObject]:
+            metrics: JsonObject = {}
             try:
-                chunk = await asyncio.to_thread(
-                    read_page, to_storage_api_path(path), 0, prefetch_metrics
-                )
-                body = (
-                    json.loads(chunk) if 0 < len(chunk) < _EVIDENCE_PAGE_BYTES else None
+                data = await asyncio.to_thread(
+                    read_page, to_storage_api_path(path), 0, metrics
                 )
             except (
                 EvaluationStorageMissingError,
                 EvaluationStorageUnavailableError,
                 OSError,
             ):
+                data = None
+            return data, metrics
+
+        candidates_to_read = (
+            ranked[:_MAX_PREFETCH_FILES]
+            if isinstance(storage, EvidenceRangeReader)
+            else []
+        )
+        if (
+            candidates_to_read
+            and is_current is not None
+            and not await asyncio.to_thread(is_current)
+        ):
+            return None
+        responses = await asyncio.gather(
+            *(first_page(path) for path in candidates_to_read)
+        )
+        for path, (chunk, metrics) in zip(candidates_to_read, responses, strict=True):
+            for metric in ("bytes_read", "storage_request_count"):
+                value = metrics.get(metric)
+                if isinstance(value, int):
+                    prior = prefetch_metrics.get(metric)
+                    prefetch_metrics[metric] = (
+                        prior if isinstance(prior, int) else 0
+                    ) + value
+            if chunk is None:
                 miss_reason = "read_unavailable"
                 continue
+            try:
+                body = (
+                    json.loads(chunk) if 0 < len(chunk) < _EVIDENCE_PAGE_BYTES else None
+                )
             except (UnicodeError, ValueError, RecursionError):
                 miss_reason = "invalid_json"
                 continue
@@ -691,7 +716,21 @@ async def prepare_report_outputs(
         )
     runner_failure: ProjectReportError | None = None
     try:
-        await agent.prepare_project_report(handle, role, evidence, context, tool)
+        if is_current is not None and not await asyncio.to_thread(is_current):
+            return None
+        delivery = asyncio.create_task(
+            agent.prepare_project_report(handle, role, evidence, context, tool)
+        )
+        try:
+            while is_current is not None and not delivery.done():
+                done, _ = await asyncio.wait({delivery}, timeout=3)
+                if not done and not await asyncio.to_thread(is_current):
+                    return None
+            await delivery
+        finally:
+            if not delivery.done():
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
     except ProjectReportError as exc:
         runner_failure = exc
     if superseded:

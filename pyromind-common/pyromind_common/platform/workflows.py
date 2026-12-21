@@ -793,10 +793,15 @@ def project_task_out_id(
     """Read the current signed address for an explicit Project task attempt."""
     if type(attempt) is not int or attempt < 1:
         raise ValueError("Project task attempt must be a positive integer")
-    try:
-        executions = TypeAdapter(list[_ProjectTaskContext]).validate_json(
-            os.environ.get("PYROMIND_PROJECT_EXECUTIONS", "[]")
+    context = os.environ.get("PYROMIND_PROJECT_EXECUTIONS")
+    if context is None:
+        raise ValueError(
+            "Missing PYROMIND_PROJECT_EXECUTIONS. project_task_out_id requires "
+            "the current signed Project context from terminal mode=platform. "
+            "sdk_local is offline. Check existing receipts before any submission."
         )
+    try:
+        executions = TypeAdapter(list[_ProjectTaskContext]).validate_json(context)
     except ValidationError:
         raise ValueError(
             "Invalid Project execution context; refresh the current runtime context"

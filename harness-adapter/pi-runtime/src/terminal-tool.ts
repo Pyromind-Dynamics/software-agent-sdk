@@ -1,4 +1,6 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { Type } from "typebox";
+import { isolatedCommand, localInspection, sdkPythonCommand } from "./execution-mode.js";
 import { StringDecoder } from "node:string_decoder";
 import {
   createBashTool,
@@ -23,6 +25,10 @@ interface TerminalOperations {
 
 export interface TerminalToolDetails extends BashToolDetails {
   cwd: string;
+  sdk_requested?: boolean;
+  execution_mode?: string;
+  route_reason?: string;
+  timings_ms?: Record<string, number>;
   exitCode?: number | null;
   execution?: TerminalExecutionEvidence;
   error_code?: string;
@@ -31,6 +37,10 @@ export interface TerminalToolDetails extends BashToolDetails {
   resultCategory?: "success" | "failure";
 }
 
+const mode = Type.Optional(Type.Union([
+  Type.Literal("local"), Type.Literal("sdk_local"), Type.Literal("platform"),
+], { description: "Use local for ordinary Python, file processing and scripts without platform credentials. Use sdk_local only for offline imports and helper inspection. Use platform for project_task_out_id, signed task context, API calls and submissions. In both explicit SDK modes python and python3 invoke $PYROMIND_SDK_PYTHON. Omit for automatic shell routing." }));
+
 // Follow Oh My Pi's result-first shell completion while retaining Pi's native
 // tool: https://github.com/can1357/oh-my-pi/blob/2220e58146ebe31508e7a216242840d373e082d0/packages/coding-agent/src/tools/bash.ts
 export function createTerminalTool(
@@ -38,15 +48,17 @@ export function createTerminalTool(
   options: BashToolOptions & {
     operations: TerminalOperations;
     environmentProvider?: TerminalEnvironmentProvider;
+    interpreterProvider?: TerminalEnvironmentProvider;
+    prepareAgent?: (signal?: AbortSignal) => Promise<void>;
   },
-): AgentTool<ReturnType<typeof createBashTool>["parameters"], TerminalToolDetails> {
+) {
   const native = createBashTool(cwd, options);
-  const timeout = {
-    ...native.parameters.properties.timeout,
+  const timeout = Type.Optional(Type.Number({
     description: "Optional seconds. Omit for routine commands. For two minutes use 120.",
-  };
+  }));
   const knownSecrets = new Set<string>();
-  return {
+  const parameters = Type.Object({ ...native.parameters.properties, timeout, mode });
+  const terminal: AgentTool<typeof parameters, TerminalToolDetails> = {
     ...native,
     name: "terminal",
     label: "terminal",
@@ -54,28 +66,52 @@ export function createTerminalTool(
       "The result contains stdout and stderr, with long output tailed automatically. " +
       "Run scripts directly to preserve their exit status. " +
       "Redirect large results to a workspace file when you need to inspect them in full.",
-    parameters: {
-      ...native.parameters,
-      properties: { ...native.parameters.properties, timeout },
-    },
+    parameters: options.interpreterProvider ? parameters : { ...parameters, properties: { ...native.parameters.properties, timeout } } as typeof parameters,
     async execute(callId, params, signal, onUpdate) {
       let commandCwd = cwd;
       let completed: TerminalExecutionResult | undefined;
       let executionError: unknown;
       let outputDetails: BashToolDetails | undefined;
+      const timings: Record<string, number> = {};
+      let sdkRequested = false;
+      const selected = params.mode;
+      let route = "unavailable";
+      let progress: ReturnType<typeof setTimeout> | undefined;
+      let waiting = false;
+      const show = (text: string) => {
+        waiting = true;
+        onUpdate?.({ content: [{ type: "text", text }], details: { cwd: commandCwd } });
+      };
+      const measure = async <T>(key: string, label: string, run: () => Promise<T>) => {
+        const start = performance.now();
+        if (waiting) show(label);
+        else progress = setTimeout(() => show(label), 500);
+        try { return await run(); }
+        finally {
+          clearTimeout(progress);
+          timings[key] = Math.round(performance.now() - start);
+        }
+      };
       const tool = createBashTool(cwd, {
         ...options,
         operations: {
           async exec(command, workingDir, execOptions) {
             commandCwd = workingDir;
             try {
-              if (options.environmentProvider) {
-                onUpdate?.({
-                  content: [{ type: "text", text: "正在检查平台 SDK 环境…" }],
-                  details: { cwd: commandCwd },
-                });
+              const provider = options.environmentProvider;
+              if (selected !== undefined && (!options.interpreterProvider ||
+                  !["local", "sdk_local", "platform"].includes(selected))) {
+                throw new Error("Unsupported execution mode. Command not started.");
               }
-              const sdk = await options.environmentProvider?.(execOptions.signal);
+              route = selected ?? (!provider ? "plain" : localInspection(command) ? "inspection" : "platform");
+              sdkRequested = route === "platform";
+              if (sdkRequested && !provider) throw new Error("Platform access unavailable");
+              if (options.prepareAgent) {
+                await measure("sandbox_ready", "正在恢复沙箱…", () => options.prepareAgent!(execOptions.signal));
+              }
+              const sdk = provider && sdkRequested
+                ? await measure("sdk_environment", "正在准备平台 SDK 环境…", () => provider(execOptions.signal))
+                : undefined;
               if (sdk && !sdk.PYROMIND_API_KEY) {
                 onUpdate?.({
                   content: [{ type: "text", text: sdk.PYROMIND_SDK_PYTHON
@@ -84,7 +120,25 @@ export function createTerminalTool(
                   details: { cwd: commandCwd },
                 });
               }
-              const environment = { ...execOptions.env, ...sdk };
+              const local = route === "local" || route === "sdk_local" ||
+                (route === "inspection" && Boolean(options.interpreterProvider));
+              const offline = route === "sdk_local"
+                ? await measure("sdk_interpreter", "正在获取本地 SDK 解释器…", () => options.interpreterProvider!(execOptions.signal))
+                : undefined;
+              const environment: NodeJS.ProcessEnv = local
+                ? { PYTHONDONTWRITEBYTECODE: "1", ...(offline && { PYROMIND_SDK_PYTHON: offline.PYROMIND_SDK_PYTHON }) }
+                : { ...execOptions.env, ...sdk };
+              const sdkPython = offline?.PYROMIND_SDK_PYTHON ?? sdk?.PYROMIND_SDK_PYTHON;
+              if ((selected === "sdk_local" || selected === "platform") && !sdkPython) {
+                throw new Error("SDK interpreter unavailable. Command not started. Check session access.");
+              }
+              if (sdkPython) command = sdkPythonCommand(command, selected !== undefined);
+              if (local) {
+                for (const [name, value] of Object.entries(execOptions.env ?? {})) {
+                  if (value && /(?:TOKEN|SECRET|API_KEY|PASSWORD)$/.test(name)) knownSecrets.add(value);
+                }
+                command = isolatedCommand(command, Boolean(offline));
+              }
               for (const name of ["PYROMIND_API_KEY", "LLM_AUTH_TOKEN", "DF_API_KEY",
                 "LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) {
                 if (environment[name]) knownSecrets.add(environment[name]);
@@ -103,11 +157,11 @@ export function createTerminalTool(
               }
               const output = protectedOutput(execOptions.onData, [...knownSecrets]);
               try {
-                completed = await options.operations.exec(command, workingDir, {
+                completed = await measure("command", "正在执行命令…", () => options.operations.exec(command, workingDir, {
                   ...execOptions,
                   env: environment,
-                  onData: output.write,
-                });
+                  onData: data => { clearTimeout(progress); output.write(data); },
+                }));
                 return completed;
               } finally { output.finish(); }
             } catch (error) {
@@ -126,6 +180,10 @@ export function createTerminalTool(
         return {
           ...outputDetails,
           cwd: commandCwd,
+          sdk_requested: sdkRequested,
+          execution_mode: route,
+          route_reason: selected ? "explicit" : sdkRequested ? "unclassified" : "automatic",
+          timings_ms: timings,
           ...(completed ? { exitCode: completed.exitCode } : {}),
           ...(execution ? { execution } : {}),
           ...(execution?.error_code ? { error_code: execution.error_code } : {}),
@@ -150,6 +208,7 @@ export function createTerminalTool(
       }
     },
   };
+  return terminal;
 }
 
 function protectedOutput(onData: (data: Buffer) => void, secrets: readonly string[]): {

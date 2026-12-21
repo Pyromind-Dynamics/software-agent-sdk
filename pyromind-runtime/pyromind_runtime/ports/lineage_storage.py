@@ -25,7 +25,11 @@ class LineageWriter(Protocol):
 @runtime_checkable
 class LineageWorkspaceProvider(Protocol):
     def recorded_lineage_writer(
-        self, conversation_id: str, project_id: str
+        self,
+        conversation_id: str,
+        project_id: str,
+        *,
+        context: RequestContext | None = None,
     ) -> LineageWriter | None: ...
 
 

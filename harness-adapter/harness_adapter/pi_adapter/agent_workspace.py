@@ -87,9 +87,19 @@ class SandboxActivity:
             return 0
 
 
+class AgentCommandTimeout(TimeoutError):
+    """Our command deadline elapsed. The process may still be running."""
+
+
 class AgentWorkspace(RemoteSandboxWorkspace):
     _client: RiftWsClient = PrivateAttr()
     _activity: SandboxActivity = PrivateAttr()
+    _connected: bool = PrivateAttr(default=True)
+
+    @property
+    def connected(self) -> bool:
+        """False after a transport failure until the manager reattaches."""
+        return self._connected
 
     def __init__(
         self,
@@ -126,8 +136,9 @@ class AgentWorkspace(RemoteSandboxWorkspace):
     ) -> tuple[int, bytes, bytes]:
         stdout, stderr = bytearray(), bytearray()
         code = None
+        deadline = asyncio.timeout(timeout)
         try:
-            async with self._activity.using(), asyncio.timeout(timeout):
+            async with self._activity.using(), deadline:
                 session = await self._client.open_exec(
                     argv, cwd=cwd, env=env, stdin=stdin is not None
                 )
@@ -149,13 +160,20 @@ class AgentWorkspace(RemoteSandboxWorkspace):
                 finally:
                     await session.cancel()
         except TimeoutError:
-            raise TimeoutError("Agent sandbox execution timed out") from None
+            self._connected = False
+            if deadline.expired():
+                raise AgentCommandTimeout("Agent sandbox execution timed out") from None
+            raise TimeoutError("Agent sandbox transport timed out") from None
         except Exception:
+            # Discard a broken connection on the next operation. Never
+            # repeat a command whose completion was not confirmed.
+            self._connected = False
             # Gateway errors may echo request data, including credentials.
             raise RuntimeError(
                 "Agent sandbox execution unconfirmed. Do not replay the command."
             ) from None
         if code is None:
+            self._connected = False
             raise RuntimeError("Agent sandbox stream ended without an exit code")
         return code, bytes(stdout), bytes(stderr)
 

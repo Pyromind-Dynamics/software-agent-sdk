@@ -85,8 +85,10 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
         *,
         env: str | None = None,
         resource_endpoint_url: str | None = None,
+        defer_resource_check: bool = False,
     ) -> None:
         super().__init__(endpoint_url, headers, secret_headers, timeout, env=env)
+        self._defer_resource_check = defer_resource_check
         self._resource_endpoint_url = resource_endpoint_url or (
             self._endpoint_url.removesuffix("/dsl/validate") + "/resources/validate"
         )
@@ -137,6 +139,27 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
         ):
             # 不回退到本地解析或重复 DSL 校验，避免使用未经校验的另一份定义。
             return _resource_check_failed(retryable=False)
+        if self._defer_resource_check:
+            # Internal submission preparation only. The runtime must check
+            # live inventory against the version-resolved definition.
+            try:
+                validate_sft_tracking(workflow)
+            except ValueError as exc:
+                return WorkflowResourceValidationObservation.from_text(
+                    text=str(exc),
+                    is_error=True,
+                    valid=False,
+                    failure_stage="platform_schema",
+                    retryable=False,
+                )
+            return WorkflowResourceValidationObservation.from_text(
+                text=structure.text,
+                valid=True,
+                raw_response=payload,
+                workflow_id=structure.workflow_id,
+                warnings=structure.warnings,
+                validated_workflow=workflow,
+            )
         resources = self.validate_resources(workflow, headers=headers)
         warnings = [*structure.warnings, *resources.warnings]
         summary = resources.text

@@ -27,7 +27,7 @@
     if (!Array.isArray(steps) || !steps.length) return false;
     const first = steps[0];
     return !!(first && (
-      (first.step_id != null && SOURCES[first.source]) ||
+      ((first.step_id != null || first.message != null) && SOURCES[first.source]) ||
       (doc.trajectory_id && typeof first.role === "string" && first.content != null)
     ));
   }

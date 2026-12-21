@@ -17,6 +17,7 @@ export async function evaluateCheckpoint(request: JsonObject, peer: JsonlRpcPeer
     { role: "user", content: JSON.stringify(evidence), timestamp: Date.now() },
   ];
   let validationFailure: JsonObject | undefined;
+  const rejected = new Set<string>();
   while (true) {
     const stream = modelRuntime.streamSimple(model, { systemPrompt: instruction, messages });
     const answer = await stream.result();
@@ -37,6 +38,11 @@ export async function evaluateCheckpoint(request: JsonObject, peer: JsonlRpcPeer
     const script = fence?.[1] ?? text;
     const receipt = await submit({ script_content: script });
     if (receipt.phase !== "script_validation_failed") return receipt;
+    const signature = JSON.stringify([script, receipt.error]);
+    if (rejected.has(signature)) {
+      return { phase: "failed", reason: "script_validation_failed", error: receipt.error };
+    }
+    rejected.add(signature);
     validationFailure = receipt;
     messages.push(answer, {
       role: "user",

@@ -63,11 +63,13 @@ async def test_checkpoint_runner_publishes_live_activity(
         start_response_at = None
 
         def __init__(self, *, request_handler, **kwargs):
+            assert mode != "checkpoint_report_validation"
             self.request = request_handler
 
         async def start(self, config):
             (active,) = (await runtime.get_snapshot(scope, context)).active_subagents
             assert (active.role, active.phase, active.tool) == (role, phase, None)
+            assert active.started_at is not None and active.tool_started_at is None
             assert active.job_id == config["runner_attempt_id"]
             if method:
                 return await self.request(method, {})
@@ -79,6 +81,8 @@ async def test_checkpoint_runner_publishes_live_activity(
     async def tool(name, _params):
         (active,) = (await runtime.get_snapshot(scope, context)).active_subagents
         assert active.tool == name == method
+        assert active.started_at and active.tool_started_at
+        assert active.started_at <= active.tool_started_at
         raise ValueError("Eval rejected the report")
 
     monkeypatch.setattr(pi, "PiRunnerProcess", Runner)
@@ -98,6 +102,12 @@ async def test_checkpoint_runner_publishes_live_activity(
         ]
         assert isinstance(activities[0], dict)
         assert activities[0]["task_name"] == "Checkpoint step 18"
+        assert all(
+            activity["started_at"] == activities[0]["started_at"]
+            and bool(activity.get("tool_started_at")) == bool(activity["tool"])
+            for activity in activities
+            if isinstance(activity, dict)
+        )
         assert activities[-1] is None
         tools = [
             activity["tool"]

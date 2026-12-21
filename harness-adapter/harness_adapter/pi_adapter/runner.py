@@ -190,7 +190,8 @@ class PiRunnerProcess:
                 await asyncio.wait_for(process.wait(), 5)
             if process.returncode is None:
                 self._signal_process(process, signal.SIGKILL)
-                await process.wait()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(process.wait(), 5)
         current = asyncio.current_task()
         tasks = tuple(
             task
@@ -248,8 +249,22 @@ class PiRunnerProcess:
             logger.exception("Pi runner protocol failed")
             if self._process.returncode is None:
                 self._signal_process(self._process, signal.SIGTERM)
+                # A corrupt frame can leave stdout backpressured. Drain while
+                # stopping the runner so process.wait cannot block notification.
+                try:
+                    async with asyncio.timeout(5):
+                        while await self._process.stdout.read(65536):
+                            pass
+                        await self._process.wait()
+                except TimeoutError:
+                    self._signal_process(self._process, signal.SIGKILL)
         finally:
-            code = await self._process.wait()
+            # Descendants can inherit the pipe. Never hold pending requests
+            # indefinitely waiting for their descriptors after the runner exits.
+            try:
+                code = await asyncio.wait_for(self._process.wait(), 5)
+            except TimeoutError:
+                code = self._process.returncode
             failure = error or PiRunnerError(f"Pi runner exited with code {code}")
             for future in self._pending.values():
                 if not future.done():
@@ -368,6 +383,7 @@ def _runner_environment() -> dict[str, str]:
         "PYROMIND_PI_MODEL_MAX_RETRIES",
         "PYROMIND_PI_MODEL_RETRY_BASE_DELAY_MS",
         "PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS",
+        "PYROMIND_PI_IDLE_SUMMARY",
         "LANGFUSE_PUBLIC_KEY",
         "LANGFUSE_SECRET_KEY",
         "LANGFUSE_HOST",

@@ -10,6 +10,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
+from harness_adapter.pi_adapter.agent_workspace import AgentCommandTimeout
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
@@ -44,7 +45,7 @@ class AgentSandboxCalls:
         files: PiSessionFiles,
         runner: PiRunnerProcess,
         params: dict[str, Any],
-    ) -> dict[str, int]:
+    ) -> dict[str, int | str]:
         try:
             request = _Command.model_validate(params)
             key = request.execution_id
@@ -77,6 +78,10 @@ class AgentSandboxCalls:
         self._calls[key] = task
         try:
             return {"exit_code": await task}
+        except AgentCommandTimeout:
+            # No exit frame: distinguish the deadline from a broken transport,
+            # but never infer termination or resubmit the command.
+            return {"error_code": "execution_timeout"}
         except asyncio.CancelledError:
             if (caller := asyncio.current_task()) and caller.cancelling():
                 raise

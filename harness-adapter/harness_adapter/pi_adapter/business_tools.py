@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
+import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
+from threading import Lock
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -45,11 +50,40 @@ type ProjectRewardReader = Callable[
 ]
 
 
+class RewardChecks:
+    """Keep only digests of successful pure checks, never graphs or credentials."""
+
+    def __init__(self) -> None:
+        self._ok: OrderedDict[bytes, None] = OrderedDict()
+        self._lock = Lock()
+
+    def check(self, scope: str, dsl: str, name: str, reward: RewardBundle) -> bool:
+        key = hashlib.sha256(
+            json.dumps(
+                [scope, name, dsl, reward.model_dump(mode="json")], sort_keys=True
+            ).encode()
+        ).digest()
+        with self._lock:
+            if key in self._ok:
+                self._ok.move_to_end(key)
+                return True
+        workflow = DslConverter().from_python(dsl, name=name)
+        if training_workflow(workflow):
+            validate_reward_workflow(workflow, reward)
+        with self._lock:
+            self._ok[key] = None
+            if len(self._ok) > 128:
+                self._ok.popitem(last=False)
+        return False
+
+
 async def execute_validation_tool(
     workspace: BaseWorkspace,
     arguments: dict[str, Any],
     context: RequestContext,
     reward: RewardBundle | None = None,
+    checks: RewardChecks | None = None,
+    conversation_id: str = "",
 ) -> dict[str, Any]:
     action = ValidateWorkflowDslAction.model_validate(arguments)
     headers = {
@@ -68,13 +102,26 @@ async def execute_validation_tool(
         state=SimpleNamespace(agent_state={}, secret_registry=SecretRegistry()),
     )
 
+    cached = False
+    timings: dict[str, int] = {}
+
     def validate():
+        nonlocal cached
+        started = time.monotonic()
         if reward is not None:
             try:
                 dsl = executor._resolve_dsl(action, cast(Any, conversation))
-                workflow = DslConverter().from_python(dsl, name=action.name)
-                if training_workflow(workflow):
-                    validate_reward_workflow(workflow, reward)
+                scope = json.dumps(
+                    [
+                        conversation_id,
+                        context.user_id,
+                        context.profile_id,
+                        context.x_cluster,
+                    ]
+                )
+                cached = (checks or RewardChecks()).check(
+                    scope, dsl, action.name, reward
+                )
                 action_to_validate = ValidateWorkflowDslAction(
                     dsl=dsl, name=action.name, test_mode=action.test_mode
                 )
@@ -84,7 +131,11 @@ async def execute_validation_tool(
                 )
         else:
             action_to_validate = action
-        return executor(action_to_validate, cast(Any, conversation))
+        prepared = time.monotonic()
+        timings["reward_check"] = round((prepared - started) * 1000)
+        result = executor(action_to_validate, cast(Any, conversation))
+        timings["validation"] = round((time.monotonic() - prepared) * 1000)
+        return result
 
     observation = await asyncio.to_thread(validate)
     content = [block.model_dump(mode="json") for block in observation.to_llm_content]
@@ -92,6 +143,7 @@ async def execute_validation_tool(
         mode="json",
         exclude={"content", "is_error"},
     )
+    details.update(timings_ms=timings, reward_check_hit=cached)
     return {
         "is_error": observation.is_error,
         "content": content,

@@ -52,6 +52,17 @@ class SQLiteTaskMonitorStore:
             )
             return TaskCheck(row[0], row[1], row[2], lease)
 
+    def owns(self, task: TaskCheck, now: float) -> bool:
+        with closing(self._connect()) as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM task_checks WHERE conversation_id=? AND task_id=? "
+                    "AND lease=? AND due_at>?",
+                    (task.conversation_id, task.task_id, task.lease, now),
+                ).fetchone()
+                is not None
+            )
+
     def postpone(self, task: TaskCheck, due_at: float, failures: int) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute(

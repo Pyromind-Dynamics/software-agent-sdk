@@ -3,8 +3,6 @@ from __future__ import annotations
 import os
 
 import httpx
-from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.ports.task_monitor import TaskStatus
 
 from pyromind_common.tools.workflow.inspect_workflow_task import (
     PRE_API_BASE,
@@ -12,6 +10,8 @@ from pyromind_common.tools.workflow.inspect_workflow_task import (
     USER_AGENT,
     workflow_execution_state,
 )
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.ports.task_monitor import TaskQueryUnavailable, TaskStatus
 
 
 class PlatformTaskStatusQuery:
@@ -43,14 +43,24 @@ class PlatformTaskStatusQuery:
                 if value
             }
         )
-        async with httpx.AsyncClient(timeout=25) as client:
-            response = await client.get(
-                f"{base.rstrip('/')}/api/task_workflow_result",
-                params={"task_id": task_id},
-                headers=headers,
+        try:
+            async with httpx.AsyncClient(timeout=25) as client:
+                response = await client.get(
+                    f"{base.rstrip('/')}/api/task_workflow_result",
+                    params={"task_id": task_id},
+                    headers=headers,
+                )
+        except httpx.TransportError as exc:
+            raise TaskQueryUnavailable() from exc
+        if response.status_code == 429 or response.status_code >= 500:
+            seconds = response.headers.get("Retry-After", "")
+            raise TaskQueryUnavailable(
+                int(seconds)
+                if seconds.isascii() and seconds.isdigit() and len(seconds) <= 9
+                else 0
             )
-            response.raise_for_status()
-            payload = response.json()
+        response.raise_for_status()
+        payload = response.json()
         if not isinstance(payload, dict):
             raise ValueError("expected a workflow status object")
         raw_status = payload.get("task_status")

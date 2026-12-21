@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -184,4 +184,146 @@ test("SDK and model secrets are filtered across chunks before streaming or full-
     assert(content.includes("[REDACTED]"));
     assert.equal(result.details.resultCategory, fail ? "failure" : "success");
   }
+});
+
+test("local inspections skip SDK injection, scripts and ambiguous commands retain it", async () => {
+  const environments: Array<string | undefined> = [];
+  const tool = createTerminalTool(".", {
+    environmentProvider: async () => ({ PYROMIND_API_KEY: "test-value" }),
+    operations: { async exec(_cmd, _dir, opts) {
+      environments.push(opts.env?.PYROMIND_API_KEY);
+      return { exitCode: 0 };
+    } },
+  });
+  for (const command of [
+    "ls -l public_data", "pwd", "sed -n '1,20p' file",
+    "rg -n 'test|another' path | head -3; du -sh path",
+    "if test -f output; then cat output; fi",
+    "ls -l media/* 2>/dev/null; ps -eo args | grep '[p]ython'",
+  ]) {
+    const result = await tool.execute("local", { command });
+    assert.equal(environments.at(-1), undefined);
+    assert.equal(result.details.sdk_requested, false);
+    assert.equal(result.details.timings_ms?.sdk_environment, undefined);
+    assert.equal(typeof result.details.timings_ms?.command, "number");
+  }
+  for (const command of ["python script.py", "pwd; python script.py", 'cat "$PYROMIND_SDK_PYTHON"', "ls $(python run.py)", "cat <<EOF\nfoo\nEOF"]) {
+    const result = await tool.execute("script", { command });
+    assert.equal(environments.at(-1), "test-value");
+    assert.equal(result.details.sdk_requested, true);
+    assert.equal(typeof result.details.timings_ms?.sdk_environment, "number");
+  }
+});
+
+test("slow SDK progress gives way to command progress before the first byte", async () => {
+  const updates: string[] = [];
+  const tool = createTerminalTool(".", {
+    environmentProvider: async () => {
+      await new Promise(resolve => setTimeout(resolve, 550));
+      return { PYROMIND_API_KEY: "test-value" };
+    },
+    operations: { async exec(_cmd, _dir, opts) {
+      opts.onData(Buffer.from("done"));
+      return { exitCode: 0 };
+    } },
+  });
+  await tool.execute("progress", { command: "python script.py" }, undefined,
+    result => { if (result.content.length) updates.push(JSON.stringify(result.content)); });
+  assert.match(updates[0]!, /准备平台 SDK/);
+  assert.match(updates[1]!, /正在执行命令/);
+  assert.doesNotMatch(updates.at(-1)!, /准备平台 SDK/);
+});
+
+test("offline modes drop inherited credentials, preserve quoting and never retry with a platform grant", async () => {
+  let sdk = 0, interpreter = 0;
+  const tool = createTerminalTool(process.cwd(), {
+    environmentProvider: async () => { sdk++; return { PYROMIND_API_KEY: "not-for-local" }; },
+    interpreterProvider: async () => { interpreter++; return { PYROMIND_SDK_PYTHON: "/offline/python", DF_API_KEY: "unexpected" }; },
+    spawnHook: ({command, cwd}) => ({ command, cwd, env: { ...process.env, LLM_API_KEY: "inherited" } }),
+    operations: createLocalBashOperations(),
+  });
+  for (const mode of ["local", "sdk_local"] as const) {
+    const result = await tool.execute(mode, { mode,
+      command: "printf '%s' \"[$PYROMIND_SDK_PYTHON][$LLM_API_KEY][$DF_API_KEY][$PYROMIND_API_KEY]\"; exit 3" });
+    assert.equal(result.details.exitCode, 3);
+    assert.equal(result.details.execution_mode, mode);
+    assert.ok(result.content[0]?.type === "text" &&
+      result.content[0].text.startsWith(mode === "local" ? "[][][][]" : "[/offline/python][][][]"));
+  }
+  assert.equal(interpreter, 1);
+  assert.equal(sdk, 0);
+});
+
+test("inspection routing parses quoted expressions and rejects commands with side effects", async () => {
+  const tool = createTerminalTool(".", {
+    environmentProvider: async () => ({}),
+    operations: { async exec() { return { exitCode: 0 }; } },
+  });
+  for (const command of ["rg 'a\\.(b|c)' src | cut -c1-80;", "find . -type f | sort; sha256sum data", "cat x; ls;"]) {
+    assert.equal((await tool.execute("read", {command})).details.sdk_requested, false, command);
+  }
+  for (const command of ["rg '--pre=app' x", "rg --pre x", "sed -n '1e ls' x", "sort -o out", "sort -roout",
+    "find . -exec sh", "cat x; echo $(date)", "rg -n 'x' > output", "cat 'a", "sed -i 's/a/b/' f", "ls && ls; python"]) {
+    assert.equal((await tool.execute("legacy", {command})).details.sdk_requested, true, command);
+  }
+});
+
+test("SDK shells bind bare Python before the first command without sharing a platform grant", async context => {
+  const cwd = await realpath(await mkdtemp(join(tmpdir(), "terminal sdk ")));
+  context.after(() => rm(cwd, { recursive: true, force: true }));
+  const python = join(cwd, "sdk python");
+  await writeFile(python, [
+    "#!/bin/sh",
+    'printf "sdk:%s:%s:%s\\n" "$1" "$2" "$PYROMIND_PROJECT_EXECUTIONS"',
+    "cat",
+  ].join("\n"), { mode: 0o700 });
+  let offline = 0, platform = 0;
+  const tool = createTerminalTool(cwd, {
+    operations: createLocalBashOperations(),
+    interpreterProvider: async () => {
+      offline++;
+      return { PYROMIND_SDK_PYTHON: python };
+    },
+    environmentProvider: async () => {
+      platform++;
+      return { PYROMIND_SDK_PYTHON: python, PYROMIND_API_KEY: "test-key", PYROMIND_PROJECT_EXECUTIONS: "bound" };
+    },
+  });
+  for (const mode of ["sdk_local", "platform", undefined] as const) {
+    const result = await tool.execute("import", { mode, command: [
+      "python - 'two words' <<'PY'",
+      "from pyromind_common.platform.workflows import project_task_out_id",
+      "# literal python3 and $HOME",
+      "PY",
+      "python3 -c 'import pyromind_sdk' </dev/null",
+    ].join("\n") });
+    const grant = mode === "sdk_local" ? "" : "bound";
+    assert.equal(result.details.exitCode, 0);
+    assert.deepEqual(result.content, [{ type: "text", text: [
+      "sdk:-:two words:" + grant, "from pyromind_common.platform.workflows import project_task_out_id",
+      "# literal python3 and $HOME", "sdk:-c:import pyromind_sdk:" + grant, "",
+    ].join("\n") }]);
+  }
+  for (const mode of ["local", undefined] as const) {
+    const result = await tool.execute("ordinary", { mode, command: "python3 -c 'print(42)' # pyromind_sdk" });
+    assert.equal(result.details.exitCode, 0);
+    assert.deepEqual(result.content, [{ type: "text", text: "42\n" }]);
+  }
+  assert.equal(offline, 1);
+  assert.equal(platform, 3);
+});
+
+test("explicit SDK modes never fall through to the default interpreter when SDK access is unavailable", async () => {
+  let executions = 0;
+  const tool = createTerminalTool(".", {
+    environmentProvider: async () => ({}),
+    interpreterProvider: async () => ({}),
+    operations: { async exec() { executions++; return { exitCode: 0 }; } },
+  });
+  for (const mode of ["sdk_local", "platform"] as const) {
+    const result = await tool.execute(mode, { mode, command: "python submit.py" });
+    assert.equal(result.details.resultCategory, "failure");
+    assert.match(JSON.stringify(result.content), /SDK interpreter unavailable/);
+  }
+  assert.equal(executions, 0);
 });

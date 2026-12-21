@@ -21,6 +21,7 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorWorkspace,
 )
 from harness_adapter.pi_adapter.adapter import PiAdapter
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.fixed_actor import FixedActorExecutionManager
 from harness_adapter.pi_adapter.persistence import PiSessionFiles, _atomic_json
 from pyromind_agent_server.api import echomind_projects as api
@@ -627,8 +628,9 @@ async def test_replay_reader_reaches_each_workbench_compiler(
     assert json.loads(command[command.index("--train-fields") + 1]) == train_fields
 
 
+@pytest.mark.parametrize("backend", [ActorWorkspace, AgentWorkspace])
 def test_recorded_training_verification_runs_server_owned_script_read_only(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, backend
 ):
     from PIL import Image
 
@@ -643,13 +645,16 @@ def test_recorded_training_verification_runs_server_owned_script_read_only(
         )
         + "\n"
     )
-    workspace = ActorWorkspace(
-        working_dir=str(root / ".pyromind-agent" / "session"),
-        transport=ActorTransport("http://router.test", "dev/actor"),
+    workdir = str(root / ".pyromind-agent" / "session")
+    workspace = (
+        AgentWorkspace(working_dir=workdir, client=Mock())
+        if backend is AgentWorkspace
+        else ActorWorkspace(
+            working_dir=workdir,
+            transport=ActorTransport("http://router.test", "dev/actor"),
+        )
     )
-    monkeypatch.setattr(
-        ActorWorkspace, "storage_path", property(lambda self: str(root))
-    )
+    monkeypatch.setattr(backend, "storage_path", property(lambda self: str(root)))
     commands = []
 
     def execute(_workspace, command, **kwargs):
@@ -672,7 +677,7 @@ def test_recorded_training_verification_runs_server_owned_script_read_only(
             timeout_occurred=False,
         )
 
-    monkeypatch.setattr(ActorWorkspace, "execute_command", execute)
+    monkeypatch.setattr(backend, "execute_command", execute)
     spec = TrainingDataSpec(
         splits={"train": "/workspace/train.jsonl"},
         train_fields={
@@ -687,3 +692,27 @@ def test_recorded_training_verification_runs_server_owned_script_read_only(
     assert receipt["image_validation"] == "decoded"
     assert len(commands) == 1
     assert sorted(path.name for path in root.iterdir()) == ["image.png", "train.jsonl"]
+
+
+@pytest.mark.parametrize("payload", ["not json", "{}", '{"splits":{"train":{}}}'])
+def test_agent_training_verification_rejects_partial_receipts(payload):
+    from pyromind_common.platform.training_data import TrainingDataSpec
+
+    workspace = Mock(
+        spec=AgentWorkspace,
+        working_dir="/workspace/.pyromind-agent/session",
+        storage_path="/workspace",
+    )
+    workspace.execute_command.return_value = CommandResult(
+        command="check", exit_code=0, timeout_occurred=False, stdout=payload, stderr=""
+    )
+    spec = TrainingDataSpec(
+        splits={"train": "/workspace/train.jsonl"},
+        train_fields={
+            "user_prompt_field": "prompt",
+            "assistant_response_field": "answer",
+        },
+    )
+    with pytest.raises(EvaluationStorageUnavailableError, match="receipt"):
+        RecordedActorReplayReader(workspace).verify_training_data(spec)
+    workspace.execute_command.assert_called_once()

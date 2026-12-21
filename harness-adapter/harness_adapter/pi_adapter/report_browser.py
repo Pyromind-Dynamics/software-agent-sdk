@@ -92,9 +92,18 @@ def validate_report_in_sandbox(
             )
         if chromium is not None:
             browser_environment += f"PYROMIND_REPORT_CHROMIUM={shlex.quote(chromium)} "
+        fallback = ""
+        if "PYROMIND_REPORT_BROWSER_PYTHON" not in os.environ:
+            fallback = (
+                'if [ ! -x "$browser_python" ]; then '
+                "browser_python=python3; "
+                "if [ -x /opt/pyromind/dataflow-venv/bin/python ] && "
+                "/opt/pyromind/dataflow-venv/bin/python -c "
+                '"import playwright.sync_api" 2>/dev/null; '
+                "then browser_python=/opt/pyromind/dataflow-venv/bin/python; fi; fi; "
+            )
         command = (
-            f"browser_python={python}; "
-            'if [ ! -x "$browser_python" ]; then browser_python=python3; fi; '
+            f"browser_python={python}; {fallback}"
             f"{browser_environment}"
             f'DEBUG=pw:browser "$browser_python" '
             f"{shlex.quote(str(root / script.name))} {path}"

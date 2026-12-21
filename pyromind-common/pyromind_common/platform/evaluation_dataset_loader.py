@@ -34,6 +34,43 @@ def echomind_read_runner_config(path):
         sample_data = {"samples": sample_data}
     if not isinstance(sample_data, dict):
         raise ValueError("The platform Eval config requires evaluation samples")
+    # The platform can upload the descriptor itself and pass its filename.
+    # Expose the same mapping to custom scorers as for an inline descriptor.
+    config.pop("_uploaded_sample_data", None)
+    source = evaluation_sample_source(sample_data)
+    if isinstance(source, str) and source.lower().endswith(".json"):
+        descriptor = Path(source)
+        if not descriptor.is_absolute():
+            descriptor = next(
+                (
+                    base / descriptor
+                    for base in (Path(path).parent, Path.cwd(), Path("/workspace"))
+                    if (base / descriptor).is_file()
+                ),
+                descriptor,
+            )
+        if descriptor.is_file() and descriptor.stat().st_size <= 1_000_000:
+            try:
+                wrapped = json.loads(descriptor.read_text(encoding="utf-8-sig"))
+            except (UnicodeError, json.JSONDecodeError):
+                wrapped = None
+            if (
+                isinstance(wrapped, dict)
+                and (
+                    "dataset_path" in wrapped
+                    or isinstance(wrapped.get("dataset"), dict)
+                )
+                and evaluation_sample_source(wrapped)
+            ):
+                config["_uploaded_sample_data"] = sample_data
+                sample_data = {
+                    **wrapped,
+                    **{
+                        k: v
+                        for k, v in sample_data.items()
+                        if k not in {"path", "dataset", "sample_path", "dataset_path"}
+                    },
+                }
     config["sample_data"] = sample_data
     options = config.get("extra_params")
     if isinstance(options, dict):
@@ -46,6 +83,17 @@ def echomind_read_runner_config(path):
         ):
             if field not in config and field in options:
                 config[field] = options[field]
+        # Preserve both runner aliases, including explicitly empty values.
+        if "generation" not in config and "generation_config" not in config:
+            for key in ("generation", "generation_config"):
+                if key in options:
+                    config[key] = options[key]
+            if (
+                "generation" not in config
+                and "generation_config" not in config
+                and isinstance(options.get("echomind_init_generation"), dict)
+            ):
+                config["generation"] = options["echomind_init_generation"]
     return config
 
 

@@ -68,8 +68,10 @@ test("GPU preflight keeps the same tool call open until capacity returns", async
     assert.equal(request.mock.callCount(), probes);
     t.mock.timers.tick(1);
   }
-  assert.deepEqual((await result).details, {
-    gpu: ["NVIDIA-H20"], resultCategory: "success",
+  const { timings_ms, ...ready } = (await result).details;
+  assert.ok(timings_ms.gpu_wait >= 0 && timings_ms.gpu_probe >= 0);
+  assert.deepEqual(ready, {
+    gpu: ["NVIDIA-H20"], resultCategory: "success", gpu_probes: 5,
   });
   assert.equal(update.mock.callCount(), 1);
   assert.deepEqual(request.mock.calls.map(call => call.arguments), Array(5).fill([
@@ -91,7 +93,8 @@ test("GPU preflight returns authorization failures encountered while polling", a
   const result = tool.execute("preflight", {});
   await new Promise(setImmediate);
   t.mock.timers.tick(5_000);
-  assert.deepEqual((await result).details, { gpu: forbidden, resultCategory: "success" });
+  const { timings_ms, ...denied } = (await result).details;
+  assert.deepEqual(denied, { gpu: forbidden, resultCategory: "success", gpu_probes: 2 });
   assert.equal(request.mock.callCount(), 2);
 });
 
@@ -101,9 +104,9 @@ test("GPU preflight supports snapshots and stops polling on cancellation", async
   const tool = businessTool({ request } as unknown as JsonlRpcPeer, {
     name: "get_available_gpu", description: "", inputSchema: {},
   });
-  assert.deepEqual((await tool.execute("snapshot", { wait_for_available: false })).details, {
-    gpu: [], resultCategory: "success",
-  });
+  const { timings_ms, ...snapshot } = (await tool.execute("snapshot", { wait_for_available: false })).details;
+  assert.equal(timings_ms.gpu_wait, 0);
+  assert.deepEqual(snapshot, { gpu: [], resultCategory: "success", gpu_probes: 1 });
   const controller = new AbortController();
   const update = t.mock.fn(() => controller.abort());
   await assert.rejects(tool.execute("cancelled", {}, controller.signal, update), { name: "AbortError" });
@@ -646,4 +649,23 @@ test("safePath accepts each named skill root but keeps them read-only", async ()
     () => safePath(join(cleaning, "SKILL.md"), workspace, skills, undefined, false),
     /public_data/,
   );
+});
+
+test("planning GPU snapshots preserve an explicit wait before submission", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const responses = [[], [], ["H20"]];
+  const request = t.mock.fn(async () => ({
+    content: [], details: { gpu: responses.shift() }, is_error: false,
+  }));
+  const tool = businessTool({ request } as unknown as JsonlRpcPeer, {
+    name: "get_available_gpu", description: "",
+    inputSchema: { properties: { wait_for_available: { default: false } } },
+  });
+  const snapshot = await tool.execute("plan", {});
+  assert.deepEqual(snapshot.details.gpu, []);
+  const run = tool.execute("submit", { wait_for_available: true });
+  await new Promise(setImmediate);
+  t.mock.timers.tick(5_000);
+  assert.deepEqual((await run).details.gpu, ["H20"]);
+  assert.equal(request.mock.callCount(), 3);
 });

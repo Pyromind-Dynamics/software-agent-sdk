@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 from collections.abc import Callable
 from dataclasses import replace
@@ -13,8 +14,11 @@ from pyromind_runtime.infrastructure.file_product_store import (
     ProductStoreError,
 )
 from pyromind_runtime.ports.task_monitor import (
+    TaskCheck,
     TaskMonitorHost,
     TaskMonitorStore,
+    TaskQueryUnavailable,
+    TaskStatus,
     TaskStatusQuery,
 )
 
@@ -58,6 +62,9 @@ class TaskMonitor:
         self.interval = interval
         self.query_timeout = query_timeout
         self.clock = clock
+        self._routes: dict[str, asyncio.Semaphore] = {}
+        self._outages: dict[str, tuple[int, float]] = {}
+        self._checking = asyncio.Lock()
 
     @staticmethod
     def tracks(task: ExternalTaskState) -> bool:
@@ -79,68 +86,152 @@ class TaskMonitor:
                 logger.warning("Could not recover task monitoring for %s", path.parent)
 
     async def check_due(self, *, limit: int = 10) -> int:
-        checked = 0
-        for _ in range(limit):
-            claimed = self.store.claim(self.clock(), self.query_timeout + 60)
-            if claimed is None:
-                break
-            try:
-                task = self.host.task_monitor_state(
-                    claimed.conversation_id, claimed.task_id
+        if self._checking.locked():
+            return 0
+        async with self._checking:
+            # Each worker claims only its own task. A stalled endpoint must not
+            # consume the leases for the rest of the queue.
+            remaining = iter(range(limit))
+
+            async def worker() -> int:
+                checked = 0
+                for _ in remaining:
+                    claimed = self.store.claim(self.clock(), self.query_timeout + 60)
+                    if claimed is None:
+                        break
+                    checked += await self._check(claimed)
+                return checked
+
+            return sum(await asyncio.gather(*(worker() for _ in range(min(4, limit)))))
+
+    async def _query(
+        self, claimed: TaskCheck, task: ExternalTaskState
+    ) -> TaskStatus | None:
+        context = self.host.task_monitor_context(claimed.conversation_id)
+        if context is None:
+            self.store.postpone(claimed, self.clock() + self.interval, 0)
+            return None
+        if task.x_cluster is not None:
+            context = replace(context, x_cluster=task.x_cluster)
+        route = context.x_cluster or ""
+        slots = self._routes.setdefault(route, asyncio.Semaphore(2))
+        if slots.locked():
+            self.store.postpone(claimed, self.clock() + 2, claimed.failures)
+            return None
+        async with slots:
+            failures, due = self._outages.get(route, (0, 0.0))
+            if failures and due > self.clock():
+                self.store.postpone(claimed, due, claimed.failures)
+                return None
+            if failures:
+                self._outages[route] = (
+                    failures,
+                    self.clock() + self.query_timeout,
                 )
-                if task is None:
-                    self.store.remove(claimed)
-                    continue
-                if task.status in _TERMINAL:
-                    await self.host.deliver_external_task_status(
-                        claimed.conversation_id,
-                        task_id=task.task_id,
-                        status=task.status,
-                        error_summary=task.error_summary,
-                        auto_run=task.resume_auto_run,
-                        trusted_platform=True,
-                    )
-                    if task.resume_auto_run:
-                        await self.host.resume_monitored_task(claimed.conversation_id)
-                    self.store.remove(claimed)
-                    continue
-                context = self.host.task_monitor_context(claimed.conversation_id)
-                if context is None:
-                    self.store.postpone(claimed, self.clock() + self.interval, 0)
-                    continue
-                if task.x_cluster is not None:
-                    context = replace(context, x_cluster=task.x_cluster)
+            try:
                 result = await asyncio.wait_for(
                     self.query.query(task.task_id, context), self.query_timeout
                 )
-                checked += 1
+            except (TaskQueryUnavailable, TimeoutError) as exc:
+                retry_after = (
+                    exc.retry_after if isinstance(exc, TaskQueryUnavailable) else 0
+                )
+                delay = max(
+                    retry_after,
+                    (5, 15, 30, 60)[min(failures, 3)] * random.uniform(0.9, 1),
+                )
+                due = max(
+                    self.clock() + delay,
+                    self._outages.get(route, (0, 0))[1] if not failures else 0,
+                )
+                self._outages[route] = (failures + 1, due)
+                self.store.postpone(claimed, due, claimed.failures + 1)
+                logger.warning(
+                    "Task check deferred task_id=%s error_type=%s delay=%.1f",
+                    claimed.task_id,
+                    type(exc.__cause__ or exc).__name__,
+                    delay,
+                )
+                return None
+            if failures:
+                self._outages.pop(route, None)
+        return result
+
+    async def _check(self, claimed: TaskCheck) -> int:
+        start = time.monotonic()
+        try:
+            task = await asyncio.to_thread(
+                self.host.task_monitor_state, claimed.conversation_id, claimed.task_id
+            )
+            if task is None:
+                self.store.remove(claimed)
+                return 0
+            status, error = task.status, task.error_summary
+            queried = status not in _TERMINAL
+            if queried:
+                result = await self._query(claimed, task)
+                if result is None:
+                    return 0
                 if result.status not in _TERMINAL | {"pending", "running"}:
                     raise ValueError("platform returned an unknown task status")
-                if result.status != task.status or result.status in _TERMINAL:
-                    await self.host.deliver_external_task_status(
-                        claimed.conversation_id,
-                        task_id=task.task_id,
-                        status=result.status,
-                        error_summary=result.error_summary,
-                        auto_run=task.resume_auto_run,
-                        trusted_platform=True,
-                    )
-                if result.status in _TERMINAL:
-                    if task.resume_auto_run:
-                        await self.host.resume_monitored_task(claimed.conversation_id)
-                    self.store.remove(claimed)
-                else:
-                    self.store.postpone(claimed, self.clock() + self.interval, 0)
-            except asyncio.CancelledError:
-                self.store.postpone(claimed, self.clock(), claimed.failures)
-                raise
-            except Exception as exc:
-                failures = claimed.failures + 1
-                delay = min(300, self.interval * 2 ** min(failures - 1, 4))
-                self.store.postpone(claimed, self.clock() + delay, failures)
-                logger.warning(
-                    "Task check deferred task_id=%s error_type=%s",
+                current = await asyncio.to_thread(
+                    self.host.task_monitor_state,
+                    claimed.conversation_id,
                     claimed.task_id,
-                    type(exc).__name__,
                 )
-        return checked
+                if current is None:
+                    self.store.remove(claimed)
+                    return 1
+                if (
+                    current.correlation != task.correlation
+                    or current.run_id != task.run_id
+                    or current.attempt != task.attempt
+                    or current.submitted_at != task.submitted_at
+                    or current.x_cluster != task.x_cluster
+                ):
+                    self.store.postpone(claimed, self.clock() + self.first_delay, 0)
+                    return 1
+                task = current
+                status, error = (
+                    (task.status, task.error_summary)
+                    if task.status in _TERMINAL
+                    else (result.status, result.error_summary)
+                )
+                if task.status == "running" and status == "pending":
+                    status = task.status
+            if not self.store.owns(claimed, self.clock()):
+                return int(queried)
+            if status != task.status or status in _TERMINAL:
+                await self.host.deliver_external_task_status(
+                    claimed.conversation_id,
+                    task_id=task.task_id,
+                    status=status,
+                    error_summary=error,
+                    auto_run=task.resume_auto_run,
+                    trusted_platform=True,
+                )
+            if status in _TERMINAL:
+                if task.resume_auto_run:
+                    await self.host.resume_monitored_task(claimed.conversation_id)
+                self.store.remove(claimed)
+                logger.info(
+                    "Task monitor terminal task_id=%s queried=%s elapsed_ms=%d",
+                    task.task_id,
+                    queried,
+                    1000 * (time.monotonic() - start),
+                )
+            else:
+                self.store.postpone(claimed, self.clock() + self.interval, 0)
+            return int(queried)
+        except asyncio.CancelledError:
+            self.store.postpone(claimed, self.clock(), claimed.failures)
+            raise
+        except Exception as exc:
+            delay = min(300, self.interval * 2 ** min(claimed.failures, 4))
+            self.store.postpone(claimed, self.clock() + delay, claimed.failures + 1)
+            logger.warning(
+                "Task check deferred task_id=%s error_type=%s",
+                claimed.task_id,
+                type(exc).__name__,
+            )
+            return 0

@@ -2095,3 +2095,147 @@ async def test_recover_before_first_dispatch(stopped_project, monkeypatch, varia
     assert saved.kind == kind
     assert not await recover()
     reader.assert_awaited_once()
+
+
+def _blocked_training_attempt(case):
+    task = case.task.model_copy(
+        update={
+            "kind": "train_run",
+            "description": "Check that the answer is not truncated.",
+        }
+    )
+    stage = case.project.plan.stages[0].model_copy(update={"kind": "train"})
+    case.project = case.project.model_copy(
+        update={
+            "plan": case.project.plan.model_copy(
+                update={"stages": (stage,), "tasks": (task,)}
+            )
+        }
+    )
+    case.runtime.get_project.return_value = case.project
+    case.row.update(
+        business_status="blocked", next_action="No trainer-side label export"
+    )
+    (run,) = plan_executions(case.project, [case.row])
+    case.runtime._record_execution(case.store, run)
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [case.row]})
+    )
+    return run
+
+
+async def test_train_recheck_is_bound_to_the_unsubmitted_attempt(stopped_project):
+    case = stopped_project
+    run = _blocked_training_attempt(case)
+    scope = case.project.conversation_id
+    snap = case.store.load_snapshot().model_copy(update={"project": case.project})
+    assert case.runtime._train_recheck_run_id(snap, case.store) == run.run_id
+    for patch in (
+        {"platform_task_id": "1"},
+        {"platform_task_ids": ("1",)},
+        {"blockers": ("manual_review",)},
+        {"state": "failed"},
+        {"execution_outputs": {"ck": "/workspace/ck"}},
+        {"plan_sequence": case.project.plan_sequence + 1},
+    ):
+        changed = snap.model_copy(
+            update={"experiment_executions": (run.model_copy(update=patch),)}
+        )
+        assert case.runtime._train_recheck_run_id(changed, case.store) is None
+    command = UserMessageCommand(
+        command_id="train-recheck",
+        immediate=True,
+        train_recheck_run_id=run.run_id,
+        content=(TextContent(text="复查并继续训练"),),
+    )
+    with pytest.raises(ProductRuntimeError, match="训练状态已变化"):
+        await case.runtime.submit_command(
+            scope,
+            command.model_copy(
+                update={"command_id": "stale", "train_recheck_run_id": run.run_id + "0"}
+            ),
+            case.context,
+        )
+    reference = ProjectTaskReference(
+        project_id=case.project.project_id,
+        plan_sequence=case.project.plan_sequence,
+        task_id=run.task_id,
+        attempt=2,
+    )
+    expected = {
+        case.store.issue_task_out_id(
+            TaskCorrelation(
+                conversation_id=scope,
+                cluster=case.project.cluster,
+                execution=reference,
+                task_kind="workflow_run",
+                origin_run_id=origin,
+            )
+        )
+        for origin in ("prior", "later")
+    }
+    lookup = AsyncMock()
+    case.runtime._external_task_query = lookup
+    lookup.has_tasks_for_out_ids.side_effect = [TimeoutError(), True, False]
+    for name in ("unavailable", "already-submitted"):
+        with pytest.raises(ProductRuntimeError, match="未启动新的训练"):
+            await case.runtime.submit_command(
+                scope, command.model_copy(update={"command_id": name}), case.context
+            )
+        assert not case.active.project_user_turns
+    [entry] = await _start_user_turn(case, command)
+    assert set(lookup.has_tasks_for_out_ids.await_args.args[0]) == expected
+    assert not entry["is_current_turn"]
+    assert entry["attempt"] == 2
+    assert entry["platform_task_ids"] == []
+    case.row.update(business_status="in_progress")
+    (case.store.conversation_dir / PLAN_PATH).write_text(
+        json.dumps({"tasks": [case.row]})
+    )
+    await case.runtime._capture_plan_progress(case.active, case.store)
+    sdk = await case.runtime.platform_sdk_context(scope, case.context)
+    [updated] = json.loads(sdk["PYROMIND_PROJECT_EXECUTIONS"])
+    assert updated["is_current_turn"]
+    assert updated["out_ids"]["workflow_run"] == entry["out_ids"]["workflow_run"]
+    [current] = case.store.load_snapshot().experiment_executions
+    assert current.run_id == run.run_id
+    assert not current.platform_task_id
+
+
+async def test_train_rejects_invented_prerequisites_when_writing_ledger(
+    stopped_project,
+):
+    case = stopped_project
+    _blocked_training_attempt(case)
+
+    async def validate(action):
+        await case.runtime.validate_plan_content(
+            case.project.conversation_id,
+            json.dumps({"tasks": [{**case.row, "next_action": action}]}),
+            case.context,
+        )
+
+    await validate(case.row["next_action"])
+    reason = "Check answer placement"
+    action = {"status": "required_check", "reason": reason, "evidence": "export labels"}
+    for invalid in (
+        None,
+        "Need labels",
+        action,
+        {**action, "status": "diagnostic_unavailable"},
+        {**action, "status": "check_failed", "evidence": " "},
+    ):
+        with pytest.raises(ValueError, match="unsubmitted Train"):
+            await validate(invalid)
+    await validate({**action, "evidence": "Check that the answer is not truncated."})
+    for status in (
+        "check_failed",
+        "user_decision",
+        "submission_uncertain",
+        "platform_error",
+    ):
+        observed = {**action, "status": status, "evidence": "observed failure details"}
+        await validate(observed)
+        (run,) = plan_executions(case.project, [{**case.row, "next_action": observed}])
+        assert run.state == "needs_input"
+        assert run.waiting_reason == reason

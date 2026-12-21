@@ -1894,3 +1894,96 @@ async def test_sdk_submission_context_marks_only_the_dispatched_task_attempt(
         assert [(entry["task_id"], entry["attempt"]) for entry in targets] == [
             (first.id, attempt)
         ]
+
+
+async def test_sdk_read_scope_rejects_stale_attempts_and_refreshes_on_changes(
+    preparation_setup, ready_request, tmp_path, monkeypatch
+):
+    preparations, original_owner, original = preparation_setup
+    owner = original_owner.model_copy(
+        update={"profile_id": "echomind", "conversation_id": "sdk-read"}
+    )
+    preparations.initialize(owner)
+    policy = PreparationPolicy(
+        workflow_nodes=tuple(
+            node.model_copy(update={"roles": ()}) for node in original.workflow_nodes
+        )
+    )
+    Preparations(preparations).set_plan(owner, ready_request, policy, 0)
+    project = preparations.activate(owner, 1, "create", cluster="test-cluster")
+    runtime = ConversationRuntime(
+        tmp_path / "conversations", FakeAdapter(), preparation_store=preparations
+    )
+    scope = project.conversation_id
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test-cluster"
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / "conversations" / scope),
+                preparation_policy=policy,
+                delegated_roles=(),
+                tool_allowlist=("terminal", "sdk_query", "sdk_describe"),
+            ),
+            context,
+        )
+        store = runtime._store(scope)
+
+        async def project_read(state, storage):
+            await asyncio.sleep(0)
+            state.sdk_synced_seq = state.sdk_dirty_seq
+            state.sdk_plan = (project.project_id, project.plan_sequence)
+            state.sdk_projection_at = asyncio.get_running_loop().time()
+            return []
+
+        refresh = AsyncMock(side_effect=project_read)
+        monkeypatch.setattr(runtime, "_capture_plan_progress", refresh)
+
+        def read(operation="context", out_id=None, actor=context):
+            return runtime.platform_sdk_read_scope(
+                scope, actor, "sdk_query", operation, out_id
+            )
+
+        assert await read("get_node_info") == {"cluster": "test-cluster"}
+        refresh.assert_not_awaited()
+        left, right = await asyncio.gather(read(), read())
+        assert left == right and "out_ids" not in str(left)
+        assert refresh.await_count == 1
+        runtime._publish(ProductEvent(conversation_id=scope, type="project.changed"))
+        await read()
+        assert refresh.await_count == 2
+        await runtime.platform_sdk_context(scope, context)
+        assert refresh.await_count == 3
+        for attempt in (1, 2):
+            signed = store.issue_task_out_id(
+                TaskCorrelation(
+                    conversation_id=scope,
+                    cluster=context.x_cluster,
+                    task_kind="workflow_run",
+                    execution=ProjectTaskReference(
+                        project_id=project.project_id,
+                        plan_sequence=project.plan_sequence,
+                        task_id="first",
+                        attempt=attempt,
+                    ),
+                )
+            )
+            if attempt == 1:
+                assert (await read("list_tasks_by_out_id", signed))[
+                    "project_id"
+                ] == project.project_id
+            else:
+                with pytest.raises(PermissionError):
+                    await read("list_tasks_by_out_id", signed)
+        for actor in [
+            replace(context, x_cluster="other"),
+            replace(context, user_id="other"),
+        ]:
+            with pytest.raises(PermissionError):
+                await read(actor=actor)
+    finally:
+        await runtime.close()

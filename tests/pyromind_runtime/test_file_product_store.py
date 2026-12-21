@@ -14,7 +14,7 @@ from pyromind_runtime.domain.commands import (
     UserMessageCommand,
 )
 from pyromind_runtime.domain.content import TextContent
-from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.events import ProductEvent, ProductEventType
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ConversationSummary
 from pyromind_runtime.infrastructure.file_product_store import (
@@ -640,3 +640,46 @@ def test_retired_business_attempt_metadata_remains_readable_without_aliasing_com
     assert "business_attempt" not in json.loads(
         store.commands_path.read_text().splitlines()[-1]
     )
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed"])
+def test_operation_times_survive_progress_and_legacy_snapshot_reads(
+    tmp_path: Path, terminal: str
+) -> None:
+    store = _store(tmp_path)
+
+    def append(kind: ProductEventType):
+        return store.append(
+            ProductEvent(
+                conversation_id="conversation-1",
+                type=kind,
+                payload={"operation_id": "tool-1", "name": "terminal"},
+            )
+        )
+
+    start, _ = append("operation.started")
+    _, progress = append("operation.progress")
+    item = progress.timeline[0]
+    assert item.kind == "operation"
+    assert item.started_at == start.occurred_at
+    assert item.completed_at is None
+    end, _ = append(
+        "operation.failed" if terminal == "failed" else "operation.completed"
+    )
+    current = store.load_snapshot()
+    item = current.timeline[0]
+    assert item.kind == "operation"
+    assert item.completed_at == end.occurred_at
+    assert not store.needs_operation_times(current)
+
+    legacy = json.loads(store.snapshot_path.read_text())
+    del legacy["timeline"][0]["started_at"], legacy["timeline"][0]["completed_at"]
+    store.snapshot_path.write_text(json.dumps(legacy))
+    saved = store.load_snapshot()
+    assert store.needs_operation_times(saved)
+    assert store.with_operation_times(saved) == current
+    assert json.loads(store.snapshot_path.read_text()) == legacy
+
+    wrong = saved.timeline[0].model_copy(update={"item_id": "another-tool"})
+    mismatched = saved.model_copy(update={"timeline": (wrong,)})
+    assert store.with_operation_times(mismatched) == mismatched

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from typing import Protocol
 from uuid import UUID
 
@@ -14,6 +16,9 @@ from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
     WorkflowCallbackReceipt,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 class GraphTaskHandler(Protocol):
@@ -37,6 +42,7 @@ class WorkflowStatusDispatcher:
         graph_task_handler: GraphTaskHandler | None = None,
     ) -> None:
         self._runtime = runtime
+        self._deliveries: dict[tuple, asyncio.Task[None]] = {}
         self._graph_task_handler = graph_task_handler
 
     async def dispatch(
@@ -53,6 +59,7 @@ class WorkflowStatusDispatcher:
         trusted_platform: bool = False,
         callback_receipt: WorkflowCallbackReceipt | None = None,
     ) -> WorkflowCallbackResult:
+        started = time.monotonic()
         normalized = normalize_platform_status(status)
         if out_id is not None:
             correlation = await asyncio.to_thread(
@@ -114,7 +121,9 @@ class WorkflowStatusDispatcher:
                 normalized_status=normalized,
                 conversation_id=conversation_id,
             )
-        owner = self._runtime.resolve_external_task_owner(task_id)
+        owner = await asyncio.to_thread(
+            self._runtime.resolve_external_task_owner, task_id
+        )
         supplied_conversation_id = (
             _canonical_conversation_id(conversation_id)
             if conversation_id is not None
@@ -154,15 +163,50 @@ class WorkflowStatusDispatcher:
                 normalized_status=normalized,
                 conversation_id=resolved_conversation_id,
             )
-        await self._runtime.deliver_external_task_status(
+        # Coalesce exact in-flight duplicates only after resolving ownership.
+        # Distinct receipts and trust levels must pass the durable checks separately.
+        key = (
             resolved_conversation_id,
-            task_id=task_id,
-            status=status,
-            error_summary=error_log,
-            auto_run=auto_run,
-            correlation=correlation,
-            trusted_platform=trusted_platform,
-            callback_receipt=callback_receipt,
+            task_id,
+            status,
+            error_log,
+            auto_run,
+            correlation.model_dump_json() if correlation else None,
+            trusted_platform,
+            callback_receipt.model_dump_json() if callback_receipt else None,
+        )
+
+        async def deliver() -> None:
+            await self._runtime.deliver_external_task_status(
+                resolved_conversation_id,
+                task_id=task_id,
+                status=status,
+                error_summary=error_log,
+                auto_run=auto_run,
+                correlation=correlation,
+                trusted_platform=trusted_platform,
+                callback_receipt=callback_receipt,
+            )
+
+        delivery = self._deliveries.get(key)
+        joined = delivery is not None
+        if delivery is None:
+            delivery = asyncio.create_task(deliver())
+            self._deliveries[key] = delivery
+
+            def complete(task: asyncio.Task[None]) -> None:
+                self._deliveries.pop(key, None)
+                if not task.cancelled():
+                    task.exception()
+
+            delivery.add_done_callback(complete)
+        await asyncio.shield(delivery)
+        logger.info(
+            "workflow.callback_ms=%.1f task_id=%s joined=%s status=%s",
+            1000 * (time.monotonic() - started),
+            task_id,
+            joined,
+            normalized,
         )
         return WorkflowCallbackResult(
             outcome="delivered_async",

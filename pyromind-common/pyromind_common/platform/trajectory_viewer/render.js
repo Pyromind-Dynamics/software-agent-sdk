@@ -55,8 +55,9 @@
     image = image || imageKeys.has(key);
     if (typeof value === "string") {
       if (!mediaKeys.has(key) ||
-          !(image || /\.(png|jpe?g|gif|webp|bmp|mp4|webm)$/i.test(value)) || !allowed(value)) return value;
+          !(image || /\.(png|jpe?g|gif|webp|bmp|mp4|webm)$/i.test(value))) return value;
       const scoped = config.storageAssets[`${recordPath}:${value}`];
+      if (!scoped && !allowed(value)) return value;
       const path = scoped || (config.hosted ? hostedPath(value, recordPath) : value);
       if (!assetCache.has(path)) {
         assetCache.set(path, window.pyromindAsset(path).catch(() => ""));

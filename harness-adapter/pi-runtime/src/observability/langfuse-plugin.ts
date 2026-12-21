@@ -454,7 +454,10 @@ export function createRuntime(
 interface OpenGeneration {
   obs: LangfuseGeneration;
   index: number;
-  sawFirstToken: boolean;
+  startedMs: number;
+  firstDeltaMs?: number;
+  firstTextMs?: number;
+  firstDeltaType?: string;
   finished: boolean;
 }
 
@@ -832,7 +835,7 @@ export default function (
       },
       { asType: "generation", startTime, parentSpanContext: parent },
     ));
-    state.openGeneration = { obs, index, sawFirstToken: false, finished: false };
+    state.openGeneration = { obs, index, startedMs: startTime?.getTime() ?? Date.now(), finished: false };
     if (recorder) recorder.generation = obs;
   };
 
@@ -847,11 +850,17 @@ export default function (
 
   pi.on("message_update", (event) => {
     const gen = state?.openGeneration;
-    if (!gen || gen.finished || gen.sawFirstToken) return;
+    if (!gen || gen.finished || gen.firstTextMs !== undefined) return;
     const update = event.assistantMessageEvent;
     if ((update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta") && update.delta) {
-      gen.sawFirstToken = true;
-      gen.obs.update({ completionStartTime: new Date() });
+      const now = new Date();
+      const elapsed = Math.max(0, now.getTime() - gen.startedMs);
+      if (gen.firstDeltaMs === undefined) {
+        gen.firstDeltaMs = elapsed;
+        gen.firstDeltaType = update.type;
+        gen.obs.update({ completionStartTime: now });
+      }
+      if (update.type === "text_delta") gen.firstTextMs = elapsed;
     }
   });
 
@@ -893,6 +902,10 @@ export default function (
         : {}),
       metadata: {
         assistant_text_meta: outMeta,
+        first_delta_ms: gen.firstDeltaMs,
+        first_delta_type: gen.firstDeltaType,
+        first_text_ms: gen.firstTextMs,
+        generation_elapsed_ms: Math.max(0, Date.now() - gen.startedMs),
         run_kind: observationRunKind(),
         usage_source: message.usage
           ? observationRunKind() === "scripted_test" ? "scripted_test_values_not_actual_consumption" : "provider_reported"
@@ -997,12 +1010,38 @@ export default function (
       debug("tool result usage traced", open.name, usage.input, usage.output);
     }
 
+    const platform = ["sdk_query","sdk_describe","get_available_gpu","validate_workflow_dsl"].includes(event.toolName)
+      ? event.result.details as { timings_ms?: Record<string, number>; joined?: boolean; index_hit?: boolean;
+          reward_check_hit?: boolean; gpu_probes?: number; operation?: string } | undefined : undefined;
+    const terminal = event.toolName === "terminal" ? event.result.details as {
+      execution_mode?: string; route_reason?: string; timings_ms?: Record<string, number>; sdk_requested?: boolean; timedOut?: boolean;
+    } | undefined : undefined;
     open.obs.update({
       output: outText || undefined,
       ...(event.isError ? { level: "ERROR" as const, statusMessage: "Tool execution failed" } : {}),
       metadata: {
         output_meta: outMeta,
         is_error: Boolean(event.isError),
+        ...(platform?.timings_ms ? {
+          tool_call_id: event.toolCallId,
+          platform_operation: platform.operation,
+          timings_ms: platform.timings_ms,
+          joined: platform.joined,
+          index_hit: platform.index_hit,
+          reward_check_hit: platform.reward_check_hit,
+          gpu_probes: platform.gpu_probes,
+        } : {}),
+        ...(terminal?.timings_ms ? {
+          sdk_requested: terminal.sdk_requested === true,
+          execution_mode: terminal.execution_mode,
+          route_reason: terminal.route_reason,
+          tool_call_id: event.toolCallId,
+          sdk_interpreter_ms: terminal.timings_ms.sdk_interpreter,
+          sdk_environment_ms: terminal.timings_ms.sdk_environment,
+          sandbox_ready_ms: terminal.timings_ms.sandbox_ready,
+          command_ms: terminal.timings_ms.command,
+          timed_out: terminal.timedOut === true,
+        } : {}),
         ...(images.length ? { image_count: images.length } : {}),
       },
     });
