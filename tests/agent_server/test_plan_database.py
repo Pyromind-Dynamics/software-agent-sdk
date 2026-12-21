@@ -4,6 +4,22 @@ from pyromind_agent_server import plan_database
 from pyromind_runtime.domain.experiment_plans import PlanOwner
 
 
+def test_legacy_sqlite_settings_are_used_only_without_current_config(tmp_path):
+    path = tmp_path / "experiments.sqlite3"
+    legacy = {
+        "EXPERIMENT_DB_BACKEND": "sqlite",
+        "EXPERIMENT_SQLITE_PATH": str(path),
+    }
+    url = plan_database.resolve_database_url(legacy)
+    assert url and url.database == str(path)
+
+    new_path = tmp_path / "new.sqlite3"
+    url = plan_database.resolve_database_url(
+        {**legacy, "DATABASE_URL": f"sqlite:///{new_path}"}
+    )
+    assert url and url.database == str(new_path)
+
+
 def test_pre2_initializes_plan_database_and_retains_project(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_ENV", "pre2")
     monkeypatch.delenv("EXPERIMENT_DB_BACKEND", raising=False)

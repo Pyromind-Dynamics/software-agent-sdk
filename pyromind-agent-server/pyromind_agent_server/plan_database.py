@@ -16,8 +16,23 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 PRE2_SQLITE_PATH = "/workspace/experiments/experiments.sqlite3"
 
 
+def _legacy_configuration(env: Mapping[str, str]) -> bool:
+    if env.get("DATABASE_BACKEND") or env.get("DATABASE_URL"):
+        return False
+    return bool(
+        env.get("EXPERIMENT_DB_BACKEND") or env.get("EXPERIMENT_PLAN_DATABASE_URL")
+    )
+
+
 def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | None:
     env = os.environ if environment is None else environment
+    legacy = _legacy_configuration(env)
+    if legacy:
+        env = {
+            "DATABASE_BACKEND": env.get("EXPERIMENT_DB_BACKEND", ""),
+            "DATABASE_SQLITE_PATH": env.get("EXPERIMENT_SQLITE_PATH", ""),
+            "DATABASE_URL": env.get("EXPERIMENT_PLAN_DATABASE_URL", ""),
+        }
     backend = env.get("DATABASE_BACKEND", "").strip().lower()
     configured = env.get("DATABASE_URL", "").strip()
     if not backend:
@@ -46,7 +61,7 @@ def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | 
         return URL.create("sqlite", database=str(target.resolve()))
     if backend != "mariadb":
         raise ValueError("DATABASE_BACKEND must be sqlite or mariadb")
-    if not configured:
+    if not configured and not legacy:
         env_file = env.get("DATABASE_ENV_FILE") or (
             PROJECT_ROOT / ".env.database.local"
         )
@@ -68,5 +83,7 @@ def build_experiment_plan_store() -> SQLPreparationStore | None:
         url = URL.create("sqlite", database=PRE2_SQLITE_PATH)
     if url is None:
         return None
-    upgrade_database(url)
+    # Legacy launchers run migrations explicitly before starting the server.
+    if not _legacy_configuration(os.environ):
+        upgrade_database(url)
     return SQLPreparationStore(create_database_engine(url))
