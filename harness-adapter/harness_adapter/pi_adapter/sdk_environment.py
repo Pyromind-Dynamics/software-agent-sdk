@@ -37,6 +37,15 @@ with "$PYROMIND_SDK_PYTHON", including import and signature checks with `-c` or
 a heredoc. Only use that interpreter's result to diagnose missing SDK packages.
 Authentication, base URL and cluster are supplied automatically. SDK requests
 use the current signed-in platform account permissions.
+For ZIP datasets use the bundled streaming extractor, even without unzip:
+"$PYROMIND_SDK_PYTHON" -m pyromind_common.platform.extract_zip ARCHIVE NEW_DIRECTORY
+Use mounted storage, choose a fresh destination and allow up to 3600 seconds
+for large files. Only a completed result confirms extraction. Check the returned
+file count before inspecting actual contents. After interruption, first check
+the destination and active process. If unfinished and stopped, reuse the same
+arguments to resume. For encrypted ZIPs use --password-file only with a
+user-provided file. Never put passwords in commands. If unavailable, request an
+unencrypted copy or a password file instead of inferring quality from names.
 If TLS certificate verification fails, report the endpoint and the trust error.
 Keep certificate verification enabled and use the operator-configured CA bundle.
 The SDK client and platform helpers use these imports:

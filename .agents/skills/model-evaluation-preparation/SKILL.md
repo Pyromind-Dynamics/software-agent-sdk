@@ -1,9 +1,12 @@
 ---
 name: model-evaluation-preparation
-description: 核对数据、训练或评测需求，依据首次 Init 或本轮 Eval 选择训练路线并准备可审阅 workflowPLAN；支持训练后的下一轮规划。
+description: 仅用于用户明确要求制定实验计划、执行训练或模型改进、开展基模 Init 或规划下一轮实验。
 ---
 
 # 实验准备
+
+仅检查数据、标注质量、训练可行性或索要 SFT 样例时，直接核查并交付结论或示例，不启动 Init 或创建计划。
+查看原图使用主模型自身的视觉能力。仅跟随当前 `available_skills` 中的技能链接。
 
 ## 信息是否足够
 
@@ -19,7 +22,9 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 有限预览不能说明全量数据已经验证。只补齐当前决策所需的证据，足以执行或明确阻塞后即推进。
 阻塞当前步骤且无法查证的信息用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
 保留基模选择、样本审核与 Rubric 确认等用户决策。训练请求已覆盖基线推理、训练与评测，范围内的阶段切换直接执行。
-缺少依据时不猜测，不把历史产物当作本轮确认或执行授权。
+遵守用户指定的方法、预算、审阅要求和停止条件。仅规划时交付预览，仅评测时交付结果，不扩大执行范围。
+重开准备后保留历史计划，使用新任务 ID。仅在明确复用同一任务的已核验预测时核对旧回执。
+新任务需独立的 Init 和预测回执，不沿用历史评分或授权。
 提出训练参数或 GPU 资源建议时，读取 [训练配置决策](../training-resource-config/SKILL.md)，
 按任务、模型、数据和资源给出依据，并写入待审阅计划；训练执行仍在 Project 创建后开始。
 
@@ -54,9 +59,9 @@ PY
 按任务适配性、训练成本和可用资源排序，用 ask_user 推荐少量候选并说明取舍。还有候选时提供“查看更多模型”，
 允许自选来源。无合适候选时说明缺口。等用户选定基模后再执行 Init。
 
-需要核对 GPU 可用性时，按 inference-evaluation 约定调用
-`get_available_gpu`；已知会话集群时传完整 `expected_cluster`。
-规划时只查一次资源快照，暂无可用卡时继续准备。实际提交 GPU 任务前用 `wait_for_available=true` 复核资源。预检只查询资源，Prepare Init 仍由 Main Agent 按上述 Studio 流程执行。
+按 [inference-evaluation](../inference-evaluation/SKILL.md) 调用 `get_available_gpu`，已知会话集群时传完整 `expected_cluster`。
+仅规划时用 `wait_for_available=false` 查一次快照，暂无可用卡时继续准备。
+GPU 任务其他输入就绪后，提交前用 `wait_for_available=true` 等待可用资源，按结果继续执行。遇到访问或查询错误先排查修复。
 
 有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
@@ -115,6 +120,7 @@ print(staged.replay_declaration_path)
 复用现有 `model_validate` 错误中的字段位置修正对应对象或文件，不混到另一层。
 
 用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，名称沿用校验结果。`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+Prepare Init 先于计划，没有计划任务 ID。提交和回调只用 `prepare-init.json` 跟踪 Init，激活前不读写 Project 执行账本。
 提交脚本复用 staging 的 `run_id`、原始 `task_prompt` 和 `replay_declaration_path`。
 带 GT 的 `agent_rubric` 必须通过 `init_task_prompt` 提供原始指令才能生成回执；预测型 Init 以冻结定义为准。
 SDK 自动写入 `prepare-init.json`，提交脚本只读核对，保留原回执。默认用途为 `training_plan`，用户明确只要评测时另传 `init_purpose="evaluation_only"`。
@@ -141,7 +147,8 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
     raise RuntimeError("Studio 已受理，请恢复原任务回执，勿重投")
 ```
 
-核对成功后报告任务号，等待终态回调。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。若任务身份有歧义先排查，不能凭文件名推断或重提任务。Runtime 核验基线后继续原训练目标。
+提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
+核对成功后报告任务号，等待终态回调。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 
@@ -193,7 +200,10 @@ Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`�
 `task_id` 和已声明的 `output_name` 引用。`edges` 只连接阶段。每个任务至多声明一份
 `kind="report"` 主报告，其他输出按实际类型声明。
 
-需要判断训练数据的覆盖、合成偏差或训练适用性时，在 Dataset 安排独立的 `distribution_analysis`。
+在 `tasks[].inputs` 中，原始批次用 `source_batch`，训练基模用 `base_model`，固定验证集用 `training_validation`。
+仅用户明确要求独立测试时使用 `eval_data`。记录标签来源、划分策略与验收条件，训练样本与评测数据分开。
+
+正式实验计划需要分析训练集覆盖、合成偏差或适用性时，在 Dataset 安排独立的 `distribution_analysis`。
 已有训练集可直接作为入口资源。合成或清洗后分析时，输入引用 `clean_label` 的正式训练导出，小样流程保持不变。
 分析任务输出 `distribution_stats`（`kind="annotation"`）。若训练决策依赖分析，Train 同时引用原训练文件和该统计结果，
 统计仅供决策，不传给训练器。仅做分析时无需规划转换、训练或模型评测。
@@ -267,7 +277,7 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
     "tasks": [{
       "id": "clean", "kind": "clean_label", "stage_id": "prepare", "name": "整理数据",
       "description": "按已确认约定整理数据，交付 messages JSONL 和统计报告。",
-      "inputs": [{"name": "dataset", "resource_id": "data"}],
+      "inputs": [{"name": "source_batch", "resource_id": "data"}],
       "outputs": [{"name": "train_messages", "description": "训练文件与报告路径"}]
     }]
   },

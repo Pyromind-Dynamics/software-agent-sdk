@@ -2,6 +2,7 @@
 // Upstream: https://github.com/langfuse/pi-observability-plugin
 // License is preserved in ./LICENSE.
 import type { ObservationRecorder } from "./recorder.js";
+import type { TerminalToolDetails } from "../terminal-tool.js";
 import { observationRunKind, redact } from "./recorder.js";
 
 import { createHash } from "node:crypto";
@@ -1013,9 +1014,7 @@ export default function (
     const platform = ["sdk_query","sdk_describe","get_available_gpu","validate_workflow_dsl"].includes(event.toolName)
       ? event.result.details as { timings_ms?: Record<string, number>; joined?: boolean; index_hit?: boolean;
           reward_check_hit?: boolean; gpu_probes?: number; operation?: string } | undefined : undefined;
-    const terminal = event.toolName === "terminal" ? event.result.details as {
-      execution_mode?: string; route_reason?: string; timings_ms?: Record<string, number>; sdk_requested?: boolean; timedOut?: boolean;
-    } | undefined : undefined;
+    const terminal = event.toolName === "terminal" ? event.result.details as TerminalToolDetails | undefined : undefined;
     open.obs.update({
       output: outText || undefined,
       ...(event.isError ? { level: "ERROR" as const, statusMessage: "Tool execution failed" } : {}),
@@ -1032,6 +1031,7 @@ export default function (
           gpu_probes: platform.gpu_probes,
         } : {}),
         ...(terminal?.timings_ms ? {
+          timings_ms: terminal.execution?.timings_ms ?? terminal.timings_ms,
           sdk_requested: terminal.sdk_requested === true,
           execution_mode: terminal.execution_mode,
           route_reason: terminal.route_reason,
@@ -1042,6 +1042,7 @@ export default function (
           command_ms: terminal.timings_ms.command,
           timed_out: terminal.timedOut === true,
         } : {}),
+        ...(terminal?.error_code ? { error_code: terminal.error_code } : {}),
         ...(images.length ? { image_count: images.length } : {}),
       },
     });

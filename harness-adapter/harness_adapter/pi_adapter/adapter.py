@@ -503,6 +503,7 @@ class _PiSession:
     runner: PiRunnerProcess | None = None
     running: bool = False
     runner_restart_pending: bool = False
+    sandbox_prewarm_started: bool = False
     sdk_reads_inflight: dict[str, asyncio.Task[tuple[str, dict[str, int]]]] = field(
         default_factory=dict
     )
@@ -3301,8 +3302,10 @@ class PiAdapter:
         if self._preparation_call is not None:
             descriptions = {
                 "set_preparation_plan": (
-                    "Save a complete plan for review or set start_execution=true "
-                    "to start authorized work. Training plans require a completed "
+                    "Use only for a requested project plan or authorized execution. "
+                    "Skip for data inspection, feasibility advice or examples alone. "
+                    "Save for review or set start_execution=true for an authorized "
+                    "run. Training plans require a completed "
                     "Studio Init in this conversation. Supply its baseline_run_id, "
                     "training_method and observed route_evidence. "
                     "Select kinds from the Skill's workflow catalog. "
@@ -3465,7 +3468,7 @@ class PiAdapter:
 
     def _prewarm_sandbox(self, session: _PiSession) -> None:
         """Prepare the execution plane while the model reads the first message."""
-        if self._terminal_backend != "sandbox":
+        if self._terminal_backend != "sandbox" or session.sandbox_prewarm_started:
             return
         manager = self._sandbox_for(session)
         context = self._control_tool_context(session)
@@ -3475,6 +3478,7 @@ class PiAdapter:
             )
         else:
             manager.prewarm(context, session.files)
+        session.sandbox_prewarm_started = True
 
     async def _discard_sandbox(self, session: _PiSession) -> None:
         """Delete a sandbox that failed before it became usable."""
@@ -3946,8 +3950,6 @@ class PiAdapter:
                     session, dict(spec.workflow_xyflow)
                 )
             await self._start_runner(session, _api_key(spec.model_configuration))
-            if spec.initial_message:
-                self._prewarm_sandbox(session)
             if workflow_event_id is not None:
                 await self._append_workflow_context(session, workflow_event_id)
             session.queue.put_nowait(_history_synced(session.session_id))
@@ -5047,6 +5049,7 @@ class PiAdapter:
         immediate: bool = False,
     ) -> JsonObject:
         assert session.runner is not None
+        self._prewarm_sandbox(session)
         result = await session.runner.request(
             "prompt",
             {

@@ -5,7 +5,13 @@ import { join } from "node:path";
 import test from "node:test";
 import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
 import { createTerminalTool } from "../src/terminal-tool.js";
-import { SandboxTerminalExecutionError, type TerminalExecutionEvidence } from "../src/sandbox-terminal.js";
+import { AgentSandbox } from "../src/sandbox-agent.js";
+import { SandboxEndpointSession } from "../src/sandbox-operations.js";
+import {
+  LazySandboxTerminalOperations, SandboxTerminalExecutionError, type TerminalExecutionEvidence,
+} from "../src/sandbox-terminal.js";
+import { ToolCoordinator } from "../src/tool-coordinator.js";
+import { isRecord } from "../src/protocol.js";
 
 test("terminal preserves native shell status and starts every call at its configured cwd", async (context) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-terminal-result-")));
@@ -116,12 +122,77 @@ test("terminal preserves native streaming and full output metadata even on a fai
   }
 });
 
+test("queued commands get the replacement sandbox's SDK and separate timings even on failure", async (t) => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  let sandbox = 0;
+  const commands: unknown[] = [];
+  const agent = new AgentSandbox({
+    async request(method, params) {
+      assert.equal(method, "sandbox.exec");
+      assert(isRecord(params.env));
+      commands.push([params.command, params.sandbox_id, params.env.PYROMIND_SDK_PYTHON]);
+      now += 11;
+      if (params.sandbox_id === "sb-1") throw Object.assign(new Error("lost"), { code: "connection_lost" });
+      return { exit_code: 0 };
+    },
+  });
+  const endpoints = new SandboxEndpointSession(async (request) => {
+    now += 7;
+    if (sandbox === 1) assert.equal(request.replaceSandboxId, "sb-1");
+    return {
+      agent, sandboxId: "sb-" + ++sandbox, baseUrl: "https://example.invalid",
+      workspacePath: "/workspace/chat", storagePath: "/workspace",
+    };
+  });
+  const terminal = createTerminalTool(".", {
+    operations: new LazySandboxTerminalOperations(endpoints),
+    environmentProvider: async () => {
+      now += 5;
+      if (commands.length === 2) throw new Error("SDK unavailable");
+      return { PYROMIND_SDK_PYTHON: "/tmp/sdk-" + sandbox };
+    },
+    interpreterProvider: async () => {
+      now += 3;
+      return { PYROMIND_SDK_PYTHON: "/tmp/offline-" + sandbox };
+    },
+    spawnHook: ({ command }) => ({ command, cwd: ".", env: {} }),
+  });
+  const tool = new ToolCoordinator().wrap(terminal, {
+    async request() { now += 2; return { allow: true }; },
+  });
+  const [lost, done] = await Promise.all([
+    tool.execute("first", { command: "one" }),
+    tool.execute("second", { command: "two" }),
+  ]);
+  assert.equal(lost.details.error_code, "connection_lost");
+  assert.equal(done.details.exitCode, 0);
+  const stages = { permission: 2, sandbox: 7, sdk: 5, command: 11, sandbox_exec: 11 };
+  assert.deepEqual(done.details.timings_ms, { sandbox_ready: 7, sdk_environment: 5, command: 11 });
+  assert.deepEqual(lost.details.execution.timings_ms, { ...stages, queue: 0, total: 25 });
+  assert.deepEqual(done.details.execution.timings_ms, { ...stages, queue: 25, total: 50 });
+
+  const failed = await tool.execute("third", { command: "three" });
+  assert.equal(failed.details.error_code, "sdk_preparation_failed");
+  assert.equal(failed.details.execution.started, false);
+  assert.deepEqual(failed.details.execution.timings_ms,
+    { queue: 0, permission: 2, sandbox: 0, sdk: 5, command: 0, total: 7 });
+  assert.deepEqual(commands, [["one", "sb-1", "/tmp/sdk-1"], ["two", "sb-2", "/tmp/sdk-2"]]);
+
+  const offline = await tool.execute("fourth", { command: "python inspect.py", mode: "sdk_local" });
+  assert.deepEqual(offline.details.timings_ms, { sandbox_ready: 0, sdk_interpreter: 3, command: 11 });
+  const command = commands[2];
+  assert.ok(Array.isArray(command));
+  assert.match(command[0], /python\(\).*PYROMIND_SDK_PYTHON/);
+  assert.deepEqual(command.slice(1), ["sb-2", "/tmp/offline-2"]);
+});
+
 test("terminal obtains current SDK environment without retaining credentials on later calls", async () => {
   const base = { PATH: "/bin", MODEL: "existing-model" };
   const environments: Array<NodeJS.ProcessEnv | undefined> = [];
   let calls = 0;
   const tool = createTerminalTool(".", {
-    environmentProvider: async () => ++calls === 1 ? {
+    environmentProvider: async (): Promise<Record<string, string>> => ++calls === 1 ? {
       PYROMIND_API_KEY: "sdk-access-key",
       LLM_BASE_URL: "https://model.example",
       LLM_AUTH_TOKEN: "model-access-key",
@@ -147,11 +218,13 @@ test("terminal obtains current SDK environment without retaining credentials on 
 
 test("SDK and model secrets are filtered across chunks before streaming or full-output persistence", async (context) => {
   const secrets = ["derived-sdk-key-1234567890", "model-access-key-1234567890",
-    "dataflow-profile-key-1234567890", "direct-model-key-1234567890"];
+    "dataflow-profile-key-1234567890", "direct-model-key-1234567890", "wandb-key-1234567890"];
   for (const fail of [false, true]) {
     const updates: string[] = [];
     const tool = createTerminalTool(".", {
-      environmentProvider: async () => ({ PYROMIND_API_KEY: secrets[0]!, LLM_AUTH_TOKEN: secrets[1]! }),
+      environmentProvider: async () => ({
+        PYROMIND_API_KEY: secrets[0]!, LLM_AUTH_TOKEN: secrets[1]!, WANDB_API_KEY: secrets[4]!,
+      }),
       spawnHook: ({ command }) => ({ command, cwd: ".", env: {
         DF_API_KEY: secrets[3]!,
         PYROMIND_DATAFLOW_PROFILES: JSON.stringify({ text: { DF_API_KEY: secrets[2] }, vision: {} }),

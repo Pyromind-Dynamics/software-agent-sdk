@@ -8,6 +8,7 @@ from harness_adapter.pi_adapter import fixed_actor_resources
 from harness_adapter.pi_adapter.actor_workspace import ActorTransport, ActorWorkspace
 from harness_adapter.pi_adapter.fixed_actor_resources import prepare_actor_resources
 from harness_adapter.pi_adapter.sandbox_runtime import resource_files
+from pyromind_common.sdk.workspace.models import CommandResult
 
 
 def test_actor_sdk_supplies_portable_protobuf(tmp_path, monkeypatch):
@@ -55,6 +56,32 @@ assert Path(pyromind_sdk.__file__).is_relative_to(Path.cwd())
     )
 
 
+def test_actor_sdk_prefers_image_protobuf_with_its_native_extension(tmp_path):
+    bundle = tmp_path / "bundle.zip"
+    with ZipFile(bundle, "w") as archive:
+        archive.writestr("google/protobuf/__init__.py", "raise ImportError('shadowed')")
+        archive.writestr("google/_upb/__init__.py", "raise ImportError('shadowed')")
+        archive.writestr("pyromind_sdk/__init__.py", "PyroMindAPIClient = object")
+        archive.writestr(
+            "pyromind_common/platform/__init__.py",
+            "from google.protobuf import descriptor_pb2\n"
+            "import sys\n"
+            "assert not any(p.endswith('portable-protobuf') for p in sys.path)\n"
+            "workflows = preparation = evaluation = inspection = progress = None",
+        )
+        for name in ("pyromind_sdk", "pyromind_platform_helpers"):
+            archive.writestr(
+                f"{name}-1.dist-info/METADATA", f"Name: {name}\nVersion: 1\n"
+            )
+    script = fixed_actor_resources._PREPARE_SDK.replace(
+        '"/opt/pyromind/" + env', "sys.prefix"
+    )
+    subprocess.run(
+        [sys.executable, "-I", "-c", script, tmp_path / "sdk", bundle, "1", "1"],
+        check=True,
+    )
+
+
 def test_actor_resources_follow_working_tree_and_reuse_mount_cache(
     tmp_path, monkeypatch
 ):
@@ -71,7 +98,7 @@ def test_actor_resources_follow_working_tree_and_reuse_mount_cache(
         writes.append(path)
         Path(path).write_bytes(content)
 
-    def checked_command(self, command, cwd=None, timeout=30):
+    def execute_command(self, command, cwd=None, timeout=30):
         result = subprocess.run(
             ["/bin/sh", "-c", command],
             cwd=cwd or self.working_dir,
@@ -79,12 +106,16 @@ def test_actor_resources_follow_working_tree_and_reuse_mount_cache(
             text=True,
             timeout=timeout,
         )
-        if result.returncode:
-            raise RuntimeError(result.stderr)
-        return result.stdout
+        return CommandResult(
+            command=command,
+            exit_code=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            timeout_occurred=False,
+        )
 
     monkeypatch.setattr(ActorWorkspace, "storage_path", property(lambda _: str(mount)))
-    monkeypatch.setattr(ActorWorkspace, "checked_command", checked_command)
+    monkeypatch.setattr(ActorWorkspace, "execute_command", execute_command)
     monkeypatch.setattr(ActorTransport, "write_file", write_file)
     image = tmp_path / "image"
     monkeypatch.setattr(fixed_actor_resources, "_IMAGE_RESOURCES", str(image))
@@ -137,7 +168,6 @@ def test_actor_sdk_activation_failure_reports_only_safe_metadata(monkeypatch):
     import pytest
 
     from harness_adapter.pi_adapter.sdk_environment import PlatformSDKSetupError
-    from pyromind_common.sdk.workspace.models import CommandResult
 
     workspace = ActorWorkspace(
         working_dir="/workspace/test",

@@ -18,7 +18,8 @@ import {
   type SandboxTools,
 } from "../src/tools.js";
 import { WorkspaceAccessPolicy } from "../src/workspace-policy.js";
-import { LazySandboxTerminalOperations } from "../src/sandbox-terminal.js";
+import { AgentSandbox } from "../src/sandbox-agent.js";
+import { isRecord } from "../src/protocol.js";
 
 for (const name of ["set_preparation_plan", "set_iteration_plan"])
 test(`business tool ${name} carries trusted context separately from model arguments`, async () => {
@@ -310,21 +311,25 @@ test("sandbox lanes resolve logical task paths without changing Storage paths", 
 test("only the main Sandbox terminal receives dynamic platform SDK credentials", async (context) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-sdk-lanes-")));
   context.after(() => rm(root, { recursive: true, force: true }));
-  const original = LazySandboxTerminalOperations.prototype.exec;
-  context.after(() => { LazySandboxTerminalOperations.prototype.exec = original; });
-  const environments: Array<NodeJS.ProcessEnv | undefined> = [];
-  LazySandboxTerminalOperations.prototype.exec = async (_command, _cwd, options) => {
-    environments.push(options.env);
-    options.onData(Buffer.from("ok"));
-    return { exitCode: 0 };
-  };
+  const sdkKeys: unknown[] = [];
+  const agent = new AgentSandbox({
+    async request(method, params) {
+      assert.equal(method, "sandbox.exec");
+      assert(isRecord(params.env));
+      sdkKeys.push(params.env.PYROMIND_API_KEY);
+      return { exit_code: 0 };
+    },
+  });
   let sandbox!: SandboxTools;
   let contexts = 0;
   await createTools(
     {} as JsonlRpcPeer,
     root, "sandbox", [], undefined, undefined, [],
     {
-      sandbox: async () => { throw new Error("No endpoint resolution expected"); },
+      sandbox: async () => ({
+        agent, sandboxId: "sb-1", baseUrl: "https://example.invalid",
+        workspacePath: "/workspace/chat", storagePath: "/workspace",
+      }),
       platformSdkEnvironment: async () => {
         contexts++;
         return { PYROMIND_API_KEY: "main-sdk-key" };
@@ -351,15 +356,14 @@ test("only the main Sandbox terminal receives dynamic platform SDK credentials",
   assert.match(JSON.stringify(misplaced.content), /Only active Project tasks/);
   assert.match(JSON.stringify(misplaced.content), /conversation read\/write\/edit tools/);
   assert.equal(contexts, 1);
-  assert.deepEqual(environments.map((environment) => environment?.PYROMIND_API_KEY),
-    ["main-sdk-key", undefined, undefined]);
+  assert.deepEqual(sdkKeys, ["main-sdk-key", undefined, undefined]);
   const mixedSubmission = await mainTerminal.execute("submit-and-write-plan", {
     command: "python3 - <<'PY'\np = Path('public_data/workflowPLAN.json'); submit_validated_workflow(); p.write_text('{}')\nPY",
   });
   assert.equal(mixedSubmission.details.resultCategory, "failure");
   assert.match(JSON.stringify(mixedSubmission.content), /Command was blocked before execution/);
   assert.match(JSON.stringify(mixedSubmission.content), /submit in a terminal command that does not write the plan/);
-  assert.equal(environments.length, 3);
+  assert.equal(sdkKeys.length, 3);
   for (const command of [
     "cat public_data/workflowPLAN.json",
     "cat public_data/workflowPLAN.json > /tmp/plan-copy.json",

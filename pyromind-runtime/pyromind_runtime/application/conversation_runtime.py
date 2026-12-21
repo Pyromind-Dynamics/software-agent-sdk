@@ -3907,7 +3907,9 @@ class ConversationRuntime:
                 self._notify_preparation(
                     snapshot.conversation_id, "preparation.changed"
                 )
-                instruction += "\n\n" + _PREPARATION_REVIEW_INSTRUCTION
+                state = await self._plan_io(self._preparations.store.get, owner)
+                if state.plan is not None:
+                    instruction += "\n\n" + _PREPARATION_REVIEW_INSTRUCTION
             correlation = None
             policy = store.preparation_policy() if kind == "project_continue" else None
             if policy is not None and not policy.allowed_roles:

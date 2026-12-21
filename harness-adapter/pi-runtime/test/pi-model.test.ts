@@ -4,6 +4,45 @@ import type { Context } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { createPiModelRuntime } from "../src/pi-model.js";
 
+test("Sol gateway forwards user and read-tool images and honors requested reasoning", async () => {
+  const { modelRuntime, model } = await createPiModelRuntime({
+    provider: "openai", modelId: "gpt-6.2-sol", apiKey: "test-key",
+    baseUrl: "http://gateway.invalid/v1", api: "openai-completions",
+  });
+  let payload = "";
+  const answer = await modelRuntime.streamSimple(model, {
+    systemPrompt: "Compare the supplied images.",
+    messages: [
+      { role: "user", timestamp: 1, content: [{ type: "image", mimeType: "image/png", data: "AQ==" }] },
+      { role: "toolResult", toolName: "read", toolCallId: "call-1", isError: false, timestamp: 2,
+        content: [{ type: "image", mimeType: "image/jpeg", data: "Ag==" }] },
+    ],
+  }, {
+    reasoning: "medium", maxRetries: 0,
+    fetch: async (_url, init) => {
+      payload = String(init?.body);
+      return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  }).result();
+  assert.equal(answer.stopReason, "stop", answer.errorMessage);
+  const body = JSON.parse(payload);
+  assert.equal(body.model, "gpt-6.2-sol");
+  assert.equal(body.reasoning_effort, "medium");
+  assert.equal(body.messages[0].role, "system");
+  assert.equal(body.messages[1].content[0].image_url.url, "data:image/png;base64,AQ==");
+  assert.equal(body.messages.at(-1).content.at(-1).image_url.url, "data:image/jpeg;base64,Ag==");
+});
+
+test("unknown gateway aliases keep conservative capabilities", async () => {
+  const { model } = await createPiModelRuntime({
+    provider: "openai", modelId: "gpt-6.2-other", apiKey: "test-key", baseUrl: "http://gateway.invalid/v1",
+  });
+  assert.deepEqual(model.input, ["text"]);
+  assert.equal(model.reasoning, false);
+});
+
 for (const maxTokens of [undefined, 2048, 8192]) {
   const reasoning = maxTokens === undefined ? undefined : "high";
   test(`custom endpoint preserves mandatory reasoning (${reasoning ?? "default"}) with output limit ${maxTokens ?? "unset"}`, async () => {
@@ -165,8 +204,9 @@ test("DeepSeek routes retain the selected endpoint, model identity and modalitie
     const { model } = await createPiModelRuntime({ ...config, apiKey: "test-key" });
     assert.equal(model.id, config.modelId);
     assert.equal(model.baseUrl, config.baseUrl ?? "https://api.deepseek.com");
-    assert.equal(model.compat?.thinkingFormat, config.provider === "openrouter" ? "openrouter" : "deepseek");
-    assert.equal(model.compat?.requiresReasoningContentOnAssistantMessages, true);
+    assert(model.compat && "thinkingFormat" in model.compat);
+    assert.equal(model.compat.thinkingFormat, config.provider === "openrouter" ? "openrouter" : "deepseek");
+    assert.equal(model.compat.requiresReasoningContentOnAssistantMessages, true);
     assert.deepEqual(model.input, config.modelId.includes("v4.1") ? ["text", "image"] : ["text"]);
   }
 });

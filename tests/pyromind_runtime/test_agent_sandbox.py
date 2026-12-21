@@ -1,4 +1,6 @@
 import asyncio
+import subprocess
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, call
 
@@ -16,7 +18,11 @@ from harness_adapter.pi_adapter.agent_sandbox_client import (
     AgentSandbox,
     AgentSandboxClient,
 )
-from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentConnectionLost,
+    AgentConnectionUnavailable,
+    AgentWorkspace,
+)
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
@@ -103,6 +109,180 @@ async def test_concurrent_prewarm_and_reentry_create_once_per_conversation(platf
         assert secret not in str(first)
 
 
+async def test_startup_recovers_credentials_and_handshake_on_one_instance(
+    platform, monkeypatch, caplog
+):
+    manager, _, client, session = platform
+    context, files = session()
+    monkeypatch.setattr(agent_sandbox, "_CONNECT_DELAYS", (0, 0))
+    get = client.get.side_effect
+
+    def details(sid):
+        item = get(sid)
+        if client.get.call_count <= 2:
+            return item.model_copy(update={"rift_password": None})
+        return item
+
+    client.get.side_effect = details
+    prepare = Mock(side_effect=[AgentConnectionUnavailable("rift-secret"), None])
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", prepare)
+    endpoint = await manager.ensure(context, files)
+    assert files.load_sandbox()["workspace_ready"]
+    assert [c.args[0].id for c in client.connect.await_args_list] == [
+        endpoint["sandbox_id"]
+    ] * 2
+    assert prepare.call_count == 2
+    client.create.assert_called_once()
+    client.delete.assert_not_called()
+    assert "stage=workspace" in caplog.text
+    assert "rift-secret" not in caplog.text
+    await manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("error", "attempts"),
+    [
+        (AgentConnectionUnavailable("gateway-secret"), 3),
+        (AgentConnectionLost("gateway-secret"), 1),
+        (RuntimeError("gateway-secret"), 1),
+    ],
+)
+async def test_workspace_retries_only_confirmed_handshake_failures(
+    platform, monkeypatch, caplog, error, attempts
+):
+    manager, _, client, session = platform
+    context, files = session()
+    monkeypatch.setattr(agent_sandbox, "_CONNECT_DELAYS", (0, 0))
+    prepare = Mock(side_effect=error)
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", prepare)
+    with pytest.raises(AgentSandboxUnavailable) as failed:
+        await manager.workspace(context, files)
+    assert prepare.call_count == client.connect.await_count == attempts
+    assert "stage=workspace" in str(failed.value)
+    assert type(error).__name__ in str(failed.value)
+    assert "gateway-secret" not in str(failed.value) + caplog.text
+    assert not files.load_sandbox().get("workspace_ready")
+    client.create.assert_called_once()
+    client.delete.assert_not_called()
+    await manager.shutdown()
+
+
+async def test_connection_retries_before_setup_but_never_replays_fork(
+    platform, monkeypatch
+):
+    manager, _, client, session = platform
+    context, files = session()
+    files.save_pending_sandbox_staging(
+        source_conversation_id="original", workflow_dsl=""
+    )
+    monkeypatch.setattr(agent_sandbox, "_CONNECT_DELAYS", (0, 0))
+    connect = client.connect.side_effect
+
+    def first_busy(item):
+        if client.connect.await_count == 1:
+            raise ConnectionRefusedError()
+        return connect(item)
+
+    client.connect.side_effect = first_busy
+    prepare = Mock(side_effect=AgentConnectionUnavailable())
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", prepare)
+    with pytest.raises(AgentSandboxUnavailable, match="stage=workspace"):
+        await manager.ensure(context, files)
+    assert client.connect.await_count == 2
+    prepare.assert_called_once()
+    assert files.load_pending_sandbox_staging()
+    await manager.shutdown()
+
+
+async def test_sdk_prewarm_shares_activation_without_blocking_files(
+    platform, monkeypatch
+):
+    manager, _, _, session = platform
+    context, files = session()
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    finish = Event()
+
+    def activate(workspace, cluster, revision):
+        loop.call_soon_threadsafe(started.set)
+        assert finish.wait(timeout=5)
+        return f"/tmp/{workspace.sandbox_id}/bin/python"
+
+    prepare = Mock(side_effect=activate)
+    monkeypatch.setattr(agent_sandbox, "_prepare_sdk", prepare)
+    manager.prewarm(context, files, prepare_sdk=True)
+    warm = manager._prewarms[context.conversation_id]
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        terminal = asyncio.create_task(manager.sdk_python(context, files))
+        workspace = await asyncio.wait_for(manager.workspace(context, files), timeout=2)
+        warm.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await warm
+        assert not terminal.done()
+    finally:
+        finish.set()
+    python = await terminal
+    assert python == f"/tmp/{workspace.sandbox_id}/bin/python"
+    prepare.assert_called_once_with(
+        workspace, "cn-east-1", agent_sandbox._sdk_version()
+    )
+    assert await manager.sdk_python(context, files) == python
+    assert prepare.call_count == 1
+
+    monkeypatch.setattr(agent_sandbox, "platform_helper_version", lambda: "revised")
+    assert await manager.sdk_python(context, files) == python
+    assert prepare.call_count == 2
+    await manager.ensure(context, files, replace=True, replace_id=workspace.sandbox_id)
+    assert await manager.sdk_python(context, files) != python
+    assert prepare.call_count == 3
+    await manager.shutdown()
+
+
+def test_recovered_sdk_requires_matching_ready_executable(tmp_path, monkeypatch):
+    def probe(command):
+        command = command.replace("/opt/pyromind/sdk-venv/bin/python", "/bin/sh")
+        return subprocess.check_output(["/bin/bash", "-c", command], text=True)
+
+    root = tmp_path / "current"
+    (root / "bin").mkdir(parents=True)
+    python = root / "bin/python"
+    python.touch(mode=0o700)
+    workspace = Mock(spec=agent_sandbox.AgentWorkspace)
+    workspace.checked_command.side_effect = probe
+    activate = Mock(return_value="activated")
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_sdk", activate)
+    monkeypatch.setattr(
+        agent_sandbox, "actor_sdk_directory", lambda version: str(tmp_path / version)
+    )
+    assert agent_sandbox._prepare_sdk(workspace, "us", "current") == "activated"
+    (root / ".ready").touch()
+    assert agent_sandbox._prepare_sdk(workspace, "us", "current") == str(python)
+    assert agent_sandbox._prepare_sdk(workspace, "us", "next") == "activated"
+    python.chmod(0o600)
+    assert agent_sandbox._prepare_sdk(workspace, "us", "current") == "activated"
+    assert activate.call_count == 3
+
+
+async def test_sdk_prewarm_is_optional_and_failed_activation_retries(
+    platform, monkeypatch, caplog
+):
+    manager, _, _, session = platform
+    context, files = session()
+    python = "/tmp/sdk/bin/python"
+    prepare = Mock(side_effect=[RuntimeError("private diagnostic"), python])
+    monkeypatch.setattr(agent_sandbox, "_prepare_sdk", prepare)
+    manager.prewarm(context, files)
+    await manager._prewarms[context.conversation_id]
+    prepare.assert_not_called()
+    manager.prewarm(context, files, prepare_sdk=True)
+    await manager._prewarms[context.conversation_id]
+    assert "private diagnostic" not in caplog.text
+    assert await manager.sdk_python(context, files) == python
+    assert prepare.call_count == 2
+    await manager.shutdown()
+
+
 async def test_restart_and_token_rotation_check_owner_before_reuse_or_delete(platform):
     manager, factory, client, session = platform
     endpoint = await manager.ensure(*session())
@@ -170,9 +350,12 @@ async def test_failed_start_and_transient_lookup_do_not_create_duplicates(platfo
         await manager.ensure(context, files)
     record = files.load_sandbox()
     assert record and record["sandbox_id"]
-    client.get.side_effect = PyroMindAPIError("unavailable", status_code=503)
-    with pytest.raises(AgentSandboxUnavailable):
+    client.get.side_effect = PyroMindAPIError(
+        "private", status_code=503, error_code="private"
+    )
+    with pytest.raises(AgentSandboxUnavailable, match="stage=lookup") as failed:
         await manager.ensure(context, files)
+    assert "503" in str(failed.value) and "private" not in str(failed.value)
     assert files.load_sandbox() == record
     client.create.assert_called_once()
     client.delete.assert_not_called()
@@ -473,13 +656,11 @@ async def test_unconfirmed_agent_command_reattaches_without_replaying(platform):
 async def test_sdk_prewarm_shared_without_blocking_local_commands(
     platform, monkeypatch
 ):
-    from threading import Event
-
     manager, _, _, session = platform
     context, files = session()
     started, release = Event(), Event()
 
-    def prepare(workspace, cluster):
+    def prepare(workspace, cluster, revision):
         started.set()
         assert release.wait(5)
         return "/opt/sdk/bin/python"

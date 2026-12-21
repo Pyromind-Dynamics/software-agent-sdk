@@ -25,9 +25,10 @@ export class ToolCoordinator {
     } finally { if (onAbort) signal?.removeEventListener("abort", onAbort); }
   }
 
-  wrap(tool: AgentTool, peer: JsonlRpcPeer, role?: string, recheckAfterApproval = false): AgentTool {
+  wrap(tool: AgentTool, peer: Pick<JsonlRpcPeer, "request">, role?: string, recheckAfterApproval = false): AgentTool {
     if (!["terminal", "write", "edit"].includes(tool.name)) return tool;
-    const execute = (id: string, args: any, signal?: AbortSignal, update?: any) => this.run(signal, async () => {
+    const execute = async (queuedAt: number, [id, args, signal, update]: Parameters<AgentTool["execute"]>) => {
+      const admittedAt = Math.round(performance.now());
       const authorize = async () => {
         signal?.throwIfAborted();
         if (!role) return;
@@ -55,8 +56,24 @@ export class ToolCoordinator {
         await authorize();
         if (tool.name === "terminal") await approve();
       }
-      return tool.execute(id, args, signal, update);
-    });
-    return { ...tool, execute: (id, args, signal, update) => execute(id, args, signal, update) };
+      const approvedAt = Math.round(performance.now());
+      const result = await tool.execute(id, args, signal, update);
+      if (tool.name === "terminal") {
+        const timing = result.details?.execution?.timings_ms;
+        if (timing) {
+          timing.queue = (timing.queue ?? 0) + admittedAt - queuedAt;
+          timing.permission = approvedAt - admittedAt;
+          timing.total = (timing.total ?? 0) + approvedAt - queuedAt;
+        }
+      }
+      return result;
+    };
+    return {
+      ...tool,
+      execute: (id, args, signal, update) => {
+        const queuedAt = Math.round(performance.now());
+        return this.run(signal, () => execute(queuedAt, [id, args, signal, update]));
+      },
+    };
   }
 }

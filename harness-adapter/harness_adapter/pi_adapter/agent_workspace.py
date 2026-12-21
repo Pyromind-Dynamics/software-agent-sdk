@@ -12,6 +12,12 @@ from time import monotonic
 from typing import BinaryIO
 
 from pydantic import PrivateAttr
+from pyromind_sdk.rift.errors import (
+    RiftMisconfigured,
+    RiftPermissionDenied,
+    RiftUnauthenticated,
+    RiftUnavailable,
+)
 from pyromind_sdk.rift.ws_client import RiftWsClient
 
 from harness_adapter.pi_adapter.sandbox_workspace import (
@@ -47,6 +53,29 @@ else:
         finally:
             staging.unlink(missing_ok=True)
 """
+
+
+class AgentConnectionLost(RuntimeError):
+    """The Rift transport failed before the command returned an exit code."""
+
+
+class AgentConnectionUnavailable(AgentConnectionLost):
+    """The Rift handshake failed before sending the command."""
+
+
+class AgentRiftMisconfigured(AgentConnectionLost):
+    """The Rift gateway configuration prevents a connection."""
+
+
+class AgentRiftAccessDenied(RuntimeError):
+    """The gateway rejected authentication or sandbox access."""
+
+
+class AgentSetupCommandError(RuntimeError):
+    def __init__(self, exit_code: int, *, transfer: bool = False) -> None:
+        self.exit_code = exit_code
+        operation = "file transfer" if transfer else "command"
+        super().__init__(f"Agent sandbox {operation} failed (exit {exit_code})")
 
 
 class SandboxActivity:
@@ -136,6 +165,7 @@ class AgentWorkspace(RemoteSandboxWorkspace):
     ) -> tuple[int, bytes, bytes]:
         stdout, stderr = bytearray(), bytearray()
         code = None
+        session = None
         deadline = asyncio.timeout(timeout)
         try:
             async with self._activity.using(), deadline:
@@ -159,11 +189,23 @@ class AgentWorkspace(RemoteSandboxWorkspace):
                                 (stdout if kind == "stdout" else stderr).extend(data)
                 finally:
                     await session.cancel()
-        except TimeoutError:
+        except (RiftUnauthenticated, RiftPermissionDenied):
             self._connected = False
-            if deadline.expired():
+            raise AgentRiftAccessDenied("Rift sandbox access denied") from None
+        except RiftMisconfigured:
+            self._connected = False
+            raise AgentRiftMisconfigured("Rift gateway misconfigured") from None
+        except (TimeoutError, ConnectionError, RiftUnavailable) as error:
+            self._connected = False
+            if isinstance(error, TimeoutError) and deadline.expired():
                 raise AgentCommandTimeout("Agent sandbox execution timed out") from None
-            raise TimeoutError("Agent sandbox transport timed out") from None
+            # open_exec also sends the command. A socket error during that send
+            # is ambiguous, while RiftUnavailable here precedes the send.
+            if session is None and isinstance(error, RiftUnavailable):
+                raise AgentConnectionUnavailable("Rift handshake unavailable") from None
+            raise AgentConnectionLost(
+                "Agent sandbox connection lost. Command outcome unconfirmed."
+            ) from None
         except Exception:
             # Discard a broken connection on the next operation. Never
             # repeat a command whose completion was not confirmed.
@@ -220,9 +262,7 @@ class AgentWorkspace(RemoteSandboxWorkspace):
         if result.timeout_occurred:
             raise TimeoutError("Agent sandbox execution timed out")
         if result.exit_code:
-            raise RuntimeError(
-                f"Agent sandbox command failed (exit {result.exit_code})"
-            )
+            raise AgentSetupCommandError(result.exit_code)
         return result.stdout
 
     def _transfer(
@@ -238,7 +278,7 @@ class AgentWorkspace(RemoteSandboxWorkspace):
             self._exec(argv, self.storage_path, 300, stdin=source)
         )
         if code:
-            raise RuntimeError(f"Agent sandbox file transfer failed (exit {code})")
+            raise AgentSetupCommandError(code, transfer=True)
         return data
 
     def _upload_file(self, source: Path, destination: str) -> None:

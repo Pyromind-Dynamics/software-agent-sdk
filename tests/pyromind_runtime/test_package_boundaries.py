@@ -255,6 +255,10 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     assert execution
     for prompt in (profile.instructions, execution):
         assert prompt.count("[[echomind:reply]]") == 1
+    planning = (
+        ROOT / ".agents/skills/model-evaluation-preparation/SKILL.md"
+    ).read_text()
+    for prompt in (planning, execution):
         assert "tasks[].inputs" in prompt
         assert "task_id" in prompt and "output_name" in prompt
     assert "standalone attachment" in execution
@@ -265,9 +269,42 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     assert "ask_user" in (profile.tool_allowlist or ())
     assert "rubric-elicitation" in (profile.skill_allowlist or ())
     assert "user's choice before Init" in profile.instructions
-    assert "prepare-init.json" in profile.instructions
+    assert "prepare-init.json" in planning
+    assert "list_tasks_by_out_id(out_id)" in planning
+    assert "prepare-init.json" not in profile.instructions
     assert "public_data/workflowPLAN.json" not in profile.instructions
     assert "public_data/workflowPLAN.json" in execution
+
+
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
+def test_echomind_preparation_routes_by_deliverable(model):
+    from pyromind_agent_server.agent_profiles.echomind_manager import (
+        MODEL_TRAINING_LOOP,
+    )
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+
+    profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
+    prompt = " ".join(profile.instructions.split())
+    assert "No skill is required" in prompt
+    assert "Use read to view images directly" in prompt
+    assert "Read model-evaluation-preparation from available_skills" not in prompt
+    assert "dataflow_environment" not in prompt
+    assert "For visual scoring" not in prompt
+    assert (
+        "For an explicit experiment plan, training request or Studio Init, "
+        "use model-evaluation-preparation" in prompt
+    )
+    assert (
+        "For a requested model evaluation or an authorized baseline run, "
+        "use inference-evaluation" in prompt
+    )
+    assert "For reward design or calibration, use rubric-elicitation" in prompt
+    assert MODEL_TRAINING_LOOP not in profile.instructions
+    assert MODEL_TRAINING_LOOP in (profile.development_product_instructions or "")
+    skill = ROOT / ".agents/skills/model-evaluation-preparation/SKILL.md"
+    metadata = yaml.safe_load(skill.read_text().split("---", 2)[1])
+    assert "明确要求" in metadata["description"]
+    assert "核对数据" not in metadata["description"]
 
 
 def test_evaluation_routes_delegate_to_product_runtime() -> None:
@@ -630,15 +667,20 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert {"sdk_describe", "sdk_query"} <= tools
     assert "run_checkpoint_eval" in tools
     assert "get_available_gpu" in tools
+    planning = (
+        ROOT / ".agents/skills/model-evaluation-preparation/SKILL.md"
+    ).read_text()
+    assert "get_available_gpu" in planning
+    assert "training_validation" in planning
+    assert "只读核对" in planning and "prepare-init.json" in planning
+    rubric = (ROOT / ".agents/skills/rubric-elicitation/SKILL.md").read_text()
+    assert 'dataflow_environment("vision")' in rubric
     for profile in (ECHOMIND_PRODUCT_PROFILE, selected):
-        assert "get_available_gpu" in profile.instructions
+        assert "model-evaluation-preparation" in (profile.skill_allowlist or ())
         assert "Studio Init" in profile.instructions
-        assert 'dataflow_environment("vision")' in profile.instructions
-        assert (
-            "Verify the SDK Init receipt in prepare-init.json" in profile.instructions
-        )
+        assert 'dataflow_environment("vision")' not in profile.instructions
         assert "workflowPLAN.json" not in profile.instructions
-        assert "training_validation" in profile.instructions
+        assert "training_validation" not in profile.instructions
         execution = profile.development_product_instructions
         assert execution and "get_available_gpu" in execution
         assert "public_data/workflowPLAN.json" in execution

@@ -97,6 +97,9 @@ test("concurrent agent executions route chunks by ID and never replay an interru
   const b = new LazySandboxTerminalOperations(endpoints);
   let first = "", second = "";
   await assert.rejects(a.exec("测".repeat(44000), ".", { onData() {} }), /128 KiB/);
+  await assert.rejects(a.exec("unpack", ".", { timeout: 3601, onData() {} }), error =>
+    error instanceof SandboxTerminalExecutionError && !error.execution.started &&
+    error.execution.error_code === "invalid_timeout");
   const pending = a.exec("wait", ".", { signal: abort.signal, onData: bytes => { first += bytes; } });
   await b.exec("echo", ".", { onData: bytes => { second += bytes; } });
   abort.abort();
@@ -109,6 +112,54 @@ test("concurrent agent executions route chunks by ID and never replay an interru
   await endpoints.resolve();
   assert.deepEqual(requests, [{ refresh: false }, { refresh: true, replace: true, replaceSandboxId: "sb-1" }]);
   assert.deepEqual(calls, ["sandbox.exec", "sandbox.exec", "sandbox.cancel"]);
+});
+
+test("agent execution errors distinguish command deadlines from missing acknowledgements", async t => {
+  const timer = t.mock.method(AbortSignal, "timeout");
+  for (const code of ["execution_timeout", "connection_lost", "execution_unconfirmed", "rpc_deadline",
+    "stale_sandbox_endpoint", "preparation_failed"]) {
+    const requests: SandboxEndpointRequest[] = [];
+    const commands: string[] = [];
+    const deadline = new AbortController();
+    if (code === "rpc_deadline") timer.mock.mockImplementationOnce(() => deadline.signal);
+    const agent = new AgentSandbox({
+      async request(method, params, signal): Promise<JsonObject> {
+        if (method === "sandbox.cancel") return { cancelled: true };
+        assert.equal(method, "sandbox.exec");
+        commands.push(String(params.command));
+        if (params.command === "inspect") return { exit_code: 0 };
+        if (code === "rpc_deadline") {
+          deadline.abort();
+          signal?.throwIfAborted();
+        }
+        if (code === "execution_unconfirmed") return {};
+        throw Object.assign(new Error("private gateway payload"), { code });
+      },
+    });
+    const endpoints = new SandboxEndpointSession(async request => {
+      requests.push(request);
+      return { agent, sandboxId: "sb-1", baseUrl: "https://example.invalid", workspacePath: "/workspace/chat", storagePath: "/workspace" };
+    });
+    const terminal = new LazySandboxTerminalOperations(endpoints);
+    const run = (command: string) => terminal.exec(command, ".", { onData() {}, timeout: 60 });
+    const beforeLaunch = code === "stale_sandbox_endpoint" || code === "preparation_failed";
+    await assert.rejects(run("long-job"), error => {
+      assert.ok(error instanceof SandboxTerminalExecutionError);
+      assert.equal(error.execution.error_code, code === "rpc_deadline" ? "execution_unconfirmed" : code);
+      assert.equal(error.execution.started, !beforeLaunch);
+      assert.equal(error.execution.stopped, beforeLaunch);
+      assert.doesNotMatch(error.message, /private gateway payload/);
+      if (code === "execution_timeout") assert.match(error.message, /60s.*may still be running/);
+      if (code === "rpc_deadline") assert.match(error.message, /RPC deadline.*Do not replay/);
+      return true;
+    });
+    await run("inspect");
+    assert.deepEqual(commands, ["long-job", "inspect"]);
+    const expected: SandboxEndpointRequest[] = [{ refresh: false }];
+    if (beforeLaunch) expected.push({ refresh: true });
+    else if (code !== "execution_timeout") expected.push({ refresh: true, replace: true, replaceSandboxId: "sb-1" });
+    assert.deepEqual(requests, expected);
+  }
 });
 
 test("idle agent rechecks are shared and finish before short command deadlines begin", async t => {
@@ -163,7 +214,7 @@ test("agent sandbox provisioning errors are not retried", async () => {
   assert.equal(attempts, 1);
 });
 
-test("55s RPC deadline is distinct from disconnect, no replay, replacement before SDK", async () => {
+test("a returned command timeout keeps the sandbox and never replays the command", async () => {
   const { createTerminalTool } = await import("../src/terminal-tool.js");
   const order: string[] = [];
   let id = "old";
@@ -172,7 +223,7 @@ test("55s RPC deadline is distinct from disconnect, no replay, replacement befor
       assert.equal(method, "sandbox.exec");
       assert.equal(params.timeout, 55);
       order.push("exec:" + params.sandbox_id);
-      if (params.sandbox_id === "old") return { error_code: "execution_timeout" };
+      if (params.command === "python prepare.py") return { error_code: "execution_timeout" };
       return { exit_code: 0 };
     },
   });
@@ -184,10 +235,8 @@ test("55s RPC deadline is distinct from disconnect, no replay, replacement befor
     order.push("attach:" + id);
     return { agent, sandboxId: id, baseUrl: "https://example.invalid", workspacePath: "/workspace/chat", storagePath: "/workspace" };
   });
-  await endpoints.resolve();
   const tool = createTerminalTool(".", {
     operations: new LazySandboxTerminalOperations(endpoints),
-    prepareAgent: signal => endpoints.prepareAgent(signal),
     environmentProvider: async () => {
       order.push("sdk:" + id);
       return { PYROMIND_API_KEY: "fake" };
@@ -201,5 +250,5 @@ test("55s RPC deadline is distinct from disconnect, no replay, replacement befor
   assert.match(JSON.stringify(first.content), /55s/);
   const second = await tool.execute("second", { command: "python check.py", timeout: 55 });
   assert.equal(second.details.resultCategory, "success");
-  assert.deepEqual(order, ["attach:old", "sdk:old", "exec:old", "attach:new", "sdk:new", "exec:new"]);
+  assert.deepEqual(order, ["attach:old", "sdk:old", "exec:old", "sdk:old", "exec:old"]);
 });

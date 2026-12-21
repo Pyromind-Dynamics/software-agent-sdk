@@ -8,7 +8,9 @@ import {
   type BashToolDetails,
   type BashToolOptions,
 } from "@earendil-works/pi-coding-agent";
-import { SandboxTerminalExecutionError, type TerminalExecutionEvidence } from "./sandbox-terminal.js";
+import {
+  LazySandboxTerminalOperations, SandboxTerminalExecutionError, type TerminalExecutionEvidence,
+} from "./sandbox-terminal.js";
 import { redact } from "./observability/recorder.js";
 import { isRecord } from "./protocol.js";
 
@@ -49,12 +51,11 @@ export function createTerminalTool(
     operations: TerminalOperations;
     environmentProvider?: TerminalEnvironmentProvider;
     interpreterProvider?: TerminalEnvironmentProvider;
-    prepareAgent?: (signal?: AbortSignal) => Promise<void>;
   },
 ) {
   const native = createBashTool(cwd, options);
   const timeout = Type.Optional(Type.Number({
-    description: "Optional seconds. Omit for routine commands. For two minutes use 120.",
+    description: "Optional seconds. Omit for routine commands. For two minutes use 120. Sandbox maximum is 3600.",
   }));
   const knownSecrets = new Set<string>();
   const parameters = Type.Object({ ...native.parameters.properties, timeout, mode });
@@ -82,14 +83,18 @@ export function createTerminalTool(
         waiting = true;
         onUpdate?.({ content: [{ type: "text", text }], details: { cwd: commandCwd } });
       };
-      const measure = async <T>(key: string, label: string, run: () => Promise<T>) => {
-        const start = performance.now();
+      const report = (label: string) => {
+        clearTimeout(progress);
         if (waiting) show(label);
         else progress = setTimeout(() => show(label), 500);
+      };
+      const measure = async <T>(key: string, label: string, run: () => Promise<T>) => {
+        const start = performance.now();
+        report(label);
         try { return await run(); }
         finally {
           clearTimeout(progress);
-          timings[key] = Math.round(performance.now() - start);
+          timings[key] = (timings[key] ?? 0) + Math.round(performance.now() - start);
         }
       };
       const tool = createBashTool(cwd, {
@@ -97,20 +102,18 @@ export function createTerminalTool(
         operations: {
           async exec(command, workingDir, execOptions) {
             commandCwd = workingDir;
-            try {
-              const provider = options.environmentProvider;
-              if (selected !== undefined && (!options.interpreterProvider ||
-                  !["local", "sdk_local", "platform"].includes(selected))) {
-                throw new Error("Unsupported execution mode. Command not started.");
-              }
-              route = selected ?? (!provider ? "plain" : localInspection(command) ? "inspection" : "platform");
-              sdkRequested = route === "platform";
-              if (sdkRequested && !provider) throw new Error("Platform access unavailable");
-              if (options.prepareAgent) {
-                await measure("sandbox_ready", "正在恢复沙箱…", () => options.prepareAgent!(execOptions.signal));
-              }
+            const { environmentProvider: provider, interpreterProvider, operations } = options;
+            if (selected !== undefined && (!interpreterProvider ||
+                !["local", "sdk_local", "platform"].includes(selected))) {
+              throw new Error("Unsupported execution mode. Command not started.");
+            }
+            route = selected ?? (!provider ? "plain" : localInspection(command) ? "inspection" : "platform");
+            sdkRequested = route === "platform";
+            if (sdkRequested && !provider) throw new Error("Platform access unavailable");
+            let output: ReturnType<typeof protectedOutput> | undefined;
+            const prepare = async (signal?: AbortSignal) => {
               const sdk = provider && sdkRequested
-                ? await measure("sdk_environment", "正在准备平台 SDK 环境…", () => provider(execOptions.signal))
+                ? await measure("sdk_environment", "正在准备平台 SDK 环境…", () => provider(signal))
                 : undefined;
               if (sdk && !sdk.PYROMIND_API_KEY) {
                 onUpdate?.({
@@ -121,9 +124,9 @@ export function createTerminalTool(
                 });
               }
               const local = route === "local" || route === "sdk_local" ||
-                (route === "inspection" && Boolean(options.interpreterProvider));
-              const offline = route === "sdk_local"
-                ? await measure("sdk_interpreter", "正在获取本地 SDK 解释器…", () => options.interpreterProvider!(execOptions.signal))
+                (route === "inspection" && Boolean(interpreterProvider));
+              const offline = route === "sdk_local" && interpreterProvider
+                ? await measure("sdk_interpreter", "正在获取本地 SDK 解释器…", () => interpreterProvider(signal))
                 : undefined;
               const environment: NodeJS.ProcessEnv = local
                 ? { PYTHONDONTWRITEBYTECODE: "1", ...(offline && { PYROMIND_SDK_PYTHON: offline.PYROMIND_SDK_PYTHON }) }
@@ -132,14 +135,14 @@ export function createTerminalTool(
               if ((selected === "sdk_local" || selected === "platform") && !sdkPython) {
                 throw new Error("SDK interpreter unavailable. Command not started. Check session access.");
               }
-              if (sdkPython) command = sdkPythonCommand(command, selected !== undefined);
+              let script = sdkPython ? sdkPythonCommand(command, selected !== undefined) : command;
               if (local) {
                 for (const [name, value] of Object.entries(execOptions.env ?? {})) {
                   if (value && /(?:TOKEN|SECRET|API_KEY|PASSWORD)$/.test(name)) knownSecrets.add(value);
                 }
-                command = isolatedCommand(command, Boolean(offline));
+                script = isolatedCommand(script, Boolean(offline));
               }
-              for (const name of ["PYROMIND_API_KEY", "LLM_AUTH_TOKEN", "DF_API_KEY",
+              for (const name of ["PYROMIND_API_KEY", "LLM_AUTH_TOKEN", "DF_API_KEY", "WANDB_API_KEY",
                 "LLM_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"]) {
                 if (environment[name]) knownSecrets.add(environment[name]);
               }
@@ -155,18 +158,32 @@ export function createTerminalTool(
                   }
                 } catch { throw new Error("Invalid terminal model environment"); }
               }
-              const output = protectedOutput(execOptions.onData, [...knownSecrets]);
-              try {
-                completed = await measure("command", "正在执行命令…", () => options.operations.exec(command, workingDir, {
-                  ...execOptions,
-                  env: environment,
-                  onData: data => { clearTimeout(progress); output.write(data); },
-                }));
-                return completed;
-              } finally { output.finish(); }
+              output = protectedOutput(execOptions.onData, [...knownSecrets]);
+              const { write } = output;
+              return {
+                command: script, env: environment,
+                onData: (data: Buffer) => { clearTimeout(progress); write(data); },
+              };
+            };
+            try {
+              const sandbox = operations instanceof LazySandboxTerminalOperations;
+              const deferSdk = sandbox && (sdkRequested || route === "sdk_local");
+              const prepared = deferSdk ? undefined : await prepare(execOptions.signal);
+              const script = prepared?.command ?? command;
+              const runOptions = prepared ? { ...execOptions, env: prepared.env, onData: prepared.onData } : execOptions;
+              completed = sandbox
+                ? await operations.exec(script, workingDir, runOptions, {
+                  prepareSdk: deferSdk ? prepare : undefined,
+                  onPhase: phase => report(phase === "sandbox" ? "正在准备沙箱…" : "正在执行命令…"),
+                })
+                : await measure("command", "正在执行命令…", () => operations.exec(script, workingDir, runOptions));
+              return completed;
             } catch (error) {
               executionError = error;
               throw error;
+            } finally {
+              clearTimeout(progress);
+              output?.finish();
             }
           },
         },
@@ -174,6 +191,9 @@ export function createTerminalTool(
       const details = (): TerminalToolDetails => {
         const execution = executionError instanceof SandboxTerminalExecutionError
           ? executionError.execution : completed?.execution;
+        const stages = execution?.timings_ms;
+        if (stages?.sandbox !== undefined) timings.sandbox_ready = stages.sandbox;
+        if (stages?.command !== undefined) timings.command = stages.command;
         const timedOut = execution?.error_code === "execution_timeout" ||
           execution?.error_code === "startup_timeout" ||
           (executionError instanceof Error && executionError.message.startsWith("timeout:"));

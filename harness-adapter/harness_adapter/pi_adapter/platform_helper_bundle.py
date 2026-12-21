@@ -34,6 +34,7 @@ HELPER_SOURCE_FILES = (
     "platform/llm_config.py",
     "platform/reward_worker.py",
     "platform/inspection.py",
+    "platform/extract_zip.py",
     "platform/progress.py",
     "platform/workflows.py",
     "platform/training_data.py",
@@ -69,22 +70,27 @@ class PlatformHelperWheel:
 _wheel_lock = Lock()
 
 
-def build_platform_helper_wheel(directory: Path) -> PlatformHelperWheel:
-    # Only cache public helper bytes, never the caller's directory or credentials.
+def _helper_sources() -> tuple[str, dict[str, bytes]]:
     # Read content on every call so edits also invalidate an in-process cache.
     root = files("pyromind_common")
-    sources: dict[str, bytes] = {}
+    sources = {
+        "pyromind_common/" + relative: root.joinpath(relative).read_bytes()
+        for relative in HELPER_SOURCE_FILES
+    }
+    sources["pyromind_common/platform/_training_verifier.py"] = VERIFIER.read_bytes()
     digest = hashlib.sha256("\n".join(_REQUIREMENTS).encode())
-    for relative in HELPER_SOURCE_FILES:
-        source = root.joinpath(relative).read_bytes()
-        name = "pyromind_common/" + relative
-        sources[name] = source
+    for name, source in sources.items():
         digest.update(name.encode() + b"\0" + source + b"\0")
-    verifier = VERIFIER.read_bytes()
-    name = "pyromind_common/platform/_training_verifier.py"
-    sources[name] = verifier
-    digest.update(name.encode() + b"\0" + verifier + b"\0")
-    version = "0.1.0+" + digest.hexdigest()[:16]
+    return "0.1.0+" + digest.hexdigest()[:16], sources
+
+
+def platform_helper_version() -> str:
+    return _helper_sources()[0]
+
+
+def build_platform_helper_wheel(directory: Path) -> PlatformHelperWheel:
+    version, sources = _helper_sources()
+    # Only cache public helper bytes, never the caller's directory or credentials.
     with _wheel_lock:
         name, payload = _wheel_bytes(version, tuple(sources.items()))
     directory.mkdir(parents=True, exist_ok=True)

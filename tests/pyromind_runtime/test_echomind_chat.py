@@ -793,6 +793,10 @@ async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
                 )
                 assert "Inspect sample coverage" in json.dumps(main_requests[1])
                 assert "Check evaluation labels" in json.dumps(main_requests[2])
+                for request in main_requests[1:3]:
+                    assert "call set_preparation_plan before ending" not in json.dumps(
+                        request["messages"]
+                    )
                 await wait_for(
                     lambda: {
                         item.task_id

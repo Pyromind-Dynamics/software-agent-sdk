@@ -1,5 +1,7 @@
 import asyncio
 import base64
+from dataclasses import replace
+from functools import partial
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -7,10 +9,18 @@ import pytest
 
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxUnavailable
-from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentCommandTimeout,
+    AgentConnectionLost,
+    AgentWorkspace,
+)
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from harness_adapter.pi_adapter.protocol import SandboxEndpointError
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
+from pyromind_runtime.domain.commands import UserMessageCommand
+from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.ports.harness import SessionSpec
 
 
 @pytest.fixture
@@ -33,6 +43,53 @@ def agent_session(tmp_path, monkeypatch):
         runner=Mock(spec=PiRunnerProcess),
     )
     return adapter, session
+
+
+@pytest.mark.parametrize(("tool", "prepare_sdk"), [("terminal", True), ("read", False)])
+def test_echomind_agent_prewarms_sdk_only_for_authorized_terminals(
+    agent_session, monkeypatch, tool, prepare_sdk
+):
+    adapter, session = agent_session
+    session.context = replace(session.context, profile_id="echomind")
+    session.config.update(profile_id="echomind", tool_allowlist=[tool])
+    prewarm = Mock()
+    monkeypatch.setattr(adapter._agent_sandbox, "prewarm", prewarm)
+    adapter._prewarm_sandbox(session)
+    assert prewarm.call_args.kwargs == {"prepare_sdk": prepare_sdk}
+
+
+@pytest.mark.parametrize("reattach", [False, True])
+async def test_first_message_prewarms_an_empty_echomind_session_once(
+    agent_session, monkeypatch, tmp_path, reattach
+):
+    adapter, session = agent_session
+    context = replace(session.context, profile_id="echomind")
+    monkeypatch.setenv("LLM_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.PiRunnerProcess",
+        Mock(return_value=session.runner),
+    )
+    prewarm = Mock()
+    monkeypatch.setattr(adapter._agent_sandbox, "prewarm", prewarm)
+    spec = SessionSpec(
+        conversation_id="empty",
+        workspace_root=str(tmp_path / "empty"),
+        user_id=context.user_id,
+        profile_id="echomind",
+        tool_allowlist=("terminal",),
+        user_input_enabled=True,
+    )
+    handle = await adapter.create_session(spec, context)
+    if reattach:
+        await adapter.close(handle)
+        handle = await adapter.attach_session(spec.conversation_id, context)
+    prewarm.assert_not_called()
+    for key in ("first", "followup"):
+        command = UserMessageCommand(command_id=key, content=(TextContent(text=key),))
+        await adapter.send(handle, command, context)
+        prewarm.assert_called_once()
+        assert prewarm.call_args.kwargs == {"prepare_sdk": True}
+    await adapter.close(handle)
 
 
 async def test_routing_preserves_recorded_backend_and_never_reroutes_users(
@@ -95,8 +152,9 @@ async def test_agent_rpc_routes_output_and_cancellation_only_to_bound_instance(
             session, "sandbox.exec", {**params, **overrides}
         )
 
-    with pytest.raises(RuntimeError, match="unconfirmed"):
+    with pytest.raises(SandboxEndpointError) as stale:
         await execute(sandbox_id="other")
+    assert stale.value.code == "stale_sandbox_endpoint"
     workspace.execute_stream.assert_not_awaited()
     assert await execute() == {"exit_code": 7}
     chunks = []
@@ -117,8 +175,6 @@ async def test_agent_rpc_routes_output_and_cancellation_only_to_bound_instance(
 
 
 async def test_agent_timeout_preserves_unconfirmed_status(agent_session, monkeypatch):
-    from harness_adapter.pi_adapter.agent_workspace import AgentCommandTimeout
-
     adapter, session = agent_session
     workspace = Mock(spec=AgentWorkspace, sandbox_id="sb-chat")
     workspace.execute_stream.side_effect = AgentCommandTimeout("sensitive")
@@ -138,4 +194,49 @@ async def test_agent_timeout_preserves_unconfirmed_status(agent_session, monkeyp
         },
     )
     assert result == {"error_code": "execution_timeout"}
+    workspace.execute_stream.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (TimeoutError, "execution_timeout"),
+        (AgentConnectionLost, "connection_lost"),
+        (RuntimeError, "execution_unconfirmed"),
+    ],
+)
+async def test_agent_rpc_preserves_command_failure_without_gateway_data(
+    agent_session, monkeypatch, error, code
+):
+    adapter, session = agent_session
+    workspace = Mock(spec=AgentWorkspace, sandbox_id="sb-chat")
+    workspace.execute_stream.side_effect = error("private gateway payload")
+    monkeypatch.setattr(
+        adapter._agent_sandbox, "workspace", AsyncMock(return_value=workspace)
+    )
+    runner = PiRunnerProcess(
+        request_handler=partial(adapter._runner_request, session),
+        event_handler=AsyncMock(),
+        exit_handler=AsyncMock(),
+    )
+    write = AsyncMock()
+    monkeypatch.setattr(runner, "_write", write)
+    await runner._answer_request(
+        {
+            "method": "sandbox.exec",
+            "requestId": "test",
+            "params": {
+                "execution_id": str(uuid4()),
+                "sandbox_id": "sb-chat",
+                "env": {},
+                "command": "run",
+                "cwd": "/workspace",
+                "timeout": 10,
+            },
+        }
+    )
+    assert write.await_args is not None
+    response = write.await_args.args[0]
+    assert response["error"]["code"] == code
+    assert "private gateway payload" not in str(response)
     workspace.execute_stream.assert_awaited_once()

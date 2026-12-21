@@ -43,11 +43,11 @@ start the service with the following settings and send the cluster in the
 ```bash
 export PYROMIND_PI_TERMINAL_BACKEND=sandbox
 export PYROMIND_SANDBOX_TYPE=agent
-export PYROMIND_SANDBOX_IMAGE=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v4
+export PYROMIND_SANDBOX_IMAGE=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v5
 ./start_inference.sh
 ```
 
-New Agent sandboxes default to the `amd64-v4` image above. A conversation's
+New Agent sandboxes default to the `amd64-v5` image above. A conversation's
 `extra.sandbox.image` takes precedence over `PYROMIND_SANDBOX_IMAGE`. Leave the
 variable unset to keep the regional defaults for CUSTOM sandboxes. Changing
 the image affects newly created containers only.

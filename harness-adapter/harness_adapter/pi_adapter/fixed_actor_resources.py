@@ -13,7 +13,10 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorCommandFailed,
     ActorWorkspace,
 )
-from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentSetupCommandError,
+    AgentWorkspace,
+)
 from harness_adapter.pi_adapter.platform_helper_bundle import (
     build_platform_helper_wheel,
 )
@@ -51,8 +54,9 @@ def _prepare_cached_file(
         try:
             workspace.checked_command(activate, timeout=120)
             return
-        except RuntimeError:
-            pass
+        except (ActorCommandFailed, AgentSetupCommandError) as error:
+            if isinstance(error, ActorCommandFailed) and error.timed_out:
+                raise
     workspace.write_file(str(remote), content())
     workspace.checked_command(activate, timeout=120)
 
@@ -158,6 +162,7 @@ def prepare_actor_resources(
 
 _PREPARE_SDK = """\
 import fcntl
+import os
 import site
 import subprocess
 import sys
@@ -171,13 +176,23 @@ python = root / "bin/python"
 with open(directory + ".lock", "a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     ready = root / ".ready"
-    if not (ready.is_file() and python.is_file()):
+    if not (ready.is_file() and python.is_file() and os.access(python, os.X_OK)):
+        ready.unlink(missing_ok=True)
         venv.EnvBuilder(symlinks=True, with_pip=False).create(root)
         packages = Path(site.getsitepackages([directory])[0])
+        # Keep the image's protobuf and its native upb extension together.
+        fallback = root / "portable-protobuf"
         with zipfile.ZipFile(wheel) as bundle:
-            bundle.extractall(packages)
+            portable = ("google/protobuf/", "google/_upb/", "protobuf-")
+            for name in bundle.namelist():
+                dest = fallback if name.startswith(portable) else packages
+                bundle.extract(name, dest)
         paths = [site.getsitepackages(["/opt/pyromind/" + env])[0]
                  for env in ("sdk-venv", "dataflow-venv")]
+        # Even a trailing regular google._upb package masks the native namespace.
+        if not any((Path(p) / "google/protobuf/__init__.py").is_file()
+                   for p in paths):
+            paths.append(str(fallback))
         (packages / "actor-image.pth").write_text("\\n".join(paths) + "\\n")
         check = (
             "import sys; from importlib.metadata import version; "
@@ -193,6 +208,14 @@ with open(directory + ".lock", "a") as lock:
 """
 
 
+def actor_sdk_version(helper_version: str, protobuf_version: str) -> str:
+    return f"{PLATFORM_SDK_VERSION}-{helper_version}-{protobuf_version}-purepb1"
+
+
+def actor_sdk_directory(version: str) -> str:
+    return f"/tmp/pyromind-actor-sdk-bundle-v3-{version}"
+
+
 def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
     with tempfile.TemporaryDirectory() as directory:
         bundle = build_platform_helper_wheel(Path(directory))
@@ -203,7 +226,7 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
         protobuf_files = protobuf.files
         if not protobuf_files:
             raise RuntimeError("Missing protobuf sources for the Actor SDK")
-        version = f"{sdk.version}-{bundle.version}-{protobuf.version}-purepb1"
+        version = actor_sdk_version(bundle.version, protobuf.version)
         archive = Path(directory) / f"actor-sdk-{version}.zip"
 
         def content() -> bytes:
@@ -246,7 +269,7 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
             PurePosixPath(workspace.storage_path + PYROMIND_AGENT_RESOURCES_ROOT)
             / archive.name
         )
-        sdk_dir = f"/tmp/pyromind-actor-sdk-bundle-{version}"
+        sdk_dir = actor_sdk_directory(version)
         try:
             _prepare_cached_file(
                 workspace,

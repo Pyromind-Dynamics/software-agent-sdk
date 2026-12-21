@@ -7,21 +7,31 @@ import hashlib
 import logging
 import os
 import secrets
+import shlex
 import tempfile
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from filelock import AsyncFileLock
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import ResourceConfig, VolumeMount
+from pyromind_sdk.rift.errors import RiftMisconfigured, RiftUnavailable
 
 from harness_adapter.pi_adapter.agent_sandbox_client import (
     AgentSandbox,
     AgentSandboxClient,
 )
-from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace, SandboxActivity
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentConnectionUnavailable,
+    AgentSetupCommandError,
+    AgentWorkspace,
+    SandboxActivity,
+)
 from harness_adapter.pi_adapter.business_tool_host import (
     ToolExecutionContext,
     _auth_token,
@@ -32,10 +42,15 @@ from harness_adapter.pi_adapter.fixed_actor import (
     actor_workspace_path,
     prepare_actor_workspace,
 )
-from harness_adapter.pi_adapter.fixed_actor_resources import prepare_actor_sdk
+from harness_adapter.pi_adapter.fixed_actor_resources import (
+    actor_sdk_directory,
+    actor_sdk_version,
+    prepare_actor_sdk,
+)
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.platform_helper_bundle import (
     build_platform_helper_wheel,
+    platform_helper_version,
 )
 from harness_adapter.pi_adapter.protocol import (
     SandboxAuthorizationRequired,
@@ -58,15 +73,65 @@ from pyromind_common.tools.utils.platform_env import platform_cluster_target
 
 logger = logging.getLogger(__name__)
 _POLL_SECONDS = 3
+_CONNECT_DELAYS = (1, 2)
 _START_SECONDS = 600
 DEFAULT_AGENT_IMAGE = (
     "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/"
-    "pyromind-sandbox-all-in-one:amd64-v4"
+    "pyromind-sandbox-all-in-one:amd64-v5"
 )
 
 
 class AgentSandboxUnavailable(SandboxEndpointError):
     code = "agent_sandbox_unavailable"
+
+
+class _RiftCredentialsPending(ConnectionError):
+    """The instance is running but its Rift credentials are not available yet."""
+
+
+def _failure_reason(error: Exception) -> str:
+    # Gateway and API messages may include credentials or command contents.
+    reason = type(error).__name__
+    if isinstance(error, PyroMindAPIError) and isinstance(error.status_code, int):
+        return f"{reason} http_status={error.status_code}"
+    if isinstance(error, AgentSetupCommandError):
+        return f"{reason} exit_code={error.exit_code}"
+    return reason
+
+
+def _preparation_failure(
+    error: Exception, key: str, stage: str, sandbox_id: str | None, attempt: int = 1
+) -> AgentSandboxUnavailable:
+    detail = f"stage={stage} reason={_failure_reason(error)} attempt={attempt}"
+    origin = error.__traceback__
+    while origin and origin.tb_next:
+        origin = origin.tb_next
+    logger.warning(
+        "agent_sandbox.prepare_failed conversation_id=%s sandbox_id=%s %s source=%s",
+        key,
+        sandbox_id,
+        detail,
+        origin.tb_frame.f_code.co_name if origin else None,
+    )
+    return AgentSandboxUnavailable(f"Agent sandbox preparation failed ({detail})")
+
+
+@contextmanager
+def _preparing(key: str, stage: str, sandbox_id: str | None = None) -> Iterator[None]:
+    try:
+        yield
+    except SandboxEndpointError:
+        raise
+    except Exception as error:
+        raise _preparation_failure(error, key, stage, sandbox_id) from None
+
+
+def _retry_connection(error: Exception) -> bool:
+    if isinstance(error, PyroMindAPIError):
+        return error.status_code in {502, 503, 504}
+    if isinstance(error, RiftMisconfigured):
+        return False
+    return isinstance(error, (ConnectionError, TimeoutError, RiftUnavailable))
 
 
 @dataclass(slots=True)
@@ -75,9 +140,16 @@ class _Binding:
     workspace: AgentWorkspace
     base_url: str
     attachment_id: str
-    sdk_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    sdk_task: asyncio.Task[str] | None = None
+    sdk_version: str | None = None
     python: str | None = None
     debug_path: str | None = None
+
+    def sdk_finished(self, task: asyncio.Task[str]) -> None:
+        self.sdk_task = None
+        if not task.cancelled():
+            # The last waiter may have been cancelled while the thread ran.
+            task.exception()
 
 
 def _client(context: ToolExecutionContext) -> AgentSandboxClient:
@@ -133,8 +205,14 @@ async def _wait(
     async with asyncio.timeout(_START_SECONDS):
         while sandbox.status != target:
             if sandbox.status not in intermediate:
+                status = (
+                    sandbox.status
+                    if sandbox.status in {"failed", "error"}
+                    else "unexpected"
+                )
                 raise AgentSandboxUnavailable(
-                    f"Sandbox {sandbox.id} did not reach {target} ({sandbox.status})"
+                    f"Sandbox {sandbox.id} did not reach {target} "
+                    f"(stage=wait_{target} status={status})"
                 )
             await asyncio.sleep(_POLL_SECONDS)
             sandbox = await asyncio.to_thread(client.get, sandbox.id)
@@ -177,10 +255,24 @@ async def _lookup(
     return current
 
 
-def _prepare_sdk(workspace: AgentWorkspace, cluster: str) -> str:
-    probe = workspace.execute_command("test -x /opt/pyromind/sdk-venv/bin/python")
-    if probe.exit_code == 0:
+def _sdk_version() -> str:
+    return actor_sdk_version(platform_helper_version(), version("protobuf"))
+
+
+def _prepare_sdk(workspace: AgentWorkspace, cluster: str, revision: str) -> str:
+    directory = actor_sdk_directory(revision)
+    root = shlex.quote(directory)
+    probe = workspace.checked_command(
+        "if ! test -x /opt/pyromind/sdk-venv/bin/python; then echo bootstrap; "
+        f"elif test -f {root}/.ready && test -f {root}/bin/python "
+        f"&& test -x {root}/bin/python; then echo ready; else echo activate; fi"
+    ).strip()
+    if probe == "ready":
+        return f"{directory}/bin/python"
+    if probe == "activate":
         return prepare_actor_sdk(workspace)
+    if probe != "bootstrap":
+        raise RuntimeError("Unexpected SDK environment probe response")
     with tempfile.TemporaryDirectory() as directory:
         bundle = build_platform_helper_wheel(Path(directory))
         folder = f"{workspace.working_dir}/.sdk-helpers"
@@ -218,6 +310,14 @@ class AgentSandboxExecutionManager:
     def _cancel_idle_pause(self, key: str) -> None:
         if task := self._idle_tasks.pop(key, None):
             task.cancel()
+
+    async def _detach(self, key: str) -> None:
+        binding = self._bindings.get(key)
+        if binding and binding.sdk_task:
+            await asyncio.shield(
+                asyncio.gather(binding.sdk_task, return_exceptions=True)
+            )
+        self._bindings.pop(key, None)
 
     def _claim(
         self,
@@ -384,6 +484,65 @@ class AgentSandboxExecutionManager:
             return None
         return binding.workspace
 
+    async def _connect_workspace(
+        self,
+        key: str,
+        client: AgentSandboxClient,
+        current: AgentSandbox,
+        activity: SandboxActivity,
+        pending: dict[str, Any] | None,
+    ) -> AgentWorkspace:
+        sid = current.id
+        attempt = 1
+        while True:
+            stage = "rift_credentials"
+            try:
+                if current.rift_password is None and current.rift_enabled is not False:
+                    current = await asyncio.to_thread(client.get, sid)
+                if current.rift_enabled is False:
+                    raise AgentSandboxUnavailable(
+                        "Agent sandbox unavailable (stage=connect reason=rift_disabled)"
+                    )
+                if current.rift_password is None:
+                    raise _RiftCredentialsPending()
+                stage = "connect"
+                workspace = AgentWorkspace(
+                    working_dir=actor_workspace_path(key),
+                    client=await client.connect(current),
+                    activity=activity,
+                )
+                stage = "workspace"
+                await asyncio.to_thread(
+                    prepare_actor_workspace, workspace, pending or {}, self._roots
+                )
+                return workspace
+            except SandboxEndpointError:
+                raise
+            except Exception as error:
+                # Staging may already have copied a fork or written a workflow.
+                retryable = (
+                    not pending and isinstance(error, AgentConnectionUnavailable)
+                    if stage == "workspace"
+                    else _retry_connection(error)
+                )
+                if not retryable or attempt > len(_CONNECT_DELAYS):
+                    raise _preparation_failure(
+                        error, key, stage, sid, attempt
+                    ) from None
+                delay = _CONNECT_DELAYS[attempt - 1]
+                logger.warning(
+                    "agent_sandbox.retry conversation_id=%s sandbox_id=%s "
+                    "stage=%s reason=%s attempt=%d delay_s=%s",
+                    key,
+                    sid,
+                    stage,
+                    _failure_reason(error),
+                    attempt,
+                    delay,
+                )
+            attempt += 1
+            await asyncio.sleep(delay)
+
     async def _attach(
         self,
         context: ToolExecutionContext,
@@ -411,14 +570,18 @@ class AgentSandboxExecutionManager:
         ):
             cached.workspace.activity.touch()
             return cached
-        self._bindings.pop(key, None)
-        client = await asyncio.to_thread(self._client_factory, context)
-        current = await _lookup(client, files, record)
+        started = monotonic()
+        await self._detach(key)
+        with _preparing(key, "lookup"):
+            client = await asyncio.to_thread(self._client_factory, context)
+            current = await _lookup(client, files, record)
         if current and current.id == replace_id:
-            await self._stop(client, current, files, delete=True)
+            with _preparing(key, "replace", current.id):
+                await self._stop(client, current, files, delete=True)
             current = None
         if current is None:
-            current = await self._create(client, context, files)
+            with _preparing(key, "create"):
+                current = await self._create(client, context, files)
         activity = (
             cached.workspace.activity
             if cached and cached.workspace.sandbox_id == current.id
@@ -426,21 +589,18 @@ class AgentSandboxExecutionManager:
         )
         record = _record(context, files)
         attachment_id = self._watch_idle(key, files, client, activity, record)
-        await context.record_resource("sandbox", current.id)
+        with _preparing(key, "record_resource", current.id):
+            await context.record_resource("sandbox", current.id)
         if current.status in {"pausing", "stopping"}:
-            current = await _wait(client, current, "stopped")
+            with _preparing(key, "wait_stopped", current.id):
+                current = await _wait(client, current, "stopped")
         if current.status == "stopped":
-            current = await asyncio.to_thread(client.resume, current.id)
-        current = await _wait(client, current, "running")
-        if not current.rift_password:
-            current = await asyncio.to_thread(client.get, current.id)
-        workspace = AgentWorkspace(
-            working_dir=actor_workspace_path(key),
-            client=await client.connect(current),
-            activity=activity,
-        )
-        await asyncio.to_thread(
-            prepare_actor_workspace, workspace, pending or {}, self._roots
+            with _preparing(key, "resume", current.id):
+                current = await asyncio.to_thread(client.resume, current.id)
+        with _preparing(key, "wait_running", current.id):
+            current = await _wait(client, current, "running")
+        workspace = await self._connect_workspace(
+            key, client, current, activity, pending
         )
         ready = _record(context, files)
         if ready.get("sandbox_id") != current.id:
@@ -452,6 +612,15 @@ class AgentSandboxExecutionManager:
         activity.touch()
         binding = _Binding(fingerprint, workspace, client.base_url, attachment_id)
         self._bindings[key] = binding
+        logger.info(
+            "agent_sandbox.attach conversation_id=%s sandbox_id=%s "
+            "refresh=%s replace=%s duration_ms=%d",
+            key,
+            current.id,
+            refresh,
+            replace_id is not None,
+            (monotonic() - started) * 1000,
+        )
         return binding
 
     async def ensure(
@@ -467,7 +636,7 @@ class AgentSandboxExecutionManager:
             raise AgentSandboxUnavailable(
                 "Replacement requires the previous sandbox ID"
             )
-        try:
+        with _preparing(context.conversation_id, "attach"):
             async with _lock(files):
                 binding = await self._attach(
                     context,
@@ -475,16 +644,6 @@ class AgentSandboxExecutionManager:
                     refresh=refresh,
                     replace_id=replace_id if replace else None,
                 )
-        except SandboxEndpointError:
-            raise
-        except PyroMindAPIError as error:
-            raise AgentSandboxUnavailable(
-                f"Agent sandbox API failed ({error.status_code}, {error.error_code})"
-            ) from None
-        except Exception as error:
-            raise AgentSandboxUnavailable(
-                f"Agent sandbox preparation failed ({type(error).__name__})"
-            ) from None
         workspace = binding.workspace
         return {
             "sandbox_type": "agent",
@@ -506,22 +665,58 @@ class AgentSandboxExecutionManager:
         return binding.workspace.working_dir if binding else None
 
     async def sdk_python(
-        self, context: ToolExecutionContext, files: PiSessionFiles
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        prewarm: bool = False,
     ) -> str:
         async with _lock(files):
             binding = await self._attach(context, files)
-        # Preparing dependencies must not hold the conversation file lock:
-        # a local command can run through its own Rift tunnel in parallel.
-        async with binding.sdk_lock:
-            if not binding.python:
-                async with binding.workspace.activity.using():
+            if binding.sdk_task is None:
+                binding.sdk_task = asyncio.create_task(
+                    self._activate_sdk(binding, context, prewarm)
+                )
+                binding.sdk_task.add_done_callback(binding.sdk_finished)
+            task = binding.sdk_task
+        # Keep file tools available during activation. Cancelling a waiter cannot
+        # stop the worker thread, so the binding owns it until detach.
+        return await asyncio.shield(task)
+
+    async def _activate_sdk(
+        self, binding: _Binding, context: ToolExecutionContext, prewarm: bool
+    ) -> str:
+        async with binding.workspace.activity.using():
+            revision = await asyncio.to_thread(_sdk_version)
+            if binding.python and binding.sdk_version == revision:
+                return binding.python
+            started = monotonic()
+            binding.python = None
+            try:
+                with _preparing(
+                    context.conversation_id, "sdk", binding.workspace.sandbox_id
+                ):
                     python = await asyncio.to_thread(
-                        _prepare_sdk, binding.workspace, _execution_target(context)[1]
+                        _prepare_sdk,
+                        binding.workspace,
+                        _execution_target(context)[1],
+                        revision,
                     )
                 if self._bindings.get(context.conversation_id) is not binding:
                     raise AgentSandboxUnavailable("Sandbox changed during SDK setup")
                 binding.python = python
-            return binding.python
+                binding.sdk_version = revision
+                return binding.python
+            finally:
+                logger.info(
+                    "platform_sdk.activation conversation_id=%s sandbox_id=%s "
+                    "prewarm=%s success=%s duration_ms=%d",
+                    context.conversation_id,
+                    binding.workspace.sandbox_id,
+                    prewarm,
+                    binding.python is not None,
+                    (monotonic() - started) * 1000,
+                )
 
     async def debug_state_path(
         self,
@@ -570,7 +765,7 @@ class AgentSandboxExecutionManager:
             try:
                 if prepare_sdk:
                     # Warm only the interpreter, never credentials or project state.
-                    await self.sdk_python(context, files)
+                    await self.sdk_python(context, files, prewarm=True)
                 else:
                     await self.ensure(context, files)
             except Exception as error:
@@ -593,11 +788,11 @@ class AgentSandboxExecutionManager:
         async with _lock(files):
             if not files.load_sandbox():
                 self._cancel_idle_pause(key)
-                self._bindings.pop(key, None)
+                await self._detach(key)
                 self._managed.pop(key, None)
                 return
             record = _record(context, files)
-            self._bindings.pop(key, None)
+            await self._detach(key)
             managed = self._managed.get(key)
             if managed and managed[2] != record.get("attachment_id"):
                 self._managed.pop(key, None)
@@ -658,6 +853,7 @@ class AgentSandboxExecutionManager:
                     record = files.load_sandbox()
                     if not record or record.get("attachment_id") != attachment_id:
                         return
+                    await self._detach(key)
                     current = await _lookup(client, files, record)
                     if current:
                         await self._stop(client, current, files, delete=True)

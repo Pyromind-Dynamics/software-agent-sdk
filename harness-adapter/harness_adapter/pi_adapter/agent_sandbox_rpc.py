@@ -10,10 +10,20 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
-from harness_adapter.pi_adapter.agent_workspace import AgentCommandTimeout
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentCommandTimeout,
+    AgentConnectionLost,
+)
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from harness_adapter.pi_adapter.protocol import SandboxEndpointError
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
+
+
+class _CommandError(SandboxEndpointError):
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(f"Agent sandbox command failed ({code})")
 
 
 class _Command(BaseModel):
@@ -65,12 +75,24 @@ class AgentSandboxCalls:
                 )
 
         async def run() -> int:
-            workspace = await manager.workspace(context, files)
+            try:
+                workspace = await manager.workspace(context, files)
+            except Exception:
+                raise _CommandError("preparation_failed") from None
             if workspace.sandbox_id != request.sandbox_id:
-                raise PermissionError("Stale sandbox endpoint")
-            return await workspace.execute_stream(
-                request.command, request.cwd, request.env, request.timeout, output
-            )
+                raise _CommandError("stale_sandbox_endpoint")
+            try:
+                return await workspace.execute_stream(
+                    request.command, request.cwd, request.env, request.timeout, output
+                )
+            except AgentCommandTimeout:
+                raise
+            except TimeoutError:
+                raise _CommandError("execution_timeout") from None
+            except AgentConnectionLost:
+                raise _CommandError("connection_lost") from None
+            except Exception:
+                raise _CommandError("execution_unconfirmed") from None
 
         if key in self._calls:
             raise ValueError("Duplicate sandbox execution ID")
@@ -86,9 +108,5 @@ class AgentSandboxCalls:
             if (caller := asyncio.current_task()) and caller.cancelling():
                 raise
             raise RuntimeError("Agent sandbox command cancelled") from None
-        except Exception as error:
-            raise RuntimeError(
-                f"Agent sandbox command unconfirmed ({type(error).__name__})"
-            ) from None
         finally:
             self._calls.pop(key, None)

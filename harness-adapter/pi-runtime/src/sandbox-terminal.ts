@@ -1496,6 +1496,25 @@ export class SandboxTerminalOperations implements BashOperations {
 
 }
 
+class TerminalClock {
+  private readonly durations = { queue: 0, sandbox: 0, sdk: 0, command: 0 };
+  private readonly start = Math.round(performance.now());
+  private since = this.start;
+  phase: keyof typeof this.durations = "queue";
+
+  enter(next: keyof typeof this.durations): void {
+    const now = Math.round(performance.now());
+    this.durations[this.phase] += now - this.since;
+    this.phase = next;
+    this.since = now;
+  }
+
+  record(execution: TerminalExecutionEvidence): void {
+    this.enter(this.phase);
+    execution.timings_ms = { ...execution.timings_ms, ...this.durations, total: this.since - this.start };
+  }
+}
+
 /**
  * Resolves the sandbox endpoint on first use and serializes every call through
  * one terminal session, so concurrent tool calls never interleave TTY output.
@@ -1520,18 +1539,34 @@ export class LazySandboxTerminalOperations implements BashOperations {
     private readonly options: SandboxTerminalOptions = {},
   ) {}
 
-  exec(
+  async exec(
     command: string,
     cwd: string,
     options: TerminalExecOptions,
+    hooks?: {
+      prepareSdk?: (signal?: AbortSignal) => Promise<Pick<TerminalExecOptions, "env" | "onData"> & { command: string }>;
+      onPhase: (phase: "sandbox" | "command") => void;
+    },
   ): Promise<TerminalExecResult> {
     options = {
       ...options,
       signal: options.signal ? AbortSignal.any([options.signal, this.lifetime.signal]) : this.lifetime.signal,
     };
+    const clock = new TerminalClock();
     const run = async (): Promise<TerminalExecResult> => {
       for (let attempt = 0; ; attempt += 1) {
+        clock.enter("sandbox");
+        hooks?.onPhase("sandbox");
         const endpoint = await this.resolveEndpoint(options);
+        // A queued command or a pre-launch retry may now target a new sandbox.
+        if (hooks?.prepareSdk) {
+          clock.enter("sdk");
+          const prepared = await hooks.prepareSdk(options.signal);
+          command = prepared.command;
+          options = { ...options, env: prepared.env, onData: prepared.onData };
+        }
+        clock.enter("command");
+        hooks?.onPhase("command");
         if ("agent" in endpoint) {
           return endpoint.agent.exec(this.endpoints, endpoint, command, resolveCwd(endpoint.workspacePath, cwd), options);
         }
@@ -1580,7 +1615,28 @@ export class LazySandboxTerminalOperations implements BashOperations {
       timeoutError: () => terminalQueueTimeout(queueTimeoutMs),
     });
     this.tail = queued.tail;
-    return queued.result;
+    try {
+      const result = await queued.result;
+      clock.record(result.execution);
+      return result;
+    } catch (error) {
+      if (error instanceof SandboxTerminalExecutionError) {
+        clock.record(error.execution);
+      } else if (clock.phase === "sdk") {
+        const failure = new SandboxTerminalExecutionError(
+          error instanceof Error ? error.message : String(error),
+          {
+            execution_id: randomUUID(), remote_run_dir: "", phase: "environment",
+            started: false, stopped: true,
+            error_code: options.signal?.aborted ? "aborted" : "sdk_preparation_failed",
+          },
+          { cause: error },
+        );
+        clock.record(failure.execution);
+        throw failure;
+      }
+      throw error;
+    }
   }
 
   async disconnect(): Promise<void> {

@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from pyromind_agent_server.profiles import (
@@ -19,7 +21,13 @@ from .test_preparation import preparation_setup as preparation_setup
 @pytest.mark.parametrize("model", ["gpt-5", "deepseek/deepseek-v4.1-flash-1017"])
 def test_distribution_task_routing(model):
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
-    assert "distribution_analysis" in profile.instructions
+    planning = Path(__file__).resolve().parents[2] / ".agents/skills"
+    assert "model-evaluation-preparation" in profile.instructions
+    assert (
+        "distribution_analysis"
+        in (planning / "model-evaluation-preparation/SKILL.md").read_text()
+    )
+    assert "distribution_analysis" not in profile.instructions
     assert "distribution-analysis.md" in (
         profile.development_product_instructions or ""
     )

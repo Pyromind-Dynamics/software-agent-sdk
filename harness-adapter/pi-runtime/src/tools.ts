@@ -313,7 +313,6 @@ async function createSandboxTools(
     };
     const tools = createSandboxLaneTools(peer, laneWorkspace, access, fileClient, {
       ...options,
-      prepareAgent: signal => endpoints.prepareAgent(signal),
       platformSdkEnvironment: owner === "main" ? options.platformSdkEnvironment : undefined,
     });
     return { tools, access, terminal };
@@ -330,7 +329,7 @@ function createSandboxLaneTools(
   sandboxCwd: string,
   access: ExecutionAccess,
   fileClient: FallbackSandboxFileClient,
-  options: CreateToolsOptions & { prepareAgent: (signal?: AbortSignal) => Promise<void> },
+  options: CreateToolsOptions,
 ): AgentTool[] {
   // The Pi file tool keeps a probe cache. Keep it within a single call and
   // pass the caller's abort signal through both file transports.
@@ -349,7 +348,6 @@ function createSandboxLaneTools(
   const edit = fileTool((files) => createCodingEditTool(sandboxCwd, { operations: files.edit }));
   const terminal = createTerminalTool(sandboxCwd, {
     operations: access.operations,
-    prepareAgent: options.prepareAgent,
     environmentProvider: options.platformSdkEnvironment,
     interpreterProvider: options.platformSdkEnvironment ? options.interpreterProvider : undefined,
     exposeSessionEnvironment: false,

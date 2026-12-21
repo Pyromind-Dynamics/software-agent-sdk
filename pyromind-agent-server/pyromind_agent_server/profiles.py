@@ -125,15 +125,15 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=87,
+    configuration_version=89,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,
     harness_id="pi",
-    instructions="Prepare the requested execution as EchoMind. Keep internal "
-    "agent names and routing out of replies.\n\n" + PREPARATION_GUIDANCE,
+    instructions="You are EchoMind. Keep internal agent names and routing "
+    "out of replies.\n\n" + PREPARATION_GUIDANCE,
     development_product_instructions=ECHOMIND_MANAGER_PROFILE.system_prompt,
     tool_allowlist=_PREPARATION_TOOLS,
     skill_allowlist=_PREPARATION_SKILLS,

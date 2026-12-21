@@ -7,11 +7,18 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
 from pyromind_sdk.rift import RiftWsClient, load_rift_config
+from pyromind_sdk.rift.errors import (
+    RiftMisconfigured,
+    RiftPermissionDenied,
+    RiftUnauthenticated,
+    RiftUnavailable,
+)
 
 from harness_adapter.pi_adapter import agent_workspace
 from harness_adapter.pi_adapter.agent_workspace import _TRANSFER, AgentWorkspace
@@ -66,6 +73,9 @@ async def test_agent_rift_exec_requires_exit_and_never_replays() -> None:
     async with _workspace(execute) as workspace:
         result = await asyncio.to_thread(workspace.execute_command, "sync")
         assert (result.exit_code, result.stdout, result.stderr) == (7, "out", "err")
+        with pytest.raises(agent_workspace.AgentSetupCommandError) as failed:
+            await asyncio.to_thread(workspace.checked_command, "checked")
+        assert failed.value.exit_code == 7
         assert (
             await workspace.execute_stream(
                 "stream", "sub", {"VAR": "value"}, 5, receive
@@ -74,11 +84,13 @@ async def test_agent_rift_exec_requires_exit_and_never_replays() -> None:
         )
         assert chunks == [b"out", b"err"]
         for command in ("disconnect", "sensitive-command"):
-            with pytest.raises(RuntimeError, match="unconfirmed") as exc:
+            with pytest.raises(agent_workspace.AgentConnectionLost) as exc:
                 await workspace.execute_stream(command, "/workspace", {}, 5, receive)
+            assert type(exc.value) is agent_workspace.AgentConnectionLost
+            assert "unconfirmed" in str(exc.value)
             assert "test-cred" not in str(exc.value)
             assert command not in str(exc.value)
-    assert commands == ["sync", "stream", "disconnect", "sensitive-command"]
+    assert commands == ["sync", "checked", "stream", "disconnect", "sensitive-command"]
 
 
 async def test_agent_rift_closes_tunnel_on_timeout_and_cancel() -> None:
@@ -108,6 +120,29 @@ async def test_agent_rift_closes_tunnel_on_timeout_and_cancel() -> None:
         with pytest.raises(asyncio.CancelledError):
             await task
         await closed.wait()
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (TimeoutError, agent_workspace.AgentConnectionLost),
+        (ConnectionError, agent_workspace.AgentConnectionLost),
+        (RiftUnavailable, agent_workspace.AgentConnectionUnavailable),
+        (RiftMisconfigured, agent_workspace.AgentRiftMisconfigured),
+        (RiftUnauthenticated, agent_workspace.AgentRiftAccessDenied),
+        (RiftPermissionDenied, agent_workspace.AgentRiftAccessDenied),
+    ],
+)
+async def test_rift_open_failure_classifies_only_safe_retries(failure, expected):
+    client = Mock(spec=RiftWsClient)
+    client.open_exec.side_effect = failure("private gateway payload")
+    workspace = AgentWorkspace("/workspace", client)
+    with pytest.raises(expected) as exc:
+        await workspace.execute_stream("pwd", ".", {}, 60, asyncio.Queue[bytes]().put)
+    assert type(exc.value) is expected
+    assert "private gateway payload" not in str(exc.value)
+    assert not workspace.connected
+    client.open_exec.assert_awaited_once()
 
 
 async def test_silent_command_resets_idle_deadline_on_completion(monkeypatch):
@@ -185,8 +220,11 @@ async def test_agent_rift_binary_file_round_trip(tmp_path: Path) -> None:
         with pytest.raises(ValueError):
             await asyncio.to_thread(workspace.write_file, "/workspace/../out", b"x")
         (root / "link").symlink_to(tmp_path, target_is_directory=True)
-        with pytest.raises(RuntimeError, match="transfer failed"):
+        with pytest.raises(
+            agent_workspace.AgentSetupCommandError, match="transfer failed"
+        ) as failed:
             await asyncio.to_thread(workspace.write_file, "/workspace/link/out", b"x")
+        assert failed.value.exit_code == 1
         assert not (tmp_path / "out").exists()
 
 

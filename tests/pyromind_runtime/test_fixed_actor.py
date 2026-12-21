@@ -10,9 +10,15 @@ import httpx
 import pytest
 
 from harness_adapter.pi_adapter.actor_workspace import (
+    ActorCommandFailed,
     ActorStartupUnconfirmed,
     ActorTransport,
     ActorWorkspace,
+)
+from harness_adapter.pi_adapter.agent_workspace import (
+    AgentConnectionLost,
+    AgentConnectionUnavailable,
+    AgentWorkspace,
 )
 from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.fixed_actor import (
@@ -235,20 +241,41 @@ def test_actor_initial_receipt_recovery_waits_only_for_unconfirmed_registration(
     assert len(launches) == 1
 
 
-def test_uncertain_sdk_activation_does_not_reinstall_or_repeat_the_command():
-    error = ActorStartupUnconfirmed(
-        "run-a",
-        httpx.ReadTimeout("unconfirmed receipt"),
-    )
-    workspace = Mock(spec=ActorWorkspace)
+@pytest.mark.parametrize(
+    ("workspace_type", "error"),
+    [
+        (
+            ActorWorkspace,
+            ActorStartupUnconfirmed("run-a", httpx.ReadTimeout("unconfirmed receipt")),
+        ),
+        (
+            ActorWorkspace,
+            ActorCommandFailed(
+                CommandResult(
+                    command="activate",
+                    exit_code=-1,
+                    stdout="",
+                    stderr="",
+                    timeout_occurred=True,
+                )
+            ),
+        ),
+        (AgentWorkspace, AgentConnectionUnavailable("handshake")),
+        (AgentWorkspace, AgentConnectionLost("stream")),
+    ],
+)
+def test_uncertain_sdk_activation_does_not_reinstall_or_repeat_the_command(
+    workspace_type, error
+):
+    workspace = Mock(spec=workspace_type)
     workspace.checked_command.side_effect = ["cached", error]
     content = Mock(return_value=b"wheel")
-    with pytest.raises(ActorStartupUnconfirmed):
+    with pytest.raises(type(error)):
         _prepare_cached_file(
             workspace, PurePosixPath("/workspace/helper.whl"), content, ["activate"]
         )
     assert workspace.checked_command.call_count == 2
-    workspace.transport.write_file.assert_not_called()
+    workspace.write_file.assert_not_called()
     content.assert_not_called()
 
 

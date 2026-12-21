@@ -119,14 +119,17 @@ export function resolveModel(
     isOfficialOpenAIBaseUrl(config.baseUrl) ? template!.api : "openai-completions"
   );
   const contextWindow = config.contextWindow ?? 128_000;
+  const isSol = config.provider === "openai" && config.modelId === "gpt-6.2-sol";
   return {
     api,
     provider: config.provider,
     id: config.modelId,
     name: config.modelId,
     baseUrl: config.baseUrl,
-    reasoning: false,
-    input: ["text"],
+    reasoning: isSol,
+    input: isSol ? ["text", "image"] : ["text"],
+    // Pi otherwise changes the gateway's system role to developer when reasoning is enabled.
+    ...(isSol ? { compat: { supportsDeveloperRole: false } } : {}),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
     maxTokens: contextWindow,
