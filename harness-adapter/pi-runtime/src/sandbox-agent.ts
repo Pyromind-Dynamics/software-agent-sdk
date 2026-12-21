@@ -96,12 +96,17 @@ export class AgentSandbox {
         { ...failure, phase: "observing", started: true, stopped: false, error_code: code },
       );
     }
-    endpoints.replaceSandbox(request, endpoint.sandboxId);
+    const reason = options.signal?.aborted ? "aborted"
+      : code === "connection_lost" ? "connection_lost" : "execution_unconfirmed";
+    if (reason === "aborted") {
+      endpoints.replaceSandbox(request, endpoint.sandboxId);
+    } else {
+      // A lost acknowledgement can leave the command running on the original sandbox.
+      endpoints.invalidate(request);
+    }
     if (signal.aborted) {
       void this.peer.request("sandbox.cancel", { execution_id: id }, AbortSignal.timeout(5000)).catch(() => {});
     }
-    const reason = options.signal?.aborted ? "aborted"
-      : code === "connection_lost" ? "connection_lost" : "execution_unconfirmed";
     const detail = deadline.aborted ? "RPC deadline expired without an acknowledgement. " : "";
     throw new SandboxTerminalExecutionError(`${detail}Sandbox command outcome unconfirmed (${reason}). Do not replay.`, {
       ...failure, phase: "observing", started: true, stopped: false, error_code: reason,

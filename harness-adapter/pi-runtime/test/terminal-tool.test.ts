@@ -6,7 +6,7 @@ import test from "node:test";
 import { createLocalBashOperations } from "@earendil-works/pi-coding-agent";
 import { createTerminalTool } from "../src/terminal-tool.js";
 import { AgentSandbox } from "../src/sandbox-agent.js";
-import { SandboxEndpointSession } from "../src/sandbox-operations.js";
+import { SandboxEndpointSession, type SandboxEndpointRequest } from "../src/sandbox-operations.js";
 import {
   LazySandboxTerminalOperations, SandboxTerminalExecutionError, type TerminalExecutionEvidence,
 } from "../src/sandbox-terminal.js";
@@ -122,10 +122,10 @@ test("terminal preserves native streaming and full output metadata even on a fai
   }
 });
 
-test("queued commands get the replacement sandbox's SDK and separate timings even on failure", async (t) => {
+test("queued commands use the refreshed sandbox's SDK after a disconnect", async (t) => {
   let now = 0;
   t.mock.method(performance, "now", () => now);
-  let sandbox = 0;
+  const requests: SandboxEndpointRequest[] = [];
   const commands: unknown[] = [];
   const agent = new AgentSandbox({
     async request(method, params) {
@@ -139,9 +139,9 @@ test("queued commands get the replacement sandbox's SDK and separate timings eve
   });
   const endpoints = new SandboxEndpointSession(async (request) => {
     now += 7;
-    if (sandbox === 1) assert.equal(request.replaceSandboxId, "sb-1");
+    requests.push(request);
     return {
-      agent, sandboxId: "sb-" + ++sandbox, baseUrl: "https://example.invalid",
+      agent, sandboxId: "sb-" + requests.length, baseUrl: "https://example.invalid",
       workspacePath: "/workspace/chat", storagePath: "/workspace",
     };
   });
@@ -150,11 +150,11 @@ test("queued commands get the replacement sandbox's SDK and separate timings eve
     environmentProvider: async () => {
       now += 5;
       if (commands.length === 2) throw new Error("SDK unavailable");
-      return { PYROMIND_SDK_PYTHON: "/tmp/sdk-" + sandbox };
+      return { PYROMIND_SDK_PYTHON: "/tmp/sdk-" + requests.length };
     },
     interpreterProvider: async () => {
       now += 3;
-      return { PYROMIND_SDK_PYTHON: "/tmp/offline-" + sandbox };
+      return { PYROMIND_SDK_PYTHON: "/tmp/offline-" + requests.length };
     },
     spawnHook: ({ command }) => ({ command, cwd: ".", env: {} }),
   });
@@ -166,6 +166,7 @@ test("queued commands get the replacement sandbox's SDK and separate timings eve
     tool.execute("second", { command: "two" }),
   ]);
   assert.equal(lost.details.error_code, "connection_lost");
+  assert.deepEqual(requests, [{ refresh: false }, { refresh: true }]);
   assert.equal(done.details.exitCode, 0);
   const stages = { permission: 2, sandbox: 7, sdk: 5, command: 11, sandbox_exec: 11 };
   assert.deepEqual(done.details.timings_ms, { sandbox_ready: 7, sdk_environment: 5, command: 11 });

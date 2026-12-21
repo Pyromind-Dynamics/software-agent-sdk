@@ -34,7 +34,6 @@ HELPER_SOURCE_FILES = (
     "platform/llm_config.py",
     "platform/reward_worker.py",
     "platform/inspection.py",
-    "platform/extract_zip.py",
     "platform/progress.py",
     "platform/workflows.py",
     "platform/training_data.py",

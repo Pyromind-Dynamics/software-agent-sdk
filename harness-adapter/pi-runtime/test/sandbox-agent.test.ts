@@ -156,8 +156,7 @@ test("agent execution errors distinguish command deadlines from missing acknowle
     await run("inspect");
     assert.deepEqual(commands, ["long-job", "inspect"]);
     const expected: SandboxEndpointRequest[] = [{ refresh: false }];
-    if (beforeLaunch) expected.push({ refresh: true });
-    else if (code !== "execution_timeout") expected.push({ refresh: true, replace: true, replaceSandboxId: "sb-1" });
+    if (code !== "execution_timeout") expected.push({ refresh: true });
     assert.deepEqual(requests, expected);
   }
 });

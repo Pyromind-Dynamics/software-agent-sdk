@@ -73,7 +73,7 @@ def test_helper_wheel_installs_and_imports_without_host_packages(tmp_path):
             and not name.endswith("/__init__.py")
         )
     assert "pyromind_common.platform.workflow_replay" in modules
-    assert "pyromind_common.platform.extract_zip" in modules
+    assert "pyromind_common.platform.extract_zip" not in modules
     subprocess.run(
         [
             sys.executable,
@@ -130,51 +130,6 @@ for name in sys.modules:
         text=True,
         timeout=60,
     )
-
-
-def test_wheel_extract_zip_without_unzip_publishes_only_complete_files(tmp_path):
-    wheel = bundle.build_platform_helper_wheel(tmp_path / "wheels")
-    source = tmp_path / "样本.zip"
-    target = tmp_path / "output"
-    with ZipFile(source, "w") as archive:
-        archive.writestr("空.txt", b"")
-        archive.writestr("训练/样本.txt", b"payload")
-
-    def extract():
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "pyromind_common.platform.extract_zip",
-                source,
-                target,
-            ],
-            cwd=tmp_path,
-            env={"PYTHONPATH": str(wheel.path), "PATH": ""},
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-
-    valid = source.read_bytes()
-    source.write_bytes(valid.replace(b"payload", b"damaged"))
-    broken = extract()
-    assert broken.returncode != 0 and broken.stderr
-    assert not target.exists()
-
-    source.write_bytes(valid)
-    result = extract()
-    assert result.returncode == 0, result.stderr
-    summary = json.loads(result.stdout.splitlines()[-1])
-    assert summary["status"] == "completed"
-    assert (summary["files"], summary["bytes"]) == (2, 7)
-    assert (target / "空.txt").read_bytes() == b""
-    nested = target / "训练/样本.txt"
-    assert nested.read_bytes() == b"payload"
-
-    nested.write_bytes(b"existing")
-    assert extract().returncode != 0
-    assert nested.read_bytes() == b"existing"
 
 
 def test_helper_wheel_metadata_and_record_are_complete(tmp_path):
