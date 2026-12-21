@@ -3,22 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from time import monotonic
 from typing import BinaryIO
 
+from aiohttp import WSServerHandshakeError
 from pydantic import PrivateAttr
+from pyromind_sdk.client.sandbox import SandboxClient
+from pyromind_sdk.exec_stream import SandboxExecStreamError
 from pyromind_sdk.rift.errors import (
+    RiftError,
     RiftMisconfigured,
     RiftPermissionDenied,
     RiftUnauthenticated,
-    RiftUnavailable,
 )
 from pyromind_sdk.rift.ws_client import RiftWsClient
+from pyromind_sdk.token import TokenError
 
 from harness_adapter.pi_adapter.sandbox_workspace import (
     RemoteSandboxWorkspace,
@@ -56,19 +63,109 @@ else:
 
 
 class AgentConnectionLost(RuntimeError):
-    """The Rift transport failed before the command returned an exit code."""
+    """The transport failed before the command returned an exit code."""
+
+    diagnostic: dict[str, str | int] | None = None
 
 
-class AgentConnectionUnavailable(AgentConnectionLost):
+class AgentCommandRejected(AgentConnectionLost):
+    """The command did not reach the sandbox."""
+
+
+class AgentConnectionUnavailable(AgentCommandRejected):
     """The Rift handshake failed before sending the command."""
 
 
-class AgentRiftMisconfigured(AgentConnectionLost):
+class AgentRiftMisconfigured(AgentCommandRejected):
     """The Rift gateway configuration prevents a connection."""
 
 
-class AgentRiftAccessDenied(RuntimeError):
+class AgentRiftAccessDenied(AgentCommandRejected):
     """The gateway rejected authentication or sandbox access."""
+
+
+@dataclass(slots=True)
+class _CommandStream:
+    sandbox_id: str
+    started: float = field(default_factory=monotonic)
+    channel: str = "unknown"
+    output_bytes: int = 0
+
+    def failure(
+        self,
+        reason: str,
+        kind: type[AgentConnectionLost] = AgentConnectionLost,
+        close_code: int | None = None,
+    ) -> AgentConnectionLost:
+        message = (
+            "Agent sandbox command not started"
+            if issubclass(kind, AgentCommandRejected)
+            else "Agent sandbox connection lost. Command outcome unconfirmed."
+        )
+        error = kind(f"sandbox_id={self.sandbox_id} {message} ({reason})")
+        error.diagnostic = {
+            "connection_reason": reason,
+            "channel": self.channel,
+            "elapsed_ms": round((monotonic() - self.started) * 1000),
+            "output_bytes": self.output_bytes,
+        }
+        if close_code is not None:
+            error.diagnostic["ws_close_code"] = close_code
+        return error
+
+    def disconnected(self, error: Exception, *, opening: bool) -> AgentConnectionLost:
+        if isinstance(error, TokenError) and not self.output_bytes:
+            return self.failure("token_exchange", AgentCommandRejected)
+        cause = error.__cause__ if isinstance(error, SandboxExecStreamError) else error
+        if isinstance(cause, RiftError):
+            self.channel = "rift"
+            # SDK 0.1.24 only retains the Rift close code in this exact form.
+            match = re.fullmatch(
+                r"(?:rift ws tunnel closed: )?closed with ([1-4][0-9]{3})", str(cause)
+            )
+            code = int(match[1]) if match else None
+            if isinstance(cause, (RiftUnauthenticated, RiftPermissionDenied)):
+                kind = AgentRiftAccessDenied if opening else AgentConnectionLost
+                return self.failure("access_denied", kind, code)
+            if opening and not self.output_bytes:
+                if isinstance(cause, RiftMisconfigured):
+                    return self.failure("gateway_config", AgentRiftMisconfigured)
+                return self.failure("handshake", AgentConnectionUnavailable, code)
+            return self.failure(
+                "socket_closed" if code else "rift_stream", close_code=code
+            )
+
+        if isinstance(error, SandboxExecStreamError):
+            if isinstance(cause, WSServerHandshakeError) and not self.output_bytes:
+                self.channel = "middleware"
+                return self.failure("handshake", AgentCommandRejected)
+            if str(error).startswith("exec stream closed by server before any exit"):
+                self.channel = "middleware"
+                code = (
+                    int(error.code)
+                    if error.code and re.fullmatch(r"[1-4][0-9]{3}", error.code)
+                    else None
+                )
+                rejection = (
+                    {
+                        4001: "access_denied",
+                        4003: "unsupported_type",
+                        4004: "sandbox_unavailable",
+                    }.get(code)
+                    if code
+                    else None
+                )
+                if rejection and not self.output_bytes:
+                    return self.failure(rejection, AgentCommandRejected, code)
+                return self.failure("socket_closed", close_code=code)
+            if str(error) == "rift exec stream ended without an exit frame":
+                self.channel = "rift"
+                return self.failure("missing_exit")
+        if isinstance(error, TimeoutError):
+            return self.failure("transport_timeout")
+        if isinstance(error, ConnectionResetError):
+            return self.failure("connection_reset")
+        return self.failure("stream_lost")
 
 
 class AgentSetupCommandError(RuntimeError):
@@ -122,6 +219,7 @@ class AgentCommandTimeout(TimeoutError):
 
 class AgentWorkspace(RemoteSandboxWorkspace):
     _client: RiftWsClient = PrivateAttr()
+    _sdk: SandboxClient = PrivateAttr()
     _activity: SandboxActivity = PrivateAttr()
     _connected: bool = PrivateAttr(default=True)
 
@@ -135,10 +233,12 @@ class AgentWorkspace(RemoteSandboxWorkspace):
         working_dir: str,
         client: RiftWsClient,
         *,
+        sdk: SandboxClient,
         activity: SandboxActivity | None = None,
     ) -> None:
         super().__init__(working_dir=working_dir)
         self._client = client
+        self._sdk = sdk
         self._activity = activity or SandboxActivity()
 
     @property
@@ -153,6 +253,38 @@ class AgentWorkspace(RemoteSandboxWorkspace):
     def storage_path(self) -> str:
         return "/workspace"
 
+    async def _stream(
+        self,
+        stream: _CommandStream,
+        argv: list[str],
+        cwd: str,
+        timeout: float,
+        on_data: Callable[[bytes], Awaitable[None]] | None,
+    ) -> tuple[int, bytes, bytes]:
+        chunks = self._sdk.exec_command_stream(
+            sandbox_id=self.sandbox_id,
+            command=argv,
+            cwd=cwd,
+            timeout=max(1, math.ceil(timeout)),
+            use_rift=True,
+        )
+        stdout, stderr = bytearray(), bytearray()
+        # The first next() also performs the synchronous ticket exchange.
+        while (chunk := await asyncio.to_thread(next, chunks, None)) is not None:
+            if chunk.channel:
+                stream.channel = chunk.channel
+            if chunk.type == "exit":
+                if chunk.returncode is None:
+                    break
+                return chunk.returncode, bytes(stdout), bytes(stderr)
+            data = chunk.data.encode() if isinstance(chunk.data, str) else chunk.data
+            stream.output_bytes += len(data)
+            if on_data is not None:
+                await on_data(data)
+            else:
+                (stdout if chunk.type == "stdout" else stderr).extend(data)
+        raise stream.failure("missing_exit")
+
     async def _exec(
         self,
         argv: list[str],
@@ -166,12 +298,24 @@ class AgentWorkspace(RemoteSandboxWorkspace):
         stdout, stderr = bytearray(), bytearray()
         code = None
         session = None
+        stream = _CommandStream(self.sandbox_id)
+        opening = False
         deadline = asyncio.timeout(timeout)
         try:
             async with self._activity.using(), deadline:
+                if env == {"PYTHONDONTWRITEBYTECODE": "1"}:
+                    argv = ["/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", *argv]
+                    env = None
+                if not env and stdin is None:
+                    return await self._stream(stream, argv, cwd, timeout, on_data)
+                # exec_command_stream has no env or stdin. Keep credentials and
+                # binary uploads in Rift frames, never in the process arguments.
+                stream.channel = "rift"
+                opening = True
                 session = await self._client.open_exec(
                     argv, cwd=cwd, env=env, stdin=stdin is not None
                 )
+                opening = False
                 try:
                     if stdin is not None:
                         while chunk := stdin.read(256 * 1024):
@@ -183,40 +327,51 @@ class AgentWorkspace(RemoteSandboxWorkspace):
                             code = int(frame.exit.code)
                         elif kind in {"stdout", "stderr"}:
                             data = frame.stdout if kind == "stdout" else frame.stderr
+                            stream.output_bytes += len(data)
                             if on_data is not None:
                                 await on_data(data)
                             else:
                                 (stdout if kind == "stdout" else stderr).extend(data)
                 finally:
                     await session.cancel()
-        except (RiftUnauthenticated, RiftPermissionDenied):
+        except (asyncio.CancelledError, AgentConnectionLost):
             self._connected = False
-            raise AgentRiftAccessDenied("Rift sandbox access denied") from None
-        except RiftMisconfigured:
+            raise
+        except (
+            TimeoutError,
+            ConnectionError,
+            RiftError,
+            SandboxExecStreamError,
+            TokenError,
+        ) as error:
             self._connected = False
-            raise AgentRiftMisconfigured("Rift gateway misconfigured") from None
-        except (TimeoutError, ConnectionError, RiftUnavailable) as error:
-            self._connected = False
-            if isinstance(error, TimeoutError) and deadline.expired():
-                raise AgentCommandTimeout("Agent sandbox execution timed out") from None
-            # open_exec also sends the command. A socket error during that send
-            # is ambiguous, while RiftUnavailable here precedes the send.
-            if session is None and isinstance(error, RiftUnavailable):
-                raise AgentConnectionUnavailable("Rift handshake unavailable") from None
-            raise AgentConnectionLost(
-                "Agent sandbox connection lost. Command outcome unconfirmed."
-            ) from None
+            if deadline.expired() or (
+                isinstance(error, SandboxExecStreamError)
+                and (
+                    error.code in {"EXEC_TIMEOUT", "TIMEOUT", "timeout"}
+                    or str(error).startswith(
+                        ("rift exec timed out after ", "exec stream timed out after ")
+                    )
+                )
+            ):
+                raise AgentCommandTimeout(
+                    f"sandbox_id={self.sandbox_id} Agent sandbox execution timed out"
+                ) from None
+            # Only a direct Rift handshake rejection proves that open_exec
+            # never sent the command. An SDK stream can fail after dispatch.
+            raise stream.disconnected(error, opening=opening) from None
         except Exception:
             # Discard a broken connection on the next operation. Never
             # repeat a command whose completion was not confirmed.
             self._connected = False
             # Gateway errors may echo request data, including credentials.
             raise RuntimeError(
-                "Agent sandbox execution unconfirmed. Do not replay the command."
+                f"sandbox_id={self.sandbox_id} Agent sandbox execution unconfirmed. "
+                "Do not replay the command."
             ) from None
         if code is None:
             self._connected = False
-            raise RuntimeError("Agent sandbox stream ended without an exit code")
+            raise stream.failure("missing_exit")
         return code, bytes(stdout), bytes(stderr)
 
     async def execute_stream(
@@ -260,7 +415,9 @@ class AgentWorkspace(RemoteSandboxWorkspace):
     ) -> str:
         result = self.execute_command(command, cwd, timeout)
         if result.timeout_occurred:
-            raise TimeoutError("Agent sandbox execution timed out")
+            raise TimeoutError(
+                f"sandbox_id={self.sandbox_id} Agent sandbox execution timed out"
+            )
         if result.exit_code:
             raise AgentSetupCommandError(result.exit_code)
         return result.stdout

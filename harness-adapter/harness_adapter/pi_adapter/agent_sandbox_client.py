@@ -91,6 +91,10 @@ class AgentSandboxClient:
         self._client = client
 
     @property
+    def sdk(self) -> SandboxClient:
+        return self._client
+
+    @property
     def base_url(self) -> str:
         return self._client.base_url
 

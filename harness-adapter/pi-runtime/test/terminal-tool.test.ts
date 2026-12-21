@@ -133,7 +133,10 @@ test("queued commands use the refreshed sandbox's SDK after a disconnect", async
       assert(isRecord(params.env));
       commands.push([params.command, params.sandbox_id, params.env.PYROMIND_SDK_PYTHON]);
       now += 11;
-      if (params.sandbox_id === "sb-1") throw Object.assign(new Error("lost"), { code: "connection_lost" });
+      if (params.sandbox_id === "sb-1") return {
+        error_code: "connection_lost", connection_reason: "socket_closed", channel: "rift",
+        ws_close_code: 1006, elapsed_ms: 300012, output_bytes: 512, message: "wire-secret",
+      };
       return { exit_code: 0 };
     },
   });
@@ -166,6 +169,13 @@ test("queued commands use the refreshed sandbox's SDK after a disconnect", async
     tool.execute("second", { command: "two" }),
   ]);
   assert.equal(lost.details.error_code, "connection_lost");
+  assert.equal(lost.details.execution.sandbox_id, "sb-1");
+  assert.equal(lost.details.execution.connection_reason, "socket_closed");
+  assert.equal(lost.details.execution.ws_close_code, 1006);
+  assert.equal(lost.details.execution.started, true);
+  assert.equal(lost.details.execution.stopped, false);
+  assert.match(lost.content[0].text, /^sandbox_id=sb-1 execution_id=.*\n.*Rift.*1006.*300\.01 秒.*512 字节.*避免重复执行/);
+  assert.doesNotMatch(JSON.stringify(lost), /wire-secret/);
   assert.deepEqual(requests, [{ refresh: false }, { refresh: true }]);
   assert.equal(done.details.exitCode, 0);
   const stages = { permission: 2, sandbox: 7, sdk: 5, command: 11, sandbox_exec: 11 };
@@ -175,6 +185,8 @@ test("queued commands use the refreshed sandbox's SDK after a disconnect", async
 
   const failed = await tool.execute("third", { command: "three" });
   assert.equal(failed.details.error_code, "sdk_preparation_failed");
+  assert.equal(failed.details.execution.sandbox_id, "sb-2");
+  assert.match(failed.content[0].text, /^sandbox_id=sb-2 execution_id=/);
   assert.equal(failed.details.execution.started, false);
   assert.deepEqual(failed.details.execution.timings_ms,
     { queue: 0, permission: 2, sandbox: 0, sdk: 5, command: 0, total: 7 });

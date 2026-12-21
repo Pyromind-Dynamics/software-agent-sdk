@@ -647,7 +647,7 @@ def test_recorded_training_verification_runs_server_owned_script_read_only(
     )
     workdir = str(root / ".pyromind-agent" / "session")
     workspace = (
-        AgentWorkspace(working_dir=workdir, client=Mock())
+        AgentWorkspace(working_dir=workdir, client=Mock(), sdk=Mock())
         if backend is AgentWorkspace
         else ActorWorkspace(
             working_dir=workdir,

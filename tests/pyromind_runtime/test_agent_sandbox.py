@@ -2,7 +2,7 @@ import asyncio
 import subprocess
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, Mock, call
+from unittest.mock import MagicMock, Mock, call
 
 import pytest
 from pydantic import SecretStr
@@ -159,6 +159,9 @@ async def test_workspace_retries_only_confirmed_handshake_failures(
         await manager.workspace(context, files)
     assert prepare.call_count == client.connect.await_count == attempts
     assert "stage=workspace" in str(failed.value)
+    sandbox_id = files.load_sandbox()["sandbox_id"]
+    assert f"sandbox_id={sandbox_id}" in str(failed.value)
+    assert f"sandbox_id={sandbox_id}" in caplog.text
     assert type(error).__name__ in str(failed.value)
     assert "gateway-secret" not in str(failed.value) + caplog.text
     assert not files.load_sandbox().get("workspace_ready")
@@ -643,10 +646,10 @@ async def test_unconfirmed_agent_command_reattaches_without_replaying(platform):
     manager, _, client, session = platform
     tool, files = session()
     workspace = await manager.workspace(tool, files)
-    workspace._client.open_exec = AsyncMock(side_effect=ConnectionError("gateway"))
+    client.sdk.exec_command_stream.side_effect = ConnectionError("gateway")
     with pytest.raises(RuntimeError, match="unconfirmed"):
         await asyncio.to_thread(workspace.execute_command, "true")
-    workspace._client.open_exec.assert_awaited_once()
+    client.sdk.exec_command_stream.assert_called_once()
     assert manager.recorded_workspace(tool, files) is None
     fresh = await manager.workspace(tool, files)
     assert fresh is not workspace and fresh.sandbox_id == workspace.sandbox_id

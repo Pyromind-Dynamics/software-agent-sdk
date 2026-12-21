@@ -22,7 +22,7 @@ constraint-dependencies = [
     "rich>=14.3.3", # Version 14.3.2 essentially has a denial-of-service vulnerability which is outlined in https://github.com/Textualize/rich/issues/3958
     "lupa>=2.8",  # CVE-2026-34444
     "litellm==1.97.0",
-    "pyromind-sdk==0.1.26.dev0",
+    "pyromind-sdk==0.1.24",
 ]
 
 # Workspace sources for intra-repo dependencies
@@ -32,7 +32,7 @@ pyromind-common = { workspace = true }
 pyromind-runtime = { workspace = true }
 harness-adapter = { workspace = true }
 pyromind-agent-server = { workspace = true }
-pyromind-sdk = { path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.26.dev0-py3-none-any.whl" }
+pyromind-sdk = { path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.24-py3-none-any.whl" }
 
 [dependency-groups]
 dev = [

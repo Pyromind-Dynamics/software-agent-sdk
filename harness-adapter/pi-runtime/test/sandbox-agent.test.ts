@@ -146,6 +146,8 @@ test("agent execution errors distinguish command deadlines from missing acknowle
     await assert.rejects(run("long-job"), error => {
       assert.ok(error instanceof SandboxTerminalExecutionError);
       assert.equal(error.execution.error_code, code === "rpc_deadline" ? "execution_unconfirmed" : code);
+      assert.equal(error.execution.sandbox_id, "sb-1");
+      assert.match(error.message, /^sandbox_id=sb-1 execution_id=/);
       assert.equal(error.execution.started, !beforeLaunch);
       assert.equal(error.execution.stopped, beforeLaunch);
       assert.doesNotMatch(error.message, /private gateway payload/);
@@ -159,6 +161,31 @@ test("agent execution errors distinguish command deadlines from missing acknowle
     if (code !== "execution_timeout") expected.push({ refresh: true });
     assert.deepEqual(requests, expected);
   }
+});
+
+test("an explicit handshake rejection identifies the sandbox without replaying", async () => {
+  let calls = 0;
+  const agent = new AgentSandbox({
+    async request() {
+      calls++;
+      return { error_code: "preparation_failed", connection_reason: "handshake",
+        channel: "rift", elapsed_ms: 12, output_bytes: 0, message: "hidden-secret" };
+    },
+  });
+  const endpoints = new SandboxEndpointSession(async () => ({
+    agent, sandboxId: "sb-test", baseUrl: "https://example.invalid", workspacePath: "/workspace", storagePath: "/workspace",
+  }));
+  const terminal = new LazySandboxTerminalOperations(endpoints);
+  await assert.rejects(terminal.exec("run", ".", { onData() {} }), error => {
+    assert.ok(error instanceof SandboxTerminalExecutionError);
+    assert.match(error.message, /^sandbox_id=sb-test .*\n.*握手失败.*命令未启动/);
+    assert.doesNotMatch(error.message, /hidden-secret/);
+    assert.equal(error.execution.started, false);
+    assert.equal(error.execution.stopped, true);
+    assert.equal(error.execution.phase, "connecting");
+    return true;
+  });
+  assert.equal(calls, 1);
 });
 
 test("idle agent rechecks are shared and finish before short command deadlines begin", async t => {

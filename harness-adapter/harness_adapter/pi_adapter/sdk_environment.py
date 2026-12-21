@@ -3,12 +3,12 @@
 from pathlib import Path, PurePosixPath
 
 
-PLATFORM_SDK_VERSION = "0.1.26.dev0"
+PLATFORM_SDK_VERSION = "0.1.24"
 PLATFORM_SDK_WHEEL = (
     Path(__file__).with_name("vendor")
     / f"pyromind_sdk-{PLATFORM_SDK_VERSION}-py3-none-any.whl"
 )
-PLATFORM_SDK_SHA256 = "6bcbb3ccf5038fc503aa154573bcf298fed08a0c1ef7fd35951e3204f90f2f87"
+PLATFORM_SDK_SHA256 = "f5f83abfca4ec3fb0a8df1bde4d750c415684b2da59e27fc7dd93eb30243b35a"
 SANDBOX_SDK_DIRECTORY = f"/tmp/pyromind-platform-sdk-{PLATFORM_SDK_VERSION}"
 SANDBOX_SDK_PYTHON = f"{SANDBOX_SDK_DIRECTORY}/bin/python"
 SDK_ATOMIC_TOOL_NAMES = frozenset(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
 from harness_adapter.pi_adapter.agent_workspace import (
+    AgentCommandRejected,
     AgentCommandTimeout,
     AgentConnectionLost,
 )
@@ -18,6 +20,9 @@ from harness_adapter.pi_adapter.business_tool_host import ToolExecutionContext
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import SandboxEndpointError
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
+
+
+logger = logging.getLogger(__name__)
 
 
 class _CommandError(SandboxEndpointError):
@@ -29,7 +34,7 @@ class _CommandError(SandboxEndpointError):
 class _Command(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
 
-    sandbox_id: str
+    sandbox_id: str = Field(pattern=r"^[A-Za-z0-9_-]+$")
     execution_id: str = Field(min_length=1, max_length=64)
     command: str = Field(repr=False)
     cwd: str
@@ -63,6 +68,18 @@ class AgentSandboxCalls:
         except (ValidationError, ValueError):
             raise ValueError("Invalid sandbox command request") from None
 
+        def log_failure(code: str, detail: dict[str, str | int] | None = None) -> None:
+            logger.warning(
+                "agent_sandbox.command_failed sandbox_id=%s conversation_id=%s "
+                "execution_id=%s code=%s timeout_s=%d diagnostic=%s",
+                request.sandbox_id,
+                context.conversation_id,
+                key,
+                code,
+                request.timeout,
+                detail,
+            )
+
         async def output(data: bytes) -> None:
             for offset in range(0, len(data), 256 * 1024):
                 part = data[offset : offset + 256 * 1024]
@@ -85,12 +102,10 @@ class AgentSandboxCalls:
                 return await workspace.execute_stream(
                     request.command, request.cwd, request.env, request.timeout, output
                 )
-            except AgentCommandTimeout:
+            except (AgentCommandTimeout, AgentConnectionLost):
                 raise
             except TimeoutError:
                 raise _CommandError("execution_timeout") from None
-            except AgentConnectionLost:
-                raise _CommandError("connection_lost") from None
             except Exception:
                 raise _CommandError("execution_unconfirmed") from None
 
@@ -100,11 +115,26 @@ class AgentSandboxCalls:
         self._calls[key] = task
         try:
             return {"exit_code": await task}
+        except _CommandError as error:
+            log_failure(error.code)
+            raise
+        except AgentConnectionLost as error:
+            code = (
+                "preparation_failed"
+                if isinstance(error, AgentCommandRejected)
+                else "connection_lost"
+            )
+            log_failure(code, error.diagnostic)
+            if not error.diagnostic:
+                raise _CommandError(code) from None
+            return {"error_code": code, **error.diagnostic}
         except AgentCommandTimeout:
             # No exit frame: distinguish the deadline from a broken transport,
             # but never infer termination or resubmit the command.
+            log_failure("execution_timeout")
             return {"error_code": "execution_timeout"}
         except asyncio.CancelledError:
+            log_failure("cancelled")
             if (caller := asyncio.current_task()) and caller.cancelling():
                 raise
             raise RuntimeError("Agent sandbox command cancelled") from None

@@ -1553,11 +1553,13 @@ export class LazySandboxTerminalOperations implements BashOperations {
       signal: options.signal ? AbortSignal.any([options.signal, this.lifetime.signal]) : this.lifetime.signal,
     };
     const clock = new TerminalClock();
+    let sandboxId: string | undefined;
     const run = async (): Promise<TerminalExecResult> => {
       for (let attempt = 0; ; attempt += 1) {
         clock.enter("sandbox");
         hooks?.onPhase("sandbox");
         const endpoint = await this.resolveEndpoint(options);
+        sandboxId = endpoint.sandboxId;
         // A queued command or a pre-launch retry may now target a new sandbox.
         if (hooks?.prepareSdk) {
           clock.enter("sdk");
@@ -1626,7 +1628,7 @@ export class LazySandboxTerminalOperations implements BashOperations {
         const failure = new SandboxTerminalExecutionError(
           error instanceof Error ? error.message : String(error),
           {
-            execution_id: randomUUID(), remote_run_dir: "", phase: "environment",
+            execution_id: randomUUID(), sandbox_id: sandboxId, remote_run_dir: "", phase: "environment",
             started: false, stopped: true,
             error_code: options.signal?.aborted ? "aborted" : "sdk_preparation_failed",
           },

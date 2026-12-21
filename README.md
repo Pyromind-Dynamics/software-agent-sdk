@@ -52,7 +52,13 @@ New Agent sandboxes default to the `amd64-v5` image above. A conversation's
 variable unset to keep the regional defaults for CUSTOM sandboxes. Changing
 the image affects newly created containers only.
 
-The platform injects Rift. The image needs Bash, coreutils (including
+The platform injects Rift. Agent commands use the SDK's
+`SandboxClient.exec_command_stream(..., use_rift=True)`. The SDK prefers Rift
+and can fall back to Middleware before dispatch. Commands with private
+environment variables and binary uploads use Rift's native environment and
+stdin frames. A lost exit acknowledgement never triggers a command replay.
+
+The image needs Bash, coreutils (including
 `sleep infinity`), GNU tar and Python 3.10+ with venv and ensurepip or the
 prebuilt Actor SDK environment. The service stages the SDK wheel with the
 platform helpers. The generic bootstrap needs a package index for dependencies.
@@ -94,7 +100,7 @@ No request credentials are written to the binding files.
 Existing Agent and CUSTOM bindings retain their backend. To revisit a legacy
 fixed Actor workspace, use the original route with the development launcher
 below. Set `PYROMIND_SANDBOX_TYPE=custom` to use CUSTOM for new conversations.
-The service and sandbox use the bundled PyroMind SDK 0.1.26.dev0 wheel for
+The service and sandbox use the bundled PyroMind SDK 0.1.24 wheel for
 Agent sandbox requests, Rift execution and Studio DSL submission. The lockfile
 and terminal installer pin the same SHA-256 digest.
 

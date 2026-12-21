@@ -10,6 +10,44 @@ import {
 
 const WRITE_CHUNK_BYTES = 64 * 1024;
 
+const connectionReasons = new Map([
+  ["token_exchange", "获取执行凭据失败"],
+  ["access_denied", "网关拒绝鉴权或沙箱访问"],
+  ["gateway_config", "网关配置不可用"],
+  ["handshake", "建立连接时握手失败"],
+  ["unsupported_type", "执行接口不支持该沙箱类型"],
+  ["sandbox_unavailable", "沙箱不存在或无访问权限"],
+  ["socket_closed", "WebSocket 连接已关闭"],
+  ["connection_reset", "连接被重置"],
+  ["transport_timeout", "等待网络响应超时"],
+  ["rift_stream", "Rift 执行流中断"],
+  ["missing_exit", "输出流结束时缺少退出码"],
+  ["stream_lost", "沙箱执行连接中断"],
+]);
+
+function connectionFailure(reply: Record<string, unknown>, elapsed: number, received: number) {
+  const reason = typeof reply.connection_reason === "string" && connectionReasons.has(reply.connection_reason)
+    ? reply.connection_reason : "stream_lost";
+  const channel = reply.channel === "rift" || reply.channel === "middleware" ? reply.channel : "unknown";
+  const duration = nonnegativeInteger(reply.elapsed_ms) ?? elapsed;
+  const bytes = nonnegativeInteger(reply.output_bytes) ?? received;
+  const close = nonnegativeInteger(reply.ws_close_code);
+  const closeCode = close && close >= 1000 && close < 5000 ? close : undefined;
+  const transport = channel === "rift" ? "Rift" : channel === "middleware" ? "Middleware" : "通道未确认";
+  const status = closeCode ? `，关闭码 ${closeCode}` : "";
+  return {
+    message: `${connectionReasons.get(reason)}（${transport}${status}，耗时 ${(duration / 1000).toFixed(2)} 秒，收到 ${bytes} 字节输出）。`,
+    evidence: {
+      connection_reason: reason, channel, elapsed_ms: duration, output_bytes: bytes,
+      ...(closeCode && { ws_close_code: closeCode }),
+    } as const,
+  };
+}
+
+function nonnegativeInteger(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
 export class AgentSandbox {
   private readonly outputs = new Map<string, TerminalExecOptions["onData"]>();
 
@@ -29,7 +67,7 @@ export class AgentSandbox {
     command: string, cwd: string, options: TerminalExecOptions,
   ): Promise<TerminalExecResult> {
     const id = randomUUID();
-    const evidence = { execution_id: id, remote_run_dir: "" };
+    const evidence = { execution_id: id, sandbox_id: endpoint.sandboxId, remote_run_dir: "" };
     const request = endpoints.currentRequest;
     const current = await request;
     if (!request || !current || !("agent" in current) || current.sandboxId !== endpoint.sandboxId ||
@@ -65,11 +103,17 @@ export class AgentSandbox {
     const started = performance.now();
     const timings = () => ({ sandbox_exec: Math.round(performance.now() - started) });
     let code: unknown;
-    this.outputs.set(id, options.onData);
+    let diagnostic: Record<string, unknown> = {};
+    let received = 0;
+    this.outputs.set(id, bytes => {
+      received += bytes.length;
+      options.onData(bytes);
+    });
     try {
       const reply = await this.peer.request("sandbox.exec", params, signal);
       if (isRecord(reply)) {
         code = reply.error_code;
+        diagnostic = reply;
         if (!code && typeof reply.exit_code === "number" && Number.isSafeInteger(reply.exit_code)) {
           return {
             exitCode: reply.exit_code,
@@ -83,6 +127,18 @@ export class AgentSandbox {
       this.outputs.delete(id);
     }
     const failure = { ...evidence, timings_ms: timings() };
+    if (code === "connection_lost" || (code === "preparation_failed" && diagnostic.connection_reason)) {
+      endpoints.invalidate(request);
+      const detail = connectionFailure(diagnostic, failure.timings_ms.sandbox_exec, received);
+      const rejected = code === "preparation_failed" && !detail.evidence.output_bytes && !received;
+      const advice = rejected
+        ? "命令未启动，排除上述问题后可以重试。"
+        : "未确认命令是否结束，请先检查原沙箱中的进程和输出文件，避免重复执行。";
+      throw new SandboxTerminalExecutionError(detail.message + advice, {
+        ...failure, ...detail.evidence, phase: rejected ? "connecting" : "observing",
+        started: !rejected, stopped: rejected, error_code: rejected ? "preparation_failed" : "connection_lost",
+      });
+    }
     if (code === "stale_sandbox_endpoint" || code === "preparation_failed") {
       endpoints.invalidate(request);
       throw new SandboxTerminalExecutionError(`Sandbox command not started (${code}).`, {
@@ -96,8 +152,7 @@ export class AgentSandbox {
         { ...failure, phase: "observing", started: true, stopped: false, error_code: code },
       );
     }
-    const reason = options.signal?.aborted ? "aborted"
-      : code === "connection_lost" ? "connection_lost" : "execution_unconfirmed";
+    const reason = options.signal?.aborted ? "aborted" : "execution_unconfirmed";
     if (reason === "aborted") {
       endpoints.replaceSandbox(request, endpoint.sandboxId);
     } else {

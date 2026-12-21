@@ -6,6 +6,9 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
+from pyromind_sdk.client.sandbox import SandboxClient
+from pyromind_sdk.exec_stream import SandboxExecStreamError
+from pyromind_sdk.rift.ws_client import RiftWsClient
 
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxUnavailable
@@ -172,6 +175,55 @@ async def test_agent_rpc_routes_output_and_cancellation_only_to_bound_instance(
     assert result == {"cancelled": True}
     with pytest.raises(RuntimeError, match="cancelled"):
         await task
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "reason"),
+    [
+        (ConnectionResetError("wire-secret"), "connection_lost", "connection_reset"),
+        (
+            SandboxExecStreamError(
+                "exec stream closed by server before any exit event wire-secret", "4003"
+            ),
+            "preparation_failed",
+            "unsupported_type",
+        ),
+    ],
+)
+async def test_agent_diagnostic_correlates_sandbox_and_execution(
+    agent_session, monkeypatch, caplog, error, code, reason
+):
+    adapter, session = agent_session
+    sdk = Mock(spec=SandboxClient)
+    sdk.exec_command_stream.side_effect = error
+    workspace = AgentWorkspace(
+        "/workspace", Mock(spec=RiftWsClient, sandbox_id="sb-chat"), sdk=sdk
+    )
+    monkeypatch.setattr(
+        adapter._agent_sandbox, "workspace", AsyncMock(return_value=workspace)
+    )
+    execution_id = str(uuid4())
+    result = await adapter._runner_request(
+        session,
+        "sandbox.exec",
+        {
+            "execution_id": execution_id,
+            "sandbox_id": "sb-chat",
+            "command": "private-command",
+            "cwd": "/workspace",
+            "env": {},
+            "timeout": 60,
+        },
+    )
+    assert result["error_code"] == code
+    assert result["connection_reason"] == reason
+    assert result["elapsed_ms"] >= 0 and result["output_bytes"] == 0
+    assert "sandbox_id=sb-chat" in caplog.text
+    assert "conversation_id=chat" in caplog.text
+    assert f"execution_id={execution_id}" in caplog.text
+    for secret in ("wire-secret", "private-command"):
+        assert secret not in str(result) + caplog.text
+    sdk.exec_command_stream.assert_called_once()
 
 
 async def test_agent_timeout_preserves_unconfirmed_status(agent_session, monkeypatch):

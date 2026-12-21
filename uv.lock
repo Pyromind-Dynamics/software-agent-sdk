@@ -33,7 +33,7 @@ constraints = [
     { name = "orjson", specifier = ">=3.11.7" },
     { name = "pillow", specifier = ">=12.1.1" },
     { name = "protobuf", specifier = ">=6.33.5" },
-    { name = "pyromind-sdk", path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.26.dev0-py3-none-any.whl" },
+    { name = "pyromind-sdk", path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.24-py3-none-any.whl" },
     { name = "rich", specifier = ">=14.3.3" },
     { name = "starlette", specifier = ">=0.49.1" },
     { name = "urllib3", specifier = ">=2.6.3" },
@@ -2672,7 +2672,7 @@ requires-dist = [
     { name = "pyflakes", specifier = ">=3.4,<4" },
     { name = "pyjwt", specifier = ">=2" },
     { name = "pyromind-runtime", editable = "pyromind-runtime" },
-    { name = "pyromind-sdk", marker = "python_full_version < '3.14'", path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.26.dev0-py3-none-any.whl" },
+    { name = "pyromind-sdk", marker = "python_full_version < '3.14'", path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.24-py3-none-any.whl" },
     { name = "python-json-logger", specifier = ">=3.3.0" },
     { name = "python-socks", specifier = ">=1.0.0" },
     { name = "pyyaml", specifier = ">=6.0" },
@@ -2725,8 +2725,8 @@ provides-extras = ["database"]
 
 [[package]]
 name = "pyromind-sdk"
-version = "0.1.26.dev0"
-source = { path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.26.dev0-py3-none-any.whl" }
+version = "0.1.24"
+source = { path = "harness-adapter/harness_adapter/pi_adapter/vendor/pyromind_sdk-0.1.24-py3-none-any.whl" }
 dependencies = [
     { name = "aiohttp" },
     { name = "brotli" },
@@ -2741,7 +2741,7 @@ dependencies = [
     { name = "uvicorn", extra = ["standard"] },
 ]
 wheels = [
-    { filename = "pyromind_sdk-0.1.26.dev0-py3-none-any.whl", hash = "sha256:6bcbb3ccf5038fc503aa154573bcf298fed08a0c1ef7fd35951e3204f90f2f87" },
+    { filename = "pyromind_sdk-0.1.24-py3-none-any.whl", hash = "sha256:f5f83abfca4ec3fb0a8df1bde4d750c415684b2da59e27fc7dd93eb30243b35a" },
 ]
 
 [package.metadata]

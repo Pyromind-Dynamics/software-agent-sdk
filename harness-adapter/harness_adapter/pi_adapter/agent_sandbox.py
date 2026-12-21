@@ -27,6 +27,7 @@ from harness_adapter.pi_adapter.agent_sandbox_client import (
     AgentSandboxClient,
 )
 from harness_adapter.pi_adapter.agent_workspace import (
+    AgentConnectionLost,
     AgentConnectionUnavailable,
     AgentSetupCommandError,
     AgentWorkspace,
@@ -94,6 +95,9 @@ def _failure_reason(error: Exception) -> str:
     reason = type(error).__name__
     if isinstance(error, PyroMindAPIError) and isinstance(error.status_code, int):
         return f"{reason} http_status={error.status_code}"
+    if isinstance(error, AgentConnectionLost) and error.diagnostic:
+        fields = " ".join(f"{k}={v}" for k, v in error.diagnostic.items())
+        return f"{reason} {fields}"
     if isinstance(error, AgentSetupCommandError):
         return f"{reason} exit_code={error.exit_code}"
     return reason
@@ -102,6 +106,7 @@ def _failure_reason(error: Exception) -> str:
 def _preparation_failure(
     error: Exception, key: str, stage: str, sandbox_id: str | None, attempt: int = 1
 ) -> AgentSandboxUnavailable:
+    sandbox_id = sandbox_id or "unknown"
     detail = f"stage={stage} reason={_failure_reason(error)} attempt={attempt}"
     origin = error.__traceback__
     while origin and origin.tb_next:
@@ -113,7 +118,9 @@ def _preparation_failure(
         detail,
         origin.tb_frame.f_code.co_name if origin else None,
     )
-    return AgentSandboxUnavailable(f"Agent sandbox preparation failed ({detail})")
+    return AgentSandboxUnavailable(
+        f"sandbox_id={sandbox_id} Agent sandbox preparation failed ({detail})"
+    )
 
 
 @contextmanager
@@ -501,7 +508,8 @@ class AgentSandboxExecutionManager:
                     current = await asyncio.to_thread(client.get, sid)
                 if current.rift_enabled is False:
                     raise AgentSandboxUnavailable(
-                        "Agent sandbox unavailable (stage=connect reason=rift_disabled)"
+                        f"sandbox_id={sid} Agent sandbox unavailable "
+                        "(stage=connect reason=rift_disabled)"
                     )
                 if current.rift_password is None:
                     raise _RiftCredentialsPending()
@@ -509,6 +517,7 @@ class AgentSandboxExecutionManager:
                 workspace = AgentWorkspace(
                     working_dir=actor_workspace_path(key),
                     client=await client.connect(current),
+                    sdk=client.sdk,
                     activity=activity,
                 )
                 stage = "workspace"
@@ -572,7 +581,7 @@ class AgentSandboxExecutionManager:
             return cached
         started = monotonic()
         await self._detach(key)
-        with _preparing(key, "lookup"):
+        with _preparing(key, "lookup", record.get("sandbox_id")):
             client = await asyncio.to_thread(self._client_factory, context)
             current = await _lookup(client, files, record)
         if current and current.id == replace_id:

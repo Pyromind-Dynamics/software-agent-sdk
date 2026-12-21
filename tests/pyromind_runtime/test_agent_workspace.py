@@ -7,11 +7,13 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.sandbox import SandboxClient
 from pyromind_sdk.rift import RiftWsClient, load_rift_config
 from pyromind_sdk.rift.errors import (
     RiftMisconfigured,
@@ -24,12 +26,15 @@ from harness_adapter.pi_adapter import agent_workspace
 from harness_adapter.pi_adapter.agent_workspace import _TRANSFER, AgentWorkspace
 
 
+_SANDBOX_ID = "sb-123456789abc"
+
+
 @asynccontextmanager
 async def _workspace(
     handler: Callable[[web.WebSocketResponse], Awaitable[None]],
 ) -> AsyncIterator[AgentWorkspace]:
     async def execute(request: web.Request) -> web.WebSocketResponse:
-        assert request.query["sandbox_id"] == "sb-agent"
+        assert request.query["sandbox_id"] == _SANDBOX_ID
         socket = web.WebSocketResponse()
         await socket.prepare(request)
         assert await socket.receive_json() == {"type": "auth", "password": "test-cred"}
@@ -37,12 +42,57 @@ async def _workspace(
         await handler(socket)
         return socket
 
+    async def exchange(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer test-key"
+        body = await request.json()
+        assert body["purpose"] in {"http", "ws-exec"}
+        assert body["cluster"] == "cn-east-1#pre2"
+        return web.json_response(
+            {
+                "data": {
+                    "token": "test-ticket",
+                    "expires_in": 3600,
+                    "api_base_url": f"http://{request.host}/api/v1",
+                    "rift_gateway": request.host,
+                }
+            }
+        )
+
+    async def detail(request: web.Request) -> web.Response:
+        assert request.headers["Authorization"] == "Bearer test-ticket"
+        return web.json_response(
+            {
+                "data": {
+                    "sandbox_id": _SANDBOX_ID,
+                    "sandbox_type": "agent",
+                    "name": "agent-test",
+                    "status": "Running",
+                    "rift_password": "test-cred",
+                    "rift_enabled": True,
+                }
+            }
+        )
+
     app = web.Application()
+    app.router.add_post("/api/v1/auth/token", exchange)
+    app.router.add_get(f"/api/v1/sandboxes/{_SANDBOX_ID}", detail)
     app.router.add_get("/v1/exec", execute)
     async with TestServer(app) as server:
         cfg = load_rift_config(str(server.make_url("/")), use_env_override=False)
-        client = RiftWsClient(cfg, "test-cred", "sb-agent")
-        yield AgentWorkspace("/workspace/.pyromind-agent/a", client)
+        client = RiftWsClient(cfg, "test-cred", _SANDBOX_ID)
+        api = PyroMindAPIClient(
+            api_key="test-key",
+            base_url=str(server.make_url("/api/v1")),
+            cluster="cn-east-1#pre2",
+            max_retries=0,
+        )
+        try:
+            yield AgentWorkspace(
+                "/workspace/.pyromind-agent/a", client, sdk=api.sandboxes
+            )
+        finally:
+            api.close()
+            await client.close()
 
 
 async def test_agent_rift_exec_requires_exit_and_never_replays() -> None:
@@ -57,12 +107,16 @@ async def test_agent_rift_exec_requires_exit_and_never_replays() -> None:
         assert request["argv"][:2] == ["/bin/bash", "-c"]
         command = request["argv"][2]
         commands.append(command)
-        assert await socket.receive_json() == {"type": "stdin_close"}
         if command == "stream":
+            assert await socket.receive_json() == {"type": "stdin_close"}
             assert request["cwd"] == "/workspace/.pyromind-agent/a/sub"
             assert request["env"] == {"VAR": "value"}
+            assert "value" not in request["argv"]
+        else:
+            assert request["stdin"] is False
         if command == "disconnect":
-            await socket.close()
+            await socket.send_bytes(b"\x01partial")
+            await socket.close(code=1001)
         elif command == "sensitive-command":
             await socket.send_json({"type": "error", "message": "test-cred"})
         else:
@@ -90,36 +144,84 @@ async def test_agent_rift_exec_requires_exit_and_never_replays() -> None:
             assert "unconfirmed" in str(exc.value)
             assert "test-cred" not in str(exc.value)
             assert command not in str(exc.value)
+            assert _SANDBOX_ID in str(exc.value)
+            report = exc.value.diagnostic
+            assert report and report["channel"] == "rift"
+            assert "test-cred" not in str(report)
+            if command == "disconnect":
+                assert report["connection_reason"] == "socket_closed"
+                assert report["ws_close_code"] == 1001
+                assert report["output_bytes"] == 7
+            else:
+                assert report["connection_reason"] == "rift_stream"
+                assert report["output_bytes"] == 0
+                assert "ws_close_code" not in report
     assert commands == ["sync", "checked", "stream", "disconnect", "sensitive-command"]
 
 
-async def test_agent_rift_closes_tunnel_on_timeout_and_cancel() -> None:
+async def test_local_terminal_uses_sdk_rift_and_streams_before_exit():
+    output = asyncio.Queue[bytes]()
+    finish = asyncio.Event()
+
+    async def execute(socket: web.WebSocketResponse) -> None:
+        req = await socket.receive_json()
+        assert req["cwd"] == "/workspace/.pyromind-agent/a/sub"
+        assert req["argv"] == [
+            "/usr/bin/env",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "/bin/bash",
+            "-c",
+            "stream",
+        ]
+        await socket.send_bytes(b"\x01partial")
+        await finish.wait()
+        await socket.send_json({"type": "exit", "code": 7})
+
+    async with _workspace(execute) as workspace, asyncio.timeout(5):
+        sdk = workspace._sdk
+        with patch.object(
+            sdk, "exec_command_stream", wraps=sdk.exec_command_stream
+        ) as stream:
+            task = asyncio.create_task(
+                workspace.execute_stream(
+                    "stream", "sub", {"PYTHONDONTWRITEBYTECODE": "1"}, 3600, output.put
+                )
+            )
+            try:
+                assert await output.get() == b"partial"
+                assert not task.done()
+            finally:
+                finish.set()
+            assert await task == 7
+            stream.assert_called_once()
+            assert stream.call_args.kwargs["use_rift"] is True
+            assert stream.call_args.kwargs["timeout"] == 3600
+
+
+async def test_agent_rift_cancel_returns_while_sdk_waits_for_exit() -> None:
     started = asyncio.Event()
-    closed = asyncio.Event()
+    finish = asyncio.Event()
 
     async def execute(socket: web.WebSocketResponse) -> None:
         await socket.receive_json()
-        await socket.receive_json()
         started.set()
-        assert (await socket.receive()).type == WSMsgType.CLOSE
-        closed.set()
+        await finish.wait()
+        await socket.send_json({"type": "exit", "code": 0})
 
     async with _workspace(execute) as workspace, asyncio.timeout(5):
-        result = await asyncio.to_thread(workspace.execute_command, "wait", timeout=0.3)
-        assert result.timeout_occurred and result.exit_code == -1
-        await closed.wait()
-        started.clear()
-        closed.clear()
         task = asyncio.create_task(
             workspace.execute_stream(
                 "wait", "/workspace", {}, 30, asyncio.Queue[bytes]().put
             )
         )
-        await started.wait()
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        await closed.wait()
+        try:
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert not workspace.connected
+        finally:
+            finish.set()
 
 
 @pytest.mark.parametrize(
@@ -134,12 +236,16 @@ async def test_agent_rift_closes_tunnel_on_timeout_and_cancel() -> None:
     ],
 )
 async def test_rift_open_failure_classifies_only_safe_retries(failure, expected):
-    client = Mock(spec=RiftWsClient)
+    client = Mock(spec=RiftWsClient, sandbox_id=_SANDBOX_ID)
     client.open_exec.side_effect = failure("private gateway payload")
-    workspace = AgentWorkspace("/workspace", client)
+    workspace = AgentWorkspace("/workspace", client, sdk=Mock(spec=SandboxClient))
     with pytest.raises(expected) as exc:
-        await workspace.execute_stream("pwd", ".", {}, 60, asyncio.Queue[bytes]().put)
+        await workspace.execute_stream(
+            "pwd", ".", {"VAR": "value"}, 60, asyncio.Queue[bytes]().put
+        )
     assert type(exc.value) is expected
+    assert exc.value.diagnostic and exc.value.diagnostic["channel"] == "rift"
+    assert "private gateway payload" not in str(exc.value.diagnostic)
     assert "private gateway payload" not in str(exc.value)
     assert not workspace.connected
     client.open_exec.assert_awaited_once()
@@ -152,7 +258,6 @@ async def test_silent_command_resets_idle_deadline_on_completion(monkeypatch):
     finish = asyncio.Event()
 
     async def run(socket: web.WebSocketResponse) -> None:
-        await socket.receive_json()
         await socket.receive_json()
         started.set()
         await finish.wait()
@@ -184,11 +289,12 @@ async def test_agent_rift_binary_file_round_trip(tmp_path: Path) -> None:
         assert argv[:5] == ["python3", "-I", "-c", _TRANSFER, "/workspace"]
         path = root / Path(argv[5]).relative_to("/workspace")
         data = bytearray()
-        while (message := await socket.receive()).type == WSMsgType.BINARY:
-            assert message.data[0] == 0
-            chunks.append(len(message.data) - 1)
-            data.extend(message.data[1:])
-        assert message.json() == {"type": "stdin_close"}
+        if request["stdin"]:
+            while (message := await socket.receive()).type == WSMsgType.BINARY:
+                assert message.data[0] == 0
+                chunks.append(len(message.data) - 1)
+                data.extend(message.data[1:])
+            assert message.json() == {"type": "stdin_close"}
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-I",
@@ -260,7 +366,6 @@ async def test_training_verifier_round_trip_through_rift(tmp_path, monkeypatch):
 
     async def execute(socket: web.WebSocketResponse):
         request = await socket.receive_json()
-        assert await socket.receive_json() == {"type": "stdin_close"}
         assert request["argv"][:2] == ["/bin/bash", "-c"]
         calls.append(request["argv"][2])
         proc = await asyncio.create_subprocess_exec(
@@ -278,7 +383,9 @@ async def test_training_verifier_round_trip_through_rift(tmp_path, monkeypatch):
         await socket.send_json({"type": "exit", "code": proc.returncode})
 
     async with _workspace(execute) as remote:
-        workspace = AgentWorkspace(str(root / ".pyromind-agent/a"), remote._client)
+        workspace = AgentWorkspace(
+            str(root / ".pyromind-agent/a"), remote._client, sdk=remote._sdk
+        )
         reader = RecordedActorReplayReader(workspace)
         result = await asyncio.to_thread(reader.verify_training_data, spec)
         assert result["image_validation"] == "decoded"
@@ -289,18 +396,24 @@ async def test_training_verifier_round_trip_through_rift(tmp_path, monkeypatch):
         assert len(calls) == 2
 
 
-async def test_rift_deadline_distinct_from_connection_loss():
+@pytest.mark.parametrize("stream", [False, True])
+async def test_rift_deadline_distinct_from_connection_loss(stream):
     calls = []
 
     async def execute(socket: web.WebSocketResponse) -> None:
         calls.append(await socket.receive_json())
-        await socket.receive_json()
         await socket.receive()
 
-    async with _workspace(execute) as workspace:
-        with pytest.raises(agent_workspace.AgentCommandTimeout):
-            await workspace.execute_stream(
-                "silent", ".", {}, 1, asyncio.Queue[bytes]().put
+    async with _workspace(execute) as workspace, asyncio.timeout(5):
+        if stream:
+            with pytest.raises(agent_workspace.AgentCommandTimeout):
+                await workspace.execute_stream(
+                    "silent", ".", {}, 1, asyncio.Queue[bytes]().put
+                )
+        else:
+            result = await asyncio.to_thread(
+                workspace.execute_command, "silent", timeout=1
             )
+            assert result.timeout_occurred and result.exit_code == -1
         assert not workspace.connected
     assert len(calls) == 1
