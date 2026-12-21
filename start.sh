@@ -12,6 +12,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export SOFTWARE_AGENT_SDK_DIR="${SOFTWARE_AGENT_SDK_DIR:-${SCRIPT_DIR}}"
 
+export DATABASE_ENV_FILE="${DATABASE_ENV_FILE:-${SCRIPT_DIR}/.env.database.local}"
+if [[ -z "${DATABASE_URL:-}" && -f "${DATABASE_ENV_FILE}" ]]; then
+  export DATABASE_BACKEND="${DATABASE_BACKEND:-mariadb}"
+fi
+
 # ----------------------------------------------------------
 # LLM Configuration
 # ----------------------------------------------------------

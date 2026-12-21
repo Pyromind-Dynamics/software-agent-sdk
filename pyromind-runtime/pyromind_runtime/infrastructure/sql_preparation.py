@@ -47,6 +47,13 @@ class SQLPreparationStore:
     def __init__(self, engine: Engine):
         self.engine = configure_engine(engine)
 
+    def missing_conversation_ids(self, owners: list[PlanOwner]) -> set[str]:
+        by_key = {owner_key(owner): owner.conversation_id for owner in owners}
+        with self.engine.connect() as conn:
+            keys = preparations.c.owner_key
+            present = conn.scalars(sa.select(keys).where(keys.in_(list(by_key))))
+            return {by_key[key] for key in by_key.keys() - set(present)}
+
     def initialize(self, owner: PlanOwner) -> None:
         view = PreparationState()
         with write_transaction(self.engine) as conn:

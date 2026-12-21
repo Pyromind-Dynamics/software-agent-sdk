@@ -14,6 +14,8 @@ from pyromind_runtime.domain.reward_bundle import RewardBundle
 
 
 class PreparationStore(Protocol):
+    def missing_conversation_ids(self, owners: list[PlanOwner]) -> set[str]: ...
+
     def initialize(self, owner: PlanOwner) -> None: ...
 
     def ensure_identity(

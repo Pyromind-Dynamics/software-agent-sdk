@@ -4,10 +4,10 @@ import os
 from collections.abc import Mapping
 from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
+from dotenv import dotenv_values
 from sqlalchemy.engine import URL, make_url
 
+from pyromind_agent_server.plan_migrations import upgrade_database
 from pyromind_runtime.infrastructure.sql_database import create_database_engine
 from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
 
@@ -18,8 +18,8 @@ PRE2_SQLITE_PATH = "/workspace/experiments/experiments.sqlite3"
 
 def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | None:
     env = os.environ if environment is None else environment
-    backend = env.get("EXPERIMENT_DB_BACKEND", "").strip().lower()
-    configured = env.get("EXPERIMENT_PLAN_DATABASE_URL", "").strip()
+    backend = env.get("DATABASE_BACKEND", "").strip().lower()
+    configured = env.get("DATABASE_URL", "").strip()
     if not backend:
         if not configured:
             return None  # Legacy callers may leave experiments disabled.
@@ -30,7 +30,7 @@ def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | 
             make_url(configured) if configured.startswith("sqlite:") else None
         )
         path = (
-            env.get("EXPERIMENT_SQLITE_PATH")
+            env.get("DATABASE_SQLITE_PATH")
             or (
                 configured_url.database
                 if configured_url and configured_url.drivername == "sqlite"
@@ -45,27 +45,28 @@ def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | 
             target = PROJECT_ROOT / target
         return URL.create("sqlite", database=str(target.resolve()))
     if backend != "mariadb":
-        raise ValueError("EXPERIMENT_DB_BACKEND must be sqlite or mariadb")
+        raise ValueError("DATABASE_BACKEND must be sqlite or mariadb")
     if not configured:
-        raise ValueError("MariaDB requires EXPERIMENT_PLAN_DATABASE_URL")
+        env_file = env.get("DATABASE_ENV_FILE") or (
+            PROJECT_ROOT / ".env.database.local"
+        )
+        values = dotenv_values(env_file, interpolate=False)
+        configured = (values.get("DATABASE_URL") or "").strip()
+    if not configured:
+        raise ValueError("MariaDB requires DATABASE_URL")
     url = make_url(configured)
     if url.drivername not in {"mysql+pymysql", "mariadb+pymysql"}:
         raise ValueError("MariaDB requires a PyMySQL database URL")
+    if not url.database or not url.database.strip():
+        raise ValueError("MariaDB URL must include a database name")
     return url
-
-
-def upgrade_plan_database(url: URL) -> None:
-    config = Config()
-    config.set_main_option(
-        "script_location", str(Path(__file__).with_name("plan_migrations"))
-    )
-    config.attributes["database_url"] = url
-    command.upgrade(config, "head")
 
 
 def build_experiment_plan_store() -> SQLPreparationStore | None:
     url = resolve_database_url()
     if url is None and os.getenv("APP_ENV") == "pre2":
         url = URL.create("sqlite", database=PRE2_SQLITE_PATH)
-        upgrade_plan_database(url)
-    return SQLPreparationStore(create_database_engine(url)) if url else None
+    if url is None:
+        return None
+    upgrade_database(url)
+    return SQLPreparationStore(create_database_engine(url))

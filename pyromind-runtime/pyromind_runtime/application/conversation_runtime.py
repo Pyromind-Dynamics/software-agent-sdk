@@ -16347,20 +16347,16 @@ class ConversationRuntime:
                     "conversation_busy", "会话状态刚刚发生变化，请重试删除。"
                 )
 
-    async def list_snapshots(
-        self,
-        context: RequestContext,
-        *,
-        conversation_ids: tuple[str, ...] | None = None,
-    ) -> tuple[ConversationSnapshot, ...]:
-        snapshots: list[ConversationSnapshot] = []
-        if not self.conversation_root.is_dir():
-            return ()
+    def _listing_candidates(
+        self, context: RequestContext, conversation_ids: tuple[str, ...] | None
+    ) -> tuple[list[FileProductStore], list[PlanOwner]]:
         directories = (
             (self._store(identity).conversation_dir for identity in conversation_ids)
             if conversation_ids is not None
             else self.conversation_root.iterdir()
         )
+        authorized: list[FileProductStore] = []
+        owners: list[PlanOwner] = []
         for conversation_dir in directories:
             if not conversation_dir.is_dir():
                 continue
@@ -16370,23 +16366,67 @@ class ConversationRuntime:
             try:
                 # Authorize before coordinating writes so another user's conversation
                 # is neither listed nor modified.
-                await asyncio.to_thread(
-                    store.authorize, context.user_id, context.profile_id
-                )
+                store.authorize(context.user_id, context.profile_id)
+                if (
+                    self._preparations is not None
+                    and store.harness_id() in self.adapters
+                    and store.preparation_policy() is not None
+                ):
+                    owners.append(
+                        PlanOwner(
+                            user_id=context.user_id,
+                            conversation_id=conversation_dir.name,
+                            profile_id=context.profile_id,
+                        )
+                    )
+                authorized.append(store)
             except (PermissionError, OSError, ProductStoreError):
+                continue
+        return authorized, owners
+
+    async def list_snapshots(
+        self,
+        context: RequestContext,
+        *,
+        conversation_ids: tuple[str, ...] | None = None,
+    ) -> tuple[ConversationSnapshot, ...]:
+        snapshots: list[ConversationSnapshot] = []
+        if not self.conversation_root.is_dir():
+            return ()
+        authorized, owners = await asyncio.to_thread(
+            self._listing_candidates, context, conversation_ids
+        )
+        missing: set[str] = set()
+        if owners and self._preparations is not None:
+            try:
+                missing = await self._plan_io(
+                    self._preparations.store.missing_conversation_ids, owners
+                )
+            except ProductRuntimeError:
+                logger.exception("Could not check preparation records for listing")
+                missing = {owner.conversation_id for owner in owners}
+            else:
+                if missing:
+                    logger.info(
+                        "Skipped %d conversations without preparation records in "
+                        "the current database. Check the database selection or "
+                        "migrate the original records.",
+                        len(missing),
+                    )
+        for store in authorized:
+            conversation_id = store.conversation_dir.name
+            if conversation_id in missing:
                 continue
             try:
                 snapshots.append(
-                    await self._load_saved_snapshot(
-                        conversation_dir.name, store, context
-                    )
+                    await self._load_saved_snapshot(conversation_id, store, context)
                 )
             except Exception:
                 # A single unreadable conversation must not take down the
                 # whole listing: callers only ever see the healthy subset.
                 logger.warning(
                     "skipping unreadable conversation %s",
-                    conversation_dir.name,
+                    conversation_id,
                     exc_info=True,
                 )
                 continue

@@ -165,6 +165,7 @@ for (const mode of ["stop", "repeat", "revise"]) {
       const body = await readJson(request);
       calls++;
       assert.match(JSON.stringify(body), /Local inference supports requests without credentials/);
+      assert.match(JSON.stringify(body), /ATIF-relative path without parent segments/);
       if (calls > 1) assert.match(JSON.stringify(body), /STOP/);
       sendText(response, stop && calls > 1 ? "STOP" : `print(${repeat ? 1 : calls})`);
     });

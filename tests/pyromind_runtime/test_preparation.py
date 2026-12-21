@@ -20,6 +20,7 @@ from pyromind_runtime.application.preparation import (
     Preparations,
     validate_workflow_catalog,
 )
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import CreateProjectCommand, UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
@@ -37,6 +38,7 @@ from pyromind_runtime.domain.preparation import (
     SetIterationPlan,
     SetPreparationPlan,
 )
+from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sql_preparation import (
     SQLPreparationStore,
@@ -658,6 +660,50 @@ async def test_runtime_snapshot_restore_and_project_notification(
             )
     finally:
         await restored.close()
+
+
+async def test_listing_after_database_switch_keeps_missing_owners_isolated(
+    preparation_setup, tmp_path, caplog, monkeypatch
+):
+    store, owner, policy = preparation_setup
+    root = tmp_path / "conversations"
+    context = RequestContext(user_id=owner.user_id, profile_id=owner.profile_id)
+    runtime = ConversationRuntime(root, FakeAdapter(), preparation_store=store)
+    for cid in (owner.conversation_id, "old-a", "old-b"):
+        directory = root / cid
+        directory.mkdir(parents=True)
+        FileProductStore(directory).create(
+            ConversationSnapshot(
+                conversation_id=cid, capabilities=HarnessCapabilities()
+            ),
+            user_id=owner.user_id,
+            profile_id=owner.profile_id,
+            preparation_policy=policy,
+        )
+    loaded = []
+    load = runtime._load_saved_snapshot
+
+    async def track_loaded(cid, *args):
+        loaded.append(cid)
+        return await load(cid, *args)
+
+    monkeypatch.setattr(runtime, "_load_saved_snapshot", track_loaded)
+    try:
+        with caplog.at_level("INFO"):
+            listed = await runtime.list_snapshots(context)
+        assert loaded == [owner.conversation_id]
+        assert [row.conversation_id for row in listed] == [owner.conversation_id]
+        assert "Skipped 2 conversations without preparation records" in caplog.text
+        assert "skipping unreadable conversation" not in caplog.text
+        with pytest.raises(PermissionError):
+            await runtime.get_snapshot("old-a", context)
+        assert not await runtime.list_snapshots(replace(context, profile_id="foreign"))
+        with store.engine.connect() as conn:
+            assert (
+                conn.scalar(sa.select(sa.func.count()).select_from(preparations)) == 1
+            )
+    finally:
+        await runtime.close()
 
 
 async def test_bound_project_cluster_wins_over_stale_request_routing(

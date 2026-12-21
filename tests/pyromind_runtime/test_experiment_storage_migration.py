@@ -8,6 +8,13 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from pymysql.constants import ER
+from sqlalchemy.exc import OperationalError
+
+from pyromind_agent_server.plan_database import (
+    build_experiment_plan_store,
+    resolve_database_url,
+)
 from pyromind_runtime.domain.experiment_plans import PlanOwner
 from pyromind_runtime.domain.preparation import PreparationState
 from pyromind_runtime.infrastructure.sql_database import create_database_engine
@@ -26,11 +33,21 @@ RETIRED = importlib.import_module(
 def migration_database(request, tmp_path):
     url = f"sqlite:///{tmp_path / 'experiments.sqlite3'}"
     if request.param == "mariadb":
-        url = os.environ.get("EXPERIMENT_MIGRATION_TEST_URL")
+        url = os.environ.get("DATABASE_MIGRATION_TEST_URL")
         if not url:
             pytest.skip("No independent MariaDB migration test database configured")
     engine = create_database_engine(url)
-    assert sa.inspect(engine).get_table_names() == [], "Use an empty test database"
+    try:
+        tables = sa.inspect(engine).get_table_names()
+    except OperationalError as exc:
+        if (
+            request.param != "mariadb"
+            or not exc.orig
+            or exc.orig.args[0] != ER.BAD_DB_ERROR
+        ):
+            raise
+    else:
+        assert tables == [], "Use an empty test database"
     config = Config()
     config.set_main_option(
         "script_location",
@@ -61,6 +78,41 @@ def assert_compact_schema(engine):
     assert not set(RETIRED.RETIRED_COLUMNS) & {
         column["name"] for column in inspector.get_columns("experiment_projects")
     }
+
+
+def test_mariadb_config_requires_database_and_prefers_explicit_url(tmp_path):
+    path = tmp_path / "experiment.env"
+    path.write_text("DATABASE_URL='mysql+pymysql://host/from_file'")
+    env = {"DATABASE_BACKEND": "mariadb", "DATABASE_ENV_FILE": str(path)}
+    assert resolve_database_url(env) == sa.make_url("mysql+pymysql://host/from_file")
+    env["DATABASE_URL"] = "mariadb+pymysql://host/override"
+    assert resolve_database_url(env) == sa.make_url(env["DATABASE_URL"])
+    env["DATABASE_URL"] = "mysql+pymysql://host/"
+    with pytest.raises(ValueError, match="database name"):
+        resolve_database_url(env)
+
+
+def test_service_startup_migrates_and_reopens_store(migration_database, monkeypatch):
+    engine, _ = migration_database
+    monkeypatch.delenv("DATABASE_BACKEND", raising=False)
+    monkeypatch.delenv("DATABASE_SQLITE_PATH", raising=False)
+    monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
+    owner = PlanOwner(user_id="42", profile_id="prepared", conversation_id="chat")
+    store = build_experiment_plan_store()
+    assert store is not None
+    try:
+        assert_compact_schema(store.engine)
+        store.initialize(owner)
+        project = store.ensure_identity(owner, "cluster")
+    finally:
+        store.engine.dispose()
+
+    reopened = build_experiment_plan_store()
+    assert reopened is not None
+    try:
+        assert reopened.identity(owner) == project
+    finally:
+        reopened.engine.dispose()
 
 
 def test_fresh_database_has_only_current_storage(migration_database):

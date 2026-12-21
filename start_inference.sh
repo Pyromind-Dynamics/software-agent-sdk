@@ -40,25 +40,9 @@ PYTHON
   unset local_env_exports
 fi
 
-# Override EXPERIMENT_DB_BACKEND=sqlite to use a local database.
-export EXPERIMENT_DB_BACKEND="${EXPERIMENT_DB_BACKEND:-mariadb}"
-case "${EXPERIMENT_DB_BACKEND}" in
-  sqlite)
-    export EXPERIMENT_SQLITE_PATH="${EXPERIMENT_SQLITE_PATH:-${SCRIPT_DIR}/workspace/experiments/experiments.sqlite3}"
-    ;;
-  mariadb)
-    EXPERIMENT_PLAN_ENV_FILE="${EXPERIMENT_PLAN_ENV_FILE:-${SCRIPT_DIR}/.env.experiment-plans.local}"
-    if [[ -z "${EXPERIMENT_PLAN_DATABASE_URL:-}" && -f "${EXPERIMENT_PLAN_ENV_FILE}" ]]; then
-      source "${EXPERIMENT_PLAN_ENV_FILE}"
-    fi
-    if [[ -z "${EXPERIMENT_PLAN_DATABASE_URL:-}" ]]; then
-      echo "ERROR: MariaDB requires EXPERIMENT_PLAN_DATABASE_URL" >&2
-      exit 1
-    fi
-    export EXPERIMENT_PLAN_DATABASE_URL
-    ;;
-  *) echo "ERROR: EXPERIMENT_DB_BACKEND must be sqlite or mariadb" >&2; exit 1 ;;
-esac
+# Override DATABASE_BACKEND=sqlite to use a local database.
+export DATABASE_BACKEND="${DATABASE_BACKEND:-mariadb}"
+export DATABASE_ENV_FILE="${DATABASE_ENV_FILE:-${SCRIPT_DIR}/.env.database.local}"
 
 export OPENAI_API_KEY
 export OPENROUTER_API_KEY
@@ -349,10 +333,9 @@ for (const name of ["@earendil-works/pi-coding-agent", "pi-subagents"]) {
 }
 JS
 
-# Apply additive plan migrations before serving requests.
-if [[ -n "${EXPERIMENT_DB_BACKEND:-}" ]]; then
-  uv run --project "${SOFTWARE_AGENT_SDK_DIR}" python -m pyromind_agent_server.plan_migrations
-fi
+# Fail before starting the reload supervisor if provisioning or migration fails.
+echo "Initializing database (${DATABASE_BACKEND})..."
+uv run --project "${SOFTWARE_AGENT_SDK_DIR}" python -m pyromind_agent_server.plan_migrations
 
 # ----------------------------------------------------------
 # Start Agent Server
@@ -373,7 +356,7 @@ echo " Conversations:     ${OH_CONVERSATIONS_PATH}"
 echo " Project workspace: ${OH_WORKSPACE_PATH}"
 echo " Bash events:       ${OH_BASH_EVENTS_DIR}"
 echo " Config path:       ${OPENHANDS_AGENT_SERVER_CONFIG_PATH}"
-echo " Plan database:     ${EXPERIMENT_DB_BACKEND}"
+echo " Database:          ${DATABASE_BACKEND}"
 echo " Pyromind JWT auth: ${OH_ENABLE_PYROMIND_JWT_AUTH}"
 echo " Server env:        ${APP_ENV:-prod}"
 echo " Kafka env:         ${KAFKA_ENV}"
@@ -381,7 +364,7 @@ echo " Kafka brokers:     ${KAFKA_URL:-cluster-internal default}"
 echo " Kafka group:       ${POD_NAME}"
 echo " Session API key:   $([[ -n "${SESSION_API_KEY}" ]] && echo configured || echo disabled)"
 echo " Host:              127.0.0.1"
-echo " Port:              8001"
+echo " Port:              8000"
 echo " Auto-reload:       enabled"
 echo "============================================"
 echo ""
