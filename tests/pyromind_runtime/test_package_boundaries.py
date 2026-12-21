@@ -276,6 +276,24 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     assert "public_data/workflowPLAN.json" in execution
 
 
+def test_echomind_research_prompt_preserves_user_priority_and_profile_scope():
+    from pyromind_agent_server.profiles import (
+        DEFAULT_PRODUCT_PROFILE,
+        ECHOMIND_PRODUCT_PROFILE,
+    )
+
+    profile = ECHOMIND_PRODUCT_PROFILE.for_model("gpt-6.2-sol")
+    prompt = profile.instructions
+    role = "You are EchoMind, a senior algorithm engineer."
+    assert prompt.startswith(role)
+    assert "As Codex" not in prompt
+    assert "The user's instructions take precedence over guidelines" in prompt
+    assert "Do not use a skill based solely on keywords" in prompt
+    assert role not in (profile.development_product_instructions or "")
+    assert role not in DEFAULT_PRODUCT_PROFILE.instructions
+    assert role not in profile.for_model("deepseek/deepseek-v4-flash").instructions
+
+
 @pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
 def test_echomind_preparation_routes_by_deliverable(model):
     from pyromind_agent_server.agent_profiles.echomind_manager import (
