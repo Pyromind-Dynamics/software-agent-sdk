@@ -7,7 +7,7 @@ from pathlib import Path
 from pyromind_agent_server.agent_profiles.echomind_manager import (
     DEEPSEEK_PROMPTS,
     ECHOMIND_MANAGER_PROFILE,
-    PREPARATION_GUIDANCE,
+    ECHOMIND_PREPARATION_PROMPT,
 )
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
 from pyromind_runtime.application.product_instructions import DATA_FLYWHEEL_INSTRUCTIONS
@@ -125,15 +125,14 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=89,
+    configuration_version=90,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,
     harness_id="pi",
-    instructions="You are EchoMind. Keep internal agent names and routing "
-    "out of replies.\n\n" + PREPARATION_GUIDANCE,
+    instructions=ECHOMIND_PREPARATION_PROMPT,
     development_product_instructions=ECHOMIND_MANAGER_PROFILE.system_prompt,
     tool_allowlist=_PREPARATION_TOOLS,
     skill_allowlist=_PREPARATION_SKILLS,

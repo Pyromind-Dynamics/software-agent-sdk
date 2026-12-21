@@ -34,3 +34,6 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["pyromind_agent_server*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+"pyromind_agent_server.agent_profiles" = ["echomind_research.md", "CODEX_LICENSE.txt"]
