@@ -645,6 +645,9 @@ class PiAdapter:
         ) = None
         self._preparation_call: Any = None
         self._preparation_revision: Any = None
+        self._project_memory: Callable[[str, RequestContext], Awaitable[str]] | None = (
+            None
+        )
         self._preparation_review: (
             Callable[
                 [str, str, JsonObject, str, RequestContext],
@@ -876,10 +879,13 @@ class PiAdapter:
             [str, str, JsonObject, str, RequestContext], Awaitable[PreparedUserInput]
         ]
         | None = None,
+        *,
+        project_memory: Callable[[str, RequestContext], Awaitable[str]] | None = None,
     ) -> None:
         self._preparation_call = callback
         self._preparation_revision = revision
         self._preparation_review = review
+        self._project_memory = project_memory
 
     @contextmanager
     def stage_report_work(
@@ -1509,6 +1515,13 @@ class PiAdapter:
     def _tool_allowed(self, session: _PiSession, name: str) -> bool:
         allowed = session.config.get("tool_allowlist")
         return allowed is None or name in allowed
+
+    def _memory_enabled(self, session: _PiSession) -> bool:
+        return (
+            self._project_memory is not None
+            and session.config.get("profile_id") == "echomind"
+            and any(self._tool_allowed(session, name) for name in PREPARATION_TOOLS)
+        )
 
     def _platform_sdk_enabled(self, session: _PiSession) -> bool:
         origin = session.context.task_origin
@@ -4949,6 +4962,7 @@ class PiAdapter:
                 and self._queues_messages(session),
                 "chat_turn_history": self._chat_history is not None
                 and session.config.get("profile_id") == "echomind-chat",
+                "project_memory": self._memory_enabled(session),
                 "queue_user_messages": self._queues_messages(session),
                 "await_external_tasks": self._external_wait_provider is not None
                 and self._queues_messages(session),
@@ -5467,6 +5481,10 @@ class PiAdapter:
             return await self._chat_history(
                 session.session_id, command_id, session.context
             )
+        if method == "project.memory":
+            if self._project_memory is None or not self._memory_enabled(session):
+                raise PermissionError("Project memory requires an EchoMind manager")
+            return await self._project_memory(session.session_id, session.context)
         if method == "preparation.version":
             if (
                 not any(self._tool_allowed(session, name) for name in PREPARATION_TOOLS)

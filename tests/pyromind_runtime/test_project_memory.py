@@ -1,0 +1,197 @@
+from dataclasses import replace
+
+import pytest
+
+from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.stage_analysis import (
+    StageAnalysisJob,
+    StageAnalysisMetric,
+    StageAnalysisResult,
+)
+from pyromind_runtime.ports.harness import DelegatedRole, SessionSpec
+
+from .fake_adapter import FakeAdapter
+from .test_iteration_plan import next_request
+from .test_preparation import (
+    preparation_setup as preparation_setup,
+    ready_request as ready_request,
+)
+
+
+async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
+    preparation_setup, ready_request, tmp_path, pi_stop_session
+):
+    db, owner, policy = preparation_setup
+    owner = owner.model_copy(update={"profile_id": "echomind"})
+    cid = owner.conversation_id
+    context = RequestContext(user_id=owner.user_id, profile_id=owner.profile_id)
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(root, FakeAdapter(), preparation_store=db)
+
+    def user(conversation, command, text):
+        runtime._store(conversation).append(
+            ProductEvent(
+                conversation_id=conversation,
+                type="message.completed",
+                payload={
+                    "message_id": command,
+                    "command_id": command,
+                    "role": "user",
+                    "content": [{"type": "text", "text": text}],
+                },
+            )
+        )
+
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=cid,
+                user_id=context.user_id,
+                workspace_root=str(root / cid),
+                profile_id=context.profile_id,
+                preparation_policy=policy,
+                delegated_roles=(DelegatedRole(name="eval"),),
+                tool_allowlist=("set_preparation_plan", "set_iteration_plan"),
+            ),
+            context,
+        )
+        product = runtime._store(cid)
+        user(cid, "original", "目标是提高准确率\nWANDB_API_KEY=not-a-real-secret")
+        adapter, session = pi_stop_session
+        adapter.set_preparation_handler(
+            runtime.preparation_call,
+            runtime.preparation_revision,
+            project_memory=runtime.project_memory,
+        )
+        session.session_id = cid
+        session.context = context
+        with pytest.raises(PermissionError):
+            await adapter._runner_request(session, "project.memory", {})
+        session.config.update(
+            profile_id="echomind", tool_allowlist=["set_preparation_plan"]
+        )
+        initial = await adapter._runner_request(session, "project.memory", {})
+        assert "目标是提高准确率" in initial and "not-a-real-secret" not in initial
+        with pytest.raises(PermissionError):
+            await runtime.project_memory(cid, replace(context, user_id="other"))
+
+        service = Preparations(db)
+        first = service.set_plan(owner, ready_request, policy, 0)
+        project = db.activate(owner, first.revision, "approve")
+        run = ExperimentExecutionView(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id="first",
+            task_name="Evaluate",
+            stage_id="evaluation",
+            role_id="main",
+            run_id="try1",
+            plan_attempt=1,
+            state="failed",
+            platform_task_id="701",
+            report_state="not_started",
+        )
+        runtime._record_execution(product, run)
+        previous = await runtime.project_memory(cid, context)
+        assert "701" in previous and "failed" in previous
+        assert ready_request.plan.constraints[0] in previous
+        assert "/workspace/eval.jsonl" in previous
+
+        product.append(
+            ProductEvent(
+                conversation_id=cid,
+                type="operation.completed",
+                payload={
+                    "operation_id": "choice",
+                    "name": "ask_user",
+                    "details": {
+                        "user_input": {
+                            "status": "answered",
+                            "questions": [
+                                {
+                                    "id": "q",
+                                    "prompt": "评测范围",
+                                    "options": [{"id": "o", "label": "完整测试集"}],
+                                }
+                            ],
+                            "answers": [{"question_id": "q", "option_id": "o"}],
+                        }
+                    },
+                },
+            )
+        )
+
+        chat = await runtime.echomind_chat.open(cid, {}, context)
+        user(chat.conversation_id, "info", "仅聊天内容")
+        user(chat.conversation_id, "change", "只出报告，不要重跑")
+        runtime._queue_task(
+            product,
+            cid,
+            "requirement:chat:unique",
+            "requirement",
+            "Report only",
+            origin_turn_id="change",
+        )
+        runtime._record_execution(
+            product,
+            run.model_copy(
+                update={
+                    "run_id": "try2",
+                    "plan_attempt": 2,
+                    "state": "succeeded",
+                    "platform_task_id": "702",
+                    "metrics": {"accuracy": 0.83},
+                    "execution_outputs": {"model": "/workspace/model/selected"},
+                }
+            ),
+        )
+        assert run.stage_id is not None
+        runtime._record_stage_analysis(
+            product,
+            StageAnalysisJob(
+                job_id="analysis",
+                project_id=project.project_id,
+                plan_sequence=project.plan_sequence,
+                stage_id=run.stage_id,
+                role="evaluation_analysis",
+                run_ids=("try2",),
+                artifact_ids=(),
+                report_ids=("report",),
+                status="ready",
+                result=StageAnalysisResult(
+                    summary="独立测试通过",
+                    findings=(),
+                    metrics=(StageAnalysisMetric(label="accuracy", value=0.83),),
+                ),
+            ),
+        )
+        analysis = (
+            f"Plan {project.plan_sequence} · evaluation · accuracy=0.83 · 独立测试通过"
+        )
+        amended = next_request(ready_request)
+        amended = amended.model_copy(
+            update={"plan": amended.plan.model_copy(update={"goal": "Different scope"})}
+        )
+        draft = service.set_iteration_plan(owner, amended, policy, first.revision)
+        latest = await runtime.project_memory(cid, context)
+        assert "目标是提高准确率" in latest and "只出报告，不要重跑" in latest
+        assert "完整测试集" in latest
+        assert "仅聊天内容" not in latest and "701" not in latest
+        assert "702" in latest and "succeeded" in latest and "0.83" in latest
+        assert "/workspace/model/selected" in latest
+        assert analysis in latest
+        assert first.plan is not None
+        assert first.plan.goal in latest and amended.plan.goal not in latest
+        db.activate(owner, draft.revision, "confirm")
+        await runtime.close()
+        runtime = ConversationRuntime(root, FakeAdapter(), preparation_store=db)
+        restored = await runtime.project_memory(cid, context)
+        assert amended.plan.goal in restored and "702" not in restored
+        assert analysis in restored and "/workspace/model/selected" not in restored
+        assert "只出报告，不要重跑" in restored
+    finally:
+        await runtime.close()

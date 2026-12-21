@@ -332,6 +332,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.preparation_call,
         runtime.preparation_revision,
         runtime.preparation_review,
+        project_memory=runtime.project_memory,
     )
 
     async def propose_runtime_resources(

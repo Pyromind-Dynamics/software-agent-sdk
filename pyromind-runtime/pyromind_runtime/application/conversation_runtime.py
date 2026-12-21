@@ -220,6 +220,7 @@ from pyromind_runtime.application.preparation_baseline import (
     verify_baseline_score,
     verify_iteration_init,
 )
+from pyromind_runtime.application.project_memory import render_project_memory
 from pyromind_runtime.application.project_observations import (
     attribution_task_source,
     baseline_evaluation_metrics,
@@ -1767,6 +1768,36 @@ class ConversationRuntime:
         assert self._preparations is not None
         state = await self._plan_io(self._preparations.store.get, owner)
         return state.revision
+
+    async def project_memory(
+        self, conversation_id: str, context: RequestContext
+    ) -> str:
+        """Use existing records, including the approved plan while a draft waits."""
+        if context.profile_id != MANAGER_PROFILE:
+            raise PermissionError("EchoMind manager required")
+        owner = self._preparation_owner(conversation_id, context)
+        assert self._preparations is not None
+        plans = self._preparations.store
+        project = await self._plan_io(plans.project, owner)
+        plan = project or await self._plan_io(plans.get, owner)
+        snapshot = await asyncio.to_thread(self._store(conversation_id).load_snapshot)
+        chat = None
+        if any(
+            task.startswith("requirement:" + CHAT_REQUIREMENT_COMMAND_PREFIX)
+            for task in snapshot.task_origins
+        ):
+            linked = self._store(CHAT_PREFIX + conversation_id)
+            if linked.metadata_path.is_file():
+                linked.authorize(context.user_id, CHAT_PROFILE)
+                chat = await asyncio.to_thread(linked.load_snapshot)
+        runs = {}
+        if project:
+            runs = {
+                task.id: self._plan_attempt(snapshot, project, task.id)
+                for task in project.plan.tasks
+                if task.id not in project.superseded_task_ids
+            }
+        return render_project_memory(plan, snapshot, chat, runs)
 
     async def _activate_development_policy(
         self,

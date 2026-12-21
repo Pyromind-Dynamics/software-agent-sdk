@@ -290,6 +290,7 @@ export async function createPiSession(
         ].sort((left, right) => right.host.length - left.host.length)
       : [];
   let preparationRevision: number | undefined;
+  let restoreMemory = false;
   const options: CreateToolsOptions = {
     toolContext: (): JsonObject => {
       const commandId = sessionOptions.currentUserCommandId?.();
@@ -583,6 +584,39 @@ export async function createPiSession(
         });
       },
       (pi) => {
+        if (params.project_memory !== true) return;
+        let memory: string | undefined;
+        let revision: number | undefined;
+        pi.on("session_compact", () => {
+          restoreMemory = true;
+          memory = undefined;
+        });
+        pi.on("agent_start", () => { memory = undefined; });
+        pi.on("context", async (event) => {
+          if (!restoreMemory) return;
+          if (memory === undefined || revision !== preparationRevision) {
+            try {
+              const latest = await peer.request("project.memory", {});
+              if (typeof latest !== "string") throw new Error("Invalid project memory");
+              memory = latest;
+              revision = preparationRevision;
+            } catch (error) {
+              recorder.gap("project_memory_unavailable", error);
+              return;
+            }
+          }
+          if (!memory) return;
+          // Request only: never archive a stale copy or split a tool call from its result.
+          const messages = [...event.messages];
+          const afterSummary = messages.findLastIndex(message => message.role === "compactionSummary") + 1;
+          messages.splice(afterSummary, 0, {
+            role: "custom", customType: "pyromind.project_memory", content: memory,
+            display: false, timestamp: 0,
+          });
+          return { messages };
+        });
+      },
+      (pi) => {
         if (config.terminalBackend !== "sandbox") return;
         pi.on("before_agent_start", (event) => {
           const prompt = event.systemPromptOptions;
@@ -645,6 +679,7 @@ export async function createPiSession(
     join(config.workspaceRoot, "pi"),
     config.workspaceRoot,
   );
+  restoreMemory = sessionManager.getLeafId() !== null;
   const { session } = await createAgentSession({
     cwd: config.workspaceRoot,
     agentDir,

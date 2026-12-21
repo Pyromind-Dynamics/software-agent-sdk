@@ -40,14 +40,20 @@ for (const [window, configured, threshold] of [
     });
     t.after(() => rm(root, { recursive: true, force: true }));
     let executions = 0;
+    let memoryReads = 0;
+    const withMemory = configured === "32000";
     t.mock.method(peer, "request", async (method: string) => {
+      if (method === "project.memory" && withMemory) {
+        memoryReads++;
+        return memoryReads === 1 ? "PROJECT: evaluate task-42 only" : "PROJECT: report task-42, no inference";
+      }
       assert.equal(method, "tool.execute");
       const evidence = ++executions === 1 ? "EARLY_EVIDENCE\n" : "RECENT_EVIDENCE\n";
       return { is_error: false, content: [{ type: "text",
         text: evidence.repeat(Math.ceil(threshold * (executions === 1 ? 2 : 2.6) / evidence.length)),
       }] };
     });
-    const params = { ...config, tool_allowlist: ["evidence"],
+    const params = { ...config, project_memory: withMemory, tool_allowlist: ["evidence"],
       model: { ...(config.model as object), context_window: window },
     };
     const { session } = await createPiSession(params, peer);
@@ -67,11 +73,22 @@ for (const [window, configured, threshold] of [
       assert.equal(messages.find((message: { role: string }) => message.role === "tool").tool_call_id, "call-2");
       assert.ok(JSON.stringify(messages).includes("RECENT_EVIDENCE"));
       assert.ok(!JSON.stringify(messages).includes("EARLY_EVIDENCE"));
+      assert.equal(memoryReads, withMemory ? 1 : 0);
+      assert.ok(requests.slice(0, -1).every(request => !JSON.stringify(request.messages).includes("PROJECT:")));
+      if (withMemory) {
+        assert.equal(JSON.stringify(messages).split("PROJECT: evaluate task-42 only").length, 2);
+        assert.ok(!JSON.stringify(session.sessionManager.getEntries()).includes("PROJECT:"));
+      }
     } finally { session.dispose(); }
     const restored = await createPiSession(params, peer);
     try {
       await restored.session.prompt("Continue using the same task.");
       assert.ok(JSON.stringify(requests.at(-1).messages).includes(summary));
+      if (withMemory) {
+        const sent = JSON.stringify(requests.at(-1).messages);
+        assert.ok(sent.includes("PROJECT: report task-42, no inference"));
+        assert.ok(!sent.includes("PROJECT: evaluate"));
+      }
       assert.equal(executions, 2);
     } finally { restored.session.dispose(); }
   });

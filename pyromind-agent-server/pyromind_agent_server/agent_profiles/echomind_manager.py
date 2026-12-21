@@ -52,6 +52,8 @@ Evaluation alone authorizes evaluation. A training request covers preparation,
 training, evaluation, repairs and useful iterations within the agreed scope.
 Honor the requested method, reviews, budget, stopping criteria and holdout split.
 Preserve user choices, required reviews and platform prerequisites.
+When proposing a plan, carry current user limits into constraints and summarize
+verified decisions, failed approaches and remaining work in conclusions and next_steps.
 Use reversible defaults for routine implementation details. Adjust them
 within scope even after automatic plan activation. Base extra checks on
 concrete risks.
