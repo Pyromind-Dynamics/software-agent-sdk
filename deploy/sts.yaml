@@ -1,14 +1,4 @@
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-    name: software-agent-sdk-secret
-    namespace: webapp-pre
-type: Opaque
-data:
-    SESSION_API_KEY: NjkyNzY1OGM1YTdhOGNhNmJhM2UwMmZiYzNmOWFmYzk3MDEyYTg1Y2VhMDlkZDg3MGZmYjc3NmE2NjNlOWUwYwo=
-    OH_SECRET_KEY: MjdmZmE0Y2I5ODQzNjE2ZjE0Yjc3ZmVkOGQ0YWI3MDBlMTQ4NDZmOGRkNzZjNGU0YmViOWU3YzNmMjk5ZTc3Mgo=
----
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -16,7 +6,7 @@ metadata:
         app: software-agent-sdk
         enable-sts-monitor: 'true'
     name: software-agent-sdk
-    namespace: webapp-pre
+    namespace: webapp-pre2
 spec:
     replicas: 1
     revisionHistoryLimit: 10
@@ -39,7 +29,19 @@ spec:
                       - name: PYROMIND_HARNESS_BACKEND
                         value: pi
                       - name: APP_ENV
-                        value: pre
+                        value: pre2
+                      - name: DATABASE_BACKEND
+                        value: mariadb
+                      # Kubernetes expands only variables declared earlier in env.
+                      # Percent-encode URL delimiters in the password at provisioning.
+                      - name: DATABASE_PASSWORD
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: DATABASE_PASSWORD
+                      - name: DATABASE_URL
+                        value: >-
+                            mariadb+pymysql://echomind:$(DATABASE_PASSWORD)@rm-6nnjw0xo97b9z3pyb.mariadb.rds.aliyuncs.com:3306/echomind-pre?charset=utf8mb4
                       - name: PYROMIND_PI_TERMINAL_BACKEND
                         value: sandbox
                       # Every live conversation holds one Node runner (~270MB
@@ -111,7 +113,8 @@ spec:
                             secretKeyRef:
                                 key: OH_SECRET_KEY
                                 name: software-agent-sdk-secret
-                  image: pyrominddynamics/software-agent-sdk:feat-dockerfile-a34541ee-07020635
+                  # Set IMAGE_TAG to the immutable tag from the release build.
+                  image: pyrominddynamics/software-agent-sdk:${IMAGE_TAG}
                   imagePullPolicy: IfNotPresent
                   name: main
                   ports:
@@ -187,7 +190,7 @@ apiVersion: v1
 kind: Service
 metadata:
     name: software-agent-sdk
-    namespace: webapp-pre
+    namespace: webapp-pre2
     labels:
         app: software-agent-sdk
 spec:

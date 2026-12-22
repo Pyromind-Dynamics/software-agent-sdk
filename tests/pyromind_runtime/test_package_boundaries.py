@@ -389,10 +389,13 @@ def test_inference_start_defaults_to_platform_sandbox_for_pi_terminal() -> None:
     )
 
 
-def test_pre_deployment_uses_platform_sandbox_for_pi_terminal() -> None:
-    documents = yaml.safe_load_all(
-        (ROOT / "deploy" / "sts.yaml").read_text(encoding="utf-8")
-    )
+def test_pre2_deployment_uses_platform_sandbox_and_mariadb() -> None:
+    from pyromind_agent_server.plan_database import resolve_database_url
+
+    manifest = (ROOT / "deploy" / "sts.yaml").read_text(encoding="utf-8")
+    documents = list(yaml.safe_load_all(manifest))
+    assert all(doc["metadata"]["namespace"] == "webapp-pre2" for doc in documents)
+    assert not any(doc["kind"] == "Secret" for doc in documents)
     stateful_set = next(
         document for document in documents if document.get("kind") == "StatefulSet"
     )
@@ -400,7 +403,31 @@ def test_pre_deployment_uses_platform_sandbox_for_pi_terminal() -> None:
     environment = {item["name"]: item.get("value") for item in container["env"]}
 
     assert environment["PYROMIND_HARNESS_BACKEND"] == "pi"
-    assert environment["APP_ENV"] == "pre"
+    assert environment["APP_ENV"] == "pre2"
+    assert environment["DATABASE_BACKEND"] == "mariadb"
+    names = list(environment)
+    assert names.index("DATABASE_PASSWORD") < names.index("DATABASE_URL")
+    password = container["env"][names.index("DATABASE_PASSWORD")]
+    assert password["valueFrom"]["secretKeyRef"] == {
+        "name": "software-agent-sdk-secret",
+        "key": "DATABASE_PASSWORD",
+    }
+    url = resolve_database_url(
+        {
+            "DATABASE_BACKEND": environment["DATABASE_BACKEND"],
+            "DATABASE_URL": environment["DATABASE_URL"].replace(
+                "$(DATABASE_PASSWORD)", "test="
+            ),
+        }
+    )
+    assert url and url.drivername == "mariadb+pymysql"
+    assert (url.username, url.password, url.database) == (
+        "echomind",
+        "test=",
+        "echomind-pre",
+    )
+    assert url.host == "rm-6nnjw0xo97b9z3pyb.mariadb.rds.aliyuncs.com"
+    assert url.port == 3306 and url.query["charset"] == "utf8mb4"
     assert environment["PYROMIND_PI_TERMINAL_BACKEND"] == "sandbox"
     assert environment["PYROMIND_CONVERSATION_RELEASE_GRACE_SECONDS"] == "300"
     assert environment["PYROMIND_SANDBOX_IDLE_DELETE_SECONDS"] == "600"
