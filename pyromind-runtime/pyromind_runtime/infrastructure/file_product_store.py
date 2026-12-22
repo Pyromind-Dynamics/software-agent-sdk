@@ -346,8 +346,13 @@ class FileProductStore:
     def training_out_ids(
         self, execution: ProjectTaskReference, cluster: str
     ) -> tuple[str, ...]:
+        return self.execution_out_ids(execution, cluster, "workflow_run")
+
+    def execution_out_ids(
+        self, execution: ProjectTaskReference, cluster: str, task_kind: str
+    ) -> tuple[str, ...]:
         """Each issuing turn has its own signed address for the same attempt."""
-        key = self._task_correlation_key_path().read_text()
+        key = None
         conversation_id = self._load_metadata().conversation_id
         addresses = []
         for path in (self.directory / "task-correlations").glob("*"):
@@ -357,14 +362,16 @@ class FileProductStore:
             if data.get("execution") != execution.model_dump():
                 continue
             correlation = TaskCorrelation.model_validate(
-                {**data, "task_kind": "workflow_run"}
+                {**data, "task_kind": task_kind}
             )
             if (
                 correlation.conversation_id != conversation_id
                 or correlation.cluster != cluster
                 or correlation.context_id() != path.name
             ):
-                raise ValueError("Invalid Studio training context")
+                raise ValueError("Invalid Studio execution context")
+            if key is None:
+                key = self._task_correlation_key_path().read_text()
             signature = self._task_signature(correlation, key)
             addresses.append(
                 correlation.model_copy(update={"signature": signature}).to_out_id()

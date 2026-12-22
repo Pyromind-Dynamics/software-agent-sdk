@@ -12,6 +12,7 @@ import sys
 import tempfile
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import get_ident
@@ -295,12 +296,12 @@ def prepare_workflow(
     ):
         raise WorkflowPreparationError("dsl", {"error": "validated graph is missing"})
     validate_persistent_output_paths(workflow["nodes"])
-    validate_resources(validator, workflow)
-    return workflow
+    return _prepare_resource_checked_workflow(validator, workflow)
 
 
-def validate_sft_tracking(workflow: dict[str, Any]) -> None:
-    """Allow platform auto-fill while rejecting explicitly empty tracking keys."""
+def prepare_sft_tracking(workflow: dict[str, Any]) -> dict[str, Any]:
+    """Make Studio's required WORB input explicit without modifying the source graph."""
+    missing: set[str] = set()
     nodes = {
         str(node["id"]): node["data"]
         for node in workflow.get("nodes", [])
@@ -312,32 +313,52 @@ def validate_sft_tracking(workflow: dict[str, Any]) -> None:
         if edge.get("targetHandle") != "wandb_config":
             continue
         training = nodes.get(str(edge.get("target")), {})
-        tracking = nodes.get(str(edge.get("source")), {})
+        source = str(edge.get("source"))
+        tracking = nodes.get(source, {})
         if (
             training.get("nodeType") != "ModelTrainSFTNode"
             or tracking.get("nodeType") != "PyroMindWandbConfigBuilderNode"
         ):
             continue
         config = tracking.get("config")
-        key = (
-            config.get("wandb_api_key", "Auto-fill")
-            if isinstance(config, dict)
-            else None
-        )
+        if isinstance(config, dict) and "wandb_api_key" not in config:
+            missing.add(source)
+            continue
+        key = config.get("wandb_api_key") if isinstance(config, dict) else None
         if not isinstance(key, str) or not key.strip():
             raise ValueError(
                 "SFT requires a platform WORB API key. Use the default Auto-fill "
                 "for PyroMindWandbConfigBuilderNode.wandb_api_key. The deployed SFT "
                 "node cannot disable W&B by leaving this field empty."
             )
+    if not missing:
+        return workflow
+    prepared = deepcopy(workflow)
+    for node in prepared["nodes"]:
+        if isinstance(node, dict) and str(node.get("id")) in missing:
+            node["data"]["config"]["wandb_api_key"] = "Auto-fill"
+    return prepared
+
+
+def validate_sft_tracking(workflow: dict[str, Any]) -> None:
+    """Validate the tracking configuration without changing the caller's graph."""
+    prepare_sft_tracking(workflow)
 
 
 def validate_resources(validator: httpx.Client, workflow: dict[str, Any]) -> None:
+    """Check resources without returning or modifying the submitted graph."""
+    _prepare_resource_checked_workflow(validator, workflow)
+
+
+def _prepare_resource_checked_workflow(
+    validator: httpx.Client, workflow: dict[str, Any]
+) -> dict[str, Any]:
     """Check the graph that will actually be submitted, without reserving resources."""
-    validate_sft_tracking(workflow)
+    workflow = prepare_sft_tracking(workflow)
     _validated_response(
         validator.post("resources/validate", json={"workflow": workflow}), "resources"
     )
+    return workflow
 
 
 def _check_inference_storage(
@@ -1196,7 +1217,8 @@ def submit_workflow(
                 "Use PyroMindWandbConfigBuilderNode for the platform WORB instance "
                 "before submitting this workflow."
             )
-    validate_sft_tracking(workflow)
+    validated_workflow = workflow
+    workflow = prepare_sft_tracking(workflow)
     adapter = client.studio.session.get_adapter(client.studio.base_url)
     if not isinstance(adapter, HTTPAdapter) or adapter.max_retries.total != 0:
         raise ValueError("Construct the SDK client with max_retries=0 for submission")
@@ -1228,7 +1250,7 @@ def submit_workflow(
             spec = execution.training_data if execution else None
             if execution and execution.validated_workflow_sha256:
                 encoded = json.dumps(
-                    workflow,
+                    validated_workflow,
                     ensure_ascii=False,
                     sort_keys=True,
                     separators=(",", ":"),
@@ -1554,7 +1576,7 @@ def submit_debug_workflow(
             raise ValueError("Debug submission limit reached for the current round")
         prepared = prepare_debug_workflow(workflow)
         if validator is not None:
-            validate_resources(validator, prepared)
+            prepared = _prepare_resource_checked_workflow(validator, prepared)
         elif not validated or prepared != workflow:
             raise ValueError("Pass the already-validated fixed test graph")
         response = submit_workflow(client, prepared, out_id=out_id, name=name)

@@ -105,23 +105,31 @@ class PlatformArtifactSnapshots:
                 temporary.unlink(missing_ok=True)
                 temporary.parent.rmdir()
         root = receipt.parent
+
         # Content precedes the receipt. The persistent staging tree is immutable,
         # so retries (including after a process crash) never upload new content.
-        files = [*sorted((root / "content").rglob("*")), root / "files.json", receipt]
+        def upload(path: Path) -> None:
+            relative = path.relative_to(root)
+            upload_local_file_to_pyromind(
+                local_path=path,
+                target_dir=to_storage_api_path(
+                    target + "/" + relative.parent.as_posix()
+                ),
+                storage_base_url=_default_storage_base_url(),
+                headers=self._headers(context),
+                timeout=60,
+            )
+
         with _snapshot_step("upload"):
-            for path in files:
-                if not path.is_file():
-                    continue
-                relative = path.relative_to(root)
-                upload_local_file_to_pyromind(
-                    local_path=path,
-                    target_dir=to_storage_api_path(
-                        target + "/" + relative.parent.as_posix()
-                    ),
-                    storage_base_url=_default_storage_base_url(),
-                    headers=self._headers(context),
-                    timeout=60,
-                )
+            content = sorted(p for p in (root / "content").rglob("*") if p.is_file())
+            if source.files and len(content) > 1:
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(upload, content))
+            else:
+                for path in content:
+                    upload(path)
+            upload(root / "files.json")
+            upload(receipt)
         with _snapshot_step("verification"):
             self.verify(result, context)
         return result
@@ -151,12 +159,20 @@ class PlatformArtifactSnapshots:
     def _verify_files(
         self, root: str, files: dict[str, str], context: RequestContext
     ) -> None:
-        for name, digest in files.items():
+        def verify_file(name: str) -> None:
+            digest = files[name]
             actual = hashlib.sha256(
                 self._download(root + "/content/" + name, context)
             ).hexdigest()
             if actual != digest:
                 raise ValueError("snapshot missing or content digest changed")
+
+        if len(files) > 1:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(verify_file, files))
+        else:
+            for name in files:
+                verify_file(name)
 
     def verify(self, result: SnapshotResult, context: RequestContext) -> None:
         root = self._snapshot_root(result)

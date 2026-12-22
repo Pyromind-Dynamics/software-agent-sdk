@@ -229,8 +229,11 @@ Use the approved Reward and PYROMIND_ITERATION_BASELINE.new_init.out_id
 after validation. Never submit that graph via workflow_run or run_checkpoint_eval.
 Reuse iteration-init.json, check Studio status, and pass new_init (not
 baseline_score) to set_iteration_plan only when authorized to start the plan.
-On RL retry, check PYROMIND_ITERATION_BASELINE for an approved replacement
-before resuming review. get_project_reward shows the active binding until the
+On RL retry, use sdk_query(operation="iteration_baseline") to check for
+an approved replacement before resuming review. Use mode=local for file
+checks, sdk_local for offline helper calls, and platform for signed submission.
+If sdk_query is unavailable, read PYROMIND_ITERATION_BASELINE in platform.
+get_project_reward shows the active binding until the
 revision is confirmed. A rejected custom entry does not revoke prior approval.
 For an approved compatibility fix before training submission, reuse the existing
 Dataset, original predictions and matching successful rescoring receipt. If the

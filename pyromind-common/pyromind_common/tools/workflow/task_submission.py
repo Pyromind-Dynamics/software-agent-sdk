@@ -15,8 +15,8 @@ from pyromind_sdk.client.models import TrainingTaskCreateResponse
 
 from pyromind_common.platform.workflows import (
     create_studio_task,
+    prepare_sft_tracking,
     studio_task_request,
-    validate_sft_tracking,
 )
 from pyromind_common.tools.utils.platform_env import (
     platform_client_route,
@@ -229,7 +229,7 @@ def submit_workflow_task(
 ) -> TrainingTaskCreateResponse:
     """Submit a Studio task with the caller's callback address."""
     workflow = _workflow_for_cluster(workflow, str(client.studio.cluster))
-    validate_sft_tracking(workflow)
+    workflow = prepare_sft_tracking(workflow)
     scope = _submission_scope.get()
     recipient = origin or (scope.origin if scope else TaskOrigin())
     address = TaskCorrelation(

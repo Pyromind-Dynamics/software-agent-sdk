@@ -680,3 +680,186 @@ def test_iteration_dependencies_follow_changed_inputs_across_new_ids(ready_reque
     assert iteration_dependencies(original, following)["second-train"] == {
         "changed_or_unknown": True
     }
+
+
+@pytest.mark.parametrize("signed", [False, True])
+async def test_dataset_revision_rechecks_before_switching(
+    preparation_setup, ready_request, tmp_path, monkeypatch, signed
+):
+    from pyromind_runtime.domain.events import ProductEvent
+    from pyromind_runtime.domain.preparation import PreparationPolicy
+    from pyromind_runtime.domain.task_correlation import (
+        ProjectTaskReference,
+        TaskCorrelation,
+    )
+
+    store, owner, _ = preparation_setup
+    policy = PreparationPolicy.model_validate(
+        {
+            "workflow_nodes": [
+                {
+                    "id": "dataset",
+                    "name": "Dataset",
+                    "tasks": [{"id": "clean_label", "requires_dataset_studio": True}],
+                }
+            ]
+        }
+    )
+    request = ready_request.model_dump(mode="json")
+    request["plan"]["stages"][0]["kind"] = "dataset"
+    request["plan"]["tasks"][0]["kind"] = "clean_label"
+    ready = type(ready_request).model_validate(request)
+    first = Preparations(store).set_plan(owner, ready, policy, 0)
+    project = store.activate(owner, first.revision, "activate", cluster="test")
+    cid = owner.conversation_id
+    context = RequestContext(
+        user_id=owner.user_id,
+        profile_id=owner.profile_id,
+        x_cluster="test",
+        preparation_revision=first.revision,
+    )
+    lookup = AsyncMock()
+    lookup.has_tasks_for_out_ids.return_value = False
+    runtime = ConversationRuntime(
+        tmp_path / "conversations",
+        FakeAdapter(),
+        preparation_store=store,
+        external_task_query=lookup,
+    )
+    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda _: None)
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=cid,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / "conversations"),
+                preparation_policy=policy,
+                tool_allowlist=("set_iteration_plan", "ask_user"),
+                command_allowlist=("enqueue_task",),
+            ),
+            context,
+        )
+        product = runtime._store(cid)
+        run = ExperimentExecutionView(
+            run_id=f"{project.project_id}:first:1",
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            plan_attempt=1,
+            task_id="first",
+            stage_id="evaluation",
+            task_name="Dataset",
+            role_id="main",
+            state="preparing",
+            report_state="not_started",
+        )
+        runtime._record_execution(product, run)
+        waiting = run.model_copy(update={"state": "needs_input"})
+        runtime._record_execution(product, waiting)
+        body = next_request(ready).model_dump(mode="json")
+        body.update(revise_current_round=True, start_execution=False)
+
+        async def save():
+            return await runtime.preparation_call(
+                cid, "set_iteration_plan", body, context
+            )
+
+        def event(kind, **payload):
+            product.append(
+                ProductEvent(conversation_id=cid, type=kind, payload=payload)
+            )
+
+        with pytest.raises(ValueError, match="answered"):
+            await save()
+        event("operation.started", name="ask_user", operation_id="decision")
+        event(
+            "input.requested",
+            operation_id="decision",
+            request_id="dedup",
+            questions=[{"id": "method", "prompt": "Which export?"}],
+        )
+        with pytest.raises(ValueError, match="settle"):
+            await save()
+        event(
+            "input.resolved",
+            request_id="dedup",
+            outcome="answered",
+            answers=[{"question_id": "method", "text": "dedup"}],
+        )
+        event("operation.completed", name="ask_user", operation_id="decision")
+        event("status.changed", status="idle")
+        body["revise_current_round"] = False
+        with pytest.raises(ValueError, match="settle"):
+            await save()
+        body["revise_current_round"] = True
+        ref = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id="first",
+            attempt=1,
+        )
+
+        def issue(turn):
+            return product.issue_task_out_id(
+                TaskCorrelation(
+                    conversation_id=cid,
+                    task_kind="data_preparation",
+                    cluster="test",
+                    execution=ref,
+                    origin_run_id=turn,
+                )
+            )
+
+        event("operation.started", name="terminal", operation_id="inspect")
+        event(
+            "operation.completed",
+            name="terminal",
+            operation_id="inspect",
+            details={"execution_mode": "platform" if signed else "sdk_local"},
+        )
+        if signed:
+            with pytest.raises(ValueError, match="Missing Studio address"):
+                await save()
+            addresses = {issue("entry"), issue("retry")}
+            lookup.has_tasks_for_out_ids.side_effect = OSError("unavailable")
+            with pytest.raises(ValueError, match="verify"):
+                await save()
+            lookup.has_tasks_for_out_ids.side_effect = None
+            assert set(lookup.has_tasks_for_out_ids.call_args.args[0]) == addresses
+        result = await save()
+        assert result["approval_required"] and store.project(owner) == project
+        assert (
+            store.get(owner).plan_history[-1].replaced_waiting_run_id == waiting.run_id
+        )
+        assert not product.load_snapshot().experiment_queue
+        revision = result["revision"]
+        assert isinstance(revision, int)
+        command = CreateProjectCommand(
+            command_id="confirm", expected_preparation_revision=revision
+        )
+        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+        if signed:
+
+            def changed_during_check(*args):
+                issue("new-context")
+                return False
+
+            lookup.has_tasks_for_out_ids.side_effect = changed_during_check
+            with pytest.raises(ValueError, match="Dataset changed"):
+                await runtime._create_project(cid, command, context)
+            lookup.has_tasks_for_out_ids.side_effect = None
+            lookup.has_tasks_for_out_ids.return_value = True
+            with pytest.raises(ValueError, match="was submitted"):
+                await runtime._create_project(cid, command, context)
+            assert store.project(owner) == project
+            return
+        lookup.has_tasks_for_out_ids.assert_not_awaited()
+        receipt = await runtime._create_project(cid, command, context)
+        assert receipt.status == "completed"
+        assert await runtime._create_project(cid, command, context) == receipt
+        assert store.project(owner).plan_sequence == first.revision + 1
+        snapshot = product.load_snapshot()
+        assert waiting in (snapshot.experiment_executions or ())
+        assert len(snapshot.experiment_queue or ()) == 1
+    finally:
+        await runtime.close()

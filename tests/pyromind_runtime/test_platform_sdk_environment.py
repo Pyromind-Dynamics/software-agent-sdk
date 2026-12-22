@@ -2301,3 +2301,52 @@ def test_validation_only_reuses_successful_identical_local_checks(monkeypatch):
         with pytest.raises(ValueError):
             validator.check("project", "invalid", "name", reward)
     assert converter.call_count == 6
+
+
+async def test_iteration_lookup_and_baseline_task_scope(read_session, monkeypatch):
+    adapter, session, host, scope = read_session
+    remote = Mock(return_value=('{"status":"succeeded"}', {}))
+    monkeypatch.setattr(host, "sdk_read", remote)
+
+    async def call(**args):
+        return await adapter._runner_request(
+            session, "tool.execute", {"tool_name": "sdk_query", "arguments": args}
+        )
+
+    scope.return_value = {"approved": False}
+    response = await call(operation="iteration_baseline")
+    assert json.loads(response["content"][0]["text"]) == {"approved": False}
+    assert (await call(operation="iteration_baseline", task_id="1"))["is_error"]
+    scope.return_value = {
+        "cluster": session.context.x_cluster,
+        "baseline_task_id": "3497",
+        "executions": [],
+    }
+    assert (await call(operation="get_task", task_id="3565"))["is_error"]
+    assert (await call(operation="inspect_workflow_task", task_id="3497"))["is_error"]
+    remote.assert_not_called()
+    assert not (await call(operation="get_task", task_id="3497"))["is_error"]
+    remote.assert_called_once()
+
+
+def test_gpu_and_eval_access_probes_overlap():
+    from threading import Barrier
+
+    from pyromind_common.platform.evaluation_jobs import check_evaluation_routes
+
+    barrier = Barrier(2, timeout=3)
+
+    def gpu(**kwargs):
+        barrier.wait()
+        return [SimpleNamespace(display_name="H20")]
+
+    def jobs(**kwargs):
+        barrier.wait()
+        return {"items": []}
+
+    client = Mock()
+    client.get_gpu_info.side_effect = gpu
+    client.evaluations.list_jobs.side_effect = jobs
+    result = check_evaluation_routes(client)
+    assert result["gpu"] == ["H20"]
+    assert result["jobs"] == {"reachable": True}

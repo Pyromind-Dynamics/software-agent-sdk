@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import binascii
 import hashlib
 import json
 import logging
@@ -3772,6 +3773,44 @@ class PiAdapter:
         *,
         max_bytes: int | None = None,
     ) -> str | None:
+        if (
+            self._terminal_backend == "sandbox"
+            and path == "public_data/workflowPLAN.json"
+            and isinstance(self._sandbox_for(session), AgentSandboxExecutionManager)
+        ):
+            # Read the writer's mount without starting a sandbox or caching a
+            # ledger across calls. A detached or re-keyed session uses Storage.
+            tool = self._control_tool_context(session)
+            workspace = self._agent_sandbox.recorded_workspace(tool, session.files)
+            if workspace is not None:
+                reader = RecordedActorReplayReader(
+                    workspace,
+                    max_read_bytes=max_bytes if max_bytes is not None else 1024 * 1024,
+                    timeout=3,
+                )
+                started = time.monotonic()
+                try:
+                    data = await asyncio.to_thread(
+                        reader.read_mounted_file,
+                        str(PurePosixPath(workspace.working_dir) / path),
+                    )
+                    if (
+                        self._agent_sandbox.recorded_workspace(tool, session.files)
+                        is workspace
+                    ):
+                        value = data.decode("utf-8")
+                        logger.info(
+                            "plan.read source=mount elapsed_ms=%.1f",
+                            (time.monotonic() - started) * 1000,
+                        )
+                        return value
+                except (
+                    EvaluationStorageMissingError,
+                    EvaluationStorageUnavailableError,
+                    binascii.Error,
+                    UnicodeDecodeError,
+                ):
+                    logger.info("plan.read source=mount fallback=storage")
         if self._terminal_backend == "sandbox" and (
             isinstance(self._sandbox_for(session), FixedActorExecutionManager)
             or not self._has_execution_workspace(session)
@@ -4937,7 +4976,10 @@ class PiAdapter:
             if self._sdk_read_enabled(session, "sdk_query"):
                 system_prompt += (
                     "\nPrefer sdk_query for current context, batched node "
-                    "definitions, tasks and receipts. "
+                    "definitions, tasks and receipts. Use iteration_baseline for "
+                    "approved Reward and prediction metadata, then local for "
+                    "file checks or sdk_local for offline staging. Only platform "
+                    "provides signed out_id values. "
                     "Do not print environment variables to discover "
                     "bindings. Query failures never prove a submission "
                     "absent."
@@ -5114,7 +5156,7 @@ class PiAdapter:
                 data = await asyncio.to_thread(sdk_reads.describe, request)
                 index_hit = data.pop("index_hit")
                 text = json.dumps(data, ensure_ascii=False)
-            elif operation == "context":
+            elif operation in {"context", "iteration_baseline"}:
                 text = json.dumps(scope, ensure_ascii=False)
             elif operation == "checkpoint_status":
                 if (
@@ -5155,11 +5197,15 @@ class PiAdapter:
                     raise PermissionError("Unbound cluster")
                 if request.task_id:
                     executions = scope.get("executions")
-                    if not isinstance(executions, list) or not any(
+                    bound = isinstance(executions, list) and any(
                         isinstance(row, dict)
                         and isinstance(ids := row.get("platform_task_ids"), list)
                         and request.task_id in ids
                         for row in executions
+                    )
+                    if not bound and not (
+                        operation == "get_task"
+                        and request.task_id == scope.get("baseline_task_id")
                     ):
                         raise PermissionError("Unbound task")
                 key = hashlib.sha256(

@@ -154,3 +154,51 @@ async def test_storage_failure_is_not_misreported_as_a_missing_report(
         with pytest.raises(ProductRuntimeError, match="check access") as error:
             await adapter.read_workspace_text(handle, "public_data/report.md", context)
         assert "sensitive" not in str(error.value)
+
+
+async def test_plan_reads_use_live_agent_and_recheck_attachment(archived, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    adapter, handle, files = archived
+    files.save_sandbox({"sandbox_type": "agent", "workspace_ready": True})
+    context = RequestContext(
+        user_id="42", cookie="auth_token=current", x_cluster="cn-east-1#pre2"
+    )
+    workspace = SimpleNamespace(
+        working_dir="/workspace/.pyromind-agent/conversation", storage_path="/workspace"
+    )
+    bound = Mock(return_value=workspace)
+    monkeypatch.setattr(adapter._agent_sandbox, "recorded_workspace", bound)
+    read = Mock(
+        side_effect=[
+            b"one",
+            b"two",
+            b"detached",
+            adapter_module.EvaluationStorageUnavailableError("offline"),
+            adapter_module.binascii.Error("truncated frame"),
+        ]
+    )
+    monkeypatch.setattr(
+        adapter_module.RecordedActorReplayReader, "read_mounted_file", read
+    )
+    download = Mock(return_value=b"storage")
+    monkeypatch.setattr(adapter_module, "download_file_from_pyromind", download)
+    path = "public_data/workflowPLAN.json"
+
+    async def plan():
+        return await adapter.read_workspace_text(handle, path, context, max_bytes=1024)
+
+    assert await plan() == "one"
+    assert await plan() == "two"
+    download.assert_not_called()
+    read.assert_called_with(workspace.working_dir + "/" + path)
+    assert bound.call_args.args[0].request_context == context
+    bound.side_effect = [workspace, None, workspace, workspace, None]
+    assert await plan() == "storage"
+    assert await plan() == "storage"
+    assert await plan() == "storage"
+    assert await plan() == "storage"
+    assert download.call_count == 4
+    assert download.call_args.kwargs["max_bytes"] == 1024
+    assert read.call_count == 5

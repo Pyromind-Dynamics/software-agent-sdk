@@ -10,6 +10,7 @@ import os
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from inspect import getsource
 from pathlib import Path, PurePosixPath
@@ -165,21 +166,19 @@ def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
         "cluster": client.evaluations.cluster,
         "portal": client.evaluations.base_url,
     }
-    for name, request in (
-        ("gpu", lambda: _available_gpu_products(client)),
-        (
-            "jobs",
-            lambda: {
-                "reachable": isinstance(
-                    client.evaluations.list_jobs(page_size=1)["items"], list
-                )
-            },
-        ),
-    ):
+
+    # The GPU and Eval Jobs SDK clients own distinct HTTP sessions.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        gpu = pool.submit(_available_gpu_products, client)
         try:
-            result[name] = request()
+            jobs = client.evaluations.list_jobs(page_size=1)
+            result["jobs"] = {"reachable": isinstance(jobs["items"], list)}
         except (TokenError, PyroMindAPIError) as error:
-            result[name] = evaluation_sdk_failure(error, name)
+            result["jobs"] = evaluation_sdk_failure(error, "jobs")
+        try:
+            result["gpu"] = gpu.result()
+        except (TokenError, PyroMindAPIError) as error:
+            result["gpu"] = evaluation_sdk_failure(error, "gpu")
     return result
 
 

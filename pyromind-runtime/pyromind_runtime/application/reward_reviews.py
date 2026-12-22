@@ -72,6 +72,23 @@ async def read_case_html(
     raise AssertionError("unreachable")
 
 
+async def _review_batch[Item, Result](
+    items: tuple[Item, ...], process: Callable[[Item], Awaitable[Result]]
+) -> list[Result]:
+    # Drain in-flight writes on error. Never publish a partial review card.
+    results: list[Result] = []
+    for start in range(0, len(items), 4):
+        batch = await asyncio.gather(
+            *(process(item) for item in items[start : start + 4]),
+            return_exceptions=True,
+        )
+        for value in batch:
+            if isinstance(value, BaseException):
+                raise value
+            results.append(value)
+    return results
+
+
 async def snapshot_case_evidence(
     request: UserInputRequest,
     conversation_id: str,
@@ -81,8 +98,9 @@ async def snapshot_case_evidence(
     prior: UserInputRequest | None = None,
 ) -> UserInputRequest:
     previous = {q.id: q for q in prior.questions} if prior else {}
-    questions = []
-    for question in request.questions:
+    locks: dict[str, asyncio.Lock] = {}
+
+    async def prepare(question: UserInputQuestion) -> UserInputQuestion:
         artifact = question.evidence
         assert artifact is not None
         old = previous.get(question.id)
@@ -97,13 +115,18 @@ async def snapshot_case_evidence(
             await read_case_html(read_snapshot, artifact, question.id)
         else:
             html = await read_case_html(read, artifact, question.id)
-            snapshot = await asyncio.to_thread(
-                snapshots.save,
-                SnapshotSource(text=html, filename="case.html"),
-                case_evidence_target(conversation_id, artifact.sha256),
-                context,
-            )
-        questions.append(question.model_copy(update={"evidence_snapshot": snapshot}))
+            # Equal HTML shares one content-addressed target. Verify each
+            # path independently but serialize writes to the same receipt.
+            async with locks.setdefault(artifact.sha256, asyncio.Lock()):
+                snapshot = await asyncio.to_thread(
+                    snapshots.save,
+                    SnapshotSource(text=html, filename="case.html"),
+                    case_evidence_target(conversation_id, artifact.sha256),
+                    context,
+                )
+        return question.model_copy(update={"evidence_snapshot": snapshot})
+
+    questions = await _review_batch(request.questions, prepare)
     return request.model_copy(update={"questions": tuple(questions)})
 
 
@@ -213,9 +236,14 @@ async def load_reward_candidate(
     names = ["task_prompt.md", "rubric.json", "reward.py"]
     if request.judge_kind != "code":
         names.append("calibration.json")
+
+    async def load(name: str) -> str | None:
+        return await read(str(PurePosixPath(REWARD_WORKDIR) / directory / name))
+
     files = {}
-    for name in (*names, "calibration_review.json"):
-        text = await read(str(PurePosixPath(REWARD_WORKDIR) / directory / name))
+    names.append("calibration_review.json")
+    contents = await _review_batch(tuple(names), load)
+    for name, text in zip(names, contents, strict=True):
         if text is None:
             if name == "calibration_review.json":
                 continue

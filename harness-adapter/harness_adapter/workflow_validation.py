@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any, Literal
 import httpx
 from pydantic import BaseModel, Field, ValidationError
 
-from pyromind_common.platform.workflows import validate_sft_tracking
+from pyromind_common.platform.workflows import prepare_sft_tracking
 from pyromind_common.tools.utils.platform_env import (
     platform_headers,
     platform_portal_url,
@@ -143,7 +143,7 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
             # Internal submission preparation only. The runtime must check
             # live inventory against the version-resolved definition.
             try:
-                validate_sft_tracking(workflow)
+                workflow = prepare_sft_tracking(workflow)
             except ValueError as exc:
                 return WorkflowResourceValidationObservation.from_text(
                     text=str(exc),
@@ -155,12 +155,14 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
             return WorkflowResourceValidationObservation.from_text(
                 text=structure.text,
                 valid=True,
-                raw_response=payload,
+                raw_response={**payload, "data": {**data, "workflow": workflow}},
                 workflow_id=structure.workflow_id,
                 warnings=structure.warnings,
                 validated_workflow=workflow,
             )
         resources = self.validate_resources(workflow, headers=headers)
+        if resources.validated_workflow is not None:
+            workflow = resources.validated_workflow
         warnings = [*structure.warnings, *resources.warnings]
         summary = resources.text
         if structure.warnings:
@@ -197,7 +199,7 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
         self, workflow: dict[str, Any], *, headers: Mapping[str, str] | None = None
     ) -> WorkflowResourceValidationObservation:
         try:
-            validate_sft_tracking(workflow)
+            workflow = prepare_sft_tracking(workflow)
         except ValueError as exc:
             return WorkflowResourceValidationObservation.from_text(
                 text=str(exc),
@@ -206,11 +208,12 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
                 failure_stage="platform_schema",
                 retryable=False,
             )
-        return self._request(
+        result = self._request(
             self._resource_endpoint_url,
             workflow,
             dict(headers) if headers is not None else self._headers,
         )
+        return result.model_copy(update={"validated_workflow": workflow})
 
     def _request(
         self,
@@ -295,7 +298,14 @@ def _resource_observation(
     valid = data["valid"] and not errors
     if not valid and not errors:
         return _resource_check_failed(retryable=False)
-    text = _format_validation_summary(valid, None, errors, warnings)
+    if errors and all(issue.code == "RESOURCE_CHECK_FAILED" for issue in errors):
+        text = (
+            "Workflow resource check unavailable. RESOURCE_CHECK_FAILED: "
+            "平台暂时无法核验资源。保留原工作流，稍后再校验。"
+            "避免连续重试或据此修改 DSL、降配、提交任务。"
+        )
+    else:
+        text = _format_validation_summary(valid, None, errors, warnings)
     if available:
         text += (
             "\n可用单机资源（GPU 按 max，不按 sum；每项资源来自同一节点，"

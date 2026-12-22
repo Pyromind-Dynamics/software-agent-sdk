@@ -173,6 +173,7 @@ from pyromind_runtime.application.plan_execution import (
     dataset_delivery_waits,
     dataset_output_within,
     dataset_oversampling_policy,
+    dataset_revision_evidence,
     delivery_rows,
     has_plan_report,
     independent_plan_steps,
@@ -1418,7 +1419,8 @@ class ConversationRuntime:
                 judge_kind=batch.judge_kind,
                 requirements=batch.requirements,
             )
-            candidate_files = await load_reward_candidate(request, read)
+            with stage_step("reward.candidate_files"):
+                candidate_files = await load_reward_candidate(request, read)
             if not candidate_files:
                 request = None
                 card = PreparedUserInput(
@@ -1463,18 +1465,17 @@ class ConversationRuntime:
                 conversation_id, path, context, max_bytes=4 * 1024 * 1024
             )
 
-        card = card.model_copy(
-            update={
-                "request": await snapshot_case_evidence(
-                    card.request,
-                    conversation_id,
-                    context,
-                    read_evidence,
-                    self.versions.snapshots,
-                    prior,
-                )
-            }
-        )
+        with stage_step("reward.case_evidence") as timing:
+            timing["case_count"] = len(card.request.questions)
+            reviewed = await snapshot_case_evidence(
+                card.request,
+                conversation_id,
+                context,
+                read_evidence,
+                self.versions.snapshots,
+                prior,
+            )
+        card = card.model_copy(update={"request": reviewed})
         if previous and previous.request_id == request_id and not request:
             return card
         receipt = (
@@ -2667,6 +2668,12 @@ class ConversationRuntime:
     def _waiting_training(
         cls, snapshot: ConversationSnapshot, project: ProjectView
     ) -> ExperimentExecutionView | None:
+        return cls._waiting_replacement(snapshot, project, dataset=False)
+
+    @classmethod
+    def _waiting_replacement(
+        cls, snapshot: ConversationSnapshot, project: ProjectView, *, dataset: bool
+    ) -> ExperimentExecutionView | None:
         active = cls._iteration_blockers(snapshot, project)
         if len(active) != 1:
             return None
@@ -2681,11 +2688,25 @@ class ConversationRuntime:
             or run.execution_outputs
             or run.delivery_error
             or run != cls._plan_attempt(snapshot, project, run.task_id)
-            or not any(
-                task.id == run.task_id and task.kind == "train_run"
-                for task in project.plan.tasks
-            )
         ):
+            return None
+        planned = next((t for t in project.plan.tasks if t.id == run.task_id), None)
+        if planned is None:
+            return None
+        if dataset:
+            if (
+                planned.kind != "clean_label"
+                or not project.needs_dataset_studio(planned)
+                or run.delivery_outputs
+                or run.blockers
+                or run.task_id in project.superseded_task_ids
+                or not any(
+                    stage.kind == "dataset" and stage.id == planned.stage_id
+                    for stage in project.plan.stages
+                )
+            ):
+                return None
+        elif planned.kind != "train_run":
             return None
         for task in snapshot.external_tasks:
             ref = task.correlation.execution if task.correlation else None
@@ -2699,7 +2720,7 @@ class ConversationRuntime:
                 return None
         return run
 
-    async def _verify_unsubmitted_training(
+    async def _verify_unsubmitted_attempt(
         self,
         store: FileProductStore,
         project: ProjectView,
@@ -2707,33 +2728,49 @@ class ConversationRuntime:
         context: RequestContext,
         *,
         confirming: bool = False,
+        dataset: bool = False,
     ) -> None:
         # A missing callback is not proof of non-submission. Check all turns,
-        # including earlier attempts to resume the same logical training run.
+        # including earlier attempts to resume the same attempt.
         cluster = self._project_cluster(context)
-        if not self._external_task_query or project.cluster != cluster:
-            raise ValueError("Cannot verify the original Studio training submission")
+        label = "Dataset" if dataset else "Training"
+        if project.cluster != cluster:
+            raise ValueError(f"Cannot verify the original Studio {label} submission")
         execution = ProjectTaskReference(
             project_id=project.project_id,
             plan_sequence=project.plan_sequence,
             task_id=run.task_id,
             attempt=run.plan_attempt or 1,
         )
+        kind = "data_preparation" if dataset else "workflow_run"
         try:
             addresses = await asyncio.to_thread(
-                store.training_out_ids, execution, cluster
+                store.execution_out_ids, execution, cluster, kind
             )
-            if not addresses:
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"Cannot verify the original Studio {label} submission"
+            ) from exc
+        if dataset:
+            events = await asyncio.to_thread(store.replay)
+            dataset_revision_evidence(events, run, local_only=not addresses)
+        try:
+            if addresses:
+                if self._external_task_query is None:
+                    raise ValueError("Studio lookup unavailable")
+                submitted = await self._external_task_query.has_tasks_for_out_ids(
+                    addresses, context
+                )
+            elif dataset:
+                submitted = False
+            else:
                 raise ValueError("Missing training addresses")
-            submitted = await self._external_task_query.has_tasks_for_out_ids(
-                addresses, context
-            )
             latest_addresses = await asyncio.to_thread(
-                store.training_out_ids, execution, cluster
+                store.execution_out_ids, execution, cluster, kind
             )
         except Exception as exc:
             raise ValueError(
-                "Could not verify the original training attempt in Studio; "
+                f"Could not verify the original {label.lower()} attempt in Studio; "
                 "retry this same-round revision after lookup recovers"
             ) from exc
         latest = store.load_snapshot()
@@ -2751,10 +2788,10 @@ class ConversationRuntime:
             or latest.pending_inputs
             or latest.pending_permissions
             or latest.experiment_queue
-            or self._waiting_training(latest, project) != run
+            or self._waiting_replacement(latest, project, dataset=dataset) != run
         ):
             raise ValueError(
-                "Training changed or was submitted; reconcile before revising"
+                f"{label} changed or was submitted; reconcile before revising"
             )
 
     async def _set_iteration_plan(
@@ -2802,6 +2839,27 @@ class ConversationRuntime:
                     "receipt and a fresh train_run entry task. Otherwise settle "
                     "the current training first."
                 )
+            dataset = False
+            if (
+                not waiting
+                and request.revise_current_round
+                and not request.new_init
+                and not request.baseline_score
+                and not request.reward_approval_id
+                and (request.training_method or current.training_method)
+                == current.training_method
+                and any(
+                    task.id == request.entry_task_id
+                    and task.kind == "clean_label"
+                    and any(
+                        stage.id == task.stage_id and stage.kind == "dataset"
+                        for stage in request.plan.stages
+                    )
+                    for task in request.plan.tasks
+                )
+            ):
+                waiting = self._waiting_replacement(snapshot, project, dataset=True)
+                dataset = waiting is not None
             if (
                 (self._iteration_blockers(snapshot, project) and not waiting)
                 or snapshot.pending_inputs
@@ -2833,8 +2891,8 @@ class ConversationRuntime:
                     owner, project, current, request, snapshot, context
                 )
             if waiting:
-                await self._verify_unsubmitted_training(
-                    store, project, waiting, context
+                await self._verify_unsubmitted_attempt(
+                    store, project, waiting, context, dataset=dataset
                 )
             updated = await self._plan_io(
                 self._preparations.set_iteration_plan,
@@ -3088,16 +3146,26 @@ class ConversationRuntime:
                     previous = draft.plan_history[-1]
                     if previous.replaced_in_round and previous.replaced_waiting_run_id:
                         waiting = self._waiting_training(snapshot, project)
+                        dataset = waiting is None
+                        if dataset:
+                            waiting = self._waiting_replacement(
+                                snapshot, project, dataset=True
+                            )
                         if (
                             not waiting
                             or waiting.run_id != previous.replaced_waiting_run_id
                         ):
                             raise ValueError(
-                                "Original training changed; review the plan again"
+                                "Original execution changed; review the plan again"
                             )
                         if not blockers:
-                            await self._verify_unsubmitted_training(
-                                store, project, waiting, context, confirming=True
+                            await self._verify_unsubmitted_attempt(
+                                store,
+                                project,
+                                waiting,
+                                context,
+                                confirming=True,
+                                dataset=dataset,
                             )
                     else:
                         blockers.extend(
@@ -3564,7 +3632,7 @@ class ConversationRuntime:
             return
         if command.train_recheck_run_id:
             try:
-                await self._verify_unsubmitted_training(
+                await self._verify_unsubmitted_attempt(
                     store, project, run, context, confirming=True
                 )
             except ValueError as exc:
@@ -4206,6 +4274,33 @@ class ConversationRuntime:
         )
         if project and project.cluster != cluster:
             raise PermissionError("SDK project cluster changed")
+        if operation == "iteration_baseline":
+            if not (
+                project
+                and project.baseline
+                and project.baseline.cluster == cluster
+                and self._preparations
+                and any(store.permits_tool(t) for t in ITERATION_REVIEW_TOOLS)
+            ):
+                raise PermissionError("Iteration baseline unavailable")
+            owner = self._preparation_owner(conversation_id, context)
+            state = await self._plan_io(self._preparations.store.get, owner)
+            if (
+                state.plan_sequence != project.plan_sequence
+                or state.baseline != project.baseline
+            ):
+                raise PermissionError("Iteration baseline changed")
+            draft = state.iteration_draft
+            bundle = draft.approved_bundle() if draft else None
+            if bundle is None or bundle.cluster != cluster:
+                return {"approved": False}
+            return {
+                "approved": True,
+                **bundle.approval_result(),
+                "predictions_path": project.baseline.output_dir.rstrip("/")
+                + "/predictions.jsonl",
+                "predictions_sha256": project.baseline.predictions_sha256,
+            }
         if operation in {"get_node_info", "checkpoint_status"}:
             if operation == "checkpoint_status" and not store.permits_tool(
                 "run_checkpoint_eval"
@@ -4282,6 +4377,15 @@ class ConversationRuntime:
             "project_id": project.project_id if project else None,
             "plan_sequence": project.plan_sequence if project else None,
             "executions": rows,
+            **(
+                {"baseline_task_id": project.baseline.task_id}
+                if project
+                and project.baseline
+                and project.baseline.cluster == cluster
+                and project.baseline.status == "completed"
+                and project.baseline.task_id
+                else {}
+            ),
         }
 
     async def platform_sdk_context(

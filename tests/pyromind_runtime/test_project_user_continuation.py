@@ -2174,6 +2174,7 @@ async def test_train_recheck_is_bound_to_the_unsubmitted_attempt(stopped_project
         )
         for origin in ("prior", "later")
     }
+    assert set(case.store.training_out_ids(reference, case.project.cluster)) == expected
     lookup = AsyncMock()
     case.runtime._external_task_query = lookup
     lookup.has_tasks_for_out_ids.side_effect = [TimeoutError(), True, False]

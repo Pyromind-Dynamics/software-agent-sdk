@@ -46,6 +46,8 @@ from pyromind_common.platform.workflows import (
     submit_validated_workflows,
     submit_workflow,
     submit_workflow_batch,
+    validate_resources,
+    validate_sft_tracking,
 )
 
 
@@ -588,12 +590,15 @@ def test_submission_requires_platform_wandb_builder(builder, studio_http, direct
         assert graph["nodes"][0]["data"]["config"]["wandb_api_key"] == api_key
 
 
-@pytest.mark.parametrize("api_key", [None, "Auto-fill"])
-def test_sft_submission_uses_platform_wandb_autofill_without_local_key(
+@pytest.mark.parametrize("api_key", [None, "Auto-fill", "explicit-test-value"])
+def test_sft_submission_defaults_only_omitted_wandb_key(
     monkeypatch, studio_http, direct_sdk, api_key
 ):
     monkeypatch.delenv("WANDB_API_KEY", raising=False)
-    config = {} if api_key is None else {"wandb_api_key": api_key}
+    config = {"wandb_project": "winogrande-sft", "wandb_name": "wg-train-a1"}
+    if api_key is not None:
+        config["wandb_api_key"] = api_key
+    original = config.copy()
     graph = {
         "name": "training",
         "nodes": [
@@ -615,16 +620,32 @@ def test_sft_submission_uses_platform_wandb_autofill_without_local_key(
             }
         ],
     }
+    assert validate_sft_tracking(graph) is None
+    assert config == original
+    checked = []
+
+    def validate(request):
+        checked.append(json.loads(request.content)["workflow"])
+        return httpx.Response(200, json={"success": True, "data": {"valid": True}})
+
+    with httpx.Client(
+        base_url="https://validator.test/", transport=httpx.MockTransport(validate)
+    ) as validator:
+        assert validate_resources(validator, graph) is None
+    assert config == original
     studio_http.responses.append(
         (200, {"data": {"task_id": "111", "name": "training", "status": "Pending"}})
     )
 
     assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
-    assert studio_http.requests[0][1]["workflow"] == {
-        **graph,
-        "execution_argos": [{"out_id": "signed-context"}],
+    submitted = studio_http.requests[0][1]["workflow"]
+    assert checked == [{**graph, "nodes": submitted["nodes"]}]
+    assert submitted["execution_argos"] == [{"out_id": "signed-context"}]
+    assert submitted["nodes"][0]["data"]["config"] == {
+        **original,
+        "wandb_api_key": api_key or "Auto-fill",
     }
-    assert graph["nodes"][0]["data"]["config"] == config
+    assert graph["nodes"][0]["data"]["config"] == original
 
 
 def _inference_graph(output="/workspace/datasets/eval/run with spaces"):

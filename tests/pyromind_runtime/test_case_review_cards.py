@@ -186,6 +186,8 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 delegated_roles=() if iteration else (DelegatedRole(name="eval"),),
                 tool_allowlist=(
                     review_tool,
+                    "terminal",
+                    "sdk_query",
                     "set_iteration_plan",
                     "run_checkpoint_eval",
                 )
@@ -540,6 +542,24 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 store.save_iteration_review(owner, before, state.iteration_reward)
             approved = state.iteration_reward.approved_bundle()
             assert approved and approved.approval_result() == card.accepted_result
+            with monkeypatch.context() as guard:
+                guard.setattr(
+                    runtime,
+                    "_capture_plan_progress",
+                    AsyncMock(side_effect=AssertionError),
+                )
+                guard.setattr(
+                    type(product), "issue_task_out_id", Mock(side_effect=AssertionError)
+                )
+                metadata = await runtime.platform_sdk_read_scope(
+                    scope, context, "sdk_query", "iteration_baseline", None
+                )
+                assert metadata == {
+                    "approved": True,
+                    **approved.approval_result(),
+                    "predictions_path": "/out/predictions.jsonl",
+                    "predictions_sha256": digest,
+                }
             env = await runtime.platform_sdk_context(scope, context)
             assert env["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
             binding = json.loads(env["PYROMIND_ITERATION_BASELINE"])
@@ -1042,3 +1062,66 @@ async def _check_new_init(
     assert load_checkpoint_baseline(storage, ref, reports)
     outputs[out + "/metrics.json"] += b" "
     assert load_checkpoint_baseline(storage, ref, reports) is None
+
+
+@pytest.mark.asyncio
+async def test_review_snapshots_parallel_order_prior_and_failure(tmp_path):
+    import asyncio
+
+    from pyromind_runtime.application.reward_reviews import snapshot_case_evidence
+    from pyromind_runtime.domain.user_input import UserInputQuestion, UserInputRequest
+
+    html = {f"public_data/{i}.html": f"<b>{i // 2}</b>" for i in range(8)}
+    batch = UserInputRequest(
+        questions=tuple(
+            UserInputQuestion.model_validate(
+                dict(
+                    id=str(i),
+                    prompt="check",
+                    evidence=dict(
+                        path=path, sha256=hashlib.sha256(text.encode()).hexdigest()
+                    ),
+                    review_fields=[
+                        dict(
+                            id="f",
+                            label="result",
+                            levels=["0", "1"],
+                            machine_level="1",
+                            reason="matched",
+                        )
+                    ],
+                )
+            )
+            for i, (path, text) in enumerate(html.items())
+        )
+    )
+    snapshots = FileArtifactSnapshots(tmp_path)
+    ctx = RequestContext(user_id="reviewer")
+    active = peak = 0
+    ready = asyncio.Event()
+
+    async def read(path):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        if active == 4:
+            ready.set()
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            return html[path]
+        finally:
+            active -= 1
+
+    result = await snapshot_case_evidence(batch, "c", ctx, read, snapshots)
+    assert peak == 4
+    assert [q.id for q in result.questions] == list(map(str, range(8)))
+    assert all(q.evidence_snapshot for q in result.questions)
+    cached = AsyncMock(side_effect=AssertionError("unexpected workspace read"))
+    assert (
+        await snapshot_case_evidence(batch, "c", ctx, cached, snapshots, result)
+        == result
+    )
+    forbidden = AsyncMock(side_effect=PermissionError("no access"))
+    with pytest.raises(PermissionError, match="no access"):
+        await snapshot_case_evidence(batch, "c", ctx, forbidden, snapshots)
+    assert forbidden.await_count == 4

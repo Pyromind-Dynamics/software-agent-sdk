@@ -250,7 +250,50 @@ async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
     assert "single_node_options" not in result["details"]["available_resources"][0]
 
 
-def test_sft_with_empty_tracking_secret_fails_before_resource_request(monkeypatch):
+@pytest.mark.parametrize("defer", [False, True])
+def test_sft_tracking_default_is_in_checked_graph_and_receipt(monkeypatch, defer):
+    response = _structure_valid_response()
+    response.json()["data"]["workflow"] = {
+        **VALIDATED_WORKFLOW,
+        "nodes": [
+            {
+                "id": "8",
+                "data": {
+                    "nodeType": "PyroMindWandbConfigBuilderNode",
+                    "config": {"wandb_project": "winogrande-sft"},
+                },
+            },
+            {"id": "9", "data": {"nodeType": "ModelTrainSFTNode"}},
+        ],
+        "edges": [{"source": "8", "target": "9", "targetHandle": "wandb_config"}],
+    }
+    checked = []
+
+    def post(url, **kwargs):
+        if url.endswith("/dsl/validate"):
+            return response
+        checked.append(kwargs["json"]["workflow"])
+        return _resource_response(valid=True)
+
+    monkeypatch.setattr(httpx, "post", post)
+    result = ResourceValidatedWorkflowDslExecutor(defer_resource_check=defer)(
+        ValidateWorkflowDslAction(dsl="workflow = server_graph()")
+    )
+    assert result.valid and result.raw_response is not None
+    graph = result.raw_response["data"]["workflow"]
+    assert graph["nodes"][0]["data"]["config"] == {
+        "wandb_project": "winogrande-sft",
+        "wandb_api_key": "Auto-fill",
+    }
+    assert checked == ([] if defer else [graph])
+    assert isinstance(result, WorkflowResourceValidationObservation)
+    assert result.validated_workflow == graph
+
+
+@pytest.mark.parametrize("value", ["", "   ", None, 123])
+def test_sft_with_empty_tracking_secret_fails_before_resource_request(
+    monkeypatch, value
+):
     def unexpected_post(*args, **kwargs):
         pytest.fail("Invalid SFT tracking config must fail locally")
 
@@ -262,7 +305,7 @@ def test_sft_with_empty_tracking_secret_fails_before_resource_request(monkeypatc
                 "id": "tracking",
                 "data": {
                     "nodeType": "PyroMindWandbConfigBuilderNode",
-                    "config": {"wandb_api_key": ""},
+                    "config": {"wandb_api_key": value},
                 },
             },
         ],
@@ -317,3 +360,27 @@ def test_sdk_preparation_returns_the_actual_resource_checked_graph(
     ) is test_mode
     assert "execution_argos" not in VALIDATED_WORKFLOW
     assert result.raw_response["data"]["valid"] is True
+
+
+def test_resource_outage_is_distinct_from_invalid_workflow():
+    from harness_adapter.workflow_validation import _resource_observation
+
+    result = _resource_observation(
+        {
+            "success": True,
+            "data": {
+                "valid": False,
+                "errors": [
+                    {
+                        "code": "RESOURCE_CHECK_FAILED",
+                        "source": "k8s",
+                        "message": "unavailable",
+                    }
+                ],
+            },
+        }
+    )
+    assert result.retryable and result.is_error and result.failure_stage == "resources"
+    assert (
+        "RESOURCE_CHECK_FAILED" in result.text and "DSL is invalid" not in result.text
+    )

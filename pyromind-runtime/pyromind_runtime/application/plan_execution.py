@@ -65,6 +65,97 @@ _BUSINESS_STATES = {
 }
 
 
+def dataset_revision_evidence(
+    events: tuple[ProductEvent, ...], run: ExperimentExecutionView, *, local_only: bool
+) -> None:
+    """An answered preflight can precede issuance of any Studio address."""
+    started = waiting = answered = False
+    questions: set[str] = set()
+    requests: dict[str, str | None] = {}
+    terminals: set[str] = set()
+    for event in events:
+        payload = event.payload
+        if event.type == "experiment_execution.changed":
+            row = payload.get("execution")
+            if not isinstance(row, dict) or row.get("run_id") != run.run_id:
+                continue
+            if row.get("state") in {"queued", "preparing"}:
+                started = True
+                answered = False
+                questions.clear()
+                requests.clear()
+            waiting = row.get("state") == "needs_input"
+            if (
+                row.get("platform_task_id")
+                or row.get("platform_task_ids")
+                or row.get("execution_outputs")
+                or row.get("state") not in {"queued", "preparing", "needs_input"}
+            ):
+                raise ValueError(
+                    "Dataset has prior submission evidence; reconcile first"
+                )
+        if not started:
+            continue
+        operation_id = payload.get("operation_id")
+        request_id = payload.get("request_id")
+        if waiting and isinstance(operation_id, str):
+            if event.type == "operation.started" and payload.get("name") == "ask_user":
+                questions.add(operation_id)
+            if (
+                event.type == "input.requested"
+                and not payload.get("task_run_id")
+                and operation_id in questions
+                and isinstance(request_id, str)
+            ):
+                requests[request_id] = event.run_id
+        if (
+            event.type == "input.resolved"
+            and isinstance(request_id, str)
+            and request_id in requests
+            and requests.pop(request_id) == event.run_id
+        ):
+            answered = payload.get("outcome") == "answered" and bool(
+                payload.get("answers")
+            )
+        if not local_only:
+            continue
+        # With no signed lookup address, require positive evidence of a
+        # local preflight. Unknown tools and unfinished terminals fail closed.
+        if event.type == "operation.started":
+            if payload.get("name") == "terminal" and isinstance(operation_id, str):
+                terminals.add(operation_id)
+            elif payload.get("name") not in (
+                "read",
+                "write",
+                "edit",
+                "find",
+                "grep",
+                "ls",
+                "sdk_query",
+                "sdk_describe",
+                "inspect_inputs",
+                "get_available_gpu",
+                "ask_user",
+                "set_iteration_plan",
+                "validate_workflow_dsl",
+            ):
+                raise ValueError("Cannot verify a local-only Dataset preflight")
+        elif (
+            event.type in {"operation.completed", "operation.failed"}
+            and isinstance(operation_id, str)
+            and operation_id in terminals
+        ):
+            details = payload.get("details")
+            if not isinstance(details, dict) or details.get("execution_mode") not in (
+                "local",
+                "sdk_local",
+            ):
+                raise ValueError("Missing Studio address for Dataset submission check")
+            terminals.remove(operation_id)
+    if not waiting or not answered or terminals:
+        raise ValueError("Dataset revision requires an answered, settled preflight")
+
+
 def plan_continuation_id(project: ProjectView, task_id: str, attempt: int) -> str:
     # Keep first-attempt IDs stable for persisted queues and histories.
     prefix = "project-continue:" if attempt == 1 else f"project-continue:{attempt}:"

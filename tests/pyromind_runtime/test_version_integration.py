@@ -1426,3 +1426,42 @@ def test_snapshot_failure_reports_step_logs_redacted_detail_and_recovers(
     result = service.save(project, "same-save", request, context)
     assert result.id == "v1" and result.state == "ready"
     assert snapshots.read_text(snapshot_result(result), context) == "original"
+
+
+def test_parallel_bundle_upload_publishes_manifest_last(tmp_path, monkeypatch):
+    from threading import Barrier
+
+    objects = {}
+    target = "/.pyromind-agent/c/bundle"
+    source = SnapshotSource(files={"a.txt": "alpha", "b.txt": "beta"})
+    context = RequestContext(user_id="42")
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    barrier = Barrier(2, timeout=3)
+    interrupted = True
+
+    def upload(**kwargs):
+        path = kwargs["local_path"]
+        if path.suffix == ".txt":
+            barrier.wait()
+            if interrupted and path.name == "b.txt":
+                raise OSError("interrupted")
+        objects[str(Path(kwargs["target_dir"]) / path.name)] = path.read_bytes()
+
+    def download(**kwargs):
+        path = kwargs["storage_path"]
+        if path.endswith(".txt"):
+            barrier.wait()
+        return objects[path]
+
+    monkeypatch.setattr(platform, "upload_local_file_to_pyromind", upload)
+    monkeypatch.setattr(platform, "download_file_from_pyromind", download)
+    with pytest.raises(OSError, match="interrupted"):
+        snapshots.save(source, target, context)
+    assert target + "/manifest.json" not in objects
+    assert target + "/files.json" not in objects
+    interrupted = False
+    result = snapshots.save(source, target, context)
+    assert list(objects)[-2:] == [target + "/files.json", target + "/manifest.json"]
+    objects[target + "/content/a.txt"] = b"changed"
+    with pytest.raises(ValueError, match="digest changed"):
+        snapshots.verify(result, context)

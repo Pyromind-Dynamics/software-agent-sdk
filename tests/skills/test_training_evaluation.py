@@ -996,3 +996,59 @@ def test_adapter_signal_compares_weights_without_torch(tmp_path, prediction_runt
         "changed_from_step_zero" not in r
         for r in discover("/training", mount=str(tmp_path))["checkpoints"]
     )
+
+
+def test_artifacts_read_independent_training_sources_once(monkeypatch):
+    from threading import Barrier
+    from unittest.mock import Mock
+
+    monkeypatch.syspath_prepend(str(TRAINING))
+    artifacts = importlib.import_module("training_artifacts")
+    both = Barrier(2, timeout=3)
+    client = Mock()
+    client.task_workflow_result.return_value = {
+        "nodes": [
+            {
+                "id": "train",
+                "data": {
+                    "nodeType": "ModelTrainSFTNode",
+                    "config": {
+                        "output_path": "/workspace/result",
+                        "wandb_config": {"node_id": "secret", "output": "key"},
+                    },
+                },
+            }
+        ],
+        "edges": [
+            {
+                "target": "train",
+                "source": source,
+                "sourceHandle": field,
+                "targetHandle": field,
+            }
+            for source, field in [
+                ("model", "model_path"),
+                ("data", "train_data_path"),
+                ("data", "val_data_path"),
+                ("secret", "wandb_config"),
+            ]
+        ],
+    }
+
+    def load(source, task):
+        assert task == "123" and source in {"model", "data"}
+        both.wait()
+        return {
+            "model_path": "model",
+            "train_data_path": "train",
+            "val_data_path": "dev",
+        }
+
+    client.node_output.side_effect = load
+    result = artifacts.resolve_artifacts(client, "123")
+    assert client.node_output.call_count == 2
+    assert result["training_nodes"][0]["inputs"] == {
+        "model_path": "model",
+        "train_data_path": "train",
+        "val_data_path": "dev",
+    }

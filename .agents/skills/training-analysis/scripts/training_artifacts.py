@@ -31,6 +31,8 @@ def agent_storage_path(value: str) -> str:
 def resolve_artifacts(
     client: Any, task_id: str, training_node_id: str | None = None
 ) -> dict[str, Any]:
+    from concurrent.futures import ThreadPoolExecutor
+
     import yaml
     from platform_output import parse_node_output
     from train_analysis import _find_nodes, _node_identifier, _node_type
@@ -65,11 +67,30 @@ def resolve_artifacts(
         ]
     if not train_nodes:
         raise ValueError("No matching training node in the executed task")
-    cache = {}
+    # Whitelist provenance: training configs may contain credentials.
+    allowed = (
+        "model_path",
+        "base_model",
+        "model_config",
+        "lora_config",
+        "grpo_extra_config",
+        "train_data_path",
+        "val_data_path",
+        "eval_data_path",
+        "dataset_config",
+        "training_config",
+        "save_steps",
+        "eval_steps",
+    )
+    needed = {*allowed, "output_path"}
+    cache: dict[str, dict[str, Any]] = {}
+
+    def fetch(node_id: str) -> dict[str, Any]:
+        return parse_node_output(client.node_output(node_id, task_id))
 
     def output(node_id: str) -> dict[str, Any]:
         if node_id not in cache:
-            cache[node_id] = parse_node_output(client.node_output(node_id, task_id))
+            cache[node_id] = fetch(node_id)
         return cache[node_id]
 
     def resolve(value: Any, seen: set[str]) -> Any:
@@ -84,7 +105,7 @@ def resolve_artifacts(
             return {k: resolve(v, seen) for k, v in value.items()}
         return value
 
-    def parameters(node: dict[str, Any]) -> dict[str, Any]:
+    def parameters(node: dict[str, Any], *, training: bool = False) -> dict[str, Any]:
         data = node.get("data", {})
         combined = {}
         for owner in (data, node):
@@ -98,6 +119,8 @@ def resolve_artifacts(
                             continue
                     if isinstance(raw, dict):
                         combined.update(raw)
+        if training:
+            combined = {k: v for k, v in combined.items() if k in needed}
         return resolve(combined, set())
 
     # Resolve graph-bound inputs from the executed graph, never the current DSL.
@@ -105,20 +128,36 @@ def resolve_artifacts(
     results = []
     for node in train_nodes:
         node_id = _node_identifier(node)
-        config = parameters(node)
-        for edge in edges:
-            if str(edge.get("target")) == node_id:
-                source = str(edge.get("source"))
-                field = edge.get("targetHandle")
-                source_field = edge.get("sourceHandle")
-                if field and source_field:
-                    resolved = output(source).get(source_field)
-                    if resolved is not None:
-                        config[field] = resolved
-                    elif source in by_id:
-                        upstream = parameters(by_id[source])
-                        if source_field in upstream:
-                            config[field] = upstream[source_field]
+        config = parameters(node, training=True)
+        inputs = [
+            edge
+            for edge in edges
+            if str(edge.get("target")) == node_id
+            and edge.get("targetHandle") in needed
+            and edge.get("sourceHandle")
+        ]
+        # Fetch independent ports once per source. Apply values in graph order.
+        sources = list(
+            dict.fromkeys(
+                str(edge.get("source"))
+                for edge in inputs
+                if str(edge.get("source")) not in cache
+            )
+        )
+        if len(sources) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(sources))) as pool:
+                cache.update(zip(sources, pool.map(fetch, sources), strict=True))
+        for edge in inputs:
+            source = str(edge.get("source"))
+            field = edge["targetHandle"]
+            source_field = edge["sourceHandle"]
+            resolved = output(source).get(source_field)
+            if resolved is not None:
+                config[field] = resolved
+            elif source in by_id:
+                upstream = parameters(by_id[source])
+                if source_field in upstream:
+                    config[field] = upstream[source_field]
         issues = []
         raw_path = config.get("output_path")
         if not isinstance(raw_path, str) and node_id:
@@ -146,21 +185,6 @@ def resolve_artifacts(
         model_config = config.get("model_config")
         if isinstance(model_config, dict):
             config.setdefault("model_path", model_config.get("model_path"))
-        # Whitelist provenance: training configs may contain credentials.
-        allowed = (
-            "model_path",
-            "base_model",
-            "model_config",
-            "lora_config",
-            "grpo_extra_config",
-            "train_data_path",
-            "val_data_path",
-            "eval_data_path",
-            "dataset_config",
-            "training_config",
-            "save_steps",
-            "eval_steps",
-        )
         results.append(
             {
                 "training_node_id": node_id,

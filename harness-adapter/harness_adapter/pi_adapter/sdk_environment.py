@@ -52,7 +52,9 @@ from pyromind_common.platform.evaluation_core import (
 Validate workflow.py with validate_workflow_dsl. Pass its validated_workflow_path
 directly to submit_validated_workflow with PyroMindAPIClient(max_retries=0)
 and the unchanged out_id supplied for this task. Do not open or edit the receipt.
-For uncertain submissions use client.studio.list_tasks_by_out_id(out_id).
+For uncertain submissions with an existing signed out_id, prefer sdk_query
+operation=list_tasks_by_out_id if available. Otherwise use
+client.studio.list_tasks_by_out_id(out_id) in platform mode.
 Keep all returned task IDs and reconcile the specific submission before retrying.
 Skills name the methods to call. For parameter details, consult only the relevant
 section of knowledge/sdk/agent-operations.mdx.
