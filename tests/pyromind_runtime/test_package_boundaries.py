@@ -434,6 +434,38 @@ def test_pre2_deployment_uses_platform_sandbox_and_mariadb() -> None:
     assert environment["PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS"] == "600"
 
 
+def test_pre2_ack_workspace_and_runtime_dependencies() -> None:
+    deploy = ROOT / "deploy"
+    storage = yaml.safe_load((deploy / "ack-storage.yaml").read_text())
+    sts, service = yaml.safe_load_all((deploy / "sts.yaml").read_text())
+    pod = sts["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    assert service["spec"]["selector"] == sts["spec"]["selector"]["matchLabels"]
+    assert container["readinessProbe"]["httpGet"]["path"] == "/ready"
+    assert container["image"].startswith("pyromind-registry-vpc.cn-shanghai.")
+    assert pod["initContainers"][0]["image"] == container["image"]
+
+    claim = sts["spec"]["volumeClaimTemplates"][0]["spec"]
+    assert claim["storageClassName"] == storage["metadata"]["name"]
+    assert storage["provisioner"] == "diskplugin.csi.alibabacloud.com"
+    assert storage["parameters"]["fstype"] == "xfs"
+    assert "prjquota" in storage["mountOptions"]
+    assert all("hostPath" not in volume for volume in pod["volumes"])
+
+    env = {item["name"]: item for item in container["env"]}
+    assert env["OH_STORAGE_QUOTA_REQUIRED"]["value"] == "1"
+    assert "OH_STORAGE_QUOTA_DEVICE" not in env
+    for key in ("OPENAI_API_KEY", "DF_API_KEY"):
+        assert env[key]["valueFrom"] == env["OPENROUTER_API_KEY"]["valueFrom"]
+    mount = next(
+        m for m in container["volumeMounts"] if m["mountPath"] == "/etc/secrets"
+    )
+    assert mount["readOnly"]
+    secret = next(v for v in pod["volumes"] if v["name"] == mount["name"])["secret"]
+    assert secret["secretName"] == "software-agent-sdk-secret"
+    assert secret["items"] == [{"key": "web_secret_key", "path": "web_secret_key"}]
+
+
 def test_product_image_defaults_to_os_sandbox_for_pi_terminal() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     product_stage = dockerfile.split("FROM base-image-minimal AS product", maxsplit=1)[

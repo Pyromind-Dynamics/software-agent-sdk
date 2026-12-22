@@ -67,8 +67,6 @@ spec:
                             fieldRef:
                                 apiVersion: v1
                                 fieldPath: metadata.name
-                      - name: LLM_CONFIG_PATH
-                        value: /etc/llm-config/llm_config.json
                       - name: LLM_MODEL
                         value: deepseek/deepseek-v4-flash-0731
                       - name: LLM_BASE_URL
@@ -78,11 +76,23 @@ spec:
                             secretKeyRef:
                                 key: OPENROUTER_API_KEY
                                 name: software-agent-sdk-secret
+                      # Pi and DataFlow use OpenRouter via OpenAI-compatible APIs.
+                      - name: OPENAI_API_KEY
+                        valueFrom:
+                            secretKeyRef:
+                                key: OPENROUTER_API_KEY
+                                name: software-agent-sdk-secret
+                      - name: DF_API_KEY
+                        valueFrom:
+                            secretKeyRef:
+                                key: OPENROUTER_API_KEY
+                                name: software-agent-sdk-secret
                       - name: DEEPSEEK_API_KEY
                         valueFrom:
                             secretKeyRef:
                                 key: DEEPSEEK_API_KEY
                                 name: software-agent-sdk-secret
+                                optional: true
                       # Label Studio integration. BASE_URL is the LS REST API the
                       # server calls; PORTAL_BASE_URL is the same LS deployment,
                       # which hosts the plugin's SSO, media and per-caller token
@@ -97,8 +107,6 @@ spec:
                         value: 500M
                       - name: OH_STORAGE_QUOTA_REQUIRED
                         value: '1'
-                      - name: OH_STORAGE_QUOTA_DEVICE
-                        value: /dev/nvme1n1
                       - name: OH_SANDBOX_MEMORY_LIMIT
                         value: 500M
                       - name: OH_SANDBOX_MEMORY_REQUIRED
@@ -114,13 +122,19 @@ spec:
                                 key: OH_SECRET_KEY
                                 name: software-agent-sdk-secret
                   # Set IMAGE_TAG to the immutable tag from the release build.
-                  image: pyrominddynamics/software-agent-sdk:${IMAGE_TAG}
+                  image: pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/software-agent-sdk:${IMAGE_TAG}
                   imagePullPolicy: IfNotPresent
                   name: main
                   ports:
                       - containerPort: 8000
                         name: http
                         protocol: TCP
+                  readinessProbe:
+                      httpGet:
+                          path: /ready
+                          port: http
+                      periodSeconds: 5
+                      timeoutSeconds: 3
                   resources:
                       requests:
                           memory: 2Gi
@@ -133,8 +147,9 @@ spec:
                   volumeMounts:
                       - mountPath: /workspace
                         name: workspace
-                      - mountPath: /dev/nvme1n1
-                        name: workspace-device
+                      - mountPath: /etc/secrets
+                        name: studio-signing-key
+                        readOnly: true
                   securityContext:
                       capabilities:
                           add:
@@ -144,7 +159,8 @@ spec:
                           type: Unconfined
             initContainers:
                 - name: setup-workspace
-                  image: busybox:latest
+                  image: pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/software-agent-sdk:${IMAGE_TAG}
+                  imagePullPolicy: IfNotPresent
                   command:
                       - /bin/sh
                       - -c
@@ -166,16 +182,14 @@ spec:
                 - name: niqi-dev-secret
             restartPolicy: Always
             volumes:
-                # Host device backing the workspace quota volume; use a stable
-                # by-id path (e.g. /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol-xxx)
-                - name: workspace-device
-                  hostPath:
-                      path: /dev/nvme1n1
-                      type: BlockDevice
+                - name: studio-signing-key
+                  secret:
+                      secretName: software-agent-sdk-secret
+                      items:
+                          - key: web_secret_key
+                            path: web_secret_key
     volumeClaimTemplates:
-        # Enforcing the per-conversation storage quota requires the workspace
-        # volume to be mounted with prjquota (XFS). Provision it through a
-        # StorageClass with fsType: xfs and mountOptions: [prjquota].
+        # See ack-storage.yaml. The server discovers the CSI device at runtime.
         - metadata:
               name: workspace
           spec:
@@ -184,7 +198,7 @@ spec:
               resources:
                   requests:
                       storage: 100Gi
-              storageClassName: gp2
+              storageClassName: echomind-pre2-xfs
 ---
 apiVersion: v1
 kind: Service
