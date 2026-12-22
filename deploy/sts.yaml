@@ -30,6 +30,12 @@ spec:
                         value: pi
                       - name: APP_ENV
                         value: pre2
+                      - name: PYROMIND_PUBLIC_API_BASE
+                        value: https://pre2-agent.pyromind.ai
+                      - name: PYROMIND_RUN_ARCHIVES_ENABLED
+                        value: '1'
+                      - name: PYROMIND_SANDBOX_TYPE
+                        value: auto
                       - name: DATABASE_BACKEND
                         value: mariadb
                       # Kubernetes expands only variables declared earlier in env.
@@ -58,8 +64,6 @@ spec:
                         value: '600'
                       - name: PYROMIND_MAX_ACTIVE_CONVERSATIONS
                         value: '20'
-                      # Runtime mode and LLM configuration, mirroring what the
-                      # pre cluster currently runs with.
                       - name: RunMode
                         value: agent-server
                       - name: POD_NAME
@@ -67,32 +71,40 @@ spec:
                             fieldRef:
                                 apiVersion: v1
                                 fieldPath: metadata.name
+                      # Set the endpoints and models from llm-config.env.example
+                      # alongside their respective API keys in the ACK Secret.
                       - name: LLM_MODEL
-                        value: deepseek/deepseek-v4-flash-0731
-                      - name: LLM_BASE_URL
-                        value: https://openrouter.ai/api/v1
-                      - name: OPENROUTER_API_KEY
                         valueFrom:
                             secretKeyRef:
-                                key: OPENROUTER_API_KEY
                                 name: software-agent-sdk-secret
-                      # Pi and DataFlow use OpenRouter via OpenAI-compatible APIs.
+                                key: LLM_MODEL
+                      - name: LLM_BASE_URL
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: LLM_BASE_URL
                       - name: OPENAI_API_KEY
                         valueFrom:
                             secretKeyRef:
-                                key: OPENROUTER_API_KEY
+                                key: OPENAI_API_KEY
                                 name: software-agent-sdk-secret
+                      - name: DF_API_BASE_URL
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: DF_API_BASE_URL
+                      - name: DF_API_URL
+                        value: $(DF_API_BASE_URL)/chat/completions
+                      - name: DF_MODEL_NAME
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: DF_MODEL_NAME
                       - name: DF_API_KEY
                         valueFrom:
                             secretKeyRef:
-                                key: OPENROUTER_API_KEY
+                                key: DF_API_KEY
                                 name: software-agent-sdk-secret
-                      - name: DEEPSEEK_API_KEY
-                        valueFrom:
-                            secretKeyRef:
-                                key: DEEPSEEK_API_KEY
-                                name: software-agent-sdk-secret
-                                optional: true
                       # Label Studio integration. BASE_URL is the LS REST API the
                       # server calls; PORTAL_BASE_URL is the same LS deployment,
                       # which hosts the plugin's SSO, media and per-caller token

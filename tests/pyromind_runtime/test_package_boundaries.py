@@ -455,8 +455,6 @@ def test_pre2_ack_workspace_and_runtime_dependencies() -> None:
     env = {item["name"]: item for item in container["env"]}
     assert env["OH_STORAGE_QUOTA_REQUIRED"]["value"] == "1"
     assert "OH_STORAGE_QUOTA_DEVICE" not in env
-    for key in ("OPENAI_API_KEY", "DF_API_KEY"):
-        assert env[key]["valueFrom"] == env["OPENROUTER_API_KEY"]["valueFrom"]
     mount = next(
         m for m in container["volumeMounts"] if m["mountPath"] == "/etc/secrets"
     )
@@ -464,6 +462,66 @@ def test_pre2_ack_workspace_and_runtime_dependencies() -> None:
     secret = next(v for v in pod["volumes"] if v["name"] == mount["name"])["secret"]
     assert secret["secretName"] == "software-agent-sdk-secret"
     assert secret["items"] == [{"key": "web_secret_key", "path": "web_secret_key"}]
+
+
+def test_ack_model_secrets_match_inference_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyromind_agent_server.api.schemas import AgentLLMConfig
+    from pyromind_common.tools.data_preparation.runner import build_dataflow_env
+
+    sts = next(yaml.safe_load_all((ROOT / "deploy/sts.yaml").read_text()))
+    container = sts["spec"]["template"]["spec"]["containers"][0]
+    env = {item["name"]: item for item in container["env"]}
+    example = (ROOT / "deploy/llm-config.env.example").read_text()
+    defaults = dict(
+        line.split("=", 1)
+        for line in example.splitlines()
+        if "=" in line and not line.startswith("#")
+    )
+    assert set(defaults) == {
+        "LLM_MODEL",
+        "LLM_BASE_URL",
+        "DF_API_BASE_URL",
+        "DF_MODEL_NAME",
+    }
+    script = (ROOT / "start_inference.sh").read_text().splitlines()
+    for key, value in defaults.items():
+        assert (
+            f'export {key}="{value}"' in script
+            or f'export {key}="${{{key}:-{value}}}"' in script
+        )
+    for key, value in {
+        **defaults,
+        "OPENAI_API_KEY": "test-main",
+        "DF_API_KEY": "test-df",
+    }.items():
+        assert env[key]["valueFrom"]["secretKeyRef"] == {
+            "name": "software-agent-sdk-secret",
+            "key": key,
+        }
+        monkeypatch.setenv(key, value)
+    assert list(env).index("DF_API_BASE_URL") < list(env).index("DF_API_URL")
+    df_url = env["DF_API_URL"]["value"].replace(
+        "$(DF_API_BASE_URL)", defaults["DF_API_BASE_URL"]
+    )
+    assert f'export DF_API_URL="{df_url}"' in script
+    monkeypatch.setenv("DF_API_URL", df_url)
+
+    llm = AgentLLMConfig()
+    assert llm.api_key == "test-main"
+    assert llm.base_url == defaults["LLM_BASE_URL"]
+    assert llm.model == defaults["LLM_MODEL"]
+    conversation = Mock()
+    conversation.state.agent.llm = llm
+    df = build_dataflow_env(conversation)
+    assert df["DF_API_KEY"] == "test-df"
+    assert df["DF_API_BASE_URL"] != llm.base_url
+    assert df["DF_API_URL"] == df["DF_API_BASE_URL"] + "/chat/completions"
+    assert df["DF_MODEL_NAME"] == defaults["DF_MODEL_NAME"]
+    assert env["PYROMIND_SANDBOX_TYPE"]["value"] == "auto"
+    assert env["PYROMIND_RUN_ARCHIVES_ENABLED"]["value"] == "1"
+    assert env["PYROMIND_PUBLIC_API_BASE"]["value"] == "https://pre2-agent.pyromind.ai"
 
 
 def test_product_image_defaults_to_os_sandbox_for_pi_terminal() -> None:
