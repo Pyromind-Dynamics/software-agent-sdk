@@ -80,6 +80,15 @@ def assert_compact_schema(engine):
     }
 
 
+def test_legacy_launcher_keeps_sqlite_path_until_database_config_is_set(tmp_path):
+    path = tmp_path / "existing.sqlite3"
+    env = {"EXPERIMENT_DB_BACKEND": "sqlite", "EXPERIMENT_SQLITE_PATH": str(path)}
+    url = resolve_database_url(env)
+    assert url is not None and url.database == str(path)
+    env["DATABASE_URL"] = "mysql+pymysql://host/current"
+    assert resolve_database_url(env) == sa.make_url(env["DATABASE_URL"])
+
+
 def test_mariadb_config_requires_database_and_prefers_explicit_url(tmp_path):
     path = tmp_path / "experiment.env"
     path.write_text("DATABASE_URL='mysql+pymysql://host/from_file'")

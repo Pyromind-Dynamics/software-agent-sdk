@@ -4,11 +4,11 @@ import hashlib
 import json
 from collections.abc import Callable
 from graphlib import CycleError, TopologicalSorter
-from pathlib import PurePosixPath
 
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.training_data import VERIFIER, TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
+    training_dataset_inputs,
     validate_checkpoint_plan,
     validate_evaluation_task_bindings,
     validate_frozen_validation,
@@ -621,32 +621,8 @@ class Preparations:
                     )
                 if training_method == "rubric_rl":
                     validate_frozen_validation(plan, planned)
-                if any(
-                    item.task_id
-                    and stage_kinds[
-                        next(t.stage_id for t in plan.tasks if t.id == item.task_id)
-                    ]
-                    == "dataset"
-                    for item in planned.inputs
-                ):
+                if training_dataset_inputs(plan, planned, reviewing=True):
                     continue
-                roots = [
-                    PurePosixPath(to_storage_api_path(resource.storage_path))
-                    for item in planned.inputs
-                    if (resource := resources.get(item.resource_id or ""))
-                    and resource.storage_path
-                ]
-                if not all(
-                    any(
-                        PurePosixPath(to_storage_api_path(path)).is_relative_to(root)
-                        for root in roots
-                    )
-                    for path in spec.splits.values()
-                ):
-                    raise ValueError(
-                        f"Training files for {planned.id} must belong "
-                        "to its input resources"
-                    )
                 if training_verifier is None:
                     raise ValueError(
                         "Training data reader unavailable in this workspace. "

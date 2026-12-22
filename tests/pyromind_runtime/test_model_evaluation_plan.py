@@ -16,12 +16,14 @@ from pyromind_runtime.application.model_evaluation_plan import (
     has_checkpoint_eval_stage,
     model_evaluation_tasks,
     submission_paths,
+    training_dataset_inputs,
     validate_checkpoint_plan,
     validate_evaluation_inputs,
     validate_evaluation_task_bindings,
     with_checkpoint_selection,
 )
 from pyromind_runtime.application.plan_execution import (
+    dataset_oversampling_policy,
     plan_executions,
     resolved_training_data,
     with_platform_states,
@@ -33,6 +35,7 @@ from pyromind_runtime.domain.experiment_plans import (
     ExperimentTask,
     PlanInput,
     PlanOutput,
+    PlanResource,
 )
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import ProjectView
@@ -655,8 +658,8 @@ def test_legacy_model_eval_and_local_analysis_have_distinct_completion_evidence(
     assert completed and completed[1].state == "succeeded"
 
 
-def test_training_context_uses_only_current_registered_dataset_output_paths():
-    project = ProjectView.model_validate(
+def _training_export_project(input_name: str) -> ProjectView:
+    return ProjectView.model_validate(
         {
             "project_id": "project",
             "conversation_id": "chat",
@@ -666,13 +669,17 @@ def test_training_context_uses_only_current_registered_dataset_output_paths():
                 "stages": [
                     {"id": "dataset", "kind": "dataset", "name": "Data"},
                     {"id": "train", "kind": "train", "name": "Train"},
+                    {"id": "eval", "kind": "eval", "name": "Eval"},
                 ],
                 "tasks": [
                     {
                         "id": "data",
                         "stage_id": "dataset",
                         "name": "Data",
-                        "outputs": [{"name": "export", "kind": "dataset"}],
+                        "outputs": [
+                            {"name": "export", "kind": "dataset"},
+                            {"name": "summary", "kind": "report"},
+                        ],
                     },
                     {
                         "id": "train",
@@ -686,16 +693,26 @@ def test_training_context_uses_only_current_registered_dataset_output_paths():
                         },
                         "inputs": [
                             {
-                                "name": "train_data",
+                                "name": input_name,
                                 "task_id": "data",
                                 "output_name": "export",
-                            }
+                            },
+                            {
+                                "name": "notes",
+                                "task_id": "data",
+                                "output_name": "summary",
+                            },
                         ],
                     },
                 ],
             },
         }
     )
+
+
+@pytest.mark.parametrize("input_name", ["train_data", "examples_for_fit"])
+def test_training_context_uses_only_current_registered_dataset_output_paths(input_name):
+    project = _training_export_project(input_name)
     task = project.plan.tasks[1]
     run = ExperimentExecutionView(
         run_id="data:1",
@@ -715,10 +732,12 @@ def test_training_context_uses_only_current_registered_dataset_output_paths():
     assert spec.splits == {"train": "/workspace/studio/train.jsonl"}
     assert spec.train_fields == task.training_data.train_fields
     assert spec.allow_train_oversampling
+    assert dataset_oversampling_policy(project.plan, "data") is True
     assert task.training_data.splits == {"train": "/workspace/planned.jsonl"}
     for changes in (
         {"project_id": "other"},
         {"plan_sequence": 2},
+        {"role_id": "other"},
         {"report_state": "failed"},
     ):
         assert (
@@ -729,6 +748,42 @@ def test_training_context_uses_only_current_registered_dataset_output_paths():
         update={"run_id": "data:2", "plan_attempt": 2, "state": "failed"}
     )
     assert resolved_training_data(project, task, (run, retry)) == task.training_data
+
+
+def test_training_export_cannot_be_inferred_from_an_independent_test():
+    plan = _training_export_project("examples").plan
+    train = plan.tasks[1]
+    test = ExperimentTask(
+        id="test",
+        stage_id="eval",
+        kind="model_eval",
+        name="Test",
+        inputs=(PlanInput(name="dataset", task_id="data", output_name="export"),),
+    )
+    plan = plan.model_copy(update={"tasks": (*plan.tasks, test)})
+    assert training_dataset_inputs(plan, train) == {}
+    with pytest.raises(ValueError, match="input resources"):
+        training_dataset_inputs(plan, train, reviewing=True)
+
+
+@pytest.mark.parametrize("name", ["validation", "test_data", "eval_dataset"])
+def test_training_export_excludes_held_out_inputs(name):
+    plan = _training_export_project(name).plan
+    assert training_dataset_inputs(plan, plan.tasks[1]) == {}
+    assert dataset_oversampling_policy(plan, "data") is None
+
+
+def test_custom_export_does_not_replace_a_direct_training_source():
+    plan = _training_export_project("examples").plan
+    source = PlanResource(id="raw", name="Raw", storage_path="/workspace/planned.jsonl")
+    task = plan.tasks[1]
+    inputs = (*task.inputs, PlanInput(name="original", resource_id=source.id))
+    train = task.model_copy(update={"inputs": inputs})
+    plan = plan.model_copy(
+        update={"resources": (source,), "tasks": (plan.tasks[0], train)}
+    )
+    assert training_dataset_inputs(plan, train, reviewing=True) == {}
+    assert dataset_oversampling_policy(plan, "data") is None
 
 
 def test_independent_test_cannot_use_an_evaluation_report_as_its_model():

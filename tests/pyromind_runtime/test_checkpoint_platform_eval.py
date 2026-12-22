@@ -1,5 +1,6 @@
 import hashlib
 import json
+import urllib.error
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
@@ -2379,7 +2380,7 @@ def test_frozen_eval_platform_inference_and_report(
 
     def inference(request, timeout):
         if request.full_url == "http://eval.invalid/v1/models":
-            return BytesIO(b'{"data":[{"id":"served-model"}]}')
+            return BytesIO(b'{"data":[{"id":"served-model","max_model_len":4096}]}')
         assert request.full_url == "http://eval.invalid/v1/chat/completions"
         payload = json.loads(request.data)
         assert payload["model"] == "served-model"
@@ -2690,6 +2691,43 @@ def test_checkpoint_scripts_must_be_portable(environment, code):
     validate_checkpoint_binding("step = config['checkpoint_step']", request)
 
 
+def test_checkpoint_does_not_retry_context_errors(frozen_eval, tmp_path, monkeypatch):
+    _, worker, _, binding = frozen_eval
+    calls = []
+
+    def serve(request, timeout):
+        if request.full_url.endswith("/models"):
+            return BytesIO(b'{"data":[{"id":"model","max_model_len":4096}]}')
+        calls.append(request.full_url)
+        body = b"Input plus output exceeds the maximum context length of 4096."
+        raise urllib.error.HTTPError(request.full_url, 400, "", Mock(), BytesIO(body))
+
+    monkeypatch.setattr("urllib.request.urlopen", serve)
+    dataset = tmp_path / "valid.jsonl"
+    dataset.write_text(dataset.read_text().splitlines()[0] + "\n")
+    config = {
+        "output_path": str(tmp_path / "output"),
+        "sample_data": {"dataset": {"path": str(dataset)}},
+        "openai_endpoint": "http://eval.invalid/v1",
+    }
+    with pytest.raises(ValueError, match="maximum context length of 4096"):
+        worker["run"](config, binding, tmp_path)
+    assert calls == ["http://eval.invalid/v1/chat/completions"]
+    assert not (tmp_path / "output" / "metrics.json").exists()
+
+
+def test_pre_length_check_worker_keeps_pinned_source(frozen_eval):
+    from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
+
+    work, _, _, binding = frozen_eval
+    source = frozen_checkpoint_script(binding, legacy=True)
+    old = executable_evaluation_script(source, require_sample_loader=True)
+    assert "_context_overflow" not in old
+    checksum = hashlib.sha256(old.encode()).hexdigest()
+    assert work._ensure_frozen_script(old, pinned=checksum) == old
+    assert "_context_overflow" in work._ensure_frozen_script(old)
+
+
 def test_trusted_pre_descriptor_worker_is_pinned_across_restart(frozen_eval):
     from pyromind_common.platform.frozen_checkpoint import previous_descriptor_worker
 
@@ -2794,6 +2832,18 @@ def test_checkpoint_never_guesses_init_generation(environment):
         assert _init_generation(storage, baseline, sha) is None
     storage[path] = b"not JSON"
     assert _init_generation(storage, baseline, sha) is None
+
+
+def test_pre_media_worker_stays_pinned(frozen_eval):
+    from pyromind_common.platform.frozen_checkpoint import previous_media_worker
+
+    work, _, _, _ = frozen_eval
+    script = work.script.read_text()
+    assert "def _image_reference(" in script
+    legacy = previous_media_worker(script)
+    assert legacy and "_image_reference" not in legacy
+    checksum = hashlib.sha256(legacy.encode()).hexdigest()
+    assert work._ensure_frozen_script(legacy, pinned=checksum) == legacy
 
 
 def test_pre_generation_worker_stays_pinned(frozen_eval):

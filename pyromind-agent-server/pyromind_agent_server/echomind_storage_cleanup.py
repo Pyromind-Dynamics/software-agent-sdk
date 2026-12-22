@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from time import monotonic
 from typing import Any
 from uuid import UUID
 
@@ -16,6 +20,7 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeCredentialUnavailableError,
 )
 from pyromind_agent_server.evaluation_storage import STORAGE_TIMEOUT_SECONDS
+from pyromind_common.sdk.utils.redact import redact_text_secrets
 from pyromind_common.tools.pyromind_dataset.definition import (
     _default_storage_base_url,
     request_storage_url,
@@ -37,6 +42,7 @@ from pyromind_runtime.domain.storage_paths import (
 )
 
 
+logger = logging.getLogger(__name__)
 _LOGIN = "请重新登录项目所属账号后重试 Storage 操作。"
 
 
@@ -55,23 +61,59 @@ class PlatformStorageDeleter:
         self.headers = platform_headers({"cookie": cookie}, route=cluster)
         base = os.getenv("PYROMIND_STORAGE_BASE_URL") or _default_storage_base_url()
         self.url = platform_portal_url(base, self.headers).rstrip("/")
+        self._client: httpx.Client | None = None
+        self._folders: set[str] = set()
+
+    @contextmanager
+    def cleanup_session(self) -> Iterator[None]:
+        with httpx.Client() as client:
+            self._client = client
+            try:
+                yield
+            finally:
+                self._client = None
+                self._folders.clear()
 
     def _post(self, operation: str, **params: str) -> dict[str, Any]:
+        started = monotonic()
+        status = None
+        error = None
         try:
-            response = httpx.post(
+            post = self._client.post if self._client else httpx.post
+            response = post(
                 f"{self.url}/{operation}",
                 json=params,
                 headers=self.headers,
                 timeout=STORAGE_TIMEOUT_SECONDS,
             )
-            if response.status_code in (401, 403):
-                raise RuntimeCredentialUnavailableError(_LOGIN)
-            response.raise_for_status()
-            payload = response.json()
-        except (httpx.RequestError, ValueError):
-            raise _StorageResultUnknown("Storage 请求未完成，请重试。") from None
-        except httpx.HTTPStatusError:
-            raise RuntimeError("Storage 请求未完成，请重试。") from None
+            status = response.status_code
+            return self._response_data(response)
+        except Exception as exc:
+            error = type(exc).__name__
+            self._folders.clear()
+            if isinstance(exc, (httpx.RequestError, ValueError)):
+                raise _StorageResultUnknown("Storage 请求未完成，请重试。") from None
+            if isinstance(exc, httpx.HTTPStatusError):
+                raise RuntimeError("Storage 请求未完成，请重试。") from None
+            raise
+        finally:
+            if self._client is not None:
+                logger.log(
+                    logging.WARNING if error else logging.INFO,
+                    "Storage operation=%s path=%r elapsed_ms=%.1f status=%s error=%s",
+                    operation,
+                    redact_text_secrets(params["path"]),
+                    (monotonic() - started) * 1000,
+                    status,
+                    error,
+                )
+
+    @staticmethod
+    def _response_data(response: httpx.Response) -> dict[str, Any]:
+        if response.status_code in (401, 403):
+            raise RuntimeCredentialUnavailableError(_LOGIN)
+        response.raise_for_status()
+        payload = response.json()
         if not isinstance(payload, dict):
             raise _StorageResultUnknown("Storage 返回格式异常。")
         data = payload.get("data")
@@ -132,9 +174,15 @@ class PlatformStorageDeleter:
 
     def _lookup(self, path: str) -> dict[str, Any] | None:
         parent = str(PurePosixPath(path).parent)
-        if parent != "/" and not self._lookup(parent):
+        if parent != "/" and parent not in self._folders and not self._lookup(parent):
             return None
-        return self.entries(parent).get(path)
+        # Only ancestors may be reused. Verify the target's current type every time.
+        rows = self.entries(parent)
+        if self._client is not None:
+            self._folders.update(
+                p for p, item in rows.items() if item["type"].lower() == "folder"
+            )
+        return rows.get(path)
 
     def delete_path(
         self, path: str, *, protected_prefixes: tuple[str, ...] = ()
@@ -146,37 +194,25 @@ class PlatformStorageDeleter:
             or is_adopted_model_path(path)
         ):
             raise ValueError("禁止删除 Storage 根目录或持久化模型。")
-        protected = tuple(PurePosixPath(_canonical(p)) for p in protected_prefixes)
+        # Older cleanup jobs may still carry exclusions. Never split a folder.
+        if protected_prefixes:
+            return "retained"
         item = self._lookup(path)
         if item is None:
             return None
-        self._delete(PurePosixPath(path), item, protected)
-        return None
-
-    def _delete(
-        self,
-        path: PurePosixPath,
-        item: dict[str, Any],
-        protected: tuple[PurePosixPath, ...],
-    ) -> None:
-        if any(path.is_relative_to(p) for p in protected):
-            return
-        if _canonical(str(path)) != str(path):
-            raise ValueError("Storage 删除路径不明确。")
-        if any(p.is_relative_to(path) for p in protected):
-            if item["type"].lower() != "folder":
-                raise ValueError("受保护路径的父目录类型异常。")
-            for child, entry in self.entries(str(path)).items():
-                self._delete(PurePosixPath(child), entry, protected)
-            return
-
+        if item["type"].lower() != "folder":
+            return "retained"
+        self._folders = {
+            p for p in self._folders if p != path and not p.startswith(path + "/")
+        }
         try:
-            self._post("delete", path=str(path), type=item["type"])
+            self._post("delete", path=path, type=item["type"])
         except _StorageResultUnknown:
             # Only reconcile ambiguous replies. Never repeat the delete or walk
             # a directory tree that the portal may still display after deletion.
-            if str(path) in self.entries(str(path.parent)):
+            if path in self.entries(str(PurePosixPath(path).parent)):
                 raise
+        return None
 
     def _files(self, root: str) -> set[str]:
         pending = [root]

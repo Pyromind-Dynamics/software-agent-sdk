@@ -16,6 +16,10 @@ from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from pyromind_agent_server.api.router import create_product_router
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.model_evaluation_plan import (
+    checkpoint_training_validation,
+    training_dataset_inputs,
+)
 from pyromind_runtime.application.preparation import (
     Preparations,
     validate_workflow_catalog,
@@ -1154,8 +1158,9 @@ def test_sft_plan_requires_verified_existing_training_inputs(
         )
 
 
+@pytest.mark.parametrize("multiple_exports", [False, True])
 def test_sft_with_dataset_upstream_defers_full_input_check_until_submission(
-    preparation_setup, ready_request
+    preparation_setup, ready_request, multiple_exports
 ):
     store, owner, policy = preparation_setup
     body = ready_request.model_dump(mode="json")
@@ -1190,11 +1195,35 @@ def test_sft_with_dataset_upstream_defers_full_input_check_until_submission(
             )
         }
     )
+    if multiple_exports:
+        first["outputs"] = [
+            {"name": "batch_a", "kind": "dataset"},
+            {"name": "batch_b", "kind": "dataset"},
+        ]
+        train = body["plan"]["tasks"][-1]
+        train["training_data"]["splits"]["val"] = "/workspace/future/val.jsonl"
+        train["inputs"] = [
+            {"name": "holdout", "task_id": "first", "output_name": "batch_a"},
+            {"name": "examples", "task_id": "first", "output_name": "batch_b"},
+        ]
+        with pytest.raises(ValueError, match="training_split"):
+            Preparations(store).set_plan(
+                owner, SetPreparationPlan.model_validate(body), policy, 0
+            )
+        train["inputs"][0]["training_split"] = "val"
+        train["inputs"][1]["training_split"] = "train"
     saved = Preparations(store).set_plan(
         owner, SetPreparationPlan.model_validate(body), policy, 0
     )
     assert saved.phase == "ready"
     assert saved.training_data_checks == {}
+    if multiple_exports:
+        assert saved.plan is not None
+        task = saved.plan.tasks[-1]
+        sources = training_dataset_inputs(saved.plan, task)
+        assert sources["train"].output_name == "batch_b"
+        assert sources["val"].output_name == "batch_a"
+        assert checkpoint_training_validation(saved.plan, task) == sources["val"]
 
 
 @pytest.mark.parametrize(

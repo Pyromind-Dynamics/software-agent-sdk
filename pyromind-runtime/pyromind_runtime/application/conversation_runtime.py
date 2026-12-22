@@ -58,6 +58,7 @@ from pyromind_runtime.application.conversation_storage_cleanup import (
     cleanup_local_conversation_files,
     execute_storage_cleanup_job,
     resolve_persisted_conversation_cluster,
+    storage_cleanup_session,
 )
 from pyromind_runtime.application.conversation_storage_inventory import (
     ConversationStorageInventory,
@@ -5136,16 +5137,15 @@ class ConversationRuntime:
             None,
         )
 
-    def _uses_checkpoint_eval(self, store: FileProductStore) -> bool:
+    def _uses_checkpoint_eval(
+        self, store: FileProductStore, project: ProjectView | None = None
+    ) -> bool:
         if self.checkpoint_evaluations is None or not store.permits_tool(
             "run_checkpoint_eval"
         ):
             return False
-        project = (
-            self._preparations.store.project(store.plan_owner())
-            if self._preparations is not None
-            else None
-        )
+        if project is None and self._preparations is not None:
+            project = self._preparations.store.project(store.plan_owner())
         return project is None or uses_managed_checkpoint_eval(project)
 
     async def checkpoint_training_task(
@@ -11465,7 +11465,7 @@ class ConversationRuntime:
         if (
             ledger is None
             or not project.cluster
-            or not self._uses_checkpoint_eval(store)
+            or not self._uses_checkpoint_eval(store, snapshot.project)
         ):
             return {}
         policy = store.preparation_policy()
@@ -11586,7 +11586,7 @@ class ConversationRuntime:
         if (
             ledger is None
             or not project.cluster
-            or not self._uses_checkpoint_eval(store)
+            or not self._uses_checkpoint_eval(store, snapshot.project)
         ):
             return set(), {}, {}
         owner = store.owner_id()
@@ -13098,7 +13098,7 @@ class ConversationRuntime:
             ledger is None
             or project is None
             or not project.cluster
-            or not self._uses_checkpoint_eval(store)
+            or not self._uses_checkpoint_eval(store, project)
         ):
             return snapshot
         owner = store.plan_owner()
@@ -15879,7 +15879,6 @@ class ConversationRuntime:
                 and (kind == "development" or store.preparation_policy() is not None)
                 else PreparationState()
             )
-            others = prep.store.storage_reference_plans(owner)[1] if prep else ()
             sequences: set[int] = set()
             remaining = None
             if kind == "development":
@@ -15894,16 +15893,23 @@ class ConversationRuntime:
                     t.status in ("pending", "waiting", "running")
                     for t in snapshot.external_tasks
                 )
+                or any(
+                    r.state in {"running", "submitted", "waiting_external"}
+                    for r in snapshot.experiment_executions or ()
+                )
                 or any(j.status == "queued" for j in snapshot.stage_analyses)
             ):
                 scope = scope.model_copy(
-                    update={"blocked": "当前会话仍在执行任务，请完成后再清理。"}
+                    update={"blocked": "当前会话有任务在执行，请先停止或等待结束。"}
                 )
+            if scope.blocked:
+                if confirmation is not None:
+                    self._check_cleanup(scope, confirmation)
+                return scope.model_copy(update={"owned": (), "protected": ()})
             scope, version_ids, tasks = round_scope(
                 scope,
                 snapshot,
                 state,
-                {p for other in others for p in _input_paths(other)},
                 sequences,
                 self.versions.store if self.versions else None,
                 context.user_id,
@@ -15924,8 +15930,9 @@ class ConversationRuntime:
                 storage = self._storage_deleter_factory(
                     context.user_id, cluster, context
                 )
-                for path in scope.owned:
-                    storage.delete_path(path)
+                with storage_cleanup_session(storage):
+                    for path in scope.owned:
+                        storage.delete_path(path)
             if kind == "flywheel":
                 lifecycle.remove_run(scope)
             elif prep and remaining:

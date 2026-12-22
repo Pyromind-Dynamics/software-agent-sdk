@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
@@ -103,6 +105,39 @@ async def test_terminal_callback_releases_wait_without_suspending_resume(
     assert adapter.external_task_notifications[0][1].trigger_turn is True
     snapshot = FileProductStore(tmp_path / "waiting").load_snapshot()
     assert snapshot.automatic_turns_suspended is False
+
+
+@pytest.mark.parametrize("with_provider", [False, True])
+async def test_prepare_waits_for_external_tasks_without_queuing_user_messages(
+    tmp_path, monkeypatch, with_provider
+):
+    runner = AsyncMock()
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.PiRunnerProcess", lambda **_: runner
+    )
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    if with_provider:
+        adapter.set_external_wait_provider(AsyncMock(return_value=()))
+    handle = await adapter.create_session(
+        SessionSpec(
+            conversation_id="prepare",
+            user_id="42",
+            profile_id="echomind",
+            workspace_root=str(tmp_path / "prepare"),
+            model_configuration={"model": "gpt-5", "api_key": "test-key"},
+            command_allowlist=("enqueue_task",),
+            tool_allowlist=("terminal", "set_preparation_plan"),
+        ),
+        RequestContext(user_id="42", profile_id="echomind"),
+    )
+    try:
+        config = runner.start.await_args.args[0]
+        assert config["preparation_dialogue"] is True
+        assert config["await_external_tasks"] is with_provider
+        assert config["queue_user_messages"] is False
+        assert config["project_dialogue"] is False
+    finally:
+        await adapter.close(handle)
 
 
 async def test_adapter_wait_query_uses_its_own_session_context(tmp_path):

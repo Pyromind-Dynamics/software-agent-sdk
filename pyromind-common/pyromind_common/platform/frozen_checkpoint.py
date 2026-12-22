@@ -10,7 +10,7 @@ from pyromind_common.platform.paths import platform_skills_root
 
 
 def frozen_checkpoint_script(
-    binding: dict[str, str], *, descriptor: dict | None = None
+    binding: dict[str, str], *, descriptor: dict | None = None, legacy: bool = False
 ) -> str:
     scripts = platform_skills_root() / "inference-evaluation/scripts"
     loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
@@ -20,6 +20,7 @@ def frozen_checkpoint_script(
     helpers = {
         "_required_field",
         "_optional_field",
+        "_image_reference",
         "_media_values",
         "_input_media",
         "_media_path",
@@ -28,6 +29,8 @@ def frozen_checkpoint_script(
         "_generation_input",
         "_default_request",
     }
+    if not legacy:
+        helpers.add("_context_overflow")
     lines = inference.splitlines(keepends=True)
     definitions = [
         "".join(lines[node.lineno - 1 : node.end_lineno])
@@ -43,14 +46,49 @@ def frozen_checkpoint_script(
             json.dumps(descriptor, sort_keys=True).encode()
         ).hexdigest()
         adapter = _DESCRIPTOR.replace("__DESCRIPTOR_SHA256__", checksum)
+    worker = _WORKER + adapter + _INFERENCE
+    if legacy:
+        worker = worker.replace(
+            _CHECK_HTTP_ERROR, "        except (OSError, urllib.error.URLError):"
+        )
     return "\n\n".join(
         [
             loader,
-            _WORKER + adapter + _INFERENCE,
+            worker,
             *definitions,
             'if __name__ == "__main__":\n'
             f"    main({json.dumps(binding, sort_keys=True)})\n",
         ]
+    )
+
+
+def previous_media_worker(trusted: str) -> str | None:
+    """Rebuild pinned workers that accepted only string image paths."""
+    start, marker, rest = trusted.partition("def _image_reference(")
+    _, values, rest = rest.partition("def _media_values(")
+    before, mime, rest = rest.partition(
+        '    if mime_type == "application/octet-stream":'
+    )
+    _, result, end = rest.partition('    return f"data:{mime_type};base64,{encoded}"')
+    if not (marker and values and mime and result):
+        return None
+    return (
+        (start + values + before + result + end)
+        .replace(
+            "    values = [_image_reference(item) for item in values]",
+            "    if not all(isinstance(item, str) for item in values):\n"
+            '        raise TypeError("configured media field must contain '
+            'string paths or URLs")',
+        )
+        .replace(
+            'if part.get("type") == "image":',
+            'if part.get("type") == "image" and isinstance(part.get("path"), str):',
+        )
+        .replace(
+            'if kind == "image":',
+            'if kind == "image" and isinstance(part.get("path"), str):',
+        )
+        .replace("_image_reference(part)", 'part["path"]')
     )
 
 
@@ -117,7 +155,15 @@ _DESCRIPTOR = r"""
 """
 
 
-_WORKER = r"""
+_CHECK_HTTP_ERROR = """        except (OSError, urllib.error.URLError) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
+                detail = exc.read().decode("utf-8", "replace")
+                if _context_overflow(detail):
+                    raise ValueError(detail[:500]) from exc"""
+
+
+_WORKER = (
+    r"""
 import argparse
 import base64
 import mimetypes
@@ -185,7 +231,9 @@ def api(base, route, controls, payload=None):
                 request, timeout=controls.get("timeout_seconds", 240)
             ) as response:
                 return json.load(response)
-        except (OSError, urllib.error.URLError):
+"""
+    + _CHECK_HTTP_ERROR
+    + r"""
             if attempt == retries:
                 raise RuntimeError("Platform checkpoint inference failed") from None
             time.sleep(min(2**attempt, 10))
@@ -239,6 +287,7 @@ def run(config, binding, mount=Path("/workspace")):
     # Re-read the upload at execution to verify the frozen binding.
     sample_data = config.get("_uploaded_sample_data", config["sample_data"])
 """
+)
 
 _INFERENCE = r"""    dataset = Path(evaluation_sample_source(sample_data))
     if not dataset.is_relative_to(mount) or ".." in dataset.parts:

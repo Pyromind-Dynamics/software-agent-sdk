@@ -57,6 +57,7 @@ from pyromind_common.platform.frozen_checkpoint import (
     previous_descriptor_worker,
     previous_generation_worker,
     previous_label_worker,
+    previous_media_worker,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
@@ -1192,12 +1193,21 @@ class CheckpointEvaluation:
             # score.py is shared across attempts. A deployment can change both
             # the label adapter and the way the worker reads descriptors.
             trusted = [content]
-            if descriptor is not None:
-                trusted.append(
-                    executable_evaluation_script(
-                        frozen_checkpoint_script(binding), require_sample_loader=True
+            for mapping in [descriptor, None] if descriptor is not None else [None]:
+                for legacy in (False, True):
+                    if mapping is descriptor and not legacy:
+                        continue
+                    trusted.append(
+                        executable_evaluation_script(
+                            frozen_checkpoint_script(
+                                binding, descriptor=mapping, legacy=legacy
+                            ),
+                            require_sample_loader=True,
+                        )
                     )
-                )
+            trusted += [
+                old for script in trusted if (old := previous_media_worker(script))
+            ]
             trusted += [
                 old for script in trusted if (old := previous_generation_worker(script))
             ]

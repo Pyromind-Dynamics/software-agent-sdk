@@ -19,6 +19,9 @@ def test_helper_wheel_uses_configured_skills_directory(tmp_path, monkeypatch):
     verifier = skills / "data-processing/scripts/preparation/verify_training_splits.py"
     verifier.parent.mkdir(parents=True)
     verifier.write_bytes(b"# installed verifier\n")
+    reader = skills / "inference-evaluation/scripts/evaluate_inference.py"
+    reader.parent.mkdir(parents=True)
+    reader.write_bytes(b"# installed reader\n")
     monkeypatch.setenv("PYROMIND_SKILLS_PATH", str(skills))
     subprocess.run(
         [
@@ -38,6 +41,10 @@ platform_helper_bundle.build_platform_helper_wheel(Path.cwd())
         assert (
             archive.read("pyromind_common/platform/_training_verifier.py")
             == verifier.read_bytes()
+        )
+        assert (
+            archive.read("pyromind_common/platform/_inference_reader.py")
+            == reader.read_bytes()
         )
 
 
@@ -101,6 +108,13 @@ from pyromind_common.platform.training_data import (
     TrainingDataSpec, verify_training_data,
 )
 Image.new("RGB", (2, 2)).save(root / "image.png")
+from pyromind_common.platform.token_budget import check_token_budget
+cases = root / "eval.jsonl"
+cases.write_text(json.dumps({"q": "inspect", "media": [{"url": "image.png"}]}))
+check_token_budget(
+    stage="Eval", model="", datasets={cases: 0}, mount=str(root), capacity=None,
+    fields={"user_prompt_field": "q", "media_field": "media"},
+)
 row = {"images": ["image.png"], "question": "Inspect", "answer": "OK"}
 (root / "train.jsonl").write_text(json.dumps(row))
 spec = TrainingDataSpec(

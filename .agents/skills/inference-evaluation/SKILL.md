@@ -25,6 +25,8 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 
 有 Prepare 基线时，各 checkpoint 使用基模 Init 的固定验证清单、输入映射和任务指令。已绑定 Frozen Reward 时，用 `get_project_reward` 核对版本，Watch 自动绑定已批准的 Reward，不额外传 `frozen_reward`，不自行改写评分器。只有已批准、保留 Studio 选模任务的历史计划依照[原有回执](../frozen-reward-evaluation/SKILL.md#历史-studio-计划)执行。
 
+Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展开后的输入加预留输出须能放入推理上下文。挂载模型处理图片时须实测，缺依赖时按用户授权补齐，可用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 指定解释器后重新暂存。超限时核对分辨率、输出需求和上下文上限，保留原评测清单。
+
 1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
 2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。

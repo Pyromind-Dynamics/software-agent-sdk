@@ -146,8 +146,11 @@ class ProjectLifecycle:
         unknown: set[str] = set()
         blocked = None
         found = False
+        single_round = kind in ("development", "flywheel")
         for item in self.service.projects.list(owner_user_id=context.user_id):
             pid = item.project_id
+            if single_round and pid not in ids:
+                continue
             project = self.service.projects.load(pid, owner_user_id=context.user_id)
             slot = self.slots.load_optional(pid)
             selected = pid in ids and (kind != "offline" or pid == target)
@@ -167,10 +170,9 @@ class ProjectLifecycle:
             found |= bool(current or (kind == "offline" and selected))
             workspace = f"/.pyromind-agent/{item.conversation_id}"
             archive = to_storage_api_path(ArchiveOutbox(self.root, pid).storage_uri)
-            if not selected or kind != "project":
+            if not single_round and (not selected or kind != "project"):
                 protected.update(references(project.graph.model_dump(mode="json")))
-            for run in all_runs:
-                if run is not current and not (selected and kind == "project"):
+                for run in all_runs:
                     protected.update(references(run.model_dump(mode="json")))
             stages = self.stages.list(pid)
             for stage in stages:
@@ -179,7 +181,10 @@ class ProjectLifecycle:
                     or stage.graph_run_id != current.run_id
                     or stage.reused_from_stage_run_id
                 ):
-                    protected.update(references(stage.model_dump(mode="json")))
+                    if not single_round:
+                        protected.update(references(stage.model_dump(mode="json")))
+                    elif not stage.reused_from_stage_run_id:
+                        protected.update(references([r.uri for r in stage.output_refs]))
                     continue
                 job_ids = {
                     t.provider_run_id for t in stage.task_runs if t.provider_run_id
@@ -237,14 +242,12 @@ class ProjectLifecycle:
                 for r in records
             ):
                 blocked = "模型切换或旧资源释放仍在进行。"
-            if kind in ("project", "offline") and (
-                self.runs.active(pid)
-                or any(
-                    s.status in {"pending", "running", "waiting_external"}
-                    for s in stages
-                )
+            if any(
+                r.status not in TERMINAL_GRAPH_RUN_STATUSES for r in all_runs
+            ) or any(
+                s.status in {"pending", "running", "waiting_external"} for s in stages
             ):
-                blocked = "请先终止或等待正在执行的飞轮或调试任务结束。"
+                blocked = "项目有工作流在执行，请先停止或等待结束。"
             if kind == "project":
                 owned.add(archive)
             if current:

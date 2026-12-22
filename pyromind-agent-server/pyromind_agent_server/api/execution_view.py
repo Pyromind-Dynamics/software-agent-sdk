@@ -33,7 +33,40 @@ def _preparation_callback(task_id: str | None) -> bool:
     )
 
 
-def execution_snapshot(snapshot: ConversationSnapshot) -> ConversationSnapshot:
+def _tool_summary(item: TimelineOperation) -> TimelineOperation:
+    # These results are rendered outside the expandable tool card.
+    if (
+        item.category != "tool"
+        or item.status != "completed"
+        or item.name
+        in {"ask_user", "subagent", "queue_echomind_requirement", "update_plan"}
+    ):
+        return item
+    output = item.output
+    if len(output) > 1 or any(
+        not isinstance(block, TextContent) or len(block.text) > 256 for block in output
+    ):
+        output = ()
+    details = item.details
+    if isinstance(details, dict):
+        # Report links, task receipts and cancellation badges use these fields.
+        details = {
+            key: details[key]
+            for key in ("id", "kind", "logical_key", "version_no", "task_id", "status")
+            if key in details
+        }
+    else:
+        details = None
+    if output == item.output and details == item.details:
+        return item
+    return item.model_copy(
+        update={"output": output, "details": details, "output_deferred": True}
+    )
+
+
+def execution_snapshot(
+    snapshot: ConversationSnapshot, *, compact_tools: bool = False
+) -> ConversationSnapshot:
     timeline = []
     # Older Runtime completion messages predate public reply markers.
     workflow_notices = {
@@ -51,6 +84,8 @@ def execution_snapshot(snapshot: ConversationSnapshot) -> ConversationSnapshot:
                     else None,
                 }
             )
+            if compact_tools:
+                item = _tool_summary(item)
         elif isinstance(item, TimelineMessage) and item.role != "user":
             if item.role != "assistant" or item.item_id.startswith(
                 _WITHDRAWN_CHECKPOINT_NOTICE_PREFIX

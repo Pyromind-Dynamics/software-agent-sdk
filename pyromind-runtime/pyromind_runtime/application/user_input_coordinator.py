@@ -383,8 +383,10 @@ class UserInputCoordinator:
             return
         # Persist suspension before any resolution so recovery itself cannot expose
         # an interrupted-but-unsuspended window.
-        _resolved, history = await asyncio.to_thread(_scan_input_history, store)
-        if snapshot.foreground_inputs or _has_unconsumed_answers(history, snapshot):
+        resolved_commands, requests = await asyncio.to_thread(
+            _scan_input_history, store
+        )
+        if snapshot.foreground_inputs or _has_unconsumed_answers(requests, snapshot):
             await self._suspend(store, conversation_id, "input_recovery")
         interrupted_requests: dict[str, str | None] = {}
         for pending in snapshot.pending_inputs:
@@ -401,9 +403,10 @@ class UserInputCoordinator:
             self._publish(persisted)
             if pending.task_run_id is None:
                 interrupted_requests[pending.request_id] = pending.operation_id
-        resolved_commands, requests = await asyncio.to_thread(
-            _scan_input_history, store
-        )
+        if snapshot.pending_inputs:
+            resolved_commands, requests = await asyncio.to_thread(
+                _scan_input_history, store
+            )
         await asyncio.to_thread(
             self._reconcile_receipts, store, receipts, resolved_commands
         )

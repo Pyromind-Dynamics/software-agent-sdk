@@ -129,3 +129,15 @@ def test_agent_rubric_identifies_the_actual_baseline_only_field(
         match=f"{field} is only supported for baseline_predictions",
     ):
         read_evaluation_config(sdk_files, path.name)
+
+
+def test_agent_rubric_reports_both_prediction_only_fields_together():
+    raw = _configuration({"type": "exact_match"})
+    with pytest.raises(ValidationError) as exc:
+        EvaluationConfig.model_validate(
+            {**raw, "task_prompt": "Classify", "baseline_dataset_sha256": "a" * 64}
+        )
+    assert {error["loc"] for error in exc.value.errors()} == {
+        ("task_prompt",),
+        ("baseline_dataset_sha256",),
+    }

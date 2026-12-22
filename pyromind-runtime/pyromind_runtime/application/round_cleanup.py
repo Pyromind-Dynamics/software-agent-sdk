@@ -132,17 +132,18 @@ def round_scope(
     scope: CleanupScope,
     snapshot: ConversationSnapshot,
     state: PreparationState,
-    other_inputs: set[str],
     sequences: set[int],
     versions: VersionStore | None,
     owner: str,
 ) -> tuple[CleanupScope, set[str], set[str]]:
     owned = set(scope.owned)
     unknown = set(scope.unknown)
-    protected = set(scope.protected) | other_inputs
-    for plan in (state.plan, *(r.plan for r in state.plan_history)):
-        if plan:
-            protected.update(_input_paths(plan))
+    protected = set(scope.protected)
+    if state.plan and state.active_sequence in sequences:
+        protected.update(_input_paths(state.plan))
+    for revision in state.plan_history:
+        if revision.plan_sequence in sequences:
+            protected.update(_input_paths(revision.plan))
     blocked = scope.blocked
     verified = _verified_platform_outputs(snapshot)
     root = PurePosixPath("/.pyromind-agent", snapshot.conversation_id)
@@ -173,7 +174,6 @@ def round_scope(
                 blocked = "该轮还有正在执行或排队的任务。"
         else:
             others.update(ids)
-            protected.update(p for raw in run.report_input_paths if (p := _path(raw)))
         for raw in (
             *run.execution_outputs.values(),
             *run.delivery_outputs.values(),
@@ -228,20 +228,26 @@ def round_scope(
             )
             if len(keep) == count:
                 break
-        version_ids.difference_update(keep)
         for v in artifacts:
             for value in (v.manifest.storage_ref, v.manifest.manifest_ref):
                 if value and (p := _path(value)):
-                    if v.id in keep:
+                    if v.id not in version_ids:
                         protected.add(p)
                     elif (
                         root in PurePosixPath(p).parents
                         and len(PurePosixPath(p).parts) > len(root.parts) + 1
                     ):
                         owned.add(p)
+        version_ids.difference_update(keep)
+    # Never split a registered parent, even when one of its children is retained.
+    roots = {
+        path
+        for path in owned
+        if not any(str(parent) in owned for parent in PurePosixPath(path).parents)
+    }
     scope = scope.model_copy(
         update={
-            "owned": tuple(sorted(owned)),
+            "owned": tuple(sorted(roots)),
             "unknown": tuple(sorted(unknown)),
             "protected": tuple(sorted(protected)),
             "blocked": blocked,

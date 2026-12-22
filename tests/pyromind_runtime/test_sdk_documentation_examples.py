@@ -240,11 +240,14 @@ def test_dataset_preparation_example_reports_the_staged_dsl(
     network.assert_not_called()
 
 
-def test_prediction_only_init_template_stages_separate_inputs_once_locally(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize("scored", [False, True])
+def test_init_template_stages_separate_inputs_once_locally(
+    tmp_path, monkeypatch, capsys, scored
 ):
     source = tmp_path / "representative.jsonl"
-    source.write_text('{"id":"one","user_prompt":"Inspect","images":[]}\n')
+    source.write_text(
+        '{"id":"one","user_prompt":"Inspect","images":[],"answer":"OK"}\n'
+    )
     (tmp_path / ".agents").symlink_to(ROOT / ".agents", target_is_directory=True)
     monkeypatch.chdir(tmp_path)
     network = Mock(side_effect=AssertionError("Init preparation must remain local"))
@@ -261,6 +264,7 @@ def test_prediction_only_init_template_stages_separate_inputs_once_locally(
     stage = Mock(wraps=evaluation.stage_evaluation)
     monkeypatch.setattr(evaluation, "stage_evaluation", stage)
     namespace: dict[str, Any] = {
+        "scored": scored,
         "source_path": str(source),
         "model_path": "/workspace/models/confirmed-base",
         "model_source": {"type": "storage"},
@@ -293,12 +297,18 @@ def test_prediction_only_init_template_stages_separate_inputs_once_locally(
     assert dataset_path.parent == config_path.parent == inputs
     assert json.loads(dataset_path.read_text())["media_field"] == "images"
     config = EvaluationConfig.model_validate_json(config_path.read_text())
-    assert config.mode == "baseline_predictions"
-    assert config.task_prompt == namespace["task_prompt"]
-    assert (
-        config.baseline_dataset_sha256
-        == hashlib.sha256(source.read_bytes()).hexdigest()
-    )
+    if scored:
+        assert config.mode == "agent_rubric"
+        assert json.loads(dataset_path.read_text())["reference_field"] == "answer"
+        assert config.rubrics[0].evaluator.type == "exact_match"
+        assert config.task_prompt is None and config.baseline_dataset_sha256 is None
+    else:
+        assert config.mode == "baseline_predictions"
+        assert config.task_prompt == namespace["task_prompt"]
+        assert (
+            config.baseline_dataset_sha256
+            == hashlib.sha256(source.read_bytes()).hexdigest()
+        )
     assert (staging.local / "workflow.py").is_file()
     assert (staging.local / "evaluation_config.json").is_file()
     assert str(namespace["run_id"]) in capsys.readouterr().out

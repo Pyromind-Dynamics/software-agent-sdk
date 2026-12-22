@@ -4994,22 +4994,24 @@ class PiAdapter:
             )
         recovery = session.attach_recovery
         tool_allowlist = session.config.get("tool_allowlist")
+        preparation = session.config.get("profile_id") == "echomind" and (
+            "set_preparation_plan" in (tool_allowlist or ())
+        )
+        queue_messages = self._queues_messages(session)
         await runner.start(
             {
                 "session_id": session.session_id,
-                "preparation_dialogue": session.config.get("profile_id") == "echomind"
-                and "set_preparation_plan"
-                in (session.config.get("tool_allowlist") or ()),
+                "preparation_dialogue": preparation,
                 "project_dialogue": session.config.get("profile_id") == "echomind"
-                and self._queues_messages(session),
+                and queue_messages,
                 "chat_turn_history": self._chat_history is not None
                 and session.config.get("profile_id") == "echomind-chat",
                 "project_memory": self._memory_enabled(session),
-                "queue_user_messages": self._queues_messages(session),
+                "queue_user_messages": queue_messages,
                 "await_external_tasks": self._external_wait_provider is not None
-                and self._queues_messages(session),
+                and (preparation or queue_messages),
                 "turn_settlement_enabled": self._turn_settlement_provider is not None
-                and self._queues_messages(session),
+                and queue_messages,
                 "execution_policy": {
                     "automatic_turns_suspended": bool(
                         recovery and recovery.automatic_turns_suspended

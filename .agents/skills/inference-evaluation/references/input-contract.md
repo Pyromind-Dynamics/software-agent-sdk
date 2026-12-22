@@ -28,7 +28,7 @@ model_path 填 Train 登记或选模记录中的适配器原路径，例如 `/wo
 | `system_prompt_field` | 可选系统提示词；单独组成 system 消息 |
 | `messages_field` | 完整 OpenAI messages 列表；设置后直接使用其中的角色、文本和媒体，不再拼接上述提示词或 `media_field` |
 | `reference_field` | 确定性对照评分时填写。仅生成预测或使用能直接看图的冻结 Reward 时可省略。仅供评分端读取 |
-| `media_field` | 图片路径字符串或路径列表 |
+| `media_field` | 单张图片或图片列表。每项可用路径字符串或含 `path`、`url` 之一的图片对象，标注信息不作为图片输入 |
 | `id_field` | 样本标识；每个 case ID 必须唯一，没有 ID 时使用行号 |
 
 GT 可为标量、对象或含 JSON 对象的文本；其解析方式及 rubric 字段路径见

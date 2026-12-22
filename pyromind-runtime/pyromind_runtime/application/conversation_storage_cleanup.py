@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import threading
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, Protocol
@@ -41,7 +42,7 @@ StorageCleanupItemAction = Literal["delete", "retain"]
 StorageCleanupItemStatus = Literal[
     "pending", "deleted", "cleared", "retained", "unverified", "failed"
 ]
-StorageDeleteResult = Literal["cleared"] | None
+StorageDeleteResult = Literal["cleared", "retained"] | None
 StorageCleanupJobStatus = Literal["pending", "running", "failed", "completed"]
 StorageCleanupInternalStatus = Literal[
     "admitting", "pending", "running", "failed", "completed"
@@ -140,8 +141,13 @@ class StorageDeleter(Protocol):
     def delete_path(
         self, path: str, *, protected_prefixes: tuple[str, ...] = ()
     ) -> StorageDeleteResult:
-        """Return 'cleared' if verified empty directories remain visible."""
+        """Delete a directory as a unit. Retain standalone files."""
         ...
+
+
+def storage_cleanup_session(deleter: StorageDeleter) -> AbstractContextManager[None]:
+    """Allow stateless deleters to keep implementing only delete_path."""
+    return getattr(deleter, "cleanup_session", nullcontext)()
 
 
 def _utc_now() -> str:
@@ -357,16 +363,7 @@ def build_storage_cleanup_items(
             )
         )
 
-    # 2. Conversation workspace directory:
-    #    - If the entire workspace (or an ancestor) is referenced by another plan
-    #      or input, retain the entire workspace without deleting anything.
-    #    - If specific paths inside workspace are protected, delete only
-    #      non-protected objects inside it.
-    workspace_fully_protected = any(
-        workspace_path == PurePosixPath(ref)
-        or workspace_path.is_relative_to(PurePosixPath(ref))
-        for ref in protected_all
-    )
+    # 2. A workspace is either deleted or retained in full.
     protected_in_workspace = tuple(
         sorted(
             path
@@ -374,7 +371,7 @@ def build_storage_cleanup_items(
             if path != workspace and PurePosixPath(path).is_relative_to(workspace_path)
         )
     )
-    if workspace_fully_protected:
+    if _path_overlaps(workspace, protected_all):
         add(
             StorageCleanupItem(
                 path=workspace,
@@ -391,11 +388,7 @@ def build_storage_cleanup_items(
                 kind="workspace",
                 action="delete",
                 status="pending",
-                reason=(
-                    "目录内存在需保留文件，将按对象删除其余专属文件。"
-                    if protected_in_workspace
-                    else "会话专属工作目录。"
-                ),
+                reason="会话专属工作目录。",
             )
         )
 
@@ -980,36 +973,41 @@ def execute_storage_cleanup_job(
 
     pid = os.getpid()
     errors: list[str] = []
-    for item in record.items:
-        if item.action != "delete" or item.status in ("deleted", "cleared"):
-            continue
-        if not store.owns_running_claim(conversation_id, worker_pid=pid):
-            current = store.get(conversation_id)
-            assert current is not None
-            return current
-        protected = record.protected_paths if item.kind == "workspace" else ()
-        try:
-            outcome = deleter.delete_path(item.path, protected_prefixes=protected)
-        except Exception as exc:
-            message = str(exc).strip() or exc.__class__.__name__
-            if store.owns_running_claim(conversation_id, worker_pid=pid):
-                store.update_item(
-                    conversation_id,
-                    item.path,
-                    item.action,
-                    "failed",
-                    error=message,
-                )
-            errors.append(f"{item.path}: {message}")
-        else:
-            if store.owns_running_claim(conversation_id, worker_pid=pid):
-                store.update_item(
-                    conversation_id,
-                    item.path,
-                    item.action,
-                    "cleared" if outcome == "cleared" else "deleted",
-                    error=None,
-                )
+    with storage_cleanup_session(deleter):
+        for item in record.items:
+            if item.action != "delete" or item.status in (
+                "deleted",
+                "cleared",
+                "retained",
+            ):
+                continue
+            if not store.owns_running_claim(conversation_id, worker_pid=pid):
+                current = store.get(conversation_id)
+                assert current is not None
+                return current
+            protected = record.protected_paths if item.kind == "workspace" else ()
+            try:
+                outcome = deleter.delete_path(item.path, protected_prefixes=protected)
+            except Exception as exc:
+                message = str(exc).strip() or exc.__class__.__name__
+                if store.owns_running_claim(conversation_id, worker_pid=pid):
+                    store.update_item(
+                        conversation_id,
+                        item.path,
+                        item.action,
+                        "failed",
+                        error=message,
+                    )
+                errors.append(f"{item.path}: {message}")
+            else:
+                if store.owns_running_claim(conversation_id, worker_pid=pid):
+                    store.update_item(
+                        conversation_id,
+                        item.path,
+                        item.action,
+                        outcome or "deleted",
+                        error=None,
+                    )
 
     if not store.owns_running_claim(conversation_id, worker_pid=pid):
         current = store.get(conversation_id)

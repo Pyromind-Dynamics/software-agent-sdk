@@ -215,7 +215,7 @@ def test_build_storage_cleanup_items_classifies_all_categories():
     by_path = {(item.path, item.action): item for item in items}
 
     assert protected_in_ws == (f"/.pyromind-agent/{cid}/public_data/shared_ckpt",)
-    assert by_path[(f"/.pyromind-agent/{cid}", "delete")].kind == "workspace"
+    assert by_path[(f"/.pyromind-agent/{cid}", "retain")].status == "retained"
     assert (
         by_path[("/runs/conv-classify-1/model.bin", "delete")].kind
         == "registered_outside_workspace"
@@ -800,7 +800,7 @@ def test_retry_stops_on_cluster_mismatch_and_rejects_incomplete_cluster(tmp_path
         "malformed",
     ],
 )
-def test_owner_cookie_portal_cleanup(outcome, monkeypatch):
+def test_owner_cookie_portal_cleanup(outcome, monkeypatch, caplog):
     import httpx
 
     from pyromind_agent_server import echomind_storage_cleanup as cleanup
@@ -817,7 +817,7 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch):
     calls = []
     checks = []
 
-    def post(url, *, headers, json, timeout):
+    def post(self, url, *, headers, json, timeout):
         assert headers["cookie"] == "test-cookie"
         assert "authorization" not in {k.lower() for k in headers}
         path = json["path"]
@@ -865,7 +865,7 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch):
             request=httpx.Request("POST", url),
         )
 
-    monkeypatch.setattr(cleanup.httpx, "post", post)
+    monkeypatch.setattr(cleanup.httpx.Client, "post", post)
     factory = cleanup.build_storage_deleter
     for request in (
         None,
@@ -880,27 +880,132 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch):
         request=RequestContext(user_id="u", cookie="test-cookie"),
     )
 
-    def delete():
-        return storage.delete_path(
+    assert (
+        storage.delete_path(
             "/.pyromind-agent/c",
             protected_prefixes=("/.pyromind-agent/c/input/shared.jsonl",),
         )
+        == "retained"
+    )
+    assert not calls
 
-    if outcome in ("success", "timeout_removed"):
-        delete()
-    else:
-        with pytest.raises(RuntimeError):
+    def delete():
+        return storage.delete_path("/.pyromind-agent/c/out")
+
+    with storage.cleanup_session():
+        if outcome in ("success", "timeout_removed"):
             delete()
+        else:
+            with pytest.raises(RuntimeError):
+                delete()
+    if outcome.startswith("timeout"):
+        assert "error=ReadTimeout" in caplog.text
+        assert "test-cookie" not in caplog.text
     assert calls == ["/.pyromind-agent/c/out"]
     if outcome in ("success", "denied", "partial", "expired", "failed"):
         assert checks == []
     else:
         assert checks == ["/.pyromind-agent/c"]
     if outcome == "success":
-        delete()
+        with storage.cleanup_session():
+            delete()
         assert calls == ["/.pyromind-agent/c/out"]
     assert "/.pyromind-agent/c/input/shared.jsonl" in paths
     assert "/workspace" in paths
+
+
+def test_cleanup_reuses_only_verified_ancestors_and_one_client(
+    tmp_path, monkeypatch, caplog
+):
+    import httpx
+
+    from pyromind_agent_server import echomind_storage_cleanup as cleanup
+    from pyromind_runtime.application.conversation_storage_cleanup import (
+        StorageCleanupItem,
+    )
+
+    root = "/.pyromind-agent"
+    conversation, projects = root + "/c", root + "/projects"
+    project = projects + "/p"
+    rows = {"/": [root], root: [conversation, projects], projects: [project]}
+    calls, clients = [], []
+
+    def post(self, url, *, json, **kwargs):
+        operation, path = url.rsplit("/", 1)[1], json["path"]
+        clients.append(self)
+        calls.append((operation, path))
+        data = {}
+        if operation == "file_list":
+            data["list"] = [{"type": "Folder", "path": p} for p in rows[path]]
+        return httpx.Response(
+            200,
+            json={"success": True, "data": data},
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    caplog.set_level("INFO", logger=cleanup.__name__)
+    store = SQLiteStorageCleanupStore(tmp_path / "jobs.sqlite3")
+    storage = cleanup.PlatformStorageDeleter("cn-east-1", "test-cookie")
+    store.create_or_resume(
+        conversation_id="c",
+        owner_user_id="u",
+        profile_id=MANAGER_PROFILE,
+        cluster="cn-east-1",
+        items=(
+            StorageCleanupItem(
+                path=conversation, kind="workspace", action="delete", status="pending"
+            ),
+            StorageCleanupItem(
+                path=project,
+                kind="registered_outside_workspace",
+                action="delete",
+                status="pending",
+            ),
+        ),
+    )
+    assert execute_storage_cleanup_job(store, "c", storage).status == "completed"
+    assert calls == [
+        ("file_list", "/"),
+        ("file_list", root),
+        ("delete", conversation),
+        ("file_list", projects),
+        ("delete", project),
+    ]
+    assert len(set(clients)) == 1 and clients[0].is_closed
+    logs = [r.message for r in caplog.records if r.name == cleanup.__name__]
+    assert len(logs) == len(calls)
+    for msg, (op, path) in zip(logs, calls, strict=True):
+        assert f"operation={op} path={path!r} elapsed_ms=" in msg
+        assert "status=200 error=None" in msg and "test-cookie" not in msg
+
+    calls.clear()
+    rows["/"] = []
+    with storage.cleanup_session():
+        storage.delete_path(project)
+    assert calls == [("file_list", "/")]
+    assert clients[-1] is not clients[0] and clients[-1].is_closed
+
+
+def test_cached_sibling_is_rechecked_before_delete(monkeypatch):
+    from pyromind_agent_server.echomind_storage_cleanup import PlatformStorageDeleter
+
+    storage = PlatformStorageDeleter("cn-east-1", "test-cookie")
+    folders = {"/": {"/a": "Folder"}, "/a": {"/a/b": "Folder", "/a/c": "Folder"}}
+    deleted = []
+
+    def post(operation, *, path, **kwargs):
+        if operation == "delete":
+            deleted.append(path)
+            folders["/a"]["/a/c"] = "File"
+            return {}
+        return {"list": [{"path": p, "type": t} for p, t in folders[path].items()]}
+
+    monkeypatch.setattr(storage, "_post", post)
+    with storage.cleanup_session():
+        storage.delete_path("/a/b")
+        assert storage.delete_path("/a/c") == "retained"
+    assert deleted == ["/a/b"]
 
 
 @pytest.mark.parametrize("relative", [True, False])
@@ -1017,8 +1122,6 @@ def test_confirmed_delete_finishes_without_relisting(root, kind, monkeypatch, tm
         assert operation == "delete" and path == root
         removed.append(path)
         # The portal can still display a folder after confirming deletion.
-        if kind == "File":
-            tree.pop(root)
         return {}
 
     monkeypatch.setattr(storage, "_post", post)
@@ -1040,10 +1143,11 @@ def test_confirmed_delete_finishes_without_relisting(root, kind, monkeypatch, tm
     submit()
     local = Mock()
     result = execute_storage_cleanup_job(store, "c", storage, local_cleaner=local)
-    assert removed == [root]
+    assert removed == ([root] if kind == "Folder" else [])
     assert listed == [str(p) for p in reversed(Path(root).parents)]
     assert result.status == "completed"
-    assert result.to_public().deleted_count == 1
+    assert result.to_public().deleted_count == int(kind == "Folder")
+    assert result.to_public().retained_count == int(kind == "File")
     assert result.to_public().cleared_count == 0
     assert not submit()[1]
     local.assert_called_once()

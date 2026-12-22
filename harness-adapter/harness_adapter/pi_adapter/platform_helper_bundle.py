@@ -22,6 +22,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_VERSION,
     platform_sdk_bootstrap_source,
 )
+from pyromind_common.platform.paths import platform_skills_root
 from pyromind_common.platform.training_data import VERIFIER
 
 
@@ -37,6 +38,7 @@ HELPER_SOURCE_FILES = (
     "platform/progress.py",
     "platform/workflows.py",
     "platform/training_data.py",
+    "platform/token_budget.py",
     "platform/checkpoint_graph.py",
     "platform/workflow_paths.py",
     "platform/workflow_replay.py",
@@ -77,6 +79,10 @@ def _helper_sources() -> tuple[str, dict[str, bytes]]:
         for relative in HELPER_SOURCE_FILES
     }
     sources["pyromind_common/platform/_training_verifier.py"] = VERIFIER.read_bytes()
+    reader = (
+        platform_skills_root() / "inference-evaluation/scripts/evaluate_inference.py"
+    )
+    sources["pyromind_common/platform/_inference_reader.py"] = reader.read_bytes()
     digest = hashlib.sha256("\n".join(_REQUIREMENTS).encode())
     for name, source in sources.items():
         digest.update(name.encode() + b"\0" + source + b"\0")

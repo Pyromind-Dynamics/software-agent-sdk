@@ -66,7 +66,8 @@ GPU 任务其他输入就绪后，提交前用 `wait_for_available=true` 等待�
 有 GT 时用原 Init 评分并产出 HTML 和逐条预测。待校准时可用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
-下面是 prediction-only Init 模板，保留上面的 GT 评分与冻结 Reward 分支。
+下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../inference-evaluation/references/rubric-authoring.md)选择评分器。示例仅演示文本答案精确匹配，按实际标注替换真值字段和评分项。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
+挂载模型处理图片时，先确认离线 processor 可用。缺依赖时按用户授权补齐，用同一 Python 复测后继续。
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
 `task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
 `images`；实际为结构化消息时将数据映射改为 `{"messages_field": "messages"}`。
@@ -89,14 +90,20 @@ run_id = uuid4()
 base = root / "public_data" / "init"
 inputs = base / "inputs" / str(run_id)
 inputs.mkdir(parents=True)
-dataset_config = DatasetMapping.model_validate({
-    "user_prompt_field": "user_prompt", "media_field": "images",
-})
-evaluation_config = EvaluationConfig.model_validate({
-    "mode": "baseline_predictions", "task_prompt": task_prompt,
-    "baseline_dataset_sha256": hashlib.sha256(Path(source_path).read_bytes()).hexdigest(),
-    "model_source": model_source,
-})
+mapping = {"user_prompt_field": "user_prompt", "media_field": "images"}
+if scored:
+    mapping["reference_field"] = "answer"
+    config = {"mode": "agent_rubric", "rubrics": [{
+        "name": "answer", "criterion": "答案与真值一致", "weight": 1,
+        "evaluator": {"type": "exact_match"},
+    }]}
+else:
+    config = {
+        "mode": "baseline_predictions", "task_prompt": task_prompt,
+        "baseline_dataset_sha256": hashlib.sha256(Path(source_path).read_bytes()).hexdigest(),
+    }
+dataset_config = DatasetMapping.model_validate(mapping)
+evaluation_config = EvaluationConfig.model_validate({**config, "model_source": model_source})
 for name, config in (("dataset_config", dataset_config),
                      ("evaluation_config", evaluation_config)):
     (inputs / f"{name}.json").write_text(config.model_dump_json(), encoding="utf-8")
@@ -116,10 +123,10 @@ print(staged.replay_declaration_path)
 ```
 
 执行参数只放在 `EvaluationOptions`；字段映射只放在 `dataset_config.json`；
-`mode/generation/model_source` 放在 `evaluation_config.json`。仅预测型配置包含 `task_prompt`。
+`mode/generation/model_source` 放在 `evaluation_config.json`。仅预测型配置包含 `task_prompt` 和 `baseline_dataset_sha256`。
 复用现有 `model_validate` 错误中的字段位置修正对应对象或文件，不混到另一层。
 
-用 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。仅在取得有效的 `validated_workflow_path` 后提交，名称沿用校验结果。`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
+暂存成功后用返回的 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。暂存失败时先修正并重新生成工作流。仅在取得有效的 `validated_workflow_path` 后提交，名称沿用校验结果。`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
 Prepare Init 先于计划，没有计划任务 ID。提交和回调只用 `prepare-init.json` 跟踪 Init，激活前不读写 Project 执行账本。
 提交脚本复用 staging 的 `run_id`、原始 `task_prompt` 和 `replay_declaration_path`。
 带 GT 的 `agent_rubric` 必须通过 `init_task_prompt` 提供原始指令才能生成回执；预测型 Init 以冻结定义为准。
@@ -148,7 +155,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 ```
 
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
-核对成功后报告任务号，等待终态回调。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
+核对成功后报告任务号并结束本轮，不主动轮询状态、日志或进度文件。Runtime 收到终态回调后自动恢复。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 

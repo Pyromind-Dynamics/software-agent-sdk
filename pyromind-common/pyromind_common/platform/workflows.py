@@ -63,6 +63,7 @@ from pyromind_common.platform.reward_worker import (
 from pyromind_common.platform.scene_core import (
     prepare_debug_workflow as prepare_debug_workflow,
 )
+from pyromind_common.platform.token_budget import check_token_budget
 from pyromind_common.platform.training_data import (
     TrainingDataSpec,
     normalized_collator,
@@ -586,13 +587,15 @@ def _check_training_data(
     for identity, data in nodes.items():
         if data.get("nodeType") != "DatasetConfigBuilderNode":
             continue
-        if not any(
-            str(e.get("source")) == identity
+        trainers = [
+            str(e["target"])
+            for e in edges
+            if str(e.get("source")) == identity
             and e.get("targetHandle") == "dataset_config"
             and nodes.get(str(e.get("target")), {}).get("nodeType")
             == f"ModelTrain{method}Node"
-            for e in edges
-        ):
+        ]
+        if not trainers:
             continue
         reader = source(identity, "dataset_kind_config")
         reader_type = reader.get("nodeType") if reader else None
@@ -756,6 +759,26 @@ def _check_training_data(
                 raise ValueError(
                     f"{method} {key} changed after review; review the new inputs"
                 )
+        limits = extra.get("config", {})
+        for trainer in trainers:
+            model = source(trainer, "model_config") or {}
+            rollout = (source(trainer, "grpo_extra_config") or {}).get("config", {})
+            check_token_budget(
+                stage=method,
+                model=model.get("config", {}).get("model_path", ""),
+                datasets={
+                    path: int(limits.get(f"{split}_max_samples", 0))
+                    for split, path in spec.mounted_splits(WORKSPACE_ROOT).items()
+                    if split != "test"
+                },
+                fields=fields,
+                capacity=int(limits.get("max_seq_length", 4096)),
+                reserve=int(rollout.get("max_completion_length", 2048)) if grpo else 0,
+                prompt_limit=int(rollout.get("max_prompt_length", 2048))
+                if grpo
+                else None,
+                mount=WORKSPACE_ROOT,
+            )
         checked = True
 
     if training_data is not None and not checked:
@@ -844,38 +867,42 @@ def project_task_out_id(
     return out_id
 
 
-def _record_init_submission(
+def _prepare_init_receipt(
     workflow: dict[str, Any],
-    out_id: str,
-    task_id: str,
     purpose: str,
     prompt: str | None,
-) -> None:
+) -> tuple[Path, dict[str, str]] | None:
     conversation = os.environ.get("PYROMIND_PREPARATION_CONVERSATION_ID")
     if not conversation:
-        return
+        return None
+    init = init_inference(workflow.get("nodes"), conversation)
+    if init is None:
+        return None
+    root = Path(WORKSPACE_ROOT).resolve(strict=True)
+    run = root / to_storage_api_path(init.output_dir).lstrip("/")
+    definition = run / "evaluation-definition.json"
+    path = root / "agent-runs" / conversation / "prepare-init.json"
+    if definition.resolve(strict=True) != definition or path.resolve() != path:
+        raise ValueError("Unexpected Init path redirection")
+    # Validate the staged definition before Studio allocates a task ID.
+    return path, init.receipt(
+        json.loads(definition.read_bytes()),
+        task_id="",
+        purpose=purpose,
+        task_prompt=prompt,
+    )
+
+
+def _record_init_submission(path: Path, receipt: dict[str, str], task_id: str) -> None:
     try:
-        contexts = json.loads(os.environ.get("PYROMIND_TASK_CONTEXTS", "{}"))
-        if not isinstance(contexts, dict) or contexts.get("evaluation") != out_id:
-            return
-        init = init_inference(workflow.get("nodes"), conversation)
-        if init is None:
-            return
-        root = Path(WORKSPACE_ROOT).resolve(strict=True)
-        run = root / to_storage_api_path(init.output_dir).lstrip("/")
-        definition = run / "evaluation-definition.json"
-        path = root / "agent-runs" / conversation / "prepare-init.json"
-        if definition.resolve(strict=True) != definition or path.resolve() != path:
+        if path.resolve() != path:
             raise ValueError("Unexpected Init path redirection")
-        receipt = init.receipt(
-            json.loads(definition.read_bytes()), task_id, purpose, task_prompt=prompt
-        )
         if path.exists():
             previous = json.loads(path.read_bytes())
             if not isinstance(previous, dict) or previous.get("score"):
                 raise ValueError("Cannot replace an existing scored Init")
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _save_submission_receipt(path, receipt)
+        _save_submission_receipt(path, {**receipt, "task_id": task_id})
     except (OSError, ValueError, RuntimeError):
         logging.getLogger(__name__).warning(
             "Studio accepted Init task %s. Check prepare-init.json and restore "
@@ -1277,6 +1304,15 @@ def submit_workflow(
                 _check_sft_training_data(workflow, spec)
     with _submission_phase("inference_storage_validation"):
         _check_inference_storage(client, workflow)
+        prepare_receipt = None
+        if (
+            not init_receipt
+            and execution is None
+            and addresses.get("evaluation") == out_id
+        ):
+            prepare_receipt = _prepare_init_receipt(
+                workflow, init_purpose, init_task_prompt
+            )
     _, declaration = detach_replay_declaration(workflow)
     if declaration is None:
         declaration = training_replay_declaration(workflow)
@@ -1370,10 +1406,8 @@ def submit_workflow(
                 response.task_id,
             )
         return response
-    if execution is None:
-        _record_init_submission(
-            workflow, out_id, str(response.task_id), init_purpose, init_task_prompt
-        )
+    if prepare_receipt is not None:
+        _record_init_submission(*prepare_receipt, task_id=str(response.task_id))
     directory = os.environ.get(TRAIN_SUBMISSION_ENVIRONMENT)
     if execution is not None and directory:
         run_id = f"{execution.project_id}:{execution.task_id}:{execution.attempt}"

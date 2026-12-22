@@ -75,7 +75,10 @@ class InitInference:
             else config.get("task_prompt")
         )
         if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("Init requires the original task prompt")
+            raise ValueError(
+                "Init requires the original task prompt. For agent_rubric, pass "
+                "init_task_prompt to submit_validated_workflow."
+            )
         return {
             "run_id": self.run_id,
             "task_id": task_id,

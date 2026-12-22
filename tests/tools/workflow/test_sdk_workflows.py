@@ -690,6 +690,8 @@ def _inference_graph(output="/workspace/datasets/eval/run with spaces"):
     [
         "training_plan",
         "evaluation_only",
+        "missing_prompt",
+        "blank_prompt",
         "other_context",
         "nested",
         "scoped_runs",
@@ -718,7 +720,7 @@ def test_sdk_saves_only_the_accepted_prepare_init(
     output = f"{base}/{folder_name}/{staging}/{leaf}"
     graph, paths = _inference_graph(output)
     prompt = "根据图中尺寸回答问题。"
-    scored = scenario == "evaluation_only"
+    scored = scenario in {"evaluation_only", "missing_prompt", "blank_prompt"}
     definition = {
         "run_id": run,
         "input_path": "/samples/init set.jsonl",
@@ -751,6 +753,17 @@ def test_sdk_saves_only_the_accepted_prepare_init(
     studio_http.responses.append(
         (200, {"data": {"task_id": "2659", "name": "baseline", "status": "Pending"}})
     )
+    if scenario in {"missing_prompt", "blank_prompt"}:
+        with pytest.raises(ValueError, match="init_task_prompt"):
+            submit_workflow(
+                direct_sdk,
+                graph,
+                out_id="signed-init",
+                init_task_prompt=" " if scenario == "blank_prompt" else None,
+            )
+        assert not studio_http.requests
+        assert not receipt.exists()
+        return
     task = submit_workflow(
         direct_sdk,
         graph,

@@ -48,7 +48,11 @@ from pyromind_runtime.domain.experiments import (
     ExperimentVersion,
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
-from pyromind_runtime.domain.snapshot import ConversationSnapshot, ConversationSummary
+from pyromind_runtime.domain.snapshot import (
+    ConversationSnapshot,
+    ConversationSummary,
+    TimelineOperation,
+)
 from pyromind_runtime.domain.workflow_execution import EvaluationNodeRegistration
 from pyromind_runtime.infrastructure.file_product_store import (
     CommandConflictError,
@@ -141,8 +145,12 @@ def create_product_router(
     def context_for(request: Request):
         return context_for_profile(request, profile)
 
-    def public_snapshot(snapshot: ConversationSnapshot) -> ConversationSnapshot:
-        return execution_snapshot(snapshot) if profile.execution_only else snapshot
+    def public_snapshot(
+        snapshot: ConversationSnapshot, *, compact_tools: bool = False
+    ) -> ConversationSnapshot:
+        if profile.execution_only:
+            return execution_snapshot(snapshot, compact_tools=compact_tools)
+        return snapshot
 
     router = APIRouter(
         prefix=profile.route_prefix,
@@ -510,6 +518,7 @@ def create_product_router(
     async def get_snapshot(
         conversation_id: str,
         request: Request,
+        compact_tools: bool = False,
     ) -> ConversationSnapshot:
         await asyncio.to_thread(_require_profile, request, conversation_id, profile)
         context = context_for(request)
@@ -519,7 +528,7 @@ def create_product_router(
             snapshot = await get_product_runtime(request).get_snapshot(
                 conversation_id, context
             )
-            return public_snapshot(snapshot)
+            return public_snapshot(snapshot, compact_tools=compact_tools)
         except ProductRuntimeError as exc:
             raise _product_error(exc) from exc
         except (
@@ -529,6 +538,16 @@ def create_product_router(
             ValueError,
         ) as exc:
             raise _not_found(conversation_id) from exc
+
+    @router.get("/{conversation_id}/operation")
+    async def get_operation(
+        conversation_id: str, operation_id: str, request: Request
+    ) -> TimelineOperation:
+        snapshot = await get_snapshot(conversation_id, request)
+        for item in snapshot.timeline:
+            if isinstance(item, TimelineOperation) and item.item_id == operation_id:
+                return item
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Operation not found")
 
     @router.post(
         "/{conversation_id}/commands",

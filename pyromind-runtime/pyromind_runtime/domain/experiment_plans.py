@@ -92,6 +92,14 @@ class ExperimentStage(ContractModel):
 
 
 class PlanInput(ContractModel):
+    training_split: Literal["train", "val", "test"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Purpose of a Dataset output consumed by Train. Input names are free. "
+            "Specify the split when multiple files could supply training data."
+        ),
+    )
     evaluation_role: Literal["model", "dataset"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,

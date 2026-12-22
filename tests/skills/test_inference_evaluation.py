@@ -11,9 +11,11 @@ import shutil
 import struct
 import subprocess
 import threading
+import urllib.error
 import zlib
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -62,6 +64,29 @@ def evaluation_module() -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.mark.parametrize("inline", [False, True])
+def test_image_object_is_input_without_labels(evaluation_module, tmp_path, inline):
+    raw = _png_bytes(16, 8)
+    (tmp_path / "photo").write_bytes(raw)
+    image = {"type": "image", "url": "photo", "boxes": ["secret"], "caption": "GT"}
+    text = {"type": "text", "text": "inspect"}
+    if inline:
+        config = {"messages_field": "dialog"}
+        row = {"dialog": [{"role": "user", "content": [image, text]}]}
+    else:
+        config = {"user_prompt_field": "q", "media_field": "items"}
+        row = {"q": "inspect", "items": [image], "answer": "secret"}
+    assert evaluation_module._input_media(row, config) == ["photo"]
+    request = evaluation_module._default_request(row, tmp_path / "d.jsonl", "m", config)
+    url = "data:image/png;base64," + base64.b64encode(raw).decode()
+    assert request["messages"] == [
+        {
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": url}}, text],
+        }
+    ]
 
 
 def test_studio_worker_uses_python_310_apis(monkeypatch, tmp_path):
@@ -365,6 +390,67 @@ def test_resume_only_retries_missing_prediction(
     assert result["metrics"]["current_request_count"] == 1
     assert result["metrics"]["reused_predictions"] == 1
     assert result["metrics"]["evaluated_cases"] == 2
+
+
+def test_image_baseline_cli_sends_only_chat_request(
+    evaluation_module, evaluation_inputs, monkeypatch, tmp_path
+):
+    (tmp_path / "image.png").write_bytes(b"image")
+    Path(evaluation_inputs["dataset_path"]).write_text(
+        json.dumps({"id": "a", "prompt": "inspect", "images": ["image.png"]})
+    )
+    mapping = tmp_path / "mapping.json"
+    mapping.write_text('{"user_prompt_field":"prompt","media_field":"images"}')
+    config = tmp_path / "config.json"
+    config.write_text('{"mode":"baseline_predictions","task_prompt":"Describe"}')
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "evaluate_inference.py",
+            "--endpoint",
+            "http://unused/v1",
+            "--model-reference",
+            evaluation_inputs["model_reference"],
+            "--dataset-path",
+            evaluation_inputs["dataset_path"],
+            "--dataset-config",
+            str(mapping),
+            "--evaluation-config",
+            str(config),
+            "--output-dir",
+            evaluation_inputs["output_dir"],
+            "--run-id",
+            evaluation_inputs["run_id"],
+        ],
+    )
+    calls = []
+
+    def serve(request, timeout):
+        calls.append(request.full_url)
+        user = json.loads(request.data)["messages"][-1]
+        assert user["content"][0]["type"] == "image_url"
+        return BytesIO(b'{"choices":[{"message":{"content":"hello"}}]}')
+
+    monkeypatch.setattr(evaluation_module.urllib.request, "urlopen", serve)
+    evaluation_module.main()
+    assert calls == ["http://unused/v1/chat/completions"]
+
+
+def test_inference_does_not_retry_context_errors(
+    evaluation_module, evaluation_inputs, monkeypatch
+):
+    calls = []
+
+    def serve(request, timeout):
+        calls.append(request.full_url)
+        body = b"Input length (16477) exceeds model's maximum context length (16384)."
+        raise urllib.error.HTTPError(request.full_url, 400, "", Mock(), BytesIO(body))
+
+    monkeypatch.setattr(evaluation_module.urllib.request, "urlopen", serve)
+    evaluation_inputs.update(max_retries=3, workers=1)
+    with pytest.raises(evaluation_module.ContextLengthError, match="Sample a: .*16477"):
+        evaluation_module.evaluate_inference(**evaluation_inputs)
+    assert calls == ["http://unused/v1/chat/completions"]
 
 
 def test_retries_are_counted(evaluation_module, evaluation_inputs, monkeypatch):

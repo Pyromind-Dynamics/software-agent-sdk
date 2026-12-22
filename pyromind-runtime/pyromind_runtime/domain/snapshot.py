@@ -123,6 +123,7 @@ class TimelineOperation(TimelineEntry):
     thought: tuple[ContentBlock, ...] = ()
     arguments: JsonValue = Field(default_factory=dict)
     output: tuple[ContentBlock, ...] = ()
+    output_deferred: bool = Field(default=False, exclude_if=lambda value: not value)
     details: JsonValue = None
     error_code: str | None = None
     run_id: str | None = None

@@ -369,7 +369,10 @@ def test_round_event_replay_cannot_resurrect_deleted_execution(tmp_path):
 async def test_development_cleanup_keeps_references_and_resumes(
     flywheel, preparation_setup, ready_request
 ):
-    runtime, _, _, cid, context, storage, store = setup_project(flywheel)
+    runtime, flywheel_service, pid, cid, context, storage, store = setup_project(
+        flywheel
+    )
+    runs = flywheel_service.lifecycle.runs
     sql, _, policy = preparation_setup
     owner = store.plan_owner()
     sql.initialize(owner)
@@ -392,8 +395,10 @@ async def test_development_cleanup_keeps_references_and_resumes(
             role_id="train",
             state="succeeded",
             report_state="ready",
+            report_input_paths=(base + "model-1/weights",) if n == 2 else (),
             execution_outputs={
                 "model": base + f"model-{n}",
+                "weights": base + f"model-{n}/weights",
                 "data": base + "shared",
                 "unverified": "/datasets/unverified",
                 "plan": base + "workflowPLAN.json",
@@ -412,6 +417,29 @@ async def test_development_cleanup_keeps_references_and_resumes(
     assert base + "shared" in preview.protected
     assert base + "workflowPLAN.json" in preview.unknown
     assert "/.pyromind-agent/another/public_data/other" in preview.unknown
+    # A new, unrelated workflow started between preview and confirmation.
+    job = runs.create(
+        project_id=pid,
+        release_id=str(uuid4()),
+        release_digest="sha256:" + "0" * 64,
+        request_id="unrelated",
+        trigger="manual",
+        inputs={},
+    )
+    assert (await runtime.manage_lifecycle(cid, context, "development", "1")).blocked
+    with pytest.raises(ProductRuntimeError):
+        await runtime.manage_lifecycle(
+            cid, context, "development", "1", preview.confirmation()
+        )
+    runs.save(
+        job.model_copy(
+            update={
+                "status": "canceled",
+                "outcome": "canceled",
+                "finished_at": datetime.now(UTC),
+            }
+        )
+    )
     assert not storage.calls
     storage.fail_paths.add(base + "model-1")
     with pytest.raises(RuntimeError):
@@ -427,6 +455,58 @@ async def test_development_cleanup_keeps_references_and_resumes(
     assert [r.run_id for r in store.load_snapshot().experiment_executions or ()] == [
         "run-2"
     ]
+    await runtime.close()
+
+
+async def test_active_workflow_blocks_older_flywheel_batch(flywheel):
+    runtime, service, pid, cid, context, storage, store = setup_project(flywheel)
+    runs = service.lifecycle.runs
+    args = dict(
+        project_id=pid,
+        release_id=str(uuid4()),
+        release_digest="sha256:" + "0" * 64,
+        trigger="manual",
+        inputs={},
+    )
+    old = runs.create(**args, request_id="old")
+    runs.save(
+        old.model_copy(
+            update={
+                "status": "canceled",
+                "outcome": "canceled",
+                "finished_at": datetime.now(UTC),
+            }
+        )
+    )
+    target = (cid, context, "flywheel", old.run_id)
+    store.append(
+        ProductEvent(
+            conversation_id=cid,
+            type="external_task.submitted",
+            payload={
+                "task_id": "202",
+                "kind": "workflow_run",
+                "status": "running",
+                "submitted_at": "t",
+                "updated_at": "t",
+            },
+        )
+    )
+    assert (await runtime.manage_lifecycle(*target)).blocked
+    store.append(
+        ProductEvent(
+            conversation_id=cid,
+            type="external_task.completed",
+            payload={"task_id": "202", "status": "failed"},
+        )
+    )
+    preview = await runtime.manage_lifecycle(*target)
+    assert not preview.blocked
+    runs.create(**args, request_id="new")
+    assert (await runtime.manage_lifecycle(*target)).blocked
+    with pytest.raises(ProductRuntimeError):
+        await runtime.manage_lifecycle(*target, preview.confirmation())
+    assert not storage.calls and len(runs.list(pid)) == 2
     await runtime.close()
 
 

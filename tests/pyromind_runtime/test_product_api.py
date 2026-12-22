@@ -1472,6 +1472,18 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             store.append(
                 ProductEvent(
                     conversation_id=conversation_id,
+                    type="operation.completed",
+                    payload={
+                        "operation_id": "operation",
+                        "name": "write",
+                        "output": [{"type": "text", "text": "long output" * 100}],
+                        "details": {"task_id": "123", "diff": "old -> new"},
+                    },
+                )
+            )
+            store.append(
+                ProductEvent(
+                    conversation_id=conversation_id,
                     type="notice.raised",
                     payload={"code": "test", "message": safe},
                 )
@@ -1488,6 +1500,24 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
             ]
             assert messages[1]["task_id"] == callback_id
             assert messages[1]["preparation_reply"] == callback_answer
+            compact = await client.get(path, params={"compact_tools": True})
+            summary = next(
+                i for i in compact.json()["timeline"] if i["kind"] == "operation"
+            )
+            assert summary["output_deferred"] and not summary["output"]
+            assert summary["details"] == {"task_id": "123"}
+            assert private not in compact.text
+            url = f"{profile.route_prefix}/{conversation_id}/operation"
+            url += "?operation_id=operation"
+            detail = await client.get(url)
+            assert detail.json() == next(
+                i for i in view.json()["timeline"] if i["kind"] == "operation"
+            )
+            assert detail.json()["details"]["diff"] == "old -> new"
+            assert detail.json()["output"][0]["text"] == "long output" * 100
+            assert private not in detail.text
+            other = await client.get(url, headers={"x-pyromind-debug-user-id": "43"})
+            assert other.status_code == 404
             assert store.load_snapshot().timeline[0].kind == "message"
             context = RequestContext(user_id="42", profile_id=profile.profile_id)
             events = _sse_stream(

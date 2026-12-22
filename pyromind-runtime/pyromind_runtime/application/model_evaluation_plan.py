@@ -191,6 +191,14 @@ def _binding(item: PlanInput) -> tuple[str | None, str | None, str | None]:
     return item.resource_id, item.task_id, item.output_name
 
 
+def _training_split(item: PlanInput) -> str | None:
+    return (
+        item.training_split
+        or TRAINING_SPLIT_INPUTS.get(item.name)
+        or TRAINING_SPLIT_INPUTS.get(item.output_name or "")
+    )
+
+
 def checkpoint_training_validation(
     plan: ExperimentContext, train: ExperimentTask
 ) -> PlanInput | None:
@@ -205,7 +213,7 @@ def checkpoint_training_validation(
     inputs = [
         item
         for item in train.inputs
-        if item.name in _TRAINING_VALIDATION_INPUTS
+        if _training_split(item) == "val"
         or ("val" in splits and resources.get(item.resource_id or "") == splits["val"])
     ]
     if len(inputs) != 1:
@@ -229,6 +237,78 @@ def checkpoint_training_validation(
     ):
         return None
     return validation
+
+
+def training_dataset_inputs(
+    plan: ExperimentContext, train: ExperimentTask, *, reviewing: bool = False
+) -> dict[str, PlanInput]:
+    """Bind declared Dataset exports, inferring only an unambiguous training file."""
+    spec = train.training_data
+    if spec is None:
+        return {}
+    stages = {stage.id: stage.kind for stage in plan.stages}
+    exports = {
+        (task.id, output.name): output.kind
+        for task in plan.tasks
+        if stages.get(task.stage_id) == "dataset"
+        for output in task.outputs
+        if output.kind in (None, "dataset")
+    }
+    held_out = {
+        _binding(item)
+        for task in plan.tasks
+        if stages.get(task.stage_id) == "eval"
+        for item in task.inputs
+        if evaluation_role(item) == "dataset"
+    } | {
+        _binding(item)
+        for item in train.inputs
+        if _training_split(item) in ("val", "test")
+    }
+    bound: dict[str, PlanInput] = {}
+    candidates: list[PlanInput] = []
+    for item in train.inputs:
+        key = (item.task_id or "", item.output_name or "")
+        if key not in exports:
+            continue
+        split = _training_split(item)
+        if split in (None, "train") and _binding(item) in held_out:
+            continue
+        if split and split in spec.splits:
+            if split in bound and reviewing:
+                raise ValueError(f"{train.id}: multiple Dataset inputs for {split}")
+            bound[split] = item
+        elif not split and exports[key] == "dataset" and evaluation_role(item) is None:
+            candidates.append(item)
+    if not candidates and not reviewing:
+        return bound
+
+    # A directly bound file already has a reviewed source. Never substitute
+    # an unrelated export just because it is the only remaining Dataset input.
+    resources = {item.resource_id for item in train.inputs}
+    roots = [
+        PurePosixPath(resource.storage_path)
+        for resource in plan.resources
+        if resource.id in resources and resource.storage_path
+    ]
+    missing = {
+        split
+        for split, path in spec.splits.items()
+        if split not in bound
+        and not any(
+            PurePosixPath(from_storage_api_path(path)).is_relative_to(root)
+            for root in roots
+        )
+    }
+    if missing == {"train"} and len(candidates) == 1:
+        bound["train"] = candidates[0]
+    elif missing and reviewing:
+        raise ValueError(
+            f"Training files for {train.id} must belong to its input resources "
+            "or declared Dataset outputs. Specify training_split "
+            f"({', '.join(sorted(missing))}) on the corresponding inputs."
+        )
+    return bound
 
 
 def validate_frozen_validation(plan: ExperimentContext, train: ExperimentTask) -> None:

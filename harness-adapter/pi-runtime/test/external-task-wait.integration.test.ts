@@ -17,7 +17,8 @@ function commands(response: ServerResponse, ...values: string[]): void {
   response.end("data: [DONE]\n\n");
 }
 
-async function setup(t: TestContext, respond: (count: number, response: ServerResponse) => void, enabled = true, project = false) {
+async function setup(t: TestContext, respond: (count: number, response: ServerResponse) => void,
+  enabled = true, dialogue?: "project" | "preparation") {
   t.mock.method(process, "exit", () => undefined);
   let count = 0;
   const f = await fixture(t, (_body, response) => respond(++count, response));
@@ -36,7 +37,8 @@ async function setup(t: TestContext, respond: (count: number, response: ServerRe
   });
   await runtime.handle("start", {
     ...f.config, await_external_tasks: enabled, tool_allowlist: ["terminal"],
-    queue_user_messages: project, project_dialogue: project,
+    queue_user_messages: dialogue === "project", project_dialogue: dialogue === "project",
+    preparation_dialogue: dialogue === "preparation",
   });
   const session = (runtime as unknown as { session: AgentSession }).session;
   const terminal = session.agent.state.tools.find(tool => tool.name === "terminal")!;
@@ -74,6 +76,31 @@ test("native wait ends after SDK submission, blocks a same-batch sleep, and call
   await eventually(() => f.events.filter(e => e.kind === "run.finished").length === 2);
   assert.equal(f.requests.length, 3);
   assert.deepEqual(f.state.executed, ["submit-sdk", "inspect-result"]);
+});
+
+test("Prepare can reconcile an uncertain Init but cannot poll once registered", { timeout: 15_000 }, async t => {
+  const f = await setup(t, (count, response) => {
+    if (count === 1) commands(response, "submit-init");
+    else if (count === 2) commands(response, "check-original-receipt");
+    else if (count === 3) {
+      // Registration can arrive while the next model response is in flight.
+      f.state.pending = true;
+      commands(response, "poll-task");
+    } else if (count === 4) commands(response, "read-result");
+    else if (count === 5) text(response, "Result verified.");
+    else text(response, '{"continue":false,"next_action":""}');
+  }, true, "preparation");
+  await f.run("main");
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(f.state.executed, ["submit-init", "check-original-receipt"]);
+  f.state.pending = false;
+  await f.runtime.handle("notify", {
+    run_id: "task-1:succeeded", content: "Init complete.",
+    details: { task_id: "task-1", run_id: "main" },
+  });
+  await eventually(() => f.events.filter(e => e.kind === "run.finished").length === 2);
+  assert.deepEqual(f.state.executed, ["submit-init", "check-original-receipt", "read-result"]);
+  assert.match(JSON.stringify(f.requests[3]), /Init complete/);
 });
 
 test("a terminal callback queued before the submit tool returns owns the continuation", { timeout: 15_000 }, async t => {
@@ -145,7 +172,7 @@ test("immediate project guidance overtakes follow-ups and skips unstarted tools 
   const f = await setup(t, (count, response) => {
     if (count === 1) commands(response, "check-config", "submit-with-old-config");
     else text(response, "Processed.");
-  }, true, true);
+  }, true, "project");
   const content = [{ type: "text", text: "Use corrected configuration." }];
   const terminal = f.session.agent.state.tools.find(tool => tool.name === "terminal")!;
   t.mock.method(terminal, "execute", async (_id: string, args: { command: string }) => {

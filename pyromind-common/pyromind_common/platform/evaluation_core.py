@@ -20,12 +20,14 @@ from pydantic import (
     Field,
     SerializerFunctionWrapHandler,
     ValidationError,
+    ValidationInfo,
     field_validator,
     model_serializer,
     model_validator,
 )
 
 from pyromind_common.platform.paths import to_agent_storage_path, to_storage_api_path
+from pyromind_common.platform.token_budget import check_token_budget
 from pyromind_common.platform.workflow_replay import render_workflow_template
 
 
@@ -270,6 +272,15 @@ class EvaluationConfig(BaseModel):
     generation: GenerationOptions = Field(default_factory=GenerationOptions)
     model_source: ModelSource = Field(default_factory=StorageModelSource)
 
+    @field_validator("task_prompt", "baseline_dataset_sha256")
+    @classmethod
+    def prediction_only(cls, value: str | None, info: ValidationInfo) -> str | None:
+        if value is not None and info.data.get("mode") == "agent_rubric":
+            raise ValueError(
+                f"{info.field_name} is only supported for baseline_predictions"
+            )
+        return value
+
     @model_validator(mode="after")
     def unique_names(self) -> EvaluationConfig:
         if self.mode == "baseline_predictions":
@@ -277,12 +288,6 @@ class EvaluationConfig(BaseModel):
                 raise ValueError(
                     "baseline_predictions requires a task_prompt and no rubrics"
                 )
-        elif self.task_prompt is not None:
-            raise ValueError("task_prompt is only supported for baseline_predictions")
-        elif self.baseline_dataset_sha256 is not None:
-            raise ValueError(
-                "baseline_dataset_sha256 is only supported for baseline_predictions"
-            )
         names = [rubric.name.strip() for rubric in self.rubrics]
         if not all(names) or len(set(names)) != len(names):
             raise ValueError("rubric names must be nonempty and unique")
@@ -501,10 +506,26 @@ def build_inference_dsl(
     definition: dict[str, Any], output_dir: str, run_id: str, files: _InferenceFiles
 ) -> str:
     options = definition["inference"]
-    source = EvaluationConfig.model_validate(
-        definition["evaluation_config"]
-    ).model_source
+    config = EvaluationConfig.model_validate(definition["evaluation_config"])
+    source = config.model_source
     reference = model_reference(options["model_path"], source)
+    processor_model = (
+        source.base_model
+        if source.type == "checkpoint" and source.kind == "lora"
+        else reference
+        if source.type in {"storage", "checkpoint"}
+        else None
+    )
+    dataset = Path(to_agent_storage_path(definition["input_path"]))
+    check_token_budget(
+        stage="Init" if config.mode == "baseline_predictions" else "Eval",
+        model=to_agent_storage_path(processor_model) if processor_model else "",
+        datasets={dataset: config.generation.limit},
+        fields=definition["dataset_config"],
+        capacity=options.get("max_model_len"),
+        reserve=config.generation.max_tokens,
+        instruction=config.task_prompt or "",
+    )
     output = to_agent_storage_path(output_dir, field="output_dir")
     command = render_workflow_template(
         inference_command_template(definition, output_dir),

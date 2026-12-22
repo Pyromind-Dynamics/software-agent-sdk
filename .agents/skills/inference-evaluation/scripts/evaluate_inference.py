@@ -107,6 +107,19 @@ def _optional_field(
     return sample.get(field)
 
 
+def _image_reference(item: Any) -> str:
+    """Extract only the image input, never annotations or a source-page URL."""
+    if isinstance(item, dict):
+        if item.get("type", "image") not in ("image", "image_url"):
+            raise TypeError("expected an image in the configured media field")
+        item = item.get("path") or item.get("url") or item.get("image_url")
+        if isinstance(item, dict):
+            item = item.get("url")
+    if not isinstance(item, str) or not item.strip():
+        raise TypeError("expected an image path or an image object with url or path")
+    return item
+
+
 def _media_values(sample: dict[str, Any], config: dict[str, Any]) -> list[str]:
     media_field = config.get("media_field", config.get("image_field"))
     if not isinstance(media_field, str) or not media_field:
@@ -115,8 +128,7 @@ def _media_values(sample: dict[str, Any], config: dict[str, Any]) -> list[str]:
     if value is None:
         return []
     values = value if isinstance(value, list) else [value]
-    if not all(isinstance(item, str) for item in values):
-        raise TypeError("configured media field must contain string paths or URLs")
+    values = [_image_reference(item) for item in values]
     image_order = config.get("image_order")
     if isinstance(image_order, list) and all(
         isinstance(item, str) for item in image_order
@@ -141,8 +153,8 @@ def _input_media(sample: dict[str, Any], config: dict[str, Any]) -> list[str]:
             for part in message["content"]:
                 if not isinstance(part, dict):
                     continue
-                if part.get("type") == "image" and isinstance(part.get("path"), str):
-                    values.append(part["path"])
+                if part.get("type") == "image":
+                    values.append(_image_reference(part))
                 image = part.get("image_url")
                 if isinstance(image, dict) and isinstance(image.get("url"), str):
                     values.append(image["url"])
@@ -172,6 +184,11 @@ def _media_url(value: str, dataset_file: Path, config: dict[str, Any]) -> str:
         raise FileNotFoundError(path)
     mime_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
     encoded = base64.b64encode(path.read_bytes()).decode("ascii")
+    if mime_type == "application/octet-stream":
+        if encoded.startswith("/9j/"):
+            mime_type = "image/jpeg"
+        elif encoded.startswith("iVBORw0KGgo"):
+            mime_type = "image/png"
     return f"data:{mime_type};base64,{encoded}"
 
 
@@ -184,12 +201,12 @@ def _normalize_content(content: Any, dataset_file: Path, config: dict[str, Any])
             normalized.append(part)
             continue
         kind = part.get("type")
-        if kind == "image" and isinstance(part.get("path"), str):
+        if kind == "image":
             normalized.append(
                 {
                     "type": "image_url",
                     "image_url": {
-                        "url": _media_url(part["path"], dataset_file, config)
+                        "url": _media_url(_image_reference(part), dataset_file, config)
                     },
                 }
             )
@@ -562,6 +579,23 @@ def _response_text(response: dict[str, Any]) -> str:
     raise ValueError("assistant message has no text")
 
 
+def _context_overflow(detail: str) -> bool:
+    message = detail.lower()
+    return any(
+        term in message
+        for term in (
+            "maximum context length",
+            "context_length_exceeded",
+            "max_model_len",
+            "exceeds the maximum model length",
+        )
+    )
+
+
+class ContextLengthError(RuntimeError):
+    """A deterministic context error cannot be repaired by repeating the call."""
+
+
 def _call_api(
     endpoint: str,
     payload: dict[str, Any],
@@ -583,6 +617,8 @@ def _call_api(
             body = response.read().decode("utf-8")
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")
+        if exc.code == 400 and _context_overflow(detail):
+            raise ContextLengthError(detail[:500]) from exc
         raise RuntimeError(f"HTTP {exc.code}: {detail[:800]}") from exc
     value = json.loads(body)
     if not isinstance(value, dict):
@@ -708,6 +744,8 @@ def _evaluate_case(
             if not prediction.strip():
                 raise ValueError("empty model prediction")
             break
+        except ContextLengthError as exc:
+            raise ContextLengthError(f"Sample {case_id}: {exc}") from exc
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
             last_error = exc
             response, prediction, elapsed = None, None, None
@@ -1990,7 +2028,11 @@ def evaluate_inference(
             for index, row in pending
         ]
         for future in concurrent.futures.as_completed(futures):
-            row = future.result()
+            try:
+                row = future.result()
+            except Exception:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
             if baseline:
                 row["passed"] = None
                 row["overall_score"] = None

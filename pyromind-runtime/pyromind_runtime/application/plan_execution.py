@@ -10,11 +10,10 @@ from pathlib import PurePosixPath
 
 from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
-    TRAINING_SPLIT_INPUTS,
     check_inference_receipt,
-    checkpoint_training_validation,
     frozen_checkpoint_training,
     inference_paths,
+    training_dataset_inputs,
     verified_input_path,
     with_checkpoint_selection,
 )
@@ -24,7 +23,6 @@ from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import (
     ExperimentContext,
     ExperimentTask,
-    PlanInput,
 )
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.pipeline import PipelineRun
@@ -1770,12 +1768,6 @@ def accepts_pending_retry(
     )
 
 
-def _training_split(item: PlanInput) -> str | None:
-    return TRAINING_SPLIT_INPUTS.get(item.name) or TRAINING_SPLIT_INPUTS.get(
-        item.output_name or ""
-    )
-
-
 def dataset_oversampling_policy(
     plan: ExperimentContext, dataset_id: str
 ) -> bool | None:
@@ -1785,10 +1777,8 @@ def dataset_oversampling_policy(
         for task in plan.tasks
         if stages.get(task.stage_id) == "train"
         and task.training_data is not None
-        and any(
-            item.task_id == dataset_id and _training_split(item) == "train"
-            for item in task.inputs
-        )
+        and (source := training_dataset_inputs(plan, task).get("train")) is not None
+        and source.task_id == dataset_id
     }
     if len(policies) > 1:
         raise ValueError(
@@ -1808,19 +1798,7 @@ def resolved_training_data(
     if spec is None:
         return None
     splits = dict(spec.splits)
-    datasets = {
-        item.id
-        for item in project.plan.tasks
-        if any(
-            stage.id == item.stage_id and stage.kind == "dataset"
-            for stage in project.plan.stages
-        )
-    }
-    validation = checkpoint_training_validation(project.plan, task)
-    for item in task.inputs:
-        split = "val" if item == validation else _training_split(item)
-        if split not in splits or item.task_id not in datasets:
-            continue
+    for split, item in training_dataset_inputs(project.plan, task).items():
         runs = [
             run
             for run in registered
