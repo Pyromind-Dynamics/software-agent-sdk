@@ -10,6 +10,7 @@ from pyromind_common.platform.evaluation_jobs import (
 from pyromind_common.platform.frozen_checkpoint import (
     frozen_checkpoint_script,
     previous_descriptor_worker,
+    previous_diagnostic_worker,
     previous_generation_worker,
     previous_media_worker,
 )
@@ -22,32 +23,45 @@ from .test_checkpoint_platform_eval import (
 
 
 @pytest.mark.parametrize("second", [0.5, None, True, "0.5", 1.5])
-def test_frozen_diagnostics_only_aggregate_complete_numeric_scores(
+def test_frozen_diagnostics_preserve_custom_scores_independently_of_strict_f1(
     frozen_eval, tmp_path, second
 ):
     _, worker, _, binding = frozen_eval
     details = {
-        "components": {"geometry": 30.0},
-        "pairs": [{"prediction": 1, "reference": 1}],
+        "components": {"内容覆盖": 30.0},
+        "metrics": {"accuracy": 0.5, "count": 0},
+        "pairs": [{"prediction": 1, "reference": 1, "points": {"内容覆盖": 30}}],
         "false_positives": 0,
         "false_negatives": 1,
         "invalid_segments": 0,
     }
 
     def score(case, spec):
-        return {
+        result = {
             "overall_score": 0.75,
             "passed": False,
-            "strict_dimension_f1": 0 if case["id"] == "1" else second,
             "private": "not a diagnostic",
             **details,
+            "metrics": {
+                **details["metrics"],
+                "missing": float("nan"),
+                "infinite": float("inf"),
+                "numeric_string": "0.8",
+                "flag": True,
+                "nested": {"input": "private"},
+            },
+            "pairs": [{**details["pairs"][0], "input": "private"}, "invalid"],
         }
+        if case["id"] == "1" or second is not None:
+            result["strict_dimension_f1"] = 0 if case["id"] == "1" else second
+        return result
 
     def inference(base, route, controls, payload=None):
         if route == "/models":
             return {"data": [{"id": "model"}]}
         assert payload is not None
         assert "strict_dimension_f1" not in json.dumps(payload)
+        assert "metrics" not in payload
         return {"choices": [{"message": {"content": "one"}}]}
 
     reward = SimpleNamespace(parse_record=lambda row, _: dict(row), score_case=score)
@@ -75,9 +89,12 @@ def test_frozen_diagnostics_only_aggregate_complete_numeric_scores(
         assert last == {**main, **details, "strict_dimension_f1": second}
         assert metrics["mean_strict_dimension_f1"] == 0.25
     else:
-        assert last == main
+        assert last == {**main, **details}
         assert "mean_strict_dimension_f1" not in metrics
-    assert "strict_dimension_f1" not in (root / "predictions.jsonl").read_text()
+    assert [
+        json.loads(line)
+        for line in (root / "predictions.jsonl").read_text().splitlines()
+    ] == [{**main, "id": key, "prediction": "one"} for key in ("1", "2")]
 
 
 def test_frozen_worker_keeps_pinned_script_and_upgrades_new_attempt(environment):
@@ -113,6 +130,14 @@ def test_frozen_worker_keeps_pinned_script_and_upgrades_new_attempt(environment)
     newest = work._ensure_frozen_script(legacy)
     assert "mean_strict_dimension_f1" in newest
     assert work._ensure_frozen_script(newest, pinned_sha256=original) == legacy
+    previous = previous_diagnostic_worker(newest)
+    assert previous is not None
+    assert digest(previous) == (
+        "cee4cb89613012b15aa219abb5718a48faa193cc19f6f5491e0e2bbbed628f34"
+    )
+    assert (
+        work._ensure_frozen_script(newest, pinned_sha256=digest(previous)) == previous
+    )
     assert work.script.read_text() == newest
 
 
@@ -133,10 +158,13 @@ def test_managed_comparison_accepts_only_diagnostics_changes():
         },
     }
 
-    def checksum(data, *, legacy=False):
+    def checksum(data, *, legacy=False, previous=False):
         script = frozen_checkpoint_script(
             binding, descriptor=data, legacy_diagnostics=legacy
         )
+        if previous:
+            script = previous_diagnostic_worker(script)
+            assert script is not None
         return digest(executable_evaluation_script(script, require_sample_loader=True))
 
     def report(step, script):
@@ -168,12 +196,18 @@ def test_managed_comparison_accepts_only_diagnostics_changes():
 
     old = report(60, checksum(descriptor, legacy=True))
     new = report(120, checksum(descriptor))
-    assert old["script_sha256"] != new["script_sha256"]
+    prior = report(90, checksum(descriptor, previous=True))
+    assert old["script_sha256"] == (
+        "d0bf531f5df5e085e1009cd22f0917b290bf478b2a679412304eabc6b125aad3"
+    )
+    assert len({r["script_sha256"] for r in (old, prior, new)}) == 3
     other = checksum({**descriptor, "generation": {"max_tokens": 512}})
     for change in (
         {"script_sha256": digest("pass")},
         {"script_sha256": other},
         {"verified_sample_ids_sha256": "d" * 64},
     ):
-        assert checkpoint_comparison_error(watch, [old, {**new, **change}])
+        assert checkpoint_comparison_error(watch, [old, prior, {**new, **change}])
     assert checkpoint_comparison_error(watch, [old, new]) is None
+    assert checkpoint_comparison_error(watch, [prior, new]) is None
+    assert checkpoint_comparison_error(watch, [old, prior, new]) is None

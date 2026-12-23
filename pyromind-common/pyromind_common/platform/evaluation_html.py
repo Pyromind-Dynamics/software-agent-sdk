@@ -2,12 +2,14 @@
 
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Literal, get_args
+from xml.etree import ElementTree
 
 
 Layout = Literal[
@@ -202,6 +204,108 @@ def validate_evaluation_html(
     _check_report_javascript(script)
 
 
+_REPORT_TAGS = {"section", "div", "h2", "h3", "p", "span", "strong", "small"}
+_REPORT_SLOTS = {
+    "comparison",
+    "reference",
+    "prediction",
+    "input",
+    "scores",
+    "criteria",
+    "metrics",
+}
+
+
+def validate_report_fragment(value: str) -> str:
+    """Validate the Agent's inert markup before persisting a Watch or rendering it."""
+    if len(value) > 12288 or any(token in value for token in ("<!", "<?", "/>")):
+        raise ValueError("Use closed HTML elements without declarations")
+    try:
+        root = ElementTree.fromstring(f"<section>{value}</section>")
+    except ElementTree.ParseError as exc:
+        raise ValueError("Use well-formed HTML with closing tags") from exc
+    slots = set()
+    pending = [(root, 0)]
+    count = 0
+    while pending:
+        el, depth = pending.pop()
+        count += 1
+        if count > 128 or depth > 10 or el.tag not in _REPORT_TAGS:
+            raise ValueError("Unsupported Eval report element or nesting")
+        attrs = dict(el.attrib)
+        layout = attrs.pop("class", None)
+        if layout is not None and layout not in {"columns", "panel", "stack"}:
+            raise ValueError("Use columns, panel or stack for report layout")
+        slot = attrs.pop("data-eval", None)
+        if slot is not None:
+            if len(el) or (el.text or "").strip() or slot in slots:
+                raise ValueError("Use each empty data-eval slot at most once")
+            if slot not in _REPORT_SLOTS and not re.fullmatch(
+                r"(?:score|aggregate)\.[\w.-]{1,80}", slot
+            ):
+                raise ValueError("Unknown data-eval slot")
+            slots.add(slot)
+        if slot == "comparison":
+            scale = attrs.pop("data-scale", "1000")
+            lines = attrs.pop("data-lines", "")
+            if not re.fullmatch("[1-9][0-9]{0,6}", scale) or not re.fullmatch(
+                r"[\w .,-]{0,256}", lines
+            ):
+                raise ValueError("Invalid annotation scale or line types")
+        if attrs:
+            raise ValueError("No scripts, links or other attributes in Eval reports")
+        pending.extend((child, depth + 1) for child in el)
+    if not slots.intersection({"prediction", "comparison"}):
+        raise ValueError("Include a prediction or comparison slot")
+    return value
+
+
+def preview_references(
+    records: list[dict],
+    samples: list[dict],
+    predictions: list[dict],
+    reference_field: str,
+) -> dict:
+    """Never align an annotation to a preview by row position."""
+    by_id = {
+        row["id"]: row.get("prediction")
+        for row in predictions
+        if isinstance(row.get("id"), str)
+    }
+    if len(by_id) != len(predictions):
+        return {}
+    preview: set[str] = set()
+    for record in records:
+        atif = record["atif"]
+        key = atif.get("trajectory_id")
+        if not isinstance(key, str) or key not in by_id or key in preview:
+            return {}
+        answer = next(
+            (
+                item.get("content", item.get("message"))
+                for item in reversed(atif["steps"])
+                if isinstance(item, dict)
+                and item.get("role", item.get("source")) in ("assistant", "agent")
+            ),
+            None,
+        )
+        if answer is None or answer != by_id[key]:
+            return {}
+        preview.add(key)
+    references = {}
+    for sample in samples:
+        key = sample.get("id", sample.get("sample_id"))
+        if not isinstance(key, str) or key not in preview:
+            continue
+        label = sample.get(reference_field)
+        if isinstance(label, list) and len(label) == 1 and isinstance(label[0], dict):
+            label = label[0].get("content", label)
+        if key in references or label is None or len(json.dumps(label)) > 65536:
+            return {}
+        references[key] = label
+    return references if references.keys() == preview else {}
+
+
 def render_evaluation(
     layout: Layout,
     records: list[dict],
@@ -209,6 +313,8 @@ def render_evaluation(
     hosted: bool,
     storage_assets: dict[str, str] | None = None,
     placeholder: bool = False,
+    report_html: str | None = None,
+    evidence: dict | None = None,
 ) -> str:
     if layout not in get_args(Layout):
         raise ValueError("Unknown evaluation layout")
@@ -233,9 +339,24 @@ def render_evaluation(
             "base/report.css",
         )
     )
+    fragment = ""
+    additional_scripts = ()
+    if report_html and not placeholder:
+        fragment = (
+            '<template id="eval-layout">'
+            + validate_report_fragment(report_html)
+            + "</template>"
+        )
+        additional_scripts = ("annotations.js", "presentation.js")
     js = "\n".join(
         (VIEWER / path).read_text()
-        for path in (*SCRIPTS, scene + "/scene.js", "pcb-prediction.js", "render.js")
+        for path in (
+            *SCRIPTS,
+            scene + "/scene.js",
+            "pcb-prediction.js",
+            *additional_scripts,
+            "render.js",
+        )
     )
     html = (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
@@ -251,6 +372,7 @@ def render_evaluation(
         '<details class="eval-raw" hidden><summary>原始指标</summary>'
         "<pre></pre></details></section>"
         '<div id="view"></div></main>'
+        + fragment
         + json_element(
             "config",
             {
@@ -258,6 +380,7 @@ def render_evaluation(
                 "hosted": hosted,
                 "placeholder": placeholder,
                 "storageAssets": storage_assets or {},
+                **({"evidence": evidence or {}} if fragment else {}),
             },
         )
         + json_element("records", records if not hosted else [])

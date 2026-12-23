@@ -82,6 +82,13 @@ def frozen_checkpoint_script(
     )
 
 
+def previous_diagnostic_worker(trusted: str) -> str | None:
+    """Rebuild workers that only emitted diagnostics with strict dimension F1."""
+    if _SCORE_DIAGNOSTICS not in trusted:
+        return None
+    return trusted.replace(_SCORE_DIAGNOSTICS, _PREVIOUS_SCORE_DIAGNOSTICS, 1)
+
+
 def previous_media_worker(trusted: str) -> str | None:
     """Rebuild pinned workers that accepted only string image paths."""
     start, marker, rest = trusted.partition("def _image_reference(")
@@ -435,7 +442,7 @@ _LEGACY_RESULTS = r"""        trajectory(path, row, user)
         rows, paths = zip(*executor.map(infer, range(len(samples))))
 """
 
-_DIAGNOSTIC_RESULTS = r"""        diagnostics = {}
+_PREVIOUS_SCORE_DIAGNOSTICS = r"""        diagnostics = {}
         f1 = score.get("strict_dimension_f1")
         if type(f1) in (float, int) and 0 <= f1 <= 1:
             diagnostics["strict_dimension_f1"] = f1
@@ -445,7 +452,45 @@ _DIAGNOSTIC_RESULTS = r"""        diagnostics = {}
             ):
                 if field in score:
                     diagnostics[field] = score[field]
-        trajectory(path, {**row, "diagnostics": diagnostics}, user)
+"""
+
+_SCORE_DIAGNOSTICS = r"""        def numeric_fields(values):
+            if not isinstance(values, dict):
+                return {}
+            return {
+                key: value for key, value in values.items()
+                if isinstance(key, str) and key.strip()
+                and type(value) in (float, int) and math.isfinite(value)
+            }
+
+        diagnostics = {}
+        for field in ("components", "metrics"):
+            if values := numeric_fields(score.get(field)):
+                diagnostics[field] = values
+        for field in ("false_positives", "false_negatives", "invalid_segments"):
+            value = score.get(field)
+            if type(value) is int and value >= 0:
+                diagnostics[field] = value
+        pairs = score.get("pairs")
+        if isinstance(pairs, list):
+            diagnostics["pairs"] = []
+            for pair in pairs:
+                if not isinstance(pair, dict):
+                    continue
+                indices = {k: pair.get(k) for k in ("reference", "prediction")}
+                if not all(type(v) is int and v >= 0 for v in indices.values()):
+                    continue
+                if points := numeric_fields(pair.get("points")):
+                    indices["points"] = points
+                diagnostics["pairs"].append(indices)
+        f1 = score.get("strict_dimension_f1")
+        if type(f1) in (float, int) and 0 <= f1 <= 1:
+            diagnostics["strict_dimension_f1"] = f1
+"""
+
+_DIAGNOSTIC_RESULTS = (
+    _SCORE_DIAGNOSTICS
+    + r"""        trajectory(path, {**row, "diagnostics": diagnostics}, user)
         return row, path, diagnostics.get("strict_dimension_f1")
 
     with ThreadPoolExecutor(max_workers=controls.get("workers", 4)) as executor:
@@ -454,6 +499,7 @@ _DIAGNOSTIC_RESULTS = r"""        diagnostics = {}
     if None not in strict:
         diagnostic_metrics["mean_strict_dimension_f1"] = sum(strict) / len(strict)
 """
+)
 
 _PREDICTIONS = r"""    count = len(rows)
     with (out / "predictions.jsonl").open("w", encoding="utf-8") as file:

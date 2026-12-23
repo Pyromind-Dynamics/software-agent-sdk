@@ -11,7 +11,10 @@ from pyromind_common.platform.evaluation_jobs import (
     rank_checkpoint_reports,
     sample_envelope,
 )
-from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
+from pyromind_common.platform.frozen_checkpoint import (
+    frozen_checkpoint_script,
+    previous_diagnostic_worker,
+)
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.application.project_observations import (
     baseline_evaluation_metrics,
@@ -193,13 +196,13 @@ def _same_scoring_script(config: dict, reports: list[dict]) -> bool:
     if len(scripts) == 1:
         return True
     reward = config.get("frozen_reward")
-    if not config.get("managed") or not reward or len(scripts) != 2:
+    if not config.get("managed") or not reward or len(scripts) > 3:
         return False
     descriptor = sample_envelope(config.get("sample_data") or "")
     if not isinstance(descriptor, dict):
         return False
-    # The diagnostic worker adds per-case details after scoring. Rebuild both
-    # variants for this exact input and Reward, retaining the original receipts.
+    # Diagnostics are added after scoring. Mixed versions must all be reproducible
+    # from the same input descriptor and frozen Reward.
     try:
         expected = set()
         for legacy in (False, True):
@@ -208,9 +211,11 @@ def _same_scoring_script(config: dict, reports: list[dict]) -> bool:
             )
             script = executable_evaluation_script(source, require_sample_loader=True)
             expected.add(digest(script))
+            if previous := previous_diagnostic_worker(script):
+                expected.add(digest(previous))
     except (OSError, SyntaxError, ValueError):
         return False
-    return scripts == expected
+    return scripts <= expected
 
 
 def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
@@ -315,7 +320,10 @@ def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
     nodes = {config["node_id"], *config.get("node_aliases", [])}
     if row["node"] not in nodes:
         return False
-    if row["config"].get("frozen_reward") != config.get("frozen_reward"):
+    if any(
+        row["config"].get(key) != config.get(key)
+        for key in ("frozen_reward", "report_html")
+    ):
         return False
     return all(
         row["config"].get(key) == config.get(key)

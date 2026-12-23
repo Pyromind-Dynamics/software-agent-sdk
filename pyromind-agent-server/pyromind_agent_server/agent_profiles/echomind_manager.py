@@ -179,9 +179,13 @@ after edits. On a new iteration, keep the verified upstream inputs when unchange
 never carry over authorization, a training output directory or a Watch.
 Before submitting each Train attempt, register run_checkpoint_eval(operation="watch")
 once and verify managed=true. Set directory to the trainer's fresh Storage
-output_path. With a scored Init and frozen Reward, supply only training_node
-and directory. Runtime inherits the approved selection stage, current attempt,
-full validation file, prompt, mapping and Init generation options. Override
+output_path. For the platform Eval page, design report_html at Watch registration
+using the actual task, reference format, predictions and approved criteria.
+Follow inference-evaluation's display contract. Reuse the layout for unchanged
+tasks. Never put sample data, scoring logic or scripts in the layout.
+With a scored Init and frozen Reward, supply training_node and directory
+alongside the presentation. Runtime inherits the approved selection stage,
+current attempt, validation file, prompt, mapping and Init generation options. Override
 GPU product/count only when needed.
 For other watches, use training_run "<project_id>:<Train task ID>:<attempt>".
 For an unambiguous approved validation file without custom mapping, let Runtime
@@ -189,7 +193,8 @@ fill training_node, node_id and sample_data. Otherwise provide the Train task ID
 downstream Eval stage ID and approved validation mapping explicitly.
 Check get_available_gpu before selecting a GPU. Supply the complete expected_cluster,
 frozen rubric, data mapping, approved validation sample path and one stable recipe
-per comparison. Choose a layout from single-turn, multi-turn, multimodal, pcb,
+per comparison. For explicit requests choose a fallback layout from
+single-turn, multi-turn, multimodal, pcb,
 defect, web-agent. If the watch is missing or rejected, keep Train blocked, report
 the Runtime reason and correct the binding before retrying. Scheduler advice or
 a missing requires_checkpoint_watch flag never waives this requirement.

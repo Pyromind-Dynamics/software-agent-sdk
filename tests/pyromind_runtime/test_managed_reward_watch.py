@@ -47,6 +47,9 @@ from .test_preparation import (
 from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
 
 
+REPORT_HTML = '<h2>评测对比</h2><div data-eval="comparison"></div>'
+
+
 @pytest.fixture
 async def managed_project(evaluation_project, eval_session, monkeypatch):
     runtime, context, project, store = evaluation_project
@@ -167,6 +170,7 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         "operation": "watch",
         "training_node": "train",
         "directory": "/workspace/checkpoints",
+        "report_html": REPORT_HTML,
     }
     padded = {
         **short,
@@ -181,6 +185,9 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
     for invalid in ({"step": 0}, {"unknown": None}, {"frozen_reward": None}):
         with pytest.raises(ValueError, match="Extra inputs are not permitted"):
             await adapter._checkpoint_eval(session, {**padded, **invalid})
+    for html in (" ", REPORT_HTML + "<script>foo()</script>", "a" * 12289):
+        with pytest.raises(ValueError, match="Invalid Eval request.*report_html"):
+            await adapter._checkpoint_eval(session, {**short, "report_html": html})
     if path_only:
         request = {
             **short,
@@ -204,6 +211,7 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
     config = watch["config"]
     assert config["gpu_product"] == baseline.request.gpu_product
     assert config["layout"] == "multimodal"
+    assert config["report_html"] == REPORT_HTML
     assert config["node_id"] == "eval"
     assert json.loads(config["sample_data"]) == {
         "dataset_path": "/workspace/val.jsonl",
@@ -544,6 +552,7 @@ async def test_retry_failed_queues_only_latest_confirmed_failures(
             "node_id": "eval",
             "recipe": "pcb",
             "rubric": "JSON",
+            "report_html": REPORT_HTML,
             "gpu_product": "NVIDIA-H20",
             "sample_data": json.dumps(
                 {
@@ -600,6 +609,13 @@ async def test_frozen_retry_restores_descriptor_without_changing_protocol(
     (original,) = ledger.attempts(**scope)
     submit = {**original["config"], "attempt": 2, "sample_data": args["sample_data"]}
     submit.pop("frozen_reward")
+    assert submit.pop("report_html") == REPORT_HTML
+    changed_html = '<div data-eval="prediction"></div>'
+    for params in (args, submit):
+        with pytest.raises(ValueError, match="report_html differs"):
+            await adapter._checkpoint_eval(
+                session, {**params, "report_html": changed_html}
+            )
     for change in [
         {"generation": {"temperature": 0, "max_tokens": 1024}},
         {"dataset_mapping": {"user_prompt_field": "other"}},

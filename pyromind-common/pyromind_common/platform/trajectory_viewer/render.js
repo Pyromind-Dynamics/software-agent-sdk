@@ -79,6 +79,7 @@
   const metrics = document.querySelector(".eval-metrics");
   const raw = document.querySelector(".eval-raw");
   const select = document.querySelector("#eval-sample");
+  const presentation = config.evidence && window.TrajPresentation;
 
   function showSummary(evaluation) {
     const fields = evaluation && typeof evaluation === "object" ? evaluation : {};
@@ -119,11 +120,17 @@
     delete view.dataset.renderedSample;
     delete view.dataset.renderError;
     const {atif: source, path: recordPath} = reports[select.selectedIndex];
-    showSummary(source?.extra?.eval);
+    if (presentation) view.textContent = "正在读取样本…";
+    else showSummary(source?.extra?.eval);
     try {
-      const input = config.layout === "pcb" ? window.TrajPcbPrediction.adaptEvaluation(source) : source;
+      const input = !presentation && config.layout === "pcb" ? window.TrajPcbPrediction.adaptEvaluation(source) : source;
       const atif = await media(input, "", recordPath);
       if (current !== revision) return;
+      if (presentation) {
+        presentation.draw(view, atif, config.evidence);
+        view.dataset.renderedSample = String(select.selectedIndex);
+        return;
+      }
       const id = "example_" + config.layout.replaceAll("-", "_");
       const prediction = input === source ? window.TrajPcbPrediction.prepare(atif) : null;
       const episode = TrajAdapters[id](atif);
@@ -146,5 +153,6 @@
   select.onchange = draw;
   summary.hidden = !reports.length;
   select.disabled = reports.length < 2;
+  if (presentation && reports.length) presentation.start(config.evidence, reports, select);
   if (reports.length) draw(); else view.textContent = "等待评测结果";
 })();

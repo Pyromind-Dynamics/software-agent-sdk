@@ -27,7 +27,7 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 
 Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展开后的输入加预留输出须能放入推理上下文。挂载模型处理图片时须实测，缺依赖时按用户授权补齐，可用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 指定解释器后重新暂存。超限时核对分辨率、输出需求和上下文上限，保留原评测清单。
 
-1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只传 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。另按下文编排 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
 2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。
 4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。对比基模与各 checkpoint 时核对样本、评分依据及覆盖率。只有计划明确要求独立 test 时，使用已登记的 `selected_model` 和 `operation="submit"` 单独评测，测试结果不参与选模。
@@ -36,6 +36,27 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 
 - 独立 `model_eval` 用 `kind=test`、对应任务的 `node_id` 和 `training_run=<project_id>:<Eval task ID>:<attempt>`。已有训练产物可沿用已确认的生产者 Run。评具体 checkpoint 时使用实际保存的 step。LoRA 的 checkpoint 保留适配器身份，model_path 指向已验证的合并模型。
 - 比较时核对每份回执对应的模型、样本集合、生成参数与冻结的 recipe 和 Rubric。基模与候选的输入、生成、解析或计分口径不一致时列出差异，不据此判断训练收益。说明指标方向、覆盖和并列规则。缺少必要成绩时明确缺口，不能把最后保存的权重当成胜者。
+
+### 平台 Eval 报告展示
+
+登记 Watch 时，Main 根据任务目标、真实输入、GT、基模预测和已批准评分项编写一次 `report_html`。将它与 `training_node`、`directory` 一起传入，保留 Init 自动继承。平台为每个 checkpoint 绑定本轮数据，重试及发布后的飞轮复用该布局。任务未变时沿用已有布局。此字段只控制平台评测详情，RSI 侧栏仍由 Stage Report Agent 独立维护。
+
+使用不超过 12,288 字符的闭合 HTML 片段。只写标题、说明、分栏和空数据位置。允许 section、div、h2、h3、p、strong、small、span，class 可为 panel、columns 或 stack。不要传入脚本、样式、事件、链接、图片地址、标识符、真实样本或预填分数。每个 data-eval 只用一次，至少有 prediction 或 comparison。
+
+- 文本任务按业务选择 input、reference、prediction，分别绑定本条输入、可核验的 GT 和预测。多图或定位任务使用 comparison，显示原图、对比、缩放及配对。框或线数据使用归一化坐标，data-scale 默认为 1000。JSON 对象数组可提供 label、bbox、point、line、image_index（从 0 开始）。带 ref 和 box 标签的文本可用 data-lines 声明第二个四坐标框表示线段的类别，用逗号分隔。两坐标表示点。
+- scores 显示本条总分、通过状态及 components，criteria 显示核验过的冻结标准，metrics 显示判分已有的数值指标。用 score.字段名、aggregate.字段名引用实际存在的单条、全量指标。用文字标明单位及范围。展示不计算评分，指标缺失时不得用估计值补齐。
+- 依据样本决定展示顺序与重点。下面仅为文本对比写法，按任务调整。
+
+```html
+<h2>逐条对照</h2>
+<section class="columns">
+  <div class="panel"><h3>参考答案</h3><div data-eval="reference"></div></div>
+  <div class="panel"><h3>模型回答</h3><div data-eval="prediction"></div></div>
+</section>
+<div class="panel" data-eval="scores"></div>
+```
+
+布局不合法时先修正片段。旧项目、无定制需求的任务可省略此字段，继续用原有查看器。不得为调整展示重复提交训练或评测。
 
 ### 评分与恢复
 

@@ -5061,6 +5061,8 @@ class ConversationRuntime:
             ):
                 continue
             config = watch["config"]
+            if request.report_html != config.get("report_html"):
+                raise ValueError("Checkpoint report_html differs from the frozen Watch")
             for key in ("sample_data", "recipe", "rubric", "layout", "frozen_reward"):
                 if key in config and values[key] != config[key]:
                     raise ValueError(

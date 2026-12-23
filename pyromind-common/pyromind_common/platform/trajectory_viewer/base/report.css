@@ -45,3 +45,121 @@
 .eval-raw { margin-top: 10px; }
 .eval-raw summary { width: fit-content; cursor: pointer; font-size: 12px; color: var(--muted); }
 .eval-raw pre { max-height: 300px; margin: 8px 0 0; padding: 10px; overflow: auto; border-radius: 6px; background: var(--bg); }
+
+.ev-report {
+  --bg: #f3f6fa;
+  --bg-soft: white;
+  --text: #182b43;
+  --muted: #56687e;
+  --border: #dce4ed;
+  --accent: #146668;
+  --green: #007161;
+  --amber: #ae4515;
+  --gt: #0564cf;
+  --pred: #c44709;
+  height: auto;
+  overflow: auto;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.ev-report .eval-summary, .ev-pane, .ev-raw {
+  background: white;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: clamp(12px, 1.4vw, 20px);
+  box-shadow: 0 2px 5px #12284a05;
+}
+.ev-report .eval-summary-heading { justify-content: start; }
+.ev-report .eval-summary-heading h1 { font-size: 20px; letter-spacing: .02em; }
+.ev-step { padding: 3px 10px; font-size: 12px; color: var(--accent); background: #e4f4f0; border-radius: 6px; }
+.ev-report .eval-metrics { margin: 16px 0; padding: 15px 0; }
+.ev-report .eval-metrics dd { margin-top: 0; font-size: clamp(21px, 2vw, 28px); }
+.ev-report .eval-metrics div:nth-child(2) dd { color: var(--accent); }
+.ev-report .ev-positive { color: var(--green); }
+.ev-report .ev-negative { color: var(--amber); }
+.ev-report small, .ev-note, .ev-report label { color: var(--muted); font-size: 12px; }
+.ev-report button, .ev-report select {
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: white;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  min-height: 34px;
+}
+.ev-report button:hover { background: #f0f7f7; border-color: #7eaaaa; }
+.ev-report :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ev-report button[aria-pressed="true"] { color: white; background: var(--accent); border-color: var(--accent); }
+.ev-report label { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ev-report select { min-width: 0; max-width: min(58vw, 25rem); }
+.ev-tools, .ev-title, .ev-legend, .ev-zoom { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ev-tools > small { margin-left: auto; }
+.ev-grid { display: grid; grid-template-columns: minmax(0, 1.6fr) minmax(336px, 1fr); gap: 16px; }
+.ev-pane { min-width: 0; }
+.ev-zoom { margin-left: auto; font-size: 12px; }
+.ev-zoom span { min-width: 39px; text-align: center; }
+.ev-zoom button:not(:last-child) { font-size: 18px; line-height: 20px; }
+.ev-scroll {
+  display: flex; overflow: auto; height: clamp(360px, 58vh, 680px);
+  margin-block: 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: #f4f6fa;
+}
+.ev-scroll > p { margin: auto; padding: 16px; color: var(--muted); }
+.ev-board { flex: none; margin: auto; position: relative; width: 100%; background: white; }
+.ev-board img { width: 100%; height: auto; display: block; }
+.ev-board svg { position: absolute; width: 100%; height: 100%; inset: 0; pointer-events: none; }
+.ev-gt { --ink: var(--gt); --tint: #e6f2ff; }
+.ev-pred { --ink: var(--pred); --tint: #fff0e7; }
+.ev-board svg :is(rect, circle, line) {
+  vector-effect: non-scaling-stroke; stroke: var(--ink); stroke-width: 2;
+  fill: var(--ink); fill-opacity: .07;
+}
+.ev-board .ev-pred :is(rect, circle, line) { stroke-dasharray: 6 3; }
+.ev-legend { gap: 12px; font-size: 12px; }
+.ev-legend span { font-weight: 650; color: var(--ink); }
+.ev-legend span::before { content: ""; border-top: 2px solid currentColor; display: inline-block; width: 18px; margin: 0 5px 3px 0; }
+.ev-legend .ev-pred::before { border-top-style: dashed; }
+.ev-title { gap: 10px; font-size: 13px; }
+.ev-title strong { font-size: 26px; letter-spacing: -.03em; }
+.ev-title span:last-child { margin-left: auto; }
+.ev-note { margin: 6px 0 10px; }
+.ev-bars { display: grid; gap: 7px; margin: 12px 0; font-size: 12px; }
+.ev-bars > div { display: grid; align-items: center; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; }
+.ev-bars progress { width: 100%; height: 8px; accent-color: var(--accent); }
+.ev-bars b { text-align: right; font-weight: 550; }
+.ev-focus { padding-block: 12px; border-top: 1px solid var(--border); margin-top: 12px; justify-content: space-between; color: var(--muted); font-size: 12px; }
+.ev-detail:not(:empty) { padding: 10px; background: var(--bg); border-radius: 7px; margin-bottom: 10px; }
+.ev-detail .ev-bars { margin: 6px 0 0; }
+.ev-columns { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); max-height: clamp(260px, 39vh, 510px); overflow: auto; }
+.ev-columns > div > b { position: sticky; top: 0; display: block; background: var(--tint); color: var(--ink); font-size: 13px; padding: 8px 10px; border-radius: 6px; }
+.ev-columns button { width: 100%; display: grid; gap: 2px; text-align: left; overflow-wrap: anywhere; margin-top: 5px; }
+.ev-columns button[aria-pressed="true"] { border-color: var(--ink); background: var(--tint); color: var(--ink); }
+.ev-raw { margin-top: 16px; }
+.ev-raw summary { font-weight: 600; cursor: pointer; }
+.ev-raw h3 { margin: 16px 0 6px; font-size: 14px; }
+.ev-raw pre { max-height: 300px; overflow: auto; padding: 12px; border-radius: 7px; background: var(--bg); white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
+@media (max-width: 860px) {
+  .ev-grid { grid-template-columns: minmax(0, 1fr); }
+  .ev-scroll { height: clamp(260px, 48vh, 520px); }
+  .ev-tools > small { margin-left: 0; }
+}
+@media (max-width: 560px) {
+  .ev-report .eval-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ev-zoom { width: 100%; }
+  .ev-report button { padding-inline: 8px; }
+  .ev-report label { width: 100%; }
+  .ev-report select { flex: 1; max-width: none; }
+}
+
+.ev-report #view { display: grid; gap: 16px; min-width: 0; overflow-wrap: anywhere; }
+.ev-report #view > *, .ev-report .columns > * { min-width: 0; }
+.ev-report .panel { background: white; border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+.ev-report .columns { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); }
+.ev-report .stack { display: grid; gap: 12px; align-content: start; }
+.ev-report #view :is(h2,h3,p) { margin: 0; }
+.ev-report #view h2 { font-size: 18px; }
+.ev-report #view h3 { font-size: 15px; }
+.ev-report #view [data-eval] { white-space: pre-wrap; }
+.ev-report #view :is([data-eval="comparison"],[data-eval="scores"]) { white-space: normal; }

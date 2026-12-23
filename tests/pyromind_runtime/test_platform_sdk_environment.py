@@ -1159,6 +1159,9 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     ]
     assert fields["recipe"]["maxLength"] == 128
     assert "rubric" in fields["recipe"]["description"]
+    assert fields["report_html"]["type"] == "string"
+    assert fields["report_html"]["maxLength"] == 12288
+    assert "No JavaScript" in fields["report_html"]["description"]
     assert fields["step"]["type"] == "integer" and fields["step"]["minimum"] == 0
     assert fields["gpu_product"]["type"] == "string"
     assert "frozen_reward" not in fields
@@ -1305,6 +1308,7 @@ async def test_eval_watch_registers_before_exchanging_platform_credentials(
     )
     assert watch["project"] == "test-project" and watch["training_node"] == "sft"
     assert watch["config"]["node_id"] == "eval"
+    assert "report_html" not in watch["config"]
     exchange.assert_not_awaited()
 
 
@@ -1836,12 +1840,14 @@ async def test_native_eval_validation_precedes_job_and_registration(
     monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
 
     async def stage(scope, kind, evidence, context, submit, role):
+        assert "report_html" not in evidence
         return await submit("submit_checkpoint", {})
 
     monkeypatch.setattr(adapter, "_stage_runner", stage)
     request = {
         "kind": "test",
         "training_run": "project:eval:1",
+        "report_html": '<div data-eval="prediction"></div>',
         "node_id": "eval",
         "checkpoint": "/workspace/model",
         "model_path": "/workspace/model",

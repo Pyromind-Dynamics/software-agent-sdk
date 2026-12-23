@@ -2593,6 +2593,7 @@ class PiAdapter:
                         "operation",
                         "training_node",
                         "directory",
+                        "report_html",
                         "gpu_product",
                         "gpu_count",
                         "expected_cluster",
@@ -2668,6 +2669,12 @@ class PiAdapter:
                     continue
                 else:
                     scoring_watch = watch
+                if request.report_html != config.get("report_html"):
+                    if request.report_html is not None:
+                        raise ValueError("report_html differs from the frozen Watch")
+                    request = type(request).model_validate(
+                        {**arguments, "report_html": config["report_html"]}
+                    )
                 if config.get("frozen_reward") and (
                     isinstance(request, CheckpointEvalWatch) or request.attempt > 1
                 ):
@@ -3196,7 +3203,7 @@ class PiAdapter:
                 )
 
             evidence = {
-                **request.model_dump(),
+                **request.model_dump(exclude={"report_html"}),
                 "worker_session_id": worker,
                 "script_exists": await asyncio.to_thread(
                     work.restore_script, exclude_sha256=failed_script_sha256
@@ -3308,6 +3315,15 @@ class PiAdapter:
                 "Stable comparison ID (1-128 characters), e.g. pcb-val-iou50-v1. "
                 "Put scoring instructions in rubric, not in recipe."
             )
+            submit_fields["report_html"]["description"] = (
+                "Optional task-specific Eval presentation fragment for watch or "
+                "submit. Compose it from the task and verified evidence using "
+                "static headings and empty data-eval slots such as "
+                '<h2>Comparison</h2><div data-eval="comparison"></div>'
+                '<div data-eval="scores"></div>. No JavaScript, external links, '
+                "sample values or scoring code. Frozen on the Watch and reused "
+                "for every checkpoint, retry and published flywheel round."
+            )
             submit_fields["step"]["description"] = (
                 "Required for checkpoint submit. Limits retry_failed to one step."
             )
@@ -3343,7 +3359,8 @@ class PiAdapter:
                         "watch: before each managed Train attempt "
                         "(requires_checkpoint_watch=true). "
                         "For a scored Init with frozen Reward, supply only "
-                        "training_node and directory (optional GPU override). "
+                        "training_node and directory (optional GPU override "
+                        "and report_html for a task-specific display). "
                         "Runtime inherits the verified baseline and Eval binding. "
                         "For an explicit watch use "
                         "training_run=<project_id>:<Train task ID>:<attempt>. "

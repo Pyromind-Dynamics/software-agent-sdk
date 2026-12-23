@@ -14,11 +14,11 @@ from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version
 from inspect import getsource
 from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from filelock import FileLock
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 from pyflakes.checker import Checker
 from pyflakes.messages import (
     UndefinedExport,
@@ -48,13 +48,16 @@ from pyromind_common.platform.evaluation_html import (
     EvaluationHtml,
     InvalidEvaluationHtml,
     Layout,
+    preview_references,
     render_evaluation,
     report_error_kind,
     stored_report_inputs,
+    validate_report_fragment,
 )
 from pyromind_common.platform.frozen_checkpoint import (
     frozen_checkpoint_script,
     previous_descriptor_worker,
+    previous_diagnostic_worker,
     previous_generation_worker,
     previous_label_worker,
     previous_media_worker,
@@ -184,11 +187,21 @@ def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
     return result
 
 
+_ReportHtml = Annotated[
+    str,
+    Field(min_length=1, max_length=12288),
+    AfterValidator(validate_report_fragment),
+]
+
+
 class CheckpointEvalWatch(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     operation: Literal["watch"]
     expected_cluster: str | None = None
     layout: Layout = "single-turn"
+    report_html: _ReportHtml | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     training_run: str = Field(min_length=1, max_length=128)
     training_node: str = Field(min_length=1, max_length=128)
     directory: str
@@ -215,6 +228,9 @@ class CheckpointEvalRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     expected_cluster: str | None = None
     layout: Layout = "single-turn"
+    report_html: _ReportHtml | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     kind: Literal["baseline", "checkpoint", "test"] = "checkpoint"
     training_run: str = Field(
         min_length=1,
@@ -1293,6 +1309,9 @@ class CheckpointEvaluation:
                 for diagnostics in (False, True)
             ]
             trusted += [
+                old for script in trusted if (old := previous_diagnostic_worker(script))
+            ]
+            trusted += [
                 old for script in trusted if (old := previous_media_worker(script))
             ]
             trusted += [
@@ -2034,15 +2053,27 @@ class CheckpointEvaluation:
                                 f"Missing message image at sample {index}: "
                                 f"{asset[:160]}"
                             )
+            evidence = None
+            if self.request.report_html:
+                evidence = _report_evidence(
+                    self.storage, self.request, state, records, rows, aggregate or {}
+                )
             report = render_evaluation(
                 layout,
                 records,
                 hosted=False,
                 storage_assets=storage_assets,
+                report_html=self.request.report_html,
+                evidence=evidence,
             )
             hosted_asset_paths = _hosted_paths(state["run_id"], output, storage_assets)
             template = render_evaluation(
-                layout, records, hosted=True, storage_assets=hosted_asset_paths
+                layout,
+                records,
+                hosted=True,
+                storage_assets=hosted_asset_paths,
+                report_html=self.request.report_html,
+                evidence=evidence,
             )
             # A failed platform PATCH does not require Chromium or three
             # uploads again when the stored document and the browser proof
@@ -2202,6 +2233,80 @@ def _hosted_paths(
         if ".." in PurePosixPath(key.rsplit(":", 1)[-1]).parts:
             hosted_asset_paths[key] = f"/workspace{output}/{target}"
     return hosted_asset_paths
+
+
+def _report_evidence(
+    storage: EvaluationStorage,
+    request: CheckpointEvalRequest,
+    state: dict,
+    records: list[dict],
+    predictions: list[dict],
+    metrics: dict,
+) -> dict:
+    # Only the verified preview gets labels. Model inputs and ATIFs stay untouched.
+    result: dict = {
+        "step": request.step,
+        "metrics": {
+            k: v
+            for k, v in metrics.items()
+            if type(v) in (int, float) and math.isfinite(v)
+        },
+    }
+    if request.frozen_reward:
+        result.update(_report_rubric(storage, request.frozen_reward))
+    if not predictions or not state.get("dataset_sha256"):
+        return result
+    envelope = sample_envelope(request.sample_data)
+    mapping = envelope.get("dataset_mapping") if isinstance(envelope, dict) else None
+    field = mapping.get("reference_field") if isinstance(mapping, dict) else None
+    try:
+        samples, raw = _mounted_evaluation_dataset(storage, request.sample_data)
+        if samples and hashlib.sha256(raw).hexdigest() == state["dataset_sha256"]:
+            result["references"] = preview_references(
+                records, samples, predictions, field or "gt"
+            )
+    except (EvaluationStorageUnavailableError, ValueError):
+        pass
+    return result
+
+
+def _report_rubric(storage: EvaluationStorage, binding: dict[str, str]) -> dict:
+    """Expose the names and limits from this execution's verified Reward."""
+    directory = binding["directory"].rstrip("/")
+    try:
+        manifest = storage.read(f"{directory}/manifest.json")
+        if hashlib.sha256(manifest).hexdigest() != binding["manifest_sha256"]:
+            return {}
+        expected = json.loads(manifest)["files"]["rubric.json"]
+        raw = storage.read(f"{directory}/rubric.json")
+        if hashlib.sha256(raw).hexdigest() != expected:
+            return {}
+        rubric = json.loads(raw)
+        criteria = {}
+        for item in rubric["items"]:
+            key = item["id"]
+            if not isinstance(key, str) or not key or key in criteria:
+                return {}
+            label = item.get("label") or item.get("criterion") or key
+            criteria[key] = {"label": label if isinstance(label, str) else key}
+            if not item.get("hard_constraint"):
+                weight = item["weight"]
+                if type(weight) not in (float, int) or not 0 < weight <= 1:
+                    return {}
+                criteria[key]["max"] = round(100 * weight, 6)
+    except (
+        EvaluationStorageMissingError,
+        EvaluationStorageUnavailableError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ):
+        return {}
+    if not math.isclose(
+        sum(row.get("max", 0) for row in criteria.values()), 100, abs_tol=0.0001
+    ):
+        return {}
+    return {"criteria": criteria, "aggregation": rubric.get("aggregation")}
 
 
 def report_layout(requested: Layout, records: list[dict]) -> Layout:

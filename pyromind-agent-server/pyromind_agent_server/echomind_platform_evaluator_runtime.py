@@ -440,6 +440,8 @@ class PlatformEvaluatorRuntimeExecutor:
 
     def _checkpoint_work(self, context, frozen, row, storage):
         request = CheckpointEvalRequest.model_validate(row["config"])
+        if request.report_html != frozen.config.report_html:
+            raise ValueError("Checkpoint Eval differs from the frozen report template")
         if (
             request.frozen_reward != frozen.config.frozen_reward
             or request.sample_data != frozen.config.sample_data

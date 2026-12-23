@@ -314,6 +314,9 @@ def test_native_checkpoint_partial_failure_retries_without_recomputing_siblings(
     checkpoint_evaluator,
 ):
     case = checkpoint_evaluator
+    fragment = '<h2>回答质量</h2><div data-eval="prediction"></div>'
+    frozen = case.context.node.config["evaluator_runtime"]["native_evaluation"]
+    frozen["config"]["report_html"] = fragment
     save_checkpoint(case, 10)
     save_checkpoint(case, 20)
     task = submitted(case)
@@ -343,6 +346,11 @@ def test_native_checkpoint_partial_failure_retries_without_recomputing_siblings(
     assert [(row["step"], row["attempt"]) for row in rows] == [(10, 1), (20, 2)]
     case.executor.poll(case.context, retry)
     assert case.client.evaluations.create_run.call_count == 3
+    published = case.client.evaluations.update_job.call_args_list
+    assert len(published) == 2
+    assert all(fragment in call.args[1]["html_template"] for call in published)
+    for call in case.client.evaluations.create_job.call_args_list:
+        assert "report_html" not in call.args[0].extra_params
 
 
 def test_native_checkpoint_missing_execution_identity_fails_only_that_checkpoint(
