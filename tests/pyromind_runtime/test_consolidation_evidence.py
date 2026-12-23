@@ -150,6 +150,7 @@ def evidence_store() -> Mock:
 def test_selects_successful_receipts_without_serializing_payloads(evidence_store: Mock):
     evidence = select_consolidation_evidence(evidence_store)
 
+    assert evidence.dataset is not None
     assert evidence.dataset.task_id == "10"
     assert evidence.train.task_id == "20"
     assert evidence.eval.task_id == "30"
@@ -365,6 +366,7 @@ def test_consolidation_can_retry_after_signed_dataset_archive_is_restored(
     receipt = _workflow(dataset).model_copy(update={"request_id": "sdk:1504"})
     store.load_workflow_execution_requests.return_value["sdk:1504"] = receipt
     evidence = select_consolidation_evidence(store, approved_project=project)
+    assert evidence.dataset is not None
     assert evidence.dataset.task_id == "1504"
     assert receipt.dataset_recipe is None
 
@@ -460,12 +462,13 @@ def test_no_archive_recovery_for_dataset_outside_approved_execution(
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
 @pytest.mark.parametrize(
-    "cookie, cluster, restored",
+    "cookie, cluster, restored, read_only",
     [
-        ("test", "east", True),
-        ("test", "east", False),
-        (None, "east", False),
-        ("test", "west", False),
+        ("test", "east", True, False),
+        ("test", "east", True, True),
+        ("test", "east", False, False),
+        (None, "east", False, False),
+        ("test", "west", False, False),
     ],
 )
 async def test_consolidation_archive_retry_requires_owner_session_and_project_cluster(
@@ -475,6 +478,7 @@ async def test_consolidation_archive_retry_requires_owner_session_and_project_cl
     cookie,
     cluster,
     restored,
+    read_only,
 ):
     store, project, _ = signed_dataset_evidence
     store.load_workflow_execution_requests.return_value.clear()
@@ -496,7 +500,7 @@ async def test_consolidation_archive_retry_requires_owner_session_and_project_cl
     monkeypatch.setattr(api, "consolidation_context", load)
     request = Mock()
     project_info = Mock(spec=api.ProjectInfo, project=project)
-    if restored:
+    if restored and not read_only:
         assert (
             await api._load_consolidation_context(request, project_info, {})
             is recovered
@@ -504,7 +508,9 @@ async def test_consolidation_archive_retry_requires_owner_session_and_project_cl
         assert load.call_count == 2
     else:
         with pytest.raises(HTTPException) as failure:
-            await api._load_consolidation_context(request, project_info, {})
+            await api._load_consolidation_context(
+                request, project_info, {}, read_only=read_only
+            )
         assert failure.value.status_code == 409
         assert failure.value.detail == {
             "code": "workflow_archive_missing",
@@ -514,7 +520,7 @@ async def test_consolidation_archive_retry_requires_owner_session_and_project_cl
         }
         assert load.call_count == 1
     runtime.get_project.assert_awaited_once_with(_CONVERSATION, context)
-    if cookie and cluster == "east":
+    if cookie and cluster == "east" and not read_only:
         runtime.recover_consolidation_workflow.assert_awaited_once_with(
             _CONVERSATION, "1504", context
         )
@@ -732,6 +738,7 @@ def test_replay_is_verification_evidence_for_original_dataset(evidence_store: Mo
         task
     ).model_copy(update={"dataset_recipe": replay})
     evidence = select_consolidation_evidence(evidence_store)
+    assert evidence.dataset is not None
     assert evidence.dataset.task_id == "10"
     assert [
         r.task_id for r in successful_dataset_recipe_runs(evidence_store, evidence)

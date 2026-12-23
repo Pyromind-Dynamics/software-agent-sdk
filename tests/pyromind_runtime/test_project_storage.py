@@ -7,7 +7,7 @@ from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from pyromind_sdk.client.base import PyroMindAPIError
@@ -409,10 +409,9 @@ def test_scoped_sandbox_lookup_retries_only_transient_sdk_errors(
     failed_client.get_sandbox.assert_called_once_with(binding.config.sandbox_id)
 
 
-def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(
-    storage_setup, tmp_path, monkeypatch
-):
-    mount, client, binding, _ = storage_setup
+@pytest.fixture
+def storage_factory(storage_setup, tmp_path, monkeypatch):
+    _, client, binding, _ = storage_setup
     root = tmp_path / "factory-projects"
     conversation = uuid4().hex
     ProjectStore(root).save(
@@ -447,6 +446,14 @@ def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(
         "context": RequestContext(user_id="owner", x_cluster="cn-east-1"),
         "credential_store": credential_store,
     }
+    return kwargs, factory, platform, conversation
+
+
+def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(
+    storage_setup, storage_factory, monkeypatch
+):
+    mount, client, binding, _ = storage_setup
+    kwargs, factory, platform, conversation = storage_factory
     assert build_bound_evaluation_storage(**kwargs) is None
     factory.assert_not_called()
     sim = uuid4()
@@ -466,7 +473,11 @@ def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(
     assert storage is not None
     (mount / "report.json").write_bytes(b"{}")
     assert storage.read("/report.json") == b"{}"
-    collection = build_acquisition_storage(**kwargs, simulation_id=sim.hex)
+    collection = build_acquisition_storage(
+        **kwargs, simulation_id=sim.hex, provision_if_missing=True
+    )
+    client.create.assert_not_called()
+    client.list.assert_not_called()
     prefix = f"/.pyromind-agent/{conversation}/tracer-batches/{sim}"
     collection.write(f"{prefix}/0/train.jsonl", b'{"id":"1"}\n')
     source_reader = _EvaluationStorageReader(collection)
@@ -492,3 +503,89 @@ def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(
         build_bound_evaluation_storage(
             **kwargs, write_prefixes=("/workspace/EchoMind",)
         )
+
+
+@pytest.fixture
+def tracer_storage(storage_factory):
+    kwargs, _, platform, _ = storage_factory
+    client = platform.sandboxes
+    client.list.return_value = [client.get_sandbox.return_value]
+    sandbox = SandboxResponse(
+        id="sb-tracer",
+        name=f"echomind-storage-{UUID(kwargs['project_id']).hex}",
+        type=SandboxType.CUSTOM,
+        status="running",
+        volume_mounts=[VolumeMount(host_path="/workspace", mount_path="/workspace")],
+    )
+
+    client.create.return_value = sandbox.model_copy(update={"status": "creating"})
+    client.wait_for_sandbox_status.return_value = True
+    client.get_sandbox.return_value = sandbox
+    client.exec_command.side_effect = None
+    client.exec_command.return_value = SandboxExecResponse(
+        output='{"ok": true}', returncode=0
+    )
+    return kwargs, client, sandbox
+
+
+def test_tracer_provisions_one_owner_storage_per_project(tracer_storage):
+    kwargs, client, sandbox = tracer_storage
+    for _ in range(2):
+        storage = build_acquisition_storage(
+            **kwargs, simulation_id=uuid4().hex, provision_if_missing=True
+        )
+        assert isinstance(storage, SandboxEvaluationStorage)
+        assert storage.binding.config.sandbox_id == sandbox.id
+        assert storage.binding.status == "ready"
+    client.list.assert_called_once()
+    client.create.assert_called_once()
+    request = client.create.call_args.args[0]
+    assert request.name == sandbox.name
+    assert request.sandbox_type == SandboxType.CUSTOM
+    assert request.volume_mounts == sandbox.volume_mounts
+    assert request.resources.cpu == "4" and request.resources.memory == "8Gi"
+    assert request.resources.gpu in (None, "0")
+    client.get_sandbox.assert_called_with(sandbox.id)
+    client.exec_command.assert_called()
+    kwargs["credential_store"].load.assert_called_with("owner", "cn-east-1")
+
+
+def test_tracer_recovers_lost_create_response_by_project_name(tracer_storage):
+    kwargs, client, sandbox = tracer_storage
+    client.create.side_effect = TimeoutError()
+    with pytest.raises(EvaluationStorageUnavailableError):
+        build_acquisition_storage(
+            **kwargs, simulation_id=uuid4().hex, provision_if_missing=True
+        )
+    client.list.return_value.append(sandbox)
+    storage = build_acquisition_storage(
+        **kwargs, simulation_id=uuid4().hex, provision_if_missing=True
+    )
+    assert isinstance(storage, SandboxEvaluationStorage)
+    assert storage.binding.config.sandbox_id == sandbox.id
+    client.create.assert_called_once()
+
+
+@pytest.mark.parametrize("problem", ["failed", "missing_mount"])
+def test_unusable_tracer_sandbox_blocks_retries_without_recreating(
+    tracer_storage, problem
+):
+    kwargs, client, sandbox = tracer_storage
+    if problem == "failed":
+        sandbox.status = "failed"
+        client.wait_for_sandbox_status.return_value = False
+    else:
+        sandbox.volume_mounts = []
+    simulation = uuid4().hex
+    for _ in range(2):
+        with pytest.raises(EvaluationStorageUnavailableError):
+            build_acquisition_storage(
+                **kwargs, simulation_id=simulation, provision_if_missing=True
+            )
+    client.create.assert_called_once()
+    client.exec_command.assert_not_called()
+    binding = build_project_storage_bindings(**kwargs).get(
+        kwargs["project_id"], "owner"
+    )
+    assert binding and binding.status == "blocked"
+    assert binding.config.sandbox_id == sandbox.id

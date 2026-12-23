@@ -125,11 +125,8 @@ def consolidation_references(
     current = select_consolidation_evidence(
         store,
         approved_project=approved_project,
-        task_ids={
-            "dataset": evidence.dataset.task_id,
-            "train": evidence.train.task_id,
-            "eval": evidence.eval.task_id,
-        },
+        task_ids=evidence.task_ids,
+        direct_train=evidence.dataset is None,
         native_evaluations=native_consolidation_evaluations(
             store.conversation_dir.parent, approved_project
         )
@@ -140,7 +137,6 @@ def consolidation_references(
         raise ConsolidationEvidenceError("Development execution evidence changed")
 
     receipts = tuple(store.load_workflow_execution_requests().values())
-    dataset = _workflow_receipt(receipts, evidence.dataset, evidence.conversation_id)
     train = _workflow_receipt(receipts, evidence.train, evidence.conversation_id)
     if evidence.eval.source == "checkpoint_evaluation":
         eval_reference = consolidation_evaluation_reference(
@@ -191,6 +187,9 @@ def consolidation_references(
             "workflow_sha256": evidence.train.definition_sha256,
         }
     train_reference.update(_declared_runtime(train, read_asset=read_asset))
+    if evidence.dataset is None:
+        return {"train": train_reference, "eval": eval_reference}
+    dataset = _workflow_receipt(receipts, evidence.dataset, evidence.conversation_id)
     dataset_reference: JsonObject = {
         "task_id": dataset.task_id,
         "workflow_path": _source_path(dataset.workflow_path),

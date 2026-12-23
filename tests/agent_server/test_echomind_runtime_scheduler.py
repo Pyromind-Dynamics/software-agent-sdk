@@ -627,7 +627,7 @@ def test_poll_timeout_preserves_existing_task_for_recovery(tmp_path, monkeypatch
     assert backend.submit_count == 1
 
 
-@pytest.mark.parametrize("category", [None, "validation"])
+@pytest.mark.parametrize("category", [None, "validation", "credentials"])
 def test_confirmed_pre_submit_failure_never_becomes_uncertain(
     tmp_path, monkeypatch, category
 ):
@@ -636,7 +636,9 @@ def test_confirmed_pre_submit_failure_never_becomes_uncertain(
     backend = _SchedulerTrainBackend()
     original = backend.submit_workflow
     submit = Mock(
-        side_effect=RuntimeSubmissionNotAttemptedError(
+        side_effect=RuntimeCredentialUnavailableError("browser session required")
+        if category == "credentials"
+        else RuntimeSubmissionNotAttemptedError(
             "Frozen asset check failed", failure_category=category
         )
     )
@@ -657,9 +659,11 @@ def test_confirmed_pre_submit_failure_never_becomes_uncertain(
     )
     stage = _stage_for_node(scheduler, project, started.run_id, "train")
     assert stage.task_runs[0].provider_run_id is None
-    assert stage.task_runs[0].status == ("failed" if category else "submitting")
+    task = stage.task_runs[0]
+    assert task.status == ("failed" if category == "validation" else "submitting")
+    assert task.requires_request_credentials == (category == "credentials")
     assert backend.submit_count == 0
-    if category:
+    if category == "validation":
         assert started.status == "paused"
         assert stage.error and stage.error.startswith("validation:")
         scheduler.recover(project=project, run_id=started.run_id)
@@ -671,6 +675,8 @@ def test_confirmed_pre_submit_failure_never_becomes_uncertain(
         assert backend.submit_count == 1
         recovered = _stage_for_node(scheduler, project, started.run_id, "train")
         assert recovered.task_runs[0].provider_run_id == "train-task-1"
+        assert recovered.task_runs[0].task_run_id == task.task_run_id
+        assert not recovered.task_runs[0].requires_request_credentials
 
 
 def test_uncertain_submission_only_reconciles_same_task(tmp_path, monkeypatch):

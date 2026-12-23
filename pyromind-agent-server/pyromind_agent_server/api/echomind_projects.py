@@ -61,7 +61,10 @@ from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_evaluation_reference,
     consolidation_references,
 )
-from pyromind_agent_server.echomind_consolidation_replay import recheck_dataset_replay
+from pyromind_agent_server.echomind_consolidation_replay import (
+    ReplayAssetReader,
+    recheck_dataset_replay,
+)
 from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_failure_evidence import (
     read_graph_failure_diagnostics,
@@ -119,6 +122,10 @@ from pyromind_agent_server.echomind_publication import (
     load_runtime_validation_project,
 )
 from pyromind_agent_server.echomind_repair_proposals import GraphRepairProposals
+from pyromind_agent_server.echomind_resource_preflight import (
+    ResourceCheck,
+    resource_checks,
+)
 from pyromind_agent_server.echomind_resource_proposals import (
     RuntimeResourceProposal,
     read_runtime_resource_proposal,
@@ -152,6 +159,7 @@ from pyromind_agent_server.echomind_runtime_slots import (
 )
 from pyromind_agent_server.echomind_sample_batch import (
     BatchSampleProgress,
+    preview_training_plan,
     read_run_sample_batch,
 )
 from pyromind_agent_server.echomind_sandbox_storage import (
@@ -174,6 +182,7 @@ from pyromind_agent_server.echomind_stage_runs import (
     run_project_node,
 )
 from pyromind_agent_server.echomind_storage import (
+    ProjectLease,
     ProjectLeaseTimeout,
     canonical_sha256,
     project_directory,
@@ -214,6 +223,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
+from pyromind_runtime.domain.training_strategy import TrainingStrategy
 from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.storage import (
@@ -359,6 +369,7 @@ class EchoMindGraphRunDetail(BaseModel):
 class CreateEchoMindCollectionSimulationRequest(BaseModel):
     request_id: str = Field(min_length=1, max_length=256)
     source: AcquisitionSource
+    training_strategy: TrainingStrategy = "published"
     limit: int = Field(gt=0)
     rounds: int = Field(gt=0)
     splits: list[AcquisitionSplit] = Field(
@@ -372,6 +383,8 @@ class CreateEchoMindCollectionSimulationRequest(BaseModel):
     def validate_splits(self) -> CreateEchoMindCollectionSimulationRequest:
         if len(set(self.splits)) != len(self.splits):
             raise ValueError("collection simulation splits must be unique")
+        if self.training_strategy == "quick" and not self.auto_start_graph_run:
+            raise ValueError("快速验收需要自动启动本批次的训练。")
         return self
 
 
@@ -621,7 +634,11 @@ def _needs_approved_consolidation_plan(
 
 
 async def _load_consolidation_context(
-    request: Request, project: ProjectInfo, task_ids: dict[str, str]
+    request: Request,
+    project: ProjectInfo,
+    task_ids: dict[str, str],
+    *,
+    read_only: bool = False,
 ) -> ConsolidationContext:
     try:
         conversation = project.project.conversation_id
@@ -646,7 +663,8 @@ async def _load_consolidation_context(
             return await asyncio.to_thread(load_evidence)
         except ConsolidationWorkflowArchiveMissing as exc:
             if (
-                runtime is None
+                read_only
+                or runtime is None
                 or not (context.cookie or context.authorization)
                 or context.x_cluster != project.project.cluster
                 or not await runtime.recover_consolidation_workflow(
@@ -748,6 +766,7 @@ async def get_echomind_consolidation(
     train_task_id: str | None = None,
     eval_task_id: str | None = None,
     script_only: bool = False,
+    read_only: bool = False,
 ) -> ConsolidationReview:
     context, project, store = _load_project(request, project_id)
     task_ids = {
@@ -759,7 +778,9 @@ async def get_echomind_consolidation(
         )
         if task_id is not None
     }
-    consolidation = await _load_consolidation_context(request, project, task_ids)
+    consolidation = await _load_consolidation_context(
+        request, project, task_ids, read_only=read_only
+    )
     review = ConsolidationReview(
         context=consolidation, proposal_path=consolidation.proposal_path
     )
@@ -769,7 +790,7 @@ async def get_echomind_consolidation(
         )
         if compilation is not None:
             return await asyncio.to_thread(compilation.review, project, consolidation)
-        if script_only:
+        if script_only or read_only:
             return review
         proposal = await _read_consolidation_proposal(request, consolidation, context)
         if proposal is None:
@@ -889,15 +910,12 @@ async def _replay_checks(
             or build_evaluation_storage(ctx)
         )
 
-    def read(path: str) -> bytes:
-        return storage().read(to_storage_api_path(path))
-
     def check(receipt: DatasetRecipeReceipt) -> bytes:
         return recheck_dataset_replay(
             storage(), receipt, approved_source=approved_source
         )
 
-    return read, check
+    return ReplayAssetReader(storage), check
 
 
 async def _read_repair_recipes(
@@ -916,6 +934,8 @@ async def _read_repair_recipes(
         "eval": "evaluator_runtime",
     }
     for stage, field in fields.items():
+        if stage == "dataset" and context.evidence.dataset is None:
+            continue
         prefix = f"consolidation-{context.evidence_sha256[7:]}-{stage}-"
         if not any(r.command_id.startswith(prefix) for r in receipts):
             continue
@@ -1328,14 +1348,16 @@ def _consolidation_prompt(
         "original_inputs 代回后必须还原原图；assets 填实际脚本与配置的路径及 SHA256。"
         "用 replay_runtime_config(workflow, binding) 生成运行配置，"
         "将包含的 replay_binding 一并保存。只改替换位置，不重建训练或评测流程。\n\n"
-        "Dataset 从已确认 source_batch 生成训练数据，复用成功的一步式配方，"
-        "保留准备输入、处理、导出的脚本及其摘要。Train 绑定 train_dataset，"
-        "保留原基模、参数和固定训练验证集。只有原 Train 使用本批验证输出时，"
-        "Dataset 才需要产出该验证文件。Eval 绑定 candidate_model，"
+        "按当前 evidence 实际阶段固化。若有 direct_training_data，只有 Train 和 Eval，"
+        "Train 直接使用本轮 source_batch 对应的已标注 JSONL，不添加 Dataset。"
+        "若有 dataset，复用成功的一步式配方，保留输入准备、处理、导出脚本及摘要。"
+        "只有原 Train 使用本批验证输出时，Dataset 才需产出该验证文件。"
+        "Train 绑定 train_dataset，保留原基模、参数和固定训练验证集。"
+        "Eval 绑定 candidate_model，"
         "保留研发时固定评测集、评分规则和报告资产。固定值直接沿用，"
         "不要将固定验证集改造成采集输入，不根据 Eval 改写 Train 的输出。\n\n"
-        "三个节点配置齐备后写到 proposal_path，顶层仅含 evidence_sha256、"
-        "dataset_runtime、train_runtime、evaluator_runtime。"
+        "配置齐备后写到 proposal_path，顶层仅含 evidence_sha256、"
+        "train_runtime、evaluator_runtime，有 Dataset 证据才附 dataset_runtime。"
         "本阶段进行静态核验；真实执行在采用后的 Debug 中验证。"
         "缺少脚本、输入来源或必要业务决定时，明确报告具体缺口，"
         "需要用户决定才 ask_user。不得用虚构路径或报告替代证据。\n\n"
@@ -1675,6 +1697,7 @@ async def ensure_echomind_runtime_slot(
             project_cluster=project.project.cluster,
             projects_root=store.root,
         )
+        await _check_runtime_capacity(service, body, project, published, context)
         needs_merge = await _check_inference_model(body, context=context)
         setup = await _prepare_tracer_script(
             body, project_id=project_id, context=context
@@ -1764,6 +1787,59 @@ async def get_echomind_runtime_resource_proposal(
     return read_runtime_resource_proposal(store.root, project_id, published.release_id)
 
 
+@router.get("/projects/{project_id}/runtime-slot/proposal/preflight")
+async def preflight_echomind_runtime_resources(
+    project_id: str, expected_digest: str, request: Request
+) -> list[ResourceCheck]:
+    context, project, store = _load_project(request, project_id, require_cluster=True)
+    release = _runtime_setup_release(store, project)
+    proposal = read_runtime_resource_proposal(
+        store.root, project_id, release.release_id
+    )
+    if proposal is None or proposal.digest != expected_digest:
+        raise HTTPException(409, detail="资源提案已更新，请刷新状态。")
+    try:
+        service = await _runtime_slot_service(
+            context, project_cluster=project.project.cluster, projects_root=store.root
+        )
+        binding = await get_product_runtime(request).project_flywheel_storage_binding(
+            project_id, context
+        )
+    except Exception:
+        raise HTTPException(503, detail="无法访问资源，请检查登录和集群。") from None
+    checks = await resource_checks(
+        service,
+        proposal.setup,
+        project.project,
+        release,
+        context,
+        include_storage=True,
+        binding=binding,
+    )
+    if proposal.setup.serving_inference_create is not None:
+        try:
+            merge = await _check_inference_model(proposal.setup, context=context)
+        except HTTPException as exc:
+            checks.append(ResourceCheck("模型目录", "blocked", str(exc.detail)))
+        else:
+            message = "检测到 LoRA，需先合并权重。" if merge else "模型配置可读。"
+            checks.append(ResourceCheck("模型目录", "ok", message))
+    return checks
+
+
+async def _check_runtime_capacity(
+    service: RuntimeSlotService,
+    setup: RuntimeSlotSetupRequest,
+    project: ProjectInfo,
+    release: PublishedGraph,
+    context: RequestContext,
+) -> None:
+    checks = await resource_checks(service, setup, project.project, release, context)
+    for check in checks:
+        if check.status == "blocked":
+            raise HTTPException(409, detail=f"{check.name} · {check.message}")
+
+
 @router.post("/projects/{project_id}/runtime-slot/proposal/apply", status_code=202)
 async def confirm_echomind_runtime_resource_proposal(
     project_id: str,
@@ -1794,8 +1870,12 @@ async def confirm_echomind_runtime_resource_proposal(
     service = await _runtime_slot_service(
         context, project_cluster=project.project.cluster, projects_root=store.root
     )
-    check = "model_storage"
+    check = "runtime_preflight"
     try:
+        await _check_runtime_capacity(
+            service, proposal.setup, project, published, context
+        )
+        check = "model_storage"
         needs_merge = await _check_inference_model(proposal.setup, context=context)
         check = "tracer_script"
         setup = await _prepare_tracer_script(
@@ -1825,6 +1905,12 @@ async def confirm_echomind_runtime_resource_proposal(
         current = slots.load_optional(project_id) or RuntimeSlot(project_id=project_id)
         if slot is not None and current.resource_failure != slot.resource_failure:
             raise HTTPException(409, detail="资源失败记录已变化，请刷新后重试。")
+        if (
+            current.tracer_submission_pending
+            and current.active_release_id != published.release_id
+            and setup.attach_existing_tracer_id is None
+        ):
+            raise HTTPException(409, detail="请先核实上一版本的 Tracer 创建结果。")
         slots.save(
             current.model_copy(
                 update={
@@ -2260,16 +2346,32 @@ async def create_echomind_collection_simulation(
         raise HTTPException(
             409, "Wait for candidate deployment to finish before collecting."
         )
+    release_id = None
+    if body.training_strategy == "quick":
+        try:
+            release = PublicationStore(store.root).load_active(project_id)
+            release_id = release.release_id
+            preview_training_plan(
+                release, (body.limit + body.rounds - 1) // body.rounds, "quick"
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(409, "请先发布 Project。") from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
     simulation = AcquisitionSimulationStore(store.root).create(
         project_id=project_id,
         request_id=body.request_id,
+        release_id=release_id,
         source=body.source,
         requested_samples=body.limit,
         requested_rounds=body.rounds,
         splits=body.splits,
         auto_start_graph_run=body.auto_start_graph_run,
+        training_strategy=body.training_strategy,
         model=body.model,
     )
+    if simulation.training_strategy != body.training_strategy:
+        raise HTTPException(409, "本次请求已经用于另一种训练策略。")
     await _launch_collection_simulation(
         context=context,
         project=project,
@@ -2314,6 +2416,77 @@ async def get_echomind_collection_simulation(
         ) from exc
 
 
+def _check_tracer_collection_idle(root: Path, pid: str) -> None:
+    if GraphRunStore(root).active(pid) or any(
+        item.status in {"pending", "feeding", "waiting_batch", "graph_started"}
+        and not item.manual_start
+        for item in AcquisitionSimulationStore(root).list(pid)
+    ):
+        raise HTTPException(409, "当前 Project 已有采集或训练正在进行。")
+
+
+def _retry_unstarted_collection(
+    store: AcquisitionSimulationStore, simulation: AcquisitionSimulation
+) -> AcquisitionSimulation:
+    pid = simulation.project_id
+    with ProjectLease(store.projects_root, pid).acquire():
+        current = store.load(project_id=pid, simulation_id=simulation.simulation_id)
+        if current != simulation:
+            raise HTTPException(409, "采集状态已变化，请刷新状态。")
+        _check_tracer_collection_idle(store.projects_root, pid)
+        return store.save(
+            current.model_copy(
+                update={
+                    "status": "pending",
+                    "error": None,
+                    "updated_at": datetime.now(UTC),
+                }
+            )
+        )
+
+
+async def _start_tracer_collection(
+    request: Request,
+    context: RequestContext,
+    project: ProjectInfo,
+    root: Path,
+    simulation: AcquisitionSimulation,
+) -> None:
+    store = AcquisitionSimulationStore(root)
+    lock = project_directory(root, project.project.project_id) / (
+        f".tracer-jsonl-{simulation.simulation_id}.lock"
+    )
+    try:
+        async with AsyncFileLock(lock, timeout=0):
+            simulation = store.load(
+                project_id=simulation.project_id,
+                simulation_id=simulation.simulation_id,
+            )
+            if simulation.status in {"succeeded", "failed", "canceled"}:
+                return
+            await _launch_collection_simulation(
+                context=context,
+                project=project,
+                projects_root=root,
+                simulation=simulation,
+                request=request,
+            )
+    except FileLockTimeout:
+        return
+    except Exception as exc:
+        latest = store.load(
+            project_id=simulation.project_id, simulation_id=simulation.simulation_id
+        )
+        store.save(
+            latest.model_copy(
+                update={
+                    "status": "paused",
+                    "error": redact_graph_failure_text(str(exc), context)[:4000],
+                }
+            )
+        )
+
+
 @router.post(
     "/projects/{project_id}/collection-simulations/{simulation_id}/resume",
     response_model=AcquisitionSimulation,
@@ -2323,6 +2496,7 @@ async def resume_echomind_collection_simulation(
     project_id: str,
     simulation_id: str,
     request: Request,
+    background_tasks: BackgroundTasks,
     payload: ResumeEchoMindCollectionSimulationRequest | None = None,
 ) -> AcquisitionSimulation:
     context, project, store = _load_project(
@@ -2376,6 +2550,25 @@ async def resume_echomind_collection_simulation(
             )
     if simulation.status in {"succeeded", "failed", "canceled"}:
         return simulation
+    if (
+        simulation.status == "paused"
+        and simulation.source.input_format == "labeled_jsonl"
+        and not simulation.attempted_sample_ids
+        and not simulation.completed_samples
+        and not simulation.collecting_batch
+        and not simulation.batch_ids
+        and recovery_sample_id is None
+    ):
+        try:
+            pending = await asyncio.to_thread(
+                _retry_unstarted_collection, simulation_store, simulation
+            )
+        except ProjectLeaseTimeout as exc:
+            raise HTTPException(409, "Project 正忙，请稍后再试。") from exc
+        background_tasks.add_task(
+            _start_tracer_collection, request, context, project, store.root, pending
+        )
+        return pending
     await _launch_collection_simulation(
         context=context,
         project=project,
@@ -3225,8 +3418,8 @@ async def _launch_collection_simulation(
         ) from exc
     if (
         simulation.source.input_format == "labeled_jsonl"
-        and simulation.release_id != published.release_id
-    ):
+        or simulation.training_strategy == "quick"
+    ) and simulation.release_id != published.release_id:
         raise HTTPException(409, "采集绑定的发布版本已变更，请重新发起采集。")
     if (
         published.publication_mode != "production"
@@ -3278,6 +3471,9 @@ async def _launch_collection_simulation(
             status_code=status.HTTP_409_CONFLICT,
             detail="Configure Tracer batch admin access before starting a GraphRun.",
         )
+    labeled = simulation.source.input_format == "labeled_jsonl"
+    if labeled and not platform_batch_trigger:
+        raise HTTPException(409, "请先为当前发布版本准备平台 Tracer。")
     if simulation.auto_start_graph_run:
         await _refresh_runtime_access_for_request(
             request, projects_root, project, context
@@ -3288,6 +3484,7 @@ async def _launch_collection_simulation(
             projects_root=projects_root,
             project_id=project.project.project_id,
             simulation_id=simulation.simulation_id,
+            provision_if_missing=labeled,
             context=context,
             credential_store=build_runtime_credential_store(
                 projects_root, request.app.state.config
@@ -3310,9 +3507,9 @@ async def _launch_collection_simulation(
                 endpoint=tracer.endpoint or "", access_key=tracer_secret
             ),
         )
-    if simulation.source.input_format == "labeled_jsonl":
+    if labeled:
         if batch_control is None:
-            raise HTTPException(409, "请先绑定本账号的后台 Storage Sandbox。")
+            raise HTTPException(409, "未能准备后台 Storage 沙箱，请检查绑定状态。")
         source = simulation.source
         directory = (
             f"/workspace/.pyromind-agent/{UUID(project.project.conversation_id).hex}"

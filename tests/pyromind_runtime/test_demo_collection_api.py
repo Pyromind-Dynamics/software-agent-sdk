@@ -38,6 +38,8 @@ from pyromind_runtime.ports.storage import (
     EvaluationStorageUnavailableError,
 )
 
+from .test_training_strategy import acceptance_workflow as acceptance_workflow
+
 
 @pytest.fixture
 async def project_client(tmp_path, monkeypatch):
@@ -360,12 +362,13 @@ def sample_endpoint(project_client, monkeypatch):
     runtime.recorded_workflow_storage.return_value = actor
     monkeypatch.setattr(samples, "get_product_runtime", Mock(return_value=runtime))
 
-    def start(*, request_id, project, published, inputs):
+    def start(*, request_id, project, published, inputs, training_strategy):
         return runs.create(
             project_id=project.project.project_id,
             release_id=published.release_id,
             release_digest=published.content_sha256,
             request_id=request_id,
+            training_strategy=training_strategy,
             trigger="manual",
             inputs=inputs,
         )
@@ -388,6 +391,63 @@ def sample_endpoint(project_client, monkeypatch):
         actor.materialize_sample_batch,
         release,
     )
+
+
+async def test_quick_sample_previews_before_collection_and_binds_strategy(
+    sample_endpoint, acceptance_workflow
+):
+    client, url, body, _, _, prepare, release = sample_endpoint
+    body.update(training_strategy="quick", limit=20)
+    assert (await client.post(url, json=body)).status_code == 422
+    prepare.assert_not_called()
+    release.nodes.append(
+        Mock(type="train", config={"workflow": acceptance_workflow}, inputs={})
+    )
+    response = await client.get(f"{url}/preview", params={"sample_count": 20})
+    assert response.status_code == 200
+    assert response.json() == {
+        "sample_count": 20,
+        "steps": 10,
+        "save_steps": 10,
+        "checkpoints": 1,
+        "algorithm": "GRPO",
+        "training_strategy": "quick",
+        "filtered": True,
+    }
+    prepare.assert_not_called()
+    response = await client.post(url, json=body)
+    assert response.status_code == 202, response.text
+    assert response.json()["training_strategy"] == "quick"
+    body["training_strategy"] = "published"
+    assert (await client.post(url, json=body)).status_code == 409
+    prepare.assert_called_once()
+
+
+async def test_direct_sample_binds_prepared_file_and_rejects_holdout(sample_endpoint):
+    client, url, body, _, _, prepare, release = sample_endpoint
+    fields = {"image_field": "images", "assistant_response_field": "gt"}
+    port = Mock(binding=Mock(kind="run_input"), required=True)
+    port.binding.name = "source_batch"
+    release.nodes = [
+        Mock(
+            type="train",
+            config={
+                "direct_train_fields": fields,
+                "direct_validation_dataset": "/workspace/eval.jsonl",
+            },
+            inputs={"train_dataset": port},
+        )
+    ]
+    body["source_path"] = "/workspace/eval.jsonl"
+    response = await client.post(url, json=body)
+    assert response.status_code == 409
+    prepare.assert_not_called()
+    body["source_path"] = "/workspace/flywheel/batch_01.jsonl"
+    prepare.side_effect = lambda **kw: kw["output_root"] + "/data/batch_01.jsonl"
+    response = await client.post(url, json=body)
+    assert response.status_code == 202, response.text
+    assert prepare.call_args.kwargs["train_fields"] == fields
+    assert response.json()["inputs"]["source_batch"].endswith("/data/batch_01.jsonl")
 
 
 async def test_sample_range_keeps_release_inputs_and_reuses_started_run(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from copy import deepcopy
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -27,6 +27,7 @@ from pyromind_common.platform.checkpoint_graph import (
     checkpoint_producer,
     retain_checkpoints_for_evaluation,
 )
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_common.platform.workflow_replay import (
     ReplayBinding,
     json_path_tokens,
@@ -38,6 +39,8 @@ from pyromind_common.tools.utils.training_source import (
     WANDB_BUILDER_NODE_TYPES,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+from pyromind_runtime.domain.training_strategy import TrainingPlan, TrainingRecipe
 
 
 TrainTaskStatus = Literal[
@@ -111,6 +114,12 @@ class TrainWorkflowSpec(BaseModel):
     asset_sha256: dict[str, str] = Field(
         default_factory=dict, exclude_if=lambda value: not value
     )
+    direct_training_data: TrainingDataSpec | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    training_plan: TrainingPlan | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def validate_workflow_source(self) -> TrainWorkflowSpec:
@@ -168,6 +177,13 @@ class TrainWorkflowBackend(Protocol):
     ) -> None: ...
 
 
+@runtime_checkable
+class TrainingSampleCounter(Protocol):
+    def training_sample_count(
+        self, spec: TrainWorkflowSpec, path: str, context: RequestContext | None
+    ) -> int: ...
+
+
 class TrainRuntimeExecutor:
     poll_is_read_only = True
 
@@ -199,6 +215,9 @@ class TrainRuntimeExecutor:
     def prepare(self, context: RuntimeStageContext) -> StagePreparationResult:
         try:
             spec = self._workflow_spec(context=context, task_run=None)
+            plan = None
+            if context.training_strategy == "quick" and context.node.type == "train":
+                plan = self._quick_plan(context, spec)
         except Exception as exc:
             return StagePreparationResult(
                 status="failed",
@@ -217,6 +236,7 @@ class TrainRuntimeExecutor:
             )
         return StagePreparationResult(
             status="waiting_external",
+            training_plan=plan,
             message=(f"{self.runtime_name} workflow is ready for platform submission."),
             external_task=ExternalTaskIntent(
                 provider=self.provider,
@@ -230,6 +250,24 @@ class TrainRuntimeExecutor:
                 },
             ),
         )
+
+    def _quick_plan(
+        self, context: RuntimeStageContext, spec: TrainWorkflowSpec
+    ) -> TrainingPlan:
+        if spec.workflow is None or not isinstance(self.backend, TrainingSampleCounter):
+            raise TrainRuntimeError("无法核对快速验收的训练数据，请选择完整复现。")
+        path = _workflow_input_value(context.inputs.get("train_dataset"))
+        if not isinstance(path, str):
+            raise TrainRuntimeError("快速验收需要可读取的 Train 输入文件。")
+        workflow = prepare_workflow_for_submission(spec.workflow, spec=spec)
+        recipe = TrainingRecipe.from_workflow(workflow)
+        count = self.backend.training_sample_count(
+            spec, normalize_workspace_path(path), self.request_context
+        )
+        plan = recipe.plan(count, "quick", filtered=spec.direct_training_data is None)
+        if context.training_plan is not None and context.training_plan != plan:
+            raise TrainRuntimeError("本轮有效训练条数已变化，请重新发起验收。")
+        return plan
 
     def submit(
         self,
@@ -399,6 +437,13 @@ def build_train_workflow_spec(
     runtime_name: str = "Train",
     output_input_name: str = "trained_model_uri",
 ) -> TrainWorkflowSpec:
+    if (
+        context.node.type == "train"
+        and context.training_strategy == "quick"
+        and task_run is not None
+        and context.training_plan is None
+    ):
+        raise TrainRuntimeError("快速验收缺少本轮训练参数快照，无法提交。")
     project = ProjectStore(projects_root).load(
         context.project_id,
         owner_user_id=None,
@@ -422,6 +467,27 @@ def build_train_workflow_spec(
     if spec.workflow is not None:
         prepare_workflow_for_submission(spec.workflow, spec=spec)
     return spec
+
+
+def _direct_training_data(context: RuntimeStageContext) -> TrainingDataSpec | None:
+    node = context.node
+    if node.type != "train" or "direct_train_fields" not in node.config:
+        return None
+    train = context.inputs.get("train_dataset")
+    holdout = node.config.get("direct_validation_dataset")
+    if not isinstance(train, str) or not isinstance(holdout, str):
+        raise TrainRuntimeError("Direct Train needs a batch file and fixed Eval file")
+    train = normalize_workspace_path(train)
+    holdout = normalize_workspace_path(holdout)
+    validation = context.inputs.get("validation_dataset")
+    if train == holdout or (
+        isinstance(validation, str) and train == normalize_workspace_path(validation)
+    ):
+        raise TrainRuntimeError("A fixed validation file cannot be used for training")
+    return TrainingDataSpec(
+        splits={"train": train, "val": holdout},
+        train_fields=node.config["direct_train_fields"],
+    )
 
 
 def configured_train_workflow_spec(
@@ -492,6 +558,8 @@ def configured_train_workflow_spec(
         command_binding_path=_optional_string(config.get("command_binding_path")),
         template_values=_template_values(context=context, output_uri=output_uri),
         asset_sha256=dict(replay.assets) if replay is not None else {},
+        direct_training_data=_direct_training_data(context),
+        training_plan=context.training_plan,
     )
 
 
@@ -526,6 +594,8 @@ def checkpoint_training_spec(
     if upstream.node.type != "train":
         raise ValueError("Checkpoint evaluation must bind a Train node")
     training = RuntimeStageContext(
+        training_strategy=context.training_strategy,
+        training_plan=upstream.training_plan,
         project_id=context.project_id,
         release_id=context.release_id,
         graph_run_id=context.graph_run_id,
@@ -665,6 +735,8 @@ def prepare_workflow_for_submission(
             value=spec.output_uri,
         )
     normalize_wandb_builder_nodes(effective)
+    if spec.training_plan is not None:
+        TrainingRecipe.from_workflow(effective).apply(spec.training_plan)
     if spec.checkpoint_evaluation:
         retain_checkpoints_for_evaluation(effective)
     return effective

@@ -8,6 +8,11 @@ import pyarrow as pa
 import pyarrow.parquet as parquet
 import pytest
 
+from pyromind_agent_server.echomind_acquisition import (
+    AcquisitionBatch,
+    AcquisitionSimulationStore,
+    AcquisitionSource,
+)
 from pyromind_agent_server.echomind_batch_schedule import PlatformBatchScheduleRuntime
 from pyromind_agent_server.echomind_projects import (
     ProjectGraph,
@@ -231,6 +236,86 @@ def test_platform_batch_materializes_confirmed_gt_and_fixed_holdout(platform_bat
     runtime.release(receipt)
     runtime.release(receipt)
     assert calls.count(("POST", "/admin/batches/0/release")) == 1
+
+
+def test_continuous_scheduler_skips_only_matching_quick_batches(platform_batch):
+    runtime, _, receipt, *_ = platform_batch
+    store = AcquisitionSimulationStore(runtime.runs.projects_root)
+    simulation = store.create(
+        project_id=runtime.project.project.project_id,
+        request_id="quick",
+        source=AcquisitionSource(
+            train_uri="/workspace/train.jsonl",
+            val_uri="/workspace/val.jsonl",
+            image_root="/workspace/images",
+        ),
+        requested_samples=1,
+        requested_rounds=1,
+        splits=["train"],
+        auto_start_graph_run=True,
+        training_strategy="quick",
+    )
+    batch = AcquisitionBatch(index=receipt.batch_index, sample_ids=["sample"])
+    feeding = store.save(
+        simulation.model_copy(
+            update={
+                "status": "feeding",
+                "tracer_resource_id": receipt.tracer_resource_id,
+                "collecting_batch": batch,
+            }
+        )
+    )
+    assert runtime.list_ready() == []
+    sealed = store.save(
+        feeding.model_copy(
+            update={
+                "collecting_batch": None,
+                "batch_ids": ["batch-00000000"],
+                "batches": {"batch-00000000": batch},
+            }
+        )
+    )
+    assert runtime.list_ready() == []
+    store.save(sealed.model_copy(update={"tracer_resource_id": "other-tracer"}))
+    assert runtime.list_ready()[0].index == receipt.batch_index
+
+
+def test_direct_train_batch_binds_only_new_labeled_file(platform_batch):
+    runtime, config, receipt, storage, _ = platform_batch
+    train = ProjectNode(
+        id="train",
+        type="train",
+        title="Train",
+        executor="train_runtime",
+        config={
+            "train_runtime": {},
+            "direct_train_fields": {"assistant_response_field": "gt"},
+            "direct_validation_dataset": config.validation_dataset_uri,
+            "runtime_input_defaults": {"source_batch": "/workspace/history.jsonl"},
+        },
+        inputs={
+            "train_dataset": ProjectNodeInput(
+                artifact_type="dataset.messages.train",
+                schema_ref="test://source",
+                binding=ProjectNodeInputBinding(kind="run_input", name="source_batch"),
+            )
+        },
+    )
+    runtime.published = runtime.published.model_copy(update={"nodes": [train]})
+    heldout = json.loads(storage.read("/holdout.jsonl"))
+    del heldout["confirmed"]
+    heldout["images"] = ["images/val.jpg"]
+    storage.write("/holdout.jsonl", json.dumps(heldout).encode())
+    runtime.preflight(config)
+    inputs = runtime.materialize(receipt, config)
+    path = inputs["source_batch"]
+    assert isinstance(path, str) and path.endswith("/tracer-1/0/train.jsonl")
+    assert json.loads(storage.read(path))["id"] == "train-1"
+    assert storage.list(path.rsplit("/", 1)[0]) == {"train.jsonl"}
+    heldout["images"] = ["images/train.jpg"]
+    storage.write("/holdout.jsonl", json.dumps(heldout).encode())
+    with pytest.raises(BatchScheduleBlocked, match="share sample IDs or images"):
+        runtime.preflight(config)
 
 
 def test_archived_batch_release_verifies_before_deleting_and_on_retry(platform_batch):

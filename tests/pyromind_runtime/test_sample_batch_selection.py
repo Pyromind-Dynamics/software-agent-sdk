@@ -1,3 +1,4 @@
+import json
 import subprocess
 from pathlib import Path
 
@@ -9,10 +10,19 @@ from pyromind_common.platform.sample_batch import (
 )
 
 
-def _select(mount: Path, source: str, *, offset: int = 0, limit: int = 1) -> str:
+def _select(
+    mount: Path,
+    source: str,
+    *,
+    offset: int = 0,
+    limit: int = 1,
+    fields: dict[str, str] | None = None,
+) -> str:
     target = "/project-batches/request"
     result = subprocess.run(
-        sample_batch_command(str(mount), source, target, offset, limit),
+        sample_batch_command(
+            str(mount), source, target, offset, limit, train_fields=fields
+        ),
         capture_output=True,
         text=True,
         check=True,
@@ -54,6 +64,30 @@ def test_jsonl_preserves_original_rows_and_filename(tmp_path: Path) -> None:
     )
     selected = tmp_path / "project-batches" / "request" / "data" / src.name
     assert selected.read_bytes() == b'{"id":2}\n{"id":3}\n'
+
+
+def test_direct_sample_keeps_media_bound_to_the_source(tmp_path: Path) -> None:
+    folder = tmp_path / "flywheel"
+    (folder / "images").mkdir(parents=True)
+    image = folder / "images/a.jpg"
+    image.write_bytes(b"media")
+    src = folder / "batch_01.jsonl"
+    fields = {"image_field": "images", "assistant_response_field": "gt"}
+    row = {"images": ["images/a.jpg"], "gt": "<box>10,20</box>"}
+    src.write_text(json.dumps(row))
+    image.rename(folder / "original.jpg")
+    image.symlink_to(folder / "original.jpg")
+    with pytest.raises(ValueError, match="Storage"):
+        _select(tmp_path, "/flywheel/batch_01.jsonl", fields=fields)
+    image.unlink()
+    (folder / "original.jpg").rename(image)
+    path = _select(tmp_path, "/flywheel/batch_01.jsonl", fields=fields)
+    selected = tmp_path / Path(path).relative_to("/workspace")
+    assert json.loads(selected.read_text()) == {
+        **row,
+        "images": ["/workspace/flywheel/images/a.jpg"],
+    }
+    assert json.loads(src.read_text()) == row
 
 
 @pytest.mark.parametrize(

@@ -1,5 +1,5 @@
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import cast
 from unittest.mock import Mock
 from uuid import uuid4
@@ -288,6 +288,10 @@ async def test_runtime_slot_allows_retry_after_platform_rejects_gpu_request(tmp_
             "EchoMind 服务未开通",
         ),
         ("custom_runtime_script_path is required", "仍要求独立执行脚本"),
+        (
+            "Instance quota exceeded: echomind allows 5 instances, already have 5",
+            "EchoMind 实例配额已满",
+        ),
     ],
 )
 async def test_runtime_slot_can_retry_tracer_after_platform_rejection(
@@ -314,9 +318,11 @@ async def test_runtime_slot_can_retry_tracer_after_platform_rejection(
         )
 
     failed = service.store.load(project_id)
-    assert failed.status == "failed"
+    quota = message.startswith("Instance quota exceeded:")
+    assert failed.status == ("degraded" if quota else "failed")
     assert failed.error is not None and expected_error in failed.error
     assert not failed.tracer_submission_pending
+    assert failed.tracer_submitted_at is None
     assert failed.tracer is None
     assert failed.serving_inference is not None
     assert failed.serving_inference.resource_id == "inference-created"
@@ -431,6 +437,63 @@ async def test_runtime_slot_does_not_repeat_uncertain_submission(
         provider.existing_resource_id = "tracer-created"
     assert (await setup()).status == "ready"
     assert len(provider.inference_requests) == provider.created == 1
+
+
+def test_tracer_absence_needs_an_explicit_empty_filtered_page():
+    client = Mock(spec=PyroMindAPIClient)
+    client.echomind = Mock()
+    provider = EchoMindTracerProvider(client=client, cluster="us-west-1")
+    data = {"echomind_jobs": [], "pagination": {"total": 0, "offset": 0}}
+    client.echomind.get.return_value = {"data": data}
+    assert provider.confirm_tracer_absent("project")
+    assert client.echomind.get.call_args.kwargs["params"]["name"] == "project"
+    for change in ({"pagination": {}}, {"echomind_jobs": [{"name": "project"}]}):
+        client.echomind.get.return_value = {"data": {**data, **change}}
+        assert not provider.confirm_tracer_absent("project")
+
+
+async def test_tracer_recovers_once_after_confirmed_absence(tmp_path, monkeypatch):
+    project_id, release_id = str(uuid4()), str(uuid4())
+    provider = _FakeTracerProvider()
+    service = RuntimeSlotService(projects_root=tmp_path, provider=provider)
+    request = _setup_request()
+    provider.tracer_submission_error = PyroMindAPIError("unconfirmed")
+
+    async def setup():
+        return await service.setup(
+            project_id=project_id, release_id=release_id, request=request
+        )
+
+    def advance():
+        current = service.store.load(project_id)
+        now = current.updated_at + timedelta(minutes=4)
+        service.store.save(
+            current.model_copy(update={"status": "initializing", "updated_at": now})
+        )
+        monkeypatch.setattr(
+            "pyromind_agent_server.echomind_runtime_slots._utc_now", lambda: now
+        )
+
+    with pytest.raises(PyroMindAPIError):
+        await setup()
+    pending = service.store.load(project_id)
+    service.store.save(pending.model_copy(update={"tracer_submitted_at": None}))
+    advance()
+    with pytest.raises(RuntimeSlotEnsureError, match="submission is uncertain"):
+        await setup()
+    assert provider.created == 1
+    advance()
+    provider.absent = True
+    with pytest.raises(PyroMindAPIError):
+        await setup()
+    advance()
+    with pytest.raises(RuntimeSlotEnsureError, match="submission is uncertain"):
+        await setup()
+    assert provider.created == 2
+    assert len(provider.inference_requests) == 1
+    provider.existing_resource_id = "tracer-created"
+    assert (await setup()).status == "ready"
+    assert provider.created == 2
 
 
 def test_ready_runtime_slot_round_trip_persists_secret_references(tmp_path):
@@ -614,6 +677,7 @@ class _FakeTracerProvider:
         health: RuntimeHealth | None = None,
     ) -> None:
         self.existing_resource_id = existing_resource_id
+        self.absent = False
         self.health = health or RuntimeHealth(status="healthy")
         self.created = 0
         self.requests: list[EchoMindJobRequest] = []
@@ -664,6 +728,9 @@ class _FakeTracerProvider:
     def find_existing(self, name: str) -> str | None:
         del name
         return self.existing_resource_id
+
+    def confirm_tracer_absent(self, name: str) -> bool:
+        return self.absent
 
     def create(self, request: EchoMindJobRequest) -> str:
         self.created += 1

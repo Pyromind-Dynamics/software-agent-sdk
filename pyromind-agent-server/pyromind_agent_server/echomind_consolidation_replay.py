@@ -60,6 +60,7 @@ from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
     EvaluationStorageUnavailableError,
+    StorageFileDigestReader,
 )
 
 
@@ -68,6 +69,21 @@ Digest = Annotated[str, Field(pattern="^[0-9a-f]{64}$")]
 _REPLAY_WORKSPACE_UNAVAILABLE = (
     "读取或复核换批验证产物未完成，请重试并检查当前工作区连接。"
 )
+
+
+@dataclass(frozen=True)
+class ReplayAssetReader:
+    storage: Callable[[], EvaluationStorage | DatasetReplayReader]
+
+    def __call__(self, path: str) -> bytes:
+        return self.storage().read(to_storage_api_path(path))
+
+    def file_sha256(self, path: str) -> str:
+        reader = self.storage()
+        source = to_storage_api_path(path)
+        if isinstance(reader, StorageFileDigestReader):
+            return reader.file_sha256(source)
+        return hashlib.sha256(reader.read(source)).hexdigest()
 
 
 class _Verification(BaseModel):
@@ -475,6 +491,8 @@ def _read_local_replay(
         raise ValueError("Local Dataset proof is too large.")
     proof = _LocalReplay.model_validate_json(raw)
     recipe = proof.recipe
+    if context.evidence.dataset is None:
+        raise ValueError("Direct Train does not use Dataset replay runs.")
     task_id = context.evidence.dataset.task_id
     if (
         str(proof.run_id) != output.name

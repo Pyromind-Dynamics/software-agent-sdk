@@ -8,7 +8,10 @@ from uuid import uuid4
 import pytest
 from pyromind_sdk.client.base import PyroMindAPIError
 
-from pyromind_agent_server import echomind_platform_evaluator_runtime as native_runtime
+from pyromind_agent_server import (
+    echomind_platform_evaluator_runtime as native_runtime,
+    echomind_train_backend as train_backend,
+)
 from pyromind_agent_server.echomind_projects import (
     ProjectEdge,
     ProjectNode,
@@ -27,7 +30,12 @@ from pyromind_agent_server.echomind_runtime_contracts import RuntimeUpstreamTask
 from pyromind_agent_server.echomind_runtime_credentials import RuntimeCredentialStore
 from pyromind_agent_server.echomind_runtime_scheduler import RuntimeGraphScheduler
 from pyromind_agent_server.echomind_storage import canonical_sha256
-from pyromind_agent_server.echomind_train_runtime import checkpoint_training_spec
+from pyromind_agent_server.echomind_train_runtime import (
+    TrainRuntimeExecutor,
+    TrainTaskState,
+    checkpoint_training_spec,
+    prepare_workflow_for_submission,
+)
 from pyromind_common.platform.evaluation_jobs import executable_evaluation_script
 from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
 from pyromind_common.platform.paths import to_storage_api_path
@@ -35,6 +43,9 @@ from pyromind_common.tools.utils import pyromind_api_client
 
 from ..pyromind_runtime.conftest import (
     checkpoint_merge_node_schema as checkpoint_merge_node_schema,
+)
+from ..pyromind_runtime.test_training_strategy import (
+    acceptance_workflow as acceptance_workflow,
 )
 from .test_checkpoint_graph_scheduling import _ExternalExecutor
 from .test_echomind_platform_evaluator_runtime import (
@@ -218,12 +229,15 @@ def test_checkpoint_replay_uses_registered_order_or_legacy_last_step(
     training_complete(case)
     result = case.executor.poll(case.context, task)
     assert result.status == "completed"
+    assert "等待" not in result.message
     report = result.artifacts[0].payload.content
     if ranked:
+        assert "已选中 checkpoint-10" in result.message
         assert report["ranking_order"] == ["-loss", "accuracy"]
         assert report["selected_step"] == 10
         assert report["model_uri"].endswith("checkpoint-10")
     else:
+        assert "已选中" not in result.message
         assert report["model_uri"].endswith("checkpoint-20")
         assert "selected_step" not in report
 
@@ -286,6 +300,7 @@ def test_frozen_reward_compares_all_saved_checkpoints(
         assert report["model_uri"] is None and "selected_step" not in report
         return
     assert result.status == "completed"
+    assert "评测完成 2，失败 0。已选中 checkpoint-10" in result.message
     assert report["ranking_order"] == frozen["ranking_order"]
     assert report["eligible_steps"] == ([10, 20] if second_score == 0.9 else [10])
     assert report["selected_step"] == 10
@@ -510,10 +525,7 @@ def test_native_failed_lora_merge_retries_before_any_eval_submission(
     assert job.extra_params["model_path"] == merged
 
 
-def test_native_checkpoint_scheduler_overlaps_and_recovers_real_eval_engine(
-    checkpoint_evaluator,
-):
-    case = checkpoint_evaluator
+def _publish_checkpoint_graph(case):
     store = ProjectStore(case.root)
     project = store.load(case.context.project_id, owner_user_id="42")
     nodes = [case.train, case.context.node]
@@ -549,6 +561,93 @@ def test_native_checkpoint_scheduler_overlaps_and_recovers_real_eval_engine(
         )
     )
     PublicationStore(case.root).activate(release)
+    return project, release
+
+
+def test_quick_training_persists_actual_steps_for_recovered_eval(
+    checkpoint_evaluator,
+    acceptance_workflow,
+    monkeypatch,
+):
+    case = checkpoint_evaluator
+    config = case.train.config["train_runtime"]
+    config.update(
+        workflow=acceptance_workflow,
+        workflow_bindings={"nodes[1].data.config.train_data_path": "train_dataset"},
+    )
+    case.train.inputs["train_dataset"] = ProjectNodeInput(
+        artifact_type="dataset.messages.train",
+        schema_ref="echomind://schemas/messages-dataset/v1",
+        binding=ProjectNodeInputBinding(kind="run_input", name="source_batch"),
+    )
+    project, release = _publish_checkpoint_graph(case)
+    storage = Mock()
+    storage.read.return_value = b'{"confirmed":true}\n\n' * 5
+    monkeypatch.setattr(
+        train_backend, "build_runtime_storage", Mock(return_value=storage)
+    )
+    backend = train_backend.PlatformTrainWorkflowBackend()
+    monkeypatch.setattr(backend, "find_task_by_name", Mock(return_value=None))
+    submit = Mock(return_value="train-quick")
+    monkeypatch.setattr(backend, "submit_workflow", submit)
+    poll = Mock(return_value=TrainTaskState(status="running", message="running"))
+    monkeypatch.setattr(backend, "query_task", poll)
+
+    def scheduler():
+        train = TrainRuntimeExecutor(projects_root=str(case.root), backend=backend)
+        return RuntimeGraphScheduler(
+            projects_root=case.root,
+            executors={"train_runtime": train, "evaluator_runtime": case.executor},
+        )
+
+    engine = scheduler()
+    run = engine.start(
+        project=project,
+        published=release,
+        request_id="quick",
+        training_strategy="quick",
+        inputs={"source_batch": "/workspace/data/filtered.jsonl"},
+    )
+    assert run.status == "waiting_external", run.failure
+    plan = run.training_plans["train"]
+    assert (plan.sample_count, plan.steps, plan.save_steps) == (5, 3, 3)
+    spec = submit.call_args.kwargs["spec"]
+    rendered = prepare_workflow_for_submission(spec.workflow, spec=spec)
+    assert rendered["nodes"][3]["data"]["config"]["max_steps"] == 3
+    assert rendered["nodes"][2]["data"]["config"]["save_steps"] == 3
+    assert release.compute_content_sha256() == release.content_sha256
+    engine = scheduler()
+    stage = _stage_for_node(engine, project, run.run_id, "train")
+    save_checkpoint(
+        case,
+        3,
+        context=case.context.model_copy(
+            update={"graph_run_id": run.run_id, "training_strategy": "quick"}
+        ),
+        upstream=RuntimeUpstreamTask(
+            node=case.train,
+            inputs=spec.inputs,
+            stage_run_id=stage.run_id,
+            task_run=stage.task_runs[-1],
+            training_plan=plan,
+        ),
+    )
+    poll.return_value = TrainTaskState(status="succeeded", message="done")
+    run = engine.advance(project=project, published=release, run_id=run.run_id)
+    assert run.status == "succeeded", run.failure
+    assert run.training_plans == {"train": plan}
+    assert run.promotion_result["reason"] == "quick_acceptance"
+    assert run.outcome == "baseline_retained"
+    case.client.evaluations.create_run.assert_called_once()
+    submit.assert_called_once()
+    storage.read.assert_called_once_with("/data/filtered.jsonl")
+
+
+def test_native_checkpoint_scheduler_overlaps_and_recovers_real_eval_engine(
+    checkpoint_evaluator,
+):
+    case = checkpoint_evaluator
+    project, release = _publish_checkpoint_graph(case)
     train = _ExternalExecutor()
 
     def scheduler():

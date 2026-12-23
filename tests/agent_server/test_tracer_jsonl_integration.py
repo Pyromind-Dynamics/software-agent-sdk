@@ -43,14 +43,20 @@ from pyromind_agent_server.echomind_sandbox_storage import SandboxEvaluationStor
 from pyromind_agent_server.echomind_storage import read_model
 from pyromind_runtime.domain.batch_schedule import BatchReceipt
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 from tests.agent_server.test_echomind_acquisition_runtime import (
     _published_platform_inputs,
 )
 from tests.pyromind_runtime.test_project_storage import storage_setup as storage_setup
+from tests.pyromind_runtime.test_training_strategy import (
+    acceptance_workflow as acceptance_workflow,
+)
 
 
 @pytest.fixture
-def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
+def tracer_jsonl_protocol(
+    tmp_path, storage_setup, monkeypatch, source_default, direct, acceptance_workflow
+):
     mount, sandbox, binding, _ = storage_setup
     root, conversation = tmp_path / "projects", uuid4().hex
     project, original, slot = _published_platform_inputs(
@@ -94,6 +100,28 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
         )
     nodes = [dataset, *remaining, evaluation]
     edges = [*original.edges, ProjectEdge(source="train", target="evaluate")]
+    if direct:
+        train = remaining[0]
+        model = train.config["train_runtime"]["workflow"]["nodes"][0]
+        model["id"] = "model"
+        model["data"]["nodeType"] = "ModelConfigBuilderNode"
+        acceptance_workflow["nodes"].insert(0, model)
+        train.config["train_runtime"]["workflow"] = acceptance_workflow
+        train.inputs["train_dataset"] = ProjectNodeInput(
+            artifact_type="dataset.messages.train",
+            schema_ref="fixture",
+            binding=ProjectNodeInputBinding(kind="run_input", name="source_batch"),
+        )
+        train.config.update(
+            direct_train_fields={
+                "user_prompt_field": "prompt",
+                "assistant_response_field": "gt",
+            },
+            direct_validation_dataset="/workspace/data/heldout.jsonl",
+            runtime_input_defaults={"source_batch": "/workspace/history.jsonl"},
+        )
+        nodes = [train, evaluation]
+        edges = [ProjectEdge(source="train", target="evaluate")]
     published = PublishedGraph.build(
         project_id=binding.project_id,
         release_id=str(uuid4()),
@@ -262,8 +290,16 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
             )
         ),
     )
+    provisioning = []
+
+    def storage_for_tracer(*, provision_if_missing, simulation_id, **kwargs):
+        provisioning.append((simulation_id, provision_if_missing))
+        if direct and len(provisioning) == 1:
+            raise EvaluationStorageUnavailableError("Storage not ready")
+        return storage
+
     monkeypatch.setattr(
-        echomind_projects, "build_acquisition_storage", lambda **_: storage
+        echomind_projects, "build_acquisition_storage", storage_for_tracer
     )
     scheduler = RuntimeGraphScheduler(
         projects_root=root,
@@ -282,9 +318,13 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
         "_load_project",
         lambda *_args, **_kwargs: (context, project, ProjectStore(root)),
     )
+    monkeypatch.setattr(
+        echomind_projects, "_load_project", tracer_collections._load_project
+    )
     app = FastAPI()
     app.state.config = None
     app.include_router(tracer_collections.router)
+    app.include_router(echomind_projects.router)
     app.dependency_overrides[check_session_api_key] = lambda: None
     service = project_flywheel.ProjectFlywheelServices(
         projects_root=root,
@@ -321,22 +361,49 @@ def tracer_jsonl_protocol(tmp_path, storage_setup, monkeypatch, source_default):
         requests=requests,
         completed=completed,
         records=records,
+        provisioning=provisioning,
         data=data,
     )
     http.close()
 
 
+@pytest.mark.parametrize(("source_default", "direct"), [(None, False)])
+async def test_unsupported_quick_trainer_refused_before_collection(
+    tracer_jsonl_protocol,
+):
+    case = tracer_jsonl_protocol
+    pid = case.project.project.project_id
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=case.app), base_url="http://product.test"
+    ) as client:
+        response = await client.post(
+            f"/api/echomind/projects/{pid}/tracer-collections",
+            json={
+                "request_id": str(uuid4()),
+                "source_path": "/workspace/data/samples.jsonl",
+                "offset": 0,
+                "limit": 5,
+                "training_strategy": "quick",
+            },
+        )
+    assert response.status_code == 422
+    assert not case.provisioning and not case.completed
+    assert not AcquisitionSimulationStore(case.root).list(pid)
+
+
 @pytest.mark.parametrize(
-    ("selection_size", "source_default", "source_suffix"),
+    ("selection_size", "source_default", "source_suffix", "direct", "strategy"),
     [
-        (5, None, ""),
-        (10, None, ""),
-        (5, "/workspace/data/verified-input.jsonl", "/train.jsonl"),
-        (5, "/workspace/data/verified-input.jsonl/", ""),
+        (5, None, "", False, None),
+        (10, None, "", False, None),
+        (5, "/workspace/data/verified-input.jsonl", "/train.jsonl", False, None),
+        (5, "/workspace/data/verified-input.jsonl/", "", False, None),
+        (10, None, "/train.jsonl", True, "published"),
+        (10, None, "/train.jsonl", True, "quick"),
     ],
 )
 async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
-    tracer_jsonl_protocol, selection_size, source_suffix
+    tracer_jsonl_protocol, selection_size, source_suffix, direct, strategy
 ):
     case = tracer_jsonl_protocol
     pid = case.project.project.project_id
@@ -354,10 +421,23 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
                 "offset": offset,
                 "limit": selection_size,
             }
+            if strategy:
+                selection["training_strategy"] = strategy
             response = await client.post(endpoint, json=selection)
             assert response.status_code == 202, response.text
             simulation_id = response.json()["simulation_id"]
             simulation_ids.append(simulation_id)
+            assert case.provisioning[-1] == (simulation_id, True)
+            if direct and len(simulation_ids) == 1:
+                paused = simulations.load(project_id=pid, simulation_id=simulation_id)
+                assert paused.status == "paused" and not paused.attempted_sample_ids
+                resumed = await client.post(
+                    f"/api/echomind/projects/{pid}/collection-simulations/"
+                    f"{simulation_id}/resume"
+                )
+                assert resumed.status_code == 202, resumed.text
+                assert resumed.json()["status"] == "pending"
+                assert case.provisioning == [(simulation_id, True)] * 2
             async with asyncio.timeout(10):
                 while True:
                     simulation = simulations.load(
@@ -372,6 +452,7 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
                         break
                     await asyncio.sleep(0.01)
             assert simulation.status == "succeeded", simulation.error
+            assert simulation.training_strategy == (strategy or "published")
             assert simulation.source.offset == offset
             assert (
                 simulation.completed_samples == selection_size
@@ -386,7 +467,11 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
                     batch_id=batch_id,
                 )
                 assert run is not None
-                assert run.inputs["data"] == batch.input_directory + source_suffix
+                assert run.training_strategy == simulation.training_strategy
+                if strategy == "quick":
+                    assert run.outcome == "baseline_retained"
+                name = "source_batch" if direct else "data"
+                assert run.inputs[name] == batch.input_directory + source_suffix
                 rows = [
                     json.loads(line)
                     for line in case.storage.read(
@@ -445,6 +530,16 @@ async def test_jsonl_api_claims_archives_releases_and_continues_next_batch(
             repeated = await client.post(endpoint, json=selection)
             assert repeated.status_code == 202
             assert repeated.json()["simulation_id"] == simulation_id
+            changed = await client.post(
+                endpoint,
+                json={
+                    **selection,
+                    "training_strategy": "published"
+                    if strategy == "quick"
+                    else "quick",
+                },
+            )
+            assert changed.status_code == 409
             assert len(case.completed) == before
         assert len(set(simulation_ids)) == 10 // selection_size
         assert len(case.completed) == 10

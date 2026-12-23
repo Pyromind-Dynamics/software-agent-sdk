@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -31,6 +32,7 @@ from pyromind_agent_server.echomind_train_runtime import (
     TrainWorkflowSpec,
     bind_workflow_inputs,
     bind_workflow_output,
+    build_train_workflow_spec,
     prepare_workflow_for_submission,
 )
 from pyromind_runtime.domain.context import RequestContext
@@ -207,6 +209,53 @@ def test_train_executor_recovers_existing_task_without_resubmitting(tmp_path):
 
     assert submitted.provider_run_id == "existing-task"
     assert backend.submitted_spec is None
+
+
+@pytest.mark.parametrize("problem", [None, "missing_gt", "overlap", "directory"])
+def test_direct_train_checks_current_batch_before_submission(
+    tmp_path, monkeypatch, problem
+):
+    _, context, task = _train_fixture(tmp_path)
+    config = context.node.config
+    config.update(
+        workflow_bindings={"nodes[0].data.config.train_data_path": "train_dataset"},
+        direct_validation_dataset="/workspace/val.jsonl",
+        direct_train_fields={
+            "image_field": "images",
+            "user_prompt_field": "user_prompt",
+            "assistant_response_field": "gt",
+        },
+    )
+    train = "/workspace/next" if problem == "directory" else "/workspace/next.jsonl"
+    context.inputs["train_dataset"] = train
+    spec = build_train_workflow_spec(
+        projects_root=str(tmp_path), context=context, task_run=task
+    )
+    sample = {
+        "id": "heldout" if problem == "overlap" else "new",
+        "images": ["/workspace/images/new.jpg"],
+        "user_prompt": "inspect",
+        "gt": "" if problem == "missing_gt" else "A",
+    }
+    files = {
+        "/next.jsonl": json.dumps(sample).encode(),
+        "/val.jsonl": b'{"id":"heldout","images":["images/val.jpg"]}',
+    }
+    storage = SimpleNamespace(read=files.__getitem__)
+    monkeypatch.setattr(backend_module, "build_runtime_storage", lambda **_: storage)
+    monkeypatch.setattr(backend_module, "_client", lambda **_: _FakeClient())
+    submit = Mock(return_value=SimpleNamespace(task_id="direct"))
+    monkeypatch.setattr(backend_module, "submit_workflow_task", submit)
+    backend = PlatformTrainWorkflowBackend()
+    if problem:
+        with pytest.raises(RuntimeSubmissionNotAttemptedError) as failure:
+            backend.submit_workflow(spec=spec, request_context=None)
+        assert failure.value.failure_category == "validation"
+        submit.assert_not_called()
+    else:
+        assert backend.submit_workflow(spec=spec, request_context=None) == "direct"
+        workflow = submit.call_args.kwargs["workflow"]
+        assert workflow["nodes"][0]["data"]["config"]["train_data_path"] == train
 
 
 def test_platform_train_backend_binds_workflow_before_submit(monkeypatch):

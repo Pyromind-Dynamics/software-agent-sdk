@@ -10,6 +10,7 @@ from typing import Literal, Self
 from pydantic import Field, model_validator
 
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
+from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_comparison_task,
     checkpoint_eval_stage_id,
@@ -101,9 +102,57 @@ class ConsolidationStageEvidence(ContractModel):
 
 class ConsolidationEvidence(ContractModel):
     conversation_id: str
-    dataset: ConsolidationStageEvidence
+    dataset: ConsolidationStageEvidence | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     train: ConsolidationStageEvidence
     eval: ConsolidationStageEvidence
+    direct_training_data: TrainingDataSpec | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def verify_input_source(self) -> Self:
+        if (self.dataset is None) == (self.direct_training_data is None):
+            raise ValueError("Choose either a Dataset task or direct training data.")
+        return self
+
+    @property
+    def task_ids(self) -> dict[str, str]:
+        ids = {"train": self.train.task_id, "eval": self.eval.task_id}
+        if self.dataset is not None:
+            ids["dataset"] = self.dataset.task_id
+        return ids
+
+
+def _direct_training_data(
+    project: ProjectView | None,
+    receipt: WorkflowExecutionRequest | None,
+) -> TrainingDataSpec:
+    if project is None or any(
+        stage.kind == "dataset" and stage.enabled and not stage.placeholder
+        for stage in project.plan.stages
+    ):
+        raise ConsolidationEvidenceError("直连训练需要已确认的两阶段研发计划。")
+    if not receipt or not receipt.correlation or not receipt.correlation.execution:
+        raise ConsolidationEvidenceError("缺少本轮已核验的训练任务回执。")
+    ref = receipt.correlation.execution
+    task = next((t for t in project.plan.tasks if t.id == ref.task_id), None)
+    if task is None or not task.training_data:
+        raise ConsolidationEvidenceError("训练计划未声明已校验的训练文件和读取字段。")
+    spec = task.training_data
+    sources = {
+        resource.storage_path
+        for resource in project.plan.resources
+        if any(item.resource_id == resource.id for item in task.inputs)
+    }
+    path = spec.splits["train"]
+    if path not in sources or not path.lower().endswith(".jsonl"):
+        raise ConsolidationEvidenceError("直连训练需要绑定本轮确认的训练 JSONL 资源。")
+    binding = receipt.replay_binding
+    if binding and binding.original_inputs.get("train_dataset") != path:
+        raise ConsolidationEvidenceError("训练回执中的训练文件与已确认的输入不一致。")
+    return spec
 
 
 def select_consolidation_evidence(
@@ -112,6 +161,7 @@ def select_consolidation_evidence(
     approved_project: ProjectView | None = None,
     task_ids: Mapping[str, str] | None = None,
     native_evaluations: Iterable[FrozenNativeEvaluation] = (),
+    direct_train: bool = False,
 ) -> ConsolidationEvidence:
     selected = dict(task_ids or {})
     if selected.keys() - set(_STAGES) or any(
@@ -223,8 +273,22 @@ def select_consolidation_evidence(
         if missing is not None:
             raise ConsolidationWorkflowArchiveMissing(missing)
 
-    dataset = _select_stage("dataset", candidates["dataset"], selected.get("dataset"))
+    if direct_train and "dataset" in selected:
+        raise ConsolidationEvidenceError("直连训练不接受 Dataset 任务 ID。")
+    dataset = (
+        None
+        if direct_train
+        else _select_stage("dataset", candidates["dataset"], selected.get("dataset"))
+    )
     train = _select_stage("train", candidates["train"], selected.get("train"))
+    training_data = None
+    if direct_train:
+        if scoped.get(train.task_id) != "train":
+            raise ConsolidationEvidenceError("直连训练必须使用当前计划的训练任务。")
+        training_data = _direct_training_data(
+            approved_project,
+            store.load_workflow_execution_requests().get("sdk:" + train.task_id),
+        )
     native = _native_evaluation_candidates(
         store, snapshot, approved_project, train, native_evaluations
     )
@@ -241,13 +305,14 @@ def select_consolidation_evidence(
     studio_ids = [
         item.task_id
         for item in (dataset, train, evaluation)
-        if item.source != "checkpoint_evaluation"
+        if item is not None and item.source != "checkpoint_evaluation"
     ]
     if len(studio_ids) != len(set(studio_ids)):
         raise ConsolidationEvidenceError("Each stage needs a distinct platform task")
     return ConsolidationEvidence(
         conversation_id=snapshot.conversation_id,
         dataset=dataset,
+        direct_training_data=training_data,
         train=train,
         eval=evaluation,
     )
@@ -528,6 +593,8 @@ def successful_dataset_recipe_runs(
     snapshot = store.load_snapshot()
     if snapshot.conversation_id != evidence.conversation_id:
         raise ConsolidationEvidenceError("Recipe belongs to another conversation")
+    if evidence.dataset is None:
+        return []
     tasks = _successful_development_tasks(
         snapshot.external_tasks, conversation_id=evidence.conversation_id
     )

@@ -23,7 +23,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.base import PyroMindAPIError, payload_error_detail
 from pyromind_sdk.client.client import PyroMindAPIClient
 from pyromind_sdk.client.models import (
     EchoMindJobRequest,
@@ -64,6 +64,7 @@ SecretReference = Annotated[
 ]
 Endpoint = Annotated[str, StringConstraints(pattern=r"^https?://[^\s]+$")]
 _RESOURCE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,128}$"
+_TRACER_RECONCILIATION_SECONDS = 180
 RuntimeResourceId = Annotated[str, StringConstraints(pattern=_RESOURCE_ID_PATTERN)]
 _runtime_sdk_request = ContextVar("runtime_sdk_request", default=False)
 _GPU_PRODUCT_LABELS = {
@@ -303,6 +304,12 @@ class RuntimeSlot(BaseModel):
     resource_repair: ResourceRepairStatus | None = None
     serving_inference_submission_pending: bool = False
     tracer_submission_pending: bool = False
+    tracer_submitted_at: datetime | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    tracer_submission_retried: bool = Field(
+        default=False, exclude_if=lambda value: not value
+    )
     baseline: BaselineSnapshot | None = None
     batch_execution_available: bool = False
     active_release_id: str | None = Field(default=None, max_length=128)
@@ -312,6 +319,12 @@ class RuntimeSlot(BaseModel):
     active_graph_run_id: str | None = Field(default=None, max_length=128)
     error: str | None = Field(default=None, max_length=4000)
     updated_at: datetime = Field(default_factory=_utc_now)
+
+    def with_tracer_submission_time(self) -> RuntimeSlot:
+        if self.tracer_submission_pending and self.tracer_submitted_at is None:
+            # Legacy pending receipts only have the last observed update time.
+            return self.model_copy(update={"tracer_submitted_at": self.updated_at})
+        return self
 
     @model_validator(mode="after")
     def validate_ready_resources(self) -> RuntimeSlot:
@@ -363,9 +376,10 @@ class RuntimeSlotStore:
             kind="project",
         ):
             raise ValueError("runtime slot belongs to another project")
-        return slot
+        return slot.with_tracer_submission_time()
 
     def save(self, slot: RuntimeSlot) -> RuntimeSlot:
+        slot = slot.with_tracer_submission_time()
         write_model(self._path(slot.project_id), slot)
         return slot
 
@@ -400,6 +414,8 @@ class RuntimeSlotProvider(Protocol):
     def verify_batch_admin(self, *, resource_id: str, admin_key: str) -> bool: ...
 
     def find_existing(self, name: str) -> str | None: ...
+
+    def confirm_tracer_absent(self, name: str) -> bool: ...
 
     def create(self, request: EchoMindJobRequest) -> str: ...
 
@@ -586,6 +602,25 @@ class EchoMindTracerProvider:
         return None
 
     @_private_sdk_request()
+    def confirm_tracer_absent(self, name: str) -> bool:
+        # The SDK's list_page also returns zero for missing pagination metadata.
+        response = self.client.echomind.get(
+            "/echomind", params={"name": name, "page_size": 20, "page_num": 1}
+        )
+        data = response.get("data")
+        if response.get("success") is False or not isinstance(data, dict):
+            return False
+        page = data.get("pagination")
+        return (
+            isinstance(page, dict)
+            and type(page.get("total")) is int
+            and page["total"] == 0
+            and page.get("offset") == 0
+            and not page.get("has_more")
+            and data.get("echomind_jobs") == []
+        )
+
+    @_private_sdk_request()
     def create(self, request: EchoMindJobRequest) -> str:
         return self.client.echomind.create(request)
 
@@ -707,6 +742,15 @@ class RuntimeSlotService:
                         serving_inference=binding,
                         tracer=request.tracer,
                         attach_existing_tracer_id=request.attach_existing_tracer_id,
+                    ),
+                    retry_missing_tracer=(
+                        existing is not None
+                        and existing.tracer_submission_pending
+                        and existing.tracer_submitted_at is not None
+                        and not existing.tracer_submission_retried
+                        and existing.active_release_id == release_id
+                        and (_utc_now() - existing.tracer_submitted_at).total_seconds()
+                        >= _TRACER_RECONCILIATION_SECONDS
                     ),
                     access_key=key,
                     timeout_seconds=timeout_seconds,
@@ -927,6 +971,7 @@ class RuntimeSlotService:
         access_key: str,
         timeout_seconds: float,
         poll_seconds: float,
+        retry_missing_tracer: bool = False,
     ) -> RuntimeSlot:
         existing = self.store.load_optional(project_id)
         if (
@@ -979,6 +1024,10 @@ class RuntimeSlotService:
             tracer_submission_pending=existing.tracer_submission_pending
             if existing
             else False,
+            tracer_submitted_at=existing.tracer_submitted_at if existing else None,
+            tracer_submission_retried=bool(
+                existing and existing.tracer_submission_retried
+            ),
             active_release_id=release_id,
             baseline=(
                 existing.baseline
@@ -1007,7 +1056,13 @@ class RuntimeSlotService:
                 )
             )
             if tracer_resource_id is None:
-                if initializing.tracer_submission_pending:
+                retrying = initializing.tracer_submission_pending
+                if retrying and not (
+                    retry_missing_tracer
+                    and await asyncio.to_thread(
+                        self.provider.confirm_tracer_absent, _tracer_name(project_id)
+                    )
+                ):
                     raise RuntimeSlotEnsureError(
                         "The previous Tracer submission is uncertain. "
                         "Wait for the Project job to appear and try again."
@@ -1022,6 +1077,8 @@ class RuntimeSlotService:
                     initializing.model_copy(
                         update={
                             "tracer_submission_pending": True,
+                            "tracer_submitted_at": _utc_now(),
+                            "tracer_submission_retried": retrying,
                             "updated_at": _utc_now(),
                         }
                     )
@@ -1035,9 +1092,13 @@ class RuntimeSlotService:
                     rejection = _tracer_rejection(exc)
                     if rejection:
                         initializing = initializing.model_copy(
-                            update={"tracer_submission_pending": False}
+                            update={
+                                "tracer_submission_pending": False,
+                                "tracer_submitted_at": None,
+                                "tracer_submission_retried": False,
+                            }
                         )
-                        raise RuntimeSlotEnsureError(rejection) from exc
+                        raise rejection from exc
                     raise
             elif not await asyncio.to_thread(
                 self.provider.tracer_targets,
@@ -1058,6 +1119,8 @@ class RuntimeSlotService:
                     update={
                         "tracer": _tracer_runtime(tracer_resource_id, request),
                         "tracer_submission_pending": False,
+                        "tracer_submitted_at": None,
+                        "tracer_submission_retried": False,
                         "updated_at": _utc_now(),
                     }
                 )
@@ -1135,7 +1198,7 @@ class RuntimeSlotService:
                         "error": (
                             str(exc)
                             if isinstance(exc, RuntimeSlotEnsureError)
-                            else f"Tracer setup failed: {type(exc).__name__}"
+                            else _tracer_failure(exc)
                         ),
                         "updated_at": _utc_now(),
                     }
@@ -1250,32 +1313,47 @@ def _submission_was_rejected(exc: PyroMindAPIError) -> bool:
     return exc.status_code in {400, 401, 403, 404, 422, 429}
 
 
-def _tracer_rejection(exc: PyroMindAPIError) -> str | None:
-    response = exc.response if isinstance(exc.response, dict) else {}
-    error = response.get("error")
-    code = error.get("code") if isinstance(error, dict) else None
-    message = error.get("message") if isinstance(error, dict) else None
+def _tracer_failure(exc: Exception) -> str:
+    if isinstance(exc, PyroMindAPIError):
+        status = f"HTTP {exc.status_code}" if exc.status_code else "transport error"
+        return f"Tracer setup failed: {status}"
+    return f"Tracer setup failed: {type(exc).__name__}"
+
+
+def _tracer_rejection(exc: PyroMindAPIError) -> RuntimeSlotEnsureError | None:
+    code, message = payload_error_detail(exc.response)
+    quota = re.fullmatch(
+        r"Instance quota exceeded: echomind allows (\d+) instances, already have (\d+)",
+        message,
+    )
+    if quota and code == "INTERNAL_SERVER_ERROR":
+        return RuntimeResourcePending(
+            f"EchoMind 实例配额已满（{quota[2]}/{quota[1]}）。"
+            "请释放名额或扩容后继续搭建，现有 Inference 会保留。"
+        )
     if (
         code == "INTERNAL_SERVER_ERROR"
         and message == "custom_runtime_script_path is required"
     ):
-        return "当前集群的 Tracer 仍要求独立执行脚本。请升级平台以支持由 Project 调度。"
-    if (
-        code == "INTERNAL_SERVER_ERROR"
-        and isinstance(message, str)
-        and re.fullmatch(
-            r"Service echomind is not activated"
-            r"(?:\. Please activate it first\.| \(status: [a-z_]+\))",
-            message,
+        return RuntimeSlotEnsureError(
+            "当前集群的 Tracer 仍要求独立执行脚本。请升级平台以支持由 Project 调度。"
         )
+    if code == "INTERNAL_SERVER_ERROR" and re.fullmatch(
+        r"Service echomind is not activated"
+        r"(?:\. Please activate it first\.| \(status: [a-z_]+\))",
+        message,
     ):
-        return "当前集群的 EchoMind 服务未开通。请在 PyroMind 控制台开通后重试。"
+        return RuntimeSlotEnsureError(
+            "当前集群的 EchoMind 服务未开通。请在 PyroMind 控制台开通后重试。"
+        )
     if _submission_was_rejected(exc) or code in (
         "PARAM_ERROR",
         "INVALID_INSTANCE_NAME",
         "INSUFFICIENT_RESOURCES",
     ):
-        return "The platform rejected the Tracer configuration or quota."
+        return RuntimeSlotEnsureError(
+            "The platform rejected the Tracer configuration or quota."
+        )
     return None
 
 

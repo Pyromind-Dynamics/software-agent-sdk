@@ -66,7 +66,15 @@ class GraphModelReportStore:
         if records is None:
             record = self._candidate(run, stages) if run.status == "succeeded" else None
             records = [record] if record is not None else []
-        return [self._cached_candidate(record) for record in records]
+        records = [self._cached_candidate(record) for record in records]
+        if run.training_strategy == "quick":
+            return [
+                record.model_copy(
+                    update={"training_strategy": "quick", "deployment_model_uri": None}
+                )
+                for record in records
+            ]
+        return records
 
     def _cached_candidate(self, record: ModelEvaluationRecord) -> ModelEvaluationRecord:
         try:

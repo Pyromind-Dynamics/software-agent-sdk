@@ -896,6 +896,16 @@ class AcquisitionSimulationRunner:
             )
         if materialize:
             self._platform_inputs()
+            direct = direct_train_node(
+                self.published,
+                source_path=current.source.origin_uri or current.source.train_uri,
+            )
+            if direct is not None and (
+                not provided_labels or current.source.image_layout is not None
+            ):
+                raise AcquisitionPaused(
+                    "Direct training requires a labeled training JSONL file"
+                )
             if set(current.batch_ids) != current.batches.keys():
                 raise AcquisitionPaused(
                     "Existing sealed batches have no ownership receipt"
@@ -1783,18 +1793,13 @@ class AcquisitionSimulationRunner:
         batch = simulation.batches[batch_id]
         assert batch.input_directory is not None
         source_name, inputs = self._platform_inputs()
-        source_path = batch.input_directory
-        if (
-            simulation.source.input_format == "labeled_jsonl"
-            and simulation.source.image_layout is None
-        ):
-            dataset = next(
-                node for node in self.published.nodes if node.type == "dataset"
-            )
-            defaults = dataset.config.get("runtime_input_defaults")
-            default = defaults.get(source_name) if isinstance(defaults, dict) else None
-            if isinstance(default, str) and default.lower().endswith(".jsonl"):
-                source_path = str(PurePosixPath(source_path) / "train.jsonl")
+        source_path = batch_input_path(
+            self.published,
+            source_name,
+            batch.input_directory,
+            labeled_jsonl=simulation.source.input_format == "labeled_jsonl"
+            and simulation.source.image_layout is None,
+        )
         return ready.model_copy(
             update={
                 "inputs": {
@@ -1827,7 +1832,11 @@ class AcquisitionSimulationRunner:
                 tracer_resource_id=batch.tracer_resource_id,
                 batch_id=batch.batch_id,
             )
-            if existing is not None and existing.run_id not in run_ids:
+            if existing is None:
+                continue
+            if existing.training_strategy != simulation.training_strategy:
+                raise AcquisitionPaused("本批次已按另一种训练策略启动。")
+            if existing.run_id not in run_ids:
                 run_ids.append(existing.run_id)
         for run in started:
             if run.run_id not in run_ids:
@@ -1978,12 +1987,54 @@ def _sample_from_row(
     )
 
 
+def direct_train_node(
+    published: PublishedGraph, *, source_path: str | None = None
+) -> ProjectNode | None:
+    train = next(
+        (
+            node
+            for node in published.nodes
+            if node.type == "train" and "direct_train_fields" in node.config
+        ),
+        None,
+    )
+    if train is not None and source_path is not None:
+        validation = train.inputs.get("validation_dataset")
+        if not source_path.lower().endswith(".jsonl"):
+            raise AcquisitionPaused("直连训练需要带标签的 JSONL 文件。")
+        if source_path == train.config.get("direct_validation_dataset") or (
+            validation is not None and source_path == validation.binding.value
+        ):
+            raise AcquisitionPaused("不能将固定验证集用作训练批次。")
+    return train
+
+
+def batch_input_path(
+    published: PublishedGraph,
+    source_name: str,
+    directory: str,
+    *,
+    labeled_jsonl: bool = False,
+) -> str:
+    if direct_train_node(published) is not None:
+        return str(PurePosixPath(directory) / "train.jsonl")
+    if labeled_jsonl:
+        dataset = next(node for node in published.nodes if node.type == "dataset")
+        defaults = dataset.config.get("runtime_input_defaults")
+        default = defaults.get(source_name) if isinstance(defaults, dict) else None
+        if isinstance(default, str) and default.lower().endswith(".jsonl"):
+            return str(PurePosixPath(directory) / "train.jsonl")
+    return directory
+
+
 def dataset_labels_batch(published: PublishedGraph) -> bool:
     dataset = next((node for node in published.nodes if node.type == "dataset"), None)
     return dataset is not None and dataset.config.get("batch_label_source") == "dataset"
 
 
 def fixed_batch_validation(published: PublishedGraph) -> bool:
+    if direct_train_node(published) is not None:
+        return True
     dataset = next((node for node in published.nodes if node.type == "dataset"), None)
     return dataset is not None and dataset.config.get("batch_validation_source") in (
         "fixed",
@@ -1995,11 +2046,16 @@ def platform_run_inputs(
     published: PublishedGraph, slot: RuntimeSlot | None
 ) -> tuple[str, dict[str, str]]:
     dataset = next((node for node in published.nodes if node.type == "dataset"), None)
-    if dataset is None or "dataset_runtime" not in dataset.config:
-        raise AcquisitionPaused("The active release needs a platform Dataset workflow")
-    port = dataset.inputs.get("source_batch")
+    if dataset is not None and "dataset_runtime" in dataset.config:
+        port = dataset.inputs.get("source_batch")
+    elif dataset is None and (train := direct_train_node(published)) is not None:
+        port = train.inputs.get("train_dataset")
+    else:
+        raise AcquisitionPaused(
+            "The active release needs a platform Dataset workflow or direct Train input"
+        )
     if port is None or port.binding.kind != "run_input" or not port.binding.name:
-        raise AcquisitionPaused("Dataset source_batch must bind to a run input")
+        raise AcquisitionPaused("The source batch must bind to a run input")
     inputs: dict[str, str] = {}
     defaults: dict[str, str] = {}
     for node in published.nodes:
@@ -2243,6 +2299,7 @@ def _ready_batch(
     return ReadyBatch(
         tracer_resource_id=tracer_resource_id,
         batch_id=batch_id,
+        training_strategy=simulation.training_strategy,
         inputs={
             "tracer_batch": {
                 "batch_id": batch_id,

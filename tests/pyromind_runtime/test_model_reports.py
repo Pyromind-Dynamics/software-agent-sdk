@@ -199,6 +199,11 @@ def test_refresh_reads_existing_products_and_caches_summary(
     with pytest.raises(LookupError):
         service.get(str(uuid4()), candidate.candidate_id)
     assert updated.comparison_group
+    records.append(
+        updated.model_copy(
+            update={"candidate_id": str(uuid4()), "training_strategy": "quick"}
+        )
+    )
     assert service.rank(
         candidate.project_id,
         metric="pass_rate",

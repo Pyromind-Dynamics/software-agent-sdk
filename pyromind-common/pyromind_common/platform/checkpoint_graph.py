@@ -7,7 +7,9 @@ from typing import Literal
 from pyromind_common.platform.paths import to_agent_storage_path
 
 
-_TRAINERS = {"ModelTrainSFTNode", "ModelTrainDPONode", "ModelTrainGRPONode"}
+CHECKPOINT_TRAINER_TYPES = frozenset(
+    {"ModelTrainSFTNode", "ModelTrainDPONode", "ModelTrainGRPONode"}
+)
 TRAIN_SUBMISSION_DIRECTORY = ".studio-train-submissions"
 TRAIN_SUBMISSION_ENVIRONMENT = "PYROMIND_TRAIN_SUBMISSION_DIRECTORY"
 EVAL_SUBMISSION_SAVED = "Workflow submission: evaluation receipt saved"
@@ -23,7 +25,7 @@ def evaluation_submission_filename(run_id: str) -> str:
 
 def has_checkpoint_trainer(workflow: dict) -> bool:
     return any(
-        node.get("data", {}).get("nodeType") in _TRAINERS
+        node.get("data", {}).get("nodeType") in CHECKPOINT_TRAINER_TYPES
         for node in workflow.get("nodes", [])
     )
 
@@ -43,7 +45,8 @@ def _trainer_connections(
     trainers = [
         key
         for key, node in nodes.items()
-        if node["nodeType"] in _TRAINERS and (node_id is None or key == node_id)
+        if node["nodeType"] in CHECKPOINT_TRAINER_TYPES
+        and (node_id is None or key == node_id)
     ]
     if len(trainers) != 1:
         raise ValueError("Checkpoint evaluation needs exactly one supported trainer")

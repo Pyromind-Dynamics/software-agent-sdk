@@ -4,7 +4,7 @@ import asyncio
 from pathlib import Path, PurePosixPath
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from filelock import FileLock, Timeout
 
 from pyromind_agent_server.api.echomind_projects import (
@@ -15,6 +15,7 @@ from pyromind_agent_server.api.router import get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
 from pyromind_agent_server.echomind_acquisition_runtime import (
     AcquisitionPaused,
+    direct_train_node,
     platform_run_inputs,
 )
 from pyromind_agent_server.echomind_graph_runs import (
@@ -36,6 +37,7 @@ from pyromind_agent_server.echomind_sample_batch import (
     BatchSampleSelection,
     batch_sample_request_path,
     materialize_sample_batch,
+    preview_training_plan,
 )
 from pyromind_agent_server.echomind_storage import (
     ProjectLeaseTimeout,
@@ -44,6 +46,7 @@ from pyromind_agent_server.echomind_storage import (
 )
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+from pyromind_runtime.domain.training_strategy import TrainingPlan, TrainingStrategy
 from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 
 
@@ -70,7 +73,7 @@ def _start_sample_run(
     with FileLock(str(path.with_suffix(".lock")), timeout=0):
         reservation = read_model(path, BatchSampleRequest) if path.is_file() else None
         if reservation is not None and reservation.selection != selection:
-            raise HTTPException(409, "本次请求已绑定其他源路径或采样范围。")
+            raise HTTPException(409, "本次请求已绑定其他源路径、采样范围或训练策略。")
         existing = runs.find_by_request_id(pid, request_key)
         if existing is not None:
             if reservation is None or not reservation.matches_run(existing):
@@ -96,6 +99,9 @@ def _start_sample_run(
             raise HTTPException(409, "当前 Project 仍有一轮正在执行。")
         slot = RuntimeSlotStore(projects_root).load_optional(pid)
         source_name, inputs = platform_run_inputs(release, slot)
+        direct = direct_train_node(release, source_path=selection.source_path)
+        if selection.training_strategy == "quick":
+            preview_training_plan(release, selection.limit, "quick")
         if reservation is None:
             reservation = BatchSampleRequest(
                 selection=selection,
@@ -118,8 +124,11 @@ def _start_sample_run(
             output_root=output_root,
             offset=selection.offset,
             limit=selection.limit,
+            train_fields=direct.config["direct_train_fields"] if direct else None,
         )
         prepared = normalize_workspace_path(prepared)
+        if direct is not None and not prepared.lower().endswith(".jsonl"):
+            raise HTTPException(409, "直连训练需要本批次的 JSONL 文件。")
         if PurePosixPath(output_root) not in PurePosixPath(prepared).parents:
             raise HTTPException(409, "采样产物未写入本次请求的批次目录。")
         if (
@@ -139,8 +148,32 @@ def _start_sample_run(
             project=project,
             published=release,
             request_id=request_key,
+            training_strategy=selection.training_strategy,
             inputs={**inputs, source_name: prepared},
         )
+
+
+@router.get("/batch-sample-runs/preview")
+def preview_batch_sample_run(
+    project_id: str,
+    request: Request,
+    sample_count: int = Query(ge=1, le=1000),
+    training_strategy: TrainingStrategy = "quick",
+) -> TrainingPlan:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    try:
+        release = PublicationStore(store.root).load_active(project.project.project_id)
+        if (
+            project.project.lifecycle != "frozen"
+            or release.publication_mode != "production"
+            or release.release_id != project.project.active_release_id
+        ):
+            raise HTTPException(409, "请先发布正式版本。")
+        return preview_training_plan(release, sample_count, training_strategy)
+    except FileNotFoundError as exc:
+        raise HTTPException(409, "请先发布正式版本。") from exc
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 @router.post("/batch-sample-runs", response_model=GraphRun, status_code=202)

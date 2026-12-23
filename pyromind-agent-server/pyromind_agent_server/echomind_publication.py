@@ -52,14 +52,17 @@ from pyromind_agent_server.echomind_storage import (
 )
 from pyromind_agent_server.echomind_train_runtime import (
     TrainRuntimeError,
+    TrainWorkflowSpec,
     configured_train_workflow_spec,
     prepare_workflow_for_submission,
     render_workflow_template,
 )
 from pyromind_common.platform.checkpoint_graph import (
+    CHECKPOINT_TRAINER_TYPES,
     checkpoint_producer,
     training_base_model_binding,
 )
+from pyromind_common.platform.workflow_replay import ReplayBinding
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationStageEvidence,
 )
@@ -68,6 +71,7 @@ from pyromind_runtime.domain.graph_repair import (
     RuntimeGraphRepairChanges,
 )
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
+from pyromind_runtime.domain.sft_reader import training_reader
 from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     normalize_workspace_path,
@@ -1549,6 +1553,16 @@ def _preview_runtime_nodes(
                 "runtime executor."
             )
         recipe_keys = {executor, "runtime_input_defaults"}
+        if node.type == "train" and "direct_train_fields" in validation_node.config:
+            recipe_keys.update(
+                {
+                    "direct_train_fields",
+                    "direct_validation_dataset",
+                    "batch_validation_source",
+                    "batch_label_source",
+                    "fixed_validation_path",
+                }
+            )
         config = {
             key: value for key, value in node.config.items() if key not in recipe_keys
         }
@@ -2162,6 +2176,8 @@ def validate_for_publication(
         ("evaluator", "Evaluator"),
     ):
         count = len(nodes_by_type.get(node_type, []))
+        if node_type == "dataset" and count == 0:
+            continue
         if count != 1:
             issues.append(
                 PublicationIssue(
@@ -2183,7 +2199,7 @@ def validate_for_publication(
             )
         )
 
-    _validate_ports(project, issues)
+    _validate_ports(project, issues, direct="dataset" not in nodes_by_type)
     _validate_profile_topology(project, nodes_by_type, issues)
     _validate_evaluator_policies(nodes_by_type, issues)
     issues.extend(
@@ -2280,18 +2296,18 @@ def _serving_model_issues(
     return []
 
 
-def _validate_serving_model_train(train: ProjectNode) -> None:
-    config = train.config.get("train_runtime")
-    if not isinstance(config, dict) or config.get("checkpoint_evaluation") is not True:
-        raise ValueError("Train must produce checkpoints for native Eval.")
-    base_model = f"/workspace/publication-probe/{uuid4()}"
+def _render_train_probe(
+    train: ProjectNode, config: dict[str, Any], **overrides: str
+) -> tuple[TrainWorkflowSpec, dict[str, Any]]:
     inputs = {
         name: contract.binding.value
         if contract.binding.kind == "literal"
         else f"/workspace/publication-probe/{name}"
         for name, contract in train.inputs.items()
     }
-    inputs["base_model"] = base_model
+    if "direct_train_fields" in train.config:
+        inputs["train_dataset"] = f"/workspace/publication-probe/{uuid4()}.jsonl"
+    inputs.update(overrides)
     probe = "publication-probe"
     context = RuntimeStageContext(
         project_id=probe,
@@ -2304,8 +2320,17 @@ def _validate_serving_model_train(train: ProjectNode) -> None:
     spec = configured_train_workflow_spec(
         config, context=context, task_name=probe, conversation_id=probe, cluster=probe
     )
-    assert spec.workflow is not None
-    rendered = prepare_workflow_for_submission(spec.workflow, spec=spec)
+    if spec.workflow is None:
+        raise ValueError("A frozen inline Train workflow is required.")
+    return spec, prepare_workflow_for_submission(spec.workflow, spec=spec)
+
+
+def _validate_serving_model_train(train: ProjectNode) -> None:
+    config = train.config.get("train_runtime")
+    if not isinstance(config, dict) or config.get("checkpoint_evaluation") is not True:
+        raise ValueError("Train must produce checkpoints for native Eval.")
+    base_model = f"/workspace/publication-probe/{uuid4()}"
+    spec, rendered = _render_train_probe(train, config, base_model=base_model)
     binding = training_base_model_binding(rendered)
     if binding is None or binding[1] != base_model:
         raise ValueError("The rendered trainer does not use its base_model input.")
@@ -2446,7 +2471,9 @@ def _validate_workflow_wandb_config(workflow: dict[str, Any]) -> None:
         )
 
 
-def _validate_ports(project: ProjectInfo, issues: list[PublicationIssue]) -> None:
+def _validate_ports(
+    project: ProjectInfo, issues: list[PublicationIssue], *, direct: bool
+) -> None:
     nodes_by_id = {node.id: node for node in project.graph.nodes}
     train_only_datasets = {
         node.id
@@ -2462,6 +2489,16 @@ def _validate_ports(project: ProjectInfo, issues: list[PublicationIssue]) -> Non
             expected_source_port,
         ) in _REQUIRED_INPUTS.get(node.type, {}).items():
             node_input = node.inputs.get(input_name)
+            if direct and node.type == "train" and input_name == "train_dataset":
+                continue
+            if direct and input_name == "validation_dataset":
+                if (
+                    node.type == "train"
+                    and node.config.get("batch_validation_source") == "none"
+                    and node_input is None
+                ):
+                    continue
+                allowed_kinds = frozenset({"literal"})
             if (
                 train_only_datasets
                 and node.type == "train"
@@ -2607,20 +2644,99 @@ def _validate_profile_topology(
     dataset = _single_node(nodes_by_type, "dataset")
     train = _single_node(nodes_by_type, "train")
     evaluator = _single_node(nodes_by_type, "evaluator")
-    if dataset is None or train is None or evaluator is None:
+    if train is None or evaluator is None:
         return
-    expected_edges = {
-        (dataset.id, train.id),
-        (train.id, evaluator.id),
-    }
+    expected_edges = {(train.id, evaluator.id)}
+    if dataset is not None:
+        expected_edges.add((dataset.id, train.id))
+        if "direct_train_fields" in train.config:
+            issues.append(
+                PublicationIssue(
+                    code="direct_train_input_invalid",
+                    message="Train cannot consume both a raw batch and Dataset output.",
+                    node_id=train.id,
+                )
+            )
+    elif "dataset" not in nodes_by_type:
+        try:
+            _validate_direct_train(train, evaluator)
+        except (
+            AttributeError,
+            KeyError,
+            TypeError,
+            ValueError,
+            TrainRuntimeError,
+        ) as exc:
+            issues.append(
+                PublicationIssue(
+                    code="direct_train_input_invalid",
+                    message=_validation_detail(exc)[:1700],
+                    node_id=train.id,
+                )
+            )
     actual_edges = [(edge.source, edge.target) for edge in project.graph.edges]
     if len(actual_edges) != len(expected_edges) or set(actual_edges) != expected_edges:
         issues.append(
             PublicationIssue(
                 code="profile_topology_mismatch",
-                message="echomind.flywheel/v1 requires Dataset -> Train -> Evaluator",
+                message="Expected Train -> Evaluator with optional upstream Dataset.",
             )
         )
+
+
+def _validate_direct_train(train: ProjectNode, evaluator: ProjectNode) -> None:
+    batch = train.inputs.get("train_dataset")
+    if (
+        not batch
+        or not batch.required
+        or batch.binding
+        != ProjectNodeInputBinding(kind="run_input", name="source_batch")
+        or (batch.artifact_type, batch.schema_ref)
+        != _OUTPUT_CONTRACTS["train_messages"]
+        or train.config.get("batch_label_source") != "collection"
+    ):
+        raise ValueError("Direct Train must consume a labeled source_batch per run.")
+    validation = evaluator.inputs.get("validation_dataset")
+    if (
+        validation is None
+        or not validation.required
+        or validation.binding.kind != "literal"
+        or train.config.get("direct_validation_dataset") != validation.binding.value
+    ):
+        raise ValueError("Direct Train must exclude the fixed Eval validation file.")
+    train_val = train.inputs.get("validation_dataset")
+    mode = "fixed" if train_val else "none"
+    if train.config.get("batch_validation_source") != mode:
+        raise ValueError("Direct Train can only use a fixed validation file or none.")
+    config = train.config.get("train_runtime")
+    if train.executor != "train_runtime" or not isinstance(config, dict):
+        raise ValueError("Direct Train requires a frozen training workflow.")
+    replay = ReplayBinding.model_validate(config.get("replay_binding"))
+    if "train_dataset" not in replay.input_names():
+        raise ValueError("Train must declare its batch input in the replay binding.")
+    spec, rendered = _render_train_probe(train, config)
+    direct = spec.direct_training_data
+    if direct is None:
+        raise ValueError("Direct Train requires the verified training reader fields.")
+    kinds = [
+        node["data"]["nodeType"]
+        for node in rendered["nodes"]
+        if node["data"].get("nodeType") in CHECKPOINT_TRAINER_TYPES
+    ]
+    reader = training_reader(rendered, kinds[0]) if len(kinds) == 1 else None
+    if (
+        reader is None
+        or reader.paths.get("train_data_path") != direct.splits["train"]
+        or reader.paths.get("val_data_path")
+        != (train_val.binding.value if train_val else None)
+    ):
+        raise ValueError(
+            "Train must read the current batch and declared validation path."
+        )
+    if any(
+        reader.config.get(key) != field for key, field in direct.train_fields.items()
+    ):
+        raise ValueError("Train reader fields differ from the verified batch format.")
 
 
 def _validate_evaluator_policies(

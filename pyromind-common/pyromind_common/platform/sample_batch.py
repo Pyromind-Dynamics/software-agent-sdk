@@ -16,7 +16,8 @@ import tempfile
 from itertools import islice
 from pathlib import Path
 
-mount, source, target, offset, limit = sys.argv[1:]
+mount, source, target, offset, limit, fields = sys.argv[1:]
+fields = json.loads(fields)
 offset, limit = map(int, (offset, limit))
 
 def scoped(root, relative, *, exists):
@@ -49,8 +50,52 @@ def copy_entry(parent, name, destination):
     finally:
         os.close(descriptor)
 
+def image_path(value, original):
+    if not isinstance(value, str) or not value.strip() or "://" in value:
+        raise ValueError("media")
+    path = Path(value)
+    if ".." in path.parts:
+        raise ValueError("outside")
+    if path.is_absolute():
+        if not path.is_relative_to("/workspace"):
+            raise ValueError("outside")
+        path = path.relative_to("/workspace")
+    else:
+        path = original.parent.relative_to(root) / path
+    if not scoped(root, str(path), exists=True).is_file():
+        raise ValueError("media")
+    return str(Path("/workspace") / path)
+
+def training_row(line, original):
+    row = json.loads(line)
+    if not isinstance(row, dict):
+        raise ValueError("media")
+    image_key = fields.get("image_field", "images")
+    if image_key in row:
+        if not isinstance(row[image_key], list):
+            raise ValueError("media")
+        row[image_key] = [image_path(item, original) for item in row[image_key]]
+    messages = row.get(fields["messages_field"]) if "messages_field" in fields else None
+    if isinstance(messages, list):
+        for message in messages:
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, list):
+                continue
+            for block in content:
+                kind = block.get("type") if isinstance(block, dict) else None
+                if kind not in ("image", "image_url"):
+                    continue
+                ref = block.get(kind)
+                if isinstance(ref, dict):
+                    ref["url"] = image_path(ref.get("url"), original)
+                else:
+                    block[kind] = image_path(ref, original)
+    return (json.dumps(row, ensure_ascii=False) + "\\n").encode("utf-8")
+
 def select(source, original, data):
     mode = os.fstat(source).st_mode
+    if fields and (not stat.S_ISREG(mode) or original.suffix.lower() != ".jsonl"):
+        raise ValueError("jsonl")
     if stat.S_ISDIR(mode):
         with os.scandir(source) as entries:
             names = sorted(
@@ -71,7 +116,7 @@ def select(source, original, data):
             with output.open("xb") as writer:
                 rows = (line for line in reader if line.strip())
                 for row in islice(rows, offset, offset + limit):
-                    writer.write(row)
+                    writer.write(training_row(row, original) if fields else row)
                     count += 1
         if count != limit:
             raise ValueError("range")
@@ -97,6 +142,8 @@ try:
     root = Path(mount).resolve(strict=True)
     destination = scoped(root, target, exists=False)
     request = {"source": source, "offset": offset, "limit": limit}
+    if fields:
+        request["train_fields"] = fields
     if destination.is_dir():
         meta = json.loads((destination / "selection.json").read_text())
         if meta["request"] != request:
@@ -128,7 +175,7 @@ except FileNotFoundError:
     print(json.dumps({"error": "missing"}))
 except ValueError as error:
     code = str(error)
-    errors = {"outside", "unsupported", "range", "conflict"}
+    errors = {"outside", "unsupported", "range", "conflict", "media", "jsonl"}
     print(json.dumps({"error": code if code in errors else "unavailable"}))
 except OSError as error:
     code = {errno.EEXIST: "conflict", errno.ENOTEMPTY: "conflict",
@@ -137,6 +184,8 @@ except OSError as error:
 """
 
 _SELECTION_ERRORS = {
+    "jsonl": "直连训练需要带标签的 JSONL 文件。",
+    "media": "训练样本或引用的图片格式无效。",
     "range": "采集路径中的样本不足，请调整采集条数或起始组。",
     "missing": "采集路径不存在，或已选批次无法读取。",
     "outside": "采集路径或批次目录超出当前 Project 的 Storage 范围。",
@@ -148,12 +197,24 @@ _SELECTION_ERRORS = {
 @runtime_checkable
 class SampleBatchStorage(Protocol):
     def materialize_sample_batch(
-        self, *, source_path: str, output_root: str, offset: int, limit: int
+        self,
+        *,
+        source_path: str,
+        output_root: str,
+        offset: int,
+        limit: int,
+        train_fields: dict[str, str] | None = None,
     ) -> str: ...
 
 
 def sample_batch_command(
-    mount: str, source: str, target: str, offset: int, limit: int
+    mount: str,
+    source: str,
+    target: str,
+    offset: int,
+    limit: int,
+    *,
+    train_fields: dict[str, str] | None = None,
 ) -> list[str]:
     return [
         "python3",
@@ -165,6 +226,7 @@ def sample_batch_command(
         target,
         str(offset),
         str(limit),
+        json.dumps(train_fields),
     ]
 
 

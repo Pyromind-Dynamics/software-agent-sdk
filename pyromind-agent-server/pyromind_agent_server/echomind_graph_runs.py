@@ -15,6 +15,7 @@ from pyromind_agent_server.echomind_storage import (
     read_model,
     write_model,
 )
+from pyromind_runtime.domain.training_strategy import TrainingPlan, TrainingStrategy
 
 
 GraphRunStatus = Literal[
@@ -176,6 +177,10 @@ class GraphRun(BaseModel):
     request_id: str = Field(min_length=1, max_length=256)
     trigger: GraphRunTrigger
     execution_mode: GraphRunExecutionMode = "published"
+    training_strategy: TrainingStrategy = "published"
+    training_plans: dict[str, TrainingPlan] = Field(
+        default_factory=dict, exclude_if=lambda plans: not plans
+    )
     source_tracer_resource_id: str | None = Field(default=None, max_length=128)
     source_batch_id: str | None = Field(default=None, max_length=256)
     status: GraphRunStatus = "pending"
@@ -299,6 +304,7 @@ class GraphRunStore:
         trigger: GraphRunTrigger,
         inputs: dict[str, Any],
         execution_mode: GraphRunExecutionMode = "published",
+        training_strategy: TrainingStrategy = "published",
         source_tracer_resource_id: str | None = None,
         source_batch_id: str | None = None,
         training_base: GraphRunTrainingBase | None = None,
@@ -349,6 +355,7 @@ class GraphRunStore:
             request_id=request_id,
             trigger=trigger,
             execution_mode=execution_mode,
+            training_strategy=training_strategy,
             source_tracer_resource_id=source_tracer_resource_id,
             source_batch_id=source_batch_id,
             inputs=inputs,

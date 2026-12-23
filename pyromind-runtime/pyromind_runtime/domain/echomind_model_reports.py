@@ -3,6 +3,7 @@ from typing import Literal
 from pydantic import Field, FiniteFloat
 
 from pyromind_runtime.domain.base import AwareDatetime, ContractModel
+from pyromind_runtime.domain.training_strategy import TrainingStrategy
 
 
 class EvaluationRubric(ContractModel):
@@ -20,6 +21,9 @@ class ModelEvaluationRecord(ContractModel):
     release_digest: str
     round_no: int
     execution_mode: Literal["debug", "published"]
+    training_strategy: TrainingStrategy = Field(
+        default="published", exclude_if=lambda value: value == "published"
+    )
     source_batch_id: str | None = None
     model_uri: str
     deployment_model_uri: str | None = None

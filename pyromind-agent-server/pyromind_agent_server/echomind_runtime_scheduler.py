@@ -82,6 +82,7 @@ from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
     normalize_workspace_path,
 )
+from pyromind_runtime.domain.training_strategy import TrainingStrategy
 from pyromind_runtime.infrastructure.file_deployment_store import FileDeploymentStore
 
 
@@ -121,6 +122,7 @@ class ReadyBatch(BaseModel):
 
     tracer_resource_id: str = Field(min_length=1, max_length=128)
     batch_id: str = Field(min_length=1, max_length=256)
+    training_strategy: TrainingStrategy = "published"
     inputs: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -184,6 +186,7 @@ class RuntimeGraphScheduler:
         inputs: dict[str, Any],
         trigger: GraphRunTrigger = "manual",
         execution_mode: GraphRunExecutionMode = "published",
+        training_strategy: TrainingStrategy = "published",
         source_tracer_resource_id: str | None = None,
         source_batch_id: str | None = None,
     ) -> GraphRun:
@@ -227,6 +230,7 @@ class RuntimeGraphScheduler:
                     request_id=request_id,
                     trigger=trigger,
                     execution_mode=execution_mode,
+                    training_strategy=training_strategy,
                     inputs=inputs,
                     source_tracer_resource_id=source_tracer_resource_id,
                     source_batch_id=source_batch_id,
@@ -234,6 +238,8 @@ class RuntimeGraphScheduler:
                 )
             if run.lineage_recording:
                 archive_release(self.projects_root, published)
+            if run.training_strategy != training_strategy:
+                raise RuntimeSchedulerError("该请求或批次已绑定其他训练策略。")
             if run.execution_mode != execution_mode:
                 raise RuntimeSchedulerError(
                     "This request ID belongs to a different GraphRun execution mode."
@@ -816,6 +822,10 @@ class RuntimeGraphScheduler:
             node = _published_node(published, failed_stage.node_id)
             resumable_task = _credential_blocked_task(failed_stage)
             if next_inputs != run.inputs:
+                if run.training_plans:
+                    raise RuntimeSchedulerError(
+                        "快速验收已固定训练参数，请用原输入重试。"
+                    )
                 if resumable_task is not None:
                     raise RuntimeSchedulerError(
                         "Retry cannot change inputs while a platform task "
@@ -1076,6 +1086,7 @@ class RuntimeGraphScheduler:
                     request_id=f"tracer:{batch.tracer_resource_id}:{batch.batch_id}",
                     inputs=batch.inputs,
                     trigger="tracer_batch",
+                    training_strategy=batch.training_strategy,
                     source_tracer_resource_id=batch.tracer_resource_id,
                     source_batch_id=batch.batch_id,
                 )
@@ -1409,6 +1420,9 @@ class RuntimeGraphScheduler:
                 raise RuntimeSchedulerError(
                     "External stage preparation is missing task intent"
                 )
+            if prepared.training_plan is not None:
+                plans = {**run.training_plans, node.id: prepared.training_plan}
+                run = self._save_run(run.model_copy(update={"training_plans": plans}))
             task = self._new_task(
                 run=run,
                 stage=stage,
@@ -1582,6 +1596,8 @@ class RuntimeGraphScheduler:
             stage,
         )
         executor = self.executor_registry.get(stage.executor)
+        if task.requires_request_credentials:
+            task = task.model_copy(update={"requires_request_credentials": False})
         # A restart at the submission boundary must reconcile before creating again.
         uncertain = task.model_copy(update={"status": "unknown"})
         self._wait_for_task(run=run, stage=stage, task=uncertain, message=stage.message)
@@ -1592,7 +1608,7 @@ class RuntimeGraphScheduler:
             return self._wait_for_task(
                 run=run,
                 stage=stage,
-                task=task,
+                task=task.model_copy(update={"requires_request_credentials": True}),
                 message=(
                     f"{stage.node_id} is waiting for request credentials "
                     f"to submit the platform task: {exc}"
@@ -1703,6 +1719,11 @@ class RuntimeGraphScheduler:
                     "attempt": stage.attempt,
                     "inputs": inputs,
                     "implementation_digest": stage.implementation_digest,
+                    **(
+                        {"training_plan": plan.model_dump(mode="json")}
+                        if (plan := run.training_plans.get(stage.node_id))
+                        else {}
+                    ),
                 }
             ),
         )
@@ -1922,12 +1943,16 @@ class RuntimeGraphScheduler:
         stages: list[StageRun],
     ) -> GraphRun:
         try:
-            if run.execution_mode == "debug":
+            if run.execution_mode == "debug" or run.training_strategy == "quick":
                 result = RuntimeFinalization(
                     outcome="baseline_retained",
                     promotion_result={
                         "decision": "baseline_retained",
-                        "reason": "debug_run",
+                        "reason": (
+                            "quick_acceptance"
+                            if run.training_strategy == "quick"
+                            else "debug_run"
+                        ),
                     },
                 )
             else:
@@ -2044,12 +2069,15 @@ class RuntimeGraphScheduler:
                 node=train, run_inputs=run.inputs, stages=stages
             )
             upstream["candidate_model"] = RuntimeUpstreamTask(
+                training_plan=run.training_plans.get(train.id),
                 node=train,
                 inputs=train_inputs,
                 stage_run_id=training.run_id,
                 task_run=task,
             )
         return RuntimeStageContext(
+            training_strategy=run.training_strategy,
+            training_plan=run.training_plans.get(node.id),
             project_id=run.project_id,
             release_id=run.release_id,
             graph_run_id=run.run_id,

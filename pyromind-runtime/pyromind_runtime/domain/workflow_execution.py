@@ -4,6 +4,7 @@ from typing import Literal
 
 from pydantic import Field
 
+from pyromind_common.platform.checkpoint_graph import CHECKPOINT_TRAINER_TYPES
 from pyromind_common.platform.workflow_replay import ReplayBinding
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
@@ -14,15 +15,10 @@ DATASET_COMMAND_TEMPLATE_MAX_LENGTH = 20_000
 
 type BatchLabelSource = Literal["dataset", "collection"]
 
-TRAINING_NODE_TYPES = frozenset(
-    {
-        "ModelTrainSFTNode",
-        "ModelTrainDPONode",
-        "ModelTrainGRPONode",
-        "ModelTrainOPDNode",
-        "ModelTrainYoloNode",
-    }
-)
+TRAINING_NODE_TYPES = CHECKPOINT_TRAINER_TYPES | {
+    "ModelTrainOPDNode",
+    "ModelTrainYoloNode",
+}
 
 
 def workflow_contains_training_node(workflow: JsonObject) -> bool:

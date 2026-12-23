@@ -2,6 +2,7 @@ from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -14,6 +15,7 @@ from pyromind_agent_server.echomind_consolidation import (
 from pyromind_agent_server.echomind_consolidation_references import (
     consolidation_evaluation_reference,
 )
+from pyromind_agent_server.echomind_consolidation_replay import ReplayAssetReader
 from pyromind_agent_server.echomind_cutover import (
     finish_cutover_release,
     stage_cutover_release,
@@ -367,6 +369,33 @@ def context(native_setup):
     return consolidation_context(
         case.project, case.root, approved_project=case.approved
     )
+
+
+@pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)
+@pytest.mark.parametrize("evaluation_shape", ["reward"], indirect=True)
+def test_consolidation_hashes_shared_validation_without_reading_it(
+    native_setup, context
+):
+    native = context.evidence.eval.native_evaluation
+    assert native is not None
+    files = {
+        native.script_uri.removeprefix("/workspace"): native_setup.script,
+        "/reward/manifest.json": _REWARD,
+    }
+    reader = Mock(
+        read=Mock(side_effect=files.__getitem__),
+        file_sha256=Mock(return_value=sha256(_VALIDATION).hexdigest()),
+    )
+    read = ReplayAssetReader(lambda: reader)
+    consolidation_evaluation_reference(
+        None, context.evidence, native_setup.context, read_asset=read
+    )
+    reader.file_sha256.assert_called_once_with("/data/fixed.jsonl")
+    reader.file_sha256.return_value = sha256(b"changed").hexdigest()
+    with pytest.raises(ValueError, match="validation dataset"):
+        consolidation_evaluation_reference(
+            None, context.evidence, native_setup.context, read_asset=read
+        )
 
 
 @pytest.mark.parametrize("approved_evidence", ["workflow_run"], indirect=True)

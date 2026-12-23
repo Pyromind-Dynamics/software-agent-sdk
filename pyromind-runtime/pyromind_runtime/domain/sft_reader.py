@@ -1,4 +1,4 @@
-"""Recover the dataset reader and its input bindings from an archived SFT workflow."""
+"""Resolve the dataset reader and input paths of an archived trainer."""
 
 import re
 from collections.abc import Mapping
@@ -36,6 +36,12 @@ class SFTReader:
 
 
 def sft_reader(workflow: Mapping[str, object]) -> SFTReader | None:
+    return training_reader(workflow, "ModelTrainSFTNode")
+
+
+def training_reader(
+    workflow: Mapping[str, object], trainer_type: str
+) -> SFTReader | None:
     nodes, edges = workflow.get("nodes"), workflow.get("edges")
     if not isinstance(nodes, list) or not isinstance(edges, list):
         return None
@@ -68,7 +74,7 @@ def sft_reader(workflow: Mapping[str, object]) -> SFTReader | None:
         source = incoming[0].get("source")
         return source if isinstance(source, str) and source in graph else None
 
-    trainers = [i for i, d in graph.items() if d.get("nodeType") == "ModelTrainSFTNode"]
+    trainers = [i for i, d in graph.items() if d.get("nodeType") == trainer_type]
     if len(trainers) != 1:
         return None
     dataset = upstream(trainers[0], "dataset_config", "dataset_config")

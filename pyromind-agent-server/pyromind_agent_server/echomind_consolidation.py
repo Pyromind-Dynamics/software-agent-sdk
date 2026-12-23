@@ -129,7 +129,9 @@ class ConsolidationProposal(BaseModel):
         default=False, strict=True, exclude_if=lambda value: not value
     )
     evidence_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
-    dataset_runtime: JsonObject
+    dataset_runtime: JsonObject | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     train_runtime: JsonObject
     evaluator_runtime: JsonObject
 
@@ -345,13 +347,17 @@ def consolidation_context(
     evidence = select_consolidation_evidence(
         store,
         task_ids=task_ids,
+        direct_train="dataset" not in by_type,
         approved_project=approved_project,
         native_evaluations=native_consolidation_evaluations(
             conversations_root, approved_project
         ),
     )
     receipts = store.load_workflow_execution_requests()
-    dataset_receipt = receipts.get("sdk:" + evidence.dataset.task_id)
+    direct = evidence.direct_training_data
+    dataset_receipt = (
+        receipts.get("sdk:" + evidence.dataset.task_id) if evidence.dataset else None
+    )
     native = evidence.eval.native_evaluation
     eval_receipt = receipts.get("sdk:" + evidence.eval.task_id)
     eval_reference = (
@@ -362,7 +368,9 @@ def consolidation_context(
         and eval_receipt.correlation
         else None
     )
-    if dataset_receipt and dataset_receipt.dataset_recipe:
+    if direct is not None:
+        dataset_source = normalize_workspace_path(direct.splits["train"])
+    elif dataset_receipt and dataset_receipt.dataset_recipe:
         dataset_source = normalize_workspace_path(
             dataset_receipt.dataset_recipe.source_path
         )
@@ -388,7 +396,9 @@ def consolidation_context(
         "project_id": project.project.project_id,
         "evidence": evidence.model_dump(mode="json"),
         "source_graph_sha256": _source_graph_digest(project.graph),
-        "source_batch": _approved_path(by_type["dataset"], source_path=dataset_source),
+        "source_batch": _approved_path(
+            by_type["train" if direct else "dataset"], source_path=dataset_source
+        ),
         "base_model": _approved_path(by_type["train"], names={"base_model"}),
         "validation_dataset": validation_dataset,
     }
@@ -405,6 +415,12 @@ def consolidation_context(
         if validation_path
         else None
     )
+    if direct is not None:
+        if dataset_source == validation_dataset:
+            raise ValueError("训练批次不能使用 Eval 固定验证集。")
+        if direct.splits.get("val") != fixed_train:
+            raise ValueError("Train 验证文件与已确认的训练计划不符。")
+        data["train_uses_validation"] = fixed_train is not None
     if fixed_train:
         data["training_validation"] = fixed_train
     elif (
@@ -466,8 +482,11 @@ def _stages(project: ProjectInfo) -> dict[str, ProjectNode]:
     nodes = {node.type: node for node in project.graph.nodes}
     if project.project.lifecycle != "development":
         raise ValueError("Reopen the Project before preparing an execution plan.")
-    if len(project.graph.nodes) != 3 or nodes.keys() != _NODE_STAGES.keys():
-        raise ValueError("Consolidation requires one Dataset, Train and Eval stage.")
+    if len(nodes) != len(project.graph.nodes) or nodes.keys() not in (
+        _NODE_STAGES.keys(),
+        {"train", "evaluator"},
+    ):
+        raise ValueError("执行方案需要各一个 Train 和 Eval，Dataset 可选。")
     return nodes
 
 
@@ -555,7 +574,7 @@ def _stage_inputs_outputs(
     stage_nodes: dict[str, ProjectNode],
     config: JsonObject,
 ) -> tuple[dict[str, ProjectNodeInput], dict[str, ProjectNodeOutput]]:
-    dataset, train = stage_nodes["dataset"], stage_nodes["train"]
+    dataset, train = stage_nodes.get("dataset"), stage_nodes["train"]
     if kind == "dataset":
         return {
             "source_batch": ProjectNodeInput(
@@ -574,11 +593,15 @@ def _stage_inputs_outputs(
         }
     if kind == "train":
         inputs = {
-            "train_dataset": _input(
-                _TRAIN_ROWS,
-                kind="node_output",
-                node_id=dataset.id,
-                port="train_messages",
+            "train_dataset": (
+                _input(_TRAIN_ROWS, kind="run_input", name="source_batch")
+                if dataset is None
+                else _input(
+                    _TRAIN_ROWS,
+                    kind="node_output",
+                    node_id=dataset.id,
+                    port="train_messages",
+                )
             ),
             "base_model": _input(
                 _TRAINED_MODEL, kind="literal", value=context.base_model
@@ -593,16 +616,19 @@ def _stage_inputs_outputs(
         if context.train_uses_validation and (
             roles is None or "validation_dataset" in roles
         ):
-            inputs["validation_dataset"] = (
-                _input(_VAL_ROWS, kind="literal", value=context.training_validation)
-                if context.training_validation
-                else _input(
+            if context.training_validation:
+                inputs["validation_dataset"] = _input(
+                    _VAL_ROWS, kind="literal", value=context.training_validation
+                )
+            elif dataset is not None:
+                inputs["validation_dataset"] = _input(
                     _VAL_ROWS,
                     kind="node_output",
                     node_id=dataset.id,
                     port="val_messages",
                 )
-            )
+            else:
+                raise ValueError("直连训练只能绑定固定验证集。")
         return inputs, {"trained_model": _TRAINED_MODEL}
     inputs = {
         "candidate_model": _input(
@@ -636,6 +662,11 @@ def compile_consolidation(
             "The proposal is for different Project content or task evidence."
         )
     stage_nodes = _stages(project)
+    direct = context.evidence.direct_training_data
+    if ("dataset" in stage_nodes) != (proposal.dataset_runtime is not None) or (
+        "dataset" in stage_nodes
+    ) != (context.evidence.dataset is not None):
+        raise ValueError("执行方案的 Dataset 与研发阶段不一致。")
     configs = {
         "dataset": (proposal.dataset_runtime, context.evidence.dataset),
         "train": (proposal.train_runtime, context.evidence.train),
@@ -645,6 +676,8 @@ def compile_consolidation(
     for node in project.graph.nodes:
         executor = _EXECUTORS[node.type]
         config, provenance = configs[node.type]
+        if config is None or provenance is None:
+            raise ValueError(f"Missing execution evidence for {node.id}.")
         if provenance.native_evaluation is not None and config != (
             native_evaluation_runtime(provenance.native_evaluation)
         ):
@@ -687,6 +720,20 @@ def compile_consolidation(
             node_config.pop(FOLLOW_SERVING_MODEL_CONFIG, None)
             if proposal.follow_serving_model:
                 node_config[FOLLOW_SERVING_MODEL_CONFIG] = True
+        if node.type == "train" and direct is not None:
+            node_config.update(
+                {
+                    "batch_label_source": "collection",
+                    "batch_validation_source": "fixed"
+                    if context.training_validation
+                    else "none",
+                    "direct_train_fields": dict(direct.train_fields),
+                    "direct_validation_dataset": context.validation_dataset,
+                    "runtime_input_defaults": {"source_batch": context.source_batch},
+                }
+            )
+            if context.training_validation:
+                node_config["fixed_validation_path"] = context.training_validation
         if node.type == "dataset":
             for field in (
                 "batch_label_source",
@@ -762,18 +809,21 @@ def validate_consolidation_stage(
     config: JsonObject,
 ) -> JsonObject | None:
     nodes = _stages(project)
-    node = nodes["evaluator" if stage == "eval" else stage]
     receipts = {
         "dataset": context.evidence.dataset,
         "train": context.evidence.train,
         "eval": context.evidence.eval,
     }
-    native = receipts[stage].native_evaluation
+    receipt = receipts[stage]
+    if receipt is None:
+        raise ValueError("直连训练没有 Dataset 阶段。")
+    node = nodes["evaluator" if stage == "eval" else stage]
+    native = receipt.native_evaluation
     if native is not None and config != (native_evaluation_runtime(native)):
         raise ValueError("Native Eval must retain its verified scoring recipe.")
     inputs, _ = _stage_inputs_outputs(node.type, context, nodes, config)
     return _validate_stage_config(
-        node, config, inputs, receipts[stage].task_id, receipts[stage].definition_sha256
+        node, config, inputs, receipt.task_id, receipt.definition_sha256
     )
 
 

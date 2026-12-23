@@ -1,15 +1,23 @@
-"""Recognize replay inputs of an unambiguous, standard LoRA SFT workflow."""
+"""Recognize replay inputs of standard LoRA SFT and frozen Reward GRPO graphs."""
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
 
+_TRAINERS = {"ModelTrainSFTNode", "ModelTrainGRPONode"}
+_GRPO_NODES = {
+    "RewardItemBuilderCustomNode",
+    "RewardConfigBuilderNode",
+    "GRPOTrainingExtraConfigBuilderNode",
+}
 _STANDARD_NODES = {
-    "ModelTrainSFTNode",
+    *_TRAINERS,
+    *_GRPO_NODES,
     "DatasetConfigBuilderNode",
     "DatasetConfigBuilderTextNode",
     "DatasetConfigBuilderMessageNode",
@@ -129,14 +137,70 @@ def _training_input(
     return value, {}, {join.field("subpath"): "{train_dataset.storage_relative}"}
 
 
+def _has_frozen_rewards(graph: _Graph, reward: _Node) -> bool:
+    items = {
+        n.identity: n
+        for n in graph.nodes.values()
+        if n.kind == "RewardItemBuilderCustomNode"
+    }
+    connected = {
+        str(edge["source"])
+        for edge in graph.edges
+        if str(edge["target"]) == reward.identity
+        and edge.get("sourceHandle") == "reward_item"
+        and re.fullmatch(r"reward_item_[1-9][0-9]*", str(edge.get("targetHandle")))
+    }
+    if not items or items.keys() != connected:
+        return False
+    for item in items.values():
+        entry = item.config.get("entry")
+        if (
+            not isinstance(entry, str)
+            or not entry.endswith(":studio_reward")
+            or item.config.get("kwargs")
+        ):
+            return False
+    return True
+
+
+def _grpo_inputs(
+    graph: _Graph, train: _Node, dataset: _Node
+) -> dict[str, tuple[str, str]] | None:
+    reward = graph.source(
+        train.identity, "reward_config", "RewardConfigBuilderNode", "reward_config"
+    )
+    model = graph.source(
+        train.identity, "model_config", "ModelConfigBuilderNode", "model_config"
+    )
+    if (
+        reward is None
+        or model is None
+        or train.config.get("model_config")
+        or train.config.get("reward_config")
+        or graph.incoming(model.identity, "model_path")
+        or graph.incoming(dataset.identity, "val_data_path")
+    ):
+        return None
+    if not _has_frozen_rewards(graph, reward):
+        return None
+    base = _storage_path(model.config.get("model_path"))
+    if not base:
+        return None
+    inputs = {"base_model": (model.field("model_path"), base)}
+    if validation := dataset.config.get("val_data_path"):
+        path = _storage_path(validation)
+        if not path:
+            return None
+        inputs["validation_dataset"] = (dataset.field("val_data_path"), path)
+    return inputs
+
+
 def training_replay_declaration(workflow: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Describe standard LoRA SFT leaves without hashing or changing the graph."""
+    """Describe standard LoRA leaves without hashing or changing the graph."""
     graph = _graph(workflow)
     if graph is None:
         return None
-    trainers = [
-        node for node in graph.nodes.values() if node.kind == "ModelTrainSFTNode"
-    ]
+    trainers = [node for node in graph.nodes.values() if node.kind in _TRAINERS]
     if len(trainers) != 1:
         return None
     train = trainers[0]
@@ -161,10 +225,20 @@ def training_replay_declaration(workflow: Mapping[str, Any]) -> dict[str, Any] |
     if training is None:
         return None
     train_path, bindings, templates = training
+    original = {"train_dataset": train_path, "output_uri": output}
+    if train.kind == "ModelTrainGRPONode":
+        inputs = _grpo_inputs(graph, train, dataset)
+        if inputs is None:
+            return None
+        for name, (field, value) in inputs.items():
+            bindings[field] = name
+            original[name] = value
+    elif any(node.kind in _GRPO_NODES for node in graph.nodes.values()):
+        return None
     return {
         "workflow_bindings": bindings,
         "workflow_templates": {**templates, train.field("output_path"): "{output_uri}"},
-        "original_inputs": {"train_dataset": train_path, "output_uri": output},
+        "original_inputs": original,
         "output_uri": (
             "/workspace/echomind/{project_id}/{graph_run_id}/{stage_run_id}/train"
         ),

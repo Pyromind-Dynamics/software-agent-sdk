@@ -107,7 +107,8 @@ class ProjectModelReports:
                 (
                     record
                     for record in self.catalog(project_id).candidates
-                    if record.report_status == "ready"
+                    if record.training_strategy == "published"
+                    and record.report_status == "ready"
                     and record.comparison_group == comparison_group
                     and metric in record.metrics
                 ),

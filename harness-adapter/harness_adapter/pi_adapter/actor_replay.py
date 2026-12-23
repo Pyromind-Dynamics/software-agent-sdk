@@ -245,7 +245,13 @@ class RecordedActorReplayReader:
         return content
 
     def materialize_sample_batch(
-        self, *, source_path: str, output_root: str, offset: int, limit: int
+        self,
+        *,
+        source_path: str,
+        output_root: str,
+        offset: int,
+        limit: int,
+        train_fields: dict[str, str] | None = None,
     ) -> str:
         self._mounted(source_path)
         target = self._artifact_path(output_root)
@@ -258,6 +264,7 @@ class RecordedActorReplayReader:
             to_storage_api_path(output_root),
             offset,
             limit,
+            train_fields=train_fields,
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)

@@ -28,6 +28,7 @@ from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
+from pyromind_runtime.ports.storage import StorageFileDigestReader
 
 
 def native_consolidation_evaluations(
@@ -142,7 +143,12 @@ def verify_native_reward_inputs(
     if sha256(read_asset(manifest)).hexdigest() != reward["manifest_sha256"]:
         raise ValueError("The frozen Reward manifest has changed.")
     dataset = native_validation_dataset(evidence)
-    if sha256(read_asset(dataset)).hexdigest() != evidence.dataset_sha256:
+    checksum = (
+        read_asset.file_sha256(dataset)
+        if isinstance(read_asset, StorageFileDigestReader)
+        else sha256(read_asset(dataset)).hexdigest()
+    )
+    if checksum != evidence.dataset_sha256:
         raise ValueError("The frozen validation dataset has changed.")
 
 

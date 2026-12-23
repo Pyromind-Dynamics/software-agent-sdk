@@ -13,6 +13,7 @@ from pyromind_agent_server.echomind_storage import (
     read_model,
     write_model,
 )
+from pyromind_runtime.domain.training_strategy import TrainingStrategy
 
 
 AcquisitionStatus = Literal[
@@ -85,6 +86,7 @@ class AcquisitionSimulation(BaseModel):
     completed_rounds: int = Field(default=0, ge=0)
     splits: list[AcquisitionSplit] = Field(min_length=1)
     auto_start_graph_run: bool = True
+    training_strategy: TrainingStrategy = "published"
     manual_start: bool = False
     tracer_resource_id: str | None = Field(default=None, max_length=128)
     batch_ids: list[str] = Field(default_factory=list)
@@ -215,6 +217,8 @@ class AcquisitionSimulationStore:
         requested_rounds: int,
         splits: list[AcquisitionSplit],
         auto_start_graph_run: bool,
+        training_strategy: TrainingStrategy = "published",
+        release_id: str | None = None,
         model: str | None = None,
         manual_start: bool = False,
     ) -> AcquisitionSimulation:
@@ -225,11 +229,13 @@ class AcquisitionSimulationStore:
             simulation_id=str(uuid4()),
             project_id=project_id,
             request_id=request_id,
+            release_id=release_id,
             source=source,
             requested_samples=requested_samples,
             requested_rounds=requested_rounds,
             splits=splits,
             auto_start_graph_run=auto_start_graph_run,
+            training_strategy=training_strategy,
             manual_start=manual_start,
             model=model,
         )

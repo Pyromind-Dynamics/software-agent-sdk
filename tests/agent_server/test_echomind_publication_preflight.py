@@ -18,6 +18,10 @@ from pyromind_agent_server.echomind_publication import (
     compile_working_graph,
 )
 from pyromind_agent_server.echomind_storage import canonical_sha256
+from pyromind_common.platform.workflow_replay import (
+    prepare_replay_binding,
+    replay_runtime_config,
+)
 from pyromind_runtime.domain.experiment_plans import PlanRevision, WorkflowPlan
 from scripts.echomind_prepare_runtime_validation import (
     _replace_wandb_credentials_with_references,
@@ -125,6 +129,109 @@ def test_source_graph_digest_ignores_titles_without_changing_snapshot_identity(
     compiled = compile_working_graph(renamed)
     assert compiled.source_graph_digest == original.source_graph_digest
     assert compiled.content_sha256 != original.content_sha256
+
+
+def _direct_project(tmp_path, *, with_validation=False):
+    _, project = _publishable_project(tmp_path)
+    _, train, evaluator = project.graph.nodes
+    source = "/workspace/train.jsonl"
+    fixed = "/workspace/validation.jsonl"
+    fields = {"image_field": "images", "assistant_response_field": "gt"}
+    data = {"train_data_path": source}
+    validation = evaluator.inputs["validation_dataset"].model_copy(
+        update={"binding": ProjectNodeInputBinding(kind="literal", value=fixed)}
+    )
+    evaluator.inputs["validation_dataset"] = validation
+    evaluator = evaluator.model_copy(update={"executor": "evaluator_runtime"})
+    evaluator.config["evaluator_runtime"] = {"workflow_path": "/workspace/eval.py"}
+    if with_validation:
+        train.inputs["validation_dataset"] = validation
+        data["val_data_path"] = fixed
+    else:
+        train.inputs.pop("validation_dataset")
+    train.inputs["train_dataset"] = train.inputs["train_dataset"].model_copy(
+        update={
+            "binding": ProjectNodeInputBinding(kind="run_input", name="source_batch")
+        }
+    )
+    workflow = {
+        "nodes": [
+            {"id": name, "data": {"nodeType": kind, "config": config}}
+            for name, kind, config in (
+                ("reader", "DatasetConfigBuilderVisionNode", fields),
+                ("data", "DatasetConfigBuilderNode", data),
+                ("tracking", "PyroMindWandbConfigBuilderNode", {}),
+                ("train", "ModelTrainGRPONode", {"output_path": "/workspace/output"}),
+            )
+        ],
+        "edges": [
+            {"source": src, "sourceHandle": port, "target": tgt, "targetHandle": port}
+            for src, tgt, port in (
+                ("reader", "data", "dataset_kind_config"),
+                ("data", "train", "dataset_config"),
+                ("tracking", "train", "wandb_config"),
+            )
+        ],
+    }
+    replay = prepare_replay_binding(
+        workflow,
+        workflow_bindings={"nodes[1].data.config.train_data_path": "train_dataset"},
+        original_inputs={"train_dataset": source, "output_uri": "/workspace/output"},
+        output_uri="/workspace/runs/{graph_run_id}/train",
+        output_node_id="train",
+    )
+    train = train.model_copy(update={"executor": "train_runtime"})
+    train.config.update(
+        train_runtime=replay_runtime_config(workflow, replay),
+        runtime_input_defaults={"source_batch": source},
+        batch_label_source="collection",
+        batch_validation_source="fixed" if with_validation else "none",
+        direct_train_fields=fields,
+        direct_validation_dataset=fixed,
+    )
+    return ProjectInfo(
+        project=project.project,
+        graph=ProjectGraph(
+            graph_id=project.graph.graph_id,
+            project_id=project.graph.project_id,
+            nodes=[train, evaluator],
+            edges=[ProjectEdge(source=train.id, target=evaluator.id)],
+        ),
+    )
+
+
+@pytest.mark.parametrize("with_validation", [False, True])
+def test_direct_publication_uses_the_labeled_batch_and_fixed_eval(
+    tmp_path, with_validation
+):
+    project = _direct_project(tmp_path, with_validation=with_validation)
+    compiled = compile_working_graph(project, publication_mode="production")
+    assert {node.type for node in compiled.nodes} == {"train", "evaluator"}
+    assert compiled.edges == project.graph.edges
+
+
+@pytest.mark.parametrize("invalid", ["binding", "validation", "replay", "reader"])
+def test_direct_publication_rejects_mismatched_inputs(tmp_path, invalid):
+    project = _direct_project(tmp_path)
+    train, evaluator = project.graph.nodes
+    if invalid == "binding":
+        train.inputs["train_dataset"] = evaluator.inputs["validation_dataset"]
+    elif invalid == "validation":
+        train.config["direct_validation_dataset"] = "/workspace/train.jsonl"
+    elif invalid == "replay":
+        train.config["train_runtime"]["workflow_bindings"].clear()
+    else:
+        train.config["direct_train_fields"]["assistant_response_field"] = "prediction"
+    with pytest.raises(PublicationValidationError) as exc:
+        compile_working_graph(project, publication_mode="production")
+    assert "direct_train_input_invalid" in {issue.code for issue in exc.value.issues}
+
+
+def test_direct_publication_requires_train_to_eval_edge(tmp_path):
+    project = _direct_project(tmp_path)
+    project.graph.edges.clear()
+    issues = build_publication_preflight(project).issues
+    assert [issue.code for issue in issues] == ["profile_topology_mismatch"]
 
 
 def test_production_preflight_rejects_debug_executors(tmp_path):

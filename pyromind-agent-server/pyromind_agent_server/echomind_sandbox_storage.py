@@ -11,10 +11,14 @@ from uuid import UUID
 
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.models import (
+    ResourceConfig,
     SandboxExecResponse,
+    SandboxRequest,
     SandboxResponse,
     SandboxType,
+    VolumeMount,
 )
+from pyromind_sdk.client.sandbox import SandboxClient
 
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_runtime_access import (
@@ -32,6 +36,7 @@ from pyromind_agent_server.evaluation_storage import (
     build_evaluation_storage,
 )
 from pyromind_common.platform.evaluation_assets import COPY_EVALUATION_ASSETS
+from pyromind_common.tools.sandbox.definition import default_sandbox_image
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
@@ -585,6 +590,74 @@ class SandboxEvaluationStorage:
         return set(names)
 
 
+class _ProjectSandboxProvisioner:
+    def __init__(
+        self,
+        cluster: str,
+        client: Callable[[], AbstractContextManager[SandboxClient]],
+    ) -> None:
+        self.cluster = cluster
+        self.client = client
+
+    def create_or_find(self, project_id: str) -> StorageProxyConfig:
+        name = f"echomind-storage-{UUID(project_id).hex}"
+        try:
+            with self.client() as client:
+                # A create request can succeed before its response reaches us.
+                existing = [
+                    box
+                    for box in client.list()
+                    if box.type == SandboxType.CUSTOM and box.name == name
+                ]
+                if len(existing) > 1:
+                    raise StorageBindingBlocked(
+                        "发现多个同名项目沙箱，请在后台 Storage 访问中明确绑定。"
+                    )
+                box = (
+                    existing[0]
+                    if existing
+                    else client.create(
+                        SandboxRequest(
+                            name=name,
+                            sandbox_type=SandboxType.CUSTOM,
+                            image=default_sandbox_image(self.cluster),
+                            resources=ResourceConfig(cpu="4", memory="8Gi"),
+                            volume_mounts=[
+                                VolumeMount(
+                                    host_path="/workspace",
+                                    mount_path="/workspace",
+                                    read_only=False,
+                                )
+                            ],
+                        )
+                    )
+                )
+                return StorageProxyConfig(sandbox_id=box.id)
+        except StorageBindingBlocked:
+            raise
+        except Exception as exc:
+            code = exc.status_code if isinstance(exc, PyroMindAPIError) else None
+            reason = f" (HTTP {code})" if code else ""
+            raise StorageBindingBlocked(
+                f"无法确认项目 Storage 沙箱是否创建成功{reason}，"
+                "请检查登录状态、镜像和 CPU 配额后继续本次采集。"
+            ) from None
+
+    def wait_until_running(self, config: StorageProxyConfig) -> None:
+        try:
+            with self.client() as client:
+                if client.wait_for_sandbox_status(
+                    config.sandbox_id, target_status="running", timeout=600
+                ):
+                    return
+        except Exception:
+            pass
+        raise StorageBindingBlocked(
+            f"项目 Storage 沙箱 {config.sandbox_id} 尚未就绪，"
+            "请检查实例状态后继续本次采集。"
+        )
+
+
 def build_project_storage_bindings(
     *,
     projects_root: Path | str,
@@ -601,7 +674,7 @@ def build_project_storage_bindings(
     route = platform_cluster_route(project.project.cluster)
 
     @contextmanager
-    def sdk_client() -> Iterator[SandboxStorageClient]:
+    def sdk_client() -> Iterator[SandboxClient]:
         refresh_runtime_access(credential_store, project, context)
         key = (
             credential_store.load(context.user_id, route) if credential_store else None
@@ -637,7 +710,9 @@ def build_project_storage_bindings(
         return SandboxBindingVerifier(route, client_factory)
 
     return ProjectStorageBindings(
-        FileProjectStorageBindingStore(projects_root), verifier_factory
+        FileProjectStorageBindingStore(projects_root),
+        verifier_factory,
+        _ProjectSandboxProvisioner(route, sdk_client),
     )
 
 
@@ -651,7 +726,10 @@ def build_bound_evaluation_storage(
     write_prefixes: tuple[str, ...] = (),
     acquisition_simulation_id: str | None = None,
     development_proxy: StorageProxyConfig | None = None,
+    provision_if_missing: bool = False,
 ) -> EvaluationStorage | None:
+    if provision_if_missing and not acquisition_simulation_id:
+        raise ValueError("Only a collection may provision Storage")
     if write_prefixes or acquisition_simulation_id is not None:
         project = ProjectStore(Path(projects_root)).load(
             project_id, owner_user_id=context.user_id
@@ -677,7 +755,7 @@ def build_bound_evaluation_storage(
         context=context,
         credential_store=credential_store,
     )
-    if service.get(project_id, context.user_id) is None:
+    if not provision_if_missing and service.get(project_id, context.user_id) is None:
         if development_proxy is None:
             return None
         if write_prefixes:
@@ -701,7 +779,16 @@ def build_bound_evaluation_storage(
             max_read_bytes=max_read_bytes,
             require_writable_mount=False,
         )
-    binding = service.refresh(project_id, context.user_id)
+    try:
+        binding = service.refresh(
+            project_id, context.user_id, provision_if_missing=provision_if_missing
+        )
+    except StorageBindingBlocked as exc:
+        raise EvaluationStorageUnavailableError(str(exc)) from exc
+    except BlockingIOError as exc:
+        raise EvaluationStorageUnavailableError(
+            "后台 Storage 正在准备，请稍后继续本次采集。"
+        ) from exc
     if binding.status != "ready":
         raise EvaluationStorageUnavailableError(
             binding.last_error or "Project Storage binding is not ready."
@@ -739,11 +826,13 @@ def build_acquisition_storage(
     simulation_id: str,
     context: RequestContext,
     credential_store: RuntimeCredentialStore | None,
+    provision_if_missing: bool = False,
 ) -> EvaluationStorage:
     storage = build_bound_evaluation_storage(
         projects_root=projects_root,
         project_id=project_id,
         acquisition_simulation_id=simulation_id,
+        provision_if_missing=provision_if_missing,
         context=context,
         credential_store=credential_store,
         max_read_bytes=REPORT_MAX_BYTES,

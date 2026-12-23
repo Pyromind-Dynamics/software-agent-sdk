@@ -165,6 +165,8 @@ def _summary(run: GraphRun, status: str) -> dict[str, Any]:
             "round_no",
             "lineage_cluster",
             "execution_mode",
+            "training_strategy",
+            "training_plans",
             "status",
             "outcome",
             "release_id",

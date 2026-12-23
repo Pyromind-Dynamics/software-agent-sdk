@@ -127,6 +127,91 @@ def test_standard_sft_declaration_replays_only_training_inputs(training_graph, j
     assert training_graph == original
 
 
+@pytest.fixture
+def grpo_graph(training_graph):
+    training_graph["nodes"][3]["data"]["nodeType"] = "ModelTrainGRPONode"
+    for output, kind, target, port in (
+        (
+            "reward_item",
+            "RewardItemBuilderCustomNode",
+            "reward_config",
+            "reward_item_1",
+        ),
+        ("reward_config", "RewardConfigBuilderNode", "train", "reward_config"),
+        (
+            "grpo_extra_config",
+            "GRPOTrainingExtraConfigBuilderNode",
+            "train",
+            "grpo_extra_config",
+        ),
+    ):
+        config = (
+            {"entry": "/workspace/reward/studio_entry.py:studio_reward", "weight": 1}
+            if output == "reward_item"
+            else {}
+        )
+        training_graph["nodes"].append(
+            {"id": output, "data": {"nodeType": kind, "config": config}}
+        )
+        training_graph["edges"].append(
+            {
+                "source": output,
+                "sourceHandle": output,
+                "target": target,
+                "targetHandle": port,
+            }
+        )
+    return training_graph
+
+
+@pytest.mark.parametrize("validation", [False, True])
+def test_grpo_replay_preserves_reward_and_binds_model_and_data(grpo_graph, validation):
+    if not validation:
+        del grpo_graph["nodes"][0]["data"]["config"]["val_data_path"]
+    original = deepcopy(grpo_graph)
+    declaration = training_replay_declaration(grpo_graph)
+    assert declaration is not None
+    binding = prepare_replay_binding(grpo_graph, **declaration)
+    values = {
+        "train_dataset": "/workspace/next/train.jsonl",
+        "base_model": "/workspace/models/promoted",
+        "output_uri": "/workspace/next/output",
+    }
+    expected = deepcopy(original)
+    nodes = expected["nodes"]
+    nodes[0]["data"]["config"]["train_data_path"] = values["train_dataset"]
+    nodes[1]["data"]["config"]["model_path"] = values["base_model"]
+    nodes[3]["data"]["config"]["output_path"] = values["output_uri"]
+    if validation:
+        values["validation_dataset"] = "/workspace/fixed/validation.jsonl"
+        nodes[0]["data"]["config"]["val_data_path"] = values["validation_dataset"]
+    assert binding.input_names() == set(values)
+    assert render_replay_workflow(grpo_graph, binding, values) == expected
+    assert grpo_graph == original
+
+
+@pytest.mark.parametrize(
+    ("target", "port"),
+    [("model", "model_path"), ("dataset", "val_data_path"), ("train", "reward_config")],
+)
+def test_grpo_replay_rejects_overridden_inputs(grpo_graph, target, port):
+    grpo_graph["edges"].append(
+        {
+            "source": "grpo_extra_config",
+            "sourceHandle": "grpo_extra_config",
+            "target": target,
+            "targetHandle": port,
+        }
+    )
+    assert training_replay_declaration(grpo_graph) is None
+
+
+def test_grpo_replay_skips_unfrozen_reward(grpo_graph):
+    item = grpo_graph["nodes"][4]["data"]["config"]
+    item["entry"] = "/workspace/experimental.py:score"
+    assert training_replay_declaration(grpo_graph) is None
+
+
 def test_sdk_submission_carries_generated_binding_without_changing_source(
     training_graph, studio_http, direct_sdk
 ):

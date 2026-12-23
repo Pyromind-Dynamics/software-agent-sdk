@@ -116,11 +116,7 @@ def save_script_compilation(
         fresh = consolidation_context(
             current,
             conversations_root,
-            task_ids={
-                "dataset": context.evidence.dataset.task_id,
-                "train": context.evidence.train.task_id,
-                "eval": context.evidence.eval.task_id,
-            },
+            task_ids=context.evidence.task_ids,
             approved_project=context.approved_project,
         )
         review = built.review(current, fresh)
@@ -231,14 +227,21 @@ def build_script_compilation(
         request_context=request_context,
         read_asset=read_replay_file,
     )
-    dataset = _workflow_receipt(
-        tuple(store.load_workflow_execution_requests().values()),
-        evidence.dataset,
-        evidence.conversation_id,
+    direct = evidence.direct_training_data
+    if direct and (supplied.dataset_local_runs or supplied.dataset_runtime is not None):
+        raise ValueError("直连训练不接受额外的 Dataset 配方或回放记录。")
+    dataset = (
+        _workflow_receipt(
+            tuple(store.load_workflow_execution_requests().values()),
+            evidence.dataset,
+            evidence.conversation_id,
+        )
+        if evidence.dataset
+        else None
     )
-    research_receipt = dataset.dataset_recipe
+    research_receipt = dataset.dataset_recipe if dataset else None
     research_runtime = None
-    if research_receipt is not None:
+    if research_receipt is not None and dataset and evidence.dataset:
         try:
             validate_persisted_payload(research_receipt.model_dump(mode="json"))
             _verify_replay_command(deepcopy(dataset.workflow), research_receipt)
@@ -262,7 +265,9 @@ def build_script_compilation(
     )
     candidate = train.get("runtime_candidate") if isinstance(train, dict) else None
     train_runtime = candidate if isinstance(candidate, dict) else None
-    train_fields = train_reader_fields(train_runtime or {})
+    train_fields = (
+        direct.train_fields if direct else train_reader_fields(train_runtime or {})
+    )
     if supplied.dataset_local_runs:
         replay = verify_local_dataset_replays(
             context,
@@ -277,7 +282,8 @@ def build_script_compilation(
     dataset_reference = dataset_reference if isinstance(dataset_reference, dict) else {}
     dataset_runtime = replay.runtime or supplied.dataset_runtime or research_runtime
     if (
-        supplied.dataset_runtime is not None
+        evidence.dataset is not None
+        and supplied.dataset_runtime is not None
         and supplied.dataset_runtime != research_runtime
     ):
         dataset_reference = _research_runtime_reference(
@@ -294,11 +300,15 @@ def build_script_compilation(
     elif dataset_runtime is None:
         candidate = dataset_reference.get("runtime_candidate")
         dataset_runtime = candidate if isinstance(candidate, dict) else None
-    source = extract_dataset_recipe(
-        archive_workflow=dataset.workflow,
-        source_batch=context.source_batch,
-        reviewed_runtime=dataset_runtime,
-        conversation_id=evidence.conversation_id,
+    source = (
+        extract_dataset_recipe(
+            archive_workflow=dataset.workflow,
+            source_batch=context.source_batch,
+            reviewed_runtime=dataset_runtime,
+            conversation_id=evidence.conversation_id,
+        )
+        if dataset
+        else None
     )
     evaluator = consolidation_evaluation_reference(
         versions,
@@ -317,29 +327,28 @@ def build_script_compilation(
         request_context,
     )
     eval_runtime, eval_blocker = _select_eval_runtime(evaluator)
-    candidates: dict[ConsolidationStageName, JsonObject | None] = {
-        "dataset": source.runtime,
-        "train": train_runtime,
-        "eval": eval_runtime,
-    }
-    dataset_assets = replay.local_assets or (
-        research_receipt.assets if research_receipt is not None else source.assets
-    )
+    candidates: dict[ConsolidationStageName, JsonObject | None] = {}
+    workflows: JsonObject = {"train": train, "eval": evaluator}
     assets: JsonObject = {
-        "dataset": dataset_reference.get("assets")
-        or [asset.model_dump(mode="json") for asset in dataset_assets],
         "eval": evaluator.get("assets", {}),
         "train": train.get("assets", {}),
-        "research_workflows": {
-            "dataset": dataset_reference,
-            "train": train,
-            "eval": evaluator,
-        },
+        "research_workflows": workflows,
         "train_input_fields": dict(train_fields),
         "train_development_input": train.get("development_input")
         if isinstance(train, dict)
         else None,
     }
+    if source:
+        candidates["dataset"] = source.runtime
+        workflows["dataset"] = dataset_reference
+        dataset_assets = replay.local_assets or (
+            research_receipt.assets if research_receipt else source.assets
+        )
+        assets["dataset"] = dataset_reference.get("assets") or [
+            asset.model_dump(mode="json") for asset in dataset_assets
+        ]
+    candidates["train"] = train_runtime
+    candidates["eval"] = eval_runtime
     if research_receipt is not None:
         assets["dataset_research_recipe"] = research_receipt.model_dump(mode="json")
     if isinstance(dataset_reference, dict) and (
@@ -387,6 +396,7 @@ def build_script_compilation(
             if (
                 stage == "dataset"
                 and dataset_runtime is None
+                and dataset is not None
                 and dataset.dataset_recipe is not None
                 and research_receipt is None
             ):
@@ -403,6 +413,7 @@ def build_script_compilation(
             elif (
                 stage == "dataset"
                 and dataset_reference.get("runtime_blocker_code") is None
+                and source is not None
                 and source.blockers
             ):
                 blockers.extend(source.blockers)
@@ -469,30 +480,39 @@ def build_script_compilation(
             blockers=tuple(blockers),
             assets=assets,
         )
-    dataset_node = next(node for node in project.graph.nodes if node.type == "dataset")
     policy = replay.proof or research_receipt
-    label_source = (
-        policy.batch_label_source
-        if policy
-        else dataset_node.config.get("batch_label_source")
-    )
+    if direct is not None:
+        label_source = "collection"
+        fixed_path = context.training_validation
+        validation_source = "fixed" if fixed_path else "none"
+    else:
+        dataset_node = next(
+            node for node in project.graph.nodes if node.type == "dataset"
+        )
+        label_source = (
+            policy.batch_label_source
+            if policy
+            else dataset_node.config.get("batch_label_source")
+        )
+        fixed_path = policy.fixed_validation_path if policy else None
+        validation_source = (
+            "none"
+            if not train_requires_batch_validation(context, verified["train"])
+            else "fixed"
+            if fixed_path
+            else "batch"
+        )
     if label_source not in (None, "dataset", "collection"):
         raise ValueError(
             "Dataset label source must match the confirmed Project policy."
         )
     proposal = ConsolidationProposal(
         batch_label_source=label_source,
-        batch_validation_source=(
-            "none"
-            if not train_requires_batch_validation(context, verified["train"])
-            else "fixed"
-            if policy and policy.fixed_validation_path
-            else "batch"
-        ),
-        fixed_validation_path=(policy.fixed_validation_path if policy else None),
+        batch_validation_source=validation_source,
+        fixed_validation_path=fixed_path,
         follow_serving_model=follow_serving_model,
         evidence_sha256=context.evidence_sha256,
-        dataset_runtime=verified["dataset"],
+        dataset_runtime=verified.get("dataset"),
         train_runtime=verified["train"],
         evaluator_runtime=verified["eval"],
     )

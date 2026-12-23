@@ -707,13 +707,8 @@ class PlatformEvaluatorRuntimeExecutor:
         completed = sum(row["status"] == "completed" for row in reports)
         discovered = len(result.get("discovered_steps", reports))
         failed = len(result.get("failed_steps", []))
-        message = (
-            f"已发现 {discovered} 个 checkpoint，评测完成 {completed}，失败 {failed}。"
-            "等待训练保存、权重合并或其余评测完成。"
-            if discovered
-            else "等待 Train 保存 checkpoint。"
-        )
         if result["phase"] == "running":
+            message = "等待 Train 保存 checkpoint。"
             merges = [
                 state["task_id"]
                 for path in (
@@ -750,6 +745,11 @@ class PlatformEvaluatorRuntimeExecutor:
                 if reasons:
                     message += " 等待原因：" + "; ".join(reasons) + "。"
             return StagePollResult(status="running", message=message[:4000])
+        message = (
+            f"已发现 {discovered} 个 checkpoint，评测完成 {completed}，失败 {failed}。"
+        )
+        if result.get("selected_step") is not None:
+            message += f"已选中 checkpoint-{result['selected_step']}。"
         artifacts = self._checkpoint_artifacts(context, task_run, result)
         return StagePollResult(
             status="failed" if result["phase"] == "failed" else "completed",

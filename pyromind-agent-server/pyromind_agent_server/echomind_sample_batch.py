@@ -6,9 +6,15 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pyromind_agent_server.echomind_graph_runs import GraphRun
+from pyromind_agent_server.echomind_publication import PublishedGraph
 from pyromind_agent_server.echomind_storage import project_directory, read_model
 from pyromind_common.platform.sample_batch import SampleBatchStorage
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+from pyromind_runtime.domain.training_strategy import (
+    TrainingPlan,
+    TrainingRecipe,
+    TrainingStrategy,
+)
 
 
 BATCH_SAMPLE_REQUEST_PREFIX = "batch-sample:"
@@ -29,6 +35,37 @@ class BatchSampleProgress(BaseModel):
 
 class BatchSampleSelection(BatchSampleProgress):
     request_id: UUID
+    training_strategy: TrainingStrategy = "published"
+
+
+def preview_training_plan(
+    release: PublishedGraph, sample_count: int, training_strategy: TrainingStrategy
+) -> TrainingPlan:
+    filtered = any(node.type == "dataset" for node in release.nodes)
+    trainers = [node for node in release.nodes if node.type == "train"]
+    try:
+        if len(trainers) != 1:
+            raise ValueError("快速验收需要一个 Train 环节，请选择完整复现。")
+        config = trainers[0].config
+        workflow = config.get("train_runtime", config).get("workflow")
+        if not isinstance(workflow, dict):
+            raise ValueError("快速验收需要标准训练工作流，请选择完整复现。")
+        recipe = TrainingRecipe.from_workflow(workflow)
+        return recipe.plan(sample_count, training_strategy, filtered=filtered)
+    except (KeyError, TypeError, ValueError) as exc:
+        if training_strategy == "quick":
+            if isinstance(exc, ValueError):
+                raise
+            raise ValueError("无法解析训练工作流，请选择完整复现。") from exc
+        return TrainingPlan(
+            training_strategy="published",
+            sample_count=sample_count,
+            algorithm="Train",
+            filtered=filtered,
+            steps=None,
+            save_steps=None,
+            checkpoints=None,
+        )
 
 
 class BatchSampleRequest(BaseModel):
@@ -43,6 +80,7 @@ class BatchSampleRequest(BaseModel):
             run.request_id
             == f"{BATCH_SAMPLE_REQUEST_PREFIX}{self.selection.request_id}"
             and run.execution_mode == "published"
+            and run.training_strategy == self.selection.training_strategy
             and run.trigger == "manual"
             and run.release_id == self.release_id
             and run.release_digest == self.release_digest
@@ -82,10 +120,24 @@ def read_run_sample_batch(
 
 
 def materialize_sample_batch(
-    *, storage: object, source_path: str, output_root: str, offset: int, limit: int
+    *,
+    storage: object,
+    source_path: str,
+    output_root: str,
+    offset: int,
+    limit: int,
+    train_fields: dict[str, str] | None = None,
 ) -> str:
     if not isinstance(storage, SampleBatchStorage):
         raise ValueError("当前 Project 的 Storage 工作区不可用，无法准备采集批次。")
+    if train_fields:
+        return storage.materialize_sample_batch(
+            source_path=source_path,
+            output_root=output_root,
+            offset=offset,
+            limit=limit,
+            train_fields=train_fields,
+        )
     return storage.materialize_sample_batch(
         source_path=source_path, output_root=output_root, offset=offset, limit=limit
     )

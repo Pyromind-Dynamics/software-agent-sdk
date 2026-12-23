@@ -566,6 +566,8 @@ class ProjectFlywheelServices:
 
     def _candidate(self, project_id: str, candidate_id: str) -> DeploymentCandidate:
         report = self.report_service.get(project_id, candidate_id)
+        if report.training_strategy == "quick":
+            raise ValueError("快速验收的模型仅供流程验证，不能部署。")
         if (
             report.execution_mode != "published"
             or not report.evaluation_completed

@@ -180,8 +180,10 @@ SFT 冷启动后，模型已能产生有意义的候选且剩余质量差异可�
 评测 run、预测摘要和样本用途；已有合适的校准预测直接复用，缺失部分才补推理。
 独立测试集保持测试用途。
 
-奖励就绪后，在同一 Project 内准备下一轮 Dataset → Train → Eval 计划。
-Dataset 复用适用的数据源、清洗结果和划分，按本轮 reader 与 Reward 约定导出；
+奖励就绪后，在同一 Project 内按实际需求规划下一轮。已验证的带标注 JSONL
+可由 Train 直接读取时，使用 Train → Eval，将 source_batch 绑定到训练文件资源，
+training_data.splits.train 指向同一文件。固定验证集独立绑定，不能作为训练批次。
+需要清洗、转换、标注或筛选时使用 Dataset → Train → Eval，按本轮 reader 与 Reward 约定导出；
 Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用同版 Reward、同一评测集
 比较本轮起点和 RL 候选。奖励变化时按 [Reward 复核与基模重评](../rubric-elicitation/SKILL.md#冻结和计划) 绑定新版本和对应基线。
 新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物；技术修复递增原任务 attempt。

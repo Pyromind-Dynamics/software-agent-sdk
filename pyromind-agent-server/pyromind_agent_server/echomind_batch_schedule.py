@@ -14,11 +14,15 @@ import httpx
 import pyarrow.parquet as parquet
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 
+from pyromind_agent_server.echomind_acquisition import AcquisitionSimulationStore
 from pyromind_agent_server.echomind_acquisition_runtime import (
     TracerBatchMaterializer,
+    batch_input_path,
+    direct_train_node,
     platform_run_inputs,
 )
 from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
+from pyromind_agent_server.echomind_direct_training import check_fixed_holdout
 from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
 from pyromind_agent_server.echomind_projects import ProjectInfo
 from pyromind_agent_server.echomind_publication import PublishedGraph
@@ -155,7 +159,21 @@ class PlatformBatchScheduleRuntime:
             if type(index) is not int or index < 0:
                 raise BatchScheduleBlocked("Tracer returned an invalid batch identity.")
             ready.append(ReadyProjectBatch(batch_id=f"batch-{index:08d}", index=index))
-        return ready
+        if not ready:
+            return []
+        # The Tracer can seal a batch before its simulation records the claim.
+        reserved: set[int] = set()
+        simulations = AcquisitionSimulationStore(self.runs.projects_root)
+        for simulation in simulations.list(self.project.project.project_id):
+            if (
+                simulation.training_strategy != "quick"
+                or simulation.tracer_resource_id != self.tracer_resource_id
+            ):
+                continue
+            if simulation.collecting_batch is not None:
+                reserved.add(simulation.collecting_batch.index)
+            reserved.update(batch.index for batch in simulation.batches.values())
+        return [item for item in ready if item.index not in reserved]
 
     def claim(self, receipt: BatchReceipt) -> None:
         response = self._request("POST", f"/admin/batches/{receipt.batch_index}/claim")
@@ -214,26 +232,29 @@ class PlatformBatchScheduleRuntime:
                 "The sealed batch has no completed training samples."
             )
         train_rows = [selected[key].dataset_row() for key in sorted(selected)]
-        val_rows = [sample.dataset_row() for sample in validation]
         conversation = UUID(self.project.project.conversation_id).hex
         directory = (
             f"/workspace/.pyromind-agent/{conversation}/project-batches/"
             f"{self.tracer_resource_id}/{receipt.batch_index}"
         )
-        TracerBatchMaterializer(storage).write(
-            directory=directory, rows={"train": train_rows, "val": val_rows}
-        )
         source_name, defaults = platform_run_inputs(self.published, self.slot)
+        source_path = batch_input_path(self.published, source_name, directory)
+        TracerBatchMaterializer(storage).write(
+            directory=directory,
+            rows={"train": train_rows, "val": validation}
+            if source_path == directory
+            else {"train": train_rows},
+        )
         return {
             **defaults,
-            source_name: directory,
+            source_name: source_path,
             "tracer_batch": {
                 "resource_id": receipt.tracer_resource_id,
                 "batch_index": receipt.batch_index,
                 "batch_id": receipt.batch_id,
                 "confirmed_source_sha256": canonical_sha256(train_rows),
                 "validation_dataset_uri": config.validation_dataset_uri,
-                "validation_sha256": canonical_sha256(val_rows),
+                "validation_sha256": canonical_sha256(validation),
             },
         }
 
@@ -358,14 +379,13 @@ class PlatformBatchScheduleRuntime:
 
     def _samples(
         self, config: BatchScheduleConfig
-    ) -> tuple[dict[str, ConfirmedBatchSample], list[ConfirmedBatchSample]]:
+    ) -> tuple[dict[str, ConfirmedBatchSample], list[JsonObject]]:
         storage = self._storage()
         if not config.source_manifest_uri or not config.validation_dataset_uri:
             raise BatchScheduleBlocked(
                 "Confirmed ground truth and fixed holdout paths are required."
             )
         training = _read_samples(storage, config.source_manifest_uri)
-        validation = _read_samples(storage, config.validation_dataset_uri)
         if any(sample.task_id is None for sample in training):
             raise BatchScheduleBlocked(
                 "Confirmed training samples must declare the Tracer task_id."
@@ -377,6 +397,22 @@ class PlatformBatchScheduleRuntime:
             raise BatchScheduleBlocked(
                 "Confirmed ground truth contains duplicate task IDs."
             )
+        direct = direct_train_node(self.published)
+        if direct is not None:
+            if config.validation_dataset_uri != direct.config.get(
+                "direct_validation_dataset"
+            ):
+                raise BatchScheduleBlocked("Use the release's fixed Eval dataset.")
+            try:
+                return keyed, check_fixed_holdout(
+                    storage,
+                    (sample.dataset_row() for sample in training),
+                    train_path=config.source_manifest_uri,
+                    holdout_path=config.validation_dataset_uri,
+                )
+            except (ValueError, EvaluationStorageMissingError) as exc:
+                raise BatchScheduleBlocked(f"Invalid fixed Eval data: {exc}") from exc
+        validation = _read_samples(storage, config.validation_dataset_uri)
         train_ids = {sample.id for sample in training}
         val_ids = {sample.id for sample in validation}
         train_images = {path for sample in training for path in sample.images}
@@ -385,7 +421,7 @@ class PlatformBatchScheduleRuntime:
             raise BatchScheduleBlocked(
                 "Training and fixed validation data share sample IDs or images."
             )
-        return keyed, validation
+        return keyed, [sample.dataset_row() for sample in validation]
 
     def _storage(self) -> EvaluationStorage:
         if self.storage is None:

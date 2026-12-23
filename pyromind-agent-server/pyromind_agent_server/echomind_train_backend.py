@@ -21,6 +21,10 @@ from pyromind_sdk.client.models import TrainingTaskResponse
 
 from harness_adapter.workflow_submission import PlatformWorkflowSubmission
 from pyromind_agent_server.accepted_workflow import read_accepted_workflow
+from pyromind_agent_server.echomind_direct_training import (
+    training_rows,
+    verify_direct_training,
+)
 from pyromind_agent_server.echomind_lineage_submission import record_prepared_workflow
 from pyromind_agent_server.echomind_runtime_access import platform_request_token
 from pyromind_agent_server.echomind_runtime_contracts import (
@@ -217,10 +221,8 @@ class PlatformTrainWorkflowBackend:
                     workflow,
                     spec=spec,
                 )
-            if spec.asset_sha256:
-                self._verify_assets(
-                    spec, request_context, self._access_key(spec, request_context)
-                )
+            if spec.asset_sha256 or spec.direct_training_data is not None:
+                self._verify_storage_inputs(spec, request_context)
             record_prepared_workflow(
                 workflow, task_name=spec.task_name, context=request_context
             )
@@ -273,23 +275,38 @@ class PlatformTrainWorkflowBackend:
             client.close()
         return str(response.task_id)
 
-    def _verify_assets(
+    def _input_storage(
+        self, spec: TrainWorkflowSpec, context: RequestContext | None
+    ) -> WorkflowStorageReader:
+        return build_runtime_storage(
+            spec=spec,
+            request_context=context,
+            access_key=self._access_key(spec, context),
+            projects_root=self.projects_root,
+            credential_store=self.credential_store,
+            recorded_storage=self.recorded_storage,
+        )
+
+    def training_sample_count(
+        self, spec: TrainWorkflowSpec, path: str, context: RequestContext | None
+    ) -> int:
+        return len(training_rows(self._input_storage(spec, context), path))
+
+    def _verify_storage_inputs(
         self,
         spec: TrainWorkflowSpec,
         request_context: RequestContext | None,
-        access_key: str | None,
     ) -> None:
-        if not spec.asset_sha256:
-            return
         try:
-            storage = build_runtime_storage(
-                spec=spec,
-                request_context=request_context,
-                access_key=access_key,
-                projects_root=self.projects_root,
-                credential_store=self.credential_store,
-                recorded_storage=self.recorded_storage,
-            )
+            storage = self._input_storage(spec, request_context)
+            if spec.direct_training_data is not None:
+                try:
+                    verify_direct_training(storage, spec.direct_training_data)
+                except (ValueError, EvaluationStorageMissingError) as exc:
+                    raise RuntimeSubmissionNotAttemptedError(
+                        f"Direct Train batch verification failed: {exc}",
+                        failure_category="validation",
+                    ) from exc
             for path, expected in spec.asset_sha256.items():
                 if not path.startswith("/workspace/") or not re.fullmatch(
                     r"[a-f0-9]{64}", expected
@@ -308,7 +325,7 @@ class PlatformTrainWorkflowBackend:
             raise
         except Exception:
             raise RuntimeSubmissionNotAttemptedError(
-                "Frozen workflow assets are unavailable; "
+                "Workflow inputs or frozen assets are unavailable; "
                 "no platform task was submitted."
             ) from None
 

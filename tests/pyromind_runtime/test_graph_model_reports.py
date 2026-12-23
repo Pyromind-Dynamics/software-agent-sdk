@@ -573,6 +573,33 @@ def test_partial_checkpoint_catalog_preserves_successful_siblings(
         api._candidate(case.project_id, case.run_id)
 
 
+def test_quick_checkpoint_keeps_archive_but_cannot_deploy(checkpoint_candidates):
+    case = checkpoint_candidates
+    case.save(case.reports[:1], "succeeded")
+    run = case.store.runs.load(project_id=case.project_id, run_id=case.run_id)
+    case.store.runs.save(run.model_copy(update={"training_strategy": "quick"}))
+    api = ProjectFlywheelServices(
+        projects_root=case.root,
+        conversations_dir=case.root / "conversations",
+        credential_store=None,
+        cipher=None,
+    )
+    (record,) = api.report_service.catalog(case.project_id).candidates
+    assert record.training_strategy == "quick"
+    assert record.deployment_model_uri is None
+    storage = Mock()
+    storage.read.return_value = b'{"accuracy":0.75}'
+    assert api._report_archived(case.project_id, case.run_id, storage)
+    cached = api.report_service.get(case.project_id, record.candidate_id)
+    assert cached.evaluation_completed and cached.metrics == {"accuracy": 0.75}
+    assert cached.deployment_model_uri is None
+    detail = get_lineage_run(case.root, case.project_id, case.run_id)
+    assert detail["run"]["training_strategy"] == "quick"
+    assert detail["report_candidate_id"] == record.candidate_id
+    with pytest.raises(ValueError, match="快速验收"):
+        api._candidate(case.project_id, record.candidate_id)
+
+
 def test_checkpoint_retry_keeps_candidate_ids_and_successful_cached_metrics(
     checkpoint_candidates,
 ):

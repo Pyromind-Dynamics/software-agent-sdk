@@ -14,6 +14,7 @@ from pyromind_agent_server.echomind_graph_runs import (
 from pyromind_agent_server.echomind_projects import ProjectNode
 from pyromind_agent_server.echomind_stage_executors import StageArtifactPayload
 from pyromind_agent_server.echomind_stage_runs import StageRun
+from pyromind_runtime.domain.training_strategy import TrainingPlan, TrainingStrategy
 
 
 PreparationStatus = Literal["completed", "waiting_external", "failed"]
@@ -62,6 +63,7 @@ class StagePreparationResult(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     artifacts: list[RuntimeArtifact] = Field(default_factory=list)
     external_task: ExternalTaskIntent | None = None
+    training_plan: TrainingPlan | None = None
     failure_category: FailureCategory = "external"
     error: str | None = Field(default=None, max_length=4000)
 
@@ -119,6 +121,7 @@ class StageCancellationResult(BaseModel):
 class RuntimeUpstreamTask(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    training_plan: TrainingPlan | None = None
     node: ProjectNode
     inputs: dict[str, Any] = Field(default_factory=dict)
     stage_run_id: str
@@ -128,6 +131,8 @@ class RuntimeUpstreamTask(BaseModel):
 class RuntimeStageContext(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    training_strategy: TrainingStrategy = "published"
+    training_plan: TrainingPlan | None = None
     project_id: str
     release_id: str
     graph_run_id: str
