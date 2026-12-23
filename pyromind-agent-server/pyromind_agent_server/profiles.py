@@ -125,7 +125,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=90,
+    configuration_version=91,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",
@@ -150,6 +150,7 @@ ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
         "cancel",
         "create_project",
         "review_preparation",
+        "restart_preparation",
         "enqueue_task",
         "permission_response",
         "workflow_execution",

@@ -203,12 +203,19 @@ from pyromind_runtime.application.plan_execution import (
     with_plan_report,
     with_platform_states,
 )
+from pyromind_runtime.application.plan_task_update import (
+    PlanTaskUpdate,
+    initial_plan_text,
+    update_plan_task,
+)
 from pyromind_runtime.application.preparation import (
     PreparationBaselineRequired,
     Preparations,
     iteration_dependencies,
 )
 from pyromind_runtime.application.preparation_baseline import (
+    archived_init_receipt,
+    baseline_watch_samples,
     import_init_receipt,
     import_sdk_baseline,
     load_baseline_ids,
@@ -222,6 +229,7 @@ from pyromind_runtime.application.preparation_baseline import (
     verify_baseline_score,
     verify_iteration_init,
 )
+from pyromind_runtime.application.project_assets import project_assets
 from pyromind_runtime.application.project_memory import render_project_memory
 from pyromind_runtime.application.project_observations import (
     attribution_task_source,
@@ -265,6 +273,7 @@ from pyromind_runtime.application.sdk_execution_metadata import (
     IndependentReplayNeedsStudio,
     bind_sdk_execution_metadata,
     get_evaluation_registration,
+    has_sdk_train_graph,
     matching_dataset_recipe,
     portable_sdk_workflow,
     sdk_inference_receipts,
@@ -311,6 +320,7 @@ from pyromind_runtime.domain.commands import (
     EnqueueTaskCommand,
     InputResponseCommand,
     ProductCommand,
+    RestartPreparationCommand,
     ReviewPreparationCommand,
     RollbackWorkflowCommand,
     UserMessageCommand,
@@ -365,6 +375,7 @@ from pyromind_runtime.domain.experiment_execution import (
     ExperimentExecutionView,
 )
 from pyromind_runtime.domain.experiment_plans import (
+    PLAN_DOCUMENT_MAX_BYTES,
     ExperimentTask,
     PlanConflictError,
     PlanOwner,
@@ -2017,7 +2028,7 @@ class ConversationRuntime:
         rows = []
         if active is not None:
             text = await active.adapter.read_workspace_text(
-                active.handle, PLAN_PATH, context, max_bytes=1024 * 1024
+                active.handle, PLAN_PATH, context, max_bytes=PLAN_DOCUMENT_MAX_BYTES
             )
             if text:
                 rows = read_plan_tasks(text, project)
@@ -2109,6 +2120,7 @@ class ConversationRuntime:
                 read_init_receipt,
                 owner.conversation_id,
                 storage,
+                state=state,
                 allow_workspace_receipt=any(
                     turn.task_id.startswith("preparation-init:")
                     for turn in (snapshot.task_runs or {}).values()
@@ -2119,9 +2131,10 @@ class ConversationRuntime:
             else None
         )
         if receipt is None:
-            state = await self._import_legacy_eval_baseline(
-                owner, state, context, storage
-            )
+            if not state.plan_history:
+                state = await self._import_legacy_eval_baseline(
+                    owner, state, context, storage
+                )
             if (
                 not for_review
                 or state.baseline
@@ -2135,7 +2148,7 @@ class ConversationRuntime:
             ):
                 return state
             cluster = self._project_cluster(context)
-            submission = review_init_submission(snapshot, tasks, cluster)
+            submission = review_init_submission(snapshot, tasks, cluster, state=state)
             if not submission or store.load_x_cluster() != cluster:
                 return state
             task_id, validations = submission
@@ -3287,7 +3300,7 @@ class ConversationRuntime:
             task_id,
             "project_start",
             "The user approved this plan. Maintain the accepted plan at "
-            f"{PLAN_PATH} with the conversation file tools. "
+            f"{PLAN_PATH} with record_plan_task when available. "
             f"{action} within the approved scope. "
             f"{plan_evidence_instruction(project)}"
             "Reuse existing submissions on recovery.\n"
@@ -3335,6 +3348,109 @@ class ConversationRuntime:
         self._schedule_read_recovery(conversation_id, store, context)
         self._schedule_notification_retry(conversation_id)
         return {**receipt.response, "status": "queued"}
+
+    async def _restart_preparation(
+        self,
+        conversation_id: str,
+        command: RestartPreparationCommand,
+        context: RequestContext,
+        store: FileProductStore,
+        policy: SessionPolicy | None,
+    ) -> CommandReceipt:
+        binder = self._experiment_plan_project_binder
+        if (
+            context.profile_id != MANAGER_PROFILE
+            or binder is None
+            or policy is None
+            or command.type not in (policy.command_allowlist or ())
+            or "set_preparation_plan" not in (policy.tool_allowlist or ())
+            or policy.preparation_policy is None
+            or policy.configuration_version != store.configuration_version()
+        ):
+            raise PermissionError("Project preparation restart is not enabled")
+        owner = self._preparation_owner(conversation_id, context)
+        assert self._preparations is not None
+        preparations = self._preparations.store
+        async with (
+            self._project_creation_locks.setdefault(conversation_id, asyncio.Lock()),
+            self._activation_locks.setdefault(conversation_id, asyncio.Lock()),
+        ):
+            receipt, _ = store.claim_command(command)
+            if receipt.status == "completed":
+                return receipt
+            project = await self._plan_io(preparations.project, owner)
+            if (
+                not project
+                or project.plan_sequence != command.expected_preparation_revision
+                or project.cluster != self._project_cluster(context)
+            ):
+                raise PlanConflictError("项目或方案已变更，请刷新后重试。")
+            snapshot = store.load_snapshot()
+            active = self._active.get(conversation_id)
+            if (
+                snapshot.capabilities.read_only
+                or snapshot.status not in _EVICTABLE_STATUSES
+                or snapshot.active_run_id
+                or snapshot.pending_inputs
+                or snapshot.pending_permissions
+                or snapshot.experiment_queue
+                or _has_active_subagents(snapshot)
+                or (active and not self._is_releasable(active, lock_held=True))
+                or any(job.status == "queued" for job in snapshot.stage_analyses)
+                or any(
+                    task.status not in _TERMINAL_EXTERNAL_TASK_STATUSES
+                    or task.resume_pending
+                    for task in snapshot.external_tasks
+                )
+                or any(
+                    run.project_id == project.project_id
+                    and run.plan_sequence in (None, project.plan_sequence)
+                    and run.state
+                    not in {"succeeded", "failed", "cancelled", "needs_input"}
+                    for run in snapshot.experiment_executions or ()
+                )
+            ):
+                raise ProductRuntimeError(
+                    "conversation_busy", "请先结束当前任务并处理待确认事项。"
+                )
+
+            def restart() -> PreparationState:
+                with binder.guard_restart(project, owner):
+                    store.apply_configuration(preparation_session)
+                    return preparations.restart_preparation(
+                        owner,
+                        command.expected_preparation_revision,
+                        cluster=project.cluster,
+                        reuse_baseline=command.reuse_baseline,
+                    )
+
+            handle = SessionHandle(
+                session_id=conversation_id,
+                adapter_session_ref=conversation_id,
+                harness_id=store.harness_id(),
+                capabilities=snapshot.capabilities,
+            )
+            adapter = self._adapter(handle.harness_id)
+            preparation_session = policy.model_copy(
+                update={"resource_scope": project.project_id}
+            )
+            await adapter.update_session_policy(handle, preparation_session, context)
+            try:
+                state = await self._plan_io(restart)
+            except Exception:
+                previous = store.activate_development_policy()
+                await adapter.update_session_policy(handle, previous, context)
+                raise
+            completed = store.complete_command(
+                receipt.model_copy(
+                    update={
+                        "status": "completed",
+                        "response": {"revision": state.revision},
+                    }
+                )
+            )
+            self._notify_preparation(conversation_id, "preparation.changed")
+            return completed
 
     async def _review_preparation(
         self,
@@ -3910,20 +4026,7 @@ class ConversationRuntime:
                         await active.adapter.initialize_workspace_text(
                             active.handle,
                             PLAN_PATH,
-                            json.dumps(
-                                {
-                                    "plan": project.plan.model_dump(mode="json"),
-                                    "runtime": {
-                                        "project_id": project.project_id,
-                                        "conversation_id": project.conversation_id,
-                                        "plan_sequence": project.plan_sequence,
-                                        "tasks": {},
-                                    },
-                                },
-                                ensure_ascii=False,
-                                indent=2,
-                            )
-                            + "\n",
+                            initial_plan_text(project),
                             active.context,
                         )
             elif kind == "report_handoff":
@@ -4770,6 +4873,11 @@ class ConversationRuntime:
                 )
         if preparing and policy and policy.baseline_required_for:
             environment["PYROMIND_PREPARATION_CONVERSATION_ID"] = conversation_id
+            if self._preparations is not None:
+                owner = self._preparation_owner(conversation_id, context)
+                state = await self._plan_io(self._preparations.store.get, owner)
+                if archived := archived_init_receipt(state, cluster):
+                    environment["PYROMIND_ARCHIVED_INIT"] = json.dumps(archived)
         if worb_key is not None and any(
             row.get("wandb_configured") for row in executions
         ):
@@ -4794,6 +4902,47 @@ class ConversationRuntime:
                 for row in rows
             ):
                 validate_train_blocks(project, rows, store.load_snapshot())
+
+    async def _active_plan_snapshot(
+        self, conversation_id: str, context: RequestContext, tool: str
+    ) -> tuple[ProjectView, ConversationSnapshot]:
+        store = await self._authorized_store(conversation_id, context)
+        if not store.permits_tool(tool) or (
+            context.task_origin and context.task_origin.type != "main"
+        ):
+            raise PermissionError("Project tools require Main in an active Project")
+        project = await self.get_project(conversation_id, context)
+        if project is None or (
+            project.cluster and project.cluster != context.x_cluster
+        ):
+            raise PermissionError("No active Project in this cluster")
+        return project, await asyncio.to_thread(store.load_snapshot)
+
+    async def get_project_assets(
+        self, conversation_id: str, context: RequestContext
+    ) -> JsonObject:
+        project, snapshot = await self._active_plan_snapshot(
+            conversation_id, context, "get_project_assets"
+        )
+        return await asyncio.to_thread(
+            project_assets,
+            project,
+            snapshot,
+            context.user_id,
+            self.checkpoint_evaluations,
+        )
+
+    async def prepare_plan_task_update(
+        self,
+        conversation_id: str,
+        content: str | None,
+        update: PlanTaskUpdate,
+        context: RequestContext,
+    ) -> tuple[str, JsonObject]:
+        project, snapshot = await self._active_plan_snapshot(
+            conversation_id, context, "record_plan_task"
+        )
+        return update_plan_task(content, project, snapshot, update)
 
     async def validate_native_evaluation_submission(
         self,
@@ -4972,6 +5121,66 @@ class ConversationRuntime:
             **({"sample_data": path} if path else {}),
         }
 
+    async def checkpoint_watch_from_init(
+        self, conversation_id: str, context: RequestContext, training_node: str
+    ) -> JsonObject:
+        store = await self._authorized_store(conversation_id, context)
+        project = await self.get_project(conversation_id, context)
+        if (
+            project is None
+            or not store.permits_tool("run_checkpoint_eval")
+            or not context.x_cluster
+            or project.cluster != context.x_cluster
+            or not uses_managed_checkpoint_eval(project)
+            or project.reward_bundle is None
+            or project.reward_bundle.cluster != project.cluster
+            or project.baseline is None
+            or project.baseline.cluster != project.cluster
+            or project.baseline.status != "completed"
+            or self._evaluation_storage_factory is None
+        ):
+            raise ValueError(
+                "Watch inheritance requires a managed Project with "
+                "a verified Init and frozen Reward"
+            )
+        baseline = project.baseline
+        require_frozen_baseline_score(baseline, project.reward_bundle)
+        bindings = checkpoint_eval_tasks(project, store.preparation_policy())
+        stages = {
+            task.stage_id
+            for task in project.plan.tasks
+            if bindings.get(task.id) == training_node
+        }
+        if len(stages) != 1:
+            raise ValueError(
+                "Expected one approved checkpoint selection stage for this Train task"
+            )
+        run = self._plan_attempt(store.load_snapshot(), project, training_node)
+        attempt = (run.plan_attempt or 1) if run else 1
+        training_run = f"{project.project_id}:{training_node}:{attempt}"
+        try:
+            samples = await asyncio.to_thread(
+                baseline_watch_samples,
+                baseline,
+                self._evaluation_storage_factory(context),
+            )
+        except EvaluationStorageMissingError as exc:
+            raise ValueError(
+                "Cannot inherit a missing Init definition or run manifest"
+            ) from exc
+        mapping = baseline.request.dataset_mapping
+        return {
+            "training_run": training_run,
+            "node_id": stages.pop(),
+            "recipe": f"init-{baseline.run_id}",
+            "rubric": f"Frozen Project Reward {project.reward_bundle.manifest_digest}",
+            "layout": "multimodal"
+            if mapping.get("media_field")
+            else ("multi-turn" if mapping.get("messages_field") else "single-turn"),
+            "gpu_product": baseline.request.gpu_product,
+            "sample_data": samples,
+        }
+
     async def configure_checkpoint_watch(
         self,
         conversation_id: str,
@@ -5148,6 +5357,51 @@ class ConversationRuntime:
             project = self._preparations.store.project(store.plan_owner())
         return project is None or uses_managed_checkpoint_eval(project)
 
+    async def _inherit_watch_samples(
+        self, project: ProjectView, context: RequestContext, watch: dict
+    ) -> bool:
+        """Expand a path-only managed Watch before it creates its first attempt."""
+        config = watch["config"]
+        ledger = self.checkpoint_evaluations
+        baseline = project.baseline
+        reward = project.reward_bundle
+        if (
+            ledger is None
+            or baseline is None
+            or reward is None
+            or not project.cluster
+            or not config.get("managed")
+            or not config.get("frozen_reward")
+            or config["sample_data"]
+            != from_storage_api_path(baseline.request.dataset_path)
+        ):
+            return False
+        rows = await asyncio.to_thread(
+            ledger.attempts,
+            context.user_id,
+            project.conversation_id,
+            project.project_id,
+            project.cluster,
+        )
+        if any(row["training_run"] == watch["training_run"] for row in rows):
+            return False
+        defaults = await self.checkpoint_watch_from_init(
+            project.conversation_id, context, watch["training_node"]
+        )
+        samples = defaults["sample_data"]
+        layout = defaults["layout"]
+        if (
+            defaults["training_run"] != watch["training_run"]
+            or defaults["node_id"] != config["node_id"]
+            or config["frozen_reward"]["manifest_sha256"] != reward.manifest_digest
+            or not isinstance(samples, str)
+            or not isinstance(layout, str)
+        ):
+            raise ValueError("Watch does not match the approved Init")
+        await asyncio.to_thread(ledger.inherit_watch_samples, watch, samples, layout)
+        # Re-read the committed Watch, including when a concurrent scan won the race.
+        return True
+
     async def checkpoint_training_task(
         self, conversation_id: str, context: RequestContext, watch: dict
     ) -> tuple[str, str] | None:
@@ -5164,6 +5418,8 @@ class ConversationRuntime:
             or not uses_managed_checkpoint_eval(project)
             or checkpoint_watch_task(project, store.preparation_policy(), watch) is None
         ):
+            return None
+        if await self._inherit_watch_samples(project, context, watch):
             return None
         if not run.platform_task_id:
             return await self._recover_checkpoint_training(
@@ -5304,7 +5560,7 @@ class ConversationRuntime:
                 task_id, correlation, context
             )
         text = await active.adapter.read_workspace_text(
-            active.handle, PLAN_PATH, context, max_bytes=1024 * 1024
+            active.handle, PLAN_PATH, context, max_bytes=PLAN_DOCUMENT_MAX_BYTES
         )
         if not text:
             return None
@@ -5619,7 +5875,10 @@ class ConversationRuntime:
                             "model evaluation requires the active Project workspace"
                         )
                     text = await active.adapter.read_workspace_text(
-                        active.handle, PLAN_PATH, context, max_bytes=1024 * 1024
+                        active.handle,
+                        PLAN_PATH,
+                        context,
+                        max_bytes=PLAN_DOCUMENT_MAX_BYTES,
                     )
                     rows = read_plan_tasks(text, project) if text else []
                     rows = await self._plan_rows_for_execution(
@@ -6808,7 +7067,10 @@ class ConversationRuntime:
                 plan_read_started = StageTimestamp.now()
                 try:
                     text = await active.adapter.read_workspace_text(
-                        active.handle, PLAN_PATH, active.context, max_bytes=1024 * 1024
+                        active.handle,
+                        PLAN_PATH,
+                        active.context,
+                        max_bytes=PLAN_DOCUMENT_MAX_BYTES,
                     )
                 except (ProductRuntimeError, OSError):
                     text = None
@@ -7637,12 +7899,11 @@ class ConversationRuntime:
         bound = {**run.execution_outputs, **run.delivery_outputs}
         outputs = {name: bound[name] for name in model_names if name in bound}
         if len(outputs) != len(model_names):
-            if all(
+            manual_paths = all(
                 isinstance(path := recorded.get(name), str)
                 and path.startswith("/workspace/")
                 for name in model_names
-            ):
-                return run
+            )
             context = replace(
                 active.context, x_cluster=project.cluster or active.context.x_cluster
             )
@@ -7652,6 +7913,12 @@ class ConversationRuntime:
                 resolved = await verified_sdk_train_outputs(
                     store, project, source, context, storage_factory, reader
                 )
+                if (
+                    resolved is None
+                    and manual_paths
+                    and not await asyncio.to_thread(has_sdk_train_graph, store, source)
+                ):
+                    return run
             except (EvaluationStorageUnavailableError, PermissionError, OSError):
                 resolved = None
                 reason = "没能读取本次训练产物，等待 Storage 可用后复核。"
@@ -7661,6 +7928,12 @@ class ConversationRuntime:
             if before != self._plan_attempt(store.load_snapshot(), project, task.id):
                 return None
             if resolved is None:
+                # A ledger entry cannot override an unverified Studio model port.
+                row["verified_outputs"] = {
+                    key: value
+                    for key, value in recorded.items()
+                    if key not in model_names
+                }
                 return run.model_copy(update={"waiting_reason": reason})
             outputs = resolved
         row["business_status"] = "completed"
@@ -9451,9 +9724,9 @@ class ConversationRuntime:
         elif status in {"failed", "stopped", "terminated"} and not blocks_origin_turn:
             facts["retry_instruction"] = (
                 "The scheduler can dispatch a pending next attempt of this failed "
-                "task. Use write/edit on public_data/workflowPLAN.json, increment "
-                "attempt, clear the platform IDs and outputs for the new "
-                "attempt, and put the configuration and verified DSL in next_action. "
+                "task. Use record_plan_task when available to increment attempt "
+                "with business_status=in_progress. It clears prior platform IDs and "
+                "outputs for the new attempt. Record the repair in next_action. "
                 "Keep the failed attempt's history and use a new out_id. "
                 "For a failed combined Dataset platform workflow, use any local "
                 "export only to verify the repair. Prepare a replacement Dataset "
@@ -9698,7 +9971,10 @@ class ConversationRuntime:
         selected = retry.task_id
         try:
             text = await active.adapter.read_workspace_text(
-                active.handle, PLAN_PATH, active.context, max_bytes=1024 * 1024
+                active.handle,
+                PLAN_PATH,
+                active.context,
+                max_bytes=PLAN_DOCUMENT_MAX_BYTES,
             )
             rows = read_plan_tasks(text, project) if text else []
         except (ProductRuntimeError, OSError, ValueError):
@@ -10249,7 +10525,7 @@ class ConversationRuntime:
             return archived
         try:
             plan = await self.read_persisted_workspace_text(
-                conversation_id, PLAN_PATH, context, max_bytes=1024 * 1024
+                conversation_id, PLAN_PATH, context, max_bytes=PLAN_DOCUMENT_MAX_BYTES
             )
             if plan and snapshot.project:
                 source = await asyncio.to_thread(
@@ -13368,10 +13644,20 @@ class ConversationRuntime:
             snapshot = self._sync_preparation_baseline_execution(
                 store, snapshot, project
             )
+        view = PreparationView.from_state(preparation, policy)
+        if (
+            project is not None
+            and preparation.phase == "active"
+            and context.profile_id == MANAGER_PROFILE
+            and self._experiment_plan_project_binder is not None
+            and "restart_preparation"
+            in (store.access_policy()["command_allowlist"] or ())
+        ):
+            view = view.model_copy(update={"restart_available": True})
         return snapshot.model_copy(
             update={
                 "project_identity": identity,
-                "preparation": PreparationView.from_state(preparation, policy),
+                "preparation": view,
                 "project": project,
             }
         )
@@ -13630,12 +13916,26 @@ class ConversationRuntime:
             for task in snapshot.external_tasks
             if task.status == "succeeded"
         }
-        pending_train_outputs = self._accepted_node_output_reader is not None and any(
+        pending_train_delivery = any(
             run.role_id == "main"
             and (run.stage_snapshot or {}).get("kind") == "train"
-            and not (run.execution_outputs or run.delivery_outputs)
             and run.state not in {"cancelled", "failed", "needs_input"}
             and run.platform_task_id in succeeded_tasks
+            and not run.delivery_outputs
+            and (
+                (
+                    not run.execution_outputs
+                    and self._accepted_node_output_reader is not None
+                )
+                or (
+                    run.execution_outputs
+                    and run.report_required
+                    and (
+                        run.report_state in {"not_started", "registering"}
+                        or run.delivery_error == "credentials_required"
+                    )
+                )
+            )
             for run in snapshot.experiment_executions or ()
         )
         pending_blocker_recovery = any(
@@ -13658,7 +13958,7 @@ class ConversationRuntime:
         )
         needs_projection = (
             deliveries
-            or pending_train_outputs
+            or pending_train_delivery
             or pending_blocker_recovery
             or pending_evaluation
         )
@@ -13738,7 +14038,7 @@ class ConversationRuntime:
                         break
         elif (
             turn
-            and not pending_train_outputs
+            and not pending_train_delivery
             and (
                 turn[1].task_id.startswith(("project-start:", "project-continue:"))
                 or completed_callback_task(latest, turn[1].task_id) is not None
@@ -14054,11 +14354,17 @@ class ConversationRuntime:
         conversation_id: str,
         command: ProductCommand,
         context: RequestContext,
+        *,
+        preparation_policy: SessionPolicy | None = None,
     ) -> CommandReceipt:
         store = await self._authorized_store(conversation_id, context)
         self._adapter(store.harness_id())
         context = await self._project_context(conversation_id, store, context)
         store.require_command(command.type)
+        if isinstance(command, RestartPreparationCommand):
+            return await self._restart_preparation(
+                conversation_id, command, context, store, preparation_policy
+            )
         immediate = isinstance(command, UserMessageCommand) and command.immediate
         if (
             isinstance(command, UserMessageCommand)

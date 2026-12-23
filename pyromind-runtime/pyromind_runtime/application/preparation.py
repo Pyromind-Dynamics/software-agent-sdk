@@ -35,7 +35,6 @@ from pyromind_runtime.domain.preparation import (
     PreparationBaseline,
     PreparationPolicy,
     PreparationState,
-    ProjectPlanRevision,
     SetIterationPlan,
     SetPreparationPlan,
     deferred_training,
@@ -395,24 +394,7 @@ class Preparations:
                 raise ValueError("Missing verified iteration Init")
         elif verified_init:
             raise ValueError("Unexpected iteration Init")
-        if current.phase == "ready" and current.plan_history:
-            history = current.plan_history
-        else:
-            previous = ProjectPlanRevision(
-                plan_sequence=current.active_sequence,
-                training_data_checks=current.training_data_checks,
-                plan=current.plan,
-                entry_task=current.entry_task,
-                training_method=current.training_method,
-                reward_approval_id=current.reward_approval_id,
-                baseline_score=current.baseline.scoring if current.baseline else None,
-                reward_bundle=current.reward_for_plan(),
-                baseline=current.baseline,
-                route_evidence=current.route_evidence,
-                plan_extension_version=current.plan_extension_version,
-                plan_extensions=current.plan_extensions,
-            )
-            history = (*current.plan_history, previous)
+        history = current.archive_active_plan()
         # Edits of a pending proposal replace the same draft, not its parent.
         history = (
             *history[:-1],
@@ -423,6 +405,7 @@ class Preparations:
                 }
             ),
         )
+        current = current.model_copy(update={"plan_history": history})
         bundle = current.iteration_bundle(request)
         if bundle:
             if not current.baseline or not current.iteration_draft:
@@ -451,9 +434,6 @@ class Preparations:
                         "submission. Reuse verified Dataset exports as resources. "
                         "Only plan clean_label for actual data production."
                     )
-        used = {task.id for revision in history for task in revision.plan.tasks}
-        if used.intersection(task.id for task in request.plan.tasks):
-            raise ValueError("use new task IDs for a new iteration")
         pending = current.iteration_reward_review
         if (
             request.training_method == "rubric_rl"
@@ -479,8 +459,6 @@ class Preparations:
             require_checkpoint_eval=require_checkpoint_eval,
         ).model_copy(
             update={
-                "phase": "ready",
-                "plan_history": history,
                 "iteration_reward_review": None,
                 "active_plan_sequence": None,
                 "case_review": None,
@@ -525,9 +503,21 @@ class Preparations:
         plan = group_eval_tasks(plan)
         validate_evaluation_task_bindings(plan.tasks)
         managed_eval = require_checkpoint_eval and not policy.allowed_roles
-        frozen_reward = training_method == "rubric_rl"
+        if request.reward_approval_id is not None and training_method != "rubric_rl":
+            if training_method != "sft" or current.project_id or not managed_eval:
+                raise ValueError(
+                    "reward_approval_id requires rubric_rl or initial SFT with "
+                    "managed checkpoint Eval"
+                )
+        frozen_reward = training_method == "rubric_rl" or (
+            training_method == "sft"
+            and current.sft_eval_reward(request.reward_approval_id) is not None
+        )
         if managed_eval:
             plan = with_checkpoint_selection(plan, frozen_reward=frozen_reward)
+        used = {t.id for revision in current.plan_history for t in revision.plan.tasks}
+        if used.intersection(task.id for task in plan.tasks):
+            raise ValueError("use new task IDs for a new iteration")
         task = next(
             (task for task in plan.tasks if task.id == request.entry_task_id),
             None,
@@ -663,8 +653,6 @@ class Preparations:
                 if current.baseline
                 else None,
             )
-        if request.reward_approval_id is not None and training_method != "rubric_rl":
-            raise ValueError("reward_approval_id requires training_method rubric_rl")
         approval_id = request.reward_approval_id
         if (
             training_method == "rubric_rl"

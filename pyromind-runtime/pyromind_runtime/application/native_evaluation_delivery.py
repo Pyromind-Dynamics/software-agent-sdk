@@ -299,8 +299,11 @@ def current_evaluation_runs(
         runs[key]
         for key in checkpoint_sources or ()
         if key in runs
-        and runs[key].state
-        in {"preparing", "running", "waiting_platform", "waiting_analysis"}
+        and (
+            runs[key].state
+            in {"preparing", "running", "waiting_platform", "waiting_analysis"}
+            or (runs[key].state == "queued" and runs[key].platform_task_id)
+        )
     )
     if producers:
         projected = with_platform_states(

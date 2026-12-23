@@ -15,6 +15,7 @@ const ENVIRONMENT_NAMES = [
   "PYROMIND_TASK_ASSOCIATIONS",
   "PYROMIND_TASK_CONTEXTS",
   "PYROMIND_PREPARATION_CONVERSATION_ID",
+  "PYROMIND_ARCHIVED_INIT",
   "PYROMIND_PROJECT_EXECUTIONS",
   "PYROMIND_TRAIN_SUBMISSION_DIRECTORY",
   "PYROMIND_TRAIN_PROCESSOR_PYTHON",
@@ -64,6 +65,7 @@ export async function platformSdkEnvironment(
     throw new Error("Invalid training processor interpreter path");
   }
   if (REQUIRED_ENVIRONMENT_NAMES.some((name) => !environment[name]) ||
+      (environment.PYROMIND_ARCHIVED_INIT && !environment.PYROMIND_PREPARATION_CONVERSATION_ID) ||
       (environment.PYROMIND_DEBUG_STATE_PATH !== undefined &&
        !isAbsolute(environment.PYROMIND_DEBUG_STATE_PATH))) {
     throw new Error("Incomplete platform SDK environment");

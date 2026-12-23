@@ -30,6 +30,8 @@ from pyromind_runtime.domain.user_input import (
     InputHtmlArtifact,
     PreparedUserInput,
     ReviewField,
+    RubricPreview,
+    RubricPreviewItem,
     UserInputOption,
     UserInputPresentation,
     UserInputQuestion,
@@ -304,30 +306,55 @@ def prepare_reviewed_candidate(
     }
 
 
+def _rubric_preview(rubric: Rubric) -> RubricPreview:
+    items = []
+    for item in rubric.items:
+        label = (item.model_extra or {}).get("label")
+        items.append(
+            RubricPreviewItem(
+                id=item.stable_id,
+                label=label.strip() or None if isinstance(label, str) else None,
+                criterion=item.criterion,
+                weight=item.weight,
+                hard_constraint=item.hard_constraint,
+            )
+        )
+    return RubricPreview(
+        expected_output=rubric.expected_output,
+        rationale=rubric.rationale,
+        aggregation=rubric.aggregation,
+        items=tuple(items),
+    )
+
+
 def reward_confirmation(
     manifest: RewardManifest, rubric: Rubric, task_prompt: str, manifest_digest: str
 ) -> UserInputRequest:
+    task = f"### 任务指令\n\n{task_prompt}"
+    if rubric.expected_output:
+        task += f"\n\n**预期输出**\n\n{rubric.expected_output}"
     items = "\n".join(
-        f"- {item.criterion} (权重 {item.weight:g}"
-        f"{'，硬约束' if item.hard_constraint else ''})"
+        f"- **权重 {item.weight:g}{' · 硬约束' if item.hard_constraint else ''}**"
+        f"　{item.criterion}"
         for item in rubric.items
     )
-    evidence = "\n".join(
-        f"- {case.case_id} · {case.score:g} · {case.summary}"
-        for case in manifest.calibration
-    )
+    scoring = f"### 评分标准\n\n{items}\n\n**总分计算**\n\n{rubric.aggregation}"
+    if rubric.rationale:
+        scoring += f"\n\n**设计依据**\n\n{rubric.rationale}"
+    judge = {
+        "code": "代码规则",
+        "llm": "模型判分",
+        "hybrid": "代码与模型联合判分",
+    }[manifest.judge_kind]
     return UserInputRequest(
         presentation=UserInputPresentation(
-            title="确认并冻结 Reward 包",
+            title="确认评分标准",
+            rubric_preview=_rubric_preview(rubric),
             content=(
-                TextContent(text=f"### 任务描述\n\n{task_prompt}"),
+                TextContent(text=task),
+                TextContent(text=scoring),
                 TextContent(
-                    text=f"### Checklist\n\n{items}\n\n"
-                    f"**聚合方式**\n\n{rubric.aggregation}"
-                ),
-                TextContent(
-                    text=f"### 校准依据\n\n{evidence}\n\n"
-                    f"评分类型 `{manifest.judge_kind}`\n\n"
+                    text=f"**判分方式**　{judge}\n\n"
                     f"运行要求 {manifest.requirements}\n\n"
                     f"版本 `{manifest_digest}`"
                 ),
@@ -336,7 +363,8 @@ def reward_confirmation(
         questions=(
             UserInputQuestion(
                 id=REWARD_QUESTION_ID,
-                prompt="后续确认的训练计划将使用这版评分标准。确认这份 Reward 包吗？",
+                review_revision=manifest_digest,
+                prompt="确认冻结这版评分标准，供后续确认的训练计划和评测使用吗？",
                 options=(
                     UserInputOption(id=APPROVE_REWARD, label="确认并冻结"),
                     UserInputOption(id="revise", label="继续修改"),
@@ -366,8 +394,23 @@ def combined_reward_review(
     )
     assert confirmation.presentation
     presentation = confirmation.presentation.model_copy(
-        update={"title": "逐条复核 Reward 评分"}
+        update={"title": "确认评分标准与样本判分"}
     )
+    if preview := presentation.rubric_preview:
+        labels: dict[str, set[str]] = {}
+        for question in cases.questions:
+            for field in question.review_fields:
+                if label := field.label.strip():
+                    labels.setdefault(field.id, set()).add(label)
+        items = tuple(
+            item.model_copy(update={"label": next(iter(labels[item.id]))})
+            if item.label is None and len(labels.get(item.id, ())) == 1
+            else item
+            for item in preview.items
+        )
+        presentation = presentation.model_copy(
+            update={"rubric_preview": preview.model_copy(update={"items": items})}
+        )
     return UserInputRequest(
         questions=(*cases.questions, action), presentation=presentation
     )

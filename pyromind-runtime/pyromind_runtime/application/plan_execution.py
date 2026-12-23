@@ -21,6 +21,8 @@ from pyromind_runtime.application.stage_analysis import artifact_belongs_to_exec
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.experiment_plans import (
+    PLAN_DOCUMENT_MAX_BYTES,
+    PLAN_DOCUMENT_MAX_MIB,
     ExperimentContext,
     ExperimentTask,
 )
@@ -1075,6 +1077,7 @@ def dataset_output_within(value: object, directory: str) -> bool:
 
 def completed_plan_write(event: ProductEvent, snapshot: ConversationSnapshot) -> bool:
     if event.type != "operation.completed" or event.payload.get("name") not in {
+        "record_plan_task",
         "write",
         "edit",
     }:
@@ -1087,6 +1090,8 @@ def completed_plan_write(event: ProductEvent, snapshot: ConversationSnapshot) ->
 
 
 def _is_plan_write(item: TimelineOperation) -> bool:
+    if item.name == "record_plan_task":
+        return item.status == "completed"
     path = item.arguments.get("path") if isinstance(item.arguments, dict) else None
     return (
         item.name in {"write", "edit"}
@@ -1232,7 +1237,7 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "For a task marked requires_dataset_studio, run the same pipeline on a "
         "small sample with run_pipeline_locally before validating the formal DSL. "
         "Use the data_preparation out_id to associate its Studio task. Submit "
-        "the prepared workflow when its actual inputs are ready and record the ID. "
+        "the prepared workflow when its actual inputs are ready. "
         "Local conversion alone is preliminary evidence. A downstream blocked_by "
         "does not block this Dataset submission. Wait for the submitted Studio "
         "task to succeed before recording the Dataset as completed. "
@@ -1262,25 +1267,17 @@ def plan_evidence_instruction(project: ProjectView) -> str:
             "Pre-confirmation results describe the previous plan. "
         )
     return (
-        f"Use the write/edit tool with the conversation-relative path {PLAN_PATH}. "
-        "Never put the ledger in the shared /workspace/public_data directory. "
-        f"Set runtime.project_id={project.project_id}, "
-        f"runtime.conversation_id={project.conversation_id} and "
-        f"runtime.plan_sequence={project.plan_sequence}. "
-        "Keep the approved plan header unchanged. If starting a runtime-only ledger, "
-        "omit plan. Update runtime.tasks keyed by approved task ID. "
-        "Record each completed task in that object, including "
-        "business_status, attempt, verified non-report outputs and raw evidence_paths. "
-        "Use the exact output names declared by the approved task in verified_outputs; "
-        "every value must be a /workspace/ absolute path string, never an object. "
-        "Use the files from this attempt. For Dataset Studio, register the actual "
-        "files inside the succeeded Studio task's output directory. Train consumes "
-        "those files by output name. Avoid shared paths and extra published copies. "
-        "Save row counts, hashes and other metadata in evidence files and list their "
-        "paths in evidence_paths. "
-        "Do this for local tasks as well as platform submissions. "
+        f"Use record_plan_task for {PLAN_PATH} with "
+        f"plan_sequence={project.plan_sequence}, task_id, attempt and business_status. "
+        "It merges one task and derives platform IDs from registered submissions. "
+        "Only for a legacy session without this tool, edit runtime.tasks by task ID "
+        "in the conversation ledger, preserving the plan header and other records. "
+        "Use verified_outputs for local or Dataset files by declared output name. "
+        "For Studio, use files inside this successful attempt's output directory. "
+        "List raw evidence in evidence_paths. Use absolute /workspace/ file paths. "
+        "Leave platform models, evaluations and reports to Runtime. "
         f"{dataset_instruction}"
-        "For every stage, write only these business_status values: "
+        "For every stage, use one of the following business_status values. "
         f"{', '.join(_BUSINESS_STATES)}. "
         "Use pending before execution or when waiting for prerequisites. "
         "Use in_progress once work starts or a platform task is submitted "
@@ -1297,13 +1294,12 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "recorded dependencies; use the actual workflow inputs to decide readiness. "
         "Do not wait for a scheduling status change to submit a prepared workflow. "
         "Keep the terminal platform submission and plan updates in separate calls. "
-        "Record the verified submission's task ID with the file edit or write tool. "
+        "If a task ID is missing, reconcile the submission before retrying. "
         "If the terminal refused a mixed command before execution, separate the two "
         "operations and continue the authorized task in this turn. "
         "The corresponding report Subagent generates and analyzes every stage report. "
         "Report registration does not block tasks whose execution inputs are ready. "
-        "Leave the report output to that Subagent and wait for the registered receipt "
-        "before telling the user a report was delivered. "
+        "Wait for the registered receipt before claiming report delivery. "
     )
 
 
@@ -1337,14 +1333,49 @@ def runtime_task_records(runtime: object) -> dict | None:
     return records
 
 
-def validate_plan_write(text: str, project: ProjectView | None = None) -> None:
-    """Validate new ledger writes without narrowing the historical reader."""
+class _ObjectPairs(list[tuple[str, object]]):
+    """Keep JSON objects distinct from arrays until duplicate keys are checked."""
+
+
+def _unpack_plan_value(value: object, path: str) -> object:
+    if isinstance(value, _ObjectPairs):
+        result = {}
+        for key, child in value:
+            field = f"{path}.{key}" if key.isidentifier() else f"{path}[{key!r}]"
+            if key in result:
+                raise ValueError(f"workflowPLAN.json duplicate key at {field}")
+            result[key] = _unpack_plan_value(child, field)
+        return result
+    if isinstance(value, list):
+        return [
+            _unpack_plan_value(child, f"{path}[{i}]") for i, child in enumerate(value)
+        ]
+    return value
+
+
+def load_plan_for_write(text: str) -> dict:
     try:
-        document = json.loads(text)
+        raw = json.loads(text, object_pairs_hook=_ObjectPairs)
     except ValueError:
         raise ValueError("workflowPLAN.json must contain complete JSON") from None
+    document = _unpack_plan_value(raw, "$")
     if not isinstance(document, dict):
         raise ValueError("workflowPLAN.json must contain a JSON object")
+    return document
+
+
+def validate_plan_size(text: str) -> None:
+    if len(text.encode()) > PLAN_DOCUMENT_MAX_BYTES:
+        raise ValueError(
+            f"workflowPLAN.json exceeds {PLAN_DOCUMENT_MAX_MIB} MiB. "
+            "Move details into evidence."
+        )
+
+
+def validate_plan_write(text: str, project: ProjectView | None = None) -> None:
+    """Validate new ledger writes without narrowing the historical reader."""
+    validate_plan_size(text)
+    document = load_plan_for_write(text)
     if project is not None:
         expected_header = {
             "project_id": project.project_id,

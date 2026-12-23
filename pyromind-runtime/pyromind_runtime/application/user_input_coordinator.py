@@ -39,6 +39,15 @@ _RECOVERY_INTERRUPT_REASON = (
 
 def validate_answers(pending: PendingUserInput, command: InputResponseCommand) -> None:
     """Semantic answer validation; the request stays pending on failure."""
+    action = pending.questions[-1]
+    if action.submit_if_all and len(command.answers) == 1:
+        feedback = command.answers[0]
+        if (
+            feedback.question_id == action.id
+            and feedback.text is not None
+            and not feedback.corrections
+        ):
+            return
     expected = {question.id: question for question in pending.questions}
     provided = {answer.question_id for answer in command.answers}
     missing = sorted(expected.keys() - provided)

@@ -8,7 +8,7 @@ import os
 import re
 import shlex
 from collections.abc import Sequence
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any, Self
 from urllib.parse import urlsplit
 
@@ -42,6 +42,9 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
 
 
 logger = logging.getLogger(__name__)
+
+
+_PROCESSOR_PYTHON = "/opt/pyromind/processor-venv/bin/python"
 
 
 _FORK_SCRIPT = """\
@@ -225,26 +228,44 @@ class FixedActorExecutionManager:
             "REQUESTS_CA_BUNDLE": self._sdk_ca_bundle,
         }
 
+    async def processor_python(self, conversation_id: str | None = None) -> str | None:
+        transport = self._transport
+        if conversation_id is not None:
+            workspace = self._prepared.get(conversation_id)
+            if workspace is None:
+                return None
+            transport = workspace.transport
+        try:
+            result = await asyncio.to_thread(
+                transport.execute,
+                shlex.join(["test", "-x", _PROCESSOR_PYTHON]),
+                DEFAULT_MOUNT_PATH,
+                10,
+            )
+        except (ActorStartupUnconfirmed, httpx.HTTPError, TimeoutError):
+            return None
+        return _PROCESSOR_PYTHON if result.exit_code == 0 else None
+
     async def terminal_interpreters(
         self, context: ToolExecutionContext, files: PiSessionFiles
     ) -> tuple[str, str | None]:
         python = await self.sdk_python(context, files)
-        processor = "/opt/pyromind/processor-venv/bin/python"
         workspace = self._prepared.get(context.conversation_id)
-        transport = workspace.transport if workspace else self._transport
+        if workspace is None:
+            return python, None
         marker = str(PurePosixPath(python).parent.parent / ".ready")
         # The Actor mount survives a restart, but its SDK environment in /tmp may not.
         probe = (
             f"test -x {shlex.quote(python)} && test -f {shlex.quote(marker)} "
             "|| echo sdk-missing; "
-            f"test -x {shlex.quote(processor)}"
+            f"test -x {shlex.quote(_PROCESSOR_PYTHON)}"
         )
         try:
             result = await asyncio.to_thread(
-                transport.execute, probe, DEFAULT_MOUNT_PATH, 10
+                workspace.transport.execute, probe, DEFAULT_MOUNT_PATH, 10
             )
         except httpx.HTTPError as error:
-            if workspace is not None and _retryable_setup_error(error):
+            if _retryable_setup_error(error):
                 python = await self.sdk_python(context, files, stale=workspace)
             elif isinstance(
                 error, httpx.HTTPStatusError
@@ -253,12 +274,12 @@ class FixedActorExecutionManager:
             return python, None
         except (ActorStartupUnconfirmed, TimeoutError):
             return python, None
-        if result.stdout.strip() == "sdk-missing" and workspace is not None:
+        if result.stdout.strip() == "sdk-missing":
             logger.info(
                 "actor.sdk_cache_missing conversation_id=%s", context.conversation_id
             )
             python = await self.sdk_python(context, files, stale=workspace)
-        return python, processor if result.exit_code == 0 else None
+        return python, _PROCESSOR_PYTHON if result.exit_code == 0 else None
 
     def _workspace(
         self, conversation_id: str, actor_target: str | None = None
@@ -307,7 +328,35 @@ class FixedActorExecutionManager:
         ):
             return None
         workspace = self._workspace(conversation_id, target)
-        return workspace if record == self._endpoint(workspace) else None
+        if record != self._endpoint(workspace):
+            return None
+        if urlsplit(self._transport.base_url).hostname not in {
+            "127.0.0.1",
+            "localhost",
+        }:
+            return workspace
+
+        # Local routes preserve the original session binding for audit.
+        routes = Path.home() / ".config" / "pyromind" / "actor-routes"
+        path = routes / f"{conversation_id}.json"
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            return workspace
+        if path.is_symlink() or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("Actor route must be a private operator file")
+        route = _load_object(path)
+        replacement = route.get("target")
+        if (
+            route.get("source") != record
+            or not isinstance(replacement, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", replacement)
+            or replacement.partition("/")[0] != target.partition("/")[0]
+        ):
+            raise ValueError(
+                "Actor route does not match the bound workspace and account"
+            )
+        return self._workspace(conversation_id, replacement)
 
     def execution_workspace_path(self, conversation_id: str) -> str | None:
         workspace = self._prepared.get(conversation_id)
@@ -317,7 +366,12 @@ class FixedActorExecutionManager:
         workspace.transport.ready()
         prepare_actor_workspace(workspace, pending, self._resource_roots)
 
-    def _attach(self, conversation_id: str, files: PiSessionFiles) -> ActorWorkspace:
+    def _attach(
+        self,
+        conversation_id: str,
+        files: PiSessionFiles,
+        expected_transport: ActorTransport | None = None,
+    ) -> ActorWorkspace:
         files.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         with FileLock(files.directory / "actor-workspace.lock"):
             record = self._record(files)
@@ -331,6 +385,11 @@ class FixedActorExecutionManager:
                     "Conversation is already bound to another Actor or router URL. "
                     "Restore its original route or start a new conversation."
                 )
+            if (
+                expected_transport is not None
+                and workspace.transport != expected_transport
+            ):
+                raise FixedActorUnavailable("Actor route changed during SDK setup")
             pending = files.load_pending_sandbox_staging()
             try:
                 self._prepare(workspace, pending or {})
@@ -366,7 +425,12 @@ class FixedActorExecutionManager:
             return await self._workspace_locked(context, files, refresh=refresh)
 
     async def _workspace_locked(
-        self, context: ToolExecutionContext, files: PiSessionFiles, *, refresh: bool
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        *,
+        refresh: bool,
+        expected_transport: ActorTransport | None = None,
     ) -> ActorWorkspace:
         key = context.conversation_id
         pending = files.load_pending_sandbox_staging()
@@ -374,9 +438,16 @@ class FixedActorExecutionManager:
             self._prepared.pop(key, None)
             self._interpreters.pop(key, None)
             self._debug_paths.pop(key, None)
-            workspace = await asyncio.to_thread(self._attach, key, files)
+            workspace = await asyncio.to_thread(
+                self._attach, key, files, expected_transport
+            )
             await context.record_resource("actor", workspace.transport.actor_target)
             self._prepared[key] = workspace
+        elif (
+            expected_transport is not None
+            and self._prepared[key].transport != expected_transport
+        ):
+            raise FixedActorUnavailable("Actor route changed during SDK setup")
         return self._prepared[key]
 
     async def ensure(
@@ -407,7 +478,9 @@ class FixedActorExecutionManager:
         key = context.conversation_id
 
         async def prepare(refresh: bool) -> str:
-            workspace = await self._workspace_locked(context, files, refresh=refresh)
+            workspace = await self._workspace_locked(
+                context, files, refresh=refresh, expected_transport=expected_transport
+            )
             if key not in self._interpreters:
                 self._interpreters[key] = await asyncio.to_thread(
                     prepare_actor_sdk, workspace
@@ -415,6 +488,11 @@ class FixedActorExecutionManager:
             return self._interpreters[key]
 
         async with self._locks.setdefault(key, asyncio.Lock()):
+            # A local operator may update a route while a retry is waiting.
+            bound = (
+                stale or self._prepared.get(key) or self.recorded_workspace(key, files)
+            )
+            expected_transport = bound.transport if bound else self._transport
             try:
                 return await prepare(
                     stale is not None and self._prepared.get(key) is stale

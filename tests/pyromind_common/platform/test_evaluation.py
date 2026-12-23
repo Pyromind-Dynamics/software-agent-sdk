@@ -292,7 +292,7 @@ def test_staged_evaluation_declares_replay_without_changing_the_validated_graph(
         bind_evaluation_replay(graph, staged)
 
 
-@pytest.mark.parametrize("form", ["worker", "bundle", "lookup"])
+@pytest.mark.parametrize("form", ["worker", "mounted", "bundle", "lookup"])
 @pytest.mark.parametrize("operation", ["inference", "score"])
 def test_staged_project_reward_can_be_loaded_by_the_evaluation_worker(
     tmp_path, evaluation_reward_bundle, form, operation
@@ -303,11 +303,13 @@ def test_staged_project_reward_can_be_loaded_by_the_evaluation_worker(
             "directory": bundle["snapshot"]["storage_ref"],
             "manifest_sha256": bundle["manifest_digest"],
         }
-        if form == "worker"
+        if form in {"worker", "mounted"}
         else {"reward_bundle": bundle, "studio_entry": "/reward-bundle/studio_entry.py"}
         if form == "lookup"
         else bundle
     )
+    if form == "mounted":
+        reward["directory"] = "/workspace" + reward["directory"]
     original = deepcopy(reward)
     (tmp_path / "dataset.json").write_text('{"user_prompt_field": "prompt"}')
     (tmp_path / "evaluation.json").write_text('{"mode": "agent_rubric"}')

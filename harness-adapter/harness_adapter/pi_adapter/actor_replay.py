@@ -1,4 +1,4 @@
-"""Read replay evidence from an already registered development workspace."""
+"""Read replay evidence from the conversation's registered workspace."""
 
 from __future__ import annotations
 
@@ -40,6 +40,7 @@ from pyromind_runtime.ports.storage import (
 
 
 _MAX_READ_BYTES = 8 * 1024 * 1024
+_COMMAND_ERRORS = (ActorStartupUnconfirmed, RuntimeError, httpx.HTTPError, TimeoutError)
 # The Actor retains 256 KiB of command output. Each encoded page fits in it.
 _PAGE_BYTES = 128 * 1024
 _MAX_ENTRIES = 10_000
@@ -268,12 +269,7 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)
-        except (
-            ActorStartupUnconfirmed,
-            RuntimeError,
-            httpx.HTTPError,
-            TimeoutError,
-        ) as exc:
+        except _COMMAND_ERRORS as exc:
             raise EvaluationStorageUnavailableError("采集工作区暂不可用。") from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError("准备采集批次超时。")
@@ -300,12 +296,7 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(shlex.join(command), timeout=180)
-        except (
-            ActorStartupUnconfirmed,
-            RuntimeError,
-            httpx.HTTPError,
-            TimeoutError,
-        ) as exc:
+        except _COMMAND_ERRORS as exc:
             raise EvaluationStorageUnavailableError("PCB 选图工作区不可用") from exc
         if result.timeout_occurred:
             raise EvaluationStorageUnavailableError("PCB 图片分组或评测集校验超时")
@@ -336,12 +327,7 @@ class RecordedActorReplayReader:
         )
         try:
             result = self.workspace.execute_command(command, timeout=180)
-        except (
-            ActorStartupUnconfirmed,
-            RuntimeError,
-            httpx.HTTPError,
-            TimeoutError,
-        ) as exc:
+        except _COMMAND_ERRORS as exc:
             raise EvaluationStorageUnavailableError(
                 "Training verification could not reach the conversation sandbox"
             ) from exc
@@ -401,12 +387,7 @@ class RecordedActorReplayReader:
                     f"umask 077; set -C; {verifier} > {shlex.quote(str(output))}",
                     timeout=180,
                 )
-            except (
-                ActorStartupUnconfirmed,
-                RuntimeError,
-                httpx.HTTPError,
-                TimeoutError,
-            ) as exc:
+            except _COMMAND_ERRORS as exc:
                 raise EvaluationStorageUnavailableError(
                     "Replay workspace is unavailable"
                 ) from exc
@@ -419,13 +400,7 @@ class RecordedActorReplayReader:
             content = self._read_mounted_bytes(output, _MAX_VERIFICATION_BYTES)
             return result.exit_code, content.decode("utf-8"), result.stderr
         finally:
-            with suppress(
-                ActorStartupUnconfirmed,
-                RuntimeError,
-                httpx.HTTPError,
-                TimeoutError,
-                ValueError,
-            ):
+            with suppress(*_COMMAND_ERRORS, ValueError):
                 self.workspace.execute_command(
                     shlex.join(["rm", "-f", "--", str(output)]), timeout=self.timeout
                 )

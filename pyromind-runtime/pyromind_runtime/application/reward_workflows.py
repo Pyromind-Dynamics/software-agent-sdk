@@ -6,6 +6,7 @@ import re
 from pyromind_common.platform.reward_worker import REWARD_FACTORY_FILENAME
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.reward_bundle import RewardBundle
+from pyromind_runtime.domain.sft_reader import archived_sft_input
 
 
 def training_workflow(workflow: JsonObject) -> bool:
@@ -25,6 +26,24 @@ def validate_reward_workflow(workflow: JsonObject, bundle: RewardBundle) -> None
     ]
     if not trainers or not isinstance(edges, list):
         raise ValueError("Training must consume the project's frozen Reward")
+
+    # A supervised warm-up uses labelled responses. Its checkpoint Eval still
+    # uses the frozen project Reward, which has no input port on an SFT trainer.
+    if len(trainers) == 1 and nodes[trainers[0]].get("nodeType") == "ModelTrainSFTNode":
+        reader = archived_sft_input(workflow)
+        config = nodes[trainers[0]].get("config")
+        rl_ports = ("reward_config", "grpo_extra_config")
+        if (
+            reader
+            and reader["reader"] == "DatasetConfigBuilderVisionNode"
+            and isinstance(config, dict)
+            and not any(port in config for port in rl_ports)
+            and not any(
+                isinstance(edge, dict) and edge.get("targetHandle") in rl_ports
+                for edge in edges
+            )
+        ):
+            return
 
     def sources(target: str, port: str, input_pattern: str):
         for edge in edges:

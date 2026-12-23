@@ -1,5 +1,10 @@
 export const PROTOCOL_VERSION = 2 as const;
 export const MAX_FRAME_BYTES = 1024 * 1024;
+const PLAN_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
+// An RPC string may double the size of a serialized plan through JSON escaping.
+const MAX_PLAN_FRAME_BYTES = 2 * PLAN_DOCUMENT_MAX_BYTES + MAX_FRAME_BYTES;
+const PLAN_TOOLS = new Set(["set_preparation_plan", "set_iteration_plan", "record_plan_task"]);
+const PLAN_NOTIFICATIONS = new Set(["project_start", "project_continue", "preparation_review"]);
 
 export type JsonPrimitive = string | number | boolean | null;
 export type JsonValue = JsonPrimitive | JsonValue[] | { [key: string]: JsonValue };
@@ -63,20 +68,38 @@ export interface ResponseFrame {
 
 export type Frame = RunnerEvent | RequestFrame | ResponseFrame;
 
+function isPlanFrame(frame: unknown): boolean {
+  if (!isRecord(frame)) return false;
+  if (frame.type === "pi.event" && isRecord(frame.payload)) {
+    return typeof frame.payload.tool_name === "string" && PLAN_TOOLS.has(frame.payload.tool_name);
+  }
+  if (frame.type !== "request" || !isRecord(frame.params)) return false;
+  if (frame.method === "workflow.plan_write.validate") return true;
+  const { tool_name, details } = frame.params;
+  if (frame.method === "tool.execute") return typeof tool_name === "string" && PLAN_TOOLS.has(tool_name);
+  return frame.method === "notify" && isRecord(details) && typeof details.kind === "string" &&
+    PLAN_NOTIFICATIONS.has(details.kind);
+}
+
 export function encodeFrame(frame: Frame): string {
   const line = JSON.stringify(frame);
-  if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new Error("JSONL frame exceeds size limit");
+  if (Buffer.byteLength(line) > (isPlanFrame(frame) ? MAX_PLAN_FRAME_BYTES : MAX_FRAME_BYTES)) {
+    throw new Error("JSONL frame exceeds size limit");
+  }
   return line;
 }
 
 export function decodeFrame(line: string): Frame {
-  if (Buffer.byteLength(line) > MAX_FRAME_BYTES) throw new Error("JSONL frame exceeds size limit");
+  const size = Buffer.byteLength(line);
+  if (size > MAX_PLAN_FRAME_BYTES) throw new Error("JSONL frame exceeds size limit");
   let value: unknown;
   try {
     value = JSON.parse(line);
   } catch {
+    if (size > MAX_FRAME_BYTES) throw new Error("JSONL frame exceeds size limit");
     throw new Error("invalid JSONL frame");
   }
+  if (size > MAX_FRAME_BYTES && !isPlanFrame(value)) throw new Error("JSONL frame exceeds size limit");
   if (!isRecord(value) || value.protocolVersion !== PROTOCOL_VERSION) {
     throw new Error(`unsupported protocol version; expected ${PROTOCOL_VERSION}`);
   }
@@ -111,7 +134,8 @@ export function decodeFrame(line: string): Frame {
 export function decodeObjectArgument(args: unknown, field: string): unknown {
   if (!isRecord(args)) return args;
   const value = args[field];
-  if (typeof value !== "string" || value.length > 262144) return args;
+  if (typeof value !== "string") return args;
+  if (field === "plan" ? Buffer.byteLength(value) > PLAN_DOCUMENT_MAX_BYTES : value.length > 262144) return args;
   try {
     const decoded: unknown = JSON.parse(value);
     if (isRecord(decoded)) return { ...args, [field]: decoded };

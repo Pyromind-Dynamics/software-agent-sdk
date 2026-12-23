@@ -62,6 +62,7 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     SandboxSettings,
     _credential_fingerprint,
     _sandbox_client,
+    sandbox_image,
     sync_debug_budget,
 )
 from harness_adapter.pi_adapter.sdk_environment import (
@@ -76,10 +77,6 @@ logger = logging.getLogger(__name__)
 _POLL_SECONDS = 3
 _CONNECT_DELAYS = (1, 2)
 _START_SECONDS = 600
-DEFAULT_AGENT_IMAGE = (
-    "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/"
-    "pyromind-sandbox-all-in-one:amd64-v5"
-)
 
 
 class AgentSandboxUnavailable(SandboxEndpointError):
@@ -165,9 +162,6 @@ def _client(context: ToolExecutionContext) -> AgentSandboxClient:
 
 def _owner(context: ToolExecutionContext) -> str:
     request = context.request_context
-    _, cluster = _execution_target(context)
-    if cluster != "cn-east-1":
-        raise AgentSandboxUnavailable("Agent sandboxes require cn-east-1")
     if (
         not request.user_id.strip()
         or request.user_id == "anonymous"
@@ -411,6 +405,7 @@ class AgentSandboxExecutionManager:
         files: PiSessionFiles,
     ) -> AgentSandbox:
         settings = SandboxSettings.from_extra(context.extra)
+        image = sandbox_image()
         if (
             settings.gpu
             or settings.gpu_card
@@ -433,7 +428,7 @@ class AgentSandboxExecutionManager:
             sandbox = await asyncio.to_thread(
                 client.create,
                 name=record["name"],
-                image=settings.image or DEFAULT_AGENT_IMAGE,
+                image=image,
                 resources=ResourceConfig(cpu=settings.cpu, memory=settings.memory),
                 volume_mounts=[
                     VolumeMount(

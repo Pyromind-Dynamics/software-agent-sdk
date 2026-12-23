@@ -1,0 +1,233 @@
+import asyncio
+import json
+
+import pytest
+
+from harness_adapter.pi_adapter import PiAdapter
+from harness_adapter.pi_adapter.adapter import _PiSession, _plan_tool_result
+from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from harness_adapter.pi_adapter.protocol import encode_frame
+from pyromind_runtime.application.plan_execution import (
+    PLAN_PATH,
+    read_plan_tasks,
+    validate_plan_write,
+)
+from pyromind_runtime.application.plan_task_update import (
+    PlanTaskUpdate,
+    initial_plan_text,
+    update_plan_task,
+)
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
+from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
+
+
+@pytest.fixture
+def project():
+    return ProjectView.model_validate(
+        {
+            "project_id": "p",
+            "conversation_id": "c",
+            "plan_sequence": 2,
+            "creation_command_id": "start",
+            "plan": {
+                "stages": [
+                    {"id": "ds", "name": "Data", "kind": "dataset"},
+                    {"id": "tr", "name": "Train", "kind": "train"},
+                ],
+                "tasks": [
+                    {
+                        "stage_id": "ds",
+                        "id": "data",
+                        "name": "Dataset",
+                        "requires_dataset_studio": True,
+                        "outputs": [{"name": "inputs", "kind": "dataset"}],
+                    },
+                    {
+                        "stage_id": "tr",
+                        "id": "train",
+                        "name": "Train",
+                        "outputs": [{"name": "final_model", "kind": "model"}],
+                    },
+                ],
+            },
+        }
+    )
+
+
+@pytest.fixture
+def snapshot():
+    return ConversationSnapshot(
+        conversation_id="c",
+        capabilities=HarnessCapabilities(),
+        experiment_executions=(
+            ExperimentExecutionView(
+                project_id="p",
+                plan_sequence=2,
+                run_id="p:data:1",
+                plan_attempt=1,
+                task_id="data",
+                task_name="Dataset",
+                role_id="main",
+                stage_id="ds",
+                platform_task_id="77",
+                state="waiting_analysis",
+                report_state="not_started",
+            ),
+        ),
+        external_tasks=(
+            ExternalTaskState(
+                task_id="77",
+                kind="data_preparation",
+                status="succeeded",
+                submitted_at="now",
+                updated_at="now",
+                output_dir="/workspace/run77",
+            ),
+        ),
+    )
+
+
+def test_reject_shadowed_fields_on_write_but_read_legacy_history(project):
+    text = (
+        '{"runtime":{"tasks":{"train":{"verified_outputs":'
+        '{"final_model":"/workspace/final_model"},"verified_outputs":{}}}}}'
+    )
+    with pytest.raises(
+        ValueError, match=r"duplicate key at \$.runtime.tasks.train.verified_outputs"
+    ):
+        validate_plan_write(text, project)
+    assert read_plan_tasks(text, project)[0]["verified_outputs"] == {}
+    with pytest.raises(ValueError, match=r"\$.tasks\[0\].id"):
+        validate_plan_write('{"tasks":[{"id":"data","id":"train"}]}')
+
+
+def test_updates_are_bound_to_the_current_attempt_and_receipt(project, snapshot):
+    dataset = PlanTaskUpdate(
+        task_id="data",
+        plan_sequence=2,
+        business_status="completed",
+        verified_outputs={"inputs": "/workspace/run77/train.jsonl"},
+    )
+    saved, result = update_plan_task(None, project, snapshot, dataset)
+    assert result["platform_task_id"] == "77"
+    for changes in [
+        {"plan_sequence": 1},
+        {"task_id": "other"},
+        {"attempt": 3},
+        {"verified_outputs": {"inputs": "/workspace/other/data"}},
+        {"task_id": "train", "verified_outputs": {}},
+        {
+            "task_id": "train",
+            "business_status": "in_progress",
+            "verified_outputs": {"final_model": "/workspace/fake"},
+        },
+    ]:
+        with pytest.raises(ValueError):
+            update_plan_task(
+                saved, project, snapshot, dataset.model_copy(update=changes)
+            )
+    with pytest.raises(ValueError, match="platform_task_id"):
+        PlanTaskUpdate.model_validate(
+            {**dataset.model_dump(), "platform_task_id": "99"}
+        )
+
+
+def test_retry_does_not_copy_platform_binding_or_results(project, snapshot):
+    failed = snapshot.model_copy(
+        update={
+            "external_tasks": (
+                snapshot.external_tasks[0].model_copy(update={"status": "failed"}),
+            )
+        }
+    )
+    data = PlanTaskUpdate(task_id="data", plan_sequence=2, business_status="failed")
+    text, _ = update_plan_task(None, project, failed, data)
+    retry = data.model_copy(update={"attempt": 2, "business_status": "in_progress"})
+    text, result = update_plan_task(text, project, failed, retry)
+    assert "platform_task_id" not in result
+    assert "platform_task_id" not in read_plan_tasks(text, project)[0]
+    with pytest.raises(ValueError, match="Stale task"):
+        update_plan_task(text, project, failed, data)
+
+
+def test_large_project_receipt_preserves_execution_handoff():
+    receipt = {"phase": "executing", "project_id": "p", "revision": 4}
+    result = _plan_tool_result({**receipt, "plan_history": [{"goal": "x" * 1024**2}]})
+    assert result["details"] == {**receipt, "truncated": True}
+    encode_frame({"type": "response", "requestId": "start", "result": result})
+
+
+def test_initial_plan_fits_by_omitting_indentation(project):
+    overhead = len(initial_plan_text(project).encode())
+    plan = project.plan.model_copy(update={"goal": "x" * (10 * 1024**2 - overhead + 1)})
+    project = project.model_copy(update={"plan": plan})
+    text = initial_plan_text(project)
+    assert len(text.encode()) <= 10 * 1024**2
+    assert json.loads(text)["plan"] == plan.model_dump(mode="json")
+
+
+def test_plan_task_update_rejects_oversized_utf8_ledger(project, snapshot):
+    update = PlanTaskUpdate(
+        task_id="train",
+        plan_sequence=2,
+        business_status="in_progress",
+        decision="训" * (4 * 1024 * 1024),
+    )
+    with pytest.raises(ValueError, match="10 MiB"):
+        update_plan_task(None, project, snapshot, update)
+
+
+async def test_main_tool_serializes_independent_task_updates(
+    tmp_path, project, snapshot
+):
+    plan = project.plan.model_copy(update={"goal": "x" * (1024 * 1024)})
+    project = project.model_copy(update={"plan": plan})
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    root = tmp_path / "c"
+    root.mkdir()
+    session = _PiSession(
+        session_id="c",
+        workspace_root=root,
+        files=PiSessionFiles(root),
+        config={"tool_allowlist": ["record_plan_task"]},
+        context=RequestContext(user_id="user"),
+    )
+
+    async def prepare(_session_id, content, update, _context):
+        return update_plan_task(content, project, snapshot, update)
+
+    async def validate(*_args):
+        pass
+
+    adapter.set_plan_validation_handler(validate, task_update=prepare)
+    assert [tool["name"] for tool in adapter._tool_specs(session)] == [
+        "record_plan_task"
+    ]
+
+    async def patch(task, **extra):
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "record_plan_task",
+                "arguments": {
+                    "task_id": task,
+                    "plan_sequence": 2,
+                    "business_status": "in_progress",
+                },
+                **extra,
+            },
+        )
+
+    await asyncio.gather(patch("data"), patch("train"))
+    document = json.loads((root / PLAN_PATH).read_text())
+    assert set(document["runtime"]["tasks"]) == {"data", "train"}
+    assert document["plan"] == project.plan.model_dump(mode="json")
+    with pytest.raises(PermissionError):
+        await patch("data", origin={"type": "subagent"})
+    session.config["tool_allowlist"] = ["read"]
+    with pytest.raises(PermissionError):
+        await patch("data")

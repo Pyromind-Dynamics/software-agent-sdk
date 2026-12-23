@@ -178,6 +178,25 @@ def test_validation_eval_is_reused_even_when_test_id_matches_eval_stage():
     )
 
 
+def test_frozen_eval_binds_custom_input_to_declared_train_model():
+    project = _post_training_project("final_model", ("validation", "holdout"))
+    train, dev, test = project.plan.tasks
+    candidate = dev.inputs[0].model_copy(update={"name": "candidate_model"})
+    dev = dev.model_copy(update={"inputs": (candidate, dev.inputs[1])})
+    original = project.plan.model_copy(update={"tasks": (train, dev, test)})
+
+    plan = with_checkpoint_selection(original, frozen_reward=True)
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    validate_checkpoint_plan(plan, policy)
+    _, selection, independent = plan.tasks
+    assert selection.id == dev.id
+    assert selection.inputs[0].evaluation_role == "model"
+    assert selection.inputs[0].output_name == "final_model"
+    assert independent.inputs[0].task_id == dev.id
+    assert with_checkpoint_selection(plan, frozen_reward=True) is plan
+
+
 @pytest.mark.parametrize("other", ["train_data", "test_dataset", "val_data"])
 def test_missing_or_ambiguous_validation_cannot_start_checkpoint_eval(other):
     project = _post_training_project("final_model", ("holdout",))

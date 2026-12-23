@@ -47,6 +47,99 @@ def test_fixed_actor_requires_a_complete_trusted_route(monkeypatch):
     assert isinstance(FixedActorExecutionManager.from_env(), FixedActorExecutionManager)
 
 
+def test_local_actor_route_requires_an_exact_private_same_account_binding(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    manager = FixedActorExecutionManager(
+        ActorTransport("http://127.0.0.1:8081", "dev/original")
+    )
+    files = PiSessionFiles(tmp_path / "chat")
+    files.directory.mkdir(parents=True)
+    saved = files.directory / "actor-workspace.json"
+    record = manager._endpoint(manager._workspace("chat"))
+    saved.write_text(json.dumps(record))
+    route = tmp_path / ".config/pyromind/actor-routes/chat.json"
+    route.parent.mkdir(parents=True)
+    route.write_text(json.dumps({"source": record, "target": "dev/replacement"}))
+    route.chmod(0o600)
+    workspace = manager.recorded_workspace("chat", files)
+    assert workspace is not None
+    assert workspace.transport.actor_target == "dev/replacement"
+    assert json.loads(saved.read_text()) == record
+    route.chmod(0o644)
+    with pytest.raises(ValueError, match="private operator file"):
+        manager.recorded_workspace("chat", files)
+    route.chmod(0o600)
+    for source, target in (
+        (record, "other/actor"),
+        ({**record, "workspace_path": "/different"}, "dev/replacement"),
+    ):
+        route.write_text(json.dumps({"source": source, "target": target}))
+        with pytest.raises(ValueError, match="bound workspace"):
+            manager.recorded_workspace("chat", files)
+
+
+@pytest.mark.parametrize("rerouted", [False, True])
+async def test_actor_interpreters_stay_on_the_bound_route_during_recovery(
+    tmp_path, monkeypatch, rerouted
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    context = ToolExecutionContext(
+        conversation_id="chat",
+        workspace_root=tmp_path,
+        request_context=RequestContext(user_id="owner"),
+        model_configuration={},
+    )
+    files = PiSessionFiles(tmp_path)
+    manager = FixedActorExecutionManager(
+        ActorTransport("http://127.0.0.1:8081", "dev/original")
+    )
+    record = manager._endpoint(manager._workspace("chat"))
+    files.directory.mkdir(parents=True, exist_ok=True)
+    (files.directory / "actor-workspace.json").write_text(json.dumps(record))
+    route = tmp_path / ".config/pyromind/actor-routes/chat.json"
+    route.parent.mkdir(parents=True)
+    route.write_text(json.dumps({"source": record, "target": "dev/replacement"}))
+    route.chmod(0o600)
+    attached = []
+    probes = []
+
+    def execute(transport, command, cwd, timeout):
+        probes.append(transport.actor_target)
+        if "sdk-missing" in command:
+            if rerouted:
+                route.unlink()
+            return Mock(stdout="sdk-missing", exit_code=0)
+        return Mock(stdout="", exit_code=0)
+
+    monkeypatch.setattr(ActorTransport, "execute", execute)
+    monkeypatch.setattr(
+        manager,
+        "_prepare",
+        lambda workspace, pending: attached.append(workspace.transport.actor_target),
+    )
+    prepare = Mock(return_value="/tmp/sdk/bin/python")
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.fixed_actor.prepare_actor_sdk", prepare
+    )
+    processor = "/opt/pyromind/processor-venv/bin/python"
+    assert await manager.processor_python("chat") is None
+    assert await manager.sdk_python(context, files) == "/tmp/sdk/bin/python"
+    assert await manager.processor_python("chat") == processor
+    if rerouted:
+        with pytest.raises(FixedActorUnavailable, match="route changed"):
+            await manager.terminal_interpreters(context, files)
+    else:
+        assert await manager.terminal_interpreters(context, files) == (
+            "/tmp/sdk/bin/python",
+            processor,
+        )
+    assert probes == ["dev/replacement"] * 2
+    assert attached == ["dev/replacement"] * (1 if rerouted else 2)
+    assert prepare.call_count == len(attached)
+
+
 def test_actor_commands_drain_output_and_files_limit_reads(monkeypatch):
     stdout = b"x" * 65536 + "好".encode()
     transport = ActorTransport("http://router.test/actor-proxy", "dev/a")

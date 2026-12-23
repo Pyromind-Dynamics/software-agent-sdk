@@ -55,6 +55,8 @@ from harness_adapter.pi_adapter.permissions import TerminalPermissionPolicy
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.platform_helper_bundle import prepare_host_sdk
 from harness_adapter.pi_adapter.protocol import (
+    MAX_FRAME_BYTES,
+    PLAN_NOTIFICATION_KINDS,
     PROTOCOL_VERSION,
     SandboxAuthorizationRequired,
     SandboxEndpointError,
@@ -116,6 +118,7 @@ from pyromind_common.platform.evaluation_jobs import (
     digest,
     evaluation_capacity_rejected,
     frozen_sample_data,
+    matches_evaluation_retry,
     source_sample_evidence,
     validate_checkpoint_binding,
     validate_evaluation_sample_data,
@@ -140,7 +143,6 @@ from pyromind_common.tools.pyromind_dataset.definition import (
     _default_storage_base_url,
     download_file_from_pyromind,
 )
-from pyromind_common.tools.utils.platform_env import platform_cluster_target
 from pyromind_common.tools.utils.workspace_files import (
     WorkspaceFileNotFoundError,
     read_workspace_text as read_workspace_text_file,
@@ -175,7 +177,8 @@ from pyromind_runtime.application.checkpoint_summary import (
     retryable_watch_attempts,
 )
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
-from pyromind_runtime.application.plan_execution import validate_plan_write
+from pyromind_runtime.application.plan_execution import PLAN_PATH, validate_plan_write
+from pyromind_runtime.application.plan_task_update import PlanTaskUpdate
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import (
     CancelCommand,
@@ -193,6 +196,7 @@ from pyromind_runtime.domain.echomind_chat import (
 )
 from pyromind_runtime.domain.errors import ProductRuntimeError
 from pyromind_runtime.domain.events import HarnessEvent
+from pyromind_runtime.domain.experiment_plans import PLAN_DOCUMENT_MAX_BYTES
 from pyromind_runtime.domain.graph_repair import (
     GRAPH_REPAIR_PROPOSAL,
     GraphRepairRequest,
@@ -254,6 +258,18 @@ from pyromind_runtime.ports.workflows import WorkflowCall
 
 
 logger = logging.getLogger(__name__)
+
+_NULLABLE_EVAL_TOOL_FIELDS = frozenset(
+    name
+    for name, field in CheckpointEvalRequest.model_fields.items()
+    if field.default is None and name != "frozen_reward"
+)
+
+type PlanTaskWriter = Callable[
+    [str, str | None, PlanTaskUpdate, RequestContext],
+    Awaitable[tuple[str, JsonObject]],
+]
+type ProjectAssetsReader = Callable[[str, RequestContext], Awaitable[JsonObject]]
 
 
 def _sdk_setup_failure(
@@ -595,12 +611,19 @@ class PiAdapter:
         self._checkpoint_store: CheckpointEvaluationStore | None = None
         self._eval_storage: Callable[[RequestContext], EvaluationStorage] | None = None
         self._validate_plan_content: Callable[..., Awaitable[None]] | None = None
+        self._plan_task_update: PlanTaskWriter | None = None
+        self._project_assets: ProjectAssetsReader | None = None
         self._validate_checkpoint_submission: Callable[..., Awaitable[None]] | None = (
             None
         )
-        self._watch_defaults: Callable[..., Awaitable[JsonObject]] | None = None
+        self._watch_defaults: (
+            Callable[[str, RequestContext, str], Awaitable[JsonObject]] | None
+        ) = None
         self._configure_checkpoint_watch: (
             Callable[..., Awaitable[str | None]] | None
+        ) = None
+        self._checkpoint_watch_from_init: (
+            Callable[[str, RequestContext, str], Awaitable[JsonObject]] | None
         ) = None
         self._checkpoint_training_task: (
             Callable[..., Awaitable[tuple[str, str] | None]] | None
@@ -716,12 +739,12 @@ class PiAdapter:
         mode = os.getenv("PYROMIND_SANDBOX_TYPE", "").strip().lower()
         if self._terminal_backend == "sandbox" and mode not in {
             "",
-            "auto",
             "agent",
+            "auto",  # Accepted as an alias for agent in existing deployments.
             "custom",
             "fixed",
         }:
-            raise ValueError("Invalid PYROMIND_SANDBOX_TYPE")
+            raise ValueError("Set PYROMIND_SANDBOX_TYPE to agent, custom or fixed")
         fixed_actor = (
             FixedActorExecutionManager.from_env(resource_roots=resource_roots)
             if self._terminal_backend == "sandbox" and mode in {"", "fixed"}
@@ -729,7 +752,7 @@ class PiAdapter:
         )
         if self._terminal_backend == "sandbox" and mode == "fixed" and not fixed_actor:
             raise ValueError("Fixed sandbox requires an Actor URL and target")
-        self._sandbox_mode = mode or "auto"
+        self._use_custom_sandbox = mode == "custom"
         self._agent_sandbox = AgentSandboxExecutionManager(
             resource_roots=resource_roots
         )
@@ -761,9 +784,15 @@ class PiAdapter:
         self._business_tools.training_artifact_hook = callback
 
     def set_plan_validation_handler(
-        self, callback: Callable[..., Awaitable[None]]
+        self,
+        callback: Callable[..., Awaitable[None]],
+        *,
+        task_update: PlanTaskWriter | None = None,
+        assets: ProjectAssetsReader | None = None,
     ) -> None:
         self._validate_plan_content = callback
+        self._plan_task_update = task_update
+        self._project_assets = assets
 
     def set_project_validators(
         self,
@@ -795,7 +824,10 @@ class PiAdapter:
         graph: Callable[..., Awaitable[CheckpointProducer | None]],
         changed: Callable[[str, RequestContext | None], None],
         *,
-        defaults: Callable[..., Awaitable[JsonObject]] | None = None,
+        defaults: Callable[[str, RequestContext, str], Awaitable[JsonObject]]
+        | None = None,
+        init_defaults: Callable[[str, RequestContext, str], Awaitable[JsonObject]]
+        | None = None,
         failed: Callable[[str, RequestContext, str], Awaitable[None]] | None = None,
         criteria: Callable[..., Awaitable[JsonObject | None]] | None = None,
         activity: Callable[
@@ -808,6 +840,7 @@ class PiAdapter:
         self._validate_checkpoint_submission = validate
         self._watch_defaults = defaults
         self._configure_checkpoint_watch = configure
+        self._checkpoint_watch_from_init = init_defaults
         self._checkpoint_training_task = task
         self._checkpoint_training_graph = graph
         self._checkpoint_eval_changed = changed
@@ -2540,12 +2573,39 @@ class PiAdapter:
             )
             arguments = {**defaults, **arguments}
         operation = arguments.get("operation")
+        if operation in ("watch", "inspect", "retry", "retry_failed"):
+            # The shared tool schema can supply null submit fields on other operations.
+            arguments = {
+                key: value
+                for key, value in arguments.items()
+                if value is not None or key not in _NULLABLE_EVAL_TOOL_FIELDS
+            }
         try:
             if operation == "retry_failed":
                 request = CheckpointEvalRetry.model_validate(arguments)
             elif operation == "watch":
+                training_node = arguments.get("training_node")
+                if (
+                    self._checkpoint_watch_from_init is not None
+                    and isinstance(training_node, str)
+                    and arguments.keys()
+                    <= {
+                        "operation",
+                        "training_node",
+                        "directory",
+                        "gpu_product",
+                        "gpu_count",
+                        "expected_cluster",
+                    }
+                ):
+                    defaults = await self._checkpoint_watch_from_init(
+                        session.session_id, session.context, training_node
+                    )
+                    arguments = {**defaults, **arguments}
                 request = CheckpointEvalWatch.model_validate(arguments)
-            elif operation == "inspect" and {"run_id", "attempt_id"} & arguments.keys():
+            elif operation == "retry" or (
+                operation == "inspect" and {"run_id", "attempt_id"} & arguments.keys()
+            ):
                 request = CheckpointEvalInspection.model_validate(arguments)
             else:
                 request = CheckpointEvalRequest.model_validate(arguments)
@@ -2657,7 +2717,10 @@ class PiAdapter:
                     )
         saved = None
         defer_report = False
-        if request.operation == "inspect":
+        if (
+            isinstance(request, CheckpointEvalInspection)
+            or request.operation == "inspect"
+        ):
             if not route or self._checkpoint_store is None:
                 raise RuntimeError("Evaluation attempt storage is unavailable")
             rows = await asyncio.to_thread(
@@ -2685,6 +2748,25 @@ class PiAdapter:
                     "Eval Run or attempt does not belong to this session and cluster"
                 )
             [saved] = matches
+            if request.operation == "retry":
+                if saved["kind"] != "checkpoint" or not can_repair_evaluation(saved):
+                    raise ValueError("Retry requires a failed checkpoint Eval Run")
+                if any(
+                    row["training_run"] == saved["training_run"]
+                    and row["node"] == saved["node"]
+                    and row["checkpoint"] == saved["checkpoint"]
+                    and row["attempt"] > saved["attempt"]
+                    for row in rows
+                ):
+                    raise ValueError("Inspect the newer checkpoint attempt first")
+                retry = dict(saved["config"])
+                retry.pop("frozen_reward", None)
+                retry.update(
+                    operation="submit",
+                    expected_cluster=route,
+                    attempt=saved["attempt"] + 1,
+                )
+                return await self._checkpoint_eval(session, retry)
             defer_report = saved["kind"] == "checkpoint" and any(
                 row["status"] == "waiting"
                 and row["receipt"].get("pilot_attempt_id") == saved["id"]
@@ -2857,12 +2939,20 @@ class PiAdapter:
                         and earlier["node"] == request.node_id
                         and earlier["kind"] == request.kind
                         and earlier["checkpoint"] == request.checkpoint
-                        and {
-                            key: value
-                            for key, value in earlier["config"].items()
-                            if key not in excluded
-                        }
-                        == previous_config
+                        and (
+                            {
+                                key: value
+                                for key, value in earlier["config"].items()
+                                if key not in excluded
+                            }
+                            == previous_config
+                            or matches_evaluation_retry(
+                                earlier,
+                                request.model_dump(
+                                    exclude={"operation", "expected_cluster"}
+                                ),
+                            )
+                        )
                     ):
                         repair_from = earlier["receipt"]
                         break
@@ -3234,6 +3324,8 @@ class PiAdapter:
                         "Supply the full expected_cluster if known. "
                         "inspect: give exactly one run_id or attempt_id. Check the "
                         "original receipt before retrying an uncertain submission. "
+                        "retry: after fixing a failed checkpoint Eval, give only "
+                        "its attempt_id or run_id. Reuses the saved configuration. "
                         "retry_failed: when asked to resubmit managed frozen Reward "
                         "evaluations, provide only training_run and optionally step. "
                         "Queues the next attempt for each latest confirmed failed run "
@@ -3250,10 +3342,14 @@ class PiAdapter:
                         "public_data Python file as scoring_script_path on the retry. "
                         "watch: before each managed Train attempt "
                         "(requires_checkpoint_watch=true). "
-                        "For one bound Eval omit training_node, "
-                        "node_id and sample_data to use the approved file. "
-                        "For ambiguous bindings or custom data mappings include them. "
-                        "Use training_run=<project_id>:<Train task ID>:<attempt>, "
+                        "For a scored Init with frozen Reward, supply only "
+                        "training_node and directory (optional GPU override). "
+                        "Runtime inherits the verified baseline and Eval binding. "
+                        "For an explicit watch use "
+                        "training_run=<project_id>:<Train task ID>:<attempt>. "
+                        "For a single bound Eval with the approved file and no "
+                        "custom mapping, omit training_node, node_id and sample_data. "
+                        "Explicit watch fields include "
                         "training_node, node_id (Eval stage or bound task), directory, "
                         "recipe, rubric, sample_data and gpu_product. Runtime tracks "
                         "saved models and binds the Project's frozen Reward. "
@@ -3275,11 +3371,41 @@ class PiAdapter:
                             "attempt_id": {"type": "string"},
                             "operation": {
                                 "type": "string",
-                                "enum": ["submit", "inspect", "watch", "retry_failed"],
+                                "enum": [
+                                    "submit",
+                                    "inspect",
+                                    "watch",
+                                    "retry",
+                                    "retry_failed",
+                                ],
                             },
                         },
                         "additionalProperties": False,
                     },
+                }
+            )
+        enabled = session.config.get("tool_allowlist") or ()
+        if self._project_assets is not None and "get_project_assets" in enabled:
+            specs.append(
+                {
+                    "name": "get_project_assets",
+                    "description": (
+                        "Read the active Project goal, approved input bindings, "
+                        "verified baseline, frozen Reward and recent workflow results."
+                    ),
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": False,
+                    },
+                }
+            )
+        if self._plan_task_update is not None and "record_plan_task" in enabled:
+            specs.append(
+                {
+                    "name": "record_plan_task",
+                    "description": PlanTaskUpdate.__doc__,
+                    "input_schema": PlanTaskUpdate.model_json_schema(),
                 }
             )
         if self._graph_repair_handler is not None and GRAPH_REPAIR_PROPOSAL in (
@@ -3407,24 +3533,21 @@ class PiAdapter:
         )
 
     def _sandbox_for(self, session: _PiSession) -> _SandboxManager:
-        return self._sandbox_manager(session.context, session.files)
+        return self._sandbox_manager(session.files)
 
-    def _sandbox_manager(
-        self, context: RequestContext, files: PiSessionFiles
-    ) -> _SandboxManager:
+    def _sandbox_manager(self, files: PiSessionFiles) -> _SandboxManager:
         if self._terminal_backend != "sandbox":
             return self._sandbox
         record = files.load_sandbox()
-        if record and record.get("sandbox_type") == "agent":
-            return self._agent_sandbox
-        if record or isinstance(self._sandbox, FixedActorExecutionManager):
+        if record:
+            if record.get("sandbox_type") == "agent":
+                return self._agent_sandbox
             return self._sandbox
-        if self._sandbox_mode == "agent" or (
-            self._sandbox_mode == "auto"
-            and platform_cluster_target(context.x_cluster)[1] == "cn-east-1"
+        if self._use_custom_sandbox or isinstance(
+            self._sandbox, FixedActorExecutionManager
         ):
-            return self._agent_sandbox
-        return self._sandbox
+            return self._sandbox
+        return self._agent_sandbox
 
     async def _workspace(self, session: _PiSession) -> BaseWorkspace:
         if self._terminal_backend == "sandbox":
@@ -3623,7 +3746,11 @@ class PiAdapter:
         session = replace(self._sessions[handle.session_id], context=context)
         workspace = await self._workspace(session)
         existing = await self._read_session_workspace_text(
-            session, path, max_bytes=1024 * 1024
+            session,
+            path,
+            max_bytes=PLAN_DOCUMENT_MAX_BYTES
+            if relative == Path(PLAN_PATH)
+            else 1024 * 1024,
         )
         if existing is None:
             await asyncio.to_thread(_write_workspace_text, workspace, relative, text)
@@ -3684,6 +3811,17 @@ class PiAdapter:
         context: RequestContext | None = None,
         for_training: bool = False,
     ) -> RecordedActorReplayReader | None:
+        session = self._sessions.get(conversation_id)
+        if (
+            session is not None
+            and self._terminal_backend == "sandbox"
+            and isinstance(self._sandbox_for(session), AgentSandboxExecutionManager)
+            and (session.running or self._has_execution_workspace(session))
+        ):
+            agent = await self._agent_sandbox.workspace(
+                self._control_tool_context(session), session.files
+            )
+            return RecordedActorReplayReader(agent)
         workspace = await asyncio.to_thread(
             self._recorded_workspace, conversation_id, context
         )
@@ -3697,7 +3835,7 @@ class PiAdapter:
         # execution workspace. History reads must remain passive.
         root = self._safe_conversation_dir(conversation_id)
         files = PiSessionFiles(root)
-        manager = self._sandbox_manager(context, files)
+        manager = self._sandbox_manager(files)
         if isinstance(manager, FixedActorExecutionManager):
             return None
         if not _auth_token(context):
@@ -3815,7 +3953,7 @@ class PiAdapter:
             isinstance(self._sandbox_for(session), FixedActorExecutionManager)
             or not self._has_execution_workspace(session)
             or (
-                PurePosixPath(path) == PurePosixPath("public_data/workflowPLAN.json")
+                PurePosixPath(path) == PurePosixPath(PLAN_PATH)
                 and (session.context.cookie or session.context.authorization)
             )
         ):
@@ -3883,7 +4021,7 @@ class PiAdapter:
         if relative.is_absolute() or ".." in relative.parts or "\\" in path:
             raise ValueError("Path must stay inside the conversation workspace")
         files = PiSessionFiles(self._safe_conversation_dir(session_id))
-        manager = self._sandbox_manager(context, files)
+        manager = self._sandbox_manager(files)
         if isinstance(manager, FixedActorExecutionManager):
             workspace = manager.recorded_workspace(session_id, files)
             if workspace is None:
@@ -4706,6 +4844,8 @@ class PiAdapter:
                     self._control_tool_context(session), session.files
                 )
         details = notification.model_dump(mode="json")
+        if notification.kind in PLAN_NOTIFICATION_KINDS:
+            details.pop("hidden_text")
         if (
             notification.trigger_turn
             and session.config.get("profile_id") == "echomind"
@@ -4802,7 +4942,7 @@ class PiAdapter:
             extra=dict(config.get("extra") or {}),
         )
         try:
-            await self._sandbox_manager(context, files).delete(tool_context, files)
+            await self._sandbox_manager(files).delete(tool_context, files)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Pi sandbox purge failed conversation_id=%s error=%s",
@@ -5278,6 +5418,41 @@ class PiAdapter:
             "is_error": False,
         }
 
+    async def _update_plan_task(
+        self, session: _PiSession, update: PlanTaskUpdate
+    ) -> JsonObject:
+        handler = self._plan_task_update
+        if handler is None:
+            raise PermissionError("Task updates require an active Project")
+
+        async def read() -> str | None:
+            return await self._read_session_workspace_text(
+                session, PLAN_PATH, max_bytes=PLAN_DOCUMENT_MAX_BYTES
+            )
+
+        async with session.submission_lock:
+            workspace = await self._workspace(session)
+            original = await read()
+            content, result = await handler(
+                session.session_id, original, update, session.context
+            )
+            if original != await read():
+                raise ValueError("Workflow plan changed. Retry the task update.")
+            if original != content:
+                await asyncio.to_thread(
+                    _write_workspace_text, workspace, Path(PLAN_PATH), content
+                )
+                for delay in (0, 0.25, 1):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    if await read() == content:
+                        break
+                else:
+                    raise ValueError(
+                        "Task update could not be verified. Read the plan."
+                    )
+            return result
+
     async def _runner_request(
         self, session: _PiSession, method: str, params: dict[str, Any]
     ) -> Any:
@@ -5591,6 +5766,24 @@ class PiAdapter:
                     "details": result,
                     "is_error": False,
                 }
+            if tool_name in {"record_plan_task", "get_project_assets"}:
+                if params.get("origin") is not None or tool_name not in (
+                    session.config.get("tool_allowlist") or ()
+                ):
+                    raise PermissionError("Project tools require Main")
+                if tool_name == "get_project_assets":
+                    if self._project_assets is None:
+                        raise PermissionError("Project assets are not enabled")
+                    if arguments:
+                        raise ValueError("get_project_assets takes no arguments")
+                    result = await self._project_assets(
+                        session.session_id, session.context
+                    )
+                else:
+                    result = await self._update_plan_task(
+                        session, PlanTaskUpdate.model_validate(arguments)
+                    )
+                return _plan_tool_result(result)
             if tool_name == GRAPH_REPAIR_PROPOSAL:
                 if self._graph_repair_handler is None or tool_name not in (
                     session.config.get("tool_allowlist") or ()
@@ -5639,13 +5832,7 @@ class PiAdapter:
                     arguments,
                     replace(session.context, preparation_revision=revision),
                 )
-                return {
-                    "content": [
-                        {"type": "text", "text": json.dumps(result, ensure_ascii=False)}
-                    ],
-                    "details": result,
-                    "is_error": False,
-                }
+                return _plan_tool_result(result)
             tool_context = await self._tool_context(session)
             if params.get("origin") is not None:
                 origin = TaskOrigin.model_validate(params["origin"])
@@ -6909,6 +7096,45 @@ def _prepare_workspace(
             "PI_WORKSPACE_INVALID: public_data must stay inside the conversation root"
         )
     public_data.chmod(0o700)
+
+
+def _plan_tool_result(result: JsonObject) -> JsonObject:
+    text = json.dumps(result, ensure_ascii=False)
+    # The reply carries both the object and its JSON string, escaped a second time.
+    size = len(text.encode())
+    if size > MAX_FRAME_BYTES // 2 or (
+        size + len(json.dumps(text, ensure_ascii=False).encode())
+        > MAX_FRAME_BYTES - 256
+    ):
+        summary: JsonObject = {
+            key: result[key]
+            for key in (
+                "phase",
+                "revision",
+                "project_id",
+                "plan_sequence",
+                "approval_required",
+                "execution_status",
+                "message",
+                "task_id",
+                "attempt",
+                "business_status",
+                "platform_task_id",
+            )
+            if key in result
+        }
+        summary["truncated"] = True
+        if "resources" in result:
+            summary["message"] = (
+                f"Large asset index. Read the approved plan in {PLAN_PATH}."
+            )
+        result = summary
+        text = json.dumps(result, ensure_ascii=False)
+    return {
+        "content": [{"type": "text", "text": text}],
+        "details": result,
+        "is_error": False,
+    }
 
 
 def _write_workspace_text(workspace: BaseWorkspace, relative: Path, value: str) -> None:

@@ -42,6 +42,15 @@ class PreparationStore(Protocol):
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState: ...
 
+    def restart_preparation(
+        self,
+        owner: PlanOwner,
+        expected_revision: int,
+        *,
+        cluster: str | None,
+        reuse_baseline: bool = False,
+    ) -> PreparationState: ...
+
     def save_iteration_review(
         self, owner: PlanOwner, current: PreparationState, review: IterationReward
     ) -> None: ...

@@ -75,7 +75,11 @@ class StorageReadError(ValueError):
     def __init__(self, reason: str, *, status_code: int | None = None):
         self.reason = reason
         self.status_code = status_code
-        self.retryable = reason == "timeout" or status_code in {502, 503, 504}
+        self.retryable = reason in {"timeout", "connection"} or status_code in {
+            502,
+            503,
+            504,
+        }
         suffix = f" (HTTP {status_code})" if status_code is not None else ""
         super().__init__(f"Storage read failed: {reason}{suffix}")
 
@@ -497,6 +501,8 @@ def request_storage_url(
         )
     except httpx.TimeoutException as exc:
         raise StorageReadError("timeout") from exc
+    except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+        raise StorageReadError("connection") from exc
     except httpx.RequestError as exc:
         raise StorageReadError("transport") from exc
     if response.status_code == 404:
@@ -585,6 +591,8 @@ def _download_file_once(
                 content.extend(chunk)
     except httpx.TimeoutException as exc:
         raise StorageReadError("timeout") from exc
+    except (httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+        raise StorageReadError("connection") from exc
     except httpx.RequestError as exc:
         raise StorageReadError("transport") from exc
     return bytes(content)

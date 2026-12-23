@@ -7,6 +7,8 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from pyromind_runtime.domain.experiment_plans import (
+    PLAN_DOCUMENT_MAX_BYTES,
+    PLAN_DOCUMENT_MAX_MIB,
     ExperimentContext,
     PlanConflictError,
     PlanOwner,
@@ -41,6 +43,14 @@ preparations = sa.Table(
     sa.Column("project_id", sa.String(64)),
     sa.Column("last_message_id", sa.String(128)),
 )
+
+
+def _checked_document(view: PreparationState) -> dict:
+    payload = view.model_dump(mode="json")
+    validate_persisted_payload(payload, path="")
+    if len(json.dumps(payload, ensure_ascii=True)) > PLAN_DOCUMENT_MAX_BYTES:
+        raise ValueError(f"preparation exceeds {PLAN_DOCUMENT_MAX_MIB} MiB")
+    return payload
 
 
 class SQLPreparationStore:
@@ -176,10 +186,7 @@ class SQLPreparationStore:
                 approved_reward=view.approved_reward,
             )
             updated = current.model_copy(update={"iteration_reward_review": review})
-            payload = updated.model_dump(mode="json")
-            validate_persisted_payload(payload, path="")
-            if len(json.dumps(payload).encode()) > 262144:
-                raise ValueError("preparation exceeds 256 KiB")
+            payload = _checked_document(updated)
             conn.execute(
                 preparations.update()
                 .where(preparations.c.owner_key == owner_key(owner))
@@ -192,6 +199,56 @@ class SQLPreparationStore:
     ) -> PreparationState:
         return self._save(owner, view, expected_revision, iteration=True)
 
+    def restart_preparation(
+        self,
+        owner: PlanOwner,
+        expected_revision: int,
+        *,
+        cluster: str | None,
+        reuse_baseline: bool = False,
+    ) -> PreparationState:
+        key = owner_key(owner)
+        with write_transaction(self.engine) as conn:
+            row = self._row(conn, owner)
+            if row["revision"] != expected_revision or not row["project_id"]:
+                raise PlanConflictError("Project changed; refresh before restarting")
+            project_cluster = conn.execute(
+                sa.select(projects.c.cluster)
+                .where(
+                    projects.c.owner_key == key,
+                    projects.c.project_id == row["project_id"],
+                )
+                .with_for_update()
+            ).scalar_one()
+            if project_cluster != cluster:
+                raise PermissionError("Project belongs to another cluster")
+            current = PreparationState.model_validate(row["document"])
+            if current.phase != "active":
+                raise PlanConflictError("Project changed; refresh before restarting")
+            baseline = None
+            if reuse_baseline:
+                if not current.baseline or current.baseline.status != "completed":
+                    raise ValueError("A completed baseline is required for reuse")
+                if current.baseline.cluster != cluster:
+                    raise PermissionError("Baseline belongs to another cluster")
+                baseline = current.baseline.model_copy(update={"scoring": None})
+            draft = PreparationState(
+                revision=expected_revision + 1,
+                plan_history=current.archive_active_plan(),
+                baseline=baseline,
+            )
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == key)
+                .values(
+                    revision=draft.revision,
+                    document=_checked_document(draft),
+                    project_id=None,
+                    last_message_id=None,
+                )
+            )
+            return draft
+
     def _save(
         self,
         owner: PlanOwner,
@@ -200,9 +257,6 @@ class SQLPreparationStore:
         *,
         iteration: bool,
     ) -> PreparationState:
-        payload = view.model_copy(
-            update={"revision": expected_revision + 1}
-        ).model_dump(mode="json")
         with write_transaction(self.engine) as conn:
             row = self._row(conn, owner)
             if row["revision"] != expected_revision:
@@ -211,7 +265,7 @@ class SQLPreparationStore:
                 saved = PreparationState.model_validate(row["document"])
                 if saved.iteration_reward != view.iteration_reward:
                     raise PlanConflictError("Project Reward review changed")
-                payload.pop("iteration_reward", None)
+                view = view.model_copy(update={"iteration_reward": None})
                 if (
                     not row["project_id"]
                     or row["project_id"] != view.project_id
@@ -220,9 +274,9 @@ class SQLPreparationStore:
                     raise PlanConflictError("iteration must retain its active Project")
             elif row["project_id"]:
                 raise PlanConflictError("preparation is already activated")
-            validate_persisted_payload(payload, path="")
-            if len(json.dumps(payload).encode()) > 262144:
-                raise ValueError("preparation exceeds 256 KiB")
+            payload = _checked_document(
+                view.model_copy(update={"revision": expected_revision + 1})
+            )
             conn.execute(
                 preparations.update()
                 .where(preparations.c.owner_key == owner_key(owner))
@@ -246,12 +300,10 @@ class SQLPreparationStore:
                 or saved.iteration_reward != current.iteration_reward
             ):
                 raise PlanConflictError("Project or Reward review changed")
-            payload = saved.model_copy(
+            updated = saved.model_copy(
                 update={"iteration_reward": review, "iteration_reward_review": None}
-            ).model_dump(mode="json")
-            validate_persisted_payload(payload, path="")
-            if len(json.dumps(payload).encode()) > 262144:
-                raise ValueError("preparation exceeds 256 KiB")
+            )
+            payload = _checked_document(updated)
             conn.execute(
                 preparations.update()
                 .where(preparations.c.owner_key == owner_key(owner))
@@ -402,7 +454,10 @@ class SQLPreparationStore:
                     .join(
                         preparations, projects.c.owner_key == preparations.c.owner_key
                     )
-                    .where(projects.c.owner_key == owner_key(owner))
+                    .where(
+                        projects.c.owner_key == owner_key(owner),
+                        preparations.c.project_id == projects.c.project_id,
+                    )
                 )
                 .mappings()
                 .first()
@@ -570,11 +625,12 @@ class SQLPreparationStore:
             if identity_row["cluster"] != cluster:
                 raise PermissionError("Project belongs to another cluster")
             identity = identity_row["project_id"]
+            creation_command_id = identity_row["creation_command_id"] or command_id
             conn.execute(
                 projects.update()
                 .where(projects.c.project_id == identity)
                 .values(
-                    creation_command_id=command_id,
+                    creation_command_id=creation_command_id,
                     workflow_plan_path="public_data/workflowPLAN.json",
                 )
             )
@@ -587,6 +643,7 @@ class SQLPreparationStore:
                 .values(project_id=identity, document=activated.model_dump(mode="json"))
             )
             return ProjectView(
+                plan_history=view.plan_history,
                 plan_extension_version=view.plan_extension_version,
                 plan_extensions=view.plan_extensions,
                 superseded_task_ids=tuple(
@@ -604,7 +661,7 @@ class SQLPreparationStore:
                 plan_sequence=expected_revision,
                 deleted_rounds=view.deleted_rounds,
                 plan=view.plan,
-                creation_command_id=command_id,
+                creation_command_id=creation_command_id,
                 baseline=view.baseline,
                 route_evidence=view.route_evidence,
                 reward_bundle=reward_bundle,

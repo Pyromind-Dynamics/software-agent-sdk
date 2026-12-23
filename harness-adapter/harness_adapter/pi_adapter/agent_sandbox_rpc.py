@@ -10,6 +10,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from harness_adapter.pi_adapter.agent_command import command_directory
 from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxExecutionManager
 from harness_adapter.pi_adapter.agent_workspace import (
     AgentCommandRejected,
@@ -40,6 +41,7 @@ class _Command(BaseModel):
     cwd: str
     env: dict[str, str] = Field(repr=False)
     timeout: int = Field(ge=1, le=3600)
+    track: bool = False
 
 
 class AgentSandboxCalls:
@@ -99,6 +101,15 @@ class AgentSandboxCalls:
             if workspace.sandbox_id != request.sandbox_id:
                 raise _CommandError("stale_sandbox_endpoint")
             try:
+                if request.track:
+                    return await workspace.execute_tracked(
+                        request.command,
+                        request.cwd,
+                        request.env,
+                        request.timeout,
+                        output,
+                        command_directory(workspace.working_dir, str(UUID(key))),
+                    )
                 return await workspace.execute_stream(
                     request.command, request.cwd, request.env, request.timeout, output
                 )
@@ -118,21 +129,24 @@ class AgentSandboxCalls:
         except _CommandError as error:
             log_failure(error.code)
             raise
-        except AgentConnectionLost as error:
-            code = (
-                "preparation_failed"
-                if isinstance(error, AgentCommandRejected)
-                else "connection_lost"
-            )
-            log_failure(code, error.diagnostic)
-            if not error.diagnostic:
+        except (AgentConnectionLost, AgentCommandTimeout) as error:
+            detail: dict[str, int | str] = {}
+            if isinstance(error, AgentCommandTimeout):
+                code = "execution_timeout"
+            else:
+                code = (
+                    "preparation_failed"
+                    if isinstance(error, AgentCommandRejected)
+                    else "connection_lost"
+                )
+                if error.diagnostic:
+                    detail.update(error.diagnostic)
+            if error.status:
+                detail.update(pid=error.status.pid, progress=error.status.summary())
+            log_failure(code, detail)
+            if not detail and isinstance(error, AgentConnectionLost):
                 raise _CommandError(code) from None
-            return {"error_code": code, **error.diagnostic}
-        except AgentCommandTimeout:
-            # No exit frame: distinguish the deadline from a broken transport,
-            # but never infer termination or resubmit the command.
-            log_failure("execution_timeout")
-            return {"error_code": "execution_timeout"}
+            return {"error_code": code, **detail}
         except asyncio.CancelledError:
             log_failure("cancelled")
             if (caller := asyncio.current_task()) and caller.cancelling():

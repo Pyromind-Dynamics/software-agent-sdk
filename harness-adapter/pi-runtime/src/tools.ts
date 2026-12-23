@@ -383,8 +383,11 @@ function createSandboxLaneTools(
       "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
       "PYROMIND_SDK_PYTHON is for platform operations and data pipelines. " +
       "For dataset scans, image validation, hashing, or staging many files, omit timeout (300s by default) " +
-      "or allow a longer budget. Read each source once and reuse validated outputs. " +
-      "After a timeout check persisted progress before resuming; never blindly replay a submission.";
+      "or allow a longer budget. Save incremental progress and final results under public_data/ " +
+      "and print numeric progress (e.g. checked 100 errors 0). Read each source once. " +
+      "On timeout or disconnect, check the reported status.json, original process and saved results. " +
+      "Do not launch another scan with different arguments while the first is active. " +
+      "Resume only unfinished work after confirming it stopped. Never replay an uncertain submission.";
   }
   return [
     bindPathTool(

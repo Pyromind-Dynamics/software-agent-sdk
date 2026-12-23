@@ -10,7 +10,13 @@ from pyromind_common.platform.paths import platform_skills_root
 
 
 def frozen_checkpoint_script(
-    binding: dict[str, str], *, descriptor: dict | None = None, legacy: bool = False
+    binding: dict[str, str],
+    *,
+    descriptor: dict | None = None,
+    envelope_sha256: str | None = None,
+    legacy_media: bool = False,
+    legacy_diagnostics: bool = False,
+    legacy: bool = False,
 ) -> str:
     scripts = platform_skills_root() / "inference-evaluation/scripts"
     loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
@@ -39,14 +45,28 @@ def frozen_checkpoint_script(
     ]
     if len(definitions) != len(helpers):
         raise ValueError("Missing frozen evaluation inference adapter")
-    # Keep the exact path-only worker reproducible for pinned legacy jobs.
-    adapter = ""
+    media = "" if legacy_media else _STORAGE_IMAGE_HEADER
+    worker = _WORKER
+    if not legacy_diagnostics:
+        worker += '    extra["eval"].update(row["diagnostics"])\n'
+    worker += _MESSAGES + media + _TRAJECTORY.lstrip("\n")
     if descriptor is not None:
         checksum = hashlib.sha256(
             json.dumps(descriptor, sort_keys=True).encode()
         ).hexdigest()
-        adapter = _DESCRIPTOR.replace("__DESCRIPTOR_SHA256__", checksum)
-    worker = _WORKER + adapter + _INFERENCE
+        worker += _DESCRIPTOR.replace("__DESCRIPTOR_SHA256__", checksum)
+    worker += _DATASET
+    # Keep earlier, pinned workers byte-identical when rebuilding them.
+    if descriptor is not None and not legacy_media:
+        worker += _MOUNT_CHECK
+    worker += "    raw = dataset.read_bytes()\n"
+    if envelope_sha256:
+        worker += _UPLOADED_ENVELOPE.format(checksum=json.dumps(envelope_sha256))
+    worker += _SCORING
+    worker += _LEGACY_RESULTS if legacy_diagnostics else _DIAGNOSTIC_RESULTS
+    worker += _PREDICTIONS
+    if not legacy_diagnostics:
+        worker += "            **diagnostic_metrics,\n"
     if legacy:
         worker = worker.replace(
             _CHECK_HTTP_ERROR, "        except (OSError, urllib.error.URLError):"
@@ -54,7 +74,7 @@ def frozen_checkpoint_script(
     return "\n\n".join(
         [
             loader,
-            worker,
+            worker + _METRICS,
             *definitions,
             'if __name__ == "__main__":\n'
             f"    main({json.dumps(binding, sort_keys=True)})\n",
@@ -247,13 +267,34 @@ def save(path, value):
 def trajectory(path, row, messages):
     steps = []
     extra = {"eval": {"overall_score": row["overall_score"], "passed": row["passed"]}}
-    for message in messages:
+"""
+)
+
+_MESSAGES = r"""    for message in messages:
         content = message["content"]
         if isinstance(content, list):
             for index, part in enumerate(content):
                 if part.get("type") != "image_url":
                     continue
                 header, encoded = part["image_url"]["url"].split(",", 1)
+"""
+
+# Storage can use extensionless content hashes. Keep inference input byte-for-byte
+# identical to Init and recover the type only when packaging the trajectory.
+_STORAGE_IMAGE_HEADER = r"""
+                if header == "data:application/octet-stream;base64":
+                    signature = base64.b64decode(encoded[:16], validate=True)
+                    if signature.startswith(b"\xff\xd8\xff"):
+                        header = "data:image/jpeg;base64"
+                    elif signature.startswith(b"\x89PNG\r\n\x1a\n"):
+                        header = "data:image/png;base64"
+                    elif signature.startswith((b"GIF87a", b"GIF89a")):
+                        header = "data:image/gif;base64"
+                    elif signature[:4] == b"RIFF" and signature[8:12] == b"WEBP":
+                        header = "data:image/webp;base64"
+"""
+
+_TRAJECTORY = r"""
                 if not header.startswith("data:image/") or not header.endswith(
                     ";base64"
                 ):
@@ -287,13 +328,31 @@ def run(config, binding, mount=Path("/workspace")):
     # Re-read the upload at execution to verify the frozen binding.
     sample_data = config.get("_uploaded_sample_data", config["sample_data"])
 """
-)
 
-_INFERENCE = r"""    dataset = Path(evaluation_sample_source(sample_data))
+_DATASET = r"""    dataset = Path(evaluation_sample_source(sample_data))
     if not dataset.is_relative_to(mount) or ".." in dataset.parts:
         raise ValueError("Frozen Eval requires a dataset in mounted Storage")
-    raw = dataset.read_bytes()
-    samples = echomind_load_samples(raw.decode("utf-8-sig"))
+"""
+
+_MOUNT_CHECK = r"""    if not dataset.resolve().is_relative_to(mount.resolve()):
+        raise ValueError("Frozen Eval requires a dataset in mounted Storage")
+"""
+
+# Earlier workers verified the raw upload bytes rather than a JSON descriptor.
+_UPLOADED_ENVELOPE = r"""    if dataset.is_relative_to(mount / "evaluations/uploads"):
+        if _digest(raw) != {checksum}:
+            raise ValueError("Eval upload differs from the approved sample envelope")
+        sample_data = json.loads(raw)
+        dataset = Path(evaluation_sample_source(sample_data))
+        if (
+            not dataset.is_relative_to(mount) or ".." in dataset.parts
+            or not dataset.resolve().is_relative_to(mount.resolve())
+        ):
+            raise ValueError("Frozen Eval requires a dataset in mounted Storage")
+        raw = dataset.read_bytes()
+"""
+
+_SCORING = r"""    samples = echomind_load_samples(raw.decode("utf-8-sig"))
     if not samples:
         raise ValueError("Frozen Eval dataset is empty")
     mapping = sample_data.get("dataset_mapping", {})
@@ -367,19 +426,45 @@ _INFERENCE = r"""    dataset = Path(evaluation_sample_source(sample_data))
             "passed": score["passed"],
         }
         path = out / f"atif/sample-{index:06d}/atif.json"
-        trajectory(path, row, user)
+"""
+
+_LEGACY_RESULTS = r"""        trajectory(path, row, user)
         return row, path
 
     with ThreadPoolExecutor(max_workers=controls.get("workers", 4)) as executor:
         rows, paths = zip(*executor.map(infer, range(len(samples))))
-    count = len(rows)
+"""
+
+_DIAGNOSTIC_RESULTS = r"""        diagnostics = {}
+        f1 = score.get("strict_dimension_f1")
+        if type(f1) in (float, int) and 0 <= f1 <= 1:
+            diagnostics["strict_dimension_f1"] = f1
+            for field in (
+                "components", "pairs", "false_positives", "false_negatives",
+                "invalid_segments",
+            ):
+                if field in score:
+                    diagnostics[field] = score[field]
+        trajectory(path, {**row, "diagnostics": diagnostics}, user)
+        return row, path, diagnostics.get("strict_dimension_f1")
+
+    with ThreadPoolExecutor(max_workers=controls.get("workers", 4)) as executor:
+        rows, paths, strict = zip(*executor.map(infer, range(len(samples))))
+    diagnostic_metrics = {}
+    if None not in strict:
+        diagnostic_metrics["mean_strict_dimension_f1"] = sum(strict) / len(strict)
+"""
+
+_PREDICTIONS = r"""    count = len(rows)
     with (out / "predictions.jsonl").open("w", encoding="utf-8") as file:
         for row in rows:
             file.write(json.dumps(row, ensure_ascii=False) + "\n")
     save(
         out / "metrics.json",
         {
-            "num_samples": count,
+"""
+
+_METRICS = r"""            "num_samples": count,
             "ranking_order": ["mean_overall_score", "pass_rate"],
             "mean_overall_score": sum(r["overall_score"] for r in rows) / count,
             "pass_rate": sum(r["passed"] for r in rows) / count,

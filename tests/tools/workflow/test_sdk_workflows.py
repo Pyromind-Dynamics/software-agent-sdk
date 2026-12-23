@@ -700,6 +700,12 @@ def _inference_graph(output="/workspace/datasets/eval/run with spaces"):
         "other_conversation",
         "other_run",
         "prior_score",
+        "restart",
+        "restart_stale_init",
+        "restart_stale_score",
+        "restart_same_run",
+        "restart_same_task",
+        "restart_conflict",
         "write_error",
     ],
 )
@@ -708,6 +714,7 @@ def test_sdk_saves_only_the_accepted_prepare_init(
 ):
     monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("PYROMIND_PREPARATION_CONVERSATION_ID", "conversation")
+    monkeypatch.delenv("PYROMIND_ARCHIVED_INIT", raising=False)
     monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"evaluation": "signed-init"}')
     run = "a9b8474f-3279-4d90-8924-ad0283d9fda2"
     owner = "other" if scenario == "other_conversation" else "conversation"
@@ -745,9 +752,35 @@ def test_sdk_saves_only_the_accepted_prepare_init(
         (folder / Path(path).name).touch()
     (folder / "evaluation-definition.json").write_text(json.dumps(definition))
     receipt = tmp_path / "agent-runs/conversation/prepare-init.json"
-    if scenario == "prior_score":
+    old_run = (
+        run
+        if scenario == "restart_same_run"
+        else "5e5bdb90-1936-409c-96be-d3b919e8ed15"
+    )
+    old_task = 2659 if scenario == "restart_same_task" else 19
+    score_run = "f859ec3a-65fa-4661-834a-fdb80c011cda"
+    archive = receipt.with_name(f"prepare-init.{old_run}.{score_run}.json")
+    previous = {
+        "run_id": old_run.replace("-", ""),
+        "task_id": old_task,
+        "task_prompt": "Original objective",
+        "score": {"task_id": 20, "run_id": score_run},
+    }
+    if scenario == "prior_score" or scenario.startswith("restart"):
         receipt.parent.mkdir(parents=True)
-        receipt.write_text('{"task_id":"19","score":{"task_id":"20"}}')
+        receipt.write_text(json.dumps(previous))
+    if scenario.startswith("restart"):
+        expected = {
+            "run_id": old_run,
+            "task_id": "21" if scenario == "restart_stale_init" else str(old_task),
+            "score": {
+                "run_id": score_run,
+                "task_id": "22" if scenario == "restart_stale_score" else "20",
+            },
+        }
+        monkeypatch.setenv("PYROMIND_ARCHIVED_INIT", json.dumps(expected))
+        if scenario == "restart_conflict":
+            archive.write_text("{}")
     if scenario == "write_error":
         receipt.parent.parent.touch()
     studio_http.responses.append(
@@ -772,9 +805,16 @@ def test_sdk_saves_only_the_accepted_prepare_init(
         init_task_prompt=prompt if scored else None,
     )
     assert task.task_id == "2659" and len(studio_http.requests) == 1
-    if scenario == "prior_score":
-        assert json.loads(receipt.read_bytes())["score"] == {"task_id": "20"}
+    if scenario == "prior_score" or scenario.startswith("restart_"):
+        assert json.loads(receipt.read_bytes()) == previous
+        if scenario == "restart_conflict":
+            assert archive.read_text() == "{}"
+        else:
+            assert not archive.exists()
+        assert "Do not resubmit" in caplog.text
         return
+    if scenario == "restart":
+        assert json.loads(archive.read_bytes()) == previous
     if scenario in {
         "other_context",
         "other_run",
@@ -2193,6 +2233,8 @@ def test_replay_workflow_name_is_preserved_before_submission(
     "bad",
     [
         "only_prompt",
+        "uniform_vision",
+        "uniform_no_image",
         "double",
         "missing_image",
         "no_label",
@@ -2221,6 +2263,13 @@ def test_grpo_reviewed_splits_before_submit(tmp_path, monkeypatch, bad):
             "media": ["/workspace/image.png"],
             "gt": "yes",
         }
+        if bad in ("uniform_vision", "uniform_no_image"):
+            row["question"] = prompt
+            Image.new("RGB", (2, 2), "white").save(tmp_path / "other.png")
+            if split == "val":
+                row["media"] = (
+                    ["/workspace/other.png"] if bad == "uniform_vision" else []
+                )
         if split == "val":
             if bad == "only_prompt":
                 row["question"] = prompt
@@ -2279,7 +2328,7 @@ def test_grpo_reviewed_splits_before_submit(tmp_path, monkeypatch, bad):
             digests={"val": "0" * 64} if bad == "changed" else {},
         )
 
-    if bad == "valid":
+    if bad in ("valid", "uniform_vision"):
         check()
     else:
         with pytest.raises(ValueError):

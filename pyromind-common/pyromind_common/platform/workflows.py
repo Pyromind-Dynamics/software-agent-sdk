@@ -19,6 +19,7 @@ from threading import get_ident
 from time import monotonic
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import httpx
 from filelock import FileLock
@@ -487,6 +488,10 @@ def _check_grpo_training_prompts(
             raise ValueError(
                 "GRPO prompt verification requires a supported dataset reader"
             )
+        config_fields = reader.get("config", {})
+        user_field = config_fields.get("user_prompt_field")
+        image_field = config_fields.get("image_field")
+        image_only_task: bool | None = None
         for port in ("train_data_path", "val_data_path"):
             path = nodes[dataset].get("config", {}).get(port)
             if port in sources:
@@ -535,7 +540,6 @@ def _check_grpo_training_prompts(
                             f"GRPO {port} line {line_number}: repeated frozen "
                             "instruction"
                         )
-                    user_field = reader.get("config", {}).get("user_prompt_field")
                     if (
                         user_field
                         or reader["nodeType"] == "DatasetConfigBuilderMessageNode"
@@ -543,10 +547,25 @@ def _check_grpo_training_prompts(
                         question = text
                         for prompt in prompts:
                             question = question.replace(prompt, "")
-                        if not question.replace("<image>", "").strip():
+                        image_only = not question.replace("<image>", "").strip()
+                        # In visual extraction, the image itself can be the
+                        # only varying input across all reviewed splits.
+                        if image_only and not (
+                            reader["nodeType"] == "DatasetConfigBuilderVisionNode"
+                            and image_field
+                            and record.get(image_field)
+                            and record.get(user_field)
+                        ):
                             raise ValueError(
                                 f"GRPO {port} line {line_number}: missing question "
                                 "after the frozen instruction"
+                            )
+                        if image_only_task is None:
+                            image_only_task = image_only
+                        elif image_only != image_only_task:
+                            raise ValueError(
+                                f"GRPO {port} line {line_number}: inconsistent "
+                                "use of sample questions with the frozen instruction"
                             )
                     count += 1
                 if not count:
@@ -867,6 +886,41 @@ def project_task_out_id(
     return out_id
 
 
+class _InitJob(BaseModel):
+    run_id: UUID
+    task_id: str = Field(min_length=1, coerce_numbers_to_str=True)
+
+
+class _ScoredInit(_InitJob):
+    score: _InitJob
+
+
+def _archive_scored_init(
+    path: Path, previous: dict[str, Any], receipt: dict[str, str]
+) -> None:
+    context = os.environ.get("PYROMIND_ARCHIVED_INIT")
+    if not context:
+        raise ValueError("Cannot replace an existing scored Init")
+    expected = _ScoredInit.model_validate_json(context)
+    incoming = _InitJob.model_validate(receipt)
+    if (
+        _ScoredInit.model_validate(previous) != expected
+        or incoming.run_id in {expected.run_id, expected.score.run_id}
+        or incoming.task_id in {expected.task_id, expected.score.task_id}
+    ):
+        raise ValueError("Init replacement does not match the archived plan")
+    archive = path.with_name(
+        f"prepare-init.{expected.run_id}.{expected.score.run_id}.json"
+    )
+    if archive.resolve() != archive:
+        raise ValueError("Unexpected Init archive redirection")
+    if archive.exists():
+        if json.loads(archive.read_bytes()) != previous:
+            raise ValueError("Conflicting Init archive")
+    else:
+        _save_submission_receipt(archive, previous)
+
+
 def _prepare_init_receipt(
     workflow: dict[str, Any],
     purpose: str,
@@ -897,12 +951,16 @@ def _record_init_submission(path: Path, receipt: dict[str, str], task_id: str) -
     try:
         if path.resolve() != path:
             raise ValueError("Unexpected Init path redirection")
-        if path.exists():
-            previous = json.loads(path.read_bytes())
-            if not isinstance(previous, dict) or previous.get("score"):
-                raise ValueError("Cannot replace an existing scored Init")
+        receipt = {**receipt, "task_id": task_id}
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _save_submission_receipt(path, {**receipt, "task_id": task_id})
+        with FileLock(str(path) + ".lock", timeout=3):
+            if path.exists():
+                previous = json.loads(path.read_bytes())
+                if not isinstance(previous, dict):
+                    raise ValueError("Invalid Init receipt")
+                if previous.get("score") is not None:
+                    _archive_scored_init(path, previous, receipt)
+            _save_submission_receipt(path, receipt)
     except (OSError, ValueError, RuntimeError):
         logging.getLogger(__name__).warning(
             "Studio accepted Init task %s. Check prepare-init.json and restore "

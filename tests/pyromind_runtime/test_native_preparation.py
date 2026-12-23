@@ -22,7 +22,11 @@ from pyromind_runtime.domain.commands import (
 )
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    BaselineScore,
+    PreparationBaseline,
+)
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
@@ -83,6 +87,9 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
 ):
     store, owner, policy = preparation_setup
     context = RequestContext(user_id=owner.user_id, profile_id=owner.profile_id)
+    if encoded_plan:
+        plan = ready_request.plan.model_copy(update={"goal": "x" * (1024 * 1024)})
+        ready_request = ready_request.model_copy(update={"plan": plan})
     captured = []
     request_started, release = asyncio.Event(), asyncio.Event()
 
@@ -114,7 +121,7 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
             )
         return stream()
 
-    app = web.Application()
+    app = web.Application(client_max_size=2 * 1024 * 1024)
     app.router.add_post("/v1/chat/completions", respond)
     monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
     root = tmp_path / "conversations"
@@ -483,6 +490,30 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
             assert run.spec.kind == "rubric_calibration"
             assert "reward_bundle" not in project.plan.model_dump_json()
             assert await runtime.project_reward(scope, context) == project.reward_bundle
+            score = BaselineScore(
+                run_id="score",
+                output_dir="/score",
+                status="completed",
+                reward_directory=snapshot_ref.storage_ref,
+                reward_manifest_sha256=project.reward_bundle.manifest_digest,
+            )
+            scored = store.get(owner).model_copy(
+                update={"baseline": baseline.model_copy(update={"scoring": score})}
+            )
+            warmup = scored.model_copy(
+                update={
+                    "training_method": "sft",
+                    "plan_history": scored.archive_active_plan(),
+                    "reward_approval_id": None,
+                }
+            )
+            assert warmup.reward_for_plan() == project.reward_bundle
+            for change in (
+                {"plan_history": ()},
+                {"baseline": baseline},
+                {"approved_reward": None},
+            ):
+                assert warmup.model_copy(update=change).reward_for_plan() is None
             dsl = (
                 f'reward = RewardItemBuilderCustomNode(name="rubric", '
                 f'entry="{project.reward_bundle.studio_entry}", weight=1.0)\n'
@@ -493,6 +524,29 @@ async def test_reward_review_freezes_the_approved_bytes_and_registers_once(
             assert await runtime.validate_training_reward(scope, workflow, context) == {
                 "reward_bundle": version.id
             }
+            supervised = (
+                'reader = DatasetConfigBuilderVisionNode(image_field="images", '
+                'user_prompt_field="prompt", assistant_response_field="response")\n'
+                "dataset = DatasetConfigBuilderNode("
+                "dataset_kind_config=reader.dataset_kind_config, "
+                'train_data_path="/workspace/data/train.jsonl")\n'
+                "warmup = ModelTrainSFTNode(dataset_config=dataset.dataset_config)\n"
+            )
+            assert await runtime.validate_training_reward(
+                scope, convert_dsl_to_xyflow(supervised), context
+            ) == {"reward_bundle": version.id}
+            for invalid in (
+                supervised + "extra = ModelTrainGRPONode()\n",
+                supervised.replace("ModelTrainSFTNode", "ModelTrainGRPONode"),
+                supervised.replace('image_field="images"', 'image_field="prompt"'),
+                supervised.replace(
+                    "dataset_config=", 'reward_config="x", dataset_config='
+                ),
+            ):
+                with pytest.raises(ValueError, match="Reward Custom Entry"):
+                    await runtime.validate_training_reward(
+                        scope, convert_dsl_to_xyflow(invalid), context
+                    )
             weighted = convert_dsl_to_xyflow(dsl.replace("weight=1.0", "weight=0.5"))
             assert await runtime.validate_training_reward(scope, weighted, context) == {
                 "reward_bundle": version.id

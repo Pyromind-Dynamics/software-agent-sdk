@@ -26,3 +26,15 @@ test("protocol rejects malformed and oversized frames", () => {
   assert.throws(() => decodeFrame("not-json"), /invalid JSONL/);
   assert.throws(() => decodeFrame("x".repeat(1024 * 1024 + 1)), /size limit/);
 });
+
+test("large plan frames allow JSON escaping without raising other tool limits", () => {
+  const content = '"'.repeat(10 * 1024 * 1024);
+  const frame = {
+    protocolVersion: PROTOCOL_VERSION, type: "request" as const, requestId: "p",
+    method: "workflow.plan_write.validate", params: { content },
+  };
+  assert.deepEqual(decodeFrame(encodeFrame(frame)), frame);
+  const unrelated = { ...frame, method: "tool.execute", params: { tool_name: "read", content: "x".repeat(1024 * 1024) } };
+  assert.throws(() => encodeFrame(unrelated), /size limit/);
+  assert.throws(() => decodeFrame(JSON.stringify(unrelated)), /size limit/);
+});

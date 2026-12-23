@@ -12,6 +12,7 @@ from urllib.parse import unquote, urlsplit
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
 from pyromind_common.platform.evaluation_jobs import (
     can_repair_evaluation,
+    matches_evaluation_retry,
     sample_envelope,
 )
 from pyromind_common.tools.utils.training_source import node_id
@@ -512,6 +513,22 @@ def _managed_selection(
     )
 
 
+def _bind_train_model(
+    task: ExperimentTask, train_id: str, source: str
+) -> ExperimentTask:
+    if task.kind not in {"model_eval", "checkpoint_eval"}:
+        return task
+    inputs = tuple(
+        item.model_copy(update={"evaluation_role": "model"})
+        if item.task_id == train_id
+        and item.output_name == source
+        and evaluation_role(item) is None
+        else item
+        for item in task.inputs
+    )
+    return task if inputs == task.inputs else task.model_copy(update={"inputs": inputs})
+
+
 def with_checkpoint_selection(
     plan: ExperimentContext,
     *,
@@ -532,16 +549,22 @@ def with_checkpoint_selection(
         source = _checkpoint_source(train)
         if validation is None or source is None:
             continue
-        consumers = [
-            task
-            for task in plan.tasks
-            if task.stage_id in eval_stages
-            and task.kind in {"model_eval", "checkpoint_eval", "analysis"}
-            and any(
+        consumers = []
+        for task in plan.tasks:
+            if task.stage_id not in eval_stages or task.kind not in {
+                "model_eval",
+                "checkpoint_eval",
+                "analysis",
+            }:
+                continue
+            if frozen_reward:
+                task = _bind_train_model(updated[task.id], train.id, source)
+                updated[task.id] = task
+            if any(
                 item.task_id == train.id and evaluation_role(item) == "model"
                 for item in task.inputs
-            )
-        ]
+            ):
+                consumers.append(task)
         validation_refs = {_binding(validation)}
         if frozen_reward and validation.resource_id:
             paths = {r.id: r.storage_path for r in plan.resources}
@@ -1165,7 +1188,7 @@ def checkpoint_test_execution(
                 and other["training_run"] == row["training_run"]
                 and other["checkpoint"] == row["checkpoint"]
                 and other["attempt"] == row["attempt"] + 1
-                and other["config"] == {**row["config"], "attempt": other["attempt"]}
+                and matches_evaluation_retry(row, other["config"])
             ),
             None,
         )

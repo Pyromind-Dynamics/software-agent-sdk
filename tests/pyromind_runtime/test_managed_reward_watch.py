@@ -1,3 +1,4 @@
+import hashlib
 import json
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -20,7 +21,12 @@ from pyromind_runtime.application.checkpoint_summary import (
 from pyromind_runtime.application.native_evaluation_delivery import (
     verified_checkpoint_selection,
 )
-from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
+from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    BaselineScore,
+    PreparationBaseline,
+)
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.versions import SnapshotResult
 from pyromind_runtime.ports.storage import (
@@ -42,7 +48,7 @@ from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
 
 
 @pytest.fixture
-async def managed_reward(evaluation_project, eval_session, watch_request, monkeypatch):
+async def managed_project(evaluation_project, eval_session, monkeypatch):
     runtime, context, project, store = evaluation_project
     adapter, session, ledger, _ = eval_session
     data, train, select, control = project.plan.tasks
@@ -75,7 +81,18 @@ async def managed_reward(evaluation_project, eval_session, watch_request, monkey
     session.session_id = project.conversation_id
     session.config["resource_scope"] = project.project_id
     adapter._configure_checkpoint_watch = runtime.configure_checkpoint_watch
+    adapter._watch_defaults = runtime.checkpoint_watch_defaults
+    adapter._checkpoint_watch_from_init = runtime.checkpoint_watch_from_init
     adapter.set_evaluation_reward_reader(runtime.evaluation_reward)
+    return runtime, context, project, store
+
+
+@pytest.fixture
+async def managed_reward(managed_project, eval_session, watch_request):
+    runtime, context, project, store = managed_project
+    adapter, session, ledger, _ = eval_session
+    _, train, _, _ = project.plan.tasks
+    bundle = project.reward_bundle
     train_run = runtime._plan_attempt(store.load_snapshot(), project, train.id)
     request = {
         **watch_request,
@@ -92,6 +109,111 @@ async def managed_reward(evaluation_project, eval_session, watch_request, monkey
     assert entry["requires_checkpoint_watch"]
     assert entry["checkpoint_directory"] == watch["directory"]
     return watch
+
+
+@pytest.mark.parametrize("path_only", [False, True])
+async def test_watch_inherits_init_and_rejects_changed_manifest(
+    managed_project, eval_session, monkeypatch, path_only
+):
+    runtime, context, project, _ = managed_project
+    adapter, session, ledger, _ = eval_session
+    validation = b'{"id":"example"}'
+    mapping: JsonObject = {"media_field": "images", "user_prompt_field": "question"}
+    baseline = PreparationBaseline(
+        run_id="original",
+        output_dir="/init",
+        cluster=project.cluster,
+        status="completed",
+        request=BaselineInputs(
+            source_path="/workspace/val.jsonl",
+            dataset_path="/workspace/val.jsonl",
+            dataset_sha256=hashlib.sha256(validation).hexdigest(),
+            model_path="/workspace/base",
+            task_prompt="A or B",
+            dataset_mapping=mapping,
+            gpu_product="NVIDIA-H20",
+        ),
+        scoring=BaselineScore(
+            run_id="score",
+            output_dir="/score",
+            status="completed",
+            reward_directory="/reward",
+            reward_manifest_sha256=project.reward_bundle.manifest_digest,
+        ),
+    )
+    runtime.get_project.return_value = project.model_copy(update={"baseline": baseline})
+    definition = {
+        "run_id": baseline.run_id,
+        "dataset_config": mapping,
+        "evaluation_config": {
+            "task_prompt": "A or B",
+            "generation": {"temperature": 0, "max_tokens": 8, "workers": 2},
+        },
+    }
+    manifest = {
+        **definition,
+        "dataset_sha256": baseline.request.dataset_sha256,
+        "model_reference": "/base",
+    }
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.side_effect = lambda path: {
+        "/val.jsonl": validation,
+        "/init/evaluation-definition.json": json.dumps(definition).encode(),
+        "/init/run_manifest.json": json.dumps(manifest).encode(),
+    }[path]
+    storage.list.return_value = set()
+    monkeypatch.setattr(runtime, "_evaluation_storage_factory", lambda _: storage)
+    short = {
+        "operation": "watch",
+        "training_node": "train",
+        "directory": "/workspace/checkpoints",
+    }
+    padded = {
+        **short,
+        "expected_cluster": None,
+        "gpu_product": None,
+        "step": None,
+        "model": None,
+        "openai_endpoint": None,
+        "model_path": None,
+        "max_model_len": None,
+    }
+    for invalid in ({"step": 0}, {"unknown": None}, {"frozen_reward": None}):
+        with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+            await adapter._checkpoint_eval(session, {**padded, **invalid})
+    if path_only:
+        request = {
+            **short,
+            "training_run": f"{project.project_id}:train:1",
+            "node_id": "eval",
+            "recipe": "selection",
+            "rubric": "frozen",
+            "sample_data": "/workspace/val.jsonl",
+            "gpu_product": baseline.request.gpu_product,
+        }
+        assert (await adapter._checkpoint_eval(session, request))["managed"]
+        (pending,) = ledger.watches(context.user_id, project.cluster)
+        await runtime.checkpoint_training_task(
+            project.conversation_id, context, pending
+        )
+    else:
+        for args in (short, padded):
+            assert (await adapter._checkpoint_eval(session, args))["managed"]
+    (watch,) = ledger.watches(context.user_id, project.cluster)
+    assert watch["training_run"] == f"{project.project_id}:train:1"
+    config = watch["config"]
+    assert config["gpu_product"] == baseline.request.gpu_product
+    assert config["layout"] == "multimodal"
+    assert config["node_id"] == "eval"
+    assert json.loads(config["sample_data"]) == {
+        "dataset_path": "/workspace/val.jsonl",
+        "dataset_mapping": mapping,
+        "task_prompt": "A or B",
+        "generation": {"limit": 0, "temperature": 0, "max_tokens": 8},
+    }
+    manifest["dataset_sha256"] = "b" * 64
+    with pytest.raises(ValueError, match="Init evidence"):
+        await adapter._checkpoint_eval(session, short)
 
 
 def _receipt(row):

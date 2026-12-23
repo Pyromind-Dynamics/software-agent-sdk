@@ -4,7 +4,7 @@ import urllib.error
 from io import BytesIO
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from pyromind_sdk.client.base import PyroMindAPIError
@@ -30,6 +30,7 @@ from pyromind_common.platform.evaluation_jobs import (
     can_repair_evaluation,
     check_evaluation_routes,
     executable_evaluation_script,
+    matches_evaluation_retry,
     rank_checkpoint_reports,
     report_layout,
     report_media_paths,
@@ -39,8 +40,10 @@ from pyromind_common.platform.evaluation_jobs import (
     source_sample_identity,
     stage_report_assets,
     validate_evaluation_sample_data,
+    verified_run_identity,
     write_receipt,
 )
+from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
 from pyromind_runtime.application.checkpoint_ready import (
     CheckpointMergeFailed,
     prepare_full_checkpoint_for_inference,
@@ -112,6 +115,31 @@ def environment(tmp_path):
     client.evaluations.create_job.return_value = {"id": 31}
     client.evaluations.create_run.return_value = {"id": 8}
     return request, storage, create, client
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "window"),
+    [
+        ({"generation": {"max_tokens": 8192}}, 16384),
+        ({"max_tokens": 16384}, 24576),
+        ({"generation": {"max_tokens": 2048}}, None),
+    ],
+)
+def test_frozen_checkpoint_reserves_context_for_inputs(environment, descriptor, window):
+    request, _, create, _ = environment
+    sample = json.dumps({"dataset_path": request.sample_data, **descriptor})
+    bound = CheckpointEvalRequest.model_validate(
+        {
+            **request.model_dump(),
+            "sample_data": sample,
+            "frozen_reward": {"directory": "/approved", "manifest_sha256": "a" * 64},
+        }
+    )
+    for attempt in (1, 2):
+        job = create(bound.model_copy(update={"attempt": attempt}))
+        assert job.inference_params().get("max_model_len") == window
+        assert job.request.sample_data == sample
+        assert "max_model_len" not in job.request.model_dump()
 
 
 def test_script_scope_and_submission_recovery(environment):
@@ -404,6 +432,42 @@ def test_platform_predictions_match_the_bound_storage_sample_ids(environment, la
     else:
         assert result["phase"] == "failed" and result["result_validation_failed"]
         client.evaluations.update_job.assert_not_called()
+
+
+def test_local_test_context_retry_preserves_inputs_and_checks_runner(environment):
+    request, storage, create, client = environment
+    original = request.model_dump()
+    assert "max_model_len" not in original
+    with pytest.raises(ValueError, match="local tests"):
+        CheckpointEvalRequest(**original, max_model_len=16384)
+    original["kind"] = "test"
+    retry = {**original, "attempt": 2, "max_model_len": 16384}
+    previous = {
+        "attempt": 1,
+        "kind": "test",
+        "config": original,
+        "receipt": {
+            "error": (
+                "Input length (13290) exceeds model's maximum context length (8192)"
+            )
+        },
+    }
+    assert matches_evaluation_retry(previous, retry)
+    assert not matches_evaluation_retry(previous, {**retry, "max_model_len": 9000})
+    assert not matches_evaluation_retry(previous, {**retry, "sample_data": "other"})
+    previous["receipt"] = {"error": "service unavailable"}
+    assert not matches_evaluation_retry(previous, retry)
+    bound = CheckpointEvalRequest(**retry)
+    create(bound).submit(client, "pass")
+    params = client.evaluations.create_job.call_args.args[0].extra_params
+    assert params["max_model_len"] == 16384
+    path = "/evaluations/output/runs/8/.runner/config.json"
+    storage[path] = json.dumps({"run_id": 8, "extra_params": params}).encode()
+    assert verified_run_identity(storage, 8, bound)["run_id"] == 8
+    params["max_model_len"] = 8192
+    storage[path] = json.dumps({"run_id": 8, "extra_params": params}).encode()
+    with pytest.raises(ValueError, match="max_model_len"):
+        verified_run_identity(storage, 8, bound)
 
 
 @pytest.mark.parametrize("model_path", ["/workspace/merged-1", "/workspace/merged-2"])
@@ -1340,10 +1404,11 @@ def test_report_uses_run_root_for_platform_published_assets(environment):
     client.evaluations.read_asset.assert_not_called()
 
 
-def test_report_shares_run_assets_across_nested_trajectories(environment):
+@pytest.mark.parametrize("suffix", ["", ".jpg"])
+def test_report_shares_run_assets_across_nested_trajectories(environment, suffix):
     _, storage, _, client = environment
     root = "/evaluations/output/runs/8"
-    asset = "assets/asset_58abcb669ed845a32aad75718645edaa.jpg"
+    asset = f"assets/asset_58abcb669ed845a32aad75718645edaa{suffix}"
     paths = [f"/workspace{root}/atif/{name}/atif.json" for name in ("a", "b")]
     records = [{"path": path, "atif": {"extra": {"image": asset}}} for path in paths]
     source = f"{root}/{asset}"
@@ -1494,6 +1559,53 @@ def test_create_job_failure_remains_visible_while_reconciling(environment):
     assert pending["submission_failure"]["http_status"] == 503
     assert pending["submission_failure"]["stage"] == "create_job"
     client.evaluations.create_job.assert_called_once()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_lost_job_response_waits_for_exact_absence_before_retry(environment, existing):
+    request, _, create, client = environment
+    api = client.evaluations
+    api.create_job.side_effect = [
+        PyroMindAPIError("connection lost", status_code=None),
+        {"id": 32},
+    ]
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    work = create(request)
+    first = work.submit(client, "pass")
+    with patch("time.time", return_value=100):
+        assert work.submit(client, None)["phase"] == "creating_job"
+    api.create_job.assert_called_once()
+    if existing:
+        api.list_jobs.return_value = {
+            "items": [{"name": "different", "id": 42}],
+            "total": 1,
+        }
+    with patch("time.time", return_value=200):
+        result = create(request).submit(client, None)
+    api.list_jobs.assert_called_with(out_id=first["out_id"])
+    if existing:
+        assert result["phase"] == "creating_job"
+        api.create_job.assert_called_once()
+        api.create_run.assert_not_called()
+    else:
+        assert result["run_id"] == 8
+        assert api.create_job.call_count == 2
+        assert api.create_job.call_args_list[0] == api.create_job.call_args_list[1]
+        api.create_run.assert_called_once_with(32)
+
+
+def test_missing_job_retry_is_bounded_and_never_repeats_a_run(environment):
+    request, _, create, client = environment
+    api = client.evaluations
+    api.create_job.side_effect = PyroMindAPIError("connection lost", status_code=None)
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    create(request).submit(client, "pass")
+    for timestamp in (100, 120, 200, 220, 320):
+        with patch("time.time", return_value=timestamp):
+            result = create(request).submit(client, None)
+    assert result["phase"] == "failed"
+    assert api.create_job.call_count == 2
+    api.create_run.assert_not_called()
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -2421,6 +2533,37 @@ def test_frozen_eval_platform_inference_and_report(
         assert result["verified_sample_ids_sha256"]
 
 
+def test_frozen_eval_bundles_extensionless_images_only(frozen_eval, tmp_path):
+    _, worker, _, _ = frozen_eval
+    image = tmp_path / "sha256"
+    output = tmp_path / "atif.json"
+    row = {
+        "id": "sample",
+        "prediction": "no objects",
+        "overall_score": 0,
+        "passed": False,
+        "diagnostics": {},
+    }
+
+    def write_trajectory(content, expected_type):
+        image.write_bytes(content)
+        url = worker["_media_url"](str(image), tmp_path / "val.jsonl", {})
+        assert url.startswith(f"data:{expected_type};base64,")
+        part = {"type": "image_url", "image_url": {"url": url}}
+        worker["trajectory"](output, row, [{"content": [part]}])
+
+    with pytest.raises(ValueError, match="expects images"):
+        write_trajectory(b"not an image", "application/octet-stream")
+    assert not output.exists()
+    jpeg = b"\xff\xd8\xff\xe0" + b"\0" * 32
+    write_trajectory(jpeg, "image/jpeg")
+    record = json.loads(output.read_text())
+    relative = record["steps"][0]["content"][0]["path"]
+    assert relative == record["extra"]["image"]
+    assert relative.endswith((".jpg", ".jpeg"))
+    assert (tmp_path / relative).read_bytes() == jpeg
+
+
 @pytest.mark.parametrize("uploaded", [False, True])
 def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
     frozen_eval, environment, tmp_path, uploaded
@@ -2440,7 +2583,8 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
     assert retry.restore_script()
     worker: dict[str, Any] = {"__name__": "test_worker"}
     exec(retry.script.read_text(), worker)
-    upload = tmp_path / "sample-upload.json"
+    upload = tmp_path / "evaluations/uploads/sample-upload.json"
+    upload.parent.mkdir(parents=True)
     upload.write_text(json.dumps(descriptor, sort_keys=True))
     root = tmp_path / "result"
     config = tmp_path / "config.json"
@@ -2460,6 +2604,9 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
     def inference(base, route, controls, payload=None):
         if route == "/models":
             return {"data": [{"id": "model"}]}
+        assert payload is not None
+        image = payload["messages"][1]["content"][0]["image_url"]["url"]
+        assert image.startswith("data:image/png")
         requests.append(payload)
         return {"choices": [{"message": {"content": "one"}}]}
 
@@ -2476,10 +2623,11 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
         assert len(requests) == 2
 
 
+@pytest.mark.parametrize("source", ["path", "descriptor", "upload", "legacy_upload"])
 def test_frozen_descriptor_retry_migrates_only_trusted_legacy_worker(
-    frozen_eval, environment
+    frozen_eval, environment, source
 ):
-    work, _, original, _ = frozen_eval
+    work, _, original, binding = frozen_eval
     _, storage, create, client = environment
     request = work.request.model_copy(
         update={
@@ -2491,14 +2639,30 @@ def test_frozen_descriptor_retry_migrates_only_trusted_legacy_worker(
     )
     retry = create(request)
     legacy = work.script.read_text()
+    if source != "path":
+        legacy = executable_evaluation_script(
+            frozen_checkpoint_script(
+                binding,
+                descriptor=json.loads(request.sample_data)
+                if source == "descriptor"
+                else None,
+                envelope_sha256=hashlib.sha256(request.sample_data.encode()).hexdigest()
+                if source in {"upload", "legacy_upload"}
+                else None,
+                legacy_media=source != "upload",
+            ),
+            require_sample_loader=True,
+        )
+    checksum = hashlib.sha256(legacy.encode()).hexdigest()
     retry.script.write_text(legacy + "\npass")
     with pytest.raises(InvalidEvaluationScript, match="stored script"):
         retry.submit(client, None)
-    retry.script.write_text(legacy)
-    key = f"{retry.storage_root}/versions/{original['script_sha256']}/score.py"
-    storage[key] = legacy.encode()
+    retry._store_script(legacy, upload=True)
+    assert retry._ensure_frozen_script(legacy, pinned_sha256=checksum) == legacy
+    assert retry.script.read_text() == legacy
+    key = f"{retry.storage_root}/versions/{checksum}/score.py"
     state = retry.submit(client, None)
-    assert state["script_sha256"] != original["script_sha256"]
+    assert state["script_sha256"] != checksum
     assert state["dataset_sha256"] == original["dataset_sha256"]
     assert storage[key] == legacy.encode()
     assert (
@@ -2507,7 +2671,7 @@ def test_frozen_descriptor_retry_migrates_only_trusted_legacy_worker(
     )
     assert retry.submit(client, None) == state
     pinned = create(request.model_copy(update={"attempt": 1}))
-    write_receipt(pinned.receipt, {"script_sha256": original["script_sha256"]})
+    write_receipt(pinned.receipt, {"script_sha256": checksum})
     assert pinned.restore_script()
     assert (
         retry.script.read_text()

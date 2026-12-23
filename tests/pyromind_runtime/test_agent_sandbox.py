@@ -33,6 +33,7 @@ from pyromind_runtime.domain.context import RequestContext
 
 @pytest.fixture
 def platform(tmp_path, monkeypatch):
+    monkeypatch.setenv("PYROMIND_SANDBOX_IMAGE", "registry.test/agent:1")
     monkeypatch.setattr(agent_sandbox, "_POLL_SECONDS", 0)
     monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", Mock())
     monkeypatch.setenv("PYROMIND_SANDBOX_PREWARM", "1")
@@ -446,17 +447,24 @@ async def test_old_idle_timer_skips_reattached_conversation(platform, monkeypatc
     await second.delete(context, files)
 
 
-@pytest.mark.parametrize(
-    ("image", "expected"),
-    [(None, agent_sandbox.DEFAULT_AGENT_IMAGE), ("registry/test:4", "registry/test:4")],
-)
-async def test_agent_image_selection(platform, monkeypatch, image, expected):
+@pytest.mark.parametrize("cluster", ["cn-east-1#pre2", "us-west-1"])
+async def test_agent_uses_deployment_image_in_every_cluster(platform, cluster):
+    manager, _, client, session = platform
+    context, files = session(cluster=cluster)
+    context.extra["sandbox"] = {"image": "registry.test/ignored:1"}
+    await manager.ensure(context, files)
+    assert client.create.call_args.kwargs["image"] == "registry.test/agent:1"
+    await manager.shutdown()
+
+
+async def test_agent_requires_image_before_claiming_sandbox(platform, monkeypatch):
     manager, _, client, session = platform
     monkeypatch.delenv("PYROMIND_SANDBOX_IMAGE", raising=False)
-    if image:
-        monkeypatch.setenv("PYROMIND_SANDBOX_IMAGE", image)
-    await manager.ensure(*session())
-    assert client.create.call_args.kwargs["image"] == expected
+    context, files = session()
+    with pytest.raises(ValueError, match="PYROMIND_SANDBOX_IMAGE"):
+        await manager.ensure(context, files)
+    client.create.assert_not_called()
+    assert files.load_sandbox() is None
     await manager.shutdown()
 
 
@@ -587,7 +595,7 @@ async def test_training_uses_the_authorized_mount_across_pause_and_restart(
         user_id=context.user_id,
     )
     store.save_x_cluster(context.x_cluster)
-    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "auto")
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "agent")
     adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
     adapter._agent_sandbox = manager
     runtime = ConversationRuntime(tmp_path, adapter)

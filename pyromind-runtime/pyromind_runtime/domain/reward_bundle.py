@@ -66,6 +66,12 @@ class Rubric(ContractModel):
 
     items: tuple[Criterion, ...] = Field(min_length=1, max_length=24)
     aggregation: str = Field(min_length=1, max_length=2000)
+    expected_output: str | None = Field(
+        default=None, min_length=1, max_length=1000, exclude_if=lambda v: v is None
+    )
+    rationale: str | None = Field(
+        default=None, min_length=1, max_length=2000, exclude_if=lambda v: v is None
+    )
 
     @model_validator(mode="after")
     def validate_items(self):
@@ -74,6 +80,9 @@ class Rubric(ContractModel):
             raise ValueError(
                 "rubric requires distinct criteria and an aggregation rule"
             )
+        for text in (self.expected_output, self.rationale):
+            if text is not None and not text.strip():
+                raise ValueError("rubric expected_output and rationale cannot be blank")
         return self
 
 

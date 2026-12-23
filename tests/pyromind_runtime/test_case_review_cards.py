@@ -118,6 +118,31 @@ def test_four_independent_visual_judgments():
     with pytest.raises(ValueError, match="changed"):
         case_review_card(raw + " ", digest, baseline)
 
+    answers[:] = [dict(question_id="rubric", text="允许轻微偏移，漏检应扣分")]
+    with pytest.raises(UserInputValidationError):
+        validate_answers(pending, command())
+    combined = PendingUserInput.model_validate(
+        {
+            "request_id": "review",
+            "questions": [
+                *(q.model_dump() for q in pending.questions),
+                {
+                    "id": "rubric",
+                    "prompt": "确认评分规则？",
+                    "submit_if_all": "correct",
+                    "options": [
+                        {"id": "approve", "label": "冻结"},
+                        {"id": "revise", "label": "反馈"},
+                    ],
+                },
+            ],
+        }
+    )
+    validate_answers(combined, command())
+    answers[:] = [dict(question_id="rubric", option_id="approve")]
+    with pytest.raises(UserInputValidationError):
+        validate_answers(combined, command())
+
 
 @pytest.mark.parametrize("use_snapshots", [True, False])
 @pytest.mark.parametrize("judge_kind", ["code", "llm"])

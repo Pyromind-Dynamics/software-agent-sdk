@@ -978,11 +978,13 @@ class SnapshotProjector:
 
     @staticmethod
     def _background_status_locked(snapshot: ConversationSnapshot) -> bool:
-        """Keep paused, settled, and input-waiting states during background updates."""
+        """Only the foreground turn can yield to its external tasks."""
         return (
-            snapshot.status in _SETTLED_STATUSES
-            or snapshot.status == "waiting_for_input"
+            snapshot.active_run_id is not None
+            or snapshot.status in _SETTLED_STATUSES
+            or snapshot.status in {"waiting_for_input", "waiting_for_confirmation"}
             or bool(snapshot.foreground_inputs)
+            or bool(snapshot.pending_permissions)
         )
 
     def _update_external_task(

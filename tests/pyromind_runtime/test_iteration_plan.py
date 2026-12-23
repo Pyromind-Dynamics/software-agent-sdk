@@ -78,8 +78,45 @@ def test_next_plan_preserves_project_and_previous_plan(
         store.save(owner, updated, updated.revision)
 
 
-@pytest.mark.parametrize("active", [True, False])
-@pytest.mark.parametrize("history", ["none", "retry", "superseded"])
+def test_restart_requires_current_revision_cluster_and_fresh_task_ids(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+    plans = Preparations(store)
+    first = plans.set_plan(owner, ready_request, policy, 0)
+    original = store.activate(owner, first.revision, "first-start", cluster="test")
+    identity = store.identity(owner)
+    with pytest.raises(PermissionError, match="another cluster"):
+        store.restart_preparation(owner, first.revision, cluster="other")
+    with pytest.raises(ValueError, match="completed baseline"):
+        store.restart_preparation(
+            owner, first.revision, cluster="test", reuse_baseline=True
+        )
+    assert store.project(owner) == original
+    draft = store.restart_preparation(owner, first.revision, cluster="test")
+    assert store.project(owner) is None
+    assert store.identity(owner) == identity
+    with pytest.raises(PlanConflictError):
+        store.restart_preparation(owner, first.revision, cluster="test")
+    with pytest.raises(PlanConflictError):
+        store.activate(owner, first.revision, "stale", cluster="test")
+    with pytest.raises(ValueError, match="new task IDs"):
+        plans.set_plan(owner, ready_request, policy, draft.revision)
+    assert store.get(owner) == draft
+
+
+@pytest.mark.parametrize(
+    ("active", "history"),
+    [
+        (True, "none"),
+        (False, "none"),
+        (True, "retry"),
+        (False, "retry"),
+        (True, "superseded"),
+        (False, "superseded"),
+        (False, "restart"),
+    ],
+)
 async def test_runtime_iteration_keeps_history_and_uses_new_context(
     preparation_setup, ready_request, tmp_path, monkeypatch, active, history
 ):
@@ -113,11 +150,16 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
             first.revision,
         )
     original = store.activate(owner, first.revision, "first-start", cluster="test")
+    restart = history == "restart"
+    revision = first.revision
+    if restart:
+        revision = store.restart_preparation(owner, revision, cluster="test").revision
+    tool = "set_preparation_plan" if restart else "set_iteration_plan"
     context = RequestContext(
         user_id=owner.user_id,
         profile_id=owner.profile_id,
         x_cluster="test",
-        preparation_revision=first.revision,
+        preparation_revision=revision,
     )
     runtime = ConversationRuntime(
         tmp_path / "conversations", FakeAdapter(), preparation_store=store
@@ -131,7 +173,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
                 profile_id=owner.profile_id,
                 workspace_root=str(tmp_path / "conversations"),
                 preparation_policy=policy,
-                tool_allowlist=("set_iteration_plan",),
+                tool_allowlist=(tool,),
                 command_allowlist=("enqueue_task",),
             ),
             context,
@@ -148,7 +190,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
             state="running" if active else "succeeded",
             report_state="pending" if active else "ready",
         )
-        if history != "none":
+        if history in {"retry", "superseded"}:
             old = old.model_copy(
                 update={
                     "state": "needs_input",
@@ -178,7 +220,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
                     }
                 ),
             )
-        body = next_request(ready_request).model_dump(mode="json")
+        body = next_request(ready_request).model_dump(mode="json", exclude_unset=True)
         if active:
             with pytest.raises(ValueError, match="settle"):
                 await runtime.preparation_call(
@@ -187,33 +229,36 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
             assert store.project(owner) == original
             return
         result = await runtime.preparation_call(
-            owner.conversation_id, "set_iteration_plan", body, context
+            owner.conversation_id, tool, body, context
         )
-        assert result["phase"] == "ready"
-        assert result["approval_required"] is True
         assert result["project_id"] == original.project_id
-        assert result["revision"] == original.plan_sequence + 1
-        assert store.project(owner) == original
-        assert not product.load_snapshot().experiment_queue
-        before = json.loads(
-            (await runtime.platform_sdk_context(owner.conversation_id, context))[
-                "PYROMIND_PROJECT_EXECUTIONS"
-            ]
-        )
-        assert all(row["task_id"] != "second" for row in before)
-        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
-        assert isinstance(result["revision"], int)
-        confirmation = CreateProjectCommand(
-            command_id="confirm-next-plan",
-            expected_preparation_revision=result["revision"],
-        )
-        receipt = await runtime._create_project(
-            owner.conversation_id, confirmation, context
-        )
-        assert receipt.status == "completed"
-        assert receipt == await runtime._create_project(
-            owner.conversation_id, confirmation, context
-        )
+        assert result["plan_sequence"] == result["revision"] == revision + 1
+        if restart:
+            assert result["phase"] == "executing"
+        else:
+            assert result["phase"] == "ready"
+            assert result["approval_required"] is True
+            assert store.project(owner) == original
+            assert not product.load_snapshot().experiment_queue
+            before = json.loads(
+                (await runtime.platform_sdk_context(owner.conversation_id, context))[
+                    "PYROMIND_PROJECT_EXECUTIONS"
+                ]
+            )
+            assert all(row["task_id"] != "second" for row in before)
+            monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+            assert isinstance(result["revision"], int)
+            confirmation = CreateProjectCommand(
+                command_id="confirm-next-plan",
+                expected_preparation_revision=result["revision"],
+            )
+            receipt = await runtime._create_project(
+                owner.conversation_id, confirmation, context
+            )
+            assert receipt.status == "completed"
+            assert receipt == await runtime._create_project(
+                owner.conversation_id, confirmation, context
+            )
         assert store.get(owner).phase == "active"
         snapshot = product.load_snapshot()
         assert old in (snapshot.experiment_executions or ())
@@ -228,6 +273,10 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         )
         project = store.project(owner)
         assert project is not None
+        assert project.creation_command_id == original.creation_command_id
+        assert (
+            await runtime.get_preparation(owner.conversation_id, context)
+        ).plan_history[0].plan == original.plan
         start_id = snapshot.experiment_queue[0]["task_id"]
         assert isinstance(start_id, str)
         reference = await runtime._project_turn_reference(
@@ -335,7 +384,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         with pytest.raises(PermissionError):
             await runtime.preparation_call(
                 owner.conversation_id,
-                "set_iteration_plan",
+                tool,
                 body,
                 replace(context, profile_id="different"),
             )

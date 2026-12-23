@@ -394,7 +394,8 @@ def _warmup_command(commands: list[str]) -> str:
 
 
 @pytest.fixture
-def files(tmp_path: Path) -> PiSessionFiles:
+def files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PiSessionFiles:
+    monkeypatch.setenv("PYROMIND_SANDBOX_IMAGE", "registry.test/configured:1")
     session_files = PiSessionFiles(tmp_path / "conv-1")
     session_files.initialize({"session_id": "conv-1"})
     return session_files
@@ -466,54 +467,31 @@ def test_sandbox_settings_default_to_platform_resources(monkeypatch) -> None:
     assert SandboxSettings.from_extra({"sandbox": {"cpu": "8"}}).memory == "16Gi"
 
 
-@pytest.mark.parametrize("cluster", ["cn-east-1", "cn-east-1#pre", "us-west-1"])
-@pytest.mark.parametrize("image", [None, "registry.test/custom:1"])
-def test_create_uses_cluster_default_or_explicit_image(cluster: str, image: str | None):
+def test_create_rejects_blank_image(monkeypatch):
+    monkeypatch.setenv("PYROMIND_SANDBOX_IMAGE", "   ")
     client = _FakeSandboxClient()
-    client.cluster = cluster
     manager = SandboxExecutionManager(client_factory=lambda context: client)
-    asyncio.run(manager._create(client, SandboxSettings(image=image), "conv-1"))
-    expected = (
-        "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/"
-        "sweb.eval.x86_64.astropy_1776_astropy-12907:latest"
-        if cluster.startswith("cn-east-1")
-        else "pyrominddynamics/jupyter-lab-with-ssh:v0.9"
-    )
-    assert client.requests[0].image == (image or expected)
+    with pytest.raises(ValueError, match="PYROMIND_SANDBOX_IMAGE"):
+        asyncio.run(manager._create(client, SandboxSettings(), "conv-1"))
+    assert not client.requests
 
 
 @pytest.mark.parametrize(
-    ("cluster", "image", "terminal_host"),
+    ("cluster", "terminal_host"),
     [
-        (
-            "us-west-1",
-            "pyrominddynamics/jupyter-lab-with-ssh:v0.9",
-            "pre-api.pyromind.ai",
-        ),
-        (
-            "cn-east-1",
-            "pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/"
-            "sweb.eval.x86_64.astropy_1776_astropy-12907:latest",
-            "pre-api-cn-east-1.pyromind-asia.cn",
-        ),
+        ("us-west-1", "pre-api.pyromind.ai"),
+        ("cn-east-1", "pre-api-cn-east-1.pyromind-asia.cn"),
     ],
 )
-@pytest.mark.parametrize("configured_image", [None, "registry.test/configured:latest"])
 def test_ensure_creates_and_prepares_a_sandbox(
     tmp_path: Path,
     files: PiSessionFiles,
     monkeypatch,
     cluster: str,
-    image: str,
     terminal_host: str,
-    configured_image: str | None,
 ) -> None:
     client = _FakeSandboxClient()
     client.cluster = cluster
-    if configured_image:
-        monkeypatch.setenv("PYROMIND_SANDBOX_IMAGE", configured_image)
-    else:
-        monkeypatch.delenv("PYROMIND_SANDBOX_IMAGE", raising=False)
     commands: list[str] = []
     monkeypatch.setattr(
         "harness_adapter.pi_adapter.sandbox_runtime.run_terminal_command",
@@ -521,15 +499,14 @@ def test_ensure_creates_and_prepares_a_sandbox(
     )
     manager = SandboxExecutionManager(client_factory=lambda context: client)
 
+    settings = {"cpu": "4", "memory": "8Gi", "image": "registry.test/ignored:1"}
     endpoint = asyncio.run(
-        manager.ensure(
-            _context(tmp_path, {"sandbox": {"cpu": "4", "memory": "8Gi"}}), files
-        )
+        manager.ensure(_context(tmp_path, {"sandbox": settings}), files)
     )
 
     assert client.lifecycle_calls == ["create:running"]
     assert client.requests[0].sandbox_type is SandboxType.CUSTOM
-    assert client.requests[0].image == (configured_image or image)
+    assert client.requests[0].image == "registry.test/configured:1"
     assert client.requests[0].resources == ResourceConfig(cpu="4", memory="8Gi")
     assert client.requests[0].volume_mounts == [
         VolumeMount(
@@ -687,6 +664,7 @@ def test_ensure_rebuilds_a_running_sandbox_whose_terminal_is_dead(
 async def test_business_tool_workspace_follows_sandbox_replacement(
     tmp_path: Path, files: PiSessionFiles, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "custom")
     client = _FakeSandboxClient()
     initial = client._sandbox("running")
     sandboxes = iter([initial, initial.model_copy(update={"id": "sbx-2"})])

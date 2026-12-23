@@ -16,8 +16,10 @@ from pathlib import PurePosixPath
 from pydantic import BaseModel, ConfigDict, Field
 
 from pyromind_common.platform.checkpoint_graph import (
+    CHECKPOINT_TRAINER_TYPES,
     CheckpointProducer,
     checkpoint_producer,
+    has_checkpoint_trainer,
 )
 from pyromind_common.platform.credentials import (
     is_dataset_key_parameter,
@@ -63,7 +65,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
-from pyromind_runtime.domain.sft_reader import archived_sft_input
+from pyromind_runtime.domain.sft_reader import archived_sft_input, training_reader
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
     ExternalTaskState,
@@ -839,10 +841,29 @@ class _RetryEvidence:
 @dataclass(frozen=True)
 class _TrainGraphOutputs:
     trainer: str
+    trainer_type: str
     base: str
     output_root: str
+    lora: bool
     merge: str | None = None
     merged_path: str | None = None
+
+
+def _train_receipts(store: FileProductStore) -> dict[str, WorkflowExecutionRequest]:
+    try:
+        return store.load_workflow_execution_requests()
+    except ValueError:
+        raise ValueError("训练工作流归档无法解析，暂时无法核验模型。") from None
+
+
+def has_sdk_train_graph(store: FileProductStore, run: ExperimentExecutionView) -> bool:
+    """A known trainer needs Studio evidence even if its graph is ambiguous."""
+    requests = _train_receipts(store)
+    for task_id in (*run.platform_task_ids, run.platform_task_id):
+        receipt = requests.get(f"sdk:{task_id}") if task_id else None
+        if receipt and has_checkpoint_trainer(portable_sdk_workflow(receipt.workflow)):
+            return True
+    return False
 
 
 def _train_graph_outputs(workflow: JsonObject) -> _TrainGraphOutputs | None:
@@ -856,9 +877,8 @@ def _train_graph_outputs(workflow: JsonObject) -> _TrainGraphOutputs | None:
         and isinstance(key := node.get("id"), str)
         and isinstance(data := node.get("data"), dict)
     }
-
-    def of_type(node_type: str) -> list[str]:
-        return [key for key, data in graph.items() if data.get("nodeType") == node_type]
+    if len(graph) != len(nodes):
+        return None
 
     def sources(key: str, port: str) -> list[tuple[object, object]]:
         return [
@@ -880,10 +900,14 @@ def _train_graph_outputs(workflow: JsonObject) -> _TrainGraphOutputs | None:
             raise ValueError("No fixed Storage path")
         return normalize_workspace_path(value)
 
-    trainers = of_type("ModelTrainSFTNode") + of_type("ModelTrainGRPONode")
-    if len(trainers) != 1:
+    trainers = [
+        (key, kind)
+        for key, data in graph.items()
+        if isinstance(kind := data.get("nodeType"), str) and kind in TRAINING_NODE_TYPES
+    ]
+    if len(trainers) != 1 or trainers[0][1] not in CHECKPOINT_TRAINER_TYPES:
         return None
-    (trainer,) = trainers
+    trainer, trainer_type = trainers[0]
     models = sources(trainer, "model_config")
     if len(models) != 1:
         return None
@@ -894,36 +918,73 @@ def _train_graph_outputs(workflow: JsonObject) -> _TrainGraphOutputs | None:
         or graph.get(model, {}).get("nodeType") != "ModelConfigBuilderNode"
     ):
         return None
-    merges = of_type("ModelMergeLoraNode")
+    merges = [
+        key
+        for key, data in graph.items()
+        if data.get("nodeType") == "ModelMergeLoraNode"
+    ]
     if len(merges) > 1:
         return None
+    config = graph[trainer].get("config")
+    if not isinstance(config, dict):
+        return None
+    merge = merges[0] if merges else None
+    merged_path = None
     try:
         base = fixed_path(model, "model_path")
         output_root = fixed_path(trainer, "output_path")
-        if merges:
-            merge = merges[0]
+        if merge is not None:
             if sources(merge, "lora_path") != [(trainer, "model_output_path")]:
                 return None
             if fixed_path(merge, "model_path") != base:
                 return None
-            return _TrainGraphOutputs(
-                trainer, base, output_root, merge, fixed_path(merge, "output_path")
-            )
+            merged_path = fixed_path(merge, "output_path")
     except ValueError:
         return None
-    return _TrainGraphOutputs(trainer, base, output_root)
+    return _TrainGraphOutputs(
+        trainer=trainer,
+        trainer_type=trainer_type,
+        base=base,
+        output_root=output_root,
+        lora=bool(
+            merge or sources(trainer, "lora_config") or config.get("lora_config")
+        ),
+        merge=merge,
+        merged_path=merged_path,
+    )
 
 
 def _train_retry_evidence(workflow: JsonObject) -> _RetryEvidence | None:
-    inputs = archived_sft_input(workflow)
     outputs = _train_graph_outputs(workflow)
-    if not inputs or outputs is None:
+    if outputs is None:
+        return None
+    reader = training_reader(workflow, outputs.trainer_type)
+    if reader is None or "train_data_path" not in reader.paths:
+        return None
+    if outputs.trainer_type == "ModelTrainSFTNode" and not reader.field_mapping():
+        return None
+    if reader.node_type not in {
+        "DatasetConfigBuilderMessageNode",
+        "DatasetConfigBuilderVisionNode",
+        "DatasetConfigBuilderTextNode",
+    }:
         return None
     paths = (outputs.output_root,)
     if outputs.merged_path:
         paths += (outputs.merged_path,)
     return _RetryEvidence(
-        fingerprint([inputs, outputs.base, bool(outputs.merge)]),
+        fingerprint(
+            [
+                outputs.trainer_type,
+                outputs.base,
+                outputs.lora,
+                bool(outputs.merge),
+                reader.node_type,
+                reader.version,
+                reader.config,
+                reader.paths,
+            ]
+        ),
         paths,
         outputs.merged_path,
     )
@@ -1212,7 +1273,7 @@ def _verify_checkpoint_collection(
             f"{graph.output_root}/{name}",
             base=graph.base,
             merged=False,
-            lora=False,
+            lora=graph.lora,
         )
 
 
@@ -1491,9 +1552,7 @@ async def verified_sdk_train_outputs(
             plan_sequence=project.plan_sequence,
             attempt=run.plan_attempt or 1,
         )
-        request = store.load_workflow_execution_requests().get(
-            f"sdk:{terminal.task_id}"
-        )
+        request = _train_receipts(store).get(f"sdk:{terminal.task_id}")
         if request is None:
             raise ValueError("本轮训练工作流尚未归档，模型产物登记等待归档完成")
         receipt = _verified_sdk_receipt(
@@ -1561,7 +1620,7 @@ async def verified_sdk_train_outputs(
             path,
             base=graph.base,
             merged=merged,
-            lora=name == "lora_adapter",
+            lora=not merged and (graph.lora or name == "lora_adapter"),
         )
         outputs[name] = path
     return outputs

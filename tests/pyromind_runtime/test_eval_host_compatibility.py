@@ -92,6 +92,11 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
     )
     adapter.set_version_handler(runtime.version_call, AsyncMock())
     adapter.set_workflow_preparer(runtime.prepare_workflow_execution)
+    adapter.set_plan_validation_handler(
+        runtime.validate_plan_content,
+        task_update=runtime.prepare_plan_task_update,
+        assets=runtime.get_project_assets,
+    )
     adapter.set_runtime_resource_proposer(AsyncMock())
     adapter.set_graph_repair_handler(runtime.graph_repair_proposal)
     adapter.set_project_reward_reader(runtime.project_reward)
@@ -129,9 +134,11 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             assert not {
                 "ls",
                 "propose_runtime_resources",
+                "get_project_assets",
+                "record_plan_task",
             }.intersection(session.config["tool_allowlist"])
             ensure = AsyncMock(return_value={"sandbox_id": "preparation-sandbox"})
-            monkeypatch.setattr(adapter._sandbox, "ensure", ensure)
+            monkeypatch.setattr(adapter._sandbox_for(session), "ensure", ensure)
             assert await adapter._runner_request(session, "sandbox.ensure", {}) == {
                 "sandbox_id": "preparation-sandbox"
             }
@@ -182,6 +189,12 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
             assert {item["name"] for item in adapter._tool_specs(session)} == (
                 expected_tools - echo_sdk_tools
             )
+            with pytest.raises(PermissionError, match="No active Project"):
+                await adapter._runner_request(
+                    session,
+                    "tool.execute",
+                    {"tool_name": "get_project_assets", "arguments": {}},
+                )
             assert (
                 session.workspace_root
                 / "pi"

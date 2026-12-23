@@ -15,7 +15,7 @@ from uuid import uuid4
 import certifi
 
 from harness_adapter.pi_adapter.protocol import (
-    MAX_FRAME_BYTES,
+    MAX_PLAN_FRAME_BYTES,
     PROTOCOL_VERSION,
     PiProtocolError,
     SandboxEndpointError,
@@ -25,7 +25,7 @@ from harness_adapter.pi_adapter.protocol import (
 
 
 logger = logging.getLogger(__name__)
-_STREAM_LIMIT = MAX_FRAME_BYTES + 2
+_STREAM_LIMIT = MAX_PLAN_FRAME_BYTES + 2
 _CONTROL_RPC_TIMEOUT = 5.0
 _CONTROL_METHODS = frozenset(
     {"close", "cancel", "run.suspend", "prompt.prepare", "prompt.cancel"}

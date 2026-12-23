@@ -298,7 +298,11 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.validate_workflow_plan, runtime.validate_evaluation_submission
     )
     pi_adapter.set_plan_submission_handler(runtime.bind_plan_submission)
-    pi_adapter.set_plan_validation_handler(runtime.validate_plan_content)
+    pi_adapter.set_plan_validation_handler(
+        runtime.validate_plan_content,
+        task_update=runtime.prepare_plan_task_update,
+        assets=runtime.get_project_assets,
+    )
     pi_adapter.set_graph_repair_handler(runtime.graph_repair_proposal)
     pi_adapter.set_external_wait_provider(runtime.pending_external_tasks)
     pi_adapter.set_turn_settlement_provider(runtime.can_settle_turn)
@@ -315,8 +319,9 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.checkpoint_training_task,
         runtime.checkpoint_training_graph,
         runtime.checkpoint_evaluation_changed,
-        failed=runtime.queue_evaluation_failure,
         defaults=runtime.checkpoint_watch_defaults,
+        failed=runtime.queue_evaluation_failure,
+        init_defaults=runtime.checkpoint_watch_from_init,
         criteria=runtime.checkpoint_comparison_criteria,
         activity=runtime.checkpoint_subagent_activity,
         validate=runtime.validate_native_evaluation_submission,

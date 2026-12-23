@@ -32,25 +32,21 @@ platform sandbox dependencies checked by the Pi runner.
 
 ### Run each conversation in a platform Agent sandbox
 
-`start_inference.sh` uses `PYROMIND_SANDBOX_TYPE=auto` by default. For new
-conversations on `cn-east-1` (including `cn-east-1#pre`), the session adapter
-uses the signed-in user's platform credentials and request cluster to create
-an image-based Agent sandbox. Other regions keep the existing per-conversation
-CUSTOM backend. To require Agent sandboxes and fail on unsupported regions,
-start the service with the following settings and send the cluster in the
-`x-cluster` header.
+The service uses Agent sandboxes by default in every region. The
+`x-cluster` header selects the target cluster. Set the sandbox type and
+image explicitly before starting the service, including when using
+`start_inference.sh`. Older launchers may leave the image unset in auto mode.
 
 ```bash
 export PYROMIND_PI_TERMINAL_BACKEND=sandbox
 export PYROMIND_SANDBOX_TYPE=agent
-export PYROMIND_SANDBOX_IMAGE=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v5
+export PYROMIND_SANDBOX_IMAGE=pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v8
 ./start_inference.sh
 ```
 
-New Agent sandboxes default to the `amd64-v5` image above. A conversation's
-`extra.sandbox.image` takes precedence over `PYROMIND_SANDBOX_IMAGE`. Leave the
-variable unset to keep the regional defaults for CUSTOM sandboxes. Changing
-the image affects newly created containers only.
+When starting the server directly, set `PYROMIND_SANDBOX_IMAGE` to a nonempty
+image reference. Both Agent and CUSTOM conversation sandboxes use this variable
+exclusively. Changing it affects newly created containers only.
 
 The platform injects Rift. Agent commands use the SDK's
 `SandboxClient.exec_command_stream(..., use_rift=True)`. The SDK prefers Rift

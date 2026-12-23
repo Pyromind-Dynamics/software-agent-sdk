@@ -290,6 +290,25 @@ def external_wait_snapshot():
     )
 
 
+def test_external_task_events_preserve_active_turn(external_wait_snapshot):
+    projector = SnapshotProjector()
+    task = external_wait_snapshot.external_tasks[0]
+    initial = external_wait_snapshot.model_copy(update={"external_tasks": ()})
+    submitted = projector.reduce(
+        initial, _event(1, "external_task.submitted", task.model_dump(mode="json"))
+    )
+    completed = projector.reduce(
+        submitted,
+        _event(
+            2, "external_task.completed", {"task_id": task.task_id, "status": "failed"}
+        ),
+    )
+    assert completed.external_tasks[0].status == "failed"
+    assert completed.status == "running"
+    assert completed.active_run_id == initial.active_run_id
+    assert submitted.status == "running"
+
+
 @pytest.mark.parametrize("status", ["idle", "finished"])
 @pytest.mark.parametrize("task_status", ["pending", "running"])
 def test_main_completion_yields_until_external_task_callback(

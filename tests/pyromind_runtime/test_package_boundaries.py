@@ -225,6 +225,8 @@ def test_preflight_bindings_are_owned_by_the_runtime() -> None:
         ROOT / "pyromind-agent-server/pyromind_agent_server/bootstrap.py"
     ).read_text()
     assert "runtime.validate_workflow_plan" in bootstrap
+    assert "runtime.prepare_plan_task_update" in bootstrap
+    assert "runtime.get_project_assets" in bootstrap
     assert "runtime.validate_evaluation_submission" in bootstrap
     assert "runtime.queue_evaluation_failure" in bootstrap
 
@@ -265,6 +267,8 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     assert "Stage Report Agent owns RSI HTML dashboards" in execution
     assert "register HTML" not in execution
     assert "set_iteration_plan" in execution
+    assert "record_plan_task" in execution
+    assert "get_project_assets" in execution
     assert "set_iteration_plan" not in profile.instructions
     assert "ask_user" in (profile.tool_allowlist or ())
     assert "rubric-elicitation" in (profile.skill_allowlist or ())
@@ -729,6 +733,8 @@ def test_preparation_policy_is_trusted_profile_configuration():
     )
     assert "set_preparation_plan" in tools
     assert "set_iteration_plan" not in tools
+    assert "record_plan_task" not in tools
+    assert "get_project_assets" not in tools
     assert not {"get_preparation", "update_preparation", "inspect_resource"} & tools
     assert {"read", "find", "grep", "write", "edit", "terminal"} <= tools
     assert not {
@@ -767,6 +773,8 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "training_analysis",
         "product_versions",
         "set_iteration_plan",
+        "record_plan_task",
+        "get_project_assets",
     }
     assert set(ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()) == {
         "model-evaluation-preparation",

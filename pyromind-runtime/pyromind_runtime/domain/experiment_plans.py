@@ -14,6 +14,10 @@ from pyromind_runtime.domain.storage_paths import (
 from pyromind_runtime.domain.versions import ArtifactKind
 
 
+PLAN_DOCUMENT_MAX_MIB = 10
+PLAN_DOCUMENT_MAX_BYTES = PLAN_DOCUMENT_MAX_MIB * 1024 * 1024
+
+
 class PlanResource(ContractModel):
     id: str = Field(min_length=1, max_length=128)
     name: str = Field(min_length=1)

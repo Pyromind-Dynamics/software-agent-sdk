@@ -25,7 +25,7 @@ def download(monkeypatch):
 
 
 @pytest.mark.parametrize("phase", ["get_url", "download"])
-@pytest.mark.parametrize("failure", [502, 503, 504, "timeout"])
+@pytest.mark.parametrize("failure", [502, 503, 504, "timeout", "network", "remote"])
 def test_temporary_report_read_failures_retry_without_changing_path(
     download, phase, failure
 ):
@@ -44,6 +44,10 @@ def test_temporary_report_read_failures_retry_without_changing_path(
         if current == phase:
             attempts.append(current)
             if len(attempts) < 3:
+                if failure == "network":
+                    raise httpx.ReadError("connection reset", request=request)
+                if failure == "remote":
+                    raise httpx.RemoteProtocolError("stream closed", request=request)
                 if failure == "timeout":
                     raise httpx.ReadTimeout(
                         "sensitive transport detail", request=request

@@ -49,6 +49,10 @@ class CheckpointEvaluationStore(Protocol):
         config: dict,
     ) -> None: ...
 
+    def inherit_watch_samples(
+        self, watch: dict, sample_data: str, layout: str
+    ) -> bool: ...
+
     def watches(
         self, owner: str, route: str, *, conversation: str | None = None
     ) -> list[dict]: ...

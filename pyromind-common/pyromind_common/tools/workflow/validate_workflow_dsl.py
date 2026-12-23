@@ -514,7 +514,7 @@ class ValidateWorkflowDslTool(
         ]
 
 
-def _grpo_batch_issues(workflow: dict[str, Any]) -> list[WorkflowValidationIssue]:
+def _grpo_issues(workflow: dict[str, Any]) -> list[WorkflowValidationIssue]:
     nodes = {n["id"]: n.get("data", {}) for n in workflow.get("nodes") or []}
     sources = {
         (e["target"], e["targetHandle"]): e["source"]
@@ -529,10 +529,47 @@ def _grpo_batch_issues(workflow: dict[str, Any]) -> list[WorkflowValidationIssue
         value = data.get("config", {}).get(field)
         return value if type(value) is int and value > 0 else None
 
+    def missing_vision_collator(dataset_id: str) -> bool:
+        dataset = nodes.get(dataset_id, {})
+        kind = sources.get((dataset_id, "dataset_kind_config"))
+        if (
+            dataset.get("nodeType") != "DatasetConfigBuilderNode"
+            or nodes.get(kind, {}).get("nodeType") != "DatasetConfigBuilderVisionNode"
+        ):
+            return False
+        extra_id = sources.get((dataset_id, "dataset_extra_config"))
+        if extra_id is None:
+            return not dataset.get("config", {}).get("dataset_extra_config")
+        extra = nodes.get(extra_id, {})
+        if (
+            extra.get("nodeType") != "DatasetExtraConfigBuilderNode"
+            or (extra_id, "grpo_collator_entry") in sources
+        ):
+            return False
+        entry = extra.get("config", {}).get("grpo_collator_entry")
+        return isinstance(entry, str) and not entry.strip()
+
     issues = []
     for node_id, data in nodes.items():
         if data.get("nodeType") != "ModelTrainGRPONode":
             continue
+        dataset = sources.get((node_id, "dataset_config"))
+        if dataset is not None and missing_vision_collator(dataset):
+            issues.append(
+                WorkflowValidationIssue(
+                    code="GRPO_VISION_COLLATOR_MISSING",
+                    level="error",
+                    node_id=str(dataset),
+                    node_type="DatasetConfigBuilderNode",
+                    field="dataset_extra_config",
+                    message=(
+                        "Vision GRPO requires grpo_collator_entry. Connect "
+                        "DatasetExtraConfigBuilderNode.dataset_extra_config to "
+                        f"dataset node {dataset} and keep the default collator "
+                        "or supply a custom entry."
+                    ),
+                )
+            )
         training = sources.get((node_id, "training_config"))
         extra = sources.get((node_id, "grpo_extra_config"))
         batch = literal(training, "TrainingConfigBuilderNode", "batch_size")
@@ -602,10 +639,10 @@ def _observation_from_payload(
     if errors:
         valid = False
     if valid is True and isinstance(workflow, dict):
-        batch_issues = _grpo_batch_issues(workflow)
-        if batch_issues:
+        grpo_issues = _grpo_issues(workflow)
+        if grpo_issues:
             valid = False
-            errors.extend(batch_issues)
+            errors.extend(grpo_issues)
             payload = {
                 **payload,
                 "data": {

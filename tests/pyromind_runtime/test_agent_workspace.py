@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 import pytest
 from aiohttp import WSMsgType, web
@@ -23,6 +25,12 @@ from pyromind_sdk.rift.errors import (
 )
 
 from harness_adapter.pi_adapter import agent_workspace
+from harness_adapter.pi_adapter.agent_command import (
+    COMMAND,
+    METRICS,
+    CommandStatus,
+    command_directory,
+)
 from harness_adapter.pi_adapter.agent_workspace import _TRANSFER, AgentWorkspace
 
 
@@ -417,3 +425,72 @@ async def test_rift_deadline_distinct_from_connection_loss(stream):
             assert result.timeout_occurred and result.exit_code == -1
         assert not workspace.connected
     assert len(calls) == 1
+
+
+async def test_lost_exit_reads_original_command_receipt(tmp_path: Path):
+    calls = []
+    directory = command_directory(str(tmp_path), str(uuid4()))
+    command = 'echo "$PRIVATE"; echo checked 17 bad 1; exit 7'
+
+    async def execute(socket: web.WebSocketResponse) -> None:
+        request = await socket.receive_json()
+        argv = request["argv"]
+        assert "secret-value" not in str(argv)
+        calls.append(argv)
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            *argv[1:],
+            cwd=tmp_path,
+            env=request.get("env") or {},
+            stdout=asyncio.subprocess.PIPE,
+        )
+        output, _ = await proc.communicate()
+        if command in argv:
+            await socket.close(code=4500)
+            return
+        await socket.send_bytes(b"\x01" + output)
+        await socket.send_json({"type": "exit", "code": proc.returncode})
+
+    output = asyncio.Queue[bytes]()
+    async with _workspace(execute) as workspace, asyncio.timeout(10):
+        result = await workspace.execute_tracked(
+            command, ".", {"PRIVATE": "secret-value"}, 6, output.put, directory
+        )
+    assert result == 7
+    assert len(calls) == 2 and calls[1] == calls[0][:-2]
+    assert b"checked 17 bad 1" in output.get_nowait()
+    receipt = (Path(directory) / "status.json").read_bytes()
+    assert b"secret-value" not in receipt and b"PRIVATE" not in receipt
+
+
+def test_disconnected_scan_keeps_progress_and_rejects_duplicate(tmp_path: Path):
+    directory = command_directory(str(tmp_path), str(uuid4()))
+    command = "echo checked 42 errors 0; read -r line; echo checked 64 errors 1"
+    probe = [sys.executable, "-I", "-c", COMMAND]
+    launch = [command, "|".join(METRICS)]
+    with subprocess.Popen(
+        [*probe, directory, *launch],
+        cwd=tmp_path,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        assert process.stdout and process.stdin
+        assert process.stdout.readline() == b"checked 42 errors 0\n"
+        process.stdout.close()
+        progress = subprocess.check_output([*probe, directory], cwd=tmp_path, timeout=5)
+        status = CommandStatus.model_validate_json(progress)
+        assert status.running and status.progress == {"checked": 42, "errors": 0}
+        other = command_directory(str(tmp_path), str(uuid4()))
+        duplicate = subprocess.run(
+            [*probe, other, *launch],
+            cwd=tmp_path,
+            capture_output=True,
+            timeout=5,
+        )
+        assert duplicate.returncode == 75 and directory.encode() in duplicate.stdout
+        process.stdin.close()
+        assert process.wait(timeout=5) == 0
+    result = CommandStatus.model_validate_json(
+        (Path(directory) / "status.json").read_bytes()
+    )
+    assert result.exit_code == 0 and result.progress["checked"] == 64

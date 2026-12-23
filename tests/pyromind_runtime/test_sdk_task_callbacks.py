@@ -744,8 +744,49 @@ async def test_training_waits_for_successful_dataset_retry(
     assert await runtime.bind_plan_submission(scope, "sft", 1, context) is None
 
 
+async def test_recover_train_report_after_outputs_persisted(
+    sdk_project_runtime, monkeypatch
+):
+    runtime, context, project = sdk_project_runtime
+    store = runtime._store(project.conversation_id)
+    run = runtime._ensure_plan_attempt(store, project, "first")
+    assert run is not None
+    recovered = run.with_platform_binding("1548", ("1548",)).model_copy(
+        update={
+            "state": "succeeded",
+            "stage_snapshot": {"kind": "train"},
+            "report_required": True,
+            "report_state": "registering",
+            "execution_outputs": {"trained_model": "/workspace/train/final_model"},
+        }
+    )
+    snapshot = store.load_snapshot().model_copy(
+        update={
+            "status": "idle",
+            "experiment_executions": (recovered,),
+            "external_tasks": (
+                ExternalTaskState.model_validate(
+                    {
+                        "task_id": "1548",
+                        "kind": "workflow_run",
+                        "status": "succeeded",
+                        "submitted_at": "2026-11-27T02:07:00Z",
+                        "updated_at": "2026-11-27T02:37:00Z",
+                    }
+                ),
+            ),
+        }
+    )
+    recheck = AsyncMock(return_value=None)
+    monkeypatch.setattr(runtime, "_capture_plan_progress", recheck)
+    await runtime._recover_saved_project_step(store, snapshot, context)
+    await runtime._recover_saved_project_step(store, snapshot, context)
+    recheck.assert_awaited_once()
+
+
+@pytest.mark.parametrize("ledger_model", [None, "/workspace/stale/checkpoint-60"])
 async def test_train_callback_dispatches_eval_with_verified_output_before_report(
-    sdk_project_runtime, version_runtime, monkeypatch
+    sdk_project_runtime, version_runtime, monkeypatch, ledger_model
 ):
     runtime, context, original = sdk_project_runtime
     project = ProjectView.model_validate(
@@ -805,6 +846,7 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
     outputs = {"trained_model": "/workspace/train/final_model"}
     proof = AsyncMock(side_effect=[ValueError("model not visible yet"), outputs])
     monkeypatch.setattr(conversation_runtime, "verified_sdk_train_outputs", proof)
+    monkeypatch.setattr(conversation_runtime, "has_sdk_train_graph", lambda *_: True)
     store = runtime._store(scope)
     plan = runtime.conversation_root / scope / PLAN_PATH
     plan.parent.mkdir(parents=True, exist_ok=True)
@@ -816,6 +858,9 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
                         "id": "train",
                         "stage_id": "train",
                         "business_status": "in_progress",
+                        "verified_outputs": (
+                            {"trained_model": ledger_model} if ledger_model else {}
+                        ),
                         "evidence_paths": ["/workspace/train/preflight.json"],
                     }
                 ]
@@ -866,6 +911,7 @@ async def test_train_callback_dispatches_eval_with_verified_output_before_report
     else:
         pytest.fail("model discovery failure was not surfaced")
     assert delayed.report_state == "not_started"
+    assert not delayed.execution_outputs
     (terminal,) = store.load_snapshot().external_tasks
     await runtime._resume_archived_project_task(store, active.context, terminal)
     registered = runtime._plan_attempt(store.load_snapshot(), project, "train")

@@ -7,8 +7,11 @@ from pathlib import PurePosixPath
 from pyromind_common.platform.evaluation_jobs import (
     bind_checkpoint_metric_step,
     digest,
+    executable_evaluation_script,
     rank_checkpoint_reports,
+    sample_envelope,
 )
+from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.application.project_observations import (
     baseline_evaluation_metrics,
@@ -185,6 +188,31 @@ def verified_checkpoint_execution(row: dict) -> dict | None:
     return identity
 
 
+def _same_scoring_script(config: dict, reports: list[dict]) -> bool:
+    scripts = {row.get("script_sha256") for row in reports}
+    if len(scripts) == 1:
+        return True
+    reward = config.get("frozen_reward")
+    if not config.get("managed") or not reward or len(scripts) != 2:
+        return False
+    descriptor = sample_envelope(config.get("sample_data") or "")
+    if not isinstance(descriptor, dict):
+        return False
+    # The diagnostic worker adds per-case details after scoring. Rebuild both
+    # variants for this exact input and Reward, retaining the original receipts.
+    try:
+        expected = set()
+        for legacy in (False, True):
+            source = frozen_checkpoint_script(
+                reward, descriptor=descriptor, legacy_diagnostics=legacy
+            )
+            script = executable_evaluation_script(source, require_sample_loader=True)
+            expected.add(digest(script))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    return scripts == expected
+
+
 def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
     """Validate the complete set of terminal attempts before ranking any of them."""
     if not reports:
@@ -233,12 +261,10 @@ def checkpoint_comparison_error(watch: dict, reports: list[dict]) -> str | None:
             ):
                 return f"步骤 {step} 的平台 Eval 回执未通过核验，请重试该步骤后再选模。"
             runs.add(str(run_id))
-    for key, label in (
-        ("script_sha256", "评分脚本"),
-        ("verified_sample_ids_sha256", "评测样本"),
-    ):
-        if len({row.get(key) for row in reports}) > 1:
-            return f"各步骤的{label}不一致，请使用相同的{label}重试平台 Eval 后再选模。"
+    if not _same_scoring_script(config, reports):
+        return "各步骤的评分脚本不一致，请使用相同的评分脚本重试平台 Eval 后再选模。"
+    if len({row.get("verified_sample_ids_sha256") for row in reports}) > 1:
+        return "各步骤的评测样本不一致，请使用相同的评测样本重试平台 Eval 后再选模。"
     return None
 
 

@@ -15,7 +15,7 @@ from time import monotonic
 from typing import BinaryIO
 
 from aiohttp import WSServerHandshakeError
-from pydantic import PrivateAttr
+from pydantic import PrivateAttr, ValidationError
 from pyromind_sdk.client.sandbox import SandboxClient
 from pyromind_sdk.exec_stream import SandboxExecStreamError
 from pyromind_sdk.rift.errors import (
@@ -27,6 +27,7 @@ from pyromind_sdk.rift.errors import (
 from pyromind_sdk.rift.ws_client import RiftWsClient
 from pyromind_sdk.token import TokenError
 
+from harness_adapter.pi_adapter.agent_command import COMMAND, METRICS, CommandStatus
 from harness_adapter.pi_adapter.sandbox_workspace import (
     RemoteSandboxWorkspace,
     _workspace_path,
@@ -66,6 +67,7 @@ class AgentConnectionLost(RuntimeError):
     """The transport failed before the command returned an exit code."""
 
     diagnostic: dict[str, str | int] | None = None
+    status: CommandStatus | None = None
 
 
 class AgentCommandRejected(AgentConnectionLost):
@@ -215,6 +217,8 @@ class SandboxActivity:
 
 class AgentCommandTimeout(TimeoutError):
     """Our command deadline elapsed. The process may still be running."""
+
+    status: CommandStatus | None = None
 
 
 class AgentWorkspace(RemoteSandboxWorkspace):
@@ -390,6 +394,81 @@ class AgentWorkspace(RemoteSandboxWorkspace):
             on_data=on_data,
         )
         return code
+
+    async def execute_tracked(
+        self,
+        command: str,
+        cwd: str,
+        env: dict[str, str],
+        timeout: int,
+        on_data: Callable[[bytes], Awaitable[None]],
+        directory: str,
+    ) -> int:
+        deadline = monotonic() + timeout
+        probe = ["python3", "-I", "-c", COMMAND, directory]
+        async with self._activity.using():
+            try:
+                code, _, _ = await self._exec(
+                    [*probe, command, "|".join(METRICS)],
+                    _workspace_path(self.working_dir, cwd),
+                    timeout,
+                    env=env,
+                    on_data=on_data,
+                )
+                return code
+            except AgentCommandRejected:
+                raise
+            except (AgentConnectionLost, AgentCommandTimeout) as error:
+                error.status = await self._observe_command(probe, deadline, on_data)
+                if error.status and error.status.exit_code is not None:
+                    await on_data(
+                        (
+                            f"\nRecovered exit {error.status.exit_code}. Output may "
+                            f"be incomplete.\n{error.status.summary()}\n"
+                            f"{directory}/status.json\n"
+                        ).encode()
+                    )
+                    return error.status.exit_code
+                raise
+
+    async def _observe_command(
+        self,
+        probe: list[str],
+        deadline: float,
+        on_data: Callable[[bytes], Awaitable[None]],
+    ) -> CommandStatus | None:
+        # Every probe opens a fresh tunnel to the original sandbox and carries
+        # no user command or environment, even when the exit frame was lost.
+        previous = None
+        retried = False
+        while True:
+            status = await self._command_status(probe)
+            if not status or (status.exit_code is None and not status.running):
+                if retried or deadline - monotonic() < 1:
+                    return None
+                # The original tunnel can close before the first atomic write.
+                retried = True
+                await asyncio.sleep(0.5)
+                continue
+            if status.exit_code is not None:
+                return status
+            retried = False
+            if status != previous:
+                await on_data(
+                    f"\nPID {status.pid} running.\n{status.summary()}\n".encode()
+                )
+                previous = status
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return status
+            await asyncio.sleep(min(remaining, 5))
+
+    async def _command_status(self, probe: list[str]) -> CommandStatus | None:
+        try:
+            code, data, _ = await self._exec(probe, self.working_dir, 5)
+            return CommandStatus.model_validate_json(data) if code == 0 else None
+        except (AgentConnectionLost, TimeoutError, ValidationError):
+            return None
 
     def execute_command(
         self, command: str, cwd: str | Path | None = None, timeout: float = 30.0

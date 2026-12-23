@@ -38,7 +38,11 @@ from pyromind_runtime.application.conversation_storage_inventory import (
     ConversationStorageInventory,
 )
 from pyromind_runtime.domain.cleanup import ScopeKind
-from pyromind_runtime.domain.commands import CommandReceipt, ProductCommand
+from pyromind_runtime.domain.commands import (
+    CommandReceipt,
+    ProductCommand,
+    RestartPreparationCommand,
+)
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.echomind_chat import MANAGER_PROFILE
 from pyromind_runtime.domain.errors import ProductRuntimeError, UserInputValidationError
@@ -98,6 +102,24 @@ def context_for_profile(request: Request, profile: ConversationProfile):
     return replace(request_context(request), profile_id=profile.profile_id)
 
 
+def _session_policy(profile: ConversationProfile) -> SessionPolicy:
+    return SessionPolicy(
+        configuration_version=profile.configuration_version,
+        tool_allowlist=profile.tool_allowlist,
+        skill_allowlist=profile.skill_allowlist,
+        development_tool_allowlist=profile.development_tool_allowlist,
+        development_skill_allowlist=profile.development_skill_allowlist,
+        development_product_instructions=profile.development_product_instructions,
+        product_instructions=profile.instructions,
+        delegated_roles=tuple(
+            role.model_dump(mode="json") for role in profile.delegated_roles or ()
+        ),
+        command_allowlist=profile.command_allowlist,
+        preparation_policy=profile.preparation_policy,
+        create_project_on_open=profile.create_project_on_open,
+    )
+
+
 async def configure_session(
     request: Request, conversation_id: str, profile: ConversationProfile
 ) -> None:
@@ -119,22 +141,7 @@ async def configure_session(
             )
         await runtime.apply_session_configuration(
             conversation_id,
-            SessionPolicy(
-                configuration_version=profile.configuration_version,
-                tool_allowlist=profile.tool_allowlist,
-                skill_allowlist=profile.skill_allowlist,
-                development_tool_allowlist=profile.development_tool_allowlist,
-                development_skill_allowlist=profile.development_skill_allowlist,
-                development_product_instructions=profile.development_product_instructions,
-                product_instructions=profile.instructions,
-                delegated_roles=tuple(
-                    role.model_dump(mode="json")
-                    for role in profile.delegated_roles or ()
-                ),
-                command_allowlist=profile.command_allowlist,
-                preparation_policy=profile.preparation_policy,
-                create_project_on_open=profile.create_project_on_open,
-            ),
+            _session_policy(profile),
             context,
         )
 
@@ -562,9 +569,21 @@ def create_product_router(
         _require_profile(request, conversation_id, profile)
         try:
             await configure_session(request, conversation_id, profile)
-            return await get_product_runtime(request).submit_command(
-                conversation_id, command, context_for(request)
-            )
+            runtime = get_product_runtime(request)
+            context = context_for(request)
+            if isinstance(command, RestartPreparationCommand):
+                resolved = profile
+                if profile.model_prompts is not None:
+                    resolved = profile.for_model(
+                        await runtime.session_model_id(conversation_id, context)
+                    )
+                return await runtime.submit_command(
+                    conversation_id,
+                    command,
+                    context,
+                    preparation_policy=_session_policy(resolved),
+                )
+            return await runtime.submit_command(conversation_id, command, context)
         except CommandConflictError as exc:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,

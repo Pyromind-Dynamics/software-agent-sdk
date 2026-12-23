@@ -86,7 +86,7 @@ async def test_shutdown_cleans_sandboxes_even_when_runtime_close_fails(
 ):
     monkeypatch.setenv("APP_ENV", "dev")
     monkeypatch.setenv("PYROMIND_PI_TERMINAL_BACKEND", "sandbox")
-    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "auto")
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "agent")
     monkeypatch.setenv("PYROMIND_VERSION_DB_PATH", str(tmp_path / "versions.sqlite3"))
     monkeypatch.setattr(bootstrap, "build_experiment_plan_store", lambda: None)
     monkeypatch.setattr(bootstrap, "set_workflow_status_dispatcher", lambda _: None)

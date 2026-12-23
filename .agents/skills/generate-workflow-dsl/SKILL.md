@@ -40,7 +40,8 @@ GRPO 提交前对照奖励校准样本核对训练和验证的实际输入。Dat
 - 数据处理、训练和推理由 Pyromind 平台节点执行；上游数据、模型及训练产物通过输出端口绑定，不写死下游产物路径，不用 Agent 本地运行替代平台节点。
 - 节点写入用户 Storage 的持久化输出路径统一使用 `/workspace/...`；不要把 `/models/...`、`/tmp/...` 或其他容器目录当作持久化产物目录。
 - 自定义命令需要 LLM 网关时，连接 `LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，再由 `AnythingToString.string` → `CustomCommandCPUNode.param` 满足平台严格类型校验，不在命令中明文注入 Key。默认显式 `source="TokenPlan", api_key="Auto-fill"`，端点和模型取 `DF_API_BASE_URL`、`DF_MODEL_NAME` 的实际公开值；用户指定时按该端点的授权配置覆盖。转换后仍是 YAML 文本，消费方式和最小 DSL 见 `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
-- SFT 的 `wandb_config` 必填；DPO/GRPO 的该输入可选，保留用户已有有效配置，需记录训练曲线时连接。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
+- SFT 的 `wandb_config` 必填；单独运行 DPO/GRPO 时该输入可选。要固化成飞轮时，发布校验要求三种训练节点都配置 `wandb_config`，研发时就连接平台 Builder。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
+- 使用 Vision 数据训练 GRPO 时，将 `DatasetConfigBuilderVisionNode.dataset_kind_config` 和 `DatasetExtraConfigBuilderNode.dataset_extra_config` 接入同一个 `DatasetConfigBuilderNode`。后者提供训练必需的 `grpo_collator_entry`，平台默认值为 `train.data.default_vision_grpo_collate:create_grpo_collate_fn`。按展开后的图片、提示和回答长度设置 `max_seq_length`。
 - 新建 `PyroMindWandbConfigBuilderNode` 默认显式 `wandb_api_key="Auto-fill"`，平台在提交 Argo 前按当前执行用户填入账号的 WORB Key，无需询问 Key 或检查终端 `WANDB_API_KEY`。填写 `wandb_project`，将 `wandb_config` 输出连接到训练节点；固化工作流保留 `Auto-fill`。
 - 用户明确指定其他 W&B/WORB Key 时，按授权保留该选择；项目 SDK 仍支持 `"WANDB_API_KEY"` 绑定并在提交前填入获批的终端值。普通 Builder 不解析环境变量名。回复、日志、报告和固化快照不回显真实 Key。
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败时根据错误修复并重试，不伪造路径；确实无法上传时说明具体阻塞。
@@ -88,7 +89,7 @@ Reference 路径相对本 `SKILL.md` 所在目录；按 `<available_skills>` 的
 ## 研发成果固化
 
 通过 SDK 提交单个标准 LoRA `ModelTrainSFTNode`，且数据和 LoRA 配置来自对应 Builder 时，
-SDK 自动登记训练文件和 Train 输出目录的重放声明。训练文件支持直接路径或固定
+SDK 自动登记训练文件和 Train 输出目录的重放声明。标准 LoRA GRPO 使用直接连接的 Model、Dataset、LoRA 和 Reward Builder，冻结 `:studio_reward` 入口保留空 kwargs，基模与可选的验证集使用直接挂载路径。SDK 为该图额外绑定基模和已配置的验证集，保留代码奖励的清单和适配脚本摘要。训练文件支持直接路径或固定
 `/workspace` 根、未共享的 `PathJoinNode`；固定验证集、基模和其余配置沿用成功任务。
 
 用户进入执行方案生成时，已有声明直接复用。含 Merge、自定义处理或不明确的路径绑定时，

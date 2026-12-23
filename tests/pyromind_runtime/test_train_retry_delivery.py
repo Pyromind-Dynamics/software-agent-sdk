@@ -9,6 +9,7 @@ from pyromind_runtime.application.plan_execution import (
     with_platform_states,
 )
 from pyromind_runtime.application.sdk_execution_metadata import (
+    has_sdk_train_graph,
     verified_plan_retries,
     verified_sdk_train_outputs,
 )
@@ -24,12 +25,12 @@ from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 
 
-def sft_graph(output_root, train_file):
+def train_graph(output_root, train_file, kind="SFT"):
     specs = {
         "reader": ("DatasetConfigBuilderMessageNode", {"messages_field": "messages"}),
         "dataset": ("DatasetConfigBuilderNode", {"train_data_path": train_file}),
         "base": ("ModelConfigBuilderNode", {"model_path": "/workspace/base"}),
-        "sft": ("ModelTrainSFTNode", {"output_path": output_root + "/adapter"}),
+        "train": (f"ModelTrain{kind}Node", {"output_path": output_root + "/adapter"}),
         "merge": (
             "ModelMergeLoraNode",
             {"model_path": "/workspace/base", "output_path": output_root + "/merged"},
@@ -37,10 +38,29 @@ def sft_graph(output_root, train_file):
     }
     links = [
         ("reader", "dataset_kind_config", "dataset", "dataset_kind_config"),
-        ("dataset", "dataset_config", "sft", "dataset_config"),
-        ("base", "model_config", "sft", "model_config"),
-        ("sft", "model_output_path", "merge", "lora_path"),
+        ("dataset", "dataset_config", "train", "dataset_config"),
+        ("base", "model_config", "train", "model_config"),
+        ("train", "model_output_path", "merge", "lora_path"),
     ]
+    if kind == "GRPO":
+        specs["reader"] = (
+            "DatasetConfigBuilderVisionNode",
+            {
+                "image_field": "images",
+                "user_prompt_field": "user_prompt",
+                "assistant_response_field": "gt",
+            },
+        )
+        specs["lora"] = ("LoraConfigBuilderNode", {})
+        links.insert(0, ("lora", "lora_config", "train", "lora_config"))
+    if kind == "DPO":
+        specs["reader"] = (
+            "DatasetConfigBuilderTextNode",
+            {
+                "assistant_response_field": "chosen",
+                "rejected_field": "rejected",
+            },
+        )
     return {
         "nodes": [
             {"id": key, "data": {"nodeType": kind, "config": config}}
@@ -57,6 +77,12 @@ def sft_graph(output_root, train_file):
     ("scenario", "value"),
     [
         ("adapter", "/target-workspace/run/adapter/final_model"),
+        ("grpo", "/target-workspace/run/adapter/final_model"),
+        ("dpo", "/workspace/run/adapter/final_model"),
+        ("grpo_full", "/workspace/run/adapter/final_model"),
+        ("previous_plan", None),
+        ("multiple_trainers", None),
+        ("custom", None),
         ("collection", "/target-workspace/run/adapter/final_model"),
         ("collection_and_final", "/target-workspace/run/adapter/final_model"),
         ("incomplete_collection", "/target-workspace/run/adapter/final_model"),
@@ -68,6 +94,7 @@ def sft_graph(output_root, train_file):
         ("failed", None),
         ("unverified", None),
         ("unarchived", None),
+        ("corrupt_archive", None),
     ],
 )
 async def test_train_output_requires_exact_platform_port_and_storage(
@@ -119,7 +146,10 @@ async def test_train_output_requires_exact_platform_port_and_storage(
             task_kind="workflow_run",
             cluster=project.cluster,
             execution=ProjectTaskReference(
-                project_id="p", plan_sequence=4, task_id="train_run", attempt=1
+                project_id="p",
+                plan_sequence=3 if scenario == "previous_plan" else 4,
+                task_id="train_run",
+                attempt=1,
             ),
         )
     )
@@ -138,12 +168,18 @@ async def test_train_output_requires_exact_platform_port_and_storage(
             payload=terminal.model_dump(mode="json"),
         )
     )
-    graph = sft_graph("/workspace/run", "/workspace/rows")
-    if "collection" in scenario:
-        graph["nodes"][3]["data"]["nodeType"] = "ModelTrainGRPONode"
+    if "collection" in scenario or scenario in {"grpo", "grpo_full"}:
+        kind = "GRPO"
+    else:
+        kind = {"dpo": "DPO", "custom": "Custom"}.get(scenario, "SFT")
+    graph = train_graph("/workspace/run", "/workspace/rows", kind)
     if scenario != "merged":
-        graph["nodes"].pop()
+        graph["nodes"] = [n for n in graph["nodes"] if n["id"] != "merge"]
         graph["edges"].pop()
+    if scenario == "multiple_trainers":
+        graph["nodes"].append(
+            {"id": "other", "data": {"nodeType": "ModelTrainGRPONode"}}
+        )
     receipt = WorkflowExecutionRequest(
         request_id="sdk:1548",
         task_id="1548",
@@ -157,6 +193,14 @@ async def test_train_output_requires_exact_platform_port_and_storage(
     )
     if scenario != "unarchived":
         store.save_workflow_execution_request(receipt, expected_revision=None)
+    if scenario == "corrupt_archive":
+        (store.directory / "workflow-execution-requests.json").write_text("{")
+        with pytest.raises(ValueError, match="归档无法解析"):
+            has_sdk_train_graph(store, run)
+    else:
+        assert has_sdk_train_graph(store, run) == (
+            scenario not in {"custom", "unarchived"}
+        )
     context = RequestContext(
         user_id="owner", cookie="session=owner", x_cluster=project.cluster
     )
@@ -188,6 +232,11 @@ async def test_train_output_requires_exact_platform_port_and_storage(
                 )
     if scenario == "missing":
         objects.pop("/run/adapter/final_model/adapter_model.safetensors")
+    if scenario == "grpo_full":
+        objects = {
+            "/run/adapter/final_model/config.json": b'{"model_type":"qwen"}',
+            "/run/adapter/final_model/model.safetensors": b"model",
+        }
 
     class Storage:
         def list(self, prefix: str) -> set[str]:
@@ -211,7 +260,11 @@ async def test_train_output_requires_exact_platform_port_and_storage(
             store, project, run, context, lambda _: Storage(), read_output
         )
 
-    if scenario == "unarchived":
+    if scenario == "corrupt_archive":
+        with pytest.raises(ValueError, match="归档无法解析"):
+            await resolve()
+        read_output.assert_not_awaited()
+    elif scenario == "unarchived":
         with pytest.raises(ValueError, match="本轮训练工作流尚未归档"):
             await resolve()
         read_output.assert_not_awaited()
@@ -220,7 +273,13 @@ async def test_train_output_requires_exact_platform_port_and_storage(
         assert await resolve() == {
             "trained_model": "/workspace/run/adapter/final_model"
         }
-    elif scenario in {"failed", "unverified"}:
+    elif scenario in {
+        "failed",
+        "unverified",
+        "previous_plan",
+        "multiple_trainers",
+        "custom",
+    }:
         assert await resolve() is None
         read_output.assert_not_awaited()
     elif scenario == "collection":
@@ -237,14 +296,17 @@ async def test_train_output_requires_exact_platform_port_and_storage(
         "wrong_base",
         "empty",
         "incomplete_collection",
+        "grpo_full",
     }:
-        with pytest.raises(ValueError, match="输出目录内|缺少权重|基座模型|权重为空"):
+        with pytest.raises(
+            ValueError, match="输出目录内|缺少权重|基座模型|权重为空|模型类型"
+        ):
             await resolve()
     else:
         expected_path, node, port = (
             ("/workspace/run/merged", "merge", "merged_model_path")
             if scenario == "merged"
-            else ("/workspace/run/adapter/final_model", "sft", "model_output_path")
+            else ("/workspace/run/adapter/final_model", "train", "model_output_path")
         )
         assert await resolve() == {"trained_model": expected_path}
         read_output.assert_awaited_once_with("1548", node, port, context)
@@ -254,6 +316,10 @@ async def test_train_output_requires_exact_platform_port_and_storage(
     "case",
     [
         "retry",
+        "retry_grpo",
+        "retry_dpo",
+        "changed_trainer",
+        "changed_rejected_field",
         "parallel",
         "other_attempt",
         "different_input",
@@ -264,7 +330,7 @@ async def test_train_output_requires_exact_platform_port_and_storage(
         "unverified_graph",
     ],
 )
-def test_same_attempt_train_retry_requires_verified_linked_sft_receipts(tmp_path, case):
+def test_same_attempt_train_retry_requires_verified_linked_receipts(tmp_path, case):
     task = {"id": "train_run", "stage_id": "train", "name": "SFT", "kind": "train"}
     project = ProjectView.model_validate(
         {
@@ -321,12 +387,26 @@ def test_same_attempt_train_retry_requires_verified_linked_sft_receipts(tmp_path
                 updated_at=f"2026-11-30T10:0{i * 2 + 1}:00Z",
             )
         )
-        workflow = sft_graph(
+        kind = {
+            "retry_grpo": "GRPO",
+            "retry_dpo": "DPO",
+            "changed_rejected_field": "DPO",
+            "changed_trainer": "DPO" if i else "SFT",
+        }.get(case, "SFT")
+        workflow = train_graph(
             "/workspace/" + ("1456" if case == "overlapping_outputs" else task_id),
             "/workspace/shard2"
             if i and case == "different_input"
             else "/workspace/rows",
+            kind,
         )
+        if case == "changed_trainer":
+            workflow["nodes"][0]["data"] = {
+                "nodeType": "DatasetConfigBuilderMessageNode",
+                "config": {"messages_field": "messages"},
+            }
+        if i and case == "changed_rejected_field":
+            workflow["nodes"][0]["data"]["config"]["rejected_field"] = "other"
         if i and case == "disconnected_merge":
             workflow["edges"].pop()
         if i and case == "unrelated_workflow":
@@ -349,7 +429,7 @@ def test_same_attempt_train_retry_requires_verified_linked_sft_receipts(tmp_path
         store.save_workflow_execution_request(receipt, expected_revision=None)
     snapshot = snapshot.model_copy(update={"external_tasks": tuple(external)})
     retries = verified_plan_retries(store, snapshot, project)
-    if case != "retry":
+    if not case.startswith("retry"):
         assert not retries
         return
     winner = retries[run.run_id]

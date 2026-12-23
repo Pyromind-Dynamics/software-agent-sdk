@@ -18,6 +18,9 @@ test("SDK environment is resolved from the private host RPC without caller ident
     WANDB_API_KEY: "W".repeat(40),
     PYROMIND_TRAIN_PROCESSOR_PYTHON: "/opt/processor/bin/python",
     PYROMIND_PREPARATION_CONVERSATION_ID: "prepare-only",
+    PYROMIND_ARCHIVED_INIT: JSON.stringify({
+      run_id: "init-run", task_id: "19", score: { run_id: "score-run", task_id: "20" },
+    }),
   };
   const peer = { request: async (method: string, params: unknown) => {
     calls.push([method, params]);
@@ -58,6 +61,7 @@ test("SDK context rejects extra, incomplete and credential-bearing endpoint data
     { ...valid, PYROMIND_TASK_ASSOCIATIONS: "[]\0" },
     { ...valid, PYROMIND_TASK_CONTEXTS: "" },
     { ...valid, PYROMIND_TASK_CONTEXTS: {} },
+    { ...valid, PYROMIND_ARCHIVED_INIT: "{}" },
     { ...valid, PYROMIND_PROJECT_EXECUTIONS: [] },
     { ...valid, PYROMIND_PROJECT_EXECUTIONS: "[]\0" },
     { ...valid, PYROMIND_EVAL_SUBAGENT_ONLY: "0" },

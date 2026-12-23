@@ -294,6 +294,27 @@ class PreparationState(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    def archive_active_plan(self) -> tuple[ProjectPlanRevision, ...]:
+        if not self.project_id or self.plan is None or self.entry_task is None:
+            raise ValueError("an activated Project is required")
+        if self.phase == "ready" and self.plan_history:
+            return self.plan_history
+        revision = ProjectPlanRevision(
+            plan_sequence=self.active_sequence,
+            training_data_checks=self.training_data_checks,
+            plan=self.plan,
+            entry_task=self.entry_task,
+            training_method=self.training_method,
+            reward_approval_id=self.reward_approval_id,
+            baseline_score=self.baseline.scoring if self.baseline else None,
+            reward_bundle=self.reward_for_plan(),
+            baseline=self.baseline,
+            route_evidence=self.route_evidence,
+            plan_extension_version=self.plan_extension_version,
+            plan_extensions=self.plan_extensions,
+        )
+        return (*self.plan_history, revision)
+
     @property
     def plan_sequence(self) -> int:
         return self.active_sequence
@@ -330,6 +351,40 @@ class PreparationState(ContractModel):
         if self.reward_review or baseline.purpose != "training_plan":
             return None
         return baseline
+
+    def inherited_sft_reward(self) -> RewardBundle | None:
+        if not (self.project_id and self.plan_history and self.approved_reward):
+            return None
+        previous = self.plan_history[-1]
+        if (
+            previous.baseline == self.baseline
+            and previous.reward_bundle == self.approved_reward
+        ):
+            return self._scored_reward()
+        return None
+
+    def _scored_reward(self) -> RewardBundle | None:
+        baseline = self.baseline
+        if (
+            self.approved_reward
+            and baseline
+            and baseline.status == "completed"
+            and baseline.scoring
+            and baseline.scoring.status == "completed"
+            and baseline.scoring.reward_manifest_sha256
+            == self.approved_reward.manifest_digest
+        ):
+            return self.approved_reward
+        return None
+
+    def sft_eval_reward(self, approval_id: str | None) -> RewardBundle | None:
+        if approval_id is None:
+            return self.inherited_sft_reward()
+        if not self.approved_reward or self.approved_reward.approval_id != approval_id:
+            raise ValueError("SFT Eval requires this conversation's reward_approval_id")
+        if not self._scored_reward():
+            raise ValueError("Missing verified baseline scores for the frozen Reward")
+        return self.approved_reward
 
     @property
     def iteration_draft(self) -> IterationReward | None:
@@ -369,6 +424,8 @@ class PreparationState(ContractModel):
         return bundle
 
     def reward_for_plan(self) -> RewardBundle | None:
+        if self.training_method == "sft":
+            return self.sft_eval_reward(self.reward_approval_id)
         if self.training_method != "rubric_rl":
             return None
         if (
@@ -383,13 +440,20 @@ class PreparationView(PreparationState):
     """Review state and workflow catalog exposed to the frontend."""
 
     policy: PreparationPolicy
+    restart_available: bool = Field(default=False, exclude_if=lambda value: not value)
 
     @classmethod
     def from_state(
         cls, state: PreparationState, policy: PreparationPolicy
     ) -> PreparationView:
         data = state.model_dump(
-            exclude={"reward_review", "approved_reward", "iteration_reward"}
+            exclude={
+                "reward_review": True,
+                "approved_reward": True,
+                "iteration_reward": True,
+                "iteration_reward_review": True,
+                "plan_history": {"__all__": {"reward_bundle"}},
+            }
         )
         if state.next_reward is not None:
             data["next_reward_approval_id"] = state.next_reward.approval_id
@@ -420,7 +484,11 @@ class SetPreparationPlan(ContractModel):
     )
     reward_approval_id: str | None = Field(
         default=None,
-        description="Defaults to this conversation's approved Reward for rubric_rl.",
+        description=(
+            "Defaults to this conversation's approved Reward for rubric_rl. "
+            "For initial SFT, supply the approval ID explicitly to evaluate "
+            "checkpoints with the same frozen Reward as the rescored baseline."
+        ),
     )
 
     @field_validator("plan")

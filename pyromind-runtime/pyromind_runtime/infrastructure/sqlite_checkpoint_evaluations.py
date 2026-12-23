@@ -409,6 +409,39 @@ class CheckpointEvaluations:
                 (*scope, directory, spec),
             )
 
+    def inherit_watch_samples(self, watch: dict, sample_data: str, layout: str) -> bool:
+        """Fill an omitted Init descriptor only before the first Eval attempt."""
+        config = watch["config"]
+        path = config.get("sample_data", "")
+        if (
+            not config.get("managed")
+            or not config.get("frozen_reward")
+            or not path.startswith("/")
+            or json.loads(sample_data).get("dataset_path") != path
+        ):
+            return False
+        updated = {**config, "sample_data": sample_data, "layout": layout}
+        with closing(self.connect()) as db, db:
+            result = db.execute(
+                """
+                UPDATE eval_watch SET config=:updated
+                WHERE owner=:owner AND conversation=:conversation AND project=:project
+                  AND route=:route AND training_run=:training_run
+                  AND training_node=:training_node AND directory=:directory
+                  AND config=:original AND NOT EXISTS (
+                    SELECT 1 FROM eval_attempt WHERE owner=:owner
+                    AND conversation=:conversation AND project=:project
+                    AND route=:route AND training_run=:training_run
+                  )
+                """,
+                {
+                    **watch,
+                    "updated": json.dumps(updated, sort_keys=True, ensure_ascii=False),
+                    "original": json.dumps(config, sort_keys=True, ensure_ascii=False),
+                },
+            )
+            return result.rowcount == 1
+
     def watches(
         self, owner: str, route: str, *, conversation: str | None = None
     ) -> list[dict]:

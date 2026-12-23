@@ -334,6 +334,10 @@ def evaluation_reward_binding(reward: dict[str, Any] | None) -> dict[str, Any] |
     if "snapshot" in binding:
         binding.setdefault("directory", binding["snapshot"]["storage_ref"])
         binding.setdefault("manifest_sha256", binding["manifest_digest"])
+    if isinstance(directory := binding.get("directory"), str):
+        binding["directory"] = to_storage_api_path(
+            directory, field="frozen_reward.directory"
+        )
     return binding
 
 

@@ -112,6 +112,41 @@ def test_validation_uses_request_route(monkeypatch, route, endpoint, forwarded):
     assert calls[-1] == (custom, forwarded)
 
 
+def _node(node_id, kind, **config):
+    return {"id": node_id, "data": {"nodeType": kind, "config": config}}
+
+
+def _edge(source, target, port):
+    return {"source": source, "target": target, "targetHandle": port}
+
+
+@pytest.mark.parametrize(
+    ("extra", "valid"),
+    [(None, False), ({}, True), ({"grpo_collator_entry": " "}, False)],
+)
+def test_vision_grpo_requires_connected_collator(monkeypatch, extra, valid):
+    response = _valid_response()
+    edges = [_edge("1", "2", "dataset_kind_config"), _edge("2", "4", "dataset_config")]
+    if extra is not None:
+        edges.append(_edge("3", "2", "dataset_extra_config"))
+    response.json()["data"]["workflow"] = {
+        "nodes": [
+            _node("1", "DatasetConfigBuilderVisionNode"),
+            _node("2", "DatasetConfigBuilderNode"),
+            _node("3", "DatasetExtraConfigBuilderNode", **(extra or {})),
+            _node("4", "ModelTrainGRPONode"),
+        ],
+        "edges": edges,
+    }
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: response)
+    result = ValidateWorkflowDslExecutor()(ValidateWorkflowDslAction(dsl="train"))
+    assert result.valid is valid
+    if not valid:
+        (issue,) = result.errors
+        assert (issue.node_id, issue.code) == ("2", "GRPO_VISION_COLLATOR_MISSING")
+        assert "grpo_collator_entry" in result.text
+
+
 @pytest.mark.parametrize(
     ("accum", "workers", "dynamic_batch", "valid"),
     [
@@ -124,23 +159,17 @@ def test_validation_uses_request_route(monkeypatch, route, endpoint, forwarded):
 def test_grpo_validates_connected_generation_batch(
     monkeypatch, accum, workers, dynamic_batch, valid
 ):
-    def node(node_id, kind, **config):
-        return {"id": node_id, "data": {"nodeType": kind, "config": config}}
-
-    def edge(source, target, port):
-        return {"source": source, "target": target, "targetHandle": port}
-
     response = _valid_response()
-    edges = [edge("6", "12", "training_config"), edge("9", "12", "grpo_extra_config")]
+    edges = [_edge("6", "12", "training_config"), _edge("9", "12", "grpo_extra_config")]
     if dynamic_batch:
-        edges.append(edge("5", "6", "batch_size"))
+        edges.append(_edge("5", "6", "batch_size"))
     response.json()["data"]["workflow"] = {
         "nodes": [
-            node("5", "PrimitiveNode", value=2),
-            node("6", "TrainingConfigBuilderNode", batch_size=1, grad_accum=accum),
-            node("9", "GRPOTrainingExtraConfigBuilderNode", num_generations=2),
-            node("12", "ModelTrainGRPONode", gpu_count=workers),
-            node("13", "GRPOTrainingExtraConfigBuilderNode", num_generations=7),
+            _node("5", "PrimitiveNode", value=2),
+            _node("6", "TrainingConfigBuilderNode", batch_size=1, grad_accum=accum),
+            _node("9", "GRPOTrainingExtraConfigBuilderNode", num_generations=2),
+            _node("12", "ModelTrainGRPONode", gpu_count=workers),
+            _node("13", "GRPOTrainingExtraConfigBuilderNode", num_generations=7),
         ],
         "edges": edges,
     }

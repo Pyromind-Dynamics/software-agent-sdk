@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
@@ -207,6 +208,24 @@ def test_submit_plan_exposes_review_state_without_checklist(
         document = conn.scalar(sa.select(preparations.c.document))
         assert not {"facts", "evidence", "missing", "policy"} & document.keys()
         assert conn.scalar(sa.select(sa.func.count()).select_from(projects)) == 0
+
+
+def test_preparation_size_limit_includes_plan_history(preparation_setup, ready_request):
+    store, owner, policy = preparation_setup
+    ready = Preparations(store).set_plan(owner, ready_request, policy, 0)
+    store.activate(owner, ready.revision, "start")
+    draft = store.restart_preparation(owner, ready.revision, cluster=None)
+    assert draft.plan_history
+
+    draft = draft.model_copy(update={"plan": ExperimentContext()})
+    overhead = len(json.dumps(draft.model_dump(mode="json")).encode())
+    goal = "x" * (10 * 1024 * 1024 - overhead)
+    at_limit = draft.model_copy(update={"plan": ExperimentContext(goal=goal)})
+    saved = store.save(owner, at_limit, draft.revision)
+    oversized = saved.model_copy(update={"plan": ExperimentContext(goal=goal + "x")})
+    with pytest.raises(ValueError, match="10 MiB"):
+        store.save(owner, oversized, saved.revision)
+    assert store.get(owner) == saved
 
 
 @pytest.mark.parametrize("validation", [True, False])

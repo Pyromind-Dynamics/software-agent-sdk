@@ -1150,7 +1150,13 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
         "requires_checkpoint_watch=true" in tools["run_checkpoint_eval"]["description"]
     )
     fields = tools["run_checkpoint_eval"]["input_schema"]["properties"]
-    assert fields["operation"]["enum"] == ["submit", "inspect", "watch", "retry_failed"]
+    assert fields["operation"]["enum"] == [
+        "submit",
+        "inspect",
+        "watch",
+        "retry",
+        "retry_failed",
+    ]
     assert fields["recipe"]["maxLength"] == 128
     assert "rubric" in fields["recipe"]["description"]
     assert fields["step"]["type"] == "integer" and fields["step"]["minimum"] == 0
@@ -1632,6 +1638,41 @@ async def test_inspect_uses_saved_eval_identity_without_resubmission(eval_sessio
     exchange.assert_not_awaited()
 
 
+async def test_retry_reuses_failed_checkpoint_and_revalidates_before_submit(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, _, attempt = watched_checkpoint
+    scope = (
+        session.context.user_id,
+        session.session_id,
+        "test-project",
+        watch["route"],
+    )
+    retry = {"operation": "retry", "attempt_id": attempt}
+    with pytest.raises(ValueError, match="failed checkpoint"):
+        await adapter._checkpoint_eval(session, retry)
+    ledger.record(
+        attempt,
+        {"phase": "failed", "run_id": 49, "task_status": "Failed", "error": "media"},
+    )
+    with pytest.raises(ValueError, match="Extra inputs"):
+        await adapter._checkpoint_eval(session, {**retry, "step": 5})
+    validate = AsyncMock(side_effect=PermissionError("plan changed"))
+    monkeypatch.setattr(adapter, "_validate_checkpoint_submission", validate)
+    with pytest.raises(PermissionError, match="plan changed"):
+        await adapter._checkpoint_eval(session, retry)
+    (row,) = ledger.attempts(*scope)
+    assert validate.await_args is not None
+    request = validate.await_args.args[-1]
+    assert request.model_dump(exclude={"operation", "expected_cluster"}) == {
+        **row["config"],
+        "attempt": 2,
+    }
+    assert request.operation == "submit"
+    exchange.assert_not_awaited()
+
+
 async def test_inspect_cannot_register_or_supersede_an_attempt(
     eval_session, watched_checkpoint, monkeypatch
 ):
@@ -1659,7 +1700,15 @@ async def test_inspect_cannot_register_or_supersede_an_attempt(
     scheduled.assert_not_called()
     assert ledger.attempts(*scope) == [row]
     ledger.record(attempt, {"phase": "submitted", "run_id": 82})
-    lookup = {"operation": "inspect", "attempt_id": attempt}
+    lookup = {
+        "operation": "inspect",
+        "attempt_id": attempt,
+        "step": None,
+        "model_path": None,
+        "gpu_product": None,
+    }
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        await adapter._checkpoint_eval(session, {**lookup, "step": 0})
     exchange.assert_not_awaited()
 
     work = Mock()

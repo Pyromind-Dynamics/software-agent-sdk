@@ -347,7 +347,12 @@ class PlatformEvaluatorRuntimeExecutor:
                         != frozen.script_sha256
                     ):
                         work._store_script(script, upload=True)
-                receipt = work.submit(client, None, require_sample_loader=True)
+                receipt = work.submit(
+                    client,
+                    None,
+                    require_sample_loader=True,
+                    pinned_script_sha256=frozen.script_sha256,
+                )
                 if inspect and receipt.get("run_id"):
                     work.storage = self._run_storage(storage, receipt["run_id"])
                     receipt = self._inspect_work(work, client)
@@ -519,7 +524,12 @@ class PlatformEvaluatorRuntimeExecutor:
                             != frozen.script_sha256
                         ):
                             work._store_script(script, upload=True)
-                    receipt = work.submit(client, None, require_sample_loader=True)
+                    receipt = work.submit(
+                        client,
+                        None,
+                        require_sample_loader=True,
+                        pinned_script_sha256=frozen.script_sha256,
+                    )
                     if inspect and receipt.get("run_id"):
                         work.storage = self._run_storage(storage, receipt["run_id"])
                         receipt = self._inspect_work(work, client)

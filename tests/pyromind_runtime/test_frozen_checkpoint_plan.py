@@ -262,9 +262,41 @@ def test_frozen_iteration_keeps_approved_studio_plan_in_history(frozen_plan):
         require_checkpoint_eval=True,
     )
     assert iteration.plan_history[0].plan == original.plan == request.plan
+    assert iteration.plan_history[0].baseline == original.baseline
+    assert iteration.plan_history[0].reward_bundle == original.reward_bundle
     assert iteration.phase == "ready" and store.project(owner) == original
     store.activate(owner, iteration.revision, "confirm", cluster=original.cluster)
     assert uses_managed_checkpoint_eval(store.project(owner))
+
+
+@pytest.mark.parametrize("reuse_baseline", [True, False])
+def test_restart_archives_frozen_evidence_but_never_reuses_scores(
+    frozen_plan, reuse_baseline
+):
+    store, owner, policy = frozen_plan
+    first = Preparations(store).set_plan(owner, _request("validation"), policy, 1)
+    project = store.activate(owner, first.revision, "start", cluster="test")
+    assert project.baseline and project.baseline.scoring and project.reward_bundle
+    draft = store.restart_preparation(
+        owner, first.revision, cluster="test", reuse_baseline=reuse_baseline
+    )
+    assert store.get(owner) == draft
+    assert draft.phase == "collecting"
+    assert draft.approved_reward is draft.reward_approval_id is None
+    assert draft.plan is draft.entry_task is None
+    assert draft.training_method is None
+    if reuse_baseline:
+        assert draft.baseline == project.baseline.model_copy(update={"scoring": None})
+    else:
+        assert draft.baseline is None
+    [previous] = draft.plan_history
+    assert previous.plan_sequence == project.plan_sequence
+    assert previous.baseline == project.baseline
+    assert previous.reward_bundle == project.reward_bundle
+    assert previous.training_method == "rubric_rl"
+    view = PreparationView.from_state(draft, policy)
+    assert view.plan_history[0].reward_bundle is None
+    assert view.plan_history[0].plan == project.plan
 
 
 async def test_revised_reward_switches_only_with_verified_init(

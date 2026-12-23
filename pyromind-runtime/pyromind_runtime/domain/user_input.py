@@ -83,11 +83,33 @@ class UserInputQuestion(ContractModel):
         return self
 
 
+class RubricPreviewItem(ContractModel):
+    id: str = Field(min_length=1)
+    label: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    criterion: str = Field(min_length=1, max_length=800)
+    weight: float = Field(gt=0, allow_inf_nan=False)
+    hard_constraint: bool
+
+
+class RubricPreview(ContractModel):
+    expected_output: str | None = Field(
+        default=None, max_length=1000, exclude_if=lambda value: value is None
+    )
+    rationale: str | None = Field(
+        default=None, max_length=2000, exclude_if=lambda value: value is None
+    )
+    aggregation: str = Field(min_length=1, max_length=2000)
+    items: tuple[RubricPreviewItem, ...] = Field(min_length=1, max_length=24)
+
+
 class UserInputPresentation(ContractModel):
-    """Agent-authored display only; choices and authorization live outside it."""
+    """Display only; choices and authorization live outside it."""
 
     title: str | None = Field(default=None, max_length=200)
     html_artifact: InputHtmlArtifact | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    rubric_preview: RubricPreview | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
     content: tuple[ContentBlock, ...] = Field(min_length=1, max_length=64)
@@ -122,6 +144,12 @@ class UserInputRequest(ContractModel):
             self.questions[:-1] if self.questions[-1].submit_if_all else self.questions
         )
         action = self.questions[-1]
+        if (
+            self.presentation
+            and self.presentation.rubric_preview
+            and not action.review_revision
+        ):
+            raise ValueError("A rubric preview requires a host review revision")
         if action.submit_if_all and (
             not rows
             or len(action.options) != 2
@@ -144,6 +172,9 @@ class UserInputRequest(ContractModel):
         """JSON Schema for the ask_user tool parameters, reused by Node."""
         schema = cls.model_json_schema()
         schema["properties"]["questions"]["maxItems"] = 3
+        schema["$defs"]["UserInputPresentation"]["properties"].pop("rubric_preview")
+        schema["$defs"].pop("RubricPreview")
+        schema["$defs"].pop("RubricPreviewItem")
         for key in (
             "review_fields",
             "submit_if_all",

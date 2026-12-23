@@ -42,6 +42,10 @@ spec:
                         value: pre
                       - name: PYROMIND_PI_TERMINAL_BACKEND
                         value: sandbox
+                      - name: PYROMIND_SANDBOX_TYPE
+                        value: agent
+                      - name: PYROMIND_SANDBOX_IMAGE
+                        value: pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v8
                       # Every live conversation holds one Node runner (~270MB
                       # RSS), so the process count has to stay inside the 8Gi
                       # limit. Runners are released five minutes after a run

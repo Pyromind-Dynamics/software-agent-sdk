@@ -11,6 +11,8 @@ import pytest
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation_baseline import (
+    archived_init_receipt,
+    current_init_receipt,
     import_sdk_baseline,
     matches_validated_init,
     read_init_receipt,
@@ -19,7 +21,7 @@ from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.preparation import PREPARATION_TOOLS
+from pyromind_runtime.domain.preparation import PREPARATION_TOOLS, PreparationState
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
@@ -46,6 +48,96 @@ from .test_preparation import (
 )
 from .test_sdk_merge_evaluation_receipts import inference_graph as inference_graph
 from .test_workflow_execution import FakeSubmission
+
+
+def _restarted_plan(run_id: str) -> PreparationState:
+    baseline = dict(
+        run_id=run_id,
+        task_id="91",
+        cluster="test",
+        output_dir="/old",
+        status="completed",
+        request=dict(
+            source_path="/source",
+            dataset_path="/val.jsonl",
+            dataset_sha256="a" * 64,
+            model_path="/models/merged",
+            task_prompt="Inspect the sample",
+            dataset_mapping={},
+        ),
+        scoring=dict(
+            run_id=str(uuid4()),
+            task_id="92",
+            output_dir="/old/scores",
+            status="completed",
+            reward_directory="/old/reward",
+            reward_manifest_sha256="b" * 64,
+        ),
+    )
+    revision = dict(
+        plan_sequence=1,
+        plan={},
+        entry_task=dict(
+            role_id="eval",
+            request_id="first",
+            task=dict(name="Eval", instruction="Evaluate"),
+        ),
+        baseline=baseline,
+    )
+    return PreparationState.model_validate({"plan_history": [revision]})
+
+
+def test_only_a_fresh_restart_can_replace_the_last_archived_scored_receipt():
+    restarted = _restarted_plan(str(uuid4()))
+    revision = restarted.plan_history[-1]
+    baseline = revision.baseline
+    assert baseline and baseline.scoring
+    assert archived_init_receipt(restarted, "test") == {
+        "run_id": baseline.run_id,
+        "task_id": "91",
+        "score": {"run_id": baseline.scoring.run_id, "task_id": "92"},
+    }
+    assert archived_init_receipt(PreparationState(), "test") is None
+    assert archived_init_receipt(restarted, "other") is None
+    assert archived_init_receipt(restarted, None) is None
+    reused = restarted.model_copy(update={"baseline": baseline})
+    assert archived_init_receipt(reused, "test") is None
+    active = restarted.model_copy(update={"project_id": "active"})
+    assert archived_init_receipt(active, "test") is None
+    missing_task = baseline.scoring.model_copy(update={"task_id": None})
+    for latest in (
+        None,
+        baseline.model_copy(update={"scoring": None}),
+        baseline.model_copy(update={"task_id": None}),
+        baseline.model_copy(update={"scoring": missing_task}),
+    ):
+        last = revision.model_copy(update={"baseline": latest, "plan_sequence": 2})
+        state = restarted.model_copy(update={"plan_history": (revision, last)})
+        assert archived_init_receipt(state, "test") is None
+
+
+def test_restart_reuses_only_the_selected_predictions_and_never_their_score():
+    run = uuid4()
+    restarted = _restarted_plan(str(run))
+    baseline = restarted.plan_history[0].baseline
+    assert baseline and baseline.scoring
+    init = dict(run_id=run.hex, task_id=91)
+    old_score = dict(run_id=baseline.scoring.run_id, task_id=92)
+    receipt = dict(**init, score=old_score)
+    assert current_init_receipt(PreparationState(), receipt) == receipt
+    assert current_init_receipt(restarted, receipt) is None
+    reused = restarted.model_copy(
+        update={"baseline": baseline.model_copy(update={"scoring": None})}
+    )
+    assert current_init_receipt(reused, receipt) == init
+    assert receipt["score"] == old_score
+    assert current_init_receipt(reused, dict(receipt, task_id=101)) is None
+    assert current_init_receipt(reused, dict(receipt, run_id=str(uuid4()))) is None
+    new_score = dict(run_id=str(uuid4()), task_id=102)
+    rescored = dict(**init, score=new_score)
+    assert current_init_receipt(reused, rescored) == rescored
+    fresh = dict(run_id=str(uuid4()), task_id=101, score=new_score)
+    assert current_init_receipt(restarted, fresh) == fresh
 
 
 @pytest.mark.parametrize("custom_name", [None, "HellaSwag baseline Init"])
@@ -78,7 +170,7 @@ def test_prepare_training_continuation_recovers_workspace_receipt(custom_name):
     storage = Mock(spec=EvaluationStorage)
     storage.read.side_effect = read
     assert read_init_receipt("conversation", storage) is None
-    assert read_init_receipt("conversation", storage, allow_workspace_receipt=True) == {
+    expected = {
         "run_id": run_id,
         "task_id": "1914",
         "purpose": "training_plan",
@@ -86,6 +178,30 @@ def test_prepare_training_continuation_recovers_workspace_receipt(custom_name):
         "task_prompt": "Inspect the sample",
         "output_dir": "/workspace" + output,
     }
+    assert read_init_receipt("conversation", storage, allow_workspace_receipt=True) == (
+        expected
+    )
+    primary = "/agent-runs/conversation/prepare-init.json"
+    previous = str(uuid4())
+    files[primary] = json.dumps({"run_id": previous, "task_id": "91"}).encode()
+    restarted = _restarted_plan(previous)
+    assert read_init_receipt("conversation", storage, state=restarted) is None
+    assert (
+        read_init_receipt(
+            "conversation", storage, state=restarted, allow_workspace_receipt=True
+        )
+        == expected
+    )
+    del files[primary]
+    assert (
+        read_init_receipt(
+            "conversation",
+            storage,
+            state=_restarted_plan(run_id),
+            allow_workspace_receipt=True,
+        )
+        is None
+    )
     receipt["output_dir"] = receipt["output_dir"].replace("/conversation/", "/other/")
     files[root + "/receipt.json"] = json.dumps(receipt).encode()
     assert (
@@ -144,6 +260,17 @@ def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
     assert imported["prediction"] == "original reply"
 
 
+def _single_main_policy(policy):
+    return policy.model_copy(
+        update={
+            "allowed_roles": (),
+            "workflow_nodes": tuple(
+                node.model_copy(update={"roles": ()}) for node in policy.workflow_nodes
+            ),
+        }
+    )
+
+
 @pytest.mark.parametrize("custom_name", [False, True])
 @pytest.mark.parametrize(
     ("method", "init_outcome", "suspended"),
@@ -166,12 +293,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     tmp_path,
 ):
     store, owner, policy = preparation_setup
-    policy = policy.model_copy(
+    policy = _single_main_policy(policy).model_copy(
         update={
-            "allowed_roles": (),
-            "workflow_nodes": tuple(
-                node.model_copy(update={"roles": ()}) for node in policy.workflow_nodes
-            ),
             "baseline_required_for": ("measure",),
             "training_constraints": {
                 "sft": ("Verify the supervision before training.",)
@@ -217,6 +340,11 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     platform_status = "Succeeded"
 
     class Platform(FakeSubmission):
+        async def has_tasks_for_out_ids(
+            self, out_ids: tuple[str, ...], context: RequestContext
+        ) -> bool:
+            return any(c and c.to_out_id() in out_ids for c in self.correlations)
+
         async def query(self, task_id: str, context: RequestContext) -> JsonObject:
             name = run_id if task_id == "task-123" else score_id
             return {"status": platform_status, "name": evaluation_name(name)}
@@ -815,12 +943,17 @@ def _review_batch(root: Path, run: str, digest: str) -> JsonObject:
         "pending",
         "other_mode",
         "wrong_predictions",
+        "restarted",
+        "archived_run",
     ],
 )
 async def test_review_recovers_only_verified_init_without_receipt(
     preparation_setup, inference_graph, change, tmp_path
 ):
     store, owner, policy = preparation_setup
+    restarted_plan = change in {"restarted", "archived_run"}
+    if restarted_plan:
+        policy = _single_main_policy(policy)
     scope = owner.conversation_id
     context = RequestContext(
         user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
@@ -872,7 +1005,7 @@ async def test_review_recovers_only_verified_init_without_receipt(
                 preparation_policy=policy.model_copy(
                     update={"baseline_required_for": ("measure",)}
                 ),
-                delegated_roles=(DelegatedRole(name="eval"),),
+                delegated_roles=() if restarted_plan else (DelegatedRole(name="eval"),),
                 tool_allowlist=("review_reward_cases",),
             ),
             context,
@@ -905,7 +1038,16 @@ async def test_review_recovers_only_verified_init_without_receipt(
         )
         if change != "unsigned":
             correlation = product.issue_task_correlation(correlation)
-        for task_id in ["101", "102"] if change == "duplicate" else ["101"]:
+        task_ids = ["101", "102"] if change == "duplicate" else ["101"]
+        if restarted_plan:
+            archived_run = run if change == "archived_run" else str(uuid4())
+            restarted = store.save(owner, _restarted_plan(archived_run), 0)
+            environment = await runtime.platform_sdk_context(scope, context)
+            assert json.loads(environment["PYROMIND_ARCHIVED_INIT"]) == (
+                archived_init_receipt(restarted, "test")
+            )
+            task_ids = ["91", "92", "101"]
+        for task_id in task_ids:
             runtime.register_external_task(
                 scope,
                 {
@@ -927,7 +1069,7 @@ async def test_review_recovers_only_verified_init_without_receipt(
             "review",
             context,
         )
-        if change:
+        if change and change != "restarted":
             expected = (
                 "reference this baseline"
                 if change == "wrong_predictions"

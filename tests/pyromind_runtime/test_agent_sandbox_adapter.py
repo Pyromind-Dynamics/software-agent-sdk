@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 from dataclasses import replace
 from functools import partial
 from unittest.mock import AsyncMock, Mock
@@ -11,7 +12,6 @@ from pyromind_sdk.exec_stream import SandboxExecStreamError
 from pyromind_sdk.rift.ws_client import RiftWsClient
 
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
-from harness_adapter.pi_adapter.agent_sandbox import AgentSandboxUnavailable
 from harness_adapter.pi_adapter.agent_workspace import (
     AgentCommandTimeout,
     AgentConnectionLost,
@@ -20,15 +20,18 @@ from harness_adapter.pi_adapter.agent_workspace import (
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import SandboxEndpointError
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
+from pyromind_common.platform.training_data import TrainingDataSpec
+from pyromind_common.sdk.workspace.models import CommandResult
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 
 
 @pytest.fixture
 def agent_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "auto")
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "agent")
     monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_URL", "http://old-router.test")
     monkeypatch.setenv("PYROMIND_SANDBOX_ACTOR_TARGET", "dev/legacy")
     adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
@@ -95,19 +98,30 @@ async def test_first_message_prewarms_an_empty_echomind_session_once(
     await adapter.close(handle)
 
 
-async def test_routing_preserves_recorded_backend_and_never_reroutes_users(
+@pytest.mark.parametrize("mode", [None, "auto"])
+def test_default_sandbox_is_agent_in_every_region(tmp_path, monkeypatch, mode):
+    monkeypatch.delenv("PYROMIND_SANDBOX_ACTOR_URL", raising=False)
+    monkeypatch.delenv("PYROMIND_SANDBOX_ACTOR_TARGET", raising=False)
+    if mode is None:
+        monkeypatch.delenv("PYROMIND_SANDBOX_TYPE", raising=False)
+    else:
+        monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", mode)
+    adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
+    assert adapter._sandbox_manager(PiSessionFiles(tmp_path)) is adapter._agent_sandbox
+
+
+async def test_sandbox_selection_ignores_region_and_preserves_bindings(
     agent_session, monkeypatch, tmp_path
 ):
     adapter, session = agent_session
     assert adapter._sandbox_for(session) is adapter._agent_sandbox
     session.context = RequestContext(user_id="42", x_cluster="us-west-1")
-    assert adapter._sandbox_for(session) is adapter._sandbox
-    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "agent")
-    explicit = PiAdapter(tmp_path, terminal_backend="sandbox")
-    with pytest.raises(AgentSandboxUnavailable, match="cn-east-1"):
-        await explicit._runner_request(session, "sandbox.ensure", {})
+    assert adapter._sandbox_for(session) is adapter._agent_sandbox
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "custom")
+    custom = PiAdapter(tmp_path, terminal_backend="sandbox")
+    assert custom._sandbox_for(session) is custom._sandbox
     session.files.save_sandbox({"sandbox_id": "sb-custom"})
-    assert explicit._sandbox_for(session) is explicit._sandbox
+    assert adapter._sandbox_for(session) is adapter._sandbox
     session.files.save_sandbox(
         {
             "sandbox_type": "agent",
@@ -116,8 +130,66 @@ async def test_routing_preserves_recorded_backend_and_never_reroutes_users(
             "storage_host_path": "/workspace",
         }
     )
-    assert adapter._sandbox_for(session) is adapter._agent_sandbox
+    assert custom._sandbox_for(session) is custom._agent_sandbox
     assert await adapter.development_storage_proxy("chat") is None
+
+
+@pytest.mark.parametrize("cold_start", [True, False])
+async def test_training_verification_uses_only_the_bound_agent_workspace(
+    agent_session, monkeypatch, cold_start
+):
+    adapter, session = agent_session
+    workspace = Mock(
+        spec=AgentWorkspace,
+        working_dir="/workspace/.pyromind-agent/chat",
+        storage_path="/workspace",
+    )
+    attach = AsyncMock(return_value=workspace)
+    monkeypatch.setattr(adapter._agent_sandbox, "workspace", attach)
+    record = {"sandbox_type": "agent", "sandbox_id": "sb-chat"}
+    session.files.save_sandbox(record)
+    adapter._sessions["chat"] = session
+    assert await adapter.dataset_replay_reader("chat") is None
+    attach.assert_not_awaited()
+    if cold_start:
+        session.files.clear_sandbox()
+        session.running = True
+    else:
+        session.files.save_sandbox({**record, "workspace_ready": True})
+    reader = await adapter.dataset_replay_reader("chat")
+    assert reader is not None and reader.workspace is workspace
+    attach.assert_awaited_once()
+    spec = TrainingDataSpec(
+        splits={"train": "/workspace/datasets/train.jsonl"},
+        train_fields={"user_prompt_field": "prompt", "assistant_response_field": "gt"},
+        split_unit="media",
+    )
+    receipt = {
+        "splits": {
+            "train": {
+                "file": spec.splits["train"],
+                "n_records": 1,
+                "sha256": "a" * 64,
+            }
+        },
+        "train_fields": spec.train_fields,
+        "image_validation": "decoded",
+        "media_sha256": "b" * 64,
+    }
+    workspace.execute_command.return_value = CommandResult(
+        command="verify",
+        exit_code=0,
+        stdout=json.dumps(receipt),
+        stderr="",
+        timeout_occurred=False,
+    )
+    assert reader.verify_training_data(spec) == receipt
+    assert "--decode-images" in workspace.execute_command.call_args.args[0]
+    with pytest.raises(ValueError, match="source conversation"):
+        reader.read("/workspace/.pyromind-agent/other/private")
+    workspace.execute_command.side_effect = RuntimeError("connection lost")
+    with pytest.raises(EvaluationStorageUnavailableError):
+        reader.verify_training_data(spec)
 
 
 async def test_agent_rpc_routes_output_and_cancellation_only_to_bound_instance(

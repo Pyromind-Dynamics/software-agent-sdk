@@ -2432,6 +2432,7 @@ async def test_sandbox_canvas_stage_does_not_create_the_container(
     )
     conversations = tmp_path / "conversations"
     conversations.mkdir()
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "custom")
     adapter = PiAdapter(conversations, terminal_backend="sandbox")
     manager = RecordingManager()
     adapter._sandbox = cast(Any, manager)
@@ -2477,6 +2478,7 @@ async def test_sandbox_session_prewarms_the_execution_plane(
     monkeypatch.setattr(pi_adapter_module, "PiRunnerProcess", _LifecycleFakeRunner)
     conversations = tmp_path / "conversations"
     conversations.mkdir()
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "custom")
     adapter = PiAdapter(conversations, terminal_backend="sandbox")
     manager = RecordingManager()
     adapter._sandbox = cast(Any, manager)
@@ -2675,6 +2677,7 @@ async def test_sandbox_close_pauses_instead_of_deleting_the_container(
     monkeypatch.setattr(pi_adapter_module, "PiRunnerProcess", _LifecycleFakeRunner)
     conversations = tmp_path / "conversations"
     conversations.mkdir()
+    monkeypatch.setenv("PYROMIND_SANDBOX_TYPE", "custom")
     adapter = PiAdapter(conversations, terminal_backend="sandbox")
     manager = FakeManager()
     adapter._sandbox = cast(Any, manager)

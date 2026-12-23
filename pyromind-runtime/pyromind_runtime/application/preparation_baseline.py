@@ -5,11 +5,13 @@ import json
 import math
 import re
 import statistics
+from collections.abc import Iterator
 from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID
 
 from pyromind_common.platform.credentials import matches_bound_profile_command
+from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
 from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
@@ -18,6 +20,7 @@ from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_wor
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
+    BaselineJob,
     BaselineScore,
     CalibrationDifference,
     IterationScoreReceipt,
@@ -461,10 +464,29 @@ def validated_init_graphs(
     return graphs
 
 
+def _archived_jobs(state: PreparationState) -> Iterator[BaselineJob]:
+    for revision in state.plan_history:
+        if revision.baseline:
+            yield revision.baseline
+            if revision.baseline.scoring:
+                yield revision.baseline.scoring
+
+
+def _is_archived_job(state: PreparationState, run_id: str, task_id: str) -> bool:
+    return any(
+        job.run_id == run_id or job.task_id == task_id for job in _archived_jobs(state)
+    )
+
+
 def review_init_submission(
-    snapshot: ConversationSnapshot, verified_task_ids: set[str], cluster: str
+    snapshot: ConversationSnapshot,
+    verified_task_ids: set[str],
+    cluster: str,
+    *,
+    state: PreparationState | None = None,
 ) -> tuple[str, dict[str, JsonObject]] | None:
     """A missing receipt cannot distinguish retries or parallel evaluations."""
+    archived_tasks = {job.task_id for job in _archived_jobs(state)} if state else set()
     candidates = [
         task
         for task in snapshot.external_tasks
@@ -473,6 +495,7 @@ def review_init_submission(
         and task.correlation.type == "main"
         and task.correlation.execution is None
         and task.correlation.cluster == cluster
+        and task.task_id not in archived_tasks
     ]
     if len(candidates) != 1:
         return None
@@ -494,6 +517,46 @@ def _init_definition(storage: EvaluationStorage, output: str) -> dict:
     if not isinstance(definition, dict):
         raise ValueError("Invalid Init evaluation definition")
     return definition
+
+
+def baseline_watch_samples(
+    baseline: PreparationBaseline, storage: EvaluationStorage
+) -> str:
+    """Recover the actual Init settings, including runs predating token capture."""
+    request = baseline.request
+    root = baseline.output_dir
+    definition = _init_definition(storage, root)
+    manifest = json.loads(storage.read(f"{root}/run_manifest.json"))
+    config = definition.get("evaluation_config")
+    if (
+        not isinstance(config, dict)
+        or not isinstance(manifest, dict)
+        or definition.get("run_id") != baseline.run_id
+        or manifest.get("run_id") != baseline.run_id
+        or manifest.get("dataset_sha256") != request.dataset_sha256
+        or manifest.get("model_reference") != _model_reference(request.model_path)
+        or manifest.get("evaluation_config") != config
+        or manifest.get("dataset_config") != request.dataset_mapping
+        or definition.get("dataset_config") != request.dataset_mapping
+        or config.get("task_prompt") != request.task_prompt
+    ):
+        raise ValueError("Init evidence does not match the approved baseline")
+    options = GenerationOptions.model_validate(config.get("generation", {}))
+    if options.limit:
+        raise ValueError("Checkpoint selection needs a full baseline evaluation")
+    return json.dumps(
+        {
+            "dataset_path": from_storage_api_path(request.dataset_path),
+            "dataset_mapping": request.dataset_mapping,
+            "task_prompt": request.task_prompt,
+            "generation": options.model_dump(
+                include={"max_tokens", "temperature", "limit"}
+            ),
+        },
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def load_baseline_ids(
@@ -633,6 +696,8 @@ def recover_review_init(
     node = sdk_evaluation_node(graph)
     if not init or not node or node.output_dir != init.output_dir:
         return state
+    if _is_archived_job(state, init.run_id, task_id):
+        return state
     output = to_storage_api_path(init.output_dir)
     definition = _init_definition(storage, output)
     config = definition.get("evaluation_config")
@@ -681,24 +746,88 @@ def matches_validated_init(
     return all(before.get(field) == after.get(field) for field in ("nodes", "edges"))
 
 
+def _receipt_identity(receipt: dict[str, Any]) -> tuple[str, str]:
+    run_id = str(receipt.get("run_id", ""))
+    try:
+        run_id = str(UUID(run_id))
+    except ValueError:
+        # Legacy SDK evaluations use numeric run IDs.
+        pass
+    return run_id, str(receipt.get("task_id", ""))
+
+
+def archived_init_receipt(
+    state: PreparationState, cluster: str | None
+) -> JsonObject | None:
+    """Identify the exact scored receipt a fresh Init may replace on restart."""
+    if (
+        not state.plan_history
+        or state.baseline is not None
+        or state.project_id is not None
+    ):
+        return None
+    baseline = state.plan_history[-1].baseline
+    if not baseline or baseline.cluster != cluster:
+        return None
+    score = baseline.scoring
+    if not (
+        baseline.run_id
+        and baseline.task_id
+        and score
+        and score.run_id
+        and score.task_id
+    ):
+        return None
+    return {
+        "run_id": baseline.run_id,
+        "task_id": baseline.task_id,
+        "score": {"run_id": score.run_id, "task_id": score.task_id},
+    }
+
+
+def current_init_receipt(
+    state: PreparationState, receipt: dict[str, Any] | None
+) -> dict[str, Any] | None:
+    """A restarted plan may reuse predictions, but never an archived score."""
+    if receipt is None or not state.plan_history:
+        return receipt
+
+    init = _receipt_identity(receipt)
+    baseline = state.baseline
+    if _is_archived_job(state, *init) and (
+        not baseline or (baseline.run_id, baseline.task_id) != init
+    ):
+        return None
+    score = receipt.get("score")
+    if isinstance(score, dict) and _is_archived_job(state, *_receipt_identity(score)):
+        return {key: value for key, value in receipt.items() if key != "score"}
+    return receipt
+
+
 def read_init_receipt(
     conversation_id: str,
     storage: EvaluationStorage,
     *,
     allow_workspace_receipt: bool = False,
     snapshot: ConversationSnapshot | None = None,
+    state: PreparationState | None = None,
 ) -> dict | None:
     try:
         value = json.loads(
             storage.read(f"/agent-runs/{conversation_id}/prepare-init.json")
         )
     except EvaluationStorageMissingError:
-        if not allow_workspace_receipt:
-            return None
-        return _read_workspace_init_receipt(conversation_id, storage, snapshot)
-    if not isinstance(value, dict):
-        raise ValueError("Invalid preparation receipt")
-    return value
+        pass
+    else:
+        if not isinstance(value, dict):
+            raise ValueError("Invalid preparation receipt")
+        receipt = current_init_receipt(state, value) if state else value
+        if receipt is not None:
+            return receipt
+    if not allow_workspace_receipt:
+        return None
+    receipt = _read_workspace_init_receipt(conversation_id, storage, snapshot)
+    return current_init_receipt(state, receipt) if state else receipt
 
 
 def _read_workspace_init_receipt(
@@ -804,6 +933,8 @@ def import_init_receipt(
             raise ValueError(
                 "Init manifest differs from the frozen evaluation definition"
             )
+        generation = config.get("generation")
+        tokens = generation.get("max_tokens") if isinstance(generation, dict) else None
         inputs = BaselineInputs(
             source_path=receipt["source_path"],
             dataset_path=definition["input_path"],
@@ -811,6 +942,7 @@ def import_init_receipt(
             model_path=definition["inference"]["model_path"],
             task_prompt=config.get("task_prompt") or receipt["task_prompt"],
             dataset_mapping=definition["dataset_config"],
+            max_tokens=tokens if type(tokens) is int and 1 <= tokens <= 16384 else 2048,
             gpu_product=definition["inference"].get("gpu_product"),
         )
         baseline = verify_baseline(

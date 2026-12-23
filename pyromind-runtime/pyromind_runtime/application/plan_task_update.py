@@ -1,0 +1,214 @@
+"""Apply a task-scoped Main Agent decision to the current Project ledger."""
+
+from __future__ import annotations
+
+import json
+from typing import Literal
+
+from pydantic import Field
+
+from pyromind_runtime.application.plan_execution import (
+    accepts_pending_retry,
+    dataset_output_within,
+    load_plan_for_write,
+    platform_output_directories,
+    platform_results_ready,
+    validate_plan_size,
+    validate_plan_write,
+)
+from pyromind_runtime.domain.base import ContractModel
+from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.experiment_plans import (
+    PLAN_DOCUMENT_MAX_BYTES,
+    ExperimentTask,
+)
+from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
+from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+
+
+class PlanTaskUpdate(ContractModel):
+    """Update one approved task. Runtime obtains platform IDs from submissions.
+
+    Supply only local or successful Dataset output paths by declared name.
+    Runtime registers models, evaluations and reports. For an authorized repair,
+    start the next attempt with in_progress before submitting.
+    """
+
+    task_id: str = Field(min_length=1, max_length=128)
+    plan_sequence: int = Field(ge=1, strict=True)
+    attempt: int = Field(default=1, ge=1, strict=True)
+    business_status: Literal["pending", "in_progress", "blocked", "completed", "failed"]
+    decision: str | None = None
+    next_action: str | None = None
+    evidence_paths: tuple[str, ...] = ()
+    verified_outputs: dict[str, str] = Field(default_factory=dict)
+
+
+def _ledger(text: str | None, project: ProjectView) -> dict:
+    header = {
+        "project_id": project.project_id,
+        "conversation_id": project.conversation_id,
+        "plan_sequence": project.plan_sequence,
+    }
+    if text is None:
+        return {
+            "plan": project.plan.model_dump(mode="json"),
+            "runtime": {**header, "tasks": {}},
+        }
+    document = load_plan_for_write(text)
+    runtime = document.get("runtime")
+    if (
+        not isinstance(runtime, dict)
+        or not isinstance(runtime.get("tasks"), dict)
+        or {"task_records", "task_states", "tasks", "project_plan"} & document.keys()
+    ):
+        raise ValueError("Legacy ledger format. Preserve its layout with edit.")
+    # initialize_workspace_text does not replace an existing earlier iteration.
+    previous = runtime.get("plan_sequence")
+    if (
+        type(previous) is int
+        and previous < project.plan_sequence
+        and runtime.get("project_id") == project.project_id
+        and runtime.get("conversation_id") == project.conversation_id
+    ):
+        if any(task.id in runtime["tasks"] for task in project.plan.tasks):
+            raise ValueError("An earlier iteration already uses a current task ID")
+        document["plan"] = project.plan.model_dump(mode="json")
+        runtime.update(header)
+    return document
+
+
+def _serialize_ledger(document: dict) -> str:
+    text = json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    if len(text.encode()) > PLAN_DOCUMENT_MAX_BYTES:
+        return json.dumps(document, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return text
+
+
+def initial_plan_text(project: ProjectView) -> str:
+    text = _serialize_ledger(_ledger(None, project))
+    validate_plan_size(text)
+    return text
+
+
+def _task_attempt(
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    update: PlanTaskUpdate,
+    record: dict,
+) -> ExperimentExecutionView | None:
+    latest = max(
+        (
+            run
+            for run in snapshot.experiment_executions or ()
+            if run.project_id == project.project_id
+            and run.plan_sequence == project.plan_sequence
+            and run.role_id == "main"
+            and run.task_id == update.task_id
+        ),
+        key=lambda run: run.plan_attempt or 1,
+        default=None,
+    )
+    current = record.get("attempt", record.get("plan_attempt", 1))
+    if type(current) is not int or current > update.attempt:
+        raise ValueError("Stale task attempt. Read the current task record.")
+    if latest is None:
+        if update.attempt != 1:
+            raise ValueError("No registered attempt to retry")
+        return None
+    if update.attempt == (latest.plan_attempt or 1):
+        return latest
+    statuses = {job.task_id: job.status for job in snapshot.external_tasks}
+    if update.business_status not in {"pending", "in_progress"} or not (
+        accepts_pending_retry(
+            latest, latest.model_copy(update={"plan_attempt": update.attempt}), statuses
+        )
+    ):
+        raise ValueError("Stale or unauthorized attempt. Check the latest execution.")
+    return None
+
+
+def _check_evidence(
+    task: ExperimentTask,
+    stage: str | None,
+    run: ExperimentExecutionView | None,
+    snapshot: ConversationSnapshot,
+    update: PlanTaskUpdate,
+) -> None:
+    bound = run is not None and bool(run.platform_task_id or run.platform_task_ids)
+    if update.business_status == "completed":
+        if stage == "eval" or task.kind == "analysis":
+            if run is None or run.state != "succeeded":
+                raise ValueError("Runtime confirms evaluation and analysis completion")
+        elif bound or task.requires_dataset_studio or stage == "train":
+            statuses = {job.task_id: job.status for job in snapshot.external_tasks}
+            if not bound or run is None or not platform_results_ready(run, statuses):
+                raise ValueError("Wait for this attempt's successful platform receipt")
+    if not update.verified_outputs:
+        return
+    allowed = {out.name for out in task.outputs if out.kind not in {"report", "model"}}
+    if stage in {"train", "eval"} or not update.verified_outputs.keys() <= allowed:
+        raise ValueError(
+            "Use declared data outputs only. Runtime owns models and reports"
+        )
+    if bound or task.requires_dataset_studio:
+        directories = (
+            platform_output_directories(run, snapshot.external_tasks) if run else ()
+        )
+        if len(directories) != 1 or any(
+            not dataset_output_within(path, directories[0])
+            for path in update.verified_outputs.values()
+        ):
+            raise ValueError("Use files inside this successful Studio output directory")
+
+
+def update_plan_task(
+    text: str | None,
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    update: PlanTaskUpdate,
+) -> tuple[str, JsonObject]:
+    if (
+        project.plan_sequence != update.plan_sequence
+        or snapshot.conversation_id != project.conversation_id
+    ):
+        raise ValueError("Project changed. Check the current plan_sequence.")
+    task = next((t for t in project.plan.tasks if t.id == update.task_id), None)
+    if task is None:
+        raise ValueError("Use an approved task ID from the current Project")
+    stage = next(s for s in project.plan.stages if s.id == task.stage_id)
+    if not stage.enabled or stage.placeholder:
+        raise ValueError("This stage is not active")
+    document = _ledger(text, project)
+    rows = document["runtime"]["tasks"]
+    record = rows.get(task.id, {})
+    if not isinstance(record, dict):
+        raise ValueError("Expected a task record")
+    run = _task_attempt(project, snapshot, update, record)
+    _check_evidence(task, stage.kind, run, snapshot, update)
+    if record.get("attempt", record.get("plan_attempt", 1)) != update.attempt:
+        record = {}
+    elif record.get("business_status") in {"completed", "failed"} and (
+        record["business_status"] != update.business_status
+    ):
+        raise ValueError("A settled task cannot be reopened in the same attempt")
+    patch = update.model_dump(mode="json", exclude_none=True)
+    validate_persisted_payload(patch)
+    paths = [normalize_workspace_path(path) for path in update.evidence_paths]
+    previous = record.get("evidence_paths", [])
+    if not isinstance(previous, list) or not all(isinstance(p, str) for p in previous):
+        raise ValueError("Expected a list of evidence paths")
+    patch["evidence_paths"] = list(dict.fromkeys([*previous, *paths]))
+    previous_outputs = record.get("verified_outputs", {})
+    if not isinstance(previous_outputs, dict):
+        raise ValueError("Expected named output paths")
+    patch["verified_outputs"] = {**previous_outputs, **update.verified_outputs}
+    if run and run.platform_task_id:
+        patch["platform_task_id"] = run.platform_task_id
+    rows[task.id] = {**record, **patch}
+    result = _serialize_ledger(document)
+    validate_plan_write(result, project)
+    return result, patch

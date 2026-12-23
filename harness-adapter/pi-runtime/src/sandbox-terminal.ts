@@ -1570,7 +1570,10 @@ export class LazySandboxTerminalOperations implements BashOperations {
         clock.enter("command");
         hooks?.onPhase("command");
         if ("agent" in endpoint) {
-          return endpoint.agent.exec(this.endpoints, endpoint, command, resolveCwd(endpoint.workspacePath, cwd), options);
+          return endpoint.agent.exec(
+            this.endpoints, endpoint, command, resolveCwd(endpoint.workspacePath, cwd), options,
+            hooks ? "terminal" : "internal",
+          );
         }
         if ("actorTarget" in endpoint) {
           return runActorCommand(

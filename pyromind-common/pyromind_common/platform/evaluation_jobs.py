@@ -96,7 +96,7 @@ class CheckpointEvalRetry(BaseModel):
 
 class CheckpointEvalInspection(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
-    operation: Literal["inspect"]
+    operation: Literal["inspect", "retry"]
     expected_cluster: str | None = None
     run_id: int | None = Field(default=None, ge=1)
     attempt_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
@@ -117,8 +117,9 @@ def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> 
     if isinstance(error, PyroMindAPIError):
         # SDK raises inside an except block without an explicit "from".
         cause = error.__cause__ or error.__context__
-        if isinstance(cause, RequestException) and error.status_code is None:
+        if cause is not None and error.status_code is None:
             detail["error"] = type(cause).__name__
+        if isinstance(cause, RequestException) and error.status_code is None:
             transport = cause.args[0] if cause.args else None
             reason = transport.reason if isinstance(transport, MaxRetryError) else None
             # Only retry failures before the HTTP request was sent. A reset
@@ -231,6 +232,12 @@ class CheckpointEvalRequest(BaseModel):
     rubric: str = Field(min_length=1, max_length=24000)
     sample_data: str = Field(min_length=1, max_length=1000000)
     inference_mode: Literal["local", "external"] = "local"
+    max_model_len: int | None = Field(
+        default=None,
+        gt=0,
+        exclude_if=lambda value: value is None,
+        description="Local independent tests only. Context capacity in tokens.",
+    )
     model_path: str | None = None
     openai_endpoint: str | None = None
     model: str | None = None
@@ -259,6 +266,10 @@ class CheckpointEvalRequest(BaseModel):
 
     @model_validator(mode="after")
     def verify_model_paths(self):
+        if self.max_model_len is not None and (
+            self.kind != "test" or self.inference_mode != "local"
+        ):
+            raise ValueError("max_model_len is only supported for local tests")
         binding = self.frozen_reward
         if binding is not None:
             if (
@@ -374,6 +385,23 @@ def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool
     )
 
 
+def matches_evaluation_retry(row: dict, config: dict) -> bool:
+    expected = {**row["config"], "attempt": row["attempt"] + 1}
+    if config == expected:
+        return True
+    # A failed local test can outgrow the runner's default context window.
+    if row["kind"] != "test" or expected.get("inference_mode") != "local":
+        return False
+    capacity = config.get("max_model_len")
+    if type(capacity) is not int or config != {**expected, "max_model_len": capacity}:
+        return False
+    overflow = re.search(
+        r"Input length \((\d+)\) exceeds model's maximum context length \((\d+)\)",
+        str(row["receipt"].get("error", "")),
+    )
+    return bool(overflow and capacity >= int(overflow[1]) > int(overflow[2]))
+
+
 def write_receipt(path: Path, value: dict) -> None:
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(value, ensure_ascii=False))
@@ -405,6 +433,23 @@ def sample_envelope(sample_data: str) -> dict | str:
         except ValueError:
             pass
     return sample_data
+
+
+def _checkpoint_context_length(request: CheckpointEvalRequest) -> int | None:
+    if request.kind != "checkpoint" or not request.frozen_reward:
+        return request.max_model_len
+    descriptor = sample_envelope(request.sample_data)
+    if not isinstance(descriptor, dict):
+        return None
+    generation = descriptor.get("generation", {})
+    if not isinstance(generation, dict):
+        return None
+    output_tokens = generation.get("max_tokens", descriptor.get("max_tokens"))
+    # The platform's default window includes both multimodal input and output.
+    default_window = 8192
+    if type(output_tokens) is int and output_tokens >= default_window:
+        return default_window + output_tokens
+    return None
 
 
 def frozen_sample_data(original: str, supplied: str) -> str:
@@ -628,6 +673,8 @@ def verified_run_identity(
             storage.read(f"/evaluations/output/runs/{run_id}/.runner/config.json")
         )
     except EvaluationStorageMissingError:
+        if request.max_model_len is not None:
+            raise ValueError("Missing runner configuration for max_model_len") from None
         return {}
     options = config.get("extra_params") if isinstance(config, dict) else None
     if not isinstance(options, dict) or str(config.get("run_id")) != str(run_id):
@@ -635,6 +682,11 @@ def verified_run_identity(
     field = "model_path" if request.inference_mode == "local" else "model"
     if options.get(field) != getattr(request, field):
         raise ValueError("Platform Eval runner configuration uses a different model")
+    if (
+        request.max_model_len is not None
+        and options.get("max_model_len") != request.max_model_len
+    ):
+        raise ValueError("Platform Eval runner uses a different max_model_len")
     if (
         request.frozen_reward
         or (request.kind == "checkpoint" and "checkpoint_step" in options)
@@ -1147,6 +1199,9 @@ class CheckpointEvaluation:
             }
         if self.request.kind == "checkpoint" or self.request.frozen_reward is not None:
             params["checkpoint_path"] = self.request.checkpoint
+        capacity = _checkpoint_context_length(self.request)
+        if capacity is not None:
+            params["max_model_len"] = capacity
         return {
             **params,
             "model_path": self.request.model_path,
@@ -1162,7 +1217,7 @@ class CheckpointEvaluation:
             original = self._read_script()
             if self.request.frozen_reward is not None:
                 self._ensure_frozen_script(
-                    original, pinned=self.read().get("script_sha256")
+                    original, pinned_sha256=self.read().get("script_sha256")
                 )
                 return True
             try:
@@ -1176,35 +1231,67 @@ class CheckpointEvaluation:
                 self._store_script(content, upload=content != original)
             return True
 
-    def _ensure_frozen_script(self, original: str, *, pinned: str | None = None) -> str:
+    def _ensure_frozen_script(
+        self,
+        original: str,
+        *,
+        pinned_sha256: str | None = None,
+        pinned: str | None = None,
+    ) -> str:
+        if pinned and pinned_sha256 and pinned != pinned_sha256:
+            raise InvalidEvaluationScript("Frozen Reward worker changed")
+        pinned_sha256 = pinned_sha256 or pinned
         binding = self.request.frozen_reward
         assert binding is not None
         envelope = sample_envelope(self.request.sample_data)
         descriptor = envelope if isinstance(envelope, dict) else None
-        try:
-            source = frozen_checkpoint_script(binding, descriptor=descriptor)
-        except (OSError, SyntaxError, ValueError) as error:
-            raise InvalidEvaluationScript(
-                "The frozen Reward inference adapter is unavailable"
-            ) from error
-        content = executable_evaluation_script(source, require_sample_loader=True)
+
+        def build(
+            descriptor: dict | None = None,
+            *,
+            envelope_sha256: str | None = None,
+            legacy: bool = False,
+            legacy_media: bool = False,
+            legacy_diagnostics: bool = False,
+        ) -> str:
+            try:
+                source = frozen_checkpoint_script(
+                    binding,
+                    descriptor=descriptor,
+                    envelope_sha256=envelope_sha256,
+                    legacy=legacy,
+                    legacy_media=legacy_media,
+                    legacy_diagnostics=legacy_diagnostics,
+                )
+            except (OSError, SyntaxError, ValueError) as error:
+                raise InvalidEvaluationScript(
+                    "The frozen Reward inference adapter is unavailable"
+                ) from error
+            return executable_evaluation_script(source, require_sample_loader=True)
+
+        content = build(descriptor)
         changed = (bool(original) or self.script.is_file()) and original != content
-        if changed or (pinned and pinned != digest(content)):
-            # score.py is shared across attempts. A deployment can change both
-            # the label adapter and the way the worker reads descriptors.
-            trusted = [content]
-            for mapping in [descriptor, None] if descriptor is not None else [None]:
-                for legacy in (False, True):
-                    if mapping is descriptor and not legacy:
-                        continue
-                    trusted.append(
-                        executable_evaluation_script(
-                            frozen_checkpoint_script(
-                                binding, descriptor=mapping, legacy=legacy
-                            ),
-                            require_sample_loader=True,
-                        )
-                    )
+        if changed or (pinned_sha256 and pinned_sha256 != digest(content)):
+            # score.py is shared across attempts. Only rebuild earlier versions
+            # from trusted code, with the exact same reward and request.
+            inputs: list[tuple[dict | None, str | None]] = [(descriptor, None)]
+            if descriptor is not None:
+                inputs.append((None, None))
+                if evaluation_sample_source(descriptor):
+                    inputs.append((None, digest(self.request.sample_data)))
+            trusted = [
+                build(
+                    data,
+                    envelope_sha256=checksum,
+                    legacy=legacy,
+                    legacy_media=media,
+                    legacy_diagnostics=diagnostics,
+                )
+                for data, checksum in inputs
+                for legacy in (False, True)
+                for media in (False, True)
+                for diagnostics in (False, True)
+            ]
             trusted += [
                 old for script in trusted if (old := previous_media_worker(script))
             ]
@@ -1222,9 +1309,9 @@ class CheckpointEvaluation:
                 raise InvalidEvaluationScript(
                     "The stored script does not match the frozen Reward worker"
                 )
-            if pinned:
+            if pinned_sha256:
                 for version in versions:
-                    if pinned == digest(version):
+                    if pinned_sha256 == digest(version):
                         return version
                 raise InvalidEvaluationScript("Frozen Reward worker changed")
         if changed or not self.script.is_file():
@@ -1284,12 +1371,34 @@ class CheckpointEvaluation:
         ]
         return matches[0]["id"] if len(matches) == 1 else None
 
+    def _job_absent_after_transport_failure(
+        self, client: PyroMindAPIClient, state: dict
+    ) -> bool:
+        failure = state.get("submission_failure") or {}
+        if (
+            failure.get("stage") != "create_job"
+            or failure.get("http_status") is not None
+            or failure.get("error") not in {None, "PyroMindAPIError"}
+            or state.get("out_id") != "echomind-eval-" + self.key
+        ):
+            return False
+        if "job_missing_since" not in state:
+            state["job_missing_since"] = time.time()
+            write_receipt(self.receipt, state)
+            return False
+        if time.time() - state["job_missing_since"] < 90:
+            return False
+        # Name filters can hide an accepted job. Only retry an empty exact scope.
+        page = client.evaluations.list_jobs(out_id=state["out_id"])
+        return page.get("total") == 0 and page.get("items") == []
+
     def submit(
         self,
         client: PyroMindAPIClient,
         script: str | None,
         *,
         failed_script_sha256: str | None = None,
+        pinned_script_sha256: str | None = None,
         use_repair_script: bool = False,
         validate_html: Callable[[EvaluationHtml], dict] | None = None,
         require_sample_loader: bool = False,
@@ -1309,8 +1418,13 @@ class CheckpointEvaluation:
                         "Frozen Reward evaluation does not accept custom scripts"
                     )
                 content = self._ensure_frozen_script(
-                    original, pinned=checksum or verified_script_sha256
+                    original,
+                    pinned_sha256=(
+                        pinned_script_sha256 or checksum or verified_script_sha256
+                    ),
                 )
+                if checksum and checksum != digest(content):
+                    raise InvalidEvaluationScript("Frozen Reward worker changed")
             elif verified_script_sha256 and not state.get("job_id"):
                 # Resolve by immutable digest under the script lock. A later edit
                 # to the shared score.py is never evidence of a successful Run.
@@ -1360,7 +1474,9 @@ class CheckpointEvaluation:
         api = client.evaluations
         with FileLock(str(self.receipt) + ".lock"):
             state = self.read()
-            if state.get("run_id"):
+            if state.get("run_id") or (
+                state.get("phase") == "failed" and state.get("job_retried")
+            ):
                 return state
             placeholder_path = f"{self.storage_root}/{self.key}/report.html"
             failure = state.get("submission_failure", {})
@@ -1392,12 +1508,21 @@ class CheckpointEvaluation:
                 else:
                     job_id = self.find_submitted_job(client, state)
                     if job_id is None:
-                        return {
-                            **state,
-                            "reason": "Job submission awaits reconciliation",
-                        }
+                        if not self._job_absent_after_transport_failure(client, state):
+                            return {
+                                **state,
+                                "reason": "Job submission awaits reconciliation",
+                            }
+                        if state.get("job_retried"):
+                            state.update(
+                                phase="failed", error="Evaluation job was not created"
+                            )
+                            write_receipt(self.receipt, state)
+                            return state
+                        state["job_retried"] = True
                 if job_id is not None:
                     state.pop("submission_failure", None)
+                    state.pop("job_missing_since", None)
                     state.pop("connect_failures", None)
                     state.pop("submission_retry_at", None)
                     state.update(job_id=job_id, phase="job_created")
@@ -1497,6 +1622,7 @@ class CheckpointEvaluation:
                             else {}
                         ),
                         "phase": "creating_job",
+                        **({"job_retried": True} if state.get("job_retried") else {}),
                         "out_id": out_id,
                         "script_sha256": digest(content),
                         "placeholder_report_path": placeholder_path,
@@ -2264,6 +2390,7 @@ def stage_report_assets(
         for asset in sorted(report_media_paths([record], include_relative=True)):
             path = PurePosixPath(asset)
             reference = asset
+            published = _published_eval_asset(run_id, asset)
             if ".." in path.parts:
                 resolved = None
                 if atif_path.is_relative_to(run_root) and ".." not in atif_path.parts:
@@ -2281,18 +2408,15 @@ def stage_report_assets(
                         f"at sample {index}: {asset[:160]}"
                     )
                 path = PurePosixPath(resolved)
-            elif published := _published_eval_asset(run_id, asset):
+            elif published:
                 path = PurePosixPath(published)
-            elif not path.is_absolute() and atif_path.is_relative_to("/workspace"):
-                if ".." not in atif_path.parts:
-                    # Only platform-generated asset IDs are run-scoped.
-                    if atif_path.is_relative_to(run_root) and re.fullmatch(
-                        r"assets/asset_[0-9a-f]{32}(?:\.\w+)?", asset
-                    ):
-                        path = run_root / path
-                        references[str(path)] = str(path)
-                    else:
-                        path = atif_path.parent / path
+                references[published] = published
+            elif (
+                not path.is_absolute()
+                and atif_path.is_relative_to("/workspace")
+                and ".." not in atif_path.parts
+            ):
+                path = atif_path.parent / path
             source = str(path)
             target = (
                 f"workspace-assets/{digest(source)}{path.suffix.lower()}"
@@ -2300,7 +2424,11 @@ def stage_report_assets(
                 else reference
             )
             targets[source] = target
-            if ".." not in PurePosixPath(asset).parts and asset.startswith("assets/"):
+            if (
+                not published
+                and asset.startswith("assets/")
+                and ".." not in PurePosixPath(asset).parts
+            ):
                 run_assets[source] = f"/evaluations/output/runs/{run_id}/{asset}"
             key = (
                 reference
@@ -2354,6 +2482,6 @@ def stage_report_assets(
 def _published_eval_asset(run_id: int, reference: str) -> str | None:
     # The platform rewrites uploaded images to run-scoped asset IDs even when
     # the ATIF files are saved in per-sample directories.
-    if re.fullmatch(r"assets/asset_[0-9a-f]{32}", reference):
+    if re.fullmatch(r"assets/asset_[0-9a-f]{32}(?:\.\w+)?", reference):
         return "/workspace" + run_output_path(run_id, reference)
     return None

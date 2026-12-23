@@ -124,6 +124,7 @@ test("encoded preparation plans still require a single object matching the tool 
   });
   for (const plan of ["{", "[]", "null", JSON.stringify('{"goal":"PCB"}'), '{"wrong":"field"}']) {
     const args = tool.prepareArguments!({ plan });
+    assert.deepEqual(args, { plan: plan === '{"wrong":"field"}' ? { wrong: "field" } : plan });
     assert.throws(() => validateToolArguments(tool, {
       type: "toolCall", id: "plan", name: tool.name, arguments: args,
     }), /Validation failed/);

@@ -28,6 +28,7 @@ test("agent endpoint uses SDK exec for commands and chunked binary files without
     assert.equal(method, "sandbox.exec");
     assert.equal(params.sandbox_id, "sb-1");
     assert.equal(params.cwd, workspace);
+    assert.equal(params.track, undefined);
     if (interrupted) return {};
     const result = spawnSync("/bin/bash", ["-c", String(params.command)], {
       cwd: workspace, env: { PATH: process.env.PATH, ...params.env as Record<string, string> },
@@ -240,6 +241,29 @@ test("agent sandbox provisioning errors are not retried", async () => {
   assert.equal(attempts, 1);
 });
 
+test("a tracked terminal reports the original scan after a disconnect", async () => {
+  const { createTerminalTool } = await import("../src/terminal-tool.js");
+  const ids: string[] = [];
+  const agent = new AgentSandbox({
+    async request(method, params) {
+      assert.equal(method, "sandbox.exec");
+      assert.equal(params.track, true);
+      ids.push(String(params.execution_id));
+      return { error_code: "connection_lost", pid: 177, progress: "checked 42000 errors 0" };
+    },
+  });
+  const endpoints = new SandboxEndpointSession(async () => ({
+    agent, sandboxId: "sb-1", baseUrl: "https://example.invalid", workspacePath: "/workspace/chat", storagePath: "/workspace",
+  }));
+  const terminal = createTerminalTool(".", { operations: new LazySandboxTerminalOperations(endpoints) });
+  const result = await terminal.execute("scan", { command: "python scan.py" });
+  const directory = "/workspace/chat/.agent_tmp/terminal/" + ids[0];
+  assert.equal(ids.length, 1);
+  assert.equal(result.details.execution?.remote_run_dir, directory);
+  assert.match(JSON.stringify(result.content), /PID 177.*checked 42000/);
+  assert.ok(JSON.stringify(result.content).includes(directory + "/status.json"));
+});
+
 test("a returned command timeout keeps the sandbox and never replays the command", async () => {
   const { createTerminalTool } = await import("../src/terminal-tool.js");
   const order: string[] = [];
@@ -248,6 +272,7 @@ test("a returned command timeout keeps the sandbox and never replays the command
     async request(method, params) {
       assert.equal(method, "sandbox.exec");
       assert.equal(params.timeout, 55);
+      assert.equal(params.track, undefined);
       order.push("exec:" + params.sandbox_id);
       if (params.command === "python prepare.py") return { error_code: "execution_timeout" };
       return { exit_code: 0 };

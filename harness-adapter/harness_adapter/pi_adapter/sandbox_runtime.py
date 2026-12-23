@@ -50,7 +50,10 @@ from harness_adapter.pi_adapter.persistence import PiSessionFiles, _atomic_json
 from harness_adapter.pi_adapter.platform_helper_bundle import (
     build_platform_helper_wheel,
 )
-from harness_adapter.pi_adapter.protocol import SandboxAuthorizationRequired
+from harness_adapter.pi_adapter.protocol import (
+    SandboxAuthorizationRequired,
+    SandboxEndpointError,
+)
 from harness_adapter.pi_adapter.sandbox_workspace import SandboxWorkspace
 from harness_adapter.pi_adapter.sdk_environment import (
     PLATFORM_SDK_WHEEL,
@@ -61,7 +64,6 @@ from harness_adapter.pi_adapter.sdk_environment import (
 )
 from pyromind_common.tools.sandbox import (
     create_sandbox_api_client,
-    default_sandbox_image,
     run_terminal_command,
     terminal_base_url,
     write_sandbox_file,
@@ -138,16 +140,21 @@ _PREWARM_SWITCH = "PYROMIND_SANDBOX_PREWARM"
 _DEFAULT_SANDBOX_SYSTEM_PYTHON = "python3"
 
 
+class SandboxImageRequired(SandboxEndpointError):
+    code = "sandbox_image_required"
+
+
+def sandbox_image() -> str:
+    image = os.getenv("PYROMIND_SANDBOX_IMAGE", "").strip()
+    if not image:
+        raise SandboxImageRequired("Set PYROMIND_SANDBOX_IMAGE to create a sandbox")
+    return image
+
+
 @dataclass(frozen=True, slots=True)
 class SandboxSettings:
-    """Session-scoped sandbox configuration from ``SessionSpec.extra["sandbox"]``.
+    """Session resource and mount settings with deployment defaults."""
 
-    Every field falls back to the ``PYROMIND_SANDBOX_*`` environment variables and
-    finally to the platform defaults, so a session only has to state what it
-    wants to override.
-    """
-
-    image: str | None = None
     cpu: str | None = None
     memory: str | None = None
     gpu: str | None = None
@@ -183,7 +190,6 @@ class SandboxSettings:
                 "terminal commands, and scripts use one filesystem path"
             )
         return cls(
-            image=_configured_value(configured, "image", "PYROMIND_SANDBOX_IMAGE"),
             cpu=cpu,
             memory=memory,
             gpu=_configured_value(configured, "gpu", "PYROMIND_SANDBOX_GPU"),
@@ -1034,7 +1040,7 @@ class SandboxExecutionManager:
     ) -> SandboxResponse:
         request = SandboxRequest(
             sandbox_type=SandboxType.CUSTOM,
-            image=settings.image or default_sandbox_image(client.cluster),
+            image=sandbox_image(),
             resources=ResourceConfig(
                 cpu=settings.cpu,
                 memory=settings.memory,

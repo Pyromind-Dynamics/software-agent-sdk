@@ -65,6 +65,7 @@ export class AgentSandbox {
   async exec(
     endpoints: SandboxEndpointSession, endpoint: AgentEndpoint,
     command: string, cwd: string, options: TerminalExecOptions,
+    source: "terminal" | "internal" = "internal",
   ): Promise<TerminalExecResult> {
     const id = randomUUID();
     const evidence = { execution_id: id, sandbox_id: endpoint.sandboxId, remote_run_dir: "" };
@@ -94,7 +95,12 @@ export class AgentSandbox {
       }
       env[name] = value;
     }
-    const params = { sandbox_id: endpoint.sandboxId, execution_id: id, command, cwd, env, timeout };
+    const track = source === "terminal" && timeout >= 120;
+    if (track) evidence.remote_run_dir = `${endpoint.workspacePath}/.agent_tmp/terminal/${id}`;
+    const params = {
+      sandbox_id: endpoint.sandboxId, execution_id: id, command, cwd, env, timeout,
+      ...(track && { track: true }),
+    };
     if (Buffer.byteLength(JSON.stringify(params)) > MAX_FRAME_BYTES - 256) {
       throw new Error("sandbox command exceeds the RPC size limit. Write a script and execute it by path.");
     }
@@ -127,6 +133,12 @@ export class AgentSandbox {
       this.outputs.delete(id);
     }
     const failure = { ...evidence, timings_ms: timings() };
+    const pid = nonnegativeInteger(diagnostic.pid);
+    const progress = typeof diagnostic.progress === "string" ? diagnostic.progress : "";
+    const receipt = track
+      ? `\n${pid ? `原进程 PID ${pid} 仍在运行。 ${progress}\n` : ""}` +
+        `请先检查 ${evidence.remote_run_dir}/status.json，复用已有结果，勿重复扫描。`
+      : "";
     if (code === "connection_lost" || (code === "preparation_failed" && diagnostic.connection_reason)) {
       endpoints.invalidate(request);
       const detail = connectionFailure(diagnostic, failure.timings_ms.sandbox_exec, received);
@@ -134,7 +146,7 @@ export class AgentSandbox {
       const advice = rejected
         ? "命令未启动，排除上述问题后可以重试。"
         : "未确认命令是否结束，请先检查原沙箱中的进程和输出文件，避免重复执行。";
-      throw new SandboxTerminalExecutionError(detail.message + advice, {
+      throw new SandboxTerminalExecutionError(detail.message + advice + (rejected ? "" : receipt), {
         ...failure, ...detail.evidence, phase: rejected ? "connecting" : "observing",
         started: !rejected, stopped: rejected, error_code: rejected ? "preparation_failed" : "connection_lost",
       });
@@ -148,7 +160,7 @@ export class AgentSandbox {
     // A server-side deadline is acknowledged, unlike a lost RPC or local cancellation.
     if (code === "execution_timeout") {
       throw new SandboxTerminalExecutionError(
-        `Sandbox command timed out after ${timeout}s. It may still be running. Check outputs and platform receipts before retrying.`,
+        `Sandbox command timed out after ${timeout}s. It may still be running. Check outputs and platform receipts before retrying.` + receipt,
         { ...failure, phase: "observing", started: true, stopped: false, error_code: code },
       );
     }
@@ -163,7 +175,7 @@ export class AgentSandbox {
       void this.peer.request("sandbox.cancel", { execution_id: id }, AbortSignal.timeout(5000)).catch(() => {});
     }
     const detail = deadline.aborted ? "RPC deadline expired without an acknowledgement. " : "";
-    throw new SandboxTerminalExecutionError(`${detail}Sandbox command outcome unconfirmed (${reason}). Do not replay.`, {
+    throw new SandboxTerminalExecutionError(`${detail}Sandbox command outcome unconfirmed (${reason}). Do not replay.` + receipt, {
       ...failure, phase: "observing", started: true, stopped: false, error_code: reason,
     });
   }
