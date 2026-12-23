@@ -1178,6 +1178,42 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     schedule.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("arguments", "receipt", "wait"),
+    [
+        ({"operation": "retry"}, {"phase": "submitted", "run_id": 8}, True),
+        ({}, {"phase": "submitted", "run_id": 8, "task_status": "Running"}, True),
+        ({"operation": "inspect"}, {"phase": "submitted", "run_id": 8}, False),
+        ({"operation": "watch"}, {"phase": "submitted", "run_id": 8}, False),
+        ({"kind": "test"}, {"phase": "submitted", "run_id": 8}, False),
+        ({"operation": "retry"}, {"phase": "script_validation_failed"}, False),
+        ({}, {"phase": "submitted", "run_id": 8, "task_status": "Succeeded"}, False),
+    ],
+)
+async def test_checkpoint_wait_only_ends_submitting_main_turn(
+    sdk_session, monkeypatch, arguments, receipt, wait
+):
+    adapter, session, _ = sdk_session
+    session.config["tool_allowlist"] = ["run_checkpoint_eval"]
+    session.files.save_inflight({"run_id": "main"})
+    adapter.set_external_wait_provider(AsyncMock(return_value=()))
+    monkeypatch.setattr(adapter, "_checkpoint_eval", AsyncMock(return_value=receipt))
+    monitor = Mock()
+    monkeypatch.setattr(adapter, "_schedule_evaluations", monitor)
+    await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "run_checkpoint_eval", "arguments": arguments},
+    )
+    if wait:
+        monitor.assert_called_once_with(session)
+    for run in ("main", "user-progress", "callback"):
+        result = await adapter._runner_request(
+            session, "external_task.waiting", {"run_id": run}
+        )
+        assert result["task_ids"] == (["8"] if wait and run == "main" else [])
+
+
 async def test_eval_tool_keeps_full_details_but_returns_bounded_model_summary(
     sdk_session, monkeypatch
 ):
@@ -1662,6 +1698,19 @@ async def test_retry_reuses_failed_checkpoint_and_revalidates_before_submit(
     )
     with pytest.raises(ValueError, match="Extra inputs"):
         await adapter._checkpoint_eval(session, {**retry, "step": 5})
+    with pytest.raises(ValueError, match="public_data"):
+        await adapter._checkpoint_eval(
+            session, {**retry, "scoring_script_path": "public_data/../bad.py"}
+        )
+    with pytest.raises(ValueError, match="retry"):
+        await adapter._checkpoint_eval(
+            session,
+            {
+                **retry,
+                "operation": "inspect",
+                "scoring_script_path": "public_data/a.py",
+            },
+        )
     validate = AsyncMock(side_effect=PermissionError("plan changed"))
     monkeypatch.setattr(adapter, "_validate_checkpoint_submission", validate)
     with pytest.raises(PermissionError, match="plan changed"):
@@ -1922,6 +1971,7 @@ async def test_frozen_reward_rejects_explicit_scoring_repair(eval_session):
         ({"model_path": "/workspace/other-model"}, False, None),
         ({"model": "display-name"}, True, "public_data/eval_repair/score.py"),
         ({"model_path": "/workspace/other-model"}, False, "public_data/score.py"),
+        ({"operation": "retry"}, True, "public_data/score.py"),
     ],
 )
 async def test_local_checkpoint_retry_uses_the_failed_script_for_repair(
@@ -1986,6 +2036,8 @@ async def test_local_checkpoint_retry_uses_the_failed_script_for_repair(
     monkeypatch.setattr(adapter, "_stage_runner", stage_runner)
     monkeypatch.setattr(adapter, "_read_session_workspace_text", read_script)
     retry = {**request.model_dump(), **changes, "attempt": 2}
+    if changes.get("operation") == "retry":
+        retry = {"operation": "retry", "attempt_id": original}
     if scoring_script_path is not None:
         retry["scoring_script_path"] = scoring_script_path
     scope = (
@@ -2025,6 +2077,17 @@ async def test_local_checkpoint_retry_uses_the_failed_script_for_repair(
         assert work.submit.call_args.args[-1] == repaired
         assert work.submit.call_args.kwargs["use_repair_script"] is True
     assert work.submit.call_args.kwargs["failed_script_sha256"] == expected
+    if retry["operation"] == "retry":
+        with pytest.raises(ValueError, match="newer checkpoint"):
+            await adapter._checkpoint_eval(
+                session,
+                {
+                    "operation": "retry",
+                    "run_id": 123,
+                    "scoring_script_path": scoring_script_path,
+                },
+            )
+        work.submit.assert_called_once()
 
 
 @pytest.mark.parametrize("attempt", [1, 2, 3, 4, 40])

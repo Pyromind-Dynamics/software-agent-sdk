@@ -1,6 +1,17 @@
 """Runner helpers embedded in new platform evaluation scripts."""
 
 
+def echomind_generation_matches(approved, runtime):
+    """Only for comparison, treat Init limit=0 as an omitted Eval sample cap."""
+    if not isinstance(approved, dict) or not isinstance(runtime, dict):
+        return False
+    if any(type(options.get("limit", 0)) is not int for options in (approved, runtime)):
+        return False
+    if "limit" not in runtime and approved.get("limit") == 0:
+        approved = {key: value for key, value in approved.items() if key != "limit"}
+    return approved == runtime
+
+
 def echomind_split_generation(generation):
     """Separate model request fields from evaluation runner controls."""
     if not isinstance(generation, dict):
@@ -13,6 +24,37 @@ def echomind_split_generation(generation):
         name: value for name, value in generation.items() if name in control_names
     }
     return request, controls
+
+
+def echomind_checkpoint_options(config, sample_count, approved=None):
+    """Resolve the full-set scorer's request and local execution settings."""
+    if approved is None:
+        approved = (config.get("extra_params") or {}).get("echomind_init_generation")
+    generation = approved
+    for key in ("generation", "generation_config"):
+        if key not in config:
+            continue
+        if generation is not None and not echomind_generation_matches(
+            generation, config[key]
+        ):
+            raise ValueError("Checkpoint generation differs from the approved protocol")
+        generation = config[key]
+    request, controls = echomind_split_generation(generation)
+    workers = controls.get("workers", 4)
+    timeout = controls.get("timeout_seconds", 240)
+    retries = controls.get("max_retries", 3)
+    limit = controls.get("limit", 0)
+    if (
+        any(type(value) is not int for value in (workers, timeout, retries, limit))
+        or not 1 <= workers <= 64
+        or timeout < 1
+        or not 0 <= retries <= 10
+        or limit < 0
+    ):
+        raise ValueError("Invalid workers, timeout_seconds, max_retries or limit")
+    if 0 < limit < sample_count:
+        raise ValueError("Checkpoint limit would truncate the bound evaluation set")
+    return request, workers, timeout, retries
 
 
 def echomind_read_runner_config(path):

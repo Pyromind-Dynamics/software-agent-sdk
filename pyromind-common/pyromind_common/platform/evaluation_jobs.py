@@ -37,7 +37,9 @@ from urllib3.exceptions import (
 
 from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_common.platform.evaluation_dataset_loader import (
+    echomind_checkpoint_options,
     echomind_extract_json_object,
+    echomind_generation_matches,
     echomind_load_samples,
     echomind_openai_endpoint,
     echomind_read_runner_config,
@@ -81,6 +83,8 @@ _EVAL_LEGACY_HELPERS = (
 )
 _EVAL_ANSWER_HELPERS = (*_EVAL_LEGACY_HELPERS, echomind_extract_json_object)
 _EVAL_HOST_HELPERS = (*_EVAL_ANSWER_HELPERS, echomind_split_generation)
+_EVAL_COMPARISON_HELPERS = (*_EVAL_HOST_HELPERS, echomind_generation_matches)
+_EVAL_CHECKPOINT_HELPERS = (*_EVAL_COMPARISON_HELPERS, echomind_checkpoint_options)
 
 
 class ClusterPreflightRequest(BaseModel):
@@ -103,11 +107,16 @@ class CheckpointEvalInspection(BaseModel):
     expected_cluster: str | None = None
     run_id: int | None = Field(default=None, ge=1)
     attempt_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    scoring_script_path: str | None = Field(default=None, exclude=True, max_length=512)
 
     @model_validator(mode="after")
     def verify_identity(self):
         if (self.run_id is None) == (self.attempt_id is None):
             raise ValueError("Provide exactly one run_id or attempt_id")
+        if self.scoring_script_path is not None and self.operation != "retry":
+            raise ValueError(
+                "A scoring script file requires an explicit checkpoint retry"
+            )
         return self
 
 
@@ -978,6 +987,7 @@ def executable_evaluation_script(
     *,
     require_sample_loader: bool = False,
     replace_embedded_loader: bool = False,
+    require_checkpoint_options: bool = False,
 ) -> str:
     # A tool call can double-escape a complete file into one line. A leading
     # shebang then makes the whole payload a Python comment, which parses cleanly.
@@ -998,7 +1008,9 @@ def executable_evaluation_script(
             if replace_embedded_loader:
                 content = authored_scoring_script(content)
                 module = ast.parse(content, filename="score.py")
-            content = embed_evaluation_sample_loader(content, module)
+            content = embed_evaluation_sample_loader(
+                content, module, require_checkpoint_options=require_checkpoint_options
+            )
             module = ast.parse(content, filename="score.py")
         compile(module, "score.py", "exec")
     except SyntaxError as error:
@@ -1071,6 +1083,7 @@ def validated_submission_script(
     failed_script_sha256: str | None,
     require_sample_loader: bool,
     use_repair_script: bool,
+    require_checkpoint_options: bool = False,
 ) -> str:
     if not script or len(script.encode()) > 1024 * 1024:
         raise InvalidEvaluationScript(
@@ -1080,13 +1093,16 @@ def validated_submission_script(
         script,
         require_sample_loader=require_sample_loader,
         replace_embedded_loader=use_repair_script,
+        require_checkpoint_options=require_checkpoint_options,
     )
     if digest(content) == failed_script_sha256:
         raise InvalidEvaluationScript("Repair requires a changed scoring script")
     return content
 
 
-def embed_evaluation_sample_loader(content: str, module: ast.Module) -> str:
+def embed_evaluation_sample_loader(
+    content: str, module: ast.Module, *, require_checkpoint_options: bool = False
+) -> str:
     nodes = list(ast.walk(module))
     calls = {
         node.func.id
@@ -1106,6 +1122,18 @@ def embed_evaluation_sample_loader(content: str, module: ast.Module) -> str:
         name = function.__name__
         if name in definitions or name not in calls:
             raise InvalidEvaluationScript(f"Call the host-provided {name} directly")
+
+    if require_checkpoint_options and (
+        echomind_checkpoint_options.__name__ not in calls
+        or echomind_split_generation.__name__ in calls
+    ):
+        raise InvalidEvaluationScript(
+            "Use request, workers, timeout_seconds, max_retries = "
+            "echomind_checkpoint_options(config, len(samples), approved). "
+            "Replace manual generation checks, split and control allowlists. "
+            "Missing limit or 0 means all samples. Apply concurrency, timeout "
+            "and transient retries locally. Only merge request into the payload."
+        )
 
     lines = content.splitlines(keepends=True)
     header_end = next(
@@ -1127,7 +1155,17 @@ def embed_evaluation_sample_loader(content: str, module: ast.Module) -> str:
         if not (docstring or future):
             break
         header_end = node.end_lineno or header_end
-    loader = "\n".join(getsource(function) for function in _EVAL_HOST_HELPERS)
+    # Leave existing scripts and their pinned checksums unchanged.
+    helpers = _EVAL_HOST_HELPERS
+    if echomind_checkpoint_options.__name__ in calls:
+        if any(fn.__name__ in definitions for fn in _EVAL_CHECKPOINT_HELPERS):
+            raise InvalidEvaluationScript(
+                "Do not override host-provided checkpoint helpers"
+            )
+        helpers = _EVAL_CHECKPOINT_HELPERS
+    elif echomind_generation_matches.__name__ in calls:
+        helpers = _EVAL_COMPARISON_HELPERS
+    loader = "\n".join(getsource(function) for function in helpers)
     lines.insert(header_end, "\n" + loader + "\n")
     return "".join(lines)
 
@@ -1135,7 +1173,13 @@ def embed_evaluation_sample_loader(content: str, module: ast.Module) -> str:
 def authored_scoring_script(content: str) -> str:
     """Remove the injected runner helper block before sending a script for repair."""
     nodes = ast.parse(content, filename="score.py").body
-    for functions in (_EVAL_HOST_HELPERS, _EVAL_ANSWER_HELPERS, _EVAL_LEGACY_HELPERS):
+    for functions in (
+        _EVAL_CHECKPOINT_HELPERS,
+        _EVAL_COMPARISON_HELPERS,
+        _EVAL_HOST_HELPERS,
+        _EVAL_ANSWER_HELPERS,
+        _EVAL_LEGACY_HELPERS,
+    ):
         helpers = tuple(function.__name__ for function in functions)
         for offset in range(len(nodes) - len(helpers) + 1):
             group = nodes[offset : offset + len(helpers)]
@@ -1481,6 +1525,8 @@ class CheckpointEvaluation:
                         failed_script_sha256=failed_script_sha256,
                         require_sample_loader=require_sample_loader,
                         use_repair_script=use_repair_script,
+                        require_checkpoint_options=bool(init_baseline)
+                        and self.request.kind == "checkpoint",
                     )
                 if require_sample_loader:
                     validate_checkpoint_binding(content, self.request)
@@ -1601,6 +1647,13 @@ class CheckpointEvaluation:
                                 self.storage, init_baseline, dataset_sha
                             )
                             if generation is not None:
+                                try:
+                                    echomind_checkpoint_options(
+                                        {"generation": generation},
+                                        dataset_identity["expected_sample_count"],
+                                    )
+                                except ValueError as error:
+                                    raise InvalidEvaluationScript(str(error)) from error
                                 params["echomind_init_generation"] = generation
                         placeholder = render_evaluation(
                             self.request.layout, [], hosted=True, placeholder=True

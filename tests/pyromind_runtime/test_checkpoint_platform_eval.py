@@ -2919,31 +2919,56 @@ def test_checkpoint_init_is_only_a_fallback_for_missing_runner_keys(
                 "max_tokens": 1024,
                 "temperature": 0.0,
                 "workers": 4,
+                "timeout_seconds": 240,
+                "max_retries": 3,
                 "limit": 0,
             },
         }
     ).encode()
     work = create(request)
     source = (
-        "def score(path):\n"
+        "def score(path, approved):\n"
         "    config = echomind_read_runner_config(path)\n"
-        "    echomind_load_samples(config['sample_data'])\n"
+        "    samples = echomind_load_samples(config['sample_data'])\n"
         "    echomind_openai_endpoint(config)\n"
+        "    return echomind_checkpoint_options(config, len(samples), approved)\n"
     )
+    baseline = {"evaluation_config_path": path, "dataset_sha256": sha}
+    incompatible = source.split("    return ")[0] + (
+        "    body, opts = echomind_split_generation(approved)\n"
+        "    assert set(opts) <= {'concurrency', 'timeout', 'limit', 'max_retries'}\n"
+        "    assert opts['limit'] == len(samples) and opts['max_retries'] == 0\n"
+    )
+    for repair in (False, True):
+        with pytest.raises(
+            InvalidEvaluationScript, match="echomind_checkpoint_options"
+        ):
+            work.submit(
+                client,
+                incompatible,
+                require_sample_loader=True,
+                init_baseline=baseline,
+                use_repair_script=repair,
+            )
+    client.evaluations.create_job.assert_not_called()
+    client.evaluations.create_run.assert_not_called()
+    assert not work.script.exists()
     work.submit(
         client,
         source,
         require_sample_loader=True,
-        init_baseline={"evaluation_config_path": path, "dataset_sha256": sha},
+        init_baseline=baseline,
     )
     job = client.evaluations.create_job.call_args.args[0]
+    approved = json.loads(storage[path])["generation"]
     namespace = {}
     exec(job.script_content, namespace)
     filename = tmp_path / "config.json"
 
     def read(runner, nested=False):
         config = {
-            "sample_data": request.sample_data,
+            "sample_data": [json.loads(raw)],
+            "openai_endpoint": "http://inference.test/v1",
             "extra_params": dict(job.extra_params),
         }
         if nested:
@@ -2957,8 +2982,27 @@ def test_checkpoint_init_is_only_a_fallback_for_missing_runner_keys(
         }
 
     assert read({}) == {
-        "generation": {"max_tokens": 1024, "temperature": 0.0, "workers": 4}
+        "generation": {k: v for k, v in approved.items() if k != "limit"}
     }
+    matches = namespace["echomind_generation_matches"]
+    runtime = read({})["generation"]
+    assert namespace["score"](filename, approved) == (
+        {"max_tokens": 1024, "temperature": 0.0},
+        4,
+        240,
+        3,
+    )
+    assert matches(approved, runtime)
+    assert "limit" not in runtime and approved["limit"] == 0
+    assert not matches({**approved, "limit": 100}, runtime)
+    assert not matches(approved, {**runtime, "limit": 100})
+    assert not matches(approved, {**runtime, "temperature": 0.7})
+    assert not matches(approved, {**runtime, "limit": None})
+    assert not matches(approved, {**runtime, "limit": False})
+    assert not matches(approved, {})
+    assert not matches(approved, None)
+    assert matches(approved, dict(approved))
+    assert work.repair_source(work.read()["script_sha256"]) == source
     for supplied in (
         {"generation": {"max_tokens": 16}},
         {"generation_config": {"temperature": 0.1}},
@@ -2968,6 +3012,37 @@ def test_checkpoint_init_is_only_a_fallback_for_missing_runner_keys(
     ):
         assert read(supplied) == supplied
         assert read(supplied, nested=True) == supplied
+
+
+def test_checkpoint_options_apply_controls_without_changing_model_parameters():
+    from pyromind_common.platform.evaluation_dataset_loader import (
+        echomind_checkpoint_options,
+    )
+
+    options = {
+        "workers": 2,
+        "timeout_seconds": 90,
+        "max_retries": 0,
+        "limit": 0,
+        "max_tokens": 128,
+        "temperature": 0.25,
+    }
+    request = {"max_tokens": 128, "temperature": 0.25}
+    for key in ("generation", "generation_config"):
+        assert echomind_checkpoint_options({key: options}, 10) == (request, 2, 90, 0)
+        assert echomind_checkpoint_options({key: request}, 10) == (request, 4, 240, 3)
+        with pytest.raises(ValueError, match="protocol"):
+            echomind_checkpoint_options(
+                {key: {**options, "temperature": 1}}, 10, options
+            )
+    for invalid in (
+        {"workers": 0},
+        {"max_retries": -1},
+        {"timeout_seconds": False},
+        {"limit": 5},
+    ):
+        with pytest.raises(ValueError):
+            echomind_checkpoint_options({"generation": {**options, **invalid}}, 10)
 
 
 def test_checkpoint_never_guesses_init_generation(environment):

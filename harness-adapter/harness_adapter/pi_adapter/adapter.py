@@ -127,6 +127,7 @@ from pyromind_common.platform.evaluation_jobs import (
 from pyromind_common.platform.inspection import (
     WorkflowInspectionError,
     inspect_workflow_task,
+    workflow_execution_state,
 )
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
@@ -538,6 +539,7 @@ class _PiSession:
     )
     finished_runs: set[str] = field(default_factory=set)
     active_external_tasks: dict[str, str] = field(default_factory=dict)
+    checkpoint_wait: tuple[str, str] | None = None
     active_subagents: set[str] = field(default_factory=set)
     last_workflow_signature: str | None = None
     # -- user-input execution state (product state stays in the store) --
@@ -2767,6 +2769,12 @@ class PiAdapter:
                 ):
                     raise ValueError("Inspect the newer checkpoint attempt first")
                 retry = dict(saved["config"])
+                if request.scoring_script_path is not None:
+                    if retry.get("frozen_reward"):
+                        raise ValueError(
+                            "Frozen Reward evaluation does not accept custom scripts"
+                        )
+                    retry["scoring_script_path"] = request.scoring_script_path
                 retry.pop("frozen_reward", None)
                 retry.update(
                     operation="submit",
@@ -3011,6 +3019,7 @@ class PiAdapter:
                         failed_script_sha256=failed_script_sha256,
                         require_sample_loader=True,
                         use_repair_script=True,
+                        require_checkpoint_options=bool(scoring_watch),
                     )
                     validate_checkpoint_binding(validated, request)
                 except InvalidEvaluationScript as error:
@@ -3328,9 +3337,9 @@ class PiAdapter:
                 "Required for checkpoint submit. Limits retry_failed to one step."
             )
             submit_fields["scoring_script_path"]["description"] = (
-                "Optional public_data/*.py file for an explicit retry of a matching "
-                "failed checkpoint. Keep the previous evaluation inputs and increment "
-                "attempt. Omit for watch, inspect and new evaluations."
+                "Optional public_data/*.py repair for a failed checkpoint. "
+                "Use retry with its attempt_id or run_id. Omit for inspect, "
+                "watch, new evaluations and frozen Reward."
             )
             specs.append(
                 {
@@ -3340,8 +3349,9 @@ class PiAdapter:
                         "Supply the full expected_cluster if known. "
                         "inspect: give exactly one run_id or attempt_id. Check the "
                         "original receipt before retrying an uncertain submission. "
-                        "retry: after fixing a failed checkpoint Eval, give only "
-                        "its attempt_id or run_id. Reuses the saved configuration. "
+                        "retry: give the failed checkpoint's attempt_id or run_id "
+                        "and optionally scoring_script_path for a repaired script. "
+                        "Reuses saved inputs and increments attempt automatically. "
                         "retry_failed: when asked to resubmit managed frozen Reward "
                         "evaluations, provide only training_run and optionally step. "
                         "Queues the next attempt for each latest confirmed failed run "
@@ -3354,8 +3364,6 @@ class PiAdapter:
                         "use kind=test with its <project_id>:<Eval task ID>:<attempt>. "
                         "For kind=checkpoint include the saved step. Local inference "
                         "requires model_path and gpu_product from get_available_gpu. "
-                        "For an approved checkpoint scoring repair, pass the validated "
-                        "public_data Python file as scoring_script_path on the retry. "
                         "watch: before each managed Train attempt "
                         "(requires_checkpoint_watch=true). "
                         "For a scored Init with frozen Reward, supply only "
@@ -5530,6 +5538,8 @@ class PiAdapter:
                 raise ValueError("external task wait requires a run_id")
             if self._external_wait_provider is None:
                 return {"task_ids": []}
+            if session.checkpoint_wait and session.checkpoint_wait[0] == run_id:
+                return {"task_ids": [session.checkpoint_wait[1]]}
             tasks = await self._external_wait_provider(
                 session.session_id, run_id, session.context
             )
@@ -5784,8 +5794,25 @@ class PiAdapter:
                 else:
                     if "frozen_reward" in arguments:
                         raise ValueError("The Project controls the frozen Reward")
+                    origin = None
+                    if (
+                        "origin" not in params
+                        and arguments.get("operation", "submit") in {"submit", "retry"}
+                        and arguments.get("kind") in {None, "checkpoint"}
+                    ):
+                        origin = (session.files.load_inflight() or {}).get("run_id")
                     async with session.eval_lock, self._eval_slots:
                         result = await self._checkpoint_eval(session, arguments)
+                    # Managed Eval has its own monitor. Only end the Main turn
+                    # that submitted the run, never later user or callback turns.
+                    if (
+                        origin
+                        and result.get("phase") == "submitted"
+                        and result.get("run_id")
+                        and workflow_execution_state(str(result.get("task_status")))
+                        in {"pending", "running", "unknown"}
+                    ):
+                        session.checkpoint_wait = (origin, str(result["run_id"]))
                     if (
                         self._checkpoint_eval_changed
                         and arguments.get("operation") != "inspect"
@@ -6355,6 +6382,8 @@ class PiAdapter:
             if run_id in session.finished_runs:
                 return
             session.finished_runs.add(run_id)
+            if session.checkpoint_wait and session.checkpoint_wait[0] == run_id:
+                session.checkpoint_wait = None
             session.running = False
             completion = await self._completion_event(session, frame)
             inflight = session.files.load_inflight() or {"run_id": run_id}
