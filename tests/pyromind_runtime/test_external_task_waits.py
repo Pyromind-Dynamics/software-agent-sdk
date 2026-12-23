@@ -5,6 +5,8 @@ import pytest
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.domain.commands import CancelCommand, UserMessageCommand
+from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
@@ -76,6 +78,77 @@ async def test_wait_uses_registered_work_for_the_current_main_run(waiting_runtim
         await runtime.pending_external_tasks(
             "waiting", "origin", RequestContext(user_id="other")
         )
+
+
+@pytest.mark.parametrize("status", ["pending", "running"])
+async def test_init_wait_follows_only_preparation_continuations(
+    waiting_runtime, status
+):
+    runtime, adapter, context = waiting_runtime
+    for task_id, origin in (
+        ("init", {}),
+        ("other-cluster", {"cluster": "other"}),
+        ("child", {"type": "subagent", "subagent_id": "child"}),
+        ("ordinary", {"task_kind": "data_preparation"}),
+        (
+            "project",
+            {
+                "execution": {
+                    "project_id": "p",
+                    "plan_sequence": 1,
+                    "task_id": "eval",
+                    "attempt": 1,
+                }
+            },
+        ),
+    ):
+        runtime.register_external_task(
+            "waiting",
+            {
+                "task_id": task_id,
+                "kind": "data_preparation",
+                "run_id": "previous",
+                "status": status,
+                "correlation": {
+                    "conversation_id": "waiting",
+                    "task_kind": "evaluation",
+                    **origin,
+                },
+            },
+        )
+    followups = (
+        "callback:preparation-evidence:old:succeeded:turn",
+        "preparation-continue:button",
+    )
+    for run_id in followups:
+        assert await runtime.pending_external_tasks("waiting", run_id, context) == (
+            "init",
+        )
+        assert await runtime.can_settle_turn("waiting", run_id, context)
+    for run_id in (
+        "user-progress",
+        "callback:other:succeeded:turn",
+        "callback:project-start:p:succeeded:turn",
+    ):
+        assert await runtime.pending_external_tasks("waiting", run_id, context) == ()
+    await runtime.submit_command(
+        "waiting",
+        UserMessageCommand(
+            command_id="user-progress", content=(TextContent(text="进度如何？"),)
+        ),
+        context,
+    )
+    await runtime.submit_command("waiting", CancelCommand(command_id="cancel"), context)
+    assert [command.command_id for _, command, _ in adapter.sent] == [
+        "user-progress",
+        "cancel",
+    ]
+    await runtime.deliver_external_task_status(
+        "waiting", task_id="init", status="Failed"
+    )
+    for run_id in followups:
+        assert await runtime.pending_external_tasks("waiting", run_id, context) == ()
+        assert not await runtime.can_settle_turn("waiting", run_id, context)
 
 
 async def test_terminal_callback_releases_wait_without_suspending_resume(

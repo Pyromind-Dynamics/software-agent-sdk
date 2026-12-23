@@ -398,13 +398,23 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 profile_id=owner.profile_id,
                 workspace_root=str(root / scope),
                 preparation_policy=policy,
-                tool_allowlist=(*PREPARATION_TOOLS, "run_checkpoint_eval"),
+                tool_allowlist=(
+                    *PREPARATION_TOOLS,
+                    "run_checkpoint_eval",
+                    "terminal",
+                    "sdk_query",
+                ),
             ),
             ctx,
         )
 
         async def call(name: str, args: JsonObject, context=ctx) -> JsonObject:
             return await runtime.preparation_call(scope, name, args, context)
+
+        async def query(operation, context=ctx):
+            return await runtime.platform_sdk_read_scope(
+                scope, context, "sdk_query", operation, None
+            )
 
         product = runtime._store(scope)
         product.append(
@@ -548,6 +558,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ]
             # Only the verified evidence should start the planning turn.
             assert tracked[0].resume_auto_run is False
+            assert "baseline_task_id" not in await query("get_task")
             active = runtime._active[scope]
             active.context = replace(ctx, authorization="fixture")
             if init_outcome != "Succeeded":
@@ -611,6 +622,15 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             and view.baseline.predictions_sha256 == digest
         )
         assert view.baseline.purpose == receipt["purpose"]
+        before = product.load_snapshot().through_seq
+        assert (await query("context"))["project_id"] is None
+        assert (await query("context"))["baseline_task_id"] == "task-123"
+        assert (await query("get_task"))["baseline_task_id"] == "task-123"
+        other_cluster = replace(ctx, x_cluster="other")
+        assert "baseline_task_id" not in await query("get_task", other_cluster)
+        with pytest.raises(PermissionError, match="Iteration baseline unavailable"):
+            await query("iteration_baseline")
+        assert product.load_snapshot().through_seq == before
 
         async def verify_continuation(expected: list[str]) -> None:
             # A cold attach plus repeated preparation reads must resume the same

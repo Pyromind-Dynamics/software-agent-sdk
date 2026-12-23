@@ -4060,6 +4060,20 @@ class ConversationRuntime:
                 if not job or task_id != f"preparation-evidence:{job.run_id}":
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
+                pending = _pending_preparation_evaluations(snapshot, active.context)
+                if pending:
+                    # The baseline's own callback may already have handed off a
+                    # replacement Init. Consume only that duplicate planning notice.
+                    if job.task_id and any(
+                        (task.run_id or "").startswith(
+                            f"callback:{job.task_id}:succeeded:"
+                        )
+                        for task in pending.values()
+                    ):
+                        self._mark_task_dispatched(
+                            store, snapshot.conversation_id, task_id
+                        )
+                    continue
             elif kind == "evaluation_failure":
                 if not await self._current_evaluation_failure(
                     store, active.context, task_id.removeprefix("evaluation_failure:")
@@ -4074,6 +4088,8 @@ class ConversationRuntime:
                 state = await self._plan_io(self._preparations.store.get, owner)
                 if state.baseline or state.plan or state.project_id:
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
+                    continue
+                if _pending_preparation_evaluations(snapshot, active.context):
                     continue
                 if kind == "preparation_init" and any(
                     task.kind == "workflow_run"
@@ -4475,6 +4491,18 @@ class ConversationRuntime:
                 )
         if reference and not matched:
             raise PermissionError("Stale SDK receipt")
+        baseline = project.baseline if project else None
+        if (
+            not project
+            and policy
+            and self._preparations
+            and operation in {"context", "get_task"}
+        ):
+            # Read only persisted evidence. Refreshing preparation can enqueue work.
+            owner = self._preparation_owner(conversation_id, context)
+            state = await self._plan_io(self._preparations.store.get, owner)
+            if not state.project_id:
+                baseline = state.baseline
         return {
             "conversation_id": conversation_id,
             "cluster": cluster,
@@ -4482,12 +4510,11 @@ class ConversationRuntime:
             "plan_sequence": project.plan_sequence if project else None,
             "executions": rows,
             **(
-                {"baseline_task_id": project.baseline.task_id}
-                if project
-                and project.baseline
-                and project.baseline.cluster == cluster
-                and project.baseline.status == "completed"
-                and project.baseline.task_id
+                {"baseline_task_id": baseline.task_id}
+                if baseline
+                and baseline.cluster == cluster
+                and baseline.status == "completed"
+                and baseline.task_id
                 else {}
             ),
         }
@@ -15953,6 +15980,8 @@ class ConversationRuntime:
         """
         store = await self._authorized_store(conversation_id, context)
         snapshot = await asyncio.to_thread(store.load_snapshot)
+        if _pending_preparation_evaluations(snapshot, context, run_id):
+            return True
         pending = [
             task
             for task in snapshot.external_tasks
@@ -16003,11 +16032,12 @@ class ConversationRuntime:
         """Return platform work that parks the entire foreground run."""
         store = await self._authorized_store(conversation_id, context)
         snapshot = await asyncio.to_thread(store.load_snapshot)
+        inherited = _pending_preparation_evaluations(snapshot, context, run_id)
         project_tasks = _project_platform_task_ids(snapshot)
         return tuple(
             task.task_id
             for task in snapshot.external_tasks
-            if task.run_id == run_id
+            if (task.run_id == run_id or task.task_id in inherited)
             and task.status in {"pending", "running"}
             and task.kind != "historical_experience"
             and task.graph_run_id is None
@@ -18434,6 +18464,37 @@ def _project_platform_task_ids(snapshot: ConversationSnapshot) -> set[str]:
         if task.correlation
         and task.correlation.type == "main"
         and task.correlation.execution is not None
+    }
+
+
+def _pending_preparation_evaluations(
+    snapshot: ConversationSnapshot, context: RequestContext, run_id: str | None = None
+) -> dict[str, ExternalTaskState]:
+    # Only automatic preparation turns and the Continue control inherit the
+    # wait. User messages, plan reviews and actual Studio callbacks stay free.
+    if run_id is not None and not run_id.startswith(
+        (
+            "callback:preparation-evidence:",
+            "callback:preparation-init:",
+            "callback:preparation-init-failed:",
+            "callback:preparation-eval-failed:",
+            "preparation-continue:",
+        )
+    ):
+        return {}
+    project_tasks = _project_platform_task_ids(snapshot)
+    return {
+        task.task_id: task
+        for task in snapshot.external_tasks
+        if task.status in {"pending", "running"}
+        and task.kind != "historical_experience"
+        and task.graph_run_id is None
+        and task.task_id not in project_tasks
+        and task.correlation
+        and task.correlation.type == "main"
+        and task.correlation.task_kind == "evaluation"
+        and task.correlation.conversation_id == snapshot.conversation_id
+        and (task.correlation.cluster or task.x_cluster) == context.x_cluster
     }
 
 

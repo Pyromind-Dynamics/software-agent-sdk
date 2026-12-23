@@ -5133,10 +5133,13 @@ class PiAdapter:
             if self._sdk_read_enabled(session, "sdk_query"):
                 system_prompt += (
                     "\nPrefer sdk_query for current context, batched node "
-                    "definitions, tasks and receipts. Use iteration_baseline for "
-                    "approved Reward and prediction metadata, then local for "
-                    "file checks or sdk_local for offline staging. Only platform "
-                    "provides signed out_id values. "
+                    "definitions, tasks and receipts. Use Init callbacks and "
+                    "receipts during preparation. For explicit status checks, "
+                    "use get_task with baseline_task_id from context. "
+                    "Reserve iteration_baseline for RL iterations of "
+                    "an active Project. Use local for file checks or sdk_local "
+                    "for offline staging. Only platform provides signed out_id "
+                    "values. Never query by out_id without the original value. "
                     "Do not print environment variables to discover "
                     "bindings. Query failures never prove a submission "
                     "absent."
@@ -5295,6 +5298,7 @@ class PiAdapter:
             raise PermissionError("No SDK scope provider")
         actor = session.context
         started = time.monotonic()
+        hint = "check input, permissions, active attempt and availability."
         try:
             request = sdk_reads.TOOLS[name][0].model_validate(arguments)
             query = request if isinstance(request, sdk_reads.Query) else None
@@ -5366,6 +5370,11 @@ class PiAdapter:
                         operation == "get_task"
                         and request.task_id == scope.get("baseline_task_id")
                     ):
+                        hint = (
+                            "task_id is not bound to this execution. Check context. "
+                            "For Init, rely on the callback and receipt until "
+                            "context provides a verified baseline_task_id."
+                        )
                         raise PermissionError("Unbound task")
                 key = hashlib.sha256(
                     json.dumps(
@@ -5407,14 +5416,29 @@ class PiAdapter:
                 raise PermissionError("SDK identity changed")
         except Exception as exc:
             logger.info("SDK read rejected tool=%s error=%s", name, type(exc).__name__)
+            op = arguments.get("operation") if name == "sdk_query" else None
+            if (
+                isinstance(exc, ValidationError)
+                and op in ("list_tasks_by_out_id", "list_jobs")
+                and not arguments.get("out_id")
+            ):
+                hint = (
+                    "receipt lookup requires the original signed out_id. "
+                    "If unavailable, use the existing receipt or await the callback."
+                )
+            elif isinstance(exc, PermissionError) and op == "iteration_baseline":
+                hint = (
+                    "iteration_baseline requires an active Project with a verified "
+                    "baseline and RL review access. Check context. During initial "
+                    "planning, use the Init receipt."
+                )
             return {
                 "content": [
                     {
                         "type": "text",
                         "text": (
-                            "SDK read failed: check input, permissions, active "
-                            "attempt and availability. Never resubmit on a failed "
-                            "lookup."
+                            f"SDK read failed: {hint} "
+                            "Never resubmit on a failed lookup."
                         ),
                     }
                 ],

@@ -95,6 +95,54 @@ async def queued_preparation(preparation_setup, ready_request, tmp_path):
         await runtime.close()
 
 
+@pytest.mark.parametrize("from_baseline_callback", [True, False])
+async def test_new_init_defers_evidence_unless_its_callback_already_handled_it(
+    queued_preparation, from_baseline_callback
+):
+    runtime, _, owner, context, _ = queued_preparation
+    scope = owner.conversation_id
+    store = runtime._store(scope)
+    active = runtime._active[scope]
+    assert isinstance(active.adapter, FakeAdapter)
+    runtime.register_external_task(
+        scope,
+        {
+            "task_id": "new-init",
+            "kind": "data_preparation",
+            "run_id": "callback:2297:succeeded:turn"
+            if from_baseline_callback
+            else "user",
+            "status": "running",
+            "correlation": {
+                "conversation_id": scope,
+                "cluster": context.x_cluster,
+                "task_kind": "evaluation",
+            },
+        },
+    )
+    store.append(
+        ProductEvent(
+            conversation_id=scope,
+            type="status.changed",
+            run_id="baseline-callback",
+            payload={"status": "idle"},
+        )
+    )
+    await runtime._resume_notifications(active, store)
+    assert not active.adapter.external_task_notifications
+    assert bool(store.load_snapshot().experiment_queue) is not from_baseline_callback
+    await runtime.deliver_external_task_status(
+        scope, task_id="new-init", status="Succeeded"
+    )
+    await runtime._resume_notifications(active, store)
+    expected = ["new-init"]
+    if not from_baseline_callback:
+        expected.append("preparation-evidence:baseline-1")
+    assert [
+        n.task_id for _, n, _ in active.adapter.external_task_notifications
+    ] == expected
+
+
 @pytest.mark.parametrize("start_execution", [True, False])
 async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
     queued_preparation, start_execution

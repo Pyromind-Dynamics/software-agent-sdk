@@ -87,15 +87,15 @@ TOOLS = {
     ),
     "sdk_query": (
         Query,
-        "Read current authorized project bindings (context), "
-        "iteration_baseline (approved Reward and prediction paths/digests, "
-        "no signing or submission), checkpoint_status (recorded state), "
-        "node definitions (get_node_info with names), "
-        "get_task by bound Studio or verified current Init task_id, "
-        "inspect_workflow_task by execution task_id "
-        "or list_tasks_by_out_id/list_jobs by original signed "
-        "out_id. No submissions. A missing receipt or failed "
-        "query never authorizes resubmission.",
+        "Read context for current bindings. Before Project activation, get_task "
+        "accepts only the verified baseline_task_id from context. In an active "
+        "Project, get_task also accepts bound execution task IDs. "
+        "inspect_workflow_task requires an execution task ID. Use iteration_baseline "
+        "only for RL iterations of an active Project (approved Reward and prediction "
+        "metadata). checkpoint_status reads recorded state. get_node_info requires "
+        "names. For uncertain submissions only, list_tasks_by_out_id/list_jobs "
+        "require the original signed out_id. A missing receipt or failed query "
+        "never authorizes resubmission.",
     ),
 }
 

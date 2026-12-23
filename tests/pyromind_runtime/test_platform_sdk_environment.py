@@ -2368,6 +2368,17 @@ async def test_iteration_lookup_and_baseline_task_scope(read_session, monkeypatc
             session, "tool.execute", {"tool_name": "sdk_query", "arguments": args}
         )
 
+    for operation in ("list_tasks_by_out_id", "list_jobs"):
+        invalid = await call(operation=operation, out_id=None)
+        assert invalid["details"]["error_code"] == "ValidationError"
+        assert "original signed out_id" in invalid["content"][0]["text"]
+    scope.assert_not_awaited()
+    scope.side_effect = PermissionError("private-scope-detail")
+    unavailable = await call(operation="iteration_baseline")
+    assert unavailable["details"]["error_code"] == "PermissionError"
+    assert "active Project" in unavailable["content"][0]["text"]
+    assert "private-scope-detail" not in str(unavailable)
+    scope.side_effect = None
     scope.return_value = {"approved": False}
     response = await call(operation="iteration_baseline")
     assert json.loads(response["content"][0]["text"]) == {"approved": False}
@@ -2377,7 +2388,9 @@ async def test_iteration_lookup_and_baseline_task_scope(read_session, monkeypatc
         "baseline_task_id": "3497",
         "executions": [],
     }
-    assert (await call(operation="get_task", task_id="3565"))["is_error"]
+    unbound = await call(operation="get_task", task_id="3565")
+    assert unbound["is_error"] and unbound["details"]["error_code"] == "PermissionError"
+    assert "not bound" in unbound["content"][0]["text"]
     assert (await call(operation="inspect_workflow_task", task_id="3497"))["is_error"]
     remote.assert_not_called()
     assert not (await call(operation="get_task", task_id="3497"))["is_error"]
