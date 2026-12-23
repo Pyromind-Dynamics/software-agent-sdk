@@ -1,4 +1,5 @@
 import asyncio
+import os
 import subprocess
 from threading import Event
 from types import SimpleNamespace
@@ -383,6 +384,191 @@ async def test_unconfirmed_create_recovers_only_by_recorded_name(platform):
     assert endpoint["sandbox_id"] == recovered.id
     assert client.find_by_name.call_args_list == [call(name), call(name)]
     client.create.assert_called_once()
+
+
+async def test_new_sandbox_id_not_yet_visible_does_not_repeat_create(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    client.get.side_effect = PyroMindAPIError("not visible", status_code=404)
+    with pytest.raises(AgentSandboxUnavailable, match="404"):
+        await manager.ensure(context, files)
+    record = files.load_sandbox()
+    assert record["sandbox_id"]
+    client.find_by_name.return_value = None
+    with pytest.raises(AgentSandboxUnavailable, match="unconfirmed"):
+        await manager.ensure(context, files)
+    client.find_by_name.assert_called_once_with(record["name"])
+    client.create.assert_called_once()
+
+
+async def test_missing_sandbox_reappears_after_replacement_timeout(
+    platform, monkeypatch
+):
+    manager, _, client, session = platform
+    context, files = session()
+    original = await manager.ensure(context, files)
+    get = client.get.side_effect
+    client.get.side_effect = PyroMindAPIError("not visible", status_code=404)
+    client.create.side_effect = TimeoutError()
+    with pytest.raises(AgentSandboxUnavailable, match="TimeoutError"):
+        await manager.ensure(context, files, refresh=True)
+
+    monkeypatch.setattr(agent_sandbox, "_CREATE_GRACE_SECONDS", 0)
+    client.get.side_effect = get
+    client.find_by_name.return_value = None
+    assert await manager.ensure(context, files) == original
+    assert files.load_sandbox()["sandbox_id"] == original["sandbox_id"]
+    assert client.create.call_count == 2
+    client.pause.assert_not_called()
+    client.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["missing", "explicit"])
+async def test_replacement_timeout_preserves_binding_until_recovery(platform, replace):
+    manager, factory, client, session = platform
+    context, files = session()
+    old_id = (await manager.ensure(context, files))["sandbox_id"]
+    old_name = files.load_sandbox()["name"]
+    get = client.get.side_effect
+    create = client.create.side_effect
+
+    def lookup(sid):
+        if sid == old_id and not replace:
+            raise PyroMindAPIError("gone", status_code=404)
+        return get(sid)
+
+    def timeout(**kwargs):
+        binding = files.load_sandbox()
+        assert (binding["sandbox_id"], binding["name"]) == (old_id, old_name)
+        raise TimeoutError()
+
+    client.get.side_effect = lookup
+    client.create.side_effect = timeout
+    with pytest.raises(AgentSandboxUnavailable, match="TimeoutError"):
+        await manager.ensure(
+            context, files, refresh=True, replace=replace, replace_id=old_id
+        )
+    binding = files.load_sandbox()
+    assert (binding["sandbox_id"], binding["name"]) == (old_id, old_name)
+    client.pause.assert_not_called()
+    client.delete.assert_not_called()
+
+    name = client.create.call_args.kwargs["name"]
+    assert name != old_name
+    recovered = create(name)
+    client.find_by_name.return_value = recovered
+    restarted = AgentSandboxExecutionManager(client_factory=factory)
+    endpoint = await restarted.ensure(context, files)
+    assert endpoint["sandbox_id"] == recovered.id
+    assert files.load_sandbox()["sandbox_id"] == recovered.id
+    assert files.load_sandbox()["name"] == name
+    client.find_by_name.assert_called_once_with(name)
+    assert client.create.call_count == 2
+    assert (
+        client.pause.call_args_list
+        == client.delete.call_args_list
+        == ([call(old_id)] if replace else [])
+    )
+
+
+async def test_failed_replacement_keeps_running_sandbox(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    original = await manager.ensure(context, files)
+    old_id = original["sandbox_id"]
+    get = client.get.side_effect
+
+    def lookup(sid):
+        item = get(sid)
+        return item if sid == old_id else item.model_copy(update={"status": "failed"})
+
+    client.get.side_effect = lookup
+    with pytest.raises(AgentSandboxUnavailable, match="failed"):
+        await manager.ensure(context, files, replace=True, replace_id=old_id)
+    assert files.load_sandbox()["sandbox_id"] == old_id
+    assert await manager.ensure(context, files) == original
+    client.pause.assert_not_called()
+    assert call(old_id) not in client.delete.call_args_list
+    assert client.create.call_count == 2
+
+
+async def test_replacement_waits_for_workspace_before_switching(platform, monkeypatch):
+    manager, _, client, session = platform
+    context, files = session()
+    old = (await manager.ensure(context, files))["sandbox_id"]
+    prepare = Mock(side_effect=[AgentConnectionLost("offline"), None])
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", prepare)
+    with pytest.raises(AgentSandboxUnavailable, match="stage=workspace"):
+        await manager.ensure(context, files, replace=True, replace_id=old)
+    assert files.load_sandbox()["sandbox_id"] == old
+    client.pause.assert_not_called()
+    client.delete.assert_not_called()
+    new = (await manager.ensure(context, files))["sandbox_id"]
+    assert new != old
+    assert files.load_sandbox()["sandbox_id"] == new
+    assert client.create.call_count == 2
+    client.delete.assert_called_once_with(old)
+
+
+@pytest.fixture
+async def legacy_binding(platform):
+    manager, _, client, session = platform
+    context, files = session()
+    await manager.ensure(context, files)
+    record = files.load_sandbox()
+    original = client.get.side_effect(record.pop("sandbox_id"))
+    record.pop("workspace_ready")
+    files.save_sandbox(record)
+    expired = files.sandbox_path.stat().st_mtime - 121
+    os.utime(files.sandbox_path, (expired, expired))
+    client.reset_mock()
+    return context, files, original
+
+
+async def test_expired_creation_retries_same_name_once_after_three_misses(
+    platform, legacy_binding
+):
+    manager, factory, client, _ = platform
+    context, files, original = legacy_binding
+    client.find_by_name.return_value = None
+    worker = AgentSandboxExecutionManager(client_factory=factory)
+    first, second = await asyncio.gather(
+        manager.ensure(context, files), worker.ensure(context, files)
+    )
+    assert first == second
+    assert client.find_by_name.call_args_list == [call(original.name)] * 3
+    client.create.assert_called_once()
+    assert client.create.call_args.kwargs["name"] == original.name
+    assert files.load_sandbox()["sandbox_id"] == first["sandbox_id"]
+
+
+async def test_expired_creation_never_retries_post_after_lookup_error(
+    platform, legacy_binding
+):
+    manager, _, client, _ = platform
+    context, files, original = legacy_binding
+    client.find_by_name.side_effect = [
+        None,
+        PyroMindAPIError("busy", status_code=503),
+        original,
+    ]
+    with pytest.raises(AgentSandboxUnavailable, match="503"):
+        await manager.ensure(context, files)
+    assert files.load_sandbox()["name"] == original.name
+    assert (await manager.ensure(context, files))["sandbox_id"] == original.id
+    client.create.assert_not_called()
+
+
+async def test_expired_creation_is_not_retried_by_cleanup(platform, legacy_binding):
+    manager, _, client, _ = platform
+    context, files, original = legacy_binding
+    client.find_by_name.return_value = None
+    with pytest.raises(AgentSandboxUnavailable, match="unconfirmed"):
+        await manager.delete(context, files)
+    client.find_by_name.assert_called_once_with(original.name)
+    assert files.load_sandbox()["name"] == original.name
+    client.create.assert_not_called()
+    client.delete.assert_not_called()
 
 
 async def test_delayed_replacement_cannot_delete_the_new_sandbox(platform):

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 
 from filelock import AsyncFileLock
@@ -77,10 +77,22 @@ logger = logging.getLogger(__name__)
 _POLL_SECONDS = 3
 _CONNECT_DELAYS = (1, 2)
 _START_SECONDS = 600
+_CREATE_GRACE_SECONDS = 120
+_CREATE_LOOKUPS = 3
+_CREATE_REJECTED = {400, 401, 403, 404, 422, 429}
 
 
 class AgentSandboxUnavailable(SandboxEndpointError):
     code = "agent_sandbox_unavailable"
+
+
+class _StartFailed(AgentSandboxUnavailable):
+    def __init__(self, sandbox: AgentSandbox) -> None:
+        self.sandbox = sandbox
+        super().__init__(
+            f"Sandbox {sandbox.id} did not reach running "
+            f"(stage=wait_running status={sandbox.status})"
+        )
 
 
 class _RiftCredentialsPending(ConnectionError):
@@ -205,6 +217,8 @@ async def _wait(
         intermediate = {"running", "stopping", "pausing"}
     async with asyncio.timeout(_START_SECONDS):
         while sandbox.status != target:
+            if target == "running" and sandbox.status in {"failed", "error"}:
+                raise _StartFailed(sandbox)
             if sandbox.status not in intermediate:
                 status = (
                     sandbox.status
@@ -220,40 +234,63 @@ async def _wait(
     return sandbox
 
 
-async def _lookup(
-    client: AgentSandboxClient, files: PiSessionFiles, record: dict[str, Any]
+async def _get_by_id(
+    client: AgentSandboxClient, sandbox_id: str, name: str
 ) -> AgentSandbox | None:
-    if not record:
-        return None
-    sandbox_id = record.get("sandbox_id")
-    if sandbox_id is None:
-        # A lost create response must not cause a second billable instance.
-        found = await asyncio.to_thread(client.find_by_name, record["name"])
-        if found is None:
-            raise AgentSandboxUnavailable(
-                "Sandbox creation unconfirmed. Check "
-                + record["name"]
-                + " on the platform"
-            )
-        sandbox_id = found.id
-        record["sandbox_id"] = sandbox_id
-        files.save_sandbox(record)
     try:
         current = await asyncio.to_thread(client.get, sandbox_id)
     except PyroMindAPIError as error:
-        if error.status_code != 404 and error.error_code not in {
-            "404",
-            "SANDBOX_NOT_FOUND",
-            "NOT_FOUND",
-        }:
-            raise
-        files.clear_sandbox()
-        return None
-    if current.name != record["name"]:
+        if error.status_code == 404 or (
+            not error.status_code
+            and error.error_code in {"404", "SANDBOX_NOT_FOUND", "NOT_FOUND"}
+        ):
+            return None
+        raise
+    if current.name != name:
         raise AgentSandboxUnavailable(
             "Sandbox name does not match the recorded instance"
         )
     return current
+
+
+async def _lookup(
+    client: AgentSandboxClient,
+    files: PiSessionFiles,
+    record: dict[str, Any],
+    *,
+    retry_missing: bool = False,
+) -> AgentSandbox | None:
+    if not record:
+        return None
+    sandbox_id = record.get("sandbox_id")
+    name = record["name"]
+    requested = record.get("create_requested_at")
+    if sandbox_id is not None:
+        current = await _get_by_id(client, sandbox_id, name)
+        if current or requested is None:
+            return current
+    # Legacy requests have no timestamp. One empty result after a lost POST
+    # or a newly allocated ID returning 404 does not prove creation failed.
+    if requested is None:
+        requested = files.sandbox_path.stat().st_mtime
+    expired = retry_missing and time() - requested >= _CREATE_GRACE_SECONDS
+    for attempt in range(_CREATE_LOOKUPS if expired else 1):
+        if attempt:
+            await asyncio.sleep(_POLL_SECONDS)
+        found = await asyncio.to_thread(client.find_by_name, name)
+        if found is None:
+            continue
+        current = await _get_by_id(client, found.id, name)
+        if current is None:
+            raise AgentSandboxUnavailable(
+                "Sandbox listed by name but not yet available by ID"
+            )
+        return current
+    if expired:
+        return None
+    raise AgentSandboxUnavailable(
+        f"Sandbox creation unconfirmed. Check {name} on the platform"
+    )
 
 
 def _sdk_version() -> str:
@@ -362,9 +399,10 @@ class AgentSandboxExecutionManager:
                 if remaining > 0:
                     return remaining
                 self._bindings.pop(key, None)
-                current = await _lookup(client, files, latest)
+                current = await self._release_record(
+                    client, files, latest, delete=False
+                )
                 if current:
-                    await self._stop(client, current, files, delete=False)
                     logger.info(
                         "Paused idle Agent sandbox conversation_id=%s sandbox_id=%s",
                         key,
@@ -403,7 +441,12 @@ class AgentSandboxExecutionManager:
         client: AgentSandboxClient,
         context: ToolExecutionContext,
         files: PiSessionFiles,
-    ) -> AgentSandbox:
+        previous: dict[str, Any],
+        retry_name: str | None,
+        replace_id: str | None,
+    ) -> tuple[AgentSandbox, dict[str, Any]]:
+        if self._closing:
+            raise AgentSandboxUnavailable("Sandbox service is stopping")
         settings = SandboxSettings.from_extra(context.extra)
         image = sandbox_image()
         if (
@@ -415,19 +458,26 @@ class AgentSandboxExecutionManager:
                 "Agent sandboxes require CPU and /workspace Storage"
             )
         owner = _owner(context)
-        record = {
+        candidate = {
             "sandbox_type": "agent",
             "owner": owner,
-            "name": f"pi-{owner[:16]}-{secrets.token_hex(8)}",
+            "name": retry_name or f"pi-{owner[:16]}-{secrets.token_hex(8)}",
+            "create_requested_at": time(),
             "workspace_path": actor_workspace_path(context.conversation_id),
             "mount_path": DEFAULT_MOUNT_PATH,
             "storage_host_path": settings.host_path,
         }
-        self._claim(context.conversation_id, files, client, record)
+        if previous:
+            if replace_id == previous["sandbox_id"]:
+                candidate["replace_id"] = replace_id
+            # Preserve the current owner's idle timer until a new ID is known.
+            files.save_sandbox({**previous, "pending_create": candidate})
+        else:
+            self._claim(context.conversation_id, files, client, candidate)
         try:
             sandbox = await asyncio.to_thread(
                 client.create,
-                name=record["name"],
+                name=candidate["name"],
                 image=image,
                 resources=ResourceConfig(cpu=settings.cpu, memory=settings.memory),
                 volume_mounts=[
@@ -437,18 +487,20 @@ class AgentSandboxExecutionManager:
                 ],
             )
         except PyroMindAPIError as error:
-            if error.status_code in {400, 401, 403, 404, 422, 429}:
-                self._managed.pop(context.conversation_id, None)
-                files.clear_sandbox()
+            # Rejecting a retry says nothing about the original POST.
+            if retry_name is None and error.status_code in _CREATE_REJECTED:
+                if previous:
+                    files.save_sandbox(previous)
+                else:
+                    self._managed.pop(context.conversation_id, None)
+                    files.clear_sandbox()
             raise
-        files.save_sandbox({**record, "sandbox_id": sandbox.id})
-        return sandbox
+        return sandbox, candidate
 
     async def _stop(
         self,
         client: AgentSandboxClient,
         sandbox: AgentSandbox,
-        files: PiSessionFiles,
         *,
         delete: bool,
     ) -> None:
@@ -464,7 +516,33 @@ class AgentSandboxExecutionManager:
             except PyroMindAPIError as error:
                 if error.status_code != 404:
                     raise
+
+    async def _release_record(
+        self,
+        client: AgentSandboxClient,
+        files: PiSessionFiles,
+        record: dict[str, Any],
+        *,
+        delete: bool,
+    ) -> AgentSandbox | None:
+        current = await _lookup(client, files, record)
+        if current:
+            await self._stop(client, current, delete=delete)
+            if not delete and not record.get("sandbox_id"):
+                files.save_sandbox({**record, "sandbox_id": current.id})
+        pending = record.get("pending_create")
+        replacement = None
+        if pending:
+            replacement = await _lookup(client, files, pending)
+            if replacement:
+                await self._stop(client, replacement, delete=delete)
+                pending["sandbox_id"] = replacement.id
+            if delete or not replacement:
+                record.pop("pending_create")
+            files.save_sandbox(record)
+        if delete or (not current and not record.get("pending_create")):
             files.clear_sandbox()
+        return current or replacement
 
     def recorded_workspace(
         self, context: ToolExecutionContext, files: PiSessionFiles
@@ -547,6 +625,37 @@ class AgentSandboxExecutionManager:
             attempt += 1
             await asyncio.sleep(delay)
 
+    async def _select_sandbox(
+        self,
+        context: ToolExecutionContext,
+        files: PiSessionFiles,
+        client: AgentSandboxClient,
+        record: dict[str, Any],
+        replace_id: str | None,
+    ) -> tuple[AgentSandbox, AgentSandbox | None, dict[str, Any]]:
+        key = context.conversation_id
+        confirmed = record.get("sandbox_id") and "create_requested_at" not in record
+        previous = record.copy() if confirmed else {}
+        candidate = previous.pop("pending_create", {}) if previous else record
+        replace_id = candidate.get("replace_id") or replace_id
+        with _preparing(key, "lookup", previous.get("sandbox_id")):
+            old = await _lookup(client, files, previous)
+            current = await _lookup(client, files, candidate, retry_missing=True)
+        if current is None:
+            if old and old.id != replace_id:
+                return old, None, previous
+            with _preparing(key, "create"):
+                current, candidate = await self._create(
+                    client, context, files, previous, candidate.get("name"), replace_id
+                )
+        if current.name != candidate["name"] or current.id == previous.get(
+            "sandbox_id"
+        ):
+            raise AgentSandboxUnavailable("Unexpected replacement sandbox identity")
+        candidate["sandbox_id"] = current.id
+        staged = {**previous, "pending_create": candidate} if previous else candidate
+        return current, old, staged
+
     async def _attach(
         self,
         context: ToolExecutionContext,
@@ -568,6 +677,7 @@ class AgentSandboxExecutionManager:
             and cached.workspace.connected
             and replace_id is None
             and pending is None
+            and "pending_create" not in record
             and cached.fingerprint == fingerprint
             and cached.attachment_id == record.get("attachment_id")
             and cached.workspace.sandbox_id == record.get("sandbox_id")
@@ -578,20 +688,15 @@ class AgentSandboxExecutionManager:
         await self._detach(key)
         with _preparing(key, "lookup", record.get("sandbox_id")):
             client = await asyncio.to_thread(self._client_factory, context)
-            current = await _lookup(client, files, record)
-        if current and current.id == replace_id:
-            with _preparing(key, "replace", current.id):
-                await self._stop(client, current, files, delete=True)
-            current = None
-        if current is None:
-            with _preparing(key, "create"):
-                current = await self._create(client, context, files)
+        current, previous, record = await self._select_sandbox(
+            context, files, client, record, replace_id
+        )
         activity = (
             cached.workspace.activity
             if cached and cached.workspace.sandbox_id == current.id
             else SandboxActivity()
         )
-        record = _record(context, files)
+        candidate = record.get("pending_create")
         attachment_id = self._watch_idle(key, files, client, activity, record)
         with _preparing(key, "record_resource", current.id):
             await context.record_resource("sandbox", current.id)
@@ -602,17 +707,33 @@ class AgentSandboxExecutionManager:
             with _preparing(key, "resume", current.id):
                 current = await asyncio.to_thread(client.resume, current.id)
         with _preparing(key, "wait_running", current.id):
-            current = await _wait(client, current, "running")
+            try:
+                current = await _wait(client, current, "running")
+            except _StartFailed as error:
+                if candidate:
+                    await self._stop(client, error.sandbox, delete=True)
+                    record.pop("pending_create")
+                    files.save_sandbox(record)
+                raise
         workspace = await self._connect_workspace(
             key, client, current, activity, pending
         )
         ready = _record(context, files)
-        if ready.get("sandbox_id") != current.id:
+        if ready.get("pending_create", ready).get("sandbox_id") != current.id:
             raise AgentSandboxUnavailable("Sandbox changed during preparation")
-        if not ready.get("workspace_ready"):
-            files.save_sandbox({**ready, "workspace_ready": True})
         if pending and pending == files.load_pending_sandbox_staging():
             files.clear_pending_sandbox_staging()
+        if candidate:
+            if previous:
+                with _preparing(key, "replace", previous.id):
+                    await self._stop(client, previous, delete=True)
+            candidate["workspace_ready"] = True
+            candidate.pop("replace_id", None)
+            candidate.pop("create_requested_at", None)
+            attachment_id = self._watch_idle(key, files, client, activity, candidate)
+        elif not ready.get("workspace_ready"):
+            ready.pop("create_requested_at", None)
+            files.save_sandbox({**ready, "workspace_ready": True})
         activity.touch()
         binding = _Binding(fingerprint, workspace, client.base_url, attachment_id)
         self._bindings[key] = binding
@@ -803,9 +924,7 @@ class AgentSandboxExecutionManager:
                 self._cancel_idle_pause(key)
                 return
             client = await asyncio.to_thread(self._client_factory, context)
-            current = await _lookup(client, files, record)
-            if current:
-                await self._stop(client, current, files, delete=delete)
+            current = await self._release_record(client, files, record, delete=delete)
             self._cancel_idle_pause(key)
             if delete or not current:
                 self._managed.pop(key, None)
@@ -834,9 +953,7 @@ class AgentSandboxExecutionManager:
                 "owner"
             ) != _owner_digest(user_id, route, key):
                 raise AgentSandboxUnavailable("Sandbox owner or route changed")
-            current = await _lookup(client, files, record)
-            if current:
-                await self._stop(client, current, files, delete=True)
+            await self._release_record(client, files, record, delete=True)
 
     async def shutdown(self) -> None:
         self._closing = True
@@ -858,9 +975,10 @@ class AgentSandboxExecutionManager:
                     if not record or record.get("attachment_id") != attachment_id:
                         return
                     await self._detach(key)
-                    current = await _lookup(client, files, record)
+                    current = await self._release_record(
+                        client, files, record, delete=True
+                    )
                     if current:
-                        await self._stop(client, current, files, delete=True)
                         logger.info("Removed Agent sandbox %s on shutdown", current.id)
             except Exception as exc:
                 logger.warning(

@@ -101,6 +101,8 @@ class AgentSandboxClient:
     def find_by_name(self, name: str) -> AgentSandbox | None:
         match = None
         page = 1
+        seen = 0
+        total = None
         while True:
             params = ListQuery(name=name, page_num=page).to_params(
                 default_page_size=200
@@ -114,23 +116,38 @@ class AgentSandboxClient:
             if not isinstance(items, list):
                 raise RuntimeError("Invalid agent sandbox list")
             for item in items:
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or not isinstance(item.get("name"), str):
                     raise RuntimeError("Invalid sandbox list entry")
-                if item.get("name") != name or not _is_agent(item):
+                if item["name"] != name:
+                    continue
+                kind = item.get("sandbox_type", item.get("type"))
+                if kind in (SandboxType.CUSTOM, SandboxType.OSWORLD):
                     continue
                 if match is not None:
                     raise RuntimeError("Multiple agent sandboxes have the same name")
                 match = _parse(item)
             pagination = data.get("pagination") if isinstance(data, dict) else None
-            if not pagination:
+            if page == 1 and pagination is None:
                 return match
+            # Only a complete listing can establish that a pending create is absent.
+            if not isinstance(pagination, dict) or pagination.get("total") is None:
+                raise RuntimeError("Incomplete sandbox pagination")
             size, number = parse_pagination(pagination, params["page_size"], page)
-            if number != page or size <= 0:
+            if total is None:
+                total = int(pagination["total"])
+            if (
+                number != page
+                or size <= 0
+                or (page - 1) * size != seen
+                or int(pagination.get("offset", seen)) != seen
+                or int(pagination["total"]) != total
+            ):
                 raise RuntimeError("Invalid sandbox pagination")
-            if page * size >= int(pagination.get("total") or len(items)):
-                return match
-            if not items:
+            if len(items) != min(size, total - seen):
                 raise RuntimeError("Incomplete sandbox list")
+            seen += len(items)
+            if seen == total:
+                return match
             page += 1
 
     def create(

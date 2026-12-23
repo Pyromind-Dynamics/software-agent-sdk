@@ -149,3 +149,29 @@ def test_agent_recovery_requires_a_unique_exact_name_across_pages():
     ]
     with pytest.raises(RuntimeError, match="Multiple"):
         client.find_by_name("test")
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"sandboxes": [{"name": "test"}]},
+        {"sandboxes": [], "pagination": {"limit": 20, "offset": 0}},
+        {"sandboxes": [], "pagination": {"total": 1, "limit": 20, "offset": 0}},
+    ],
+)
+def test_agent_recovery_rejects_inconclusive_listings(data):
+    sdk = Mock(spec=SandboxClient)
+    sdk.get.return_value = {"data": data}
+    with pytest.raises(RuntimeError):
+        AgentSandboxClient(sdk).find_by_name("test")
+
+
+def test_agent_recovery_accepts_unpaginated_and_empty_lists():
+    sdk = Mock(spec=SandboxClient)
+    client = AgentSandboxClient(sdk)
+    sdk.get.return_value = {"data": [{"name": "test", "sandbox_type": "custom"}]}
+    assert client.find_by_name("test") is None
+    sdk.get.return_value = {"data": {"sandboxes": []}}
+    assert client.find_by_name("test") is None
+    sdk.get.return_value = {"data": {"sandboxes": [], "pagination": {"total": 0}}}
+    assert client.find_by_name("test") is None
