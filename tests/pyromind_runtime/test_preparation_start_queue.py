@@ -34,7 +34,11 @@ async def queued_preparation(preparation_setup, ready_request, tmp_path):
                 profile_id=owner.profile_id,
                 workspace_root=str(root),
                 preparation_policy=policy,
-                tool_allowlist=("set_preparation_plan",),
+                tool_allowlist=(
+                    "set_preparation_plan",
+                    "platform_agent",
+                    "prepare_experiment",
+                ),
                 development_tool_allowlist=("read", "ask_user"),
                 command_allowlist=("create_project",),
                 delegated_roles=(DelegatedRole(name="eval"),),
@@ -359,3 +363,44 @@ async def test_recovered_notices_do_not_imply_user_approval(
     await runtime._dispatch_queued_tasks(active, store)
     ((_, notice, _),) = active.adapter.external_task_notifications
     assert notice.hidden_text == ("" if strip_prefix else prefix) + "Keep the evidence."
+
+
+async def test_researcher_must_bind_the_verified_baseline_and_analysis(
+    queued_preparation,
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    scope = owner.conversation_id
+    evidence = await runtime.preparation_call(scope, "platform_agent", {}, context)
+    assert evidence["evidence_id"] == "baseline-1"
+    assert evidence["predictions"] == "/workspace/init/baseline-1/predictions.jsonl"
+    with pytest.raises(PermissionError):
+        await runtime.preparation_call(
+            scope, "platform_agent", {}, replace(context, x_cluster="other")
+        )
+    before = preparation.get(owner)
+    for invalid in ({"route_evidence": " "}, {"baseline_run_id": "other"}):
+        with pytest.raises(ValueError, match="Analyze this baseline"):
+            await runtime.preparation_call(
+                scope,
+                "set_preparation_plan",
+                {**request.model_dump(mode="json"), **invalid},
+                context,
+            )
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None
+    missing = preparation.save(
+        owner, before.model_copy(update={"baseline": None}), before.revision
+    )
+    result = await runtime.preparation_call(
+        scope,
+        "set_preparation_plan",
+        request.model_dump(mode="json"),
+        replace(context, preparation_revision=missing.revision),
+    )
+    assert result["status"] == "missing_evidence"
+    assert preparation.get(owner) == missing
+    assert not any(
+        e.type == "task.queued"
+        and e.payload.get("kind") in {"preparation_init", "project_start"}
+        for e in runtime._store(scope).replay()
+    )

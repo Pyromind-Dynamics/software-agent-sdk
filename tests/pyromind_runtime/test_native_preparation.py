@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestServer
 
 from harness_adapter.pi_adapter import PiAdapter
 from harness_adapter.pi_adapter.business_tools import execute_validation_tool
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
@@ -72,6 +73,156 @@ def stream(tool=None, arguments=None, call="call"):
         + "data: [DONE]\n\n",
         content_type="text/event-stream",
     )
+
+
+async def test_researcher_to_planner_uses_current_evidence_without_autostart(
+    preparation_setup, ready_request, tmp_path, monkeypatch
+):
+    store, owner, _ = preparation_setup
+    scope = owner.conversation_id
+    profile = ECHOMIND_PRODUCT_PROFILE
+    draft = ready_request.model_dump(mode="json")
+    draft["plan"]["stages"][0]["kind"] = "init"
+    draft["plan"]["tasks"][0]["kind"] = "analysis"
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    analysis = "Rare-class recall is low, so rebalance the SFT examples."
+    captured = []
+
+    async def respond(request):
+        captured.append(await request.json())
+        if len(captured) == 1:
+            return stream(
+                "platform_agent",
+                {"operation": "baseline", "task": "Check the baseline"},
+                "check",
+            )
+        if len(captured) == 2:
+            return stream(
+                "prepare_experiment",
+                {
+                    "proposal": "Evaluate balanced SFT",
+                    "training_method": "sft",
+                    "analysis": analysis,
+                    "evidence_id": "verified-run",
+                },
+                "propose",
+            )
+        if len(captured) == 3:
+            return stream(
+                "set_preparation_plan",
+                {
+                    **draft,
+                    "training_method": "rule_rl",
+                    "route_evidence": "untrusted",
+                    "baseline_run_id": "untrusted",
+                },
+                "save",
+            )
+        return stream()
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", respond)
+    monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
+    root = tmp_path / "conversations"
+    adapter = PiAdapter(root, terminal_backend="os-sandbox")
+    runtime = ConversationRuntime(
+        root, adapter, default_harness_id="pi", preparation_store=store
+    )
+    adapter.set_preparation_handler(
+        runtime.preparation_call, runtime.preparation_revision
+    )
+    try:
+        async with TestServer(app) as server:
+            await runtime.create_conversation(
+                SessionSpec(
+                    conversation_id=scope,
+                    user_id=owner.user_id,
+                    profile_id=owner.profile_id,
+                    workspace_root=str(root / scope),
+                    preparation_policy=profile.preparation_policy,
+                    user_input_enabled=True,
+                    tool_allowlist=profile.tool_allowlist,
+                    skill_allowlist=profile.skill_allowlist,
+                    product_instructions=profile.instructions,
+                    replace_default_prompt=True,
+                    delegated_roles=profile.delegated_roles,
+                    model_configuration={
+                        "model": "gpt-6.2-sol",
+                        "base_url": str(server.make_url("/v1")),
+                        "api_key": "local-test-key",
+                    },
+                ),
+                context,
+            )
+            baseline = PreparationBaseline(
+                run_id="verified-run",
+                status="completed",
+                cluster="test",
+                output_dir="/init/result",
+                mean_overall_score=0.63,
+                request=BaselineInputs(
+                    source_path="/samples.jsonl",
+                    dataset_path="/samples.jsonl",
+                    dataset_sha256="a" * 64,
+                    model_path="/workspace/models/base",
+                    task_prompt="Evaluate",
+                    dataset_mapping={"user_prompt_field": "prompt"},
+                ),
+            )
+            current = store.get(owner)
+            store.save(
+                owner,
+                current.model_copy(update={"baseline": baseline}),
+                current.revision,
+            )
+            await runtime.submit_command(
+                scope,
+                UserMessageCommand(
+                    command_id="start",
+                    content=(TextContent(text="Review baseline and plan."),),
+                ),
+                context,
+            )
+            async with asyncio.timeout(15):
+                while (
+                    len(captured) < 4
+                    or (await runtime.get_snapshot(scope, context)).status == "running"
+                ):
+                    await asyncio.sleep(0.02)
+            assert len(captured) == 4
+            for index in (0, 1, 3):
+                names = {item["function"]["name"] for item in captured[index]["tools"]}
+                assert {"platform_agent", "prepare_experiment", "tool_search"} <= names
+                assert not names.intersection(
+                    {
+                        "set_preparation_plan",
+                        "sdk_query",
+                        "subagent",
+                        "validate_workflow_dsl",
+                        "review_reward_cases",
+                    }
+                )
+                assert (
+                    "<available_skills>"
+                    not in captured[index]["messages"][0]["content"]
+                )
+            assert "0.63" in json.dumps(captured[1]["messages"])
+            assert "/workspace/init/result/predictions.jsonl" in json.dumps(
+                captured[1]["messages"]
+            )
+            assert analysis in json.dumps(captured[2]["messages"])
+            assert "set_preparation_plan" in {
+                item["function"]["name"] for item in captured[2]["tools"]
+            }
+            assert "approval_required" in json.dumps(captured[3]["messages"])
+            assert store.get(owner).route_evidence == analysis
+            assert store.get(owner).training_method == "sft"
+            assert store.get(owner).phase == "ready"
+            assert store.project(owner) is None
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.parametrize(

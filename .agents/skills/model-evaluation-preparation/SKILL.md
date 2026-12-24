@@ -21,7 +21,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载路径。
 有限预览不能说明全量数据已经验证。只补齐当前决策所需的证据，足以执行或明确阻塞后即推进。
 阻塞当前步骤且无法查证的信息用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
-保留基模选择、样本审核与 Rubric 确认等用户决策。训练请求已覆盖基线推理、训练与评测，范围内的阶段切换直接执行。
+保留基模选择、样本审核与 Rubric 确认等用户决策。只执行本次委派中已授权的测评。计划仅供审阅，训练由用户在界面确认后启动。
 遵守用户指定的方法、预算、审阅要求和停止条件。仅规划时交付预览，仅评测时交付结果，不扩大执行范围。
 重开准备后保留历史计划，使用新任务 ID。仅在明确复用同一任务的已核验预测时核对旧回执。
 新任务需独立的 Init 和预测回执，不沿用历史评分或授权。
@@ -31,7 +31,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 ## 训练前 Init
 
 训练后要比较 checkpoint 时，先选定一份与训练集没有重复模型输入的固定验证集。SFT、规则 RL 和冻结 Reward 的 RL 都遵循此约定。
-同图不同问允许跨集，报告共图比例和泄漏风险。仅当用户明确要求在未见图片上评测时，另行核对图片隔离，调整划分前先确认。
+同图不同问允许跨集，报告共图比例和泄漏风险。按目标分布评估是否需要按图片、产品或时间隔离，保留划分依据。
 从同一份标注数据划分训练集和验证集时，默认用同一套转换逻辑导出，保持字段名和类型一致。训练和评测各自映射所需字段。
 基模 Init 和每个 checkpoint 都使用这份完整清单、相同输入映射和任务指令。Init 提交后保持清单原路径和内容不变。训练与评测共用数据时，提前核对两者的读取契约。
 基模用于筛选训练错例的预测单独保存，不用训练集或其中的错例替换验证集。
@@ -42,7 +42,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
+训练计划以本会话已完成的基模 Init 为依据。在用户授权测评且输入、指令、基模足以推理时提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由受托的测评执行者按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
 用户未指定基模时，运行以下查询，合并本轮当前集群的缓存和中心仓候选：
 
@@ -167,7 +167,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 
 用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
 
-首次训练准备在路线确定后，用 set_preparation_plan 提交 baseline_run_id、training_method 和 route_evidence。规则 RL 复用已确认的完整确定性奖励。本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
+测评执行者交回原始预测、指标和失败证据，由主 Agent 分析后确定路线。计划编制者仅按主 Agent 的技术方案调用 set_preparation_plan，保留其分析和训练方法。规则 RL 复用已确认的完整确定性奖励。本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
 已有完整基模预测时，提交 rubric_rl 训练计划前核对基线重评分已完成，且 `reward_manifest_sha256` 与批准版本一致。缺少匹配分数时按[冻结和计划](../rubric-elicitation/SKILL.md#冻结和计划)复用原预测重评分，等回执核验通过再提交计划。
 
 ## 复评后的下一轮
@@ -197,12 +197,11 @@ Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用�
 提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
 冻结 GRPO 的 Train 在 `training_data.splits` 声明训练 reader 实际读取的文件，并填写实际字段和 collator。
 仅 Watch 评测读取验证集时，`splits` 只写 `train`，保留 Train 的 `training_validation` 输入和选模对同一固定验证集的引用。训练 reader 也读取验证集时再加 `val`。
-仅在用户要求分组隔离时填写 `group_fields`，只用标量业务字段，不填图片列表。仅验证时报告依赖验证结果，省去独立测试及其依赖。
+需要分组隔离时填写 `group_fields`，只用标量业务字段，不填图片列表。仅验证时报告依赖验证结果，省去独立测试及其依赖。
 
 ## 可审阅计划
 
-首次准备信息足够后调用 set_preparation_plan(plan, entry_task_id)；无需保存 Checklist、
-证据 ID、ready 标记或版本号。只规划用户需要的后续业务阶段。
+计划编制者依据主 Agent 确定的技术方案调用 set_preparation_plan(plan, entry_task_id)。只规划用户需要的后续业务阶段。
 
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
@@ -212,7 +211,7 @@ Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`�
 `kind="report"` 主报告，其他输出按实际类型声明。
 
 在 `tasks[].inputs` 中，原始批次用 `source_batch`，训练基模用 `base_model`，固定验证集用 `training_validation`。
-仅用户明确要求独立测试时使用 `eval_data`。记录标签来源、划分策略与验收条件，训练样本与评测数据分开。
+独立测试使用 `eval_data`。记录标签来源、划分策略与验收条件，训练样本与评测数据分开。
 
 正式实验计划需要分析训练集覆盖、合成偏差或适用性时，在 Dataset 安排独立的 `distribution_analysis`。
 已有训练集可直接作为入口资源。合成或清洗后分析时，输入引用 `clean_label` 的正式训练导出，小样流程保持不变。
@@ -224,7 +223,7 @@ Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`�
 
 1. Train 的 `inputs` 用 `training_validation` 引用固定验证集。有 Prepare 基线时，用 `resource_id` 直接绑定基模 Init 实际评测的 `dataset_path`，选模任务引用同一个资源 ID。没有基线的项目也可引用 Dataset 产物的 `task_id` 和 `output_name`。Train 输出声明 `kind: "model"` 的模型产物。
 2. 每轮 Train 只规划一个选模任务，绑定 Train 模型产物和同一验证集，输出 `selected_model`（model）和 `selection_report`（report）。可提交 `model_eval`，Runtime 会在审批前将 Frozen Reward 选模规范为带 `checkpoint_source` 的 `analysis`。每次提交 Train 前登记 `run_checkpoint_eval(operation="watch")`。Runtime 为每个 checkpoint 调用平台 Eval，使用同版已批准的 Reward，收齐结果后按验证集选模。不要按 step 拆分计划或手动创建额外的 Studio 推理任务。
-3. 仅当用户明确要求独立测试时，另建 `model_eval`，引用选模任务的 `selected_model` 和单独留出的测试集。每个独测任务只绑定一个模型，输出一份 `evaluation`。需要和基模对照时，在同一 Eval 阶段为基模单列一个 `model_eval`，依赖选模报告，使用同一测试集、生成参数和评分器。两份回执齐全后按样本 ID 比较。测试分数不得参与选模。
+3. 需要独立测试时，另建 `model_eval`，引用选模任务的 `selected_model` 和单独留出的测试集。每个独测任务只绑定一个模型，输出一份 `evaluation`。需要和基模对照时，在同一 Eval 阶段为基模单列一个 `model_eval`，依赖选模报告，使用同一测试集、生成参数和评分器。两份回执齐全后按样本 ID 比较。测试分数不得参与选模。
 4. 冻结 Reward 评测的聚合指标为 `mean_overall_score` 和 `pass_rate`。当且仅当逐条 `passed` 定义为答对时，`pass_rate` 对应准确率。在计划中写明业务指标与平台字段的对应关系和选模方向。
 
 以下为选模任务的 `inputs` 示例，对应 Train 输入 `{"name":"training_validation","resource_id":"val_set"}`。引用 `final_model` 用于关联训练任务，每个 step 仍使用自身 checkpoint 推理。
@@ -244,7 +243,7 @@ Dataset 尚未生成的输入也填写约定的绝对 `/workspace/...` 路径；
 ```
 
 `train_fields` 对应实际训练读取字段；消息格式用 `{"messages_field":"messages"}`。
-校验脚本统一按实际输入判重，含图片顺序、系统提示和对话历史，忽略 ID 和最终答案。仅按用户明确要求用 `group_fields` 追加业务分组隔离。
+校验脚本统一按实际输入判重，含图片顺序、系统提示和对话历史，忽略 ID 和最终答案。可用 `group_fields` 追加业务分组隔离。
 提示字段按实际读取器配置，可省略或留空，不补造问题。自定义 collator 使用独立图片列时，声明 `collator_entry` 与 `message_media="top_level"`，并在 Dataset 的 `run_pipeline_locally` / `prepare_pipeline` 中传相同 `message_media`。
 该配置核验结构和实际提交入口，不执行任意自定义 collator，也不替代模型 processor 的训练兼容性试跑。
 `training_data.splits` 只声明训练实际读取的划分，val/test 可省略。仅 Eval 读取验证集时，Train 仍在 `inputs` 引用 `training_validation`。已有数据由 Runtime 在 Prepare 只读校验；

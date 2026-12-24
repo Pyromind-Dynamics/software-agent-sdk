@@ -3467,8 +3467,8 @@ class PiAdapter:
                     "A waiting, unsubmitted Train can be replaced after verification. "
                     "For Watch-only validation keep training_validation in inputs; "
                     "training_data.splits must match actual reader paths. "
-                    "Only use group_fields for requested grouping, with "
-                    "scalar business IDs, never image lists. "
+                    "For group isolation use scalar business IDs in group_fields, "
+                    "never image lists. "
                     "Use existing verified results as inputs where appropriate. "
                     "End the turn after presenting the saved plan; Runtime starts "
                     "its tasks only after the user confirms it in the UI."
@@ -3477,10 +3477,7 @@ class PiAdapter:
             specs += [
                 {
                     "name": name,
-                    "description": descriptions.get(
-                        name,
-                        "Update the Project preparation checklist.",
-                    ),
+                    "description": descriptions[name],
                     "input_schema": model.model_json_schema(),
                 }
                 for name, model in PREPARATION_TOOLS.items()
@@ -5091,26 +5088,40 @@ class PiAdapter:
             replace_default_prompt=session.config.get("replace_default_prompt") is True,
             include_plan=any(tool["name"] == "update_plan" for tool in tools),
         )
-        if self._platform_sdk_enabled(session):
-            system_prompt += "\n" + PLATFORM_SDK_INSTRUCTIONS
+        tool_allowlist = session.config.get("tool_allowlist")
+        preparation = session.config.get("profile_id") == "echomind" and (
+            "set_preparation_plan" in (tool_allowlist or ())
+        )
+        research = {"platform_agent", "prepare_experiment"}.issubset(
+            tool_allowlist or ()
+        )
+        platform_prompt = (
+            PLATFORM_SDK_INSTRUCTIONS if self._platform_sdk_enabled(session) else ""
+        )
         if self._terminal_backend == "sandbox":
-            system_prompt += _sandbox_system_prompt(
-                SandboxSettings.from_extra(session.extra).mount_path,
+            mount = SandboxSettings.from_extra(session.extra).mount_path
+            platform_prompt += _sandbox_system_prompt(
+                mount,
                 session.session_id,
                 fixed_actor=isinstance(
                     self._sandbox_for(session), FixedActorExecutionManager
                 ),
             )
+            if research:
+                system_prompt += (
+                    f"\nUser files are mounted at {mount}. Keep the full path. "
+                    "Use public_data/ for this conversation's scripts and results. "
+                    "Only access the user's inputs and this conversation's files."
+                )
+        if platform_prompt and not research:
+            system_prompt += "\n" + platform_prompt
         recovery = session.attach_recovery
-        tool_allowlist = session.config.get("tool_allowlist")
-        preparation = session.config.get("profile_id") == "echomind" and (
-            "set_preparation_plan" in (tool_allowlist or ())
-        )
         queue_messages = self._queues_messages(session)
         await runner.start(
             {
                 "session_id": session.session_id,
                 "preparation_dialogue": preparation,
+                "platform_instructions": platform_prompt if research else "",
                 "project_dialogue": session.config.get("profile_id") == "echomind"
                 and queue_messages,
                 "chat_turn_history": self._chat_history is not None
@@ -5700,6 +5711,19 @@ class PiAdapter:
             if self._project_memory is None or not self._memory_enabled(session):
                 raise PermissionError("Project memory requires an EchoMind manager")
             return await self._project_memory(session.session_id, session.context)
+        if method == "preparation.evidence":
+            if (
+                self._preparation_call is None
+                or "platform_agent" not in (session.config.get("tool_allowlist") or ())
+                or not self._tool_allowed(session, "set_preparation_plan")
+            ):
+                raise PermissionError("Baseline evidence is not enabled")
+            return await self._preparation_call(
+                session.session_id,
+                "platform_agent",
+                {"include_draft": params.get("include_draft") is True},
+                session.context,
+            )
         if method == "preparation.version":
             if (
                 not any(self._tool_allowed(session, name) for name in PREPARATION_TOOLS)

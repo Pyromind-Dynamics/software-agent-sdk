@@ -245,4 +245,19 @@ test("a marked project reply streams safe fragments with the final message ident
   start();
   assert.equal(finish("[[echomind:reply]]" + answer + "\n<think>internal</think>").payload.project_reply, undefined);
   assert.equal(finish("[[echomind:reply]]公开前缀 `<think>internal</think>").payload.project_reply, undefined);
+
+  const example = "```text\n<think>示例</think>\n```";
+  start();
+  assert.equal(delta("[[echomind:reply]]```text\n<th").payload.project_reply_delta, "```text\n");
+  assert.equal(delta("ink>示例</think>\n```").payload.project_reply_delta, undefined);
+  assert.equal(delta("\n后文").payload.project_reply_delta, "<think>示例</think>\n```\n后文");
+  assert.equal(finish("[[echomind:reply]]" + example + "\n后文").payload.project_reply, example + "\n后文");
+
+  start();
+  const prefix = "```cpp <vector>\n#include <vector>\n```\n";
+  const mixed = "[[echomind:reply]]" + prefix + "<think>internal</think>\n```\ncode\n```\n";
+  assert.equal(delta(mixed).payload.project_reply_delta, prefix);
+  assert.equal(finish(mixed).payload.project_reply, null);
+  start();
+  assert.equal(finish("[[echomind:reply]]```text\n<think>internal").payload.project_reply, undefined);
 });

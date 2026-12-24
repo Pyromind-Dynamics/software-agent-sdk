@@ -209,12 +209,12 @@ from pyromind_runtime.application.plan_task_update import (
     update_plan_task,
 )
 from pyromind_runtime.application.preparation import (
-    PreparationBaselineRequired,
     Preparations,
     iteration_dependencies,
 )
 from pyromind_runtime.application.preparation_baseline import (
     archived_init_receipt,
+    baseline_evidence,
     baseline_watch_samples,
     import_init_receipt,
     import_sdk_baseline,
@@ -555,26 +555,23 @@ from pyromind_runtime.ports.workflows import WorkflowBackend
 logger = logging.getLogger(__name__)
 
 _PREPARATION_REVIEW_INSTRUCTION = (
-    "Review the preparation plan against the latest conversation. "
-    "If enough information is available, call set_preparation_plan before ending "
-    "this turn, including when the saved plan is unchanged. If an essential "
-    "decision is missing, use ask_user. Use the enabled preparation tools for "
-    "prerequisites; wait for their results before submitting a plan."
+    "Review the draft against the latest user request and verified evidence. "
+    "Reconsider the training strategy if findings have changed. If ready, "
+    "save the proposal for user review, including when the saved plan is unchanged. "
+    "Otherwise explain what evidence or decision is missing."
 )
-_PREPARATION_INIT_INSTRUCTION = (
-    "Continue the current training request at its missing Prepare Init prerequisite. "
-    "As Main Agent, build and validate the baseline workflow and submit it as a "
-    "Studio task using the inference-evaluation skill. Check for an existing "
-    "receipt in this conversation and resume it when present. Use the user's "
-    "requested model and evaluation data. When references and scoring rules "
-    "are available, run the scored Init. Use prediction-only Init when scoring "
-    "requires calibration. Use the standard Init paths in model-evaluation-preparation "
-    "so submit_validated_workflow saves the receipt to "
-    "/workspace/agent-runs/<conversation_id>/prepare-init.json. "
-    "Verify the receipt before returning. If missing, repair it from the accepted "
-    "task instead of resubmitting. After the verified baseline returns, "
-    "save the plan and continue execution already authorized by the user. "
-    "Keep planning-only requests for review; ask only for new scope."
+_BASELINE_FAILURE_INSTRUCTION = (
+    "Inspect the existing evaluation and preserve its failure evidence. "
+    "Respect the latest user request, including any stop request. Only retry "
+    "after verifying a fix within the authorized scope and resource limits. "
+    "Check for an active replacement first. Otherwise report the blocker."
+)
+_BASELINE_REVIEW_INSTRUCTION = (
+    "Verified baseline results for your analysis. Inspect the predictions and "
+    "report, identify failure patterns and limitations, and explain how they "
+    "change or support your recommendation. Revisit the initial hypothesis "
+    "before preparing a training plan. Respect the latest user scope and stop "
+    "requests. These results grant no permission to train.\n"
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -1263,6 +1260,31 @@ class ConversationRuntime:
     ) -> JsonObject:
         store = self._store(conversation_id)
         store.authorize(context.user_id, context.profile_id)
+        if tool_name == "platform_agent" and "platform_agent" in (
+            store.access_policy()["tool_allowlist"] or ()
+        ):
+            state, _ = await self._refresh_preparation(conversation_id, context)
+            if state.project_id or (
+                state.baseline and state.baseline.cluster != context.x_cluster
+            ):
+                raise PermissionError("Baseline unavailable for this preparation")
+            evidence = baseline_evidence(state)
+            if (
+                arguments.get("include_draft") is True
+                and state.plan
+                and state.entry_task
+            ):
+                evidence["previous_draft"] = {
+                    "plan": state.plan.model_dump(mode="json"),
+                    "entry_task_id": state.entry_task.request_id,
+                    "training_method": state.training_method,
+                    "route_evidence": state.route_evidence,
+                    "reward_approval_id": state.reward_approval_id,
+                }
+            pending = _pending_preparation_evaluations(store.load_snapshot(), context)
+            if pending:
+                evidence.update(status="pending", pending_task_ids=list(pending))
+            return evidence
         if tool_name not in PREPARATION_TOOLS or not store.permits_tool(tool_name):
             raise PermissionError("tool is not enabled for this conversation")
         return await self._preparation_call(
@@ -1937,6 +1959,12 @@ class ConversationRuntime:
     async def get_preparation(
         self, conversation_id: str, context: RequestContext
     ) -> PreparationView:
+        state, policy = await self._refresh_preparation(conversation_id, context)
+        return PreparationView.from_state(state, policy)
+
+    async def _refresh_preparation(
+        self, conversation_id: str, context: RequestContext
+    ) -> tuple[PreparationState, PreparationPolicy]:
         owner = await asyncio.to_thread(
             self._preparation_owner, conversation_id, context
         )
@@ -1964,7 +1992,7 @@ class ConversationRuntime:
             and state.baseline.cluster == context.x_cluster
         ):
             self._queue_verified_preparation(self._store(conversation_id), state)
-        return PreparationView.from_state(state, policy)
+        return state, policy
 
     async def validate_workflow_plan(
         self, conversation_id: str, context: RequestContext, content: str
@@ -2238,12 +2266,8 @@ class ConversationRuntime:
                 self._queue_preparation_failure(
                     store,
                     f"preparation-init-failed:{task_id}",
-                    f"Studio Init task {task_id} ended with status {status}. "
-                    "Inspect its existing receipt and logs. Preserve the failed "
-                    "attempt and correct recoverable problems within the user's "
-                    "authorized scope. Stage a new Init attempt when needed and "
-                    "continue the current request. Honor later scope changes and "
-                    "stop requests; ask only for missing decisions or new scope.",
+                    f"Baseline evaluation {task_id} ended with status {status}. "
+                    + _BASELINE_FAILURE_INSTRUCTION,
                 )
             if state.baseline and state.approved_reward and receipt.get("score"):
                 score = receipt_score(
@@ -2405,9 +2429,7 @@ class ConversationRuntime:
             store,
             f"preparation-eval-failed:{latest['id']}",
             f"Baseline Eval Run {run_id} failed and automatic retries have ended. "
-            "Inspect the existing run and explain the failure. If a new evaluation is "
-            "needed within the approved scope, use the Prepare Init Studio workflow. "
-            "Continue work already authorized by the user; ask only for new scope.",
+            + _BASELINE_FAILURE_INSTRUCTION,
         )
 
     def _queue_preparation_failure(
@@ -2439,33 +2461,13 @@ class ConversationRuntime:
         task_id = f"preparation-evidence:{job.run_id}"
         if any(event.event_id == f"queued:{task_id}" for event in store.replay()):
             return
-        evidence: dict[str, Any] = {
-            "baseline_run_id": baseline.run_id,
-            "task_id": baseline.task_id,
-            "model": baseline.request.model_path,
-            "dataset": baseline.request.dataset_path,
-            "output_dir": baseline.output_dir,
-            "predictions_sha256": baseline.predictions_sha256,
-        }
-        if baseline.scoring:
-            evidence["score_dir"] = baseline.scoring.output_dir
-            if baseline.scoring.differences:
-                evidence["calibration_differences"] = [
-                    row.model_dump() for row in baseline.scoring.differences
-                ]
-            evidence["reward_approval_id"] = (
-                state.approved_reward.approval_id if state.approved_reward else None
-            )
         self._queue_task(
             store,
             scope.conversation_id,
             task_id,
             "preparation_evidence",
-            "Verified preparation evidence is available. Continue the user's current "
-            "request using these artifacts and the session’s preparation instructions. "
-            "Honor a later change of scope or stop request. "
-            "Continue execution already authorized by the user; ask only for new "
-            "scope.\n" + json.dumps(evidence),
+            _BASELINE_REVIEW_INSTRUCTION
+            + json.dumps(baseline_evidence(state), ensure_ascii=False),
             origin_turn_id=latest_origin(scope),
         )
         self._schedule_notification_retry(scope.conversation_id)
@@ -2959,7 +2961,35 @@ class ConversationRuntime:
             raise PermissionError("Unknown preparation tool")
         revision = context.preparation_revision
         plan = SetPreparationPlan.model_validate(arguments)
-        if plan.baseline_run_id:
+        # The researcher's recommendation must refer to the evidence it actually saw.
+        # Never import a new result and immediately turn an older proposal into a plan.
+        research = "prepare_experiment" in (
+            self._store(conversation_id).access_policy()["tool_allowlist"] or ()
+        )
+        if research and (
+            plan.training_method
+            or any(
+                stage.enabled and stage.kind in policy.baseline_required_for
+                for stage in plan.plan.stages
+            )
+        ):
+            current = await self._plan_io(self._preparations.store.get, owner)
+            if current.revision != revision:
+                raise PlanConflictError(
+                    "Review context changed; inspect the latest baseline"
+                )
+            if not current.baseline or current.baseline.status != "completed":
+                return baseline_evidence(current)
+            if current.baseline.cluster != context.x_cluster:
+                raise PermissionError("Baseline belongs to another cluster")
+            if (
+                plan.baseline_run_id != current.baseline.run_id
+                or not (plan.route_evidence or "").strip()
+            ):
+                raise ValueError(
+                    "Analyze this baseline before submitting a training proposal"
+                )
+        elif plan.baseline_run_id:
             current = await self._plan_io(self._preparations.store.get, owner)
             if current.revision != revision:
                 raise ValueError("Preparation changed; review the latest inputs")
@@ -2987,24 +3017,17 @@ class ConversationRuntime:
             if isinstance(reader, TrainingDataReader)
             else None
         )
-        try:
-            updated = await self._plan_io(
-                self._preparations.set_plan,
-                owner,
-                plan,
-                policy,
-                revision,
-                training_verifier=verifier,
-                require_checkpoint_eval=self._uses_checkpoint_eval(
-                    self._store(conversation_id)
-                ),
-            )
-        except PreparationBaselineRequired:
-            if not policy.allowed_roles:
-                state = await self._plan_io(self._preparations.store.get, owner)
-                if state.baseline is None and state.project_id is None:
-                    self._queue_preparation_init(self._store(conversation_id))
-            raise
+        updated = await self._plan_io(
+            self._preparations.set_plan,
+            owner,
+            plan,
+            policy,
+            revision,
+            training_verifier=verifier,
+            require_checkpoint_eval=self._uses_checkpoint_eval(
+                self._store(conversation_id)
+            ),
+        )
         self._discard_stale_preparation_evidence(self._store(conversation_id), updated)
         self._notify_preparation(conversation_id, "preparation.changed")
         return {
@@ -3033,30 +3056,6 @@ class ConversationRuntime:
                     snapshot.conversation_id,
                     str(item["task_id"]),
                 )
-
-    def _queue_preparation_init(self, store: FileProductStore) -> None:
-        snapshot = store.load_snapshot()
-        user_turn = next(
-            (
-                item
-                for item in reversed(snapshot.timeline)
-                if isinstance(item, TimelineMessage)
-                and item.role == "user"
-                and item.status == "completed"
-            ),
-            None,
-        )
-        if user_turn is None or snapshot.automatic_turns_suspended:
-            return
-        self._queue_task(
-            store,
-            snapshot.conversation_id,
-            f"preparation-init:{user_turn.item_id}",
-            "preparation_init",
-            _PREPARATION_INIT_INSTRUCTION,
-            origin_turn_id=user_turn.item_id,
-        )
-        self._schedule_notification_retry(snapshot.conversation_id)
 
     async def _create_project(
         self,
@@ -4023,6 +4022,9 @@ class ConversationRuntime:
                 if not job or task_id != f"preparation-evidence:{job.run_id}":
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
+                instruction = _BASELINE_REVIEW_INSTRUCTION + json.dumps(
+                    baseline_evidence(state), ensure_ascii=False
+                )
                 pending = _pending_preparation_evaluations(snapshot, active.context)
                 if pending:
                     # The baseline's own callback may already have handed off a
@@ -4043,7 +4045,11 @@ class ConversationRuntime:
                 ):
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
-            elif kind in {"preparation_eval_failure", "preparation_init"}:
+            elif kind == "preparation_init":
+                # Retire automatic submissions left in an older queue.
+                self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
+                continue
+            elif kind == "preparation_eval_failure":
                 owner = self._preparation_owner(
                     snapshot.conversation_id, active.context
                 )
@@ -4054,20 +4060,25 @@ class ConversationRuntime:
                     continue
                 if _pending_preparation_evaluations(snapshot, active.context):
                     continue
-                if kind == "preparation_init" and any(
-                    task.kind == "workflow_run"
-                    and task.status in {"pending", "running", "waiting"}
-                    for task in snapshot.external_tasks
-                ):
-                    return
             elif kind == "preparation_review":
-                view = await self.get_preparation(
+                view, _ = await self._refresh_preparation(
                     snapshot.conversation_id, active.context
                 )
                 if view.review_pending and view.plan is not None and view.entry_task:
+                    if "prepare_experiment" in (
+                        store.access_policy()["tool_allowlist"] or ()
+                    ):
+                        plan = {
+                            "goal": view.plan.goal,
+                            "constraints": view.plan.constraints,
+                            "analysis": view.route_evidence,
+                            "evidence": baseline_evidence(view),
+                        }
+                    else:
+                        plan = view.plan.model_dump(mode="json")
                     instruction += "\nSaved draft for review:\n" + json.dumps(
                         {
-                            "plan": view.plan.model_dump(mode="json"),
+                            "plan": plan,
                             "entry_task_id": view.entry_task.request_id,
                             "training_method": view.training_method,
                             "reward_approval_id": view.reward_approval_id,
@@ -9748,15 +9759,7 @@ class ConversationRuntime:
             and self._preparations is not None
             and await self.get_project(active.handle.session_id, active.context) is None
         ):
-            facts["retry_instruction"] = (
-                "Inspect the failed Prepare Init task and its node logs. If a "
-                "verified fix is available, reuse the authorized model, samples, "
-                "settings and resource limits, stage a fresh Init, validate the "
-                "new workflow and submit one corrected attempt. Check for an "
-                "existing active replacement before submitting and register its "
-                "receipt. Keep the previous failures. If no repair is verified, "
-                "report the concrete blocker and avoid an unchanged resubmission."
-            )
+            facts["retry_instruction"] = _BASELINE_FAILURE_INSTRUCTION
         return ExternalTaskNotification(
             task_id=task.task_id,
             kind=task.kind,

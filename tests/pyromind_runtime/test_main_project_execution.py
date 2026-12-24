@@ -451,7 +451,14 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                             exclude={"baseline_required_for", "baseline_provides"}
                         )
                     ),
-                    tool_allowlist=profile.tool_allowlist,
+                    # The persisted session predates delegated preparation. Its
+                    # catalog and allowlist both include the original Init flow.
+                    tool_allowlist=tuple(
+                        name
+                        for name in profile.tool_allowlist or ()
+                        if name
+                        not in {"platform_agent", "prepare_experiment", "tool_search"}
+                    ),
                     skill_allowlist=profile.skill_allowlist,
                     development_tool_allowlist=profile.development_tool_allowlist,
                     development_skill_allowlist=profile.development_skill_allowlist,

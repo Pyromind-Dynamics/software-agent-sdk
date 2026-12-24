@@ -20,6 +20,7 @@ export class PiEventNormalizer {
   constructor(private readonly sessionId: string, readonly runId: string, private readonly pendingCommandIds: string[] = [], private readonly storageUrls = new Map<string, string>(), readonly taskId?: string, private readonly projectCallback = false) {}
 
   private publicHeader: string | null = "";
+  private streamedText = "";
   private pendingTag = "";
   private streamedProjectReply = false;
   private readonly publishedArguments = new Map<string, string>();
@@ -123,18 +124,21 @@ export class PiEventNormalizer {
       text = prefix.slice(header.length);
     }
     const chunk = this.pendingTag + text;
-    const length = publicTextLength(chunk);
-    this.pendingTag = chunk.slice(length);
-    if (REASONING_TAG.test(this.pendingTag)) {
-      this.publicHeader = null;
-      this.pendingTag = "";
+    let length = publicTextLength(chunk);
+    if (length < chunk.length && text.includes("\n")) {
+      const prose = maskFencedCode(this.streamedText + chunk);
+      length = publicTextLength(prose.slice(this.streamedText.length));
     }
-    return chunk.slice(0, length);
+    this.pendingTag = chunk.slice(length);
+    const visible = chunk.slice(0, length);
+    this.streamedText += visible;
+    return visible;
   }
 
   private startMessage(message: AgentMessage): RunnerEvent[] {
     if (message.role !== "user" && message.role !== "assistant") return [];
     this.publicHeader = "";
+    this.streamedText = "";
     this.pendingTag = "";
     this.streamedProjectReply = false;
     this.publishedArguments.clear();
@@ -162,7 +166,7 @@ export class PiEventNormalizer {
       const marked = text.startsWith(PUBLIC_REPLY_HEADER);
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
       // Code spans can be identified safely once the complete reply is available.
-      const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
+      const prose = marked ? maskFencedCode(body + "\n").replace(INLINE_CODE_SPAN, " ") : body;
       if ((marked || (!callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
@@ -182,6 +186,24 @@ export class PiEventNormalizer {
     return { protocolVersion: PROTOCOL_VERSION, type: "pi.event", eventId: randomUUID(), sessionId: this.sessionId,
       runId: this.runId, turnId: turnId ?? undefined, taskId: this.taskId, occurredAt: new Date().toISOString(), kind, payload };
   }
+}
+
+// Only trust closed fences on complete lines. Preserve offsets into the streamed Markdown.
+function maskFencedCode(text: string): string {
+  let fence = "";
+  let start = 0;
+  for (const match of text.matchAll(/^ {0,3}(`{3,}|~{3,})(.*)\r?\n/gm)) {
+    const [line, marker, info] = match;
+    if (!fence) {
+      if (marker.startsWith("`") && info.includes("`")) continue;
+      fence = marker;
+      start = match.index + line.length;
+    } else if (marker.startsWith(fence) && !info.trim()) {
+      text = text.slice(0, start).padEnd(match.index) + text.slice(match.index);
+      fence = "";
+    }
+  }
+  return text;
 }
 
 // Hold a possible reasoning delimiter across network chunks. Other HTML and

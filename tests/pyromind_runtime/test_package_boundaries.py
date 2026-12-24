@@ -740,6 +740,12 @@ def test_preparation_policy_is_trusted_profile_configuration():
         ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
     )
     assert "set_preparation_plan" in tools
+    research_tools = {"platform_agent", "prepare_experiment", "tool_search"}
+    assert research_tools <= tools
+    assert research_tools.isdisjoint(DEFAULT_PRODUCT_PROFILE.tool_allowlist or ())
+    assert research_tools.isdisjoint(
+        ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
+    )
     assert "set_iteration_plan" not in tools
     assert "record_plan_task" not in tools
     assert "get_project_assets" not in tools

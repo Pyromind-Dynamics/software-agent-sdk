@@ -400,6 +400,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 preparation_policy=policy,
                 tool_allowlist=(
                     *PREPARATION_TOOLS,
+                    "platform_agent",
                     "run_checkpoint_eval",
                     "terminal",
                     "sdk_query",
@@ -440,17 +441,11 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 await call(
                     "set_preparation_plan", ready_request.model_dump(mode="json")
                 )
-        (continuation,) = [
-            event
-            for event in product.replay()
-            if event.type == "task.queued"
+        assert not any(
+            event.type == "task.queued"
             and event.payload.get("kind") == "preparation_init"
-        ]
-        assert continuation.payload["origin_turn_id"] == "training-request"
-        instruction = continuation.payload["instruction"]
-        assert isinstance(instruction, str)
-        assert "Main Agent" in instruction
-        assert "Studio" in instruction
+            for event in product.replay()
+        )
 
         sdk_context = await runtime.platform_sdk_context(scope, ctx)
         assert sdk_context["PYROMIND_PREPARATION_CONVERSATION_ID"] == scope
@@ -651,7 +646,9 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ]
             for notification in notifications:
                 assert digest in notification.hidden_text
-                assert "already authorized by the user" in notification.hidden_text
+                assert "Inspect the predictions" in notification.hidden_text
+                assert "predictions.jsonl" in notification.hidden_text
+                assert "before preparing a training plan" in notification.hidden_text
                 assert "pending user approval" not in notification.hidden_text
             assert not active.adapter.sent
 
@@ -794,6 +791,13 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             assert rescored.baseline.scoring.status == "completed"
             (diff,) = rescored.baseline.scoring.differences
             assert (diff.case_id, diff.reviewed, diff.observed) == ("A", 0.75, 0.5)
+            evidence = await call("platform_agent", {})
+            assert evidence["evidence_id"] == score_id
+            assert evidence["mean_overall_score"] == 0.5
+            assert evidence["reward_approval_id"] == reward.approval_id
+            assert evidence["scored_predictions"] == "/workspace" + prediction_file
+            assert evidence["calibration_differences"] == [diff.model_dump()]
+            assert "approved_reward" not in evidence
             storage[prediction_file] = approved
             await runtime.close()
             runtime = restart()

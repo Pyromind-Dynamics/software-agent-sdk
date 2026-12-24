@@ -4,11 +4,11 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { inside } from "./workspace-policy.js";
 
-export function capabilityCeiling(allowed: string[] | undefined) {
+export function capabilityCeiling(allowed: string[] | undefined, deferred = new Set<string>()) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
     const ceiling = new Set(allowed);
-    const activate = () => pi.setActiveTools(pi.getAllTools().map(tool => tool.name).filter(name => ceiling.has(name)));
+    const activate = () => pi.setActiveTools(pi.getAllTools().map(tool => tool.name).filter(name => ceiling.has(name) && !deferred.has(name)));
     pi.on("session_start", activate);
     pi.on("before_agent_start", activate);
     pi.on("tool_call", event => {

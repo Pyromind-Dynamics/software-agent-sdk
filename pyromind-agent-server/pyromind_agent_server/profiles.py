@@ -92,6 +92,9 @@ _PREPARATION_TOOLS = (
     "terminal",
     "ask_user",
     "subagent",
+    "platform_agent",
+    "prepare_experiment",
+    "tool_search",
     "set_preparation_plan",
     "sdk_describe",
     "sdk_query",
@@ -126,7 +129,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=93,
+    configuration_version=94,
     replace_default_prompt=True,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,

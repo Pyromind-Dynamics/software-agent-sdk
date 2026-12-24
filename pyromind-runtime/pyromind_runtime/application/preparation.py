@@ -149,10 +149,6 @@ def validate_workflow_catalog(
             )
 
 
-class PreparationBaselineRequired(ValueError):
-    """A training plan does not have this conversation's completed baseline."""
-
-
 def validate_baseline_route(
     policy: PreparationPolicy,
     current: PreparationState,
@@ -170,7 +166,7 @@ def validate_baseline_route(
             or baseline.status != "completed"
             or (baseline_run_id is not None and baseline_run_id != baseline.run_id)
         ):
-            raise PreparationBaselineRequired(
+            raise ValueError(
                 "Training requires this conversation's completed preparation baseline"
             )
         if not method:

@@ -156,6 +156,9 @@ export class PiAgentRuntime {
           ),
         } : {}),
         onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
+        onPlatformEvent: event => {
+          for (const translated of this.normalizer?.translate(event) ?? []) this.peer.emit(translated);
+        },
         automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
         completionReviewAllowed: async () => !awaitingPlanConfirmation && !this.stageRunning() &&
           !await this.canSettleTurn(this.latestUserCommandId ?? this.activeRunId) &&
@@ -188,7 +191,7 @@ export class PiAgentRuntime {
       // Let the assistant summarize the draft. A completion review cannot confirm it.
       if (event.type === "agent_start") awaitingPlanConfirmation = false;
       if (event.type === "tool_execution_end" && !event.isError &&
-          (event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan")) {
+          (event.toolName === "prepare_experiment" || event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan")) {
         const details = isObject(event.result) ? event.result.details : undefined;
         awaitingPlanConfirmation = isObject(details) && details.approval_required === true;
       }

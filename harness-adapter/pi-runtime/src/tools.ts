@@ -77,6 +77,7 @@ export interface CreateToolsOptions {
   onExecutionReady?: (access: ExecutionAccess) => void;
   onSandboxToolsReady?: (tools: SandboxTools) => void;
   onChildTerminalReady?: (tool: AgentTool) => void;
+  onResearchTerminalReady?: (tool: AgentTool) => void;
   skillsDirectory?: string;
   /** Present only when the session runs its execution plane in a sandbox. */
   sandbox?: SandboxEndpointProvider;
@@ -199,6 +200,10 @@ export async function createTools(
     environmentProvider: options.platformSdkEnvironment,
     interpreterProvider: options.platformSdkEnvironment ? options.interpreterProvider : undefined,
   });
+  options.onResearchTerminalReady?.(createTerminalTool(workspaceRoot, {
+    ...terminalOptions,
+    spawnHook: ({ command }) => ({ command, cwd: workspaceRoot, env: safeShellEnvironment() }),
+  }));
   if (options.platformSdkEnvironment) {
     options.onChildTerminalReady?.(createTerminalTool(workspaceRoot, terminalOptions));
   }
@@ -314,6 +319,7 @@ async function createSandboxTools(
     const tools = createSandboxLaneTools(peer, laneWorkspace, access, fileClient, {
       ...options,
       platformSdkEnvironment: owner === "main" ? options.platformSdkEnvironment : undefined,
+      onResearchTerminalReady: owner === "main" ? options.onResearchTerminalReady : undefined,
     });
     return { tools, access, terminal };
   };
@@ -346,6 +352,13 @@ function createSandboxLaneTools(
   const read = fileTool((files) => createCodingReadTool(sandboxCwd, { operations: files.read }));
   const write = fileTool((files) => createCodingWriteTool(sandboxCwd, { operations: files.write }));
   const edit = fileTool((files) => createCodingEditTool(sandboxCwd, { operations: files.edit }));
+  options.onResearchTerminalReady?.(createTerminalTool(sandboxCwd, {
+    operations: access.operations, exposeSessionEnvironment: false,
+    spawnHook: ({ command }) => {
+      if (writesProjectPlan(command)) throw new Error("Use prepare_experiment to propose a plan.");
+      return { command, cwd: sandboxCwd, env: { PYTHONDONTWRITEBYTECODE: "1" } };
+    },
+  }));
   const terminal = createTerminalTool(sandboxCwd, {
     operations: access.operations,
     environmentProvider: options.platformSdkEnvironment,

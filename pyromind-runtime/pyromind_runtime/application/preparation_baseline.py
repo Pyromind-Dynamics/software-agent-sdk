@@ -39,6 +39,49 @@ from pyromind_runtime.ports.storage import (
 )
 
 
+def baseline_evidence(state: PreparationState) -> JsonObject:
+    """Return verified facts independently of the operator's narrative."""
+    baseline = state.baseline
+    if not baseline or baseline.status != "completed":
+        return {"status": "missing_evidence", "revision": state.revision}
+    root = from_storage_api_path(baseline.output_dir)
+    evidence: JsonObject = {
+        "status": "verified",
+        "revision": state.revision,
+        "baseline_run_id": baseline.run_id,
+        "task_id": baseline.task_id,
+        "model": baseline.request.model_path,
+        "dataset": from_storage_api_path(baseline.request.dataset_path),
+        "dataset_sha256": baseline.request.dataset_sha256,
+        "samples": baseline.total_samples,
+        "failed_samples": baseline.failed_samples,
+        "predictions": root + "/predictions.jsonl",
+        "predictions_sha256": baseline.predictions_sha256,
+        "report": root + "/report.json",
+        "mean_overall_score": baseline.mean_overall_score,
+        "evidence_id": baseline.run_id,
+    }
+    score = baseline.scoring
+    if (
+        score
+        and score.status == "completed"
+        and state.approved_reward
+        and score.reward_manifest_sha256 == state.approved_reward.manifest_digest
+    ):
+        evidence.update(
+            evidence_id=score.run_id,
+            reward_approval_id=state.approved_reward.approval_id,
+            score_dir=from_storage_api_path(score.output_dir),
+            scored_predictions=from_storage_api_path(score.output_dir)
+            + "/steps/0/predictions.jsonl",
+            mean_overall_score=score.mean_overall_score,
+            calibration_differences=[
+                row.model_dump() for row in score.differences[:10]
+            ],
+        )
+    return evidence
+
+
 def _model_reference(model: str) -> str:
     return to_storage_api_path(model) if model.startswith("/") else model
 
@@ -76,9 +119,13 @@ def verify_baseline(
         raise ValueError(
             "Baseline report lacks consistent per-sample generation evidence"
         )
+    mean = report.get("mean_overall_score")
     return baseline.model_copy(
         update={
             "status": "completed",
+            "mean_overall_score": mean
+            if type(mean) in (float, int) and math.isfinite(mean)
+            else None,
             "predictions_sha256": digest,
             "sample_ids": tuple(ids),
             "failed_samples": len(rows) - usable,
@@ -398,7 +445,11 @@ def verify_baseline_score(
                 )
             )
     return score.model_copy(
-        update={"status": "completed", "differences": tuple(differences)}
+        update={
+            "status": "completed",
+            "differences": tuple(differences),
+            "mean_overall_score": statistics.mean(scores.values()) if scores else None,
+        }
     )
 
 
