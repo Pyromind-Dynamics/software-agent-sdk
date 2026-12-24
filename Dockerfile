@@ -31,11 +31,12 @@ COPY --chown=${USERNAME}:${USERNAME} pyromind-agent-server ./pyromind-agent-serv
 COPY --chown=${USERNAME}:${USERNAME} .agents ./.agents
 COPY --chown=${USERNAME}:${USERNAME} requirements-terminal.txt ./
 RUN --mount=type=cache,target=/home/${USERNAME}/.cache,uid=${UID},gid=${GID} \
+    set -e; \
     EXTRA_FLAGS=""; \
     if [ "$ENABLE_VERTEX" = "1" ]; then EXTRA_FLAGS=""; fi; \
-    uv python install 3.13 && \
-    uv venv --python-preference only-managed --python 3.13 .venv && \
-    uv sync --frozen --no-editable --managed-python $EXTRA_FLAGS && \
+    uv python install 3.13; \
+    uv venv --python-preference only-managed --python 3.13 .venv; \
+    uv sync --frozen --no-editable --managed-python $EXTRA_FLAGS; \
     if [ "$ENABLE_TERMINAL_EXTRAS" = "1" ]; then \
         uv pip install --python .venv/bin/python -r requirements-terminal.txt; \
     fi; \

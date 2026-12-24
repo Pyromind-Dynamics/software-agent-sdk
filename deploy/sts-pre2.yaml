@@ -1,22 +1,13 @@
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-    name: software-agent-sdk-secret
-    namespace: webapp-pre
-type: Opaque
-data:
-    SESSION_API_KEY: NjkyNzY1OGM1YTdhOGNhNmJhM2UwMmZiYzNmOWFmYzk3MDEyYTg1Y2VhMDlkZDg3MGZmYjc3NmE2NjNlOWUwYwo=
-    OH_SECRET_KEY: MjdmZmE0Y2I5ODQzNjE2ZjE0Yjc3ZmVkOGQ0YWI3MDBlMTQ4NDZmOGRkNzZjNGU0YmViOWU3YzNmMjk5ZTc3Mgo=
----
 apiVersion: apps/v1
 kind: StatefulSet
+# ACK pre2: set IMAGE_TAG and run python3 deploy/render.py pre2.
 metadata:
     labels:
         app: software-agent-sdk
         enable-sts-monitor: 'true'
     name: software-agent-sdk
-    namespace: webapp-pre
+    namespace: webapp-pre2
 spec:
     replicas: 1
     revisionHistoryLimit: 10
@@ -39,13 +30,31 @@ spec:
                       - name: PYROMIND_HARNESS_BACKEND
                         value: pi
                       - name: APP_ENV
-                        value: pre
-                      - name: PYROMIND_PI_TERMINAL_BACKEND
-                        value: sandbox
+                        value: pre2
+                      - name: PYROMIND_PUBLIC_API_BASE
+                        value: https://pre2-agent.pyromind.ai
+                      - name: PYROMIND_RUN_ARCHIVES_ENABLED
+                        value: '1'
                       - name: PYROMIND_SANDBOX_TYPE
                         value: agent
                       - name: PYROMIND_SANDBOX_IMAGE
                         value: pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/pyromind-sandbox-all-in-one:amd64-v8
+                      - name: DATABASE_BACKEND
+                        value: mariadb
+                      - name: DATABASE_EXPECTED_NAME
+                        value: echomind-pre
+                      # Kubernetes expands only variables declared earlier in env.
+                      # Percent-encode URL delimiters in the password at provisioning.
+                      - name: DATABASE_PASSWORD
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: DATABASE_PASSWORD
+                      - name: DATABASE_URL
+                        value: >-
+                            mariadb+pymysql://echomind:$(DATABASE_PASSWORD)@rm-6nnjw0xo97b9z3pyb.mariadb.rds.aliyuncs.com:3306/echomind-pre?charset=utf8mb4
+                      - name: PYROMIND_PI_TERMINAL_BACKEND
+                        value: sandbox
                       # Every live conversation holds one Node runner (~270MB
                       # RSS), so the process count has to stay inside the 8Gi
                       # limit. Runners are released five minutes after a run
@@ -60,8 +69,6 @@ spec:
                         value: '600'
                       - name: PYROMIND_MAX_ACTIVE_CONVERSATIONS
                         value: '20'
-                      # Runtime mode and LLM configuration, mirroring what the
-                      # pre cluster currently runs with.
                       - name: RunMode
                         value: agent-server
                       - name: POD_NAME
@@ -69,21 +76,39 @@ spec:
                             fieldRef:
                                 apiVersion: v1
                                 fieldPath: metadata.name
-                      - name: LLM_CONFIG_PATH
-                        value: /etc/llm-config/llm_config.json
+                      # Both gateways use this namespace's Secret. Set the DF base
+                      # without a trailing slash, before the derived chat endpoint.
                       - name: LLM_MODEL
-                        value: deepseek/deepseek-v4-flash-0731
-                      - name: LLM_BASE_URL
-                        value: https://openrouter.ai/api/v1
-                      - name: OPENROUTER_API_KEY
                         valueFrom:
                             secretKeyRef:
-                                key: OPENROUTER_API_KEY
                                 name: software-agent-sdk-secret
-                      - name: DEEPSEEK_API_KEY
+                                key: LLM_MODEL
+                      - name: LLM_BASE_URL
                         valueFrom:
                             secretKeyRef:
-                                key: DEEPSEEK_API_KEY
+                                name: software-agent-sdk-secret
+                                key: LLM_BASE_URL
+                      - name: OPENAI_API_KEY
+                        valueFrom:
+                            secretKeyRef:
+                                key: OPENAI_API_KEY
+                                name: software-agent-sdk-secret
+                      - name: DF_API_BASE_URL
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: DF_API_BASE_URL
+                      - name: DF_API_URL
+                        value: $(DF_API_BASE_URL)/chat/completions
+                      - name: DF_MODEL_NAME
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: DF_MODEL_NAME
+                      - name: DF_API_KEY
+                        valueFrom:
+                            secretKeyRef:
+                                key: DF_API_KEY
                                 name: software-agent-sdk-secret
                       # Label Studio integration. BASE_URL is the LS REST API the
                       # server calls; PORTAL_BASE_URL is the same LS deployment,
@@ -99,8 +124,6 @@ spec:
                         value: 500M
                       - name: OH_STORAGE_QUOTA_REQUIRED
                         value: '1'
-                      - name: OH_STORAGE_QUOTA_DEVICE
-                        value: /dev/nvme1n1
                       - name: OH_SANDBOX_MEMORY_LIMIT
                         value: 500M
                       - name: OH_SANDBOX_MEMORY_REQUIRED
@@ -115,13 +138,20 @@ spec:
                             secretKeyRef:
                                 key: OH_SECRET_KEY
                                 name: software-agent-sdk-secret
-                  image: pyrominddynamics/software-agent-sdk:feat-dockerfile-a34541ee-07020635
+                  # Set IMAGE_TAG to the immutable tag from the release build.
+                  image: pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/software-agent-sdk:${IMAGE_TAG}
                   imagePullPolicy: IfNotPresent
                   name: main
                   ports:
                       - containerPort: 8000
                         name: http
                         protocol: TCP
+                  readinessProbe:
+                      httpGet:
+                          path: /ready
+                          port: http
+                      periodSeconds: 5
+                      timeoutSeconds: 3
                   resources:
                       requests:
                           memory: 2Gi
@@ -134,8 +164,9 @@ spec:
                   volumeMounts:
                       - mountPath: /workspace
                         name: workspace
-                      - mountPath: /dev/nvme1n1
-                        name: workspace-device
+                      - mountPath: /etc/secrets
+                        name: studio-signing-key
+                        readOnly: true
                   securityContext:
                       capabilities:
                           add:
@@ -145,10 +176,11 @@ spec:
                           type: Unconfined
             initContainers:
                 - name: setup-workspace
-                  image: busybox:latest
+                  image: pyromind-registry-vpc.cn-shanghai.cr.aliyuncs.com/pyromind/software-agent-sdk:${IMAGE_TAG}
+                  imagePullPolicy: IfNotPresent
                   command:
                       - /bin/sh
-                      - -c
+                      - -ec
                       - |
                         mkdir -p /workspace/conversations
                         mkdir -p /workspace/project
@@ -167,16 +199,13 @@ spec:
                 - name: niqi-dev-secret
             restartPolicy: Always
             volumes:
-                # Host device backing the workspace quota volume; use a stable
-                # by-id path (e.g. /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol-xxx)
-                - name: workspace-device
-                  hostPath:
-                      path: /dev/nvme1n1
-                      type: BlockDevice
+                - name: studio-signing-key
+                  secret:
+                      secretName: software-agent-sdk-secret
+                      items:
+                          - key: web_secret_key
+                            path: web_secret_key
     volumeClaimTemplates:
-        # Enforcing the per-conversation storage quota requires the workspace
-        # volume to be mounted with prjquota (XFS). Provision it through a
-        # StorageClass with fsType: xfs and mountOptions: [prjquota].
         - metadata:
               name: workspace
           spec:
@@ -185,13 +214,15 @@ spec:
               resources:
                   requests:
                       storage: 100Gi
-              storageClassName: gp2
+              # Bind a classless static XFS volume with prjquota. Reserve it for
+              # webapp-pre2/workspace-software-agent-sdk-0 via the PV's claimRef.
+              storageClassName: ''
 ---
 apiVersion: v1
 kind: Service
 metadata:
     name: software-agent-sdk
-    namespace: webapp-pre
+    namespace: webapp-pre2
     labels:
         app: software-agent-sdk
 spec:

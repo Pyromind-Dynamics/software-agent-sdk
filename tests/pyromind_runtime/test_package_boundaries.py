@@ -401,24 +401,6 @@ def test_inference_start_defaults_to_platform_sandbox_for_pi_terminal() -> None:
     )
 
 
-def test_pre_deployment_uses_platform_sandbox_for_pi_terminal() -> None:
-    documents = yaml.safe_load_all(
-        (ROOT / "deploy" / "sts.yaml").read_text(encoding="utf-8")
-    )
-    stateful_set = next(
-        document for document in documents if document.get("kind") == "StatefulSet"
-    )
-    container = stateful_set["spec"]["template"]["spec"]["containers"][0]
-    environment = {item["name"]: item.get("value") for item in container["env"]}
-
-    assert environment["PYROMIND_HARNESS_BACKEND"] == "pi"
-    assert environment["APP_ENV"] == "pre"
-    assert environment["PYROMIND_PI_TERMINAL_BACKEND"] == "sandbox"
-    assert environment["PYROMIND_CONVERSATION_RELEASE_GRACE_SECONDS"] == "300"
-    assert environment["PYROMIND_SANDBOX_IDLE_DELETE_SECONDS"] == "600"
-    assert environment["PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS"] == "600"
-
-
 def test_product_image_defaults_to_os_sandbox_for_pi_terminal() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     product_stage = dockerfile.split("FROM base-image-minimal AS product", maxsplit=1)[

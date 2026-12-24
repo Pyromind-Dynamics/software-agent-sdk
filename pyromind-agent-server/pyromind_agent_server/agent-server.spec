@@ -36,6 +36,12 @@ def get_platform_helper_datas():
     return result
 
 datas = get_pi_skill_datas() + get_platform_helper_datas()
+# Alembic loads env.py and revision scripts by filesystem path at startup.
+datas.extend(collect_data_files(
+    "pyromind_agent_server.plan_migrations",
+    include_py_files=True,
+    includes=["env.py", "versions/*.py"],
+))
 datas.extend(collect_data_files("google.protobuf", include_py_files=True, includes=["**/*.py"]))
 datas.append((str(files("pyromind_runtime.domain").joinpath("lineage_evidence.py")), "pyromind_runtime/domain"))
 
