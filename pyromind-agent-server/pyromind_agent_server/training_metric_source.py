@@ -500,6 +500,7 @@ class PlatformTrainingMetricSource:
         self._progress.move_to_end(progress_identity)
         if len(self._progress) > 64:
             self._progress.popitem(last=False)
+        checkpoint_read: asyncio.Task[None] | None = None
         try:
             async with httpx.AsyncClient(timeout=4, follow_redirects=False) as client:
                 payload: dict[str, Any] = {}
@@ -590,7 +591,10 @@ class PlatformTrainingMetricSource:
                             pass
 
                 async def checkpoint_page() -> SourcePage | None:
-                    await refresh_checkpoint()
+                    if checkpoint_read is not None:
+                        await checkpoint_read
+                    else:
+                        await refresh_checkpoint()
                     return task_log_history(
                         "",
                         binding,
@@ -620,7 +624,9 @@ class PlatformTrainingMetricSource:
                     if timeout > 0:
                         try:
                             await asyncio.wait_for(
-                                refresh_checkpoint(for_progress=True), timeout=timeout
+                                checkpoint_read
+                                or refresh_checkpoint(for_progress=True),
+                                timeout=timeout,
                             )
                         except TimeoutError:
                             pass
@@ -676,6 +682,10 @@ class PlatformTrainingMetricSource:
                     ):
                         return await with_progress(page)
 
+                # Once the workflow is bound, saved progress and live logs are
+                # independent. Logs may contain points newer than the checkpoint.
+                if binding.is_terminal and not previous_source and nodes is not None:
+                    checkpoint_read = asyncio.create_task(refresh_checkpoint())
                 try:
                     log_page = await self._log_page(
                         client, base, headers, binding, state
@@ -733,6 +743,10 @@ class PlatformTrainingMetricSource:
             raise
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise ObservationUnavailableError("Training source read failed") from exc
+        finally:
+            if checkpoint_read is not None:
+                checkpoint_read.cancel()
+                await asyncio.gather(checkpoint_read, return_exceptions=True)
 
     async def _log_page(
         self,

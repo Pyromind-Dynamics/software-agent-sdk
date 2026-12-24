@@ -48,6 +48,8 @@ from pyromind_agent_server.echomind_publication import (
     PublishedGraph,
     ordered_graph_nodes,
 )
+from pyromind_agent_server.echomind_release_management import ReleaseManager
+from pyromind_agent_server.echomind_release_versions import ReleaseVersions
 from pyromind_agent_server.echomind_run_lineage import (
     archive_graph_run,
     bound_input_evidence,
@@ -210,6 +212,13 @@ class RuntimeGraphScheduler:
                 source_batch_id=source_batch_id,
             )
             if run is None:
+                if (
+                    not source_tracer_resource_id
+                    and ReleaseVersions(
+                        self.projects_root, project_id
+                    ).publication_pending()
+                ):
+                    raise RuntimeSchedulerError("已有版本等待生效，请稍后启动新一轮。")
                 if slot is not None and (
                     slot.tracer is None
                     or slot.tracer.resource_id != source_tracer_resource_id
@@ -373,6 +382,8 @@ class RuntimeGraphScheduler:
             )
             if original.execution_mode != "debug":
                 raise RuntimeSchedulerError("Only debug GraphRuns can start a repair")
+            if original.training_strategy == "quick" and inputs != original.inputs:
+                raise RuntimeSchedulerError("快速调试的修复必须复用原抽样输入。")
             if published.content_sha256 == original.release_digest:
                 raise RuntimeSchedulerError("Repair requires a changed debug snapshot")
 
@@ -451,8 +462,9 @@ class RuntimeGraphScheduler:
                     "This GraphRun already has a repair restart"
                 )
 
+            reused: set[str] = set()
             if inputs == original.inputs:
-                self._reuse_repair_stages(
+                reused = self._reuse_repair_stages(
                     original=original,
                     previous_snapshot=previous_snapshot,
                     published=published,
@@ -467,6 +479,12 @@ class RuntimeGraphScheduler:
                 request_id=request_id,
                 trigger="manual",
                 execution_mode="debug",
+                training_strategy=original.training_strategy,
+                training_plans={
+                    key: plan
+                    for key, plan in original.training_plans.items()
+                    if key in reused
+                },
                 inputs=inputs,
                 repair_of_run_id=original.run_id,
                 run_id=restart.run_id,
@@ -484,7 +502,7 @@ class RuntimeGraphScheduler:
         previous_snapshot: PublishedGraph,
         published: PublishedGraph,
         new_run_id: str,
-    ) -> None:
+    ) -> set[str]:
         old_nodes = {node.id: node for node in previous_snapshot.nodes}
         old_stages = self.stage_run_store.list_for_graph_run(
             project_id=original.project_id, graph_run_id=original.run_id
@@ -527,6 +545,7 @@ class RuntimeGraphScheduler:
         for stage in staged:
             if stage.run_id not in reused_stage_ids:
                 self.stage_run_store.discard_reused_stage(stage)
+        return reused
 
     def _has_registered_outputs(self, stage: StageRun, node: ProjectNode) -> bool:
         if not stage.output_refs:
@@ -733,7 +752,7 @@ class RuntimeGraphScheduler:
                 run_id=run_id,
             )
             self._validate_loaded_run(project=project, published=published, run=run)
-            if run.status != "paused":
+            if run.status != "paused" or _cancellation_pending(run):
                 return run
             for stage in self.stage_run_store.list_for_graph_run(
                 project_id=run.project_id,
@@ -782,6 +801,10 @@ class RuntimeGraphScheduler:
             self._validate_loaded_run(project=project, published=published, run=run)
             if run.status != "paused":
                 raise RuntimeSchedulerError("Only paused GraphRuns can be retried")
+            if _cancellation_pending(run):
+                raise RuntimeSchedulerError(
+                    "Cancellation pending; retry stopping the run"
+                )
 
             stages = self.stage_run_store.list_for_graph_run(
                 project_id=run.project_id,
@@ -822,7 +845,9 @@ class RuntimeGraphScheduler:
             node = _published_node(published, failed_stage.node_id)
             resumable_task = _credential_blocked_task(failed_stage)
             if next_inputs != run.inputs:
-                if run.training_plans:
+                if run.training_plans or (
+                    run.execution_mode == "debug" and run.training_strategy == "quick"
+                ):
                     raise RuntimeSchedulerError(
                         "快速验收已固定训练参数，请用原输入重试。"
                     )
@@ -921,14 +946,7 @@ class RuntimeGraphScheduler:
             )
             if run.status not in ACTIVE_GRAPH_RUN_STATUSES:
                 return run
-            run = self._save_run(
-                run.model_copy(
-                    update={
-                        "status": "paused",
-                        "started_at": run.started_at or utc_now(),
-                    }
-                )
-            )
+            run = self._pause_for_cancellation(run, [])
             published = self.publication_store.load(
                 project_id=run.project_id, release_id=run.release_id
             )
@@ -936,6 +954,7 @@ class RuntimeGraphScheduler:
                 project_id=run.project_id,
                 graph_run_id=run.run_id,
             )
+            unconfirmed: list[tuple[StageRun, str]] = []
             for node in published.nodes:
                 stage = _latest_stage_for_node(stages, node.id)
                 if stage is None or stage.status in {"succeeded", "canceled"}:
@@ -945,13 +964,8 @@ class RuntimeGraphScheduler:
                     try:
                         stage = self._cancel_task(published, run, stage, task)
                     except Exception as exc:
-                        return self._pause_run(
-                            run=run,
-                            stage=stage,
-                            category="canceled",
-                            message=f"Platform cancellation could not be confirmed: "
-                            f"{type(exc).__name__}: {exc}"[:4000],
-                        )
+                        unconfirmed.append((stage, type(exc).__name__))
+                        continue
                     canceled = task.model_copy(
                         update={
                             "status": "canceled",
@@ -974,6 +988,8 @@ class RuntimeGraphScheduler:
                         }
                     )
                 )
+            if unconfirmed:
+                return self._pause_for_cancellation(run, unconfirmed)
             return self._save_run(
                 run.model_copy(
                     update={
@@ -985,6 +1001,34 @@ class RuntimeGraphScheduler:
                     }
                 )
             )
+
+    def _pause_for_cancellation(
+        self, run: GraphRun, unconfirmed: list[tuple[StageRun, str]]
+    ) -> GraphRun:
+        details: dict[str, Any] = {"cancellation_pending": True}
+        message = "Platform cancellation in progress."
+        if unconfirmed:
+            details["node_id"] = unconfirmed[0][0].node_id
+            errors = "; ".join(
+                f"{stage.node_id}: {error_type}" for stage, error_type in unconfirmed
+            )
+            message = (
+                "Platform cancellation could not be confirmed. "
+                f"Retry stopping the run. {errors}"
+            )
+        return self._save_run(
+            run.model_copy(
+                update={
+                    "status": "paused",
+                    "started_at": run.started_at or utc_now(),
+                    "current_stage_ids": [stage.run_id for stage, _ in unconfirmed]
+                    or run.current_stage_ids,
+                    "failure": RuntimeFailure(
+                        category="canceled", message=message[:4000], details=details
+                    ),
+                }
+            )
+        )
 
     def _cancel_task(
         self,
@@ -1029,7 +1073,10 @@ class RuntimeGraphScheduler:
                 project = self.project_store.load(path.name, owner_user_id=None)
                 recover_pending_lineage(self.projects_root, project.project.project_id)
                 run = self.graph_run_store.active(project.project.project_id)
-                if run is None or run.status == "paused":
+                if run is None:
+                    ReleaseManager(self.project_store, project).activate_scheduled()
+                    return None
+                if run.status == "paused":
                     return None
                 return self.recover(project=project, run_id=run.run_id)
             except (OSError, ValueError, RuntimeSchedulerError):
@@ -2176,6 +2223,13 @@ class RuntimeGraphPoller:
             except Exception:
                 logger.exception("EchoMind runtime graph polling failed")
             await asyncio.sleep(self.interval_seconds)
+
+
+def _cancellation_pending(run: GraphRun) -> bool:
+    return (
+        run.failure is not None
+        and run.failure.details.get("cancellation_pending") is True
+    )
 
 
 def _repair_handoff_for_failure(

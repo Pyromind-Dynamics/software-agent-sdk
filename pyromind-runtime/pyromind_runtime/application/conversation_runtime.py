@@ -176,6 +176,7 @@ from pyromind_runtime.application.plan_execution import (
     dataset_output_within,
     dataset_oversampling_policy,
     dataset_revision_evidence,
+    dataset_studio_succeeded,
     delivery_rows,
     has_plan_report,
     independent_plan_steps,
@@ -193,6 +194,7 @@ from pyromind_runtime.application.plan_execution import (
     preparation_baseline_execution,
     read_plan_tasks,
     recover_plan_delivery_rows,
+    rejected_dataset_output,
     report_input_paths,
     resolve_plan_output_paths,
     resolved_training_data,
@@ -345,6 +347,7 @@ from pyromind_runtime.domain.dashboards import (
     DashboardRegistration,
     DashboardRegistrationResult,
     DashboardReport,
+    DashboardTemplate,
     DashboardValidation,
     DashboardView,
 )
@@ -4136,29 +4139,57 @@ class ConversationRuntime:
         )
 
     @staticmethod
+    def _dataset_retry_sources(
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        reference: ProjectTaskReference,
+        cluster: str | None,
+    ) -> Iterator[ExternalTaskState]:
+        if reference.attempt <= 1:
+            return
+        parent = reference.model_copy(update={"attempt": reference.attempt - 1})
+        for item in snapshot.external_tasks:
+            if (
+                item.kind != "data_preparation"
+                or not item.correlation
+                or item.correlation.type != "main"
+                or item.correlation.cluster != cluster
+                or item.correlation.execution != parent
+                or not store.verify_task_correlation(item.correlation)
+            ):
+                continue
+            if item.status in {"failed", "error", "terminated"}:
+                yield item
+            elif item.status == "succeeded" and any(
+                run.project_id == parent.project_id
+                and run.plan_sequence == parent.plan_sequence
+                and run.role_id == "main"
+                and run.task_id == parent.task_id
+                and (run.plan_attempt or 1) == parent.attempt
+                and rejected_dataset_output(run, item.task_id)
+                for run in snapshot.experiment_executions or ()
+            ):
+                yield item
+
+    @staticmethod
     def _dataset_retry_parent(
         store: FileProductStore,
         snapshot: ConversationSnapshot,
         reference: ProjectTaskReference,
         correlation: TaskCorrelation,
     ) -> ExternalTaskState | None:
-        if reference.attempt <= 1 or not correlation.origin_run_id:
+        if not correlation.origin_run_id:
             return None
-        parent = reference.model_copy(update={"attempt": reference.attempt - 1})
         return next(
             (
                 item
-                for item in snapshot.external_tasks
-                if item.kind == "data_preparation"
-                and item.status in {"failed", "error", "terminated"}
+                for item in ConversationRuntime._dataset_retry_sources(
+                    store, snapshot, reference, correlation.cluster
+                )
+                if item.status != "succeeded"
                 and correlation.origin_run_id.startswith(
                     f"callback:{item.task_id}:{item.status}:"
                 )
-                and item.correlation
-                and item.correlation.type == "main"
-                and item.correlation.cluster == correlation.cluster
-                and item.correlation.execution == parent
-                and store.verify_task_correlation(item.correlation)
             ),
             None,
         )
@@ -5077,12 +5108,6 @@ class ConversationRuntime:
                 project, snapshot, turn_task_id, context
             )
             if origin_run_id and origin_run_id.startswith("callback:"):
-                correlation = TaskCorrelation(
-                    conversation_id=conversation_id,
-                    task_kind="data_preparation",
-                    cluster=cluster,
-                    origin_run_id=origin_run_id,
-                )
                 for task in project.plan.tasks:
                     if not task.requires_dataset_studio:
                         continue
@@ -5101,8 +5126,13 @@ class ConversationRuntime:
                         task_id=task.id,
                         attempt=retry.plan_attempt,
                     )
-                    if self._dataset_retry_parent(
-                        store, snapshot, reference, correlation
+                    if any(
+                        origin_run_id.startswith(
+                            f"callback:{item.task_id}:{item.status}:"
+                        )
+                        for item in self._dataset_retry_sources(
+                            store, snapshot, reference, cluster
+                        )
                     ):
                         submission_target = reference
                         break
@@ -5500,6 +5530,20 @@ class ConversationRuntime:
         project, snapshot = await self._active_plan_snapshot(
             conversation_id, context, "record_plan_task"
         )
+        if (
+            update.attempt > 1
+            and (latest := self._plan_attempt(snapshot, project, update.task_id))
+            and update.attempt == (latest.plan_attempt or 1) + 1
+            and latest.state
+            in {"queued", "preparing", "waiting_platform", "waiting_analysis"}
+            and dataset_studio_succeeded(latest, snapshot)
+            and (active := self._active.get(conversation_id))
+        ):
+            # Consecutive tool calls can precede projection of the failed ledger row.
+            await self._sync_sdk_progress(active, self._store(conversation_id))
+            project, snapshot = await self._active_plan_snapshot(
+                conversation_id, context, "record_plan_task"
+            )
         return update_plan_task(content, project, snapshot, update)
 
     async def validate_native_evaluation_submission(
@@ -7304,24 +7348,12 @@ class ConversationRuntime:
                 for run_id, turn in (snapshot.task_runs or {}).items()
                 if turn.task_id in turns
             }
-            retry_callbacks = ()
-            if attempt > 1:
-                previous_attempt = ProjectTaskReference(
-                    project_id=project.project_id,
-                    task_id=run.task_id,
-                    attempt=attempt - 1,
-                    plan_sequence=project.plan_sequence,
+            retry_callbacks = tuple(
+                f"callback:{task.task_id}:{task.status}:"
+                for task in self._dataset_retry_sources(
+                    store, snapshot, reference, project.cluster
                 )
-                retry_callbacks = tuple(
-                    f"callback:{task.task_id}:{task.status}:"
-                    for task in snapshot.external_tasks
-                    if task.kind == "data_preparation"
-                    and task.status in {"failed", "error", "terminated"}
-                    and task.correlation is not None
-                    and task.correlation.execution == previous_attempt
-                    and task.correlation.cluster == project.cluster
-                    and store.verify_task_correlation(task.correlation)
-                )
+            )
             correlation = None
             receipt_workflow_id = None
             receipt = None
@@ -10984,6 +11016,16 @@ class ConversationRuntime:
             in {"credentials_required", "storage_unavailable", "missing_output"},
         }
 
+    async def _observation_snapshot(
+        self, conversation_id: str, context: RequestContext
+    ) -> ConversationSnapshot:
+        """Authorize a panel read without rehydrating chat or scheduling recovery."""
+        store = await self._authorized_store(conversation_id, context)
+        snapshot = await self._load_saved_snapshot(
+            conversation_id, store, context, recover_inputs=False
+        )
+        return await self._project_execution_status(snapshot, store)
+
     async def get_project_observations(
         self,
         conversation_id: str,
@@ -10992,7 +11034,7 @@ class ConversationRuntime:
         *,
         plan_sequence: int | None = None,
     ) -> ObservationOverview:
-        snapshot = await self.get_snapshot(conversation_id, context)
+        snapshot = await self._observation_snapshot(conversation_id, context)
         historical = (
             snapshot.project is not None
             and plan_sequence is not None
@@ -11078,18 +11120,18 @@ class ConversationRuntime:
                     ).values()
                     if (run := self._plan_attempt(snapshot, snapshot.project, task_id))
                 }
+                round_run_ids = {
+                    run.run_id
+                    for run in snapshot.experiment_executions or ()
+                    if run.project_id == project_id
+                    and run.plan_sequence == snapshot.project.plan_sequence
+                }
                 nodes = []
                 for node in overview.nodes:
                     attempts = []
                     for row in rows:
                         if (
-                            row["training_run"]
-                            not in {
-                                run.run_id
-                                for run in snapshot.experiment_executions or ()
-                                if run.project_id == project_id
-                                and run.plan_sequence == snapshot.project.plan_sequence
-                            }
+                            row["training_run"] not in round_run_ids
                             or task_stages.get(row["node"], row["node"]) != node.id
                         ):
                             continue
@@ -11282,7 +11324,21 @@ class ConversationRuntime:
         *,
         report_version_id: str | None = None,
     ) -> ObservationReportDetails:
-        snapshot = await self.get_snapshot(conversation_id, context)
+        snapshot = await self._observation_snapshot(conversation_id, context)
+        return await self._observation_report(
+            snapshot, project_id, node_id, analysis_job_id, context, report_version_id
+        )
+
+    async def _observation_report(
+        self,
+        snapshot: ConversationSnapshot,
+        project_id: str,
+        node_id: str,
+        analysis_job_id: str | None,
+        context: RequestContext,
+        report_version_id: str | None,
+    ) -> ObservationReportDetails:
+        conversation_id = snapshot.conversation_id
         if self.versions is None:
             raise FileNotFoundError("Observation stage report is unavailable")
 
@@ -11541,11 +11597,41 @@ class ConversationRuntime:
         *,
         bound_scope: DashboardContext | None = None,
     ) -> DashboardView:
-        snapshot = await self.get_snapshot(conversation_id, context)
-        if snapshot.project is None or snapshot.project.project_id != project_id:
+        scope, template, _ = await self._dashboard_binding(
+            conversation_id, project_id, query, context, bound_scope
+        )
+        return DashboardView(
+            context=scope,
+            template=template,
+            catalog=dashboard_catalog(scope, template),
+            unavailable_reason=None
+            if template
+            else "No dashboard template is registered",
+        )
+
+    async def _dashboard_binding(
+        self,
+        conversation_id: str,
+        project_id: str,
+        query: DashboardQuery,
+        context: RequestContext,
+        bound_scope: DashboardContext | None,
+    ) -> tuple[DashboardContext, DashboardTemplate | None, ConversationSnapshot | None]:
+        snapshot = None
+        if bound_scope and self._preparations:
+            # A published run owns its execution state independently of chat history.
+            owner = await asyncio.to_thread(
+                self._preparation_owner, conversation_id, context
+            )
+            project = await self._plan_io(self._preparations.store.project, owner)
+        else:
+            snapshot = await self._observation_snapshot(conversation_id, context)
+            project = snapshot.project
+        if project is None or project.project_id != project_id:
             raise FileNotFoundError("Project is not bound to this conversation")
         if bound_scope is None:
-            active_sequence = snapshot.project.plan_sequence
+            assert snapshot is not None
+            active_sequence = project.plan_sequence
             snapshot = observation_round(
                 snapshot,
                 project_id,
@@ -11559,11 +11645,12 @@ class ConversationRuntime:
             )
             current = current and snapshot.project.plan_sequence == active_sequence
             if scope.stage_type in {"eval", "init"} and scope.task_id:
+                submitted = await asyncio.to_thread(
+                    self._store(conversation_id).load_pipeline_runs
+                )
                 pipelines = [
                     run
-                    for run in self._store(conversation_id)
-                    .load_pipeline_runs()
-                    .values()
+                    for run in submitted.values()
                     if run.task_id == scope.task_id
                     and run.conversation_id == conversation_id
                     and run.submission_status == "submitted"
@@ -11584,6 +11671,8 @@ class ConversationRuntime:
                 bound_scope.project_id != project_id
                 or bound_scope.conversation_id != conversation_id
                 or bound_scope.project_node_id != query.project_node_id
+                or bound_scope.graph_run_id != query.graph_run_id
+                or bound_scope.phase != "flywheel"
             ):
                 raise PermissionError("Dashboard execution scope mismatch")
             scope, current = bound_scope, False
@@ -11592,14 +11681,7 @@ class ConversationRuntime:
         )
         if template and template.metrics:
             scope = scope.model_copy(update={"metrics": template.metrics})
-        return DashboardView(
-            context=scope,
-            template=template,
-            catalog=dashboard_catalog(scope, template),
-            unavailable_reason=None
-            if template
-            else "No dashboard template is registered",
-        )
+        return scope, template, snapshot
 
     async def get_project_dashboard_state(
         self,
@@ -11610,10 +11692,10 @@ class ConversationRuntime:
         *,
         bound_scope: DashboardContext | None = None,
     ) -> DashboardContext:
-        view = await self.get_project_dashboard(
-            conversation_id, project_id, query, context, bound_scope=bound_scope
+        scope, _, _ = await self._dashboard_binding(
+            conversation_id, project_id, query, context, bound_scope
         )
-        return view.context
+        return scope
 
     async def register_project_dashboard(
         self,
@@ -11696,10 +11778,9 @@ class ConversationRuntime:
         limit: int = 1000,
         bound_scope: DashboardContext | None = None,
     ) -> SeriesPage:
-        view = await self.get_project_dashboard(
+        scope = await self.get_project_dashboard_state(
             conversation_id, project_id, query, context, bound_scope=bound_scope
         )
-        scope = view.context
         if (
             "getMetrics" not in scope.capabilities
             or not scope.run_id
@@ -11736,17 +11817,16 @@ class ConversationRuntime:
         bound_scope: DashboardContext | None = None,
         bound_report: DashboardReport | None = None,
     ) -> DashboardReport:
-        view = await self.get_project_dashboard(
-            conversation_id, project_id, query, context, bound_scope=bound_scope
+        scope, _, snapshot = await self._dashboard_binding(
+            conversation_id, project_id, query, context, bound_scope
         )
-        scope = view.context
         if scope.phase == "flywheel":
             if bound_report is None:
                 raise FileNotFoundError("This attempt has no registered report data")
             return bound_report
+        assert snapshot is not None
         report_id = scope.report_version_id
         if report_id is None and scope.run_id:
-            snapshot = await self.get_snapshot(conversation_id, context)
             selected = next(
                 (
                     r
@@ -11761,8 +11841,8 @@ class ConversationRuntime:
                 report_id = selected.registered_report_ids[-1]
             elif selected:
                 raise FileNotFoundError("This attempt has no registered report")
-        details = await self.get_project_observation_report(
-            conversation_id,
+        details = await self._observation_report(
+            snapshot,
             project_id,
             scope.project_node_id,
             scope.analysis_job_id,
@@ -11771,7 +11851,6 @@ class ConversationRuntime:
         )
         data = details.model_dump(mode="json")
         if self.versions and details.report_version_ids:
-            snapshot = await self.get_snapshot(conversation_id, context)
             documents, unavailable = await asyncio.to_thread(
                 dashboard_report_documents,
                 self.versions,
@@ -11799,15 +11878,12 @@ class ConversationRuntime:
         context: RequestContext,
     ) -> SeriesPage:
         snapshot = observation_round(
-            await self.get_snapshot(conversation_id, context), project_id, run_id=run_id
+            await self._observation_snapshot(conversation_id, context),
+            project_id,
+            run_id=run_id,
         )
         assert snapshot.project is not None
-        overview = await self.get_project_observations(
-            conversation_id,
-            project_id,
-            context,
-            plan_sequence=snapshot.project.plan_sequence,
-        )
+        overview = project_observations(snapshot, project_id)
         binding = next(
             (
                 b
@@ -11862,6 +11938,7 @@ class ConversationRuntime:
                 "Unknown training metrics: " + ", ".join(key[:128] for key in ignored)
             )
         page = await self._train_observer.series(
+            conversation_id=conversation_id,
             project_id=project_id,
             config_version=config_version,
             binding=binding,

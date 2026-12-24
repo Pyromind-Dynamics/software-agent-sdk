@@ -14,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from pyromind_agent_server.echomind_dashboard_metrics import freeze_dashboard_metrics
 from pyromind_agent_server.echomind_dataset_runtime import DatasetWorkflowConfig
 from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_graph_runs import (
@@ -38,6 +39,10 @@ from pyromind_agent_server.echomind_projects import (
     ProjectNotFoundError,
     ProjectRecord,
     ProjectStore,
+)
+from pyromind_agent_server.echomind_release_versions import (
+    DraftProjectStore,
+    ReleaseVersions,
 )
 from pyromind_agent_server.echomind_runtime_contracts import RuntimeStageContext
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
@@ -71,6 +76,7 @@ from pyromind_runtime.domain.graph_repair import (
     RuntimeGraphRepairChanges,
 )
 from pyromind_runtime.domain.native_evaluation import FrozenNativeEvaluation
+from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.sft_reader import training_reader
 from pyromind_runtime.domain.storage_paths import (
     StoragePathError,
@@ -341,6 +347,49 @@ class PublicationStore:
         write_model(self._active_release_path(persisted.project_id), active)
         return active
 
+    def publish_project(
+        self,
+        graph: PublishedGraph,
+        store: ProjectStore,
+        previous: ProjectInfo,
+        *,
+        working: ProjectInfo,
+        published_by: str,
+        summary: str,
+        dashboard_ids: dict[str, str],
+        source_version: int | None = None,
+    ) -> None:
+        pointer = self._active_release_path(graph.project_id)
+        before = read_model(pointer, ActiveRelease) if pointer.exists() else None
+        frozen = _with_lifecycle(
+            working, lifecycle="frozen", active_release_id=graph.release_id
+        )
+        self.activate(graph)
+        try:
+            store.save(frozen)
+            if graph.publication_mode == "production":
+                versions = ReleaseVersions(self.projects_root, graph.project_id)
+                versions.record(
+                    release_id=graph.release_id,
+                    published_by=published_by,
+                    published_at=_utc_now(),
+                    summary=summary.strip()
+                    or ("更新执行方案" if versions.history().versions else "首次发布"),
+                    dashboard_ids=dashboard_ids,
+                    dashboard_metrics=freeze_dashboard_metrics(
+                        graph, frozen.project, store.conversations_dir
+                    ),
+                    source_version=source_version,
+                )
+        except Exception:
+            if before is None:
+                pointer.unlink(missing_ok=True)
+            else:
+                write_model(pointer, before)
+            store.save(previous)
+            raise
+        archive_release(self.projects_root, graph)
+
     def load(self, *, project_id: str, release_id: str) -> PublishedGraph:
         path = self._release_graph_path(project_id, release_id)
         if not path.is_file():
@@ -592,6 +641,14 @@ class ProjectPublicationService:
         return _with_runtime_draft_updates(draft)
 
     def _debug_adoption_path(self, project: ProjectInfo) -> Path:
+        if (
+            isinstance(self.project_store, DraftProjectStore)
+            and canonical_uuid(project.project.project_id, kind="project")
+            == self.project_store.versions.project_id
+        ):
+            return self.project_store.versions.directory / (
+                f"draft-adoption-{self.project_store.draft_id}.json"
+            )
         return project_directory(self.projects_root, project.project.project_id) / (
             "adopted_debug_execution.json"
         )
@@ -810,7 +867,11 @@ class ProjectPublicationService:
         expected_contract_sha256: str | None = None,
         validation_project_id: str | None = None,
         require_ready_resources: bool = False,
+        summary: str = "",
     ) -> PublishedGraph:
+        if isinstance(self.project_store, DraftProjectStore):
+            raise ProjectLifecycleError("请通过版本发布确认草稿。")
+        validate_persisted_payload(summary)
         if validation_project_id is not None and expected_contract_sha256 is None:
             raise ProjectLifecycleError("Review the runtime contract before publishing")
         if expected_contract_sha256 is not None and publication_mode != "production":
@@ -873,21 +934,23 @@ class ProjectPublicationService:
                         "先完成当前执行方案的 Inference 和 Tracer 搭建及健康检查。"
                     )
             published = self._get_or_build_snapshot(draft, published_by=published_by)
-            FileDashboardStore(self.project_store.conversations_dir).freeze_release(
+            dashboard_ids = FileDashboardStore(
+                self.project_store.conversations_dir
+            ).freeze_release(
                 project.project.conversation_id,
                 project_id,
                 published.release_id,
                 tuple(node.id for node in published.nodes),
             )
-            self.publication_store.activate(published)
-            self.project_store.save(
-                _with_lifecycle(
-                    project,
-                    lifecycle="frozen",
-                    active_release_id=published.release_id,
-                )
+            self.publication_store.publish_project(
+                published,
+                self.project_store,
+                project,
+                working=project,
+                published_by=published_by,
+                summary=summary,
+                dashboard_ids=dashboard_ids,
             )
-            archive_release(self.projects_root, published)
             return published
 
     def _compile_reviewed_execution(
@@ -944,6 +1007,8 @@ class ProjectPublicationService:
             )
             if project.project.lifecycle != "frozen":
                 raise ProjectLifecycleError("only frozen Projects can be reopened")
+            if ReleaseVersions(self.projects_root, project_id).draft() is not None:
+                raise ProjectLifecycleError("已有发布草稿，请先完成或放弃草稿。")
             self._require_no_active_run(project_id)
             return self.project_store.save(
                 _with_lifecycle(project, lifecycle="development")

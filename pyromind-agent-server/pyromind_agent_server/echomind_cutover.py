@@ -10,6 +10,7 @@ from pyromind_agent_server.echomind_deployment_release import (
 from pyromind_agent_server.echomind_development_lineage import archive_release
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_publication import PublicationStore, PublishedGraph
+from pyromind_agent_server.echomind_release_versions import ReleaseVersions
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlot, RuntimeSlotStore
 from pyromind_agent_server.echomind_storage import project_directory, read_model
 from pyromind_runtime.domain.base import utc_now
@@ -52,7 +53,12 @@ def require_paired_cutover(
         raise PairedCutoverConflict(
             "The active Project release needs ready runtime resources."
         )
-    _require_drained_tracer(projects_root, project_id, slot.tracer.resource_id)
+    require_drained_tracer(
+        projects_root,
+        project_id,
+        slot.tracer.resource_id,
+        release_id=release.release_id,
+    )
     try:
         return deployment_training_release(release, published_by=release.published_by)
     except DeploymentConflictError as exc:
@@ -114,12 +120,15 @@ def finish_cutover_release(
                 }
             )
         )
+    ReleaseVersions(projects.root, slot.project_id).follow_deployment(
+        previous_id, release_id
+    )
     archive_release(projects.root, published)
     slots.save(slot.model_copy(update={"deployment_previous_release_id": None}))
 
 
-def _require_drained_tracer(
-    projects_root: Path, project_id: str, tracer_id: str
+def require_drained_tracer(
+    projects_root: Path, project_id: str, tracer_id: str, *, release_id: str
 ) -> None:
     schedule = FileBatchScheduleStore(projects_root).load(project_id)
     if schedule is not None and any(
@@ -132,6 +141,8 @@ def _require_drained_tracer(
 
     archives = project_directory(projects_root, project_id) / "acquisition_archives"
     for simulation in AcquisitionSimulationStore(projects_root).list(project_id):
+        if simulation.status == "pending" and simulation.release_id == release_id:
+            raise PairedCutoverConflict("当前版本有已预留的采集任务，请稍后重试。")
         if simulation.tracer_resource_id != tracer_id:
             continue
         if simulation.status in {"feeding", "waiting_batch", "graph_started"} or (

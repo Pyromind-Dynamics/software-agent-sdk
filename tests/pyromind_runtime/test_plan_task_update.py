@@ -53,6 +53,9 @@ def project():
                         "stage_id": "tr",
                         "id": "train",
                         "name": "Train",
+                        "inputs": [
+                            {"name": "data", "task_id": "data", "output_name": "inputs"}
+                        ],
                         "outputs": [{"name": "final_model", "kind": "model"}],
                     },
                 ],
@@ -206,6 +209,51 @@ def test_retry_does_not_copy_platform_binding_or_results(project, snapshot):
     assert "platform_task_id" not in read_plan_tasks(text, project)[0]
     with pytest.raises(ValueError, match="Stale task"):
         update_plan_task(text, project, failed, data)
+
+
+def test_dataset_repair_requires_a_rejected_unused_receipt(project, snapshot):
+    failed = PlanTaskUpdate(
+        task_id="data",
+        plan_sequence=2,
+        business_status="failed",
+        decision="Expected all records but found only the sample",
+        evidence_paths=("/workspace/run77/verification.json",),
+    )
+    text, _ = update_plan_task(None, project, snapshot, failed)
+    retry = PlanTaskUpdate(
+        task_id="data", plan_sequence=2, attempt=2, business_status="in_progress"
+    )
+    (run,) = snapshot.experiment_executions
+    rejected = run.model_copy(update={"state": "failed"})
+    ready = snapshot.model_copy(update={"experiment_executions": (rejected,)})
+    _, result = update_plan_task(text, project, ready, retry)
+    assert result["attempt"] == 2 and "platform_task_id" not in result
+    with pytest.raises(ValueError, match="Cannot start attempt 3"):
+        update_plan_task(text, project, ready, retry.model_copy(update={"attempt": 3}))
+    with pytest.raises(ValueError, match="Cannot start"):
+        update_plan_task(None, project, ready, retry)
+    for changes in (
+        {"state": "succeeded"},
+        {"execution_outputs": {"inputs": "/workspace/run77/train.jsonl"}},
+        {"platform_task_ids": ("77", "78")},
+    ):
+        previous = rejected.model_copy(update=changes)
+        blocked = snapshot.model_copy(update={"experiment_executions": (previous,)})
+        with pytest.raises(ValueError, match="Cannot start"):
+            update_plan_task(text, project, blocked, retry)
+
+    train = run.model_copy(
+        update={
+            "task_id": "train",
+            "run_id": "p:train:1",
+            "stage_id": "tr",
+            "state": "waiting_platform",
+            "platform_task_id": "78",
+        }
+    )
+    consumed = snapshot.model_copy(update={"experiment_executions": (rejected, train)})
+    with pytest.raises(ValueError, match="already used downstream"):
+        update_plan_task(text, project, consumed, retry)
 
 
 def test_large_project_receipt_preserves_execution_handoff():

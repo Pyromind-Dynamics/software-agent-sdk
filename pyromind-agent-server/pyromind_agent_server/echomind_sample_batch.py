@@ -1,6 +1,6 @@
 """Prepare the selected Storage range for an EchoMind GraphRun."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -66,6 +66,73 @@ def preview_training_plan(
             save_steps=None,
             checkpoints=None,
         )
+
+
+def prepare_quick_debug_inputs(
+    release: PublishedGraph,
+    *,
+    inputs: dict[str, object],
+    request_id: str,
+    limit: int,
+    conversation_id: str,
+    storage: object,
+) -> dict[str, object]:
+    preview_training_plan(release, limit, "quick")
+    train = next(node for node in release.nodes if node.type == "train")
+    datasets = [node for node in release.nodes if node.type == "dataset"]
+    if train.executor != "train_runtime" or len(datasets) > 1:
+        raise ValueError("快速调试需要标准训练节点及唯一批次输入，请选择完整复现。")
+    port = train.inputs.get("train_dataset")
+    if datasets:
+        dataset = datasets[0]
+        if (
+            not port
+            or port.binding.kind != "node_output"
+            or port.binding.node_id != dataset.id
+        ):
+            raise ValueError("快速调试需要 Train 读取本次 Dataset 的输出。")
+        port = dataset.inputs.get("source_batch")
+    if not port or port.binding.kind != "run_input" or not port.binding.name:
+        raise ValueError("快速调试需要可替换的批次输入，请选择完整复现。")
+    name = port.binding.name
+    source = inputs.get(name)
+    if not isinstance(source, str):
+        raise ValueError("请提供快速调试的数据源路径。")
+    selection = BatchSampleProgress(source_path=source, offset=0, limit=limit)
+    path = PurePosixPath(selection.source_path)
+    if not datasets and path.suffix.lower() != ".jsonl":
+        raise ValueError("直连训练需要带标签的 JSONL 文件。")
+    for node in release.nodes:
+        validation = node.inputs.get("validation_dataset")
+        holdout = validation.binding.value if validation else None
+        if validation and validation.binding.kind == "run_input":
+            holdout = inputs.get(validation.binding.name or "")
+        fixed = (
+            node.config.get("direct_validation_dataset"),
+            node.config.get("fixed_validation_path"),
+            holdout,
+        )
+        for item in fixed:
+            if isinstance(item, str) and PurePosixPath(item).is_relative_to(path):
+                raise ValueError("快速调试的训练批次不能包含固定验证集。")
+    output_root = (
+        f"/workspace/.pyromind-agent/{UUID(conversation_id).hex}/project-batches/"
+        f"debug/{UUID(request_id)}"
+    )
+    prepared = materialize_sample_batch(
+        storage=storage,
+        source_path=selection.source_path,
+        output_root=output_root,
+        offset=selection.offset,
+        limit=selection.limit,
+        train_fields=None if datasets else train.config.get("direct_train_fields"),
+    )
+    prepared = normalize_workspace_path(prepared)
+    if PurePosixPath(output_root) not in PurePosixPath(prepared).parents or (
+        not datasets and not prepared.lower().endswith(".jsonl")
+    ):
+        raise ValueError("调试批次未写入本次请求的独立目录。")
+    return {**inputs, name: prepared}
 
 
 class BatchSampleRequest(BaseModel):

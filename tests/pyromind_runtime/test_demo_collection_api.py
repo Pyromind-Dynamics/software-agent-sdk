@@ -21,7 +21,10 @@ from pyromind_agent_server.echomind_acquisition_runtime import AcquisitionPaused
 from pyromind_agent_server.echomind_acquisition_tasks import (
     EchoMindAcquisitionTaskManager,
 )
-from pyromind_agent_server.echomind_graph_runs import GraphRunStore
+from pyromind_agent_server.echomind_graph_runs import (
+    GraphRunExecutionMode,
+    GraphRunStore,
+)
 from pyromind_agent_server.echomind_projects import (
     ProjectGraph,
     ProjectInfo,
@@ -360,15 +363,24 @@ def sample_endpoint(project_client, monkeypatch):
     )
     runtime = Mock()
     runtime.recorded_workflow_storage.return_value = actor
-    monkeypatch.setattr(samples, "get_product_runtime", Mock(return_value=runtime))
+    monkeypatch.setattr(projects_api, "get_product_runtime", Mock(return_value=runtime))
 
-    def start(*, request_id, project, published, inputs, training_strategy):
+    def start(
+        *,
+        request_id,
+        project,
+        published,
+        inputs,
+        training_strategy,
+        execution_mode: GraphRunExecutionMode = "published",
+    ):
         return runs.create(
             project_id=project.project.project_id,
             release_id=published.release_id,
             release_digest=published.content_sha256,
             request_id=request_id,
             training_strategy=training_strategy,
+            execution_mode=execution_mode,
             trigger="manual",
             inputs=inputs,
         )
@@ -391,6 +403,98 @@ def sample_endpoint(project_client, monkeypatch):
         actor.materialize_sample_batch,
         release,
     )
+
+
+@pytest.mark.parametrize(
+    ("direct", "bound"), [(True, True), (True, False), (False, False)]
+)
+async def test_debug_samples_only_training_source(
+    sample_endpoint, acceptance_workflow, monkeypatch, direct, bound
+):
+    client, _, _, project, runs, prepare, release = sample_endpoint
+    record = project.project.model_copy(
+        update={"lifecycle": "development", "active_release_id": None}
+    )
+    ProjectStore(runs.projects_root).save(
+        ProjectInfo(
+            project=record,
+            graph=project.graph.model_copy(update={"lifecycle": "development"}),
+        )
+    )
+    release.publication_mode = "debug"
+    dataset = release.nodes[0]
+    dataset.id = "source"
+    holdout = "/workspace/fixed_eval.jsonl"
+    config = {
+        "train_runtime": {"workflow": acceptance_workflow},
+        "fixed_validation_path": holdout,
+    }
+    port = Mock(binding=Mock(kind="node_output", node_id="source"))
+    if direct:
+        release.nodes.clear()
+        config["direct_train_fields"] = {"image": "images"}
+        port = dataset.inputs["source_batch"]
+        prepare.side_effect = lambda **kw: kw["output_root"] + "/data/train.jsonl"
+    release.nodes.append(
+        Mock(
+            type="train",
+            executor="train_runtime",
+            config=config,
+            inputs={"train_dataset": port},
+        )
+    )
+    monkeypatch.setattr(
+        projects_api.ProjectPublicationService,
+        "prepare_debug",
+        Mock(return_value=release),
+    )
+    monkeypatch.setattr(
+        projects_api, "_refresh_runtime_access_for_request", AsyncMock()
+    )
+    factory = Mock()
+    runtime = Mock()
+    if bound:
+        factory.return_value = Mock(spec=SandboxEvaluationStorage)
+        factory.return_value.materialize_sample_batch = prepare
+        runtime.recorded_workflow_storage.return_value = None
+        monkeypatch.setattr(projects_api, "get_product_runtime", lambda _: runtime)
+        monkeypatch.setattr(projects_api, "build_bound_evaluation_storage", factory)
+    monkeypatch.setattr(projects_api, "_runtime_scheduler", samples._runtime_scheduler)
+    url = f"/api/echomind/projects/{record.project_id}/graph-runs/debug"
+    body = {
+        "request_id": str(uuid4()),
+        "expected_contract_sha256": release.content_sha256,
+        "training_strategy": "quick",
+        "sample_limit": 4,
+        "inputs": {"original_dataset": holdout},
+    }
+    assert (await client.post(url, json=body)).status_code == 422
+    source = "/workspace/train.jsonl" if direct else "/workspace/images"
+    body["inputs"]["original_dataset"] = source
+    for invalid in ({"sample_limit": 1001}, {"training_strategy": "published"}):
+        assert (await client.post(url, json={**body, **invalid})).status_code == 422
+    prepare.assert_not_called()
+    response = await client.post(url, json=body)
+    assert response.status_code == 202, response.text
+    assert response.json()["training_strategy"] == "quick"
+    assert response.json()["execution_mode"] == "debug"
+    if bound:
+        runtime.recorded_workflow_storage.assert_not_called()
+        assert factory.call_args.kwargs["write_prefixes"] == (
+            f"/.pyromind-agent/{record.conversation_id}/project-batches",
+        )
+    request = prepare.call_args.kwargs
+    assert request["source_path"] == source
+    assert request["limit"] == 4
+    assert request.get("train_fields") == config.get("direct_train_fields")
+    assert response.json()["inputs"]["original_dataset"].startswith(
+        f"/workspace/.pyromind-agent/{record.conversation_id}/project-batches/"
+        f"debug/{body['request_id']}/data"
+    )
+    assert config["fixed_validation_path"] == holdout
+    assert not runs.projects_root.joinpath(
+        record.project_id, "active_release.json"
+    ).exists()
 
 
 async def test_quick_sample_previews_before_collection_and_binds_strategy(
@@ -502,6 +606,21 @@ async def test_sample_range_keeps_release_inputs_and_reuses_started_run(
     assert (await client.post(url, json={**body, "offset": 5})).status_code == 409
     assert len(runs.list(project.project.project_id)) == 1
     assert prepare.call_count == 1
+
+
+async def test_bound_sample_unavailable_does_not_switch_storage(
+    sample_endpoint, monkeypatch
+):
+    client, url, body, project, runs, prepare, _ = sample_endpoint
+    monkeypatch.setattr(
+        projects_api,
+        "build_bound_evaluation_storage",
+        Mock(side_effect=EvaluationStorageUnavailableError("private platform error")),
+    )
+    response = await client.post(url, json=body)
+    assert response.status_code == 503 and "private" not in response.text
+    prepare.assert_not_called()
+    assert not runs.list(project.project.project_id)
 
 
 async def test_sample_error_does_not_start_or_switch_release(sample_endpoint):

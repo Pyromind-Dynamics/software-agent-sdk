@@ -603,6 +603,43 @@ def test_explicit_source_mapping_checks_multimodal_conversion(tmp_path, change):
             assert "line 1" in str(error)
 
 
+@pytest.mark.parametrize(("train_only", "prepared"), [(True, 5), (True, 6), (False, 5)])
+def test_train_only_preparation_cannot_hide_truncation(tmp_path, train_only, prepared):
+    verify = run_path(str(VERIFIER))["verify"]
+    source = tmp_path / "source.jsonl"
+    records = [
+        json.dumps({"question": str(i), "answer": "yes"}) + "\n" for i in range(6)
+    ]
+    source.write_text("\n".join(records))
+    output = tmp_path / "out"
+    output.mkdir()
+    manifest = output / "manifest.jsonl"
+    manifest.write_text("".join(records[:prepared]))
+    (output / "train_messages.jsonl").write_text(manifest.read_text() + records[0])
+
+    def check():
+        return verify(
+            source,
+            output,
+            None,
+            prepared_manifest=manifest,
+            train_fields={
+                "user_prompt_field": "question",
+                "assistant_response_field": "answer",
+            },
+            train_only=train_only,
+            allow_train_oversampling=True,
+        )
+
+    if train_only and prepared < len(records):
+        with pytest.raises(
+            ValueError, match="Prepared manifest dropped source records"
+        ):
+            check()
+    else:
+        assert check()["train_rows"] == prepared + 1
+
+
 def test_replay_limit_reports_actual_prepared_manifest_count(tmp_path):
     from pyromind_common.platform.recipe import _REPLAY_LIMIT
 

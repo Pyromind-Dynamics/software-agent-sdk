@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -181,19 +181,89 @@ def test_archive_and_recheck_before_release_after_authorization(completed_batch)
     assert len(calls) == 3 and archive.call_count == 4
 
 
+@pytest.mark.parametrize("status", ["failed", "canceled"])
+def test_finished_interrupted_batch_is_archived_and_retained(
+    completed_batch, tmp_path, monkeypatch, status
+):
+    service, simulation, run, archive, calls, runtime, path = completed_batch
+    runtime.admin_key = "private-admin" if status == "failed" else None
+    simulation = simulation.model_copy(
+        update={
+            "project_id": UUID(run.project_id).hex,
+            "requested_samples": 1,
+            "requested_rounds": 1,
+            "status": "succeeded",
+            "finished_at": datetime.now(UTC),
+            "release_id": run.release_id,
+        }
+    )
+    AcquisitionSimulationStore(tmp_path).save(simulation)
+    failure = (
+        RuntimeFailure(category="external", message="Training failed")
+        if status == "failed"
+        else None
+    )
+    run = run.model_copy(
+        update={"status": status, "outcome": status, "failure": failure}
+    )
+    GraphRunStore(tmp_path).save(run)
+    monkeypatch.setattr(service.report_service.store, "list_candidates", lambda _: [])
+    control, observed = Mock(), Mock()
+    monkeypatch.setattr(project_flywheel, "PlatformTracerBatchControl", control)
+    monkeypatch.setattr(project_flywheel, "observe_archived_batch", observed)
+    clock = 100
+    monkeypatch.setattr(project_flywheel, "monotonic", lambda: clock)
+
+    archive.side_effect = OSError("Storage unavailable")
+    service.poll()
+    service.poll()
+    archive.assert_called_once()
+    observed.assert_not_called()
+    assert not path.exists()
+
+    archive.side_effect = None
+    clock += 301
+    service.poll()
+    service.poll()
+    saved = read_model(path, BatchReceipt)
+    assert saved.status == "archived" and saved.released_at is None
+    assert saved.run_id == run.run_id and saved.release_id == run.release_id
+    assert archive.call_count == 2 and not calls
+    observed.assert_called_once()
+    control.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    "reason", ["failed_run", "other_tracer", "partial", "wrong_index"]
+    "reason",
+    [
+        "failed_run",
+        "pending_stop",
+        "other_tracer",
+        "other_release",
+        "partial",
+        "wrong_index",
+    ],
 )
 def test_unmatched_or_incomplete_batch_is_preserved(completed_batch, tmp_path, reason):
     service, simulation, run, archive, calls, runtime, path = completed_batch
     runtime.admin_key = "private-admin"
-    if reason == "failed_run":
-        failure = RuntimeFailure(category="external", message="Training failed")
+    if reason in {"failed_run", "pending_stop"}:
+        if reason == "pending_stop":
+            simulation = simulation.model_copy(
+                update={"status": "canceled", "finished_at": datetime.now(UTC)}
+            )
+        failure = RuntimeFailure(
+            category="external",
+            message="Training failed",
+            details={"cancellation_pending": reason == "pending_stop"},
+        )
         run = run.model_copy(
             update={"status": "failed", "outcome": "failed", "failure": failure}
         )
     elif reason == "other_tracer":
         simulation = simulation.model_copy(update={"tracer_resource_id": "other"})
+    elif reason == "other_release":
+        simulation = simulation.model_copy(update={"release_id": str(uuid4())})
     elif reason == "partial":
         simulation = simulation.model_copy(
             update={"completed_samples": 0, "completed_sample_ids": []}

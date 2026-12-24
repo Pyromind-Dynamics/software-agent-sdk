@@ -36,6 +36,10 @@ from pyromind_agent_server.evaluation_storage import (
     build_evaluation_storage,
 )
 from pyromind_common.platform.evaluation_assets import COPY_EVALUATION_ASSETS
+from pyromind_common.platform.sample_batch import (
+    sample_batch_command,
+    sampled_source_path,
+)
 from pyromind_common.tools.sandbox.definition import default_sandbox_image
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
@@ -330,6 +334,39 @@ class SandboxEvaluationStorage:
                 "Storage writes are restricted to authorized Project artifacts"
             )
         return storage_path
+
+    def materialize_sample_batch(
+        self,
+        *,
+        source_path: str,
+        output_root: str,
+        offset: int,
+        limit: int,
+        train_fields: dict[str, str] | None = None,
+    ) -> str:
+        target = self._write_path(output_root)
+        config = self.binding.config
+        command = sample_batch_command(
+            config.mount_root,
+            to_storage_api_path(source_path),
+            target,
+            offset,
+            limit,
+            train_fields=train_fields,
+        )
+        try:
+            _require_sandbox(self.client, config)
+        except StorageBindingBlocked as exc:
+            self._unavailable(str(exc))
+        try:
+            result = self.client.exec_command(config.sandbox_id, command, timeout=180)
+            if result.returncode != 0 or len(result.output) > 8192:
+                raise ValueError("Invalid sample batch response")
+        except Exception as exc:
+            raise EvaluationStorageUnavailableError("准备采集批次失败。") from exc
+        return sampled_source_path(
+            result.output, source_path=source_path, output_root=output_root
+        )
 
     def copy_report_assets(self, files: dict[str, str]) -> set[str]:
         entries = [

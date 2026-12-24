@@ -21,9 +21,12 @@ class BatchSchedules:
         self,
         store: BatchScheduleStore,
         runtime_factory: Callable[[str, str], BatchScheduleRuntime],
+        *,
+        publication_pending: Callable[[str], bool] | None = None,
     ) -> None:
         self.store = store
         self.runtime_factory = runtime_factory
+        self.publication_pending = publication_pending
 
     def get(self, project_id: str, owner_user_id: str) -> BatchScheduleState:
         state = self.store.load(project_id)
@@ -38,14 +41,19 @@ class BatchSchedules:
     ) -> BatchScheduleState:
         with self.store.lease(project_id):
             current = self.get(project_id, owner_user_id)
-            if any(item.status != "released" for item in current.receipts) and (
+            pending = [item for item in current.receipts if item.status != "released"]
+            if pending and (
                 config.source_manifest_uri != current.config.source_manifest_uri
                 or config.validation_dataset_uri
                 != current.config.validation_dataset_uri
             ):
-                raise ValueError(
-                    "Finish the current batch before changing data sources"
-                )
+                runtime = self.runtime_factory(project_id, owner_user_id)
+                for item in pending:
+                    if item.release_id == runtime.release_id:
+                        raise ValueError(
+                            "Finish the current batch before changing data sources"
+                        )
+                    self._previous_run(item, runtime)
             state = current.model_copy(
                 update={"config": config, "last_checked_at": None, "last_error": None}
             )
@@ -73,28 +81,39 @@ class BatchSchedules:
             state = state.model_copy(
                 update={"last_checked_at": now, "last_error": None}
             )
-            unfinished = next(
-                (item for item in state.receipts if item.status != "released"), None
-            )
-            if not state.config.enabled and unfinished is None:
+            pending = [item for item in state.receipts if item.status != "released"]
+            if not state.config.enabled and not pending:
                 state = state.model_copy(update={"status": "disabled"})
                 self.store.save(state)
                 return state
             try:
                 runtime = self.runtime_factory(project_id, owner_user_id)
+                unfinished = None
+                for item in pending:
+                    if item.release_id == runtime.release_id:
+                        unfinished = item
+                        break
+                    updated = self._advance_previous(state, item, runtime)
+                    if updated is not state:
+                        state = updated
+                        self.store.save(state)
                 if unfinished is not None:
                     state = self._advance(state, unfinished, runtime)
-                elif state.config.enabled:
+                elif not state.config.enabled:
+                    state = state.model_copy(update={"status": "disabled"})
+                elif self.publication_pending and self.publication_pending(project_id):
+                    raise BatchScheduleBlocked("等待新版本生效后再领取下一批。")
+                else:
                     self._preflight(runtime, state.config)
                     known = {
                         (item.tracer_resource_id, item.batch_id)
                         for item in state.receipts
                     }
-                    pending = sorted(runtime.list_ready(), key=lambda item: item.index)
+                    ready = sorted(runtime.list_ready(), key=lambda item: item.index)
                     batch = next(
                         (
                             item
-                            for item in pending
+                            for item in ready
                             if (runtime.tracer_resource_id, item.batch_id) not in known
                         ),
                         None,
@@ -121,6 +140,41 @@ class BatchSchedules:
             return state
 
     @staticmethod
+    def _previous_run(
+        receipt: BatchReceipt, runtime: BatchScheduleRuntime
+    ) -> BatchRunState:
+        if (
+            not receipt.claimed
+            or not receipt.run_id
+            or not receipt.release_id
+            or receipt.tracer_resource_id != runtime.tracer_resource_id
+            or receipt.status not in {"running", "releasing", "failed"}
+        ):
+            raise BatchScheduleBlocked("旧版本批次归属未确认，请先核对采集记录。")
+        run = runtime.find_run(receipt)
+        if run is None or run.run_id != receipt.run_id or run.status == "running":
+            raise BatchScheduleBlocked("无法确认旧版本批次已结束，请检查执行记录。")
+        return run
+
+    def _advance_previous(
+        self,
+        state: BatchScheduleState,
+        receipt: BatchReceipt,
+        runtime: BatchScheduleRuntime,
+    ) -> BatchScheduleState:
+        run = self._previous_run(receipt, runtime)
+        if run.status == "succeeded" and run.report_archived:
+            try:
+                return self._release(state, receipt, runtime)
+            except BatchScheduleBlocked:
+                # A retained, sealed batch can be released on a later poll.
+                pass
+        status = "releasing" if run.status == "succeeded" else "failed"
+        if receipt.status == status:
+            return state
+        return self._replace(state, receipt.model_copy(update={"status": status}))
+
+    @staticmethod
     def _preflight(runtime: BatchScheduleRuntime, config: BatchScheduleConfig) -> None:
         if not config.source_manifest_uri or not config.validation_dataset_uri:
             raise BatchScheduleBlocked(
@@ -144,6 +198,8 @@ class BatchSchedules:
             )
         observed = runtime.find_run(receipt)
         if observed is None:
+            if receipt.run_id:
+                raise BatchScheduleBlocked("未找到原批次执行记录，请先核对。")
             if not state.config.enabled:
                 raise BatchScheduleBlocked(
                     "An unsubmitted batch is retained while scheduling is disabled."
@@ -186,6 +242,14 @@ class BatchSchedules:
             raise BatchScheduleBlocked(
                 "Waiting for the candidate model and evaluation report to be archived."
             )
+        return self._release(state, receipt, runtime)
+
+    def _release(
+        self,
+        state: BatchScheduleState,
+        receipt: BatchReceipt,
+        runtime: BatchScheduleRuntime,
+    ) -> BatchScheduleState:
         runtime.release(receipt)
         receipt = receipt.model_copy(
             update={"status": "released", "released_at": datetime.now(UTC)}

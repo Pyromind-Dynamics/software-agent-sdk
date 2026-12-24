@@ -4,6 +4,7 @@ import logging
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from time import monotonic
 from uuid import UUID
 
 from filelock import FileLock, Timeout
@@ -14,9 +15,16 @@ from pyromind_agent_server.echomind_acquisition_runtime import (
     HttpTracerAcquisitionTransport,
 )
 from pyromind_agent_server.echomind_batch_archive import archive_tracer_batch
+from pyromind_agent_server.echomind_batch_completion import (
+    batch_run_finished,
+    matched_acquisition_batch,
+)
 from pyromind_agent_server.echomind_batch_schedule import PlatformBatchScheduleRuntime
 from pyromind_agent_server.echomind_deployments import build_manual_deployment_service
-from pyromind_agent_server.echomind_graph_runs import GraphRunStore
+from pyromind_agent_server.echomind_graph_runs import (
+    TERMINAL_GRAPH_RUN_STATUSES,
+    GraphRunStore,
+)
 from pyromind_agent_server.echomind_lifecycle import ProjectLifecycle
 from pyromind_agent_server.echomind_model_reports import GraphModelReportStore
 from pyromind_agent_server.echomind_platform_tracer import is_platform_tracer_script
@@ -25,6 +33,7 @@ from pyromind_agent_server.echomind_platform_tracer_batches import (
 )
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_publication import PublicationStore
+from pyromind_agent_server.echomind_release_versions import ReleaseVersions
 from pyromind_agent_server.echomind_run_lineage import (
     observe_archived_batch,
     reconcile_saved_report,
@@ -87,6 +96,7 @@ from pyromind_runtime.ports.storage import (
 
 logger = logging.getLogger(__name__)
 _REPORT_MAX_BYTES = 8 * 1024 * 1024
+_ARCHIVE_RETRY_SECONDS = 300
 
 
 class _CachedDocument(BaseModel):
@@ -121,6 +131,7 @@ class ProjectFlywheelServices:
         )
         self.schedule_store = FileBatchScheduleStore(projects_root)
         self.deployment_store = FileDeploymentStore(projects_root)
+        self._archive_retry_at: dict[Path, float] = {}
 
     def _context(self, project_id: str, context: RequestContext) -> RequestContext:
         project = self.projects.load(project_id, owner_user_id=context.user_id)
@@ -322,6 +333,9 @@ class ProjectFlywheelServices:
             lambda project_id, owner: self._batch_runtime(
                 project_id, replace(context, user_id=owner)
             ),
+            publication_pending=lambda pid: ReleaseVersions(
+                self.root, pid
+            ).publication_pending(),
         )
 
     def _batch_runtime(
@@ -416,51 +430,48 @@ class ProjectFlywheelServices:
             return
         runtime = None
         for run in reversed(GraphRunStore(self.root).list(project_id)):
-            if (
-                run.status != "succeeded"
-                or run.execution_mode != "published"
-                or run.trigger != "tracer_batch"
-                or run.source_tracer_resource_id != tracer.resource_id
-                or run.source_batch_id is None
-            ):
-                continue
             simulation = acquisitions.get(run.run_id)
-            if simulation is None:
-                continue
-            batch = simulation.batches.get(run.source_batch_id)
             if (
-                batch is None
-                or not batch.input_directory
-                or not set(batch.sample_ids).issubset(simulation.completed_sample_ids)
+                run.status not in TERMINAL_GRAPH_RUN_STATUSES
+                or run.source_batch_id is None
+                or simulation is None
             ):
                 continue
-            source = run.inputs.get("tracer_batch")
-            if (
-                not isinstance(source, dict)
-                or source.get("simulation_id") != simulation.simulation_id
-                or source.get("batch_id") != run.source_batch_id
-                or source.get("resource_id") != tracer.resource_id
-                or source.get("batch_index") != batch.index
-            ):
+            batch = matched_acquisition_batch(simulation, run)
+            if batch is None or not batch.input_directory:
                 continue
             path = directory / f"{UUID(run.run_id)}.json"
+            if path in self._archive_retry_at:
+                continue
             try:
                 saved = read_model(path, BatchReceipt)
             except FileNotFoundError:
                 saved = None
-            if saved is not None and saved.status == "released":
+            if saved is not None and saved.status in {"archived", "released"}:
                 continue
-            candidate = next(
-                (
-                    item
-                    for item in self.report_service.catalog(project_id).candidates
-                    if item.run_id == run.run_id
-                    and item.checkpoint_status in {None, "completed"}
-                ),
-                None,
-            )
-            if candidate is None:
+            if not batch_run_finished(self.root, run):
                 continue
+            keep_source = run.status != "succeeded"
+            candidate = None
+            if keep_source:
+                if (
+                    simulation.status not in {"succeeded", "failed", "canceled"}
+                    or simulation.collecting_batch is not None
+                ):
+                    continue
+                self._archive_retry_at[path] = monotonic() + _ARCHIVE_RETRY_SECONDS
+            else:
+                candidate = next(
+                    (
+                        item
+                        for item in self.report_service.catalog(project_id).candidates
+                        if item.run_id == run.run_id
+                        and item.checkpoint_status in {None, "completed"}
+                    ),
+                    None,
+                )
+                if candidate is None:
+                    continue
             if runtime is None:
                 runtime = self._batch_runtime(project_id, context)
             if (
@@ -469,15 +480,16 @@ class ProjectFlywheelServices:
                 or runtime.published.publication_mode != "production"
             ):
                 return
-            if candidate.report_status in {"pending", "unavailable"}:
-                candidate = self.report_service.refresh(
-                    project_id, candidate.candidate_id, runtime.storage
-                )
-            if (
-                candidate.report_status not in {"ready", "invalid"}
-                or not candidate.metrics
-            ):
-                continue
+            if candidate is not None:
+                if candidate.report_status in {"pending", "unavailable"}:
+                    candidate = self.report_service.refresh(
+                        project_id, candidate.candidate_id, runtime.storage
+                    )
+                if (
+                    candidate.report_status not in {"ready", "invalid"}
+                    or not candidate.metrics
+                ):
+                    continue
             receipt = BatchReceipt(
                 batch_id=run.source_batch_id,
                 batch_index=batch.index,
@@ -485,11 +497,12 @@ class ProjectFlywheelServices:
                 release_id=run.release_id,
                 run_id=run.run_id,
                 claimed=True,
-                status="releasing",
+                status="archived" if keep_source else "releasing",
                 created_at=run.created_at,
             )
             try:
                 self._archive_acquisition_batch(path, receipt, runtime, runtime.storage)
+                self._archive_retry_at.pop(path, None)
             except Exception as exc:
                 logger.warning(
                     "Tracer batch %s / %d could not be archived or released (%s)",
@@ -529,6 +542,9 @@ class ProjectFlywheelServices:
                     archive_directory,
                 )
 
+        if receipt.status == "archived":
+            verify_archive()
+            return
         if not runtime.admin_key:
             tracer = runtime.slot.tracer
             assert tracer is not None and tracer.endpoint
@@ -621,6 +637,10 @@ class ProjectFlywheelServices:
             return service.advance(project_id, deployment_id)
 
     def poll(self) -> None:
+        now = monotonic()
+        self._archive_retry_at = {
+            path: due for path, due in self._archive_retry_at.items() if due > now
+        }
         for path in sorted(self.root.glob("*/deployments.json")):
             project_id = path.parent.name
             try:

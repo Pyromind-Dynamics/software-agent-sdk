@@ -413,6 +413,32 @@ def checkpoint_training_source(monkeypatch):
     return source, binding, metrics, context, checkpoint, logs, requests, storage_reads
 
 
+@pytest.mark.parametrize("has_logs", [True, False])
+async def test_terminal_checkpoint_starts_with_logs_and_keeps_live_metrics(
+    checkpoint_training_source, monkeypatch, has_logs
+):
+    source, binding, metrics, context, _, _, _, reads = checkpoint_training_source
+    binding = binding.model_copy(update={"business_status": "canceled"})
+    started = asyncio.Event()
+    to_thread = asyncio.to_thread
+
+    async def checkpoint(*args):
+        started.set()
+        return await to_thread(*args)
+
+    async def read_logs(*args):
+        await asyncio.wait_for(started.wait(), 1)
+        return {"entries": [{"m": '{"step":1100,"loss":0.2}'}]} if has_logs else {}
+
+    monkeypatch.setattr(training_metric_source.asyncio, "to_thread", checkpoint)
+    monkeypatch.setattr(source, "_log_page", read_logs)
+    page = await source.read(binding, metrics, 0, 10, context)
+
+    assert [p.value for p in page.points] == ([0.2] if has_logs else [0.8, 0.6])
+    assert page.progress is not None and page.progress.source == "trainer_state"
+    assert len(reads) == 1
+
+
 @pytest.mark.parametrize("total", [2000, None, 0, True, "2000", 500])
 async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
     checkpoint_training_source, total
@@ -545,10 +571,12 @@ async def test_checkpoint_progress_rejects_mismatched_global_step(
     assert page.progress == TrainingProgress(current_step=20, source="task_log")
 
 
+@pytest.mark.parametrize("status", ["running", "succeeded"])
 async def test_slow_progress_read_does_not_hide_primary_metrics(
-    checkpoint_training_source, monkeypatch
+    checkpoint_training_source, monkeypatch, status
 ):
     source, binding, metrics, context, _, logs, _, _ = checkpoint_training_source
+    binding = binding.model_copy(update={"business_status": status})
     logs["entries"] = [{"m": '{"step":20,"loss":0.6}'}]
     monkeypatch.setattr(training_metric_source, "PROGRESS_READ_SECONDS", 0.001)
 

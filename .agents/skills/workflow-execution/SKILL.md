@@ -46,6 +46,9 @@ pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
    Runtime binds task IDs from receipts. Only legacy sessions without this
    tool need write/edit on the conversation's `public_data/workflowPLAN.json`.
    If recording fails, retry the ledger update without resubmitting the job.
+   If Runtime rejects an attempt, reconcile the latest execution and receipts
+   before retrying. Submit only after registration succeeds. Report any remaining
+   blocker without inferring a workbench reauthorization step from the rejection.
    On `WorkflowSubmissionUncertain`, use `client.studio.list_tasks_by_out_id(out_id)`
    and callbacks to reconcile the exact task. Multiple tasks can share an out_id.
    Never pick the first result or repeat an unconfirmed submission.

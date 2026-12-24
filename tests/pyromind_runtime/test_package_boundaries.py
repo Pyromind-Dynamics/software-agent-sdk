@@ -271,6 +271,12 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     workflow = (skills / "workflow-execution/SKILL.md").read_text()
     assert "record_plan_task" in planning and "record_plan_task" in workflow
     assert "get_project_assets" in workflow
+    assert "without inferring a workbench reauthorization step" in workflow
+    dataset = (skills / "data-processing/SKILL.md").read_text()
+    assert "独立小样路径" in dataset and "run_pipeline_locally" in dataset
+    assert "原始全量路径" in dataset and "prepare_pipeline" in dataset
+    assert "当前尝试登记 `business_status=failed`" in dataset
+    assert "同一任务登记 `attempt+1` 和 `business_status=in_progress`" in dataset
     assert (
         "看板由 Stage Report Agent 负责"
         in (skills / "stage-dashboard/SKILL.md").read_text()

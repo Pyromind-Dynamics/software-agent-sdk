@@ -40,6 +40,8 @@ from pyromind_agent_server.echomind_publication import (
     compile_working_graph,
     validate_for_publication,
 )
+from pyromind_agent_server.echomind_release_management import ReleaseManager
+from pyromind_agent_server.echomind_release_versions import DraftProjectStore
 from pyromind_agent_server.echomind_runtime_slots import (
     RuntimeHealth,
     RuntimeSlot,
@@ -800,6 +802,8 @@ def _check_cutover_recovery(
         template.model_copy(update={"id": "later-research-dashboard"}),
     )
 
+    manager = ReleaseManager(projects, project)
+    assert manager.catalog().active_version == 1
     stage_cutover_release(projects, revised, fixed.release_id)
     assert publications.load_active(project_id) == fixed
     assert (
@@ -876,6 +880,34 @@ def _check_cutover_recovery(
         publications.load(project_id=project_id, release_id=fixed.release_id) == fixed
     )
     assert (path.read_bytes(), path.stat().st_mtime_ns) == original_file
+    assert manager.catalog().active_version == 1
+    assert manager.detail(1) == fixed
+    for base_version in (1, 2):
+        draft = manager.create(base_version, 1)
+        scoped = DraftProjectStore(projects, project_id, draft.draft_id)
+        service = ProjectPublicationService(projects.root, project_store=scoped)
+        review = service.runtime_contract_draft(draft.project)
+        result = manager.submit(
+            scoped,
+            published_by="42",
+            expected_base_version=base_version,
+            expected_contract_sha256=review.content_sha256,
+            validation_project_id=None,
+            summary="恢复执行方案",
+        )
+        assert isinstance(result, PublishedGraph)
+        assert manager.catalog().active_version == base_version + 1
+        assert slots.load(project_id).serving_inference == settled.serving_inference
+        for node in result.nodes:
+            if node.type in {"train", "evaluator"}:
+                assert node.inputs["base_model"].binding.name == SERVING_MODEL_INPUT
+    assert manager.detail(1) == fixed
+    assert (
+        dashboards.release_templates(
+            conversation_id, project_id, manager.detail(3).release_id
+        )
+        == bindings
+    )
     assert (
         dashboards.release_templates(conversation_id, project_id, fixed.release_id)
         == bindings

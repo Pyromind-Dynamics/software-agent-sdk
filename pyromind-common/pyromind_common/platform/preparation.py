@@ -862,6 +862,7 @@ def _local_dataset_failure(
         "must contain a string prompt",
         "missing source",
         "Sample duplicated across training or validation",
+        "Prepared manifest dropped source records",
         "Empty training split",
         "Fixed train-time validation has changed",
         "Fixed validation overlaps with this batch",
@@ -878,6 +879,7 @@ def _local_dataset_failure(
     if reason in {
         "Sample does not identify one source record",
         "Replay requires 1-5 manifest rows",
+        "Prepared manifest dropped source records",
         "Source image",
         "Source user_prompt_template",
         "Source records_path",
@@ -941,6 +943,38 @@ def _local_dataset_failure(
     )
 
 
+def _check_local_sample_source(
+    input_path: str, source_fields: Mapping[str, str] | None
+) -> None:
+    root = Path(WORKSPACE_ROOT).resolve()
+    source = (root / to_storage_api_path(input_path).lstrip("/")).resolve(strict=True)
+    source.relative_to(root)
+    if source.is_dir():
+        records = (source_fields or {}).get("records_path", "train.jsonl")
+        manifest = (source / records).resolve()
+        if Path(records).is_absolute() or not manifest.is_relative_to(source):
+            raise ValueError(
+                "Source records_path must stay inside the source directory"
+            )
+        source = manifest
+    if source.suffix.lower() != ".jsonl" or not source.is_file():
+        return
+    count = 0
+    with source.open("rb") as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            count += 1
+            if count > 5:
+                break
+    if not 1 <= count <= 5:
+        raise ValueError(
+            "Local Dataset input requires 1-5 manifest rows before prepare. "
+            "Pass a separate sample as input_path and remove any row limit "
+            "from the shared prepare script."
+        )
+
+
 def run_pipeline_locally(
     options: PipelineOptions,
     *,
@@ -994,6 +1028,8 @@ def _run_pipeline_locally(
         or not Path(WORKSPACE_ROOT).is_dir()
     ):
         raise ValueError("Local Dataset execution needs a fresh mounted run directory")
+    if options.prepare_script_path:
+        _check_local_sample_source(options.input_path, source_fields)
     staging.local.mkdir(parents=True)
     started = time.monotonic()
     _local_dataset_progress("recipe_preparation", started, staging.local)
