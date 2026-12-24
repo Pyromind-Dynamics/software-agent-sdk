@@ -157,7 +157,6 @@ def test_plan_submission_schema():
         "reward_approval_id",
         "baseline_run_id",
         "route_evidence",
-        "start_execution",
     }
     assert {"training_method", "reward_approval_id"}.isdisjoint(schema["required"])
     assert {"goal", "stages", "tasks"} <= set(
@@ -557,9 +556,9 @@ def test_preparation_policy_rejects_removed_checklist_fields(preparation_setup, 
         PreparationPolicy.model_validate({**policy.model_dump(), field: {}})
 
 
-@pytest.mark.parametrize("start_execution", [False, True])
+@pytest.mark.parametrize("running", [False, True])
 async def test_runtime_snapshot_restore_and_project_notification(
-    preparation_setup, ready_request, tmp_path, monkeypatch, start_execution
+    preparation_setup, ready_request, tmp_path, monkeypatch, running
 ):
     store, owner, policy = preparation_setup
     adapter = FakeAdapter()
@@ -596,8 +595,8 @@ async def test_runtime_snapshot_restore_and_project_notification(
                 context,
             )
         revision = await runtime.preparation_revision(owner.conversation_id, context)
-        if start_execution:
-            store_handle = runtime._store(owner.conversation_id)
+        store_handle = runtime._store(owner.conversation_id)
+        if running:
             store_handle.append(
                 ProductEvent(
                     conversation_id=owner.conversation_id,
@@ -618,26 +617,48 @@ async def test_runtime_snapshot_restore_and_project_notification(
                     },
                 )
             )
-            ready_request = ready_request.model_copy(update={"start_execution": True})
         result = await runtime.preparation_call(
             owner.conversation_id,
             "set_preparation_plan",
             ready_request.model_dump(mode="json"),
             replace(context, preparation_revision=revision),
         )
-        if start_execution:
-            assert result["phase"] == "executing"
-            project = store.project(owner)
-            assert project is not None
-            saved = runtime._store(owner.conversation_id).load_snapshot()
-            queued_ids = [task.get("task_id") for task in saved.experiment_queue or ()]
-            assert f"project-start:{project.project_id}" in queued_ids
-            assert "preparation-evidence:run-1" not in queued_ids
-            return
-        assert result == {"phase": "ready", "revision": 1}
+        assert result["phase"] == "ready" and result["revision"] == 1
+        assert result["approval_required"] is True
+        assert (
+            isinstance(result["message"], str) and "confirmation" in result["message"]
+        )
+        assert not store_handle.load_snapshot().experiment_queue
+        assert not store_handle.permits_tool("write")
+        if running:
+            with pytest.raises(ValueError, match="wait for queued requirements"):
+                await runtime.submit_command(
+                    owner.conversation_id,
+                    CreateProjectCommand(
+                        command_id="early", expected_preparation_revision=1
+                    ),
+                    context,
+                )
+            store_handle.append(
+                ProductEvent(
+                    conversation_id=owner.conversation_id,
+                    type="status.changed",
+                    payload={"status": "finished"},
+                    run_id="preparing",
+                )
+            )
         snapshot = await runtime.get_snapshot(owner.conversation_id, context)
         assert snapshot.preparation is not None
         assert snapshot.preparation.phase == "ready"
+        assert store.project(owner) is None and not adapter.external_task_notifications
+        with pytest.raises(PlanConflictError, match="preparation changed"):
+            await runtime.submit_command(
+                owner.conversation_id,
+                CreateProjectCommand(
+                    command_id="stale", expected_preparation_revision=0
+                ),
+                context,
+            )
         assert store.project(owner) is None and not adapter.external_task_notifications
         command = CreateProjectCommand(
             command_id="create", expected_preparation_revision=1
@@ -661,6 +682,8 @@ async def test_runtime_snapshot_restore_and_project_notification(
         )
         notification = adapter.external_task_notifications[-1][1]
         assert notification.kind == "project_start"
+        assert "The user approved" not in notification.hidden_text
+        assert "The Project is active." in notification.hidden_text
         assert "workflowPLAN.json" in notification.hidden_text
         assert (
             "held-out" in notification.hidden_text
@@ -887,6 +910,7 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
         profile,
         route_prefix="/v42",
         configuration_version=42,
+        replace_default_prompt=False,
         model_prompts=None,
         skill_allowlist=tuple(
             skill
@@ -939,6 +963,10 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                 conversation_id = response.json()["conversation_id"]
                 files = PiSessionFiles(root / conversation_id)
                 assert (
+                    files.load_session()["replace_default_prompt"]
+                    == version.replace_default_prompt
+                )
+                assert (
                     files.load_session()["product_instructions"]
                     == version.for_model(model).instructions
                 )
@@ -955,6 +983,7 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                     f"{profile.route_prefix}/{conversation_id}/snapshot"
                 )
                 assert refreshed.status_code == 200, refreshed.text
+                assert files.load_session()["replace_default_prompt"] is True
                 assert (
                     files.load_session()["product_instructions"]
                     == selected.instructions

@@ -425,12 +425,6 @@ def _evaluation_run_active(receipt: dict) -> bool:
     )
 
 
-_PLAN_TOOL_INSTRUCTIONS = """\
-Use update_plan for complex, multi-step work. Each call must contain the complete
-plan snapshot; keep at most one step in_progress, mark completed steps promptly,
-and do not use it for simple tasks.
-"""
-
 # Appended only when the execution plane is the platform Sandbox, where the
 # user's Storage is mounted and reading data is a local operation.
 _SANDBOX_SYSTEM_PROMPT = """
@@ -443,26 +437,8 @@ a platform task, write it under {root}/<dir>/<name> and pass that same path.
 Every dataset this session works on is a Storage path you can read directly.
 
 Platform task state comes from platform APIs, never from this workspace.
-With SDK access, query task and node status or logs using the SDK inspection
-reference in knowledge/sdk/agent-operations.mdx. Otherwise use the available
-inspect_workflow_task tool.
-Read business progress.json, report.json and bounded record tails directly in the
-known Storage run output directory. Use df_check_progress only when it is listed.
-Do not search the filesystem or Storage for platform task state; query its APIs.
-Business progress files do not establish a platform task's failure or termination.
-
-To show the user an image, HTML page, PDF, or another artifact, call
-get_storage_url on its paths and embed the returned URLs in your reply as
-Markdown. When delivering task outputs, including CSV, JSON, cleaned data and
-reports, resolve each requested artifact with get_storage_url and provide
-[descriptive filename](returned_url). Paste the URL exactly as returned,
-including its whole ?X-Amz-... query string: a link with the signature dropped
-returns 403, so never shorten it or reorder its parameters. Workspace paths such
-as public_data/... are supported: do not ask whether to copy an existing
-artifact to Storage just to deliver it, and do not move files unless requested.
-A sandbox path is not a download URL; never invent URLs. If resolution fails,
-report the actual failure and provide the verified path instead. Showing a file
-never depends on image support in your own model."""
+For downloadable artifacts, use get_storage_url when available and preserve
+the complete signed URL. Otherwise give the verified path."""
 
 
 _ACTOR_SYSTEM_PROMPT = """
@@ -3467,10 +3443,10 @@ class PiAdapter:
         if self._preparation_call is not None:
             descriptions = {
                 "set_preparation_plan": (
-                    "Use only for a requested project plan or authorized execution. "
-                    "Skip for data inspection, feasibility advice or examples alone. "
-                    "Save for review or set start_execution=true for an authorized "
-                    "run. Training plans require a completed "
+                    "Save a requested project plan for review. Execution requires "
+                    "separate confirmation in the UI. Skip for data inspection, "
+                    "feasibility advice or examples alone. Training plans require "
+                    "a completed "
                     "Studio Init in this conversation. Supply its baseline_run_id, "
                     "training_method and observed route_evidence. "
                     "Select kinds from the Skill's workflow catalog. "
@@ -4275,6 +4251,7 @@ class PiAdapter:
         for name in (
             "resource_scope",
             "product_instructions",
+            "replace_default_prompt",
             "command_allowlist",
             "delegated_roles",
         ):
@@ -5108,50 +5085,14 @@ class PiAdapter:
         started_at = time.perf_counter()
         tools = self._tool_specs(session)
         model = session.config["model"]
-        system_prompt = system_prompt_for_model(f"{model['provider']}/{model['id']}")
-        if any(tool["name"] == "update_plan" for tool in tools):
-            system_prompt += _PLAN_TOOL_INSTRUCTIONS
-        system_prompt += "\n" + str(session.config.get("product_instructions", ""))
+        system_prompt = system_prompt_for_model(
+            f"{model['provider']}/{model['id']}",
+            product_instructions=str(session.config.get("product_instructions", "")),
+            replace_default_prompt=session.config.get("replace_default_prompt") is True,
+            include_plan=any(tool["name"] == "update_plan" for tool in tools),
+        )
         if self._platform_sdk_enabled(session):
             system_prompt += "\n" + PLATFORM_SDK_INSTRUCTIONS
-            if self._sdk_local(session):
-                system_prompt += (
-                    "\nPrefer read, grep, find and inspect_inputs for local "
-                    "data. Explicitly use terminal "
-                    "mode=local for JSONL, hash, validation or file editing "
-                    "scripts without platform access. "
-                    "Use mode=sdk_local for offline helpers via "
-                    "$PYROMIND_SDK_PYTHON. These modes supply no "
-                    "platform credentials or signed task context. "
-                    "Use mode=platform for project_task_out_id, "
-                    "PYROMIND_PROJECT_EXECUTIONS, API calls and submissions. "
-                    "A managed Watch uses project_id:task_id:attempt as "
-                    "training_run and does not need out_id. Never "
-                    "retry a script just to add credentials. "
-                    "Keep platform submissions and mixed or unknown "
-                    "commands in the default mode. "
-                )
-            if self._sdk_read_enabled(session, "sdk_describe"):
-                system_prompt += (
-                    "\nUse sdk_describe before shell inspection. Batch all "
-                    "symbols, including helper and verifier definitions. "
-                    "Packaged definitions are static. Use sdk_local for "
-                    "live signatures or modified workspace files."
-                )
-            if self._sdk_read_enabled(session, "sdk_query"):
-                system_prompt += (
-                    "\nPrefer sdk_query for current context, batched node "
-                    "definitions, tasks and receipts. Use Init callbacks and "
-                    "receipts during preparation. For explicit status checks, "
-                    "use get_task with baseline_task_id from context. "
-                    "Reserve iteration_baseline for RL iterations of "
-                    "an active Project. Use local for file checks or sdk_local "
-                    "for offline staging. Only platform provides signed out_id "
-                    "values. Never query by out_id without the original value. "
-                    "Do not print environment variables to discover "
-                    "bindings. Query failures never prove a submission "
-                    "absent."
-                )
         if self._terminal_backend == "sandbox":
             system_prompt += _sandbox_system_prompt(
                 SandboxSettings.from_extra(session.extra).mount_path,
@@ -6861,10 +6802,12 @@ def _session_config(spec: SessionSpec) -> dict[str, Any]:
         model_id,
         base_url if isinstance(base_url, str) else None,
     )
+    thinking_level = spec.model_configuration.get("thinking_level")
     return {
         "session_id": spec.conversation_id,
         **({"resource_scope": spec.resource_scope} if spec.resource_scope else {}),
         "product_instructions": spec.product_instructions,
+        "replace_default_prompt": spec.replace_default_prompt,
         "profile_id": spec.profile_id,
         "command_allowlist": spec.command_allowlist,
         "tool_allowlist": spec.tool_allowlist,
@@ -6882,6 +6825,11 @@ def _session_config(spec: SessionSpec) -> dict[str, Any]:
                 {"base_url": base_url} if isinstance(base_url, str) and base_url else {}
             ),
             **({"api": api} if api is not None else {}),
+            **(
+                {"thinking_level": thinking_level}
+                if isinstance(thinking_level, str)
+                else {}
+            ),
             **({"context_window": context_window} if context_window else {}),
         },
         **(
@@ -6940,6 +6888,7 @@ def _restored_model_configuration(
         "base_url": model.get("base_url"),
         "api": model.get("api"),
         "context_window": model.get("context_window"),
+        "thinking_level": model.get("thinking_level"),
     }
     if require_api_key:
         configuration["api_key"] = _api_key({})

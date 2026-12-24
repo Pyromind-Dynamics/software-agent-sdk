@@ -110,7 +110,7 @@ def render_project_memory(
     plan = current.plan
     if plan:
         lines.append(
-            f"## Approved plan {current.plan_sequence}"
+            f"## Active plan {current.plan_sequence}"
             if active
             else "## Unapproved draft"
         )

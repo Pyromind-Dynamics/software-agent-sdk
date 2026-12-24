@@ -390,6 +390,7 @@ test("AgentSession resolves an uncovered workflow node through the knowledge ind
 
   const finishedEvents = events.filter((event) => event.kind === "run.finished");
   assert.equal(finishedEvents.length, 1, JSON.stringify({ events, requests }, null, 2));
+  assert.equal(requests[0]?.body.reasoning_effort, "high");
   assert.equal(finishedEvents[0]!.payload.workflow_dsl, workflowDsl);
   assert.equal(typeof finishedEvents[0]!.payload.checkpoint_entry_id, "string");
   const assistantStarts = events.filter((event) => event.kind === "message.started" && event.payload.role === "assistant");
@@ -641,6 +642,57 @@ test("a persistent length stop finishes as output_truncated, never completed", a
   assert.equal(requests[0]?.max_tokens, 256_000);
   assert.equal(requests[0]?.reasoning_effort, "high");
   assert.deepEqual(requests[0]?.thinking, { type: "enabled" });
+});
+
+test("model receives a preview and can page a custom tool result without a sandbox round trip", { timeout: 15000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-output-session-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, "skills"));
+  const rows = ["first", ...Array.from({ length: 300 }, (_, i) => "sample number " + i + " 图片"), "last"];
+  const replies: string[] = [];
+  const server = createServer(async (request, response) => {
+    const messages = (await readJson(request)).messages as JsonObject[];
+    const result = messages.at(-1)!;
+    if (result.role !== "tool") return sendToolCall(response, "query_rows", {}, "query");
+    replies.push(String(result.content));
+    const path = replies[0].match(/Full output: (\S+)/)?.[1];
+    if (replies.length === 1 && path) {
+      return sendToolCall(response, "read", { path, offset: 152, limit: 1 }, "page");
+    }
+    sendText(response, "Done");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const finished = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const runtime = new PiAgentRuntime({
+    async request(method: string) {
+      calls.push(method);
+      if (method === "tool.execute") return {
+        is_error: false, content: [{ type: "text", text: rows.join("\n") }], details: {},
+      };
+      return { allow: true };
+    },
+    emit(event: RunnerEvent) { if (event.kind === "run.finished") finished.resolve(); },
+  } as unknown as JsonlRpcPeer);
+  t.mock.method(process, "exit", () => undefined);
+  t.after(() => runtime.handle("close", {}));
+  await runtime.handle("start", {
+    session_id: "tool-output", workspace_root: root, terminal_backend: "sandbox",
+    session_path: join(root, "pi/session.jsonl"), skills_directory: join(root, "skills"), skill_roots: [],
+    system_prompt: "Look up a row.",
+    model: { provider: "openai", id: "custom-chat-model", api_key: "test-key",
+      base_url: "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/v1" },
+    tools: [{ name: "query_rows", description: "List rows.", input_schema: { type: "object", properties: {} } }],
+    tool_allowlist: ["query_rows", "read"],
+  });
+  await runtime.handle("prompt", { run_id: "lookup", content: [{ type: "text", text: "Look up." }] });
+  await finished.promise;
+  assert.equal(replies.length, 2, JSON.stringify(replies).slice(0, 250));
+  assert.match(replies[0], /^first[\s\S]+302 lines[\s\S]+last$/);
+  assert.doesNotMatch(replies[0], /sample number 150/);
+  assert.match(replies[1], /^sample number 150 图片/);
+  assert.ok(!calls.some(name => name.startsWith("sandbox.")));
 });
 
 test("business failures retain details through real hooks, events, persistence and legacy resume", async (context) => {

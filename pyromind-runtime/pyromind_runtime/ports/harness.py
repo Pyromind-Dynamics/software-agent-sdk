@@ -52,6 +52,8 @@ class SessionSpec(ContractModel):
     user_input_enabled: bool = False
     extra: JsonObject = Field(default_factory=dict)
     product_instructions: str = ""
+    # A complete product prompt replaces default guidance, keeping tool instructions.
+    replace_default_prompt: bool = False
     profile_id: str | None = None
     harness_id: str | None = None
     tool_allowlist: tuple[str, ...] | None = None

@@ -6,15 +6,16 @@ import { PiAgentRuntime, notificationSettled } from "../src/agent-runtime.js";
 import type { JsonObject } from "../src/protocol.js";
 import { eventually, fixture, frame, text } from "./fixtures/no-spin.js";
 
-async function verifyPreparationHandoff(t: TestContext, source: "prompt" | "notify") {
+async function verifyPreparationReview(t: TestContext, source: "prompt" | "notify") {
   t.mock.method(process, "exit", () => undefined);
   let submissions = 0;
   const f = await fixture(t, (_body, response) => {
+    if (f.requests.length === 2) return text(response, "Plan ready for review.");
     if (f.requests.length > 2) return text(response, '{"continue":false,"next_action":""}');
     response.writeHead(200, { "content-type": "text/event-stream" });
     frame(response, { role: "assistant", tool_calls: [{
       index: 0, id: `plan-${submissions}`, type: "function",
-      function: { name: "set_preparation_plan", arguments: '{"start_execution":true}' },
+      function: { name: "set_preparation_plan", arguments: '{"entry_task_id":"first"}' },
     }] });
     frame(response, {}, "tool_calls");
     response.end("data: [DONE]\n\n");
@@ -23,9 +24,7 @@ async function verifyPreparationHandoff(t: TestContext, source: "prompt" | "noti
     if (method === "preparation.version") return submissions;
     assert.equal(method, "tool.execute");
     assert.equal(params.tool_name, "set_preparation_plan");
-    const details = ++submissions === 1
-      ? { phase: "ready", execution_status: "blocked" }
-      : { phase: "executing", project_id: "project" };
+    const details = { phase: "ready", revision: ++submissions, approval_required: true };
     return { is_error: false, details, content: [{ type: "text", text: JSON.stringify(details) }] };
   });
   const runtime = new PiAgentRuntime(f.peer);
@@ -37,7 +36,7 @@ async function verifyPreparationHandoff(t: TestContext, source: "prompt" | "noti
   await runtime.handle("start", {
     ...f.config, preparation_dialogue: true, tool_allowlist: ["set_preparation_plan"],
     tools: [{ name: "set_preparation_plan", description: "Submit a plan", input_schema: {
-      type: "object", properties: { start_execution: { type: "boolean" } },
+      type: "object", properties: { entry_task_id: { type: "string" } },
     } }],
   });
   const notification = {
@@ -52,17 +51,17 @@ async function verifyPreparationHandoff(t: TestContext, source: "prompt" | "noti
     assert.deepEqual(await runtime.handle("notify", notification),
       { accepted: true, duplicate: true, completed: true, settled_status: "completed" });
   }
-  assert.equal(submissions, 2);
-  assert.equal(f.requests.length, 2, "no tool continuation or completion review under preparation permissions");
-  assert.equal(f.events.filter(e => e.kind === "tool.completed").length, 2);
+  assert.equal(submissions, 1);
+  assert.equal(f.requests.length, 2, "summarize once without an automatic completion review");
+  assert.equal(f.events.filter(e => e.kind === "tool.completed").length, 1);
   assert.deepEqual(f.events.find(e => e.kind === "run.finished")?.payload.outcome,
-    { status: "completed", stop_reason: "toolUse" });
+    { status: "completed", stop_reason: "stop" });
   assert.equal(await runtime.handle("session.has_pending_work", {}), false);
 }
 
 for (const source of ["prompt", "notify"] as const) {
-  test(`preparation ${source} yields to project_start only after activation succeeds`,
-    { timeout: 15_000 }, t => verifyPreparationHandoff(t, source));
+  test(`preparation ${source} summarizes the draft and waits for UI confirmation`,
+    { timeout: 15_000 }, t => verifyPreparationReview(t, source));
 }
 
 async function setup(t: TestContext, submit = false) {

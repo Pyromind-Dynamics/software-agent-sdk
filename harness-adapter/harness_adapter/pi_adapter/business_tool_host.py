@@ -29,17 +29,10 @@ from harness_adapter.pi_adapter.business_tools import (
 )
 from harness_adapter.pi_adapter.persistence import (
     PiSessionFiles,
-    SavedToolOutput,
     _atomic_json,
 )
 from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
-from harness_adapter.pi_adapter.tool_output import (
-    ToolOutputPolicy,
-    business_tool_output_id,
-    normalize_utf8_text,
-    resolve_tool_output_policy,
-    truncate_tool_content,
-)
+from harness_adapter.pi_adapter.tool_output import normalize_utf8_text
 from harness_adapter.tool_context import current_user_from_context
 from harness_adapter.version_tools import (
     ExecutionCall,
@@ -313,6 +306,8 @@ _LABEL_STUDIO_OPERATIONS: dict[str, tuple[str, type[_LabelStudioArgs], str]] = {
     ),
 }
 
+# Transport ceiling only. Pi owns the model-facing preview and page size.
+_MAX_FRAME_TEXT_BYTES = 50 * 1024
 _TRUNCATED_SUFFIX = "\n\n[output truncated: exceeded the runner frame budget]"
 # Observation details (e.g. directory entries) are only machine-readable
 # context; cap them well below the frame budget so the full response frame
@@ -1184,8 +1179,6 @@ class PyromindBusinessToolHost:
                 details=details,
             ).as_dict()
         if name == "validate_workflow_dsl":
-            policy = ToolOutputPolicy()
-            policy_source = "platform_default"
             reward = (
                 await self.project_reward(
                     context.conversation_id, context.request_context
@@ -1232,8 +1225,6 @@ class PyromindBusinessToolHost:
                     content=list(raw["content"]),
                     details=dict(raw["details"]),
                 ),
-                policy=policy,
-                policy_source=policy_source,
                 context=context,
                 tool_name=name,
                 tool_call_id=tool_call_id,
@@ -1277,12 +1268,6 @@ class PyromindBusinessToolHost:
                 ),
             )
         tool = factory(context)
-        policy = resolve_tool_output_policy(tool.meta)
-        policy_source = (
-            "tool_meta"
-            if tool.meta is not None and "output_policy" in tool.meta
-            else "platform_default"
-        )
         action = tool.action_type.model_validate(arguments)
         if (
             self.execution_call is not None
@@ -1451,23 +1436,12 @@ class PyromindBusinessToolHost:
 
         if name in _READ_ONLY_TOOLS:
             result = await invoke()
-            response = await self._finalize_result(
-                result,
-                policy=policy,
-                policy_source=policy_source,
-                context=context,
-                tool_name=name,
-                tool_call_id=tool_call_id,
-            )
-            self._log_execution(name, context, started_at, response)
-            return response
-        lock = self._locks.setdefault(context.conversation_id, asyncio.Lock())
-        async with lock:
-            result = await invoke()
+        else:
+            lock = self._locks.setdefault(context.conversation_id, asyncio.Lock())
+            async with lock:
+                result = await invoke()
         response = await self._finalize_result(
             result,
-            policy=policy,
-            policy_source=policy_source,
             context=context,
             tool_name=name,
             tool_call_id=tool_call_id,
@@ -1566,105 +1540,69 @@ class PyromindBusinessToolHost:
     async def _finalize_result(
         result: BusinessToolResult,
         *,
-        policy: ToolOutputPolicy,
-        policy_source: str,
         context: ToolExecutionContext,
         tool_name: str,
         tool_call_id: str | None,
     ) -> dict[str, Any]:
         details = dict(_cap_details_size(result.details))
-        full_text = "".join(
-            normalize_utf8_text(text)
+        content = [
+            {**block, "text": normalize_utf8_text(block["text"])}
+            if block.get("type") == "text" and isinstance(block.get("text"), str)
+            else block
             for block in result.content
-            if block.get("type") == "text"
-            and isinstance((text := block.get("text")), str)
+        ]
+        text = "".join(
+            block["text"]
+            for block in content
+            if block.get("type") == "text" and isinstance(block.get("text"), str)
         )
-        output_id = business_tool_output_id(full_text)
-        truncation = truncate_tool_content(
-            result.content,
-            tool_name=tool_name,
-            output_id=output_id,
-            policy=policy,
-        )
-        if not truncation.truncated:
-            return BusinessToolResult(
-                is_error=result.is_error,
-                content=truncation.content,
-                details=details,
-                signals=result.signals,
-            ).as_dict()
+        encoded = text.encode()
+        if len(encoded) <= _MAX_FRAME_TEXT_BYTES:
+            return replace(result, content=content, details=details).as_dict()
 
-        saved = None
-        persistence_failed = False
+        # The runner reads the conversation's private output directly. Keep
+        # the ends in the RPC frame so failures still have usable diagnostics.
+        digest = hashlib.sha256(encoded).hexdigest()
+        path = None
         try:
             saved = await asyncio.to_thread(
-                PiSessionFiles(context.workspace_root).save_business_tool_output,
-                full_text,
+                PiSessionFiles(context.workspace_root).save_business_tool_output, text
             )
-            if saved.sha256 != output_id:
+            if saved.sha256 != digest:
                 raise RuntimeError("saved tool output hash does not match its content")
-            await _publish_tool_output_to_execution_workspace(saved, context)
+            path = saved.relative_path
         except Exception:
-            saved = None
-            persistence_failed = True
             logger.warning(
-                "Could not persist truncated business tool output "
-                "conversation_id=%s tool_name=%s tool_call_id=%s sha256=%s",
+                "Could not persist tool output conversation_id=%s "
+                "tool_name=%s tool_call_id=%s",
                 context.conversation_id,
                 tool_name,
                 tool_call_id,
-                output_id,
                 exc_info=True,
             )
-            truncation = truncate_tool_content(
-                result.content,
-                tool_name=tool_name,
-                output_id=output_id,
-                policy=policy,
-                full_output_available=False,
-            )
 
+        location = f"Full output: {path}" if path else "Full output unavailable"
+        marker = f"\n[{location}]\n"
+        edge = (_MAX_FRAME_TEXT_BYTES - len(marker.encode())) // 2
+        inline = (
+            encoded[:edge].decode(errors="ignore")
+            + marker
+            + encoded[-edge:].decode(errors="ignore")
+        )
         details["output_truncation"] = {
             "truncated": True,
-            "original_chars": truncation.original_chars,
-            "original_bytes": truncation.original_bytes,
-            "retained_chars": truncation.retained_chars,
-            "retained_bytes": truncation.retained_bytes,
-            "omitted_chars": truncation.omitted_chars,
-            "omitted_bytes": truncation.omitted_bytes,
-            "original_lines": truncation.original_lines,
-            "triggered_by": truncation.triggered_by,
-            "invalid_unicode_replacements": (truncation.invalid_unicode_replacements),
-            "sha256": output_id,
-            "path": saved.relative_path if saved is not None else None,
-            "persistence_failed": persistence_failed,
+            "original_bytes": len(encoded),
+            "original_lines": text.count("\n") + int(not text.endswith("\n")),
+            "retained_bytes": len(inline.encode()),
+            "sha256": digest,
+            "path": path,
+            "persistence_failed": path is None,
         }
-        logger.info(
-            "pi.business_tool_output_truncated conversation_id=%s tool_name=%s "
-            "tool_call_id=%s policy_source=%s triggered_by=%s original_chars=%d "
-            "original_bytes=%d retained_chars=%d retained_bytes=%d "
-            "omitted_chars=%d omitted_bytes=%d persisted=%s "
-            "persistence_failed=%s sha256=%s",
-            context.conversation_id,
-            tool_name,
-            tool_call_id,
-            policy_source,
-            truncation.triggered_by,
-            truncation.original_chars,
-            truncation.original_bytes,
-            truncation.retained_chars,
-            truncation.retained_bytes,
-            truncation.omitted_chars,
-            truncation.omitted_bytes,
-            saved is not None,
-            persistence_failed,
-            output_id,
-        )
-        return BusinessToolResult(
-            is_error=result.is_error,
-            content=truncation.content,
+        return replace(
+            result,
+            content=[{"type": "text", "text": inline}]
+            + [block for block in content if block.get("type") != "text"],
             details=details,
-            signals=result.signals,
         ).as_dict()
 
     @staticmethod
@@ -1931,28 +1869,6 @@ def _forward_headers(
 
 def _execution_target(context: ToolExecutionContext) -> tuple[str, str]:
     return platform_cluster_target(context.request_context.x_cluster)
-
-
-async def _publish_tool_output_to_execution_workspace(
-    saved: SavedToolOutput, context: ToolExecutionContext
-) -> None:
-    """Mirror a spilled tool output into the sandbox execution workspace.
-
-    The truncation marker quotes a workspace-relative path, and with a remote
-    sandbox the model's file tools resolve that path inside the container, so
-    the control-plane spill file alone would be unreachable for the model.
-    """
-    workspace = context.workspace
-    if not isinstance(workspace, RemoteSandboxWorkspace):
-        return
-    result = await asyncio.to_thread(
-        workspace.file_upload, saved.path, saved.relative_path
-    )
-    if not result.success:
-        raise RuntimeError(
-            "could not publish tool output to the sandbox execution "
-            f"workspace: {result.error}"
-        )
 
 
 def _auth_token(context: RequestContext) -> str | None:

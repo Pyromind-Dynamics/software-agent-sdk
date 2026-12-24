@@ -231,21 +231,18 @@ def test_preflight_bindings_are_owned_by_the_runtime() -> None:
     assert "runtime.queue_evaluation_failure" in bootstrap
 
 
-def test_execution_prompts_and_eval_skill_follow_the_runtime_watch_flag() -> None:
-    from pyromind_agent_server.agent_profiles.echomind_manager import (
-        DEEPSEEK_PROMPTS,
-        ECHOMIND_MANAGER_PROFILE,
-    )
+def test_watch_protocol_is_loaded_from_the_evaluation_skill() -> None:
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 
     skill = (ROOT / ".agents/skills/inference-evaluation/SKILL.md").read_text()
-    for guidance in (
-        DEEPSEEK_PROMPTS.execution,
-        ECHOMIND_MANAGER_PROFILE.system_prompt,
-        skill,
-    ):
-        assert guidance is not None
-        assert "requires_checkpoint_watch=true" in guidance
-        assert "before submitting Train with downstream Eval" not in guidance
+    assert "requires_checkpoint_watch=true" in skill
+    assert "before submitting Train with downstream Eval" not in skill
+    assert 'run_checkpoint_eval(operation="watch")' in skill
+    assert "managed=true" in skill
+    assert "不得用终端算分" in skill
+    assert "inference-evaluation" in (
+        ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()
+    )
 
 
 @pytest.mark.parametrize("model", ["gpt-5", "deepseek/deepseek-v4.1-flash-1017"])
@@ -257,76 +254,87 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     assert execution
     for prompt in (profile.instructions, execution):
         assert prompt.count("[[echomind:reply]]") == 1
-    planning = (
-        ROOT / ".agents/skills/model-evaluation-preparation/SKILL.md"
-    ).read_text()
-    for prompt in (planning, execution):
-        assert "tasks[].inputs" in prompt
-        assert "task_id" in prompt and "output_name" in prompt
-    assert "standalone attachment" in execution
-    assert "Stage Report Agent owns RSI HTML dashboards" in execution
-    assert "register HTML" not in execution
-    assert "set_iteration_plan" in execution
-    assert "record_plan_task" in execution
-    assert "get_project_assets" in execution
-    assert "set_iteration_plan" not in profile.instructions
+        assert "Keep human decisions with the user" in prompt
+        assert "tasks[].inputs" not in prompt
+        assert "workflowPLAN.json" not in prompt
+        assert "set_iteration_plan" not in prompt
+        assert "requires_checkpoint_watch" not in prompt
+        assert "register HTML" not in prompt
+    skills = ROOT / ".agents/skills"
+    planning = (skills / "model-evaluation-preparation/SKILL.md").read_text()
+    assert "tasks[].inputs" in planning
+    assert "task_id" in planning and "output_name" in planning
+    assert (
+        "用户要求的独立附件" in (skills / "inference-evaluation/SKILL.md").read_text()
+    )
+    assert "set_iteration_plan" in planning
+    workflow = (skills / "workflow-execution/SKILL.md").read_text()
+    assert "record_plan_task" in planning and "record_plan_task" in workflow
+    assert "get_project_assets" in workflow
+    assert (
+        "看板由 Stage Report Agent 负责"
+        in (skills / "stage-dashboard/SKILL.md").read_text()
+    )
     assert "ask_user" in (profile.tool_allowlist or ())
     assert "rubric-elicitation" in (profile.skill_allowlist or ())
-    assert "user's choice before Init" in profile.instructions
     assert "prepare-init.json" in planning
     assert "list_tasks_by_out_id(out_id)" in planning
     assert "prepare-init.json" not in profile.instructions
-    assert "public_data/workflowPLAN.json" not in profile.instructions
-    assert "public_data/workflowPLAN.json" in execution
+    assert "public_data/workflowPLAN.json" in planning
 
 
-def test_echomind_research_prompt_preserves_user_priority_and_profile_scope():
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
+def test_echomind_research_prompt_preserves_user_priority_and_profile_scope(model):
     from pyromind_agent_server.profiles import (
         DEFAULT_PRODUCT_PROFILE,
         ECHOMIND_PRODUCT_PROFILE,
     )
 
-    profile = ECHOMIND_PRODUCT_PROFILE.for_model("gpt-6.2-sol")
-    prompt = profile.instructions
+    profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
     role = "You are EchoMind, a senior algorithm engineer."
-    assert prompt.startswith(role)
-    assert "As Codex" not in prompt
-    assert "The user's instructions take precedence over guidelines" in prompt
-    assert "Do not use a skill based solely on keywords" in prompt
-    assert role not in (profile.development_product_instructions or "")
+    assert profile.replace_default_prompt
+    assert not DEFAULT_PRODUCT_PROFILE.replace_default_prompt
     assert role not in DEFAULT_PRODUCT_PROFILE.instructions
-    assert role not in profile.for_model("deepseek/deepseek-v4-flash").instructions
+    for prompt in (profile.instructions, profile.development_product_instructions):
+        assert prompt and prompt.startswith(role)
+        assert "As Codex" not in prompt
+        assert "Explore promising" in prompt
+        assert "hypotheses" in prompt
+        assert "functions.exec" not in prompt
+        if model == "gpt-6.2-sol":
+            assert "The user's instructions take precedence over guidelines" in prompt
+            assert "Do not use a skill based solely on keywords" in prompt
+            assert "Do not invent requirements" in prompt
 
 
 @pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
-def test_echomind_preparation_routes_by_deliverable(model):
-    from pyromind_agent_server.agent_profiles.echomind_manager import (
-        MODEL_TRAINING_LOOP,
-    )
+def test_echomind_loads_domain_guidance_on_demand(model):
     from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
-    prompt = " ".join(profile.instructions.split())
-    assert "No skill is required" in prompt
-    assert "Use read to view images directly" in prompt
-    assert "Read model-evaluation-preparation from available_skills" not in prompt
-    assert "dataflow_environment" not in prompt
-    assert "For visual scoring" not in prompt
-    assert (
-        "For an explicit experiment plan, training request or Studio Init, "
-        "use model-evaluation-preparation" in prompt
-    )
-    assert (
-        "For a requested model evaluation or an authorized baseline run, "
-        "use inference-evaluation" in prompt
-    )
-    assert "For reward design or calibration, use rubric-elicitation" in prompt
-    assert MODEL_TRAINING_LOOP not in profile.instructions
-    assert MODEL_TRAINING_LOOP in (profile.development_product_instructions or "")
-    skill = ROOT / ".agents/skills/model-evaluation-preparation/SKILL.md"
-    metadata = yaml.safe_load(skill.read_text().split("---", 2)[1])
-    assert "明确要求" in metadata["description"]
-    assert "核对数据" not in metadata["description"]
+    assert "Use read to inspect images directly" in profile.instructions
+    for prompt, skills in (
+        (profile.instructions, profile.skill_allowlist),
+        (profile.development_product_instructions, profile.development_skill_allowlist),
+    ):
+        assert skills and prompt
+        assert "load relevant skills on demand" in prompt
+        assert "dataflow_environment" not in prompt
+        assert "For visual scoring" not in prompt
+        for name in (
+            "model-evaluation-preparation",
+            "inference-evaluation",
+            "rubric-elicitation",
+        ):
+            assert name in skills
+            assert name not in prompt
+            path = ROOT / ".agents/skills" / name / "SKILL.md"
+            metadata = yaml.safe_load(path.read_text().split("---", 2)[1])
+            assert metadata["name"] == name
+            assert metadata["description"]
+            if name == "model-evaluation-preparation":
+                assert "明确要求" in metadata["description"]
+                assert "核对数据" not in metadata["description"]
 
 
 def test_evaluation_routes_delegate_to_product_runtime() -> None:
@@ -697,31 +705,31 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert "只读核对" in planning and "prepare-init.json" in planning
     rubric = (ROOT / ".agents/skills/rubric-elicitation/SKILL.md").read_text()
     assert 'dataflow_environment("vision")' in rubric
+    workflow = (ROOT / ".agents/skills/workflow-execution/SKILL.md").read_text()
+    assert "public_data/workflowPLAN.json" in workflow
+    assert "retry the ledger update without resubmitting" in workflow
+    assert "every saved checkpoint" in workflow
+    assert "set_preparation_plan" in planning
     for profile in (ECHOMIND_PRODUCT_PROFILE, selected):
         assert "model-evaluation-preparation" in (profile.skill_allowlist or ())
-        assert "Studio Init" in profile.instructions
-        assert 'dataflow_environment("vision")' not in profile.instructions
-        assert "workflowPLAN.json" not in profile.instructions
-        assert "training_validation" not in profile.instructions
-        execution = profile.development_product_instructions
-        assert execution and "get_available_gpu" in execution
-        assert "public_data/workflowPLAN.json" in execution
-        assert "retry the ledger update without resubmitting" in execution
-        assert 'run_checkpoint_eval(operation="watch")' in execution
-        assert "managed=true" in execution
-        assert "every saved checkpoint" in execution
-        assert "Never substitute terminal scoring" in execution
-    assert "set_preparation_plan" in selected.instructions
-    assert "frozen-reward-evaluation" not in selected.instructions
-    assert selected.development_product_instructions
-    assert "set_preparation_plan" not in selected.development_product_instructions
-    assert "frozen-reward-evaluation" in selected.development_product_instructions
+        assert "frozen-reward-evaluation" not in (profile.skill_allowlist or ())
+        assert {"workflow-execution", "frozen-reward-evaluation"} <= set(
+            profile.development_skill_allowlist or ()
+        )
+        for prompt in (profile.instructions, profile.development_product_instructions):
+            assert prompt
+            for detail in (
+                "Studio Init",
+                'dataflow_environment("vision")',
+                "workflowPLAN.json",
+                "training_validation",
+                "get_available_gpu",
+                "set_preparation_plan",
+                "frozen-reward-evaluation",
+                "managed=true",
+            ):
+                assert detail not in prompt
     assert DEFAULT_PRODUCT_PROFILE.development_product_instructions is None
-    assert "set_preparation_plan" in ECHOMIND_PRODUCT_PROFILE.instructions
-    assert "frozen-reward-evaluation" not in ECHOMIND_PRODUCT_PROFILE.instructions
-    execution = ECHOMIND_PRODUCT_PROFILE.development_product_instructions
-    assert execution and "frozen-reward-evaluation" in execution
-    assert "set_preparation_plan" not in execution
     assert "rubric-elicitation" in (ECHOMIND_PRODUCT_PROFILE.skill_allowlist or ())
     assert review_tool not in (
         ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
@@ -983,3 +991,15 @@ def test_early_resource_scope_only_enabled_by_manager_profile():
     assert ECHOMIND_PRODUCT_PROFILE.tool_allowlist is not None
     assert "set_preparation_plan" in ECHOMIND_PRODUCT_PROFILE.tool_allowlist
     assert "set_preparation_plan" not in CHAT_TOOLS
+
+
+def test_project_activation_is_a_command_not_a_plan_tool_capability():
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+    from pyromind_runtime.domain.preparation import PREPARATION_TOOLS
+
+    profile = ECHOMIND_PRODUCT_PROFILE
+    assert "create_project" in (profile.command_allowlist or ())
+    for tools in (profile.tool_allowlist, profile.development_tool_allowlist):
+        assert "create_project" not in (tools or ())
+    for plan_tool in PREPARATION_TOOLS.values():
+        assert "start_execution" not in plan_tool.model_json_schema()["properties"]

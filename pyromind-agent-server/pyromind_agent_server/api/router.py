@@ -111,6 +111,7 @@ def _session_policy(profile: ConversationProfile) -> SessionPolicy:
         development_skill_allowlist=profile.development_skill_allowlist,
         development_product_instructions=profile.development_product_instructions,
         product_instructions=profile.instructions,
+        replace_default_prompt=profile.replace_default_prompt,
         delegated_roles=tuple(
             role.model_dump(mode="json") for role in profile.delegated_roles or ()
         ),
@@ -294,6 +295,7 @@ def create_product_router(
             profile_id=profile.profile_id,
             harness_id=profile.harness_id,
             product_instructions=selected.instructions,
+            replace_default_prompt=selected.replace_default_prompt,
             tool_allowlist=profile.tool_allowlist,
             skill_allowlist=profile.skill_allowlist,
             development_tool_allowlist=profile.development_tool_allowlist,

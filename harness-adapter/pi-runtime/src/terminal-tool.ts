@@ -64,9 +64,9 @@ export function createTerminalTool(
     name: "terminal",
     label: "terminal",
     description: "Run Bash from the workspace root. Omit timeout for routine commands, or specify seconds. " +
-      "The result contains stdout and stderr, with long output tailed automatically. " +
-      "Run scripts directly to preserve their exit status. " +
-      "Redirect large results to a workspace file when you need to inspect them in full.",
+      "Prefer counts, summaries and representative samples over file lists or per-row logs. " +
+      "Long output is previewed with a file for read (offset/limit) or grep. " +
+      "Run scripts directly to preserve their exit status.",
     parameters: options.interpreterProvider ? parameters : { ...parameters, properties: { ...native.parameters.properties, timeout } } as typeof parameters,
     async execute(callId, params, signal, onUpdate) {
       let commandCwd = cwd;

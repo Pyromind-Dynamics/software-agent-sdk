@@ -145,7 +145,7 @@ export class PiAgentRuntime {
     this.executionSuspended = policy;
     this.queueUserMessages = params.queue_user_messages === true;
     const askUserTool = this.createAskUserTool(params.user_input);
-    let handingOffProject = false;
+    let awaitingPlanConfirmation = false;
     const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary } = await createPiSession(
       params,
       this.peer,
@@ -157,7 +157,7 @@ export class PiAgentRuntime {
         } : {}),
         onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
         automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
-        completionReviewAllowed: async () => !handingOffProject && !this.stageRunning() &&
+        completionReviewAllowed: async () => !awaitingPlanConfirmation && !this.stageRunning() &&
           !await this.canSettleTurn(this.latestUserCommandId ?? this.activeRunId) &&
           (params.await_external_tasks !== true || !await this.waitingForExternalTask()),
         onSubagentWake: (text) => this.subagentWakeTexts.add(text),
@@ -170,17 +170,6 @@ export class PiAgentRuntime {
     this.subagents = subagents;
     const preparation = params.preparation_dialogue === true;
     const projectDialogue = params.project_dialogue === true;
-    if (preparation) {
-      const finishTurn = session.agent.finishTurn;
-      session.agent.finishTurn = async (turn, signal) => {
-        const decision = await finishTurn?.(turn, signal) ?? undefined;
-        // Only the queued project_start turn has the execution tools and skills.
-        handingOffProject = turn.toolResults.some(({ toolName, isError, details }) =>
-          toolName === "set_preparation_plan" && !isError && isObject(details) &&
-          details.phase === "executing" && typeof details.project_id === "string");
-        return handingOffProject ? { action: "end" } : decision;
-      };
-    }
     if (params.await_external_tasks === true) this.installExternalTaskWaitBoundary(session);
     if (projectDialogue) {
       const beforeToolCall = session.agent.beforeToolCall;
@@ -196,6 +185,13 @@ export class PiAgentRuntime {
     }
     const publicUpdates = Array.isArray(params.tools) && params.tools.some(tool => isObject(tool) && tool.name === "publish_echomind_update");
     session.subscribe((event) => {
+      // Let the assistant summarize the draft. A completion review cannot confirm it.
+      if (event.type === "agent_start") awaitingPlanConfirmation = false;
+      if (event.type === "tool_execution_end" && !event.isError &&
+          (event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan")) {
+        const details = isObject(event.result) ? event.result.details : undefined;
+        awaitingPlanConfirmation = isObject(details) && details.approval_required === true;
+      }
       if (event.type === "agent_start" && !this.normalizer) {
         this.autonomousRunId = `extension:${randomUUID()}`;
         this.activeRunId = this.autonomousRunId;
@@ -229,6 +225,7 @@ export class PiAgentRuntime {
         }
         if (this.subagentWakeMessages.has(event.message)) return;
         if (event.type === "message_start") {
+          awaitingPlanConfirmation = false;
           // Steering can overtake follow-ups, even when both have identical text.
           const immediateId = this.immediateCommands.get(event.message);
           if (immediateId) this.pendingCommandIds.unshift(immediateId);

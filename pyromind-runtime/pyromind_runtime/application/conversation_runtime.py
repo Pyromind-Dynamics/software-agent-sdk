@@ -618,14 +618,6 @@ _SUBSCRIBER_QUEUE_MAX = 2000
 _DELTA_EVENT_TYPES = frozenset({"message.delta"})
 
 
-class _ProjectStartBlocked(ValueError):
-    def __init__(self, blockers: list[JsonObject]) -> None:
-        self.blockers: list[JsonValue] = list(blockers)
-        super().__init__(
-            "wait for queued requirements, preparation and pending questions to finish"
-        )
-
-
 @dataclass(slots=True)
 class _ActiveConversation:
     handle: SessionHandle
@@ -3015,34 +3007,15 @@ class ConversationRuntime:
             raise
         self._discard_stale_preparation_evidence(self._store(conversation_id), updated)
         self._notify_preparation(conversation_id, "preparation.changed")
-        if plan.start_execution:
-            try:
-                receipt = await self._create_project(
-                    conversation_id,
-                    CreateProjectCommand(
-                        command_id=f"start-preparation:{updated.revision}",
-                        expected_preparation_revision=updated.revision,
-                    ),
-                    context,
-                    from_preparation_tool=True,
-                )
-            except _ProjectStartBlocked as exc:
-                return {
-                    "phase": updated.phase,
-                    "revision": updated.revision,
-                    "execution_status": "blocked",
-                    "blockers": exc.blockers,
-                    "message": (
-                        "Plan saved. Resolve the listed blockers before starting "
-                        "the Project; do not resubmit an unchanged plan while blocked."
-                    ),
-                }
-            return {
-                "phase": "executing",
-                "revision": updated.revision,
-                **receipt.response,
-            }
-        return {"phase": updated.phase, "revision": updated.revision}
+        return {
+            "phase": updated.phase,
+            "revision": updated.revision,
+            "approval_required": True,
+            "message": (
+                "Plan saved for review. Summarize it and wait for confirmation "
+                "in the UI before execution."
+            ),
+        }
 
     def _discard_stale_preparation_evidence(
         self, store: FileProductStore, state: PreparationState
@@ -3090,8 +3063,6 @@ class ConversationRuntime:
         conversation_id: str,
         command: CreateProjectCommand,
         context: RequestContext,
-        *,
-        from_preparation_tool: bool = False,
     ) -> CommandReceipt:
         cluster = self._project_cluster(context)
         owner = self._preparation_owner(conversation_id, context)
@@ -3120,9 +3091,8 @@ class ConversationRuntime:
                         conversation_id,
                         f"requirement:extension:{command.command_id}",
                         "requirement",
-                        "The user confirmed the existing Project plan. Continue "
-                        "the approved tasks with fresh execution context; "
-                        "reuse earlier results.",
+                        "The Project plan extension is active. Continue its tasks "
+                        "with fresh execution context and reuse earlier results.",
                     )
                 self._notify_preparation(conversation_id, "project.changed")
                 self._schedule_notification_retry(conversation_id)
@@ -3141,20 +3111,11 @@ class ConversationRuntime:
             draft = await self._plan_io(self._preparations.store.get, owner)
             pending_iteration = draft.phase == "ready" and bool(draft.plan_history)
             if project is None or pending_iteration:
-                blockers: list[JsonObject] = []
-                if snapshot.status == "running" and not from_preparation_tool:
-                    blockers.append({"kind": "running"})
-                blockers.extend(
-                    {"kind": "input", "request_id": item.request_id}
-                    for item in snapshot.pending_inputs
-                )
-                blockers.extend(
-                    {"kind": "permission", "permission_id": item.permission_id}
-                    for item in snapshot.pending_permissions
-                )
-                blockers.extend(
-                    {"kind": item.get("kind"), "task_id": item["task_id"]}
-                    for item in snapshot.experiment_queue or ()
+                blocked = bool(
+                    snapshot.status == "running"
+                    or snapshot.pending_inputs
+                    or snapshot.pending_permissions
+                    or snapshot.experiment_queue
                 )
                 if pending_iteration and project is not None:
                     previous = draft.plan_history[-1]
@@ -3172,7 +3133,7 @@ class ConversationRuntime:
                             raise ValueError(
                                 "Original execution changed; review the plan again"
                             )
-                        if not blockers:
+                        if not blocked:
                             await self._verify_unsubmitted_attempt(
                                 store,
                                 project,
@@ -3181,14 +3142,13 @@ class ConversationRuntime:
                                 confirming=True,
                                 dataset=dataset,
                             )
-                    else:
-                        blockers.extend(
-                            {"kind": "execution", "task_id": run.task_id}
-                            for run in self._iteration_blockers(snapshot, project)
-                        )
-                if blockers:
-                    raise _ProjectStartBlocked(blockers)
-            if project is None or pending_iteration:
+                    elif self._iteration_blockers(snapshot, project):
+                        blocked = True
+                if blocked:
+                    raise ValueError(
+                        "wait for queued requirements, preparation and pending "
+                        "questions to finish"
+                    )
                 draft = await self._plan_io(
                     self._preparations.refresh_draft, owner, approving=True
                 )
@@ -3240,10 +3200,7 @@ class ConversationRuntime:
                 )
             )
             self._notify_preparation(conversation_id, "project.changed")
-            if from_preparation_tool:
-                self._schedule_notification_retry(conversation_id)
-            else:
-                await self._ensure_active(conversation_id, context)
+            await self._ensure_active(conversation_id, context)
             return receipt
 
     def _queue_project_entry(
@@ -3299,9 +3256,8 @@ class ConversationRuntime:
             conversation_id,
             task_id,
             "project_start",
-            "The user approved this plan. Maintain the accepted plan at "
-            f"{PLAN_PATH} with record_plan_task when available. "
-            f"{action} within the approved scope. "
+            "The Project is active. "
+            f"{action} within the current scope. "
             f"{plan_evidence_instruction(project)}"
             "Reuse existing submissions on recovery.\n"
             + json.dumps(data, ensure_ascii=False),
@@ -4015,6 +3971,13 @@ class ConversationRuntime:
             task_id = str(item["task_id"])
             command_id = task_id.removeprefix("requirement:")
             instruction = str(item["instruction"])
+            # Older queued notices attributed all plan choices to the user.
+            if kind == "project_start":
+                instruction = instruction.removeprefix("The user approved this plan. ")
+            elif kind == "requirement" and task_id.startswith("requirement:extension:"):
+                instruction = instruction.removeprefix(
+                    "The user confirmed the existing Project plan. "
+                )
             if kind == "project_start" and isinstance(
                 active.adapter, WorkspaceTextInitializer
             ):

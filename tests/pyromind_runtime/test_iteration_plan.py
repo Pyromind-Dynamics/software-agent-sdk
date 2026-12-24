@@ -36,7 +36,6 @@ from .test_preparation import (
 def next_request(request):
     body = request.model_dump(mode="json")
     body["entry_task_id"] = "second"
-    body["start_execution"] = True
     body["plan"]["tasks"][0]["id"] = "second"
     body["plan"]["tasks"][0]["stage_id"] = "evaluation2"
     body["plan"]["stages"][0]["id"] = "evaluation2"
@@ -231,34 +230,37 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         result = await runtime.preparation_call(
             owner.conversation_id, tool, body, context
         )
-        assert result["project_id"] == original.project_id
-        assert result["plan_sequence"] == result["revision"] == revision + 1
+        assert result["phase"] == "ready"
+        assert result["approval_required"] is True
+        assert result["revision"] == revision + 1
+        assert not product.load_snapshot().experiment_queue
         if restart:
-            assert result["phase"] == "executing"
+            assert store.project(owner) is None
         else:
-            assert result["phase"] == "ready"
-            assert result["approval_required"] is True
+            assert result["project_id"] == original.project_id
+            assert result["plan_sequence"] == result["revision"]
             assert store.project(owner) == original
-            assert not product.load_snapshot().experiment_queue
             before = json.loads(
                 (await runtime.platform_sdk_context(owner.conversation_id, context))[
                     "PYROMIND_PROJECT_EXECUTIONS"
                 ]
             )
             assert all(row["task_id"] != "second" for row in before)
-            monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
-            assert isinstance(result["revision"], int)
-            confirmation = CreateProjectCommand(
-                command_id="confirm-next-plan",
-                expected_preparation_revision=result["revision"],
-            )
-            receipt = await runtime._create_project(
-                owner.conversation_id, confirmation, context
-            )
-            assert receipt.status == "completed"
-            assert receipt == await runtime._create_project(
-                owner.conversation_id, confirmation, context
-            )
+        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+        assert isinstance(result["revision"], int)
+        confirmation = CreateProjectCommand(
+            command_id="confirm-next-plan",
+            expected_preparation_revision=result["revision"],
+        )
+        receipt = await runtime._create_project(
+            owner.conversation_id, confirmation, context
+        )
+        assert receipt.status == "completed"
+        assert receipt == await runtime._create_project(
+            owner.conversation_id, confirmation, context
+        )
+        assert receipt.response["project_id"] == original.project_id
+        assert receipt.response["plan_sequence"] == result["revision"]
         assert store.get(owner).phase == "active"
         snapshot = product.load_snapshot()
         assert old in (snapshot.experiment_executions or ())
@@ -269,7 +271,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         assert len(snapshot.experiment_queue or ()) == 1
         assert snapshot.experiment_queue is not None
         assert snapshot.experiment_queue[0]["task_id"] == (
-            f"project-start:{original.project_id}:{result['plan_sequence']}"
+            f"project-start:{original.project_id}:{result['revision']}"
         )
         project = store.project(owner)
         assert project is not None
@@ -806,7 +808,7 @@ async def test_dataset_revision_rechecks_before_switching(
         waiting = run.model_copy(update={"state": "needs_input"})
         runtime._record_execution(product, waiting)
         body = next_request(ready).model_dump(mode="json")
-        body.update(revise_current_round=True, start_execution=False)
+        body["revise_current_round"] = True
 
         async def save():
             return await runtime.preparation_call(

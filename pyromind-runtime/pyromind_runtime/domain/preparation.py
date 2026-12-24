@@ -462,13 +462,6 @@ class PreparationView(PreparationState):
 
 class SetPreparationPlan(ContractModel):
     plan: ExperimentContext
-    start_execution: bool = Field(
-        default=False,
-        description=(
-            "Start this plan when the user has already authorized its execution "
-            "scope. Otherwise save it for review."
-        ),
-    )
     entry_task_id: str = Field(
         min_length=1, description="ID from plan.tasks of the task to run first"
     )
@@ -634,10 +627,6 @@ class SetIterationPlan(SetPreparationPlan):
             "Supply a complete remaining plan with fresh task IDs, concrete "
             "input resources and only the requested evaluations."
         ),
-    )
-    start_execution: bool = Field(
-        default=False,
-        description="Save the next plan for user confirmation before execution.",
     )
     baseline_score: IterationScoreReceipt | None = Field(
         default=None,

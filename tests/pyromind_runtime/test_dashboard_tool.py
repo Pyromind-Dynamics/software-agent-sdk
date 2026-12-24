@@ -27,9 +27,9 @@ def test_dashboard_generation_available_in_each_execution_profile(model):
     assert "product_versions" in profile.development_tool_allowlist
     assert profile.development_skill_allowlist
     assert "stage-dashboard" in profile.development_skill_allowlist
-    assert "Stage Report Agent owns RSI HTML dashboards" in (
-        profile.development_product_instructions or ""
-    )
+    assert "RSI HTML dashboards" not in (profile.development_product_instructions or "")
+    skill = Path(__file__).parents[2] / ".agents/skills/stage-dashboard/SKILL.md"
+    assert "看板由 Stage Report Agent 负责" in skill.read_text()
 
 
 @pytest.fixture

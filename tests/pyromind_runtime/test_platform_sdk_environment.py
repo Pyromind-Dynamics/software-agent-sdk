@@ -78,17 +78,23 @@ _MIGRATED_SUBMISSION_TOOLS = frozenset(
 
 
 def test_sdk_instructions_provide_executable_client_and_submission_imports():
-    examples = re.findall(
-        r"```python\n(.*?)\n```", PLATFORM_SDK_INSTRUCTIONS, flags=re.DOTALL
+    reference = "knowledge/sdk/agent-operations.mdx"
+    assert reference in PLATFORM_SDK_INSTRUCTIONS
+    assert "submit_validated_workflow" not in PLATFORM_SDK_INSTRUCTIONS
+    guide = (Path(__file__).resolve().parents[2] / reference).read_text()
+    examples = re.findall(r"```python\n(.*?)\n```", guide, flags=re.DOTALL)
+    submission = next(
+        block for block in examples if "task = submit_validated_workflow(" in block
     )
-    assert examples
+    imports = "\n".join(
+        line for line in submission.splitlines() if line.startswith("from ")
+    )
     namespace: dict[str, object] = {}
-    for example in examples:
-        exec(compile(example, "<platform-sdk-instructions>", "exec"), namespace)
+    exec(compile(imports, reference, "exec"), namespace)
     assert namespace["PyroMindAPIClient"] is PyroMindAPIClient
     assert namespace["submit_validated_workflow"] is submit_validated_workflow
-    assert "validated_workflow_path" in PLATFORM_SDK_INSTRUCTIONS
-    assert "list_tasks_by_out_id" in PLATFORM_SDK_INSTRUCTIONS
+    assert "validated_workflow_path" in submission
+    assert "list_tasks_by_out_id" in guide
 
 
 @pytest.fixture
