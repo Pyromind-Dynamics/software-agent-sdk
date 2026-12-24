@@ -5894,16 +5894,22 @@ class PiAdapter:
             else:
                 if not actor.x_cluster or scope.get("cluster") != actor.x_cluster:
                     raise PermissionError("Unbound cluster")
-                callback = scope.get("evaluation_callback")
+                standalone = scope.get("workflow_callback")
+                callback = standalone or scope.get("evaluation_callback")
+                in_callback = (
+                    isinstance(callback, dict)
+                    and bool(request.task_id)
+                    and callback.get("task_id") == request.task_id
+                    and isinstance(callback.get("status"), str)
+                    and callback["status"]
+                    in ("succeeded", "failed", "terminated", "stopped")
+                )
                 if (
                     reference
                     and reference.studio_task_id
                     and operation == "get_task"
+                    and in_callback
                     and isinstance(callback, dict)
-                    and callback.get("task_id") == reference.studio_task_id
-                    and isinstance(callback.get("status"), str)
-                    and callback["status"]
-                    in ("succeeded", "failed", "terminated", "stopped")
                 ):
                     return focused_reads.result(
                         "studio_callback",
@@ -5912,7 +5918,7 @@ class PiAdapter:
                             "task_id": reference.studio_task_id,
                             "status": callback["status"],
                         },
-                        "Use this callback. Verify scoring outputs separately. "
+                        "Use this callback. Verify outputs separately. "
                         "Do not poll or resubmit.",
                     )
                 if request.task_id:
@@ -5924,8 +5930,15 @@ class PiAdapter:
                         for row in executions
                     )
                     if not bound and not (
-                        operation == "get_task"
-                        and request.task_id == scope.get("baseline_task_id")
+                        (
+                            operation == "get_task"
+                            and request.task_id == scope.get("baseline_task_id")
+                        )
+                        or (
+                            operation == "inspect_workflow_task"
+                            and standalone
+                            and in_callback
+                        )
                     ):
                         phase = "task"
                         # Return only IDs already authorized for this specific

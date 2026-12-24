@@ -4850,10 +4850,14 @@ class ConversationRuntime:
                 rows.append(row)
         if reference and not matched:
             raise PermissionError("Stale SDK receipt")
-        # An iteration score belongs to the conversation, not a plan execution.
-        # Only its own callback may reuse the recorded status. Grant no Studio read.
-        callback: JsonObject | None = None
-        if project and operation == "get_task" and snapshot.active_run_id:
+        # Standalone work has no plan execution. Bind it only in its own
+        # signed terminal callback, never in subsequent user turns.
+        callback: JsonObject = {}
+        if (
+            project
+            and operation in {"get_task", "inspect_workflow_task"}
+            and snapshot.active_run_id
+        ):
             for task_state in snapshot.external_tasks:
                 correlation = task_state.correlation
                 if (
@@ -4864,13 +4868,28 @@ class ConversationRuntime:
                     )
                     and correlation
                     and correlation.type == "main"
-                    and correlation.task_kind == "evaluation"
+                    and task_state.graph_run_id is None
                     and correlation.execution is None
                     and correlation.conversation_id == conversation_id
                     and correlation.cluster == cluster
                     and store.verify_task_correlation(correlation)
                 ):
-                    callback = {
+                    if (
+                        correlation.task_kind == "evaluation"
+                        and operation == "get_task"
+                    ):
+                        key = "evaluation_callback"
+                    elif (
+                        correlation.task_kind in {"workflow_run", "workflow_debug"}
+                        and correlation.task_kind == task_state.kind
+                        and correlation.origin_run_id
+                        and correlation.origin_run_id == task_state.run_id
+                        and task_state.x_cluster == cluster
+                    ):
+                        key = "workflow_callback"
+                    else:
+                        continue
+                    callback[key] = {
                         "task_id": task_state.task_id,
                         "status": task_state.status,
                     }
@@ -4893,7 +4912,7 @@ class ConversationRuntime:
             "project_id": project.project_id if project else None,
             "plan_sequence": project.plan_sequence if project else None,
             "executions": rows,
-            **({"evaluation_callback": callback} if callback else {}),
+            **callback,
             **(
                 {
                     "iteration": self._iteration_status(snapshot, project),

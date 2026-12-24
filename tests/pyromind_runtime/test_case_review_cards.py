@@ -670,6 +670,54 @@ async def test_only_reviewed_candidate_can_be_frozen(
                     "task_id": "123",
                     "status": "succeeded",
                 }
+
+                async def inspect():
+                    return await runtime.platform_sdk_read_scope(
+                        scope, context, "sdk_query", "inspect_workflow_task", None
+                    )
+
+                assert "workflow_callback" not in await inspect()
+                score_snapshot = initial
+                task = initial.external_tasks[-1]
+                assert task.task_id == "123"
+                for kind in ("workflow_run", "workflow_debug"):
+                    signed = product.resolve_task_correlation(
+                        product.issue_task_out_id(
+                            correlation.model_copy(
+                                update={
+                                    "task_kind": kind,
+                                    "origin_run_id": "probe",
+                                    "signature": None,
+                                }
+                            )
+                        )
+                    )
+                    probe = task.model_copy(
+                        update={
+                            "kind": kind,
+                            "run_id": "probe",
+                            "correlation": signed,
+                            "x_cluster": signed.cluster,
+                        }
+                    )
+                    initial = score_snapshot.model_copy(
+                        update={"external_tasks": (probe,)}
+                    )
+                    expected = {"task_id": "123", "status": "succeeded"}
+                    assert (await inspect())["workflow_callback"] == expected
+                    assert (await read_status())["workflow_callback"] == expected
+                    for changes in (
+                        {"run_id": "other"},
+                        {"x_cluster": "other"},
+                        {"kind": "data_preparation"},
+                    ):
+                        initial = score_snapshot.model_copy(
+                            update={
+                                "external_tasks": (probe.model_copy(update=changes),)
+                            }
+                        )
+                        assert "workflow_callback" not in await inspect()
+                initial = score_snapshot
                 guard.setattr(
                     type(product), "verify_task_correlation", lambda *_: False
                 )

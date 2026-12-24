@@ -2629,6 +2629,14 @@ async def test_iteration_lookup_and_baseline_task_scope(read_session, monkeypatc
     remote.assert_not_called()
     assert not (await call(operation="get_task", task_id="3497"))["is_error"]
     remote.assert_called_once()
+    remote.reset_mock()
+    scope.return_value["workflow_callback"] = {"task_id": "3853", "status": "succeeded"}
+    assert (await call(operation="inspect_workflow_task", task_id="3854"))["is_error"]
+    remote.assert_not_called()
+    assert not (await call(operation="inspect_workflow_task", task_id="3853"))[
+        "is_error"
+    ]
+    remote.assert_called_once()
 
 
 def test_gpu_and_eval_access_probes_overlap():
