@@ -9,6 +9,21 @@ from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.execution_policy import CheckpointView
 
 
+TrainBlockStatus = Literal[
+    "check_failed",
+    "platform_error",
+    "submission_uncertain",
+    "user_decision",
+    "required_check",
+]
+
+
+class TrainBlock(ContractModel):
+    status: TrainBlockStatus
+    reason: str = Field(pattern=r"\S")
+    evidence: str = Field(pattern=r"\S")
+
+
 class DelegatedTask(ContractModel):
     name: str = Field(min_length=1, max_length=255)
     instruction: str = Field(min_length=1, max_length=32000)
@@ -112,6 +127,9 @@ class ExperimentExecutionView(ContractModel):
     report_uri: str | None = None
     blockers: tuple[str, ...] = ()
     waiting_reason: str | None = None
+    train_block: TrainBlock | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     checkpoint: CheckpointView | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

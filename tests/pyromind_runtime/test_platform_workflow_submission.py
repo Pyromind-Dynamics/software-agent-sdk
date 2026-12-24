@@ -312,3 +312,26 @@ def test_preparation_defers_only_live_inventory_until_after_version_resolution(
         module.ValidateWorkflowDslAction(dsl="workflow", name="tool")
     )
     assert calls == [resolved, graph]
+
+
+@pytest.mark.parametrize("mode", ["unique", "many", "wrong", "partial", "missing"])
+async def test_unique_signed_training_receipt(monkeypatch, mode):
+    def page(out_id, limit):
+        assert limit == 2
+        matches = mode == "many" or (mode != "missing" and out_id == "b")
+        item = SimpleNamespace(
+            task_id="3602", out_id="wrong" if mode == "wrong" else out_id
+        )
+        return SimpleNamespace(
+            items=[item] if matches else [],
+            next_cursor="more" if mode == "partial" else None,
+        )
+
+    client = SimpleNamespace(studio=SimpleNamespace(list_tasks_by_out_id=page))
+    monkeypatch.setattr(
+        module, "create_workflow_api_client", lambda **kw: nullcontext(client)
+    )
+    result = await module.PlatformWorkflowSubmission().unique_training_receipt(
+        ("a", "b"), RequestContext(user_id="42", cookie="auth_token=ephemeral")
+    )
+    assert result == (("b", "3602") if mode == "unique" else None)

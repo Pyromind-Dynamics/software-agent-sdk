@@ -81,6 +81,32 @@ class PlatformWorkflowSubmission:
             },
         )
 
+    async def unique_training_receipt(
+        self, out_ids: tuple[str, ...], context: RequestContext
+    ) -> tuple[str, str] | None:
+        """An incomplete page or more than one match cannot identify an attempt."""
+
+        def lookup() -> tuple[str, str] | None:
+            match = None
+            with self._query_client(context) as client:
+                for out_id in out_ids:
+                    page = client.studio.list_tasks_by_out_id(out_id, limit=2)
+                    if page.next_cursor:
+                        return None
+                    for row in page.items:
+                        task_id = str(row.task_id)
+                        if (
+                            match is not None
+                            or row.out_id != out_id
+                            or not task_id.isascii()
+                            or not task_id.isdecimal()
+                        ):
+                            return None
+                        match = (out_id, task_id)
+            return match
+
+        return await asyncio.to_thread(lookup)
+
     async def has_tasks_for_out_ids(
         self, out_ids: tuple[str, ...], context: RequestContext
     ) -> bool:

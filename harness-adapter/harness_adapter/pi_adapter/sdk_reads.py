@@ -55,7 +55,11 @@ class Query(BaseModel):
     ]
     names: list[Name] = Field(default_factory=list, max_length=16)
     task_id: str | None = Field(
-        default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$"
+        default=None,
+        pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$",
+        description="Bound Studio ID from context.executions[].platform_task_ids. "
+        "Only get_task also accepts baseline_task_id. Never use plan task_id, "
+        "Eval run_id, attempt_id or out_id.",
     )
     out_id: str | None = Field(default=None, min_length=1, max_length=4096)
 
@@ -87,14 +91,17 @@ TOOLS = {
     ),
     "sdk_query": (
         Query,
-        "Read context for current bindings. Before Project activation, get_task "
+        "Read context for current bindings, training splits and iteration blockers. "
+        "Before Project activation, get_task "
         "accepts only the verified baseline_task_id from context. In an active "
         "Project, get_task also accepts bound execution task IDs. "
         "inspect_workflow_task requires an execution task ID. Use iteration_baseline "
         "only for RL iterations of an active Project (approved Reward and prediction "
-        "metadata). checkpoint_status reads recorded state. get_node_info requires "
+        "metadata). checkpoint_status reads recorded state. Use attempts[].id "
+        "as attempt_id for run_checkpoint_eval inspect. get_node_info requires "
         "names. For uncertain submissions only, list_tasks_by_out_id/list_jobs "
-        "require the original signed out_id. A missing receipt or failed query "
+        "require the original signed out_id. For managed echomind-eval-* keys use "
+        "checkpoint_status. A missing receipt or failed query "
         "never authorizes resubmission.",
     ),
 }
@@ -214,6 +221,76 @@ def describe(request: Describe) -> dict[str, Any]:
     }
 
 
+def read_failure(
+    phase: str, operation: str, exc: Exception, *, managed_eval: bool = False
+) -> tuple[str, str]:
+    """Use fixed hints: exceptions may contain private arguments or credentials."""
+    if phase == "arguments":
+        return "invalid_arguments", (
+            "Check the operation. Use task_id for task reads and the original "
+            "signed out_id for receipt reads. Omit empty or unrelated fields."
+        )
+    if phase == "task":
+        return "unbound_task", (
+            "task_id is not bound. Check sdk_query(operation='context'). "
+            "For Init wait for a verified baseline_task_id or the callback. "
+            "For Eval use checkpoint_status."
+        )
+    if (
+        phase == "scope"
+        and operation in {"list_tasks_by_out_id", "list_jobs"}
+        and isinstance(exc, ValueError)
+    ):
+        if managed_eval:
+            return "managed_eval_reference", (
+                "This is an Eval job key. Use sdk_query(operation='checkpoint_status') "
+                "for recorded job/run IDs. If a live check is needed, use "
+                "run_checkpoint_eval(operation='inspect', attempt_id=...) "
+                "with the recorded attempt. Never register a second Watch."
+            )
+        return "invalid_receipt", (
+            "Use the original signed out_id, never a plan ID or training_run. "
+            "For managed Eval use checkpoint_status."
+        )
+    if isinstance(exc, PermissionError) and operation == "iteration_baseline":
+        return "access_denied", (
+            "iteration_baseline requires an active Project with a verified "
+            "baseline and RL review access. During planning use the Init receipt."
+        )
+    if isinstance(exc, PermissionError) or phase == "binding":
+        return (
+            "access_denied",
+            "Check the active identity, cluster and attempt before another read.",
+        )
+    if phase == "ledger":
+        return (
+            "ledger_unavailable",
+            "The local receipt store could not be read. Preserve the original attempt.",
+        )
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return (
+            "transport",
+            "Check connectivity. Retry only the same read after backoff.",
+        )
+    return (
+        phase,
+        "Check the current context and platform before retrying this read.",
+    )
+
+
+def _receipt_result(items: list) -> dict[str, Any]:
+    if items:
+        return {"items": items}
+    return {
+        "items": [],
+        "receipt_status": "not_found",
+        "next_action": (
+            "No matching receipt yet. Keep the original out_id "
+            "and reconcile after backoff. Do not resubmit."
+        ),
+    }
+
+
 def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
     if request.operation == "get_node_info":
         nodes = client.studio.get_node_info(",".join(request.names))
@@ -230,6 +307,7 @@ def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
                     "status",
                     "started_at",
                     "finished_at",
+                    "updated_at",
                     "completed_at",
                 },
             )
@@ -257,7 +335,7 @@ def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
                     {k: job.get(k) for k in ("id", "job_id", "status", "run_count")}
                 )
             if len(items) >= jobs["total"]:
-                return {"items": items}
+                return _receipt_result(items)
         else:
             tasks = client.studio.list_tasks_by_out_id(request.out_id, cursor=cursor)
             for row in tasks.items:
@@ -266,7 +344,7 @@ def read_platform(client: PyroMindAPIClient, request: Query) -> dict[str, Any]:
                 items.append({"task_id": row.task_id, "status": row.status})
             cursor = tasks.next_cursor
             if not cursor:
-                return {"items": items}
+                return _receipt_result(items)
     raise ValueError("Incomplete receipt lookup")
 
 

@@ -7,6 +7,7 @@ import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from typing import get_args
 
 from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
@@ -18,8 +19,13 @@ from pyromind_runtime.application.model_evaluation_plan import (
     with_checkpoint_selection,
 )
 from pyromind_runtime.application.stage_analysis import artifact_belongs_to_execution
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.experiment_execution import (
+    ExperimentExecutionView,
+    TrainBlock,
+    TrainBlockStatus,
+)
 from pyromind_runtime.domain.experiment_plans import (
     PLAN_DOCUMENT_MAX_BYTES,
     PLAN_DOCUMENT_MAX_MIB,
@@ -336,13 +342,7 @@ _TRAIN_BLOCK_GUIDANCE = (
     "evidence and continue this attempt. Never bypass a required check or "
     "resubmit an uncertain job."
 )
-_TRAIN_BLOCK_STATUSES = (
-    "check_failed",
-    "platform_error",
-    "submission_uncertain",
-    "user_decision",
-    "required_check",
-)
+_TRAIN_BLOCK_STATUSES = get_args(TrainBlockStatus)
 
 
 def validate_train_blocks(
@@ -470,11 +470,24 @@ def plan_executions(
             if submitted is not None:
                 yield submitted
                 continue
+        train_block = None
         if (
-            stage.kind == "train"
+            status == "blocked"
+            and stage.kind == "train"
             and isinstance(action, dict)
             and action.get("status") in _TRAIN_BLOCK_STATUSES
         ):
+            # Keep the UI reason readable without losing the validated evidence
+            # required by the same-round revision check. Older rows may lack it.
+            if all(
+                isinstance(action.get(k), str) and action[k].strip()
+                for k in ("reason", "evidence")
+            ):
+                train_block = TrainBlock(
+                    status=action["status"],
+                    reason=action["reason"],
+                    evidence=action["evidence"],
+                )
             action = action.get("reason")
         run = ExperimentExecutionView(
             run_id=run_id,
@@ -490,6 +503,7 @@ def plan_executions(
             state=state or "needs_input",
             report_state="not_started",
             report_required=task.report_output is not None,
+            train_block=train_block,
             waiting_reason=(
                 INVALID_PLAN_STATUS
                 if state is None
@@ -1261,6 +1275,24 @@ def plan_evidence_instruction(project: ProjectView) -> str:
             "A listed GPU type does not establish allocated capacity. Reuse verified "
             "exports; submit Studio only for actual dataset production. "
         )
+    if any(t.kind == "train_run" for t in project.plan.tasks):
+        dataset_instruction += (
+            "Train: use project_task_out_id(**execution['project_task_out_id_args']) "
+            "from sdk_query(context) for the current attempt in platform mode. "
+            "The keywords are project_id, task_id, attempt, task_kind='workflow_run'. "
+            "train_run is a plan kind. plan_task_id belongs to studio_task_status. "
+            "Managed LoRA needs ModelConfigBuilderNode.model_path set directly "
+            "to the approved, verified /workspace/ model directory. Registry IDs "
+            "and download node outputs cannot be merged. Verify weights and "
+            "identity before use. Keep the approved plan header unchanged. "
+        )
+    if any(t.training_data for t in project.plan.tasks):
+        dataset_instruction += (
+            "Use only resolved_training_splits for Train reader paths. "
+            "When val is absent, omit val_data_path. training_validation is the "
+            "Watch input and may contain no answers. On a fresh canvas write "
+            "the DSL first; read an old workflow.py only if known to exist. "
+        )
     if project.reward_bundle is not None:
         dataset_instruction += (
             "Use get_project_reward after activation to verify this plan's binding. "
@@ -1272,6 +1304,8 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "It merges one task and derives platform IDs from registered submissions. "
         "Only for a legacy session without this tool, edit runtime.tasks by task ID "
         "in the conversation ledger, preserving the plan header and other records. "
+        "In that legacy case prefer a compact task_update with project_id, "
+        "plan_sequence, task_id, attempt and changes for an existing task. "
         "Use verified_outputs for local or Dataset files by declared output name. "
         "For Studio, use files inside this successful attempt's output directory. "
         "List raw evidence in evidence_paths. Use absolute /workspace/ file paths. "
@@ -1301,6 +1335,125 @@ def plan_evidence_instruction(project: ProjectView) -> str:
         "Report registration does not block tasks whose execution inputs are ready. "
         "Wait for the registered receipt before claiming report delivery. "
     )
+
+
+def merge_plan_task_update(
+    text: str,
+    update: dict,
+    project: ProjectView,
+    current_attempt: int,
+    bound_receipts: tuple[str, ...] = (),
+) -> str:
+    """Apply a single-task change to the initialized, versioned runtime ledger."""
+    if set(update) != {"project_id", "plan_sequence", "task_id", "attempt", "changes"}:
+        raise ValueError("Use project_id, plan_sequence, task_id, attempt and changes")
+    task_id, attempt = update["task_id"], update["attempt"]
+    if (
+        update["project_id"] != project.project_id
+        or type(update["plan_sequence"]) is not int
+        or update["plan_sequence"] != project.plan_sequence
+        or task_id not in {task.id for task in project.plan.tasks}
+        or task_id in project.superseded_task_ids
+    ):
+        raise ValueError(
+            "Project or task changed. Refresh sdk_query context before updating"
+        )
+    # The runner passes an empty string only for a confirmed missing file.
+    document = (
+        json.loads(text)
+        if text
+        else {
+            "runtime": {
+                "project_id": project.project_id,
+                "conversation_id": project.conversation_id,
+                "plan_sequence": project.plan_sequence,
+                "tasks": {},
+            }
+        }
+    )
+    runtime = document.get("runtime") if isinstance(document, dict) else None
+    if (
+        not isinstance(runtime, dict)
+        or runtime.get("project_id") != project.project_id
+        or runtime.get("conversation_id") != project.conversation_id
+        or runtime.get("plan_sequence") != project.plan_sequence
+        or not isinstance(runtime.get("tasks"), dict)
+        or "task_records" in document
+    ):
+        raise ValueError(
+            "Expected the current initialized runtime.tasks ledger. Read the plan first"
+        )
+    records = runtime["tasks"]
+    previous = records.get(task_id, {})
+    if not isinstance(previous, dict):
+        raise ValueError("Invalid runtime task record")
+    recorded = previous.get("attempt", previous.get("plan_attempt", 1))
+    if (
+        type(attempt) is not int
+        or attempt != current_attempt
+        or type(recorded) is not int
+        or recorded > attempt
+    ):
+        raise ValueError(
+            f"Attempt conflict for {task_id}: "
+            f"Runtime {current_attempt}, ledger {recorded}. "
+            "Refresh context and do not resubmit"
+        )
+    changes = update["changes"]
+    allowed = set[str](_RUNTIME_TASK_FIELDS) - {"attempt", "plan_attempt"}
+    allowed.add("decision")
+    if not isinstance(changes, dict) or not changes or not changes.keys() <= allowed:
+        raise ValueError("Allowed task changes: " + ", ".join(sorted(allowed)))
+    row = dict(previous) if recorded == attempt else {}
+    if "business_status" not in row and "business_status" not in changes:
+        raise ValueError("Include business_status for a new task attempt")
+    for field in ("platform_task_id", "actual_platform_task_id", "report_version_id"):
+        if field in changes and (
+            not isinstance(changes[field], str)
+            or not changes[field].strip()
+            or (
+                row.get(field)
+                and row[field] != changes[field]
+                and not (
+                    field != "report_version_id" and row[field] == "pending_submission"
+                )
+            )
+        ):
+            raise ValueError(
+                f"Invalid or conflicting {field}. Check the existing receipt"
+            )
+    receipt_fields = ("platform_task_id", "actual_platform_task_id")
+    if any(field in changes for field in receipt_fields):
+        receipts = {
+            value
+            for field in receipt_fields
+            if (value := changes.get(field, row.get(field)))
+            and value != "pending_submission"
+        }
+        if len(receipts) > 1 or (
+            bound_receipts and not receipts.intersection(bound_receipts)
+        ):
+            raise ValueError("Conflicting platform receipt. Refresh sdk_query context")
+        if receipts:
+            for field in receipt_fields:
+                if row.get(field) == "pending_submission":
+                    row.pop(field)
+    if "verified_outputs" in changes:
+        paths = changes["verified_outputs"]
+        if not isinstance(paths, dict) or not isinstance(
+            row.get("verified_outputs", {}), dict
+        ):
+            raise ValueError("verified_outputs must map output names to paths")
+        changes = {
+            **changes,
+            "verified_outputs": {**row.get("verified_outputs", {}), **paths},
+        }
+    row.update(changes, attempt=attempt)
+    records[task_id] = row
+    merged = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
+    if len(merged.encode()) > 1024 * 1024:
+        raise ValueError("Plan exceeds 1 MiB. Move evidence into separate files")
+    return merged
 
 
 def read_plan_tasks(text: str, project: ProjectView | None = None) -> list:
@@ -1823,6 +1976,8 @@ def resolved_training_data(
     project: ProjectView,
     task: ExperimentTask,
     registered: tuple[ExperimentExecutionView, ...],
+    *,
+    sources: JsonObject | None = None,
 ) -> TrainingDataSpec | None:
     """Use registered Dataset output paths while preserving reviewed reader policy."""
     spec = task.training_data
@@ -1841,11 +1996,29 @@ def resolved_training_data(
         latest = max(runs, key=lambda run: run.plan_attempt or 1, default=None)
         if latest is None or latest.state != "succeeded":
             continue
-        outputs = latest.execution_outputs
-        if latest.report_state == "ready":
-            outputs = {**outputs, **latest.delivery_outputs}
-        if path := outputs.get(item.output_name or ""):
+        if sum((r.plan_attempt or 1) == (latest.plan_attempt or 1) for r in runs) != 1:
+            raise ValueError(
+                "Ambiguous Dataset attempt. Review the registered outputs."
+            )
+        name = item.output_name or ""
+        path = latest.execution_outputs.get(name)
+        if latest.report_state == "ready" and (
+            delivered := latest.delivery_outputs.get(name)
+        ):
+            if path and to_storage_api_path(path) != to_storage_api_path(delivered):
+                raise ValueError(
+                    "Conflicting registered Dataset paths. Review the split binding."
+                )
+            path = delivered
+        if path:
             splits[split] = path
+            if sources is not None:
+                sources[split] = {
+                    "task_id": latest.task_id,
+                    "attempt": latest.plan_attempt or 1,
+                    "output_name": name,
+                    "platform_task_id": latest.platform_task_id,
+                }
     return spec.model_copy(update={"splits": splits})
 
 

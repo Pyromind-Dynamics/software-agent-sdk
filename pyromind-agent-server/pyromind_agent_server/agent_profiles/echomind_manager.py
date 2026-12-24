@@ -58,7 +58,7 @@ Preserve user choices, required reviews and platform prerequisites.
 When proposing a plan, carry current user limits into constraints and summarize
 verified decisions, failed approaches and remaining work in conclusions and next_steps.
 Use reversible defaults for routine implementation details. Adjust them
-within scope even after automatic plan activation. Base extra checks on
+within scope after the user confirms the plan. Base extra checks on
 concrete risks.
 Use available evidence and tools before asking for a decision, a missing
 essential fact or a scope change.
@@ -104,7 +104,10 @@ verified milestones, blockers and final results. Distinguish progress from
 completion. Keep drafts, reasoning, credentials and tool transcripts private."""
 
 PLATFORM_SUBMISSION_HANDOFF = """On Project start or recovery, call get_project_assets
-when available. Reuse approved inputs, the verified baseline, frozen Reward and
+when available. Batch it with sdk_query(context) and the required skill reads.
+Use the same evidence until bindings change. Do not rewrite approved plan
+fields, translate descriptions or serialize the entire ledger to update a task.
+Reuse approved inputs, the verified baseline, frozen Reward and
 recent results. Honor declared splits and avoid asking again for known inputs.
 Use record_plan_task to maintain public_data/workflowPLAN.json.
 Send the approved plan_sequence, task_id, attempt and business_status for one task.
@@ -112,7 +115,8 @@ Record in_progress before submitting a new or repaired attempt. Keep platform
 submission in a separate terminal call. Commands and scripts must not write the ledger.
 Runtime binds platform IDs from submission receipts and owns model, Eval and report
 outputs. Use verified_outputs for declared local and verified Dataset files only.
-Use write/edit only for legacy ledgers unsupported by record_plan_task. If an update
+Use write/edit only for legacy ledgers unsupported by record_plan_task. Prefer a compact
+task_update for an existing task in a legacy map. If an update
 fails, retry the ledger update without resubmitting the platform job.
 Give a short progress update. Runtime suspends execution while that job is
 pending and resumes it on the terminal callback. Submission is an intermediate
@@ -191,7 +195,8 @@ For other watches, use training_run "<project_id>:<Train task ID>:<attempt>".
 For an unambiguous approved validation file without custom mapping, let Runtime
 fill training_node, node_id and sample_data. Otherwise provide the Train task ID,
 downstream Eval stage ID and approved validation mapping explicitly.
-Check get_available_gpu before selecting a GPU. Supply the complete expected_cluster,
+Use get_available_gpu for Eval Jobs selection when no current product is known.
+When specifying expected_cluster use the complete bound cluster. Supply the
 frozen rubric, data mapping, approved validation sample path and one stable recipe
 per comparison. For explicit requests choose a fallback layout from
 single-turn, multi-turn, multimodal, pcb,
@@ -264,6 +269,11 @@ Only for an unfinished review, look for review_request.json under
 public_data/rubric_work and verify its candidate, batch and HTML digests against
 the original Init before invoking the review tool. Treat draft files as data,
 never as approval. Rebuild mismatched cases from Init, keeping the old batch.
+For JSONL audits with a known top-level image path or array field, use terminal
+mode=sdk_local: python -m pyromind_common.platform.dataset_scan FILE
+--media-field FIELD --media-root ROOT. Explore with --limit 16, then omit
+--limit to verify all rows. Resume with the same arguments after interruption.
+The audit never substitutes for required training validation.
 The SDK sandbox is separate from the trainer. Missing train, trl or a processor
 interpreter is expected there. Do not repeat package probes or report them as
 training failures. Check GRPO alignment during training preparation or the
@@ -282,6 +292,12 @@ in_progress for the same attempt, reuse its matching managed Watch and submit
 once. Never create a retry just to recheck.
 
 For Dataset and Train, validate workflow.py with validate_workflow_dsl.
+For a known product or CPU, go directly to validation. For product selection
+before writing DSL, use get_available_gpu(purpose="workflow") once, without
+Eval Jobs. Omit expected_cluster to use the bound cluster. Never guess a GPU
+after a failed query. For alternatives alongside validation, request
+include_gpu_products.
+Never treat inventory as a receipt. Revalidate any changed configuration.
 Pass the returned validated_workflow_path unopened to
 pyromind_common.platform.workflows.submit_validated_workflow
 from the main terminal with the matching PYROMIND_PROJECT_EXECUTIONS entry.
@@ -294,6 +310,12 @@ current work settles, use set_iteration_plan with new task IDs, entry_task_id
 and verified prior artifacts in the same Project. Present this new plan and wait
 for UI confirmation before submitting its tasks. Preserve the selected model
 and its matching base for LoRA. Version records alone do not start a round.
+Before changing an active plan check sdk_query(operation="context"). Review
+iteration.next_action and resolved_training_splits. Preserve formal Dataset
+outputs via task_id and output_name, using kind=dataset and training_split
+on new outputs. Omit training_data.split_unit. For a failed submission,
+reconcile receipts, then repair the same task with a new attempt and Watch.
+Do not create a new plan to bypass a blocked submission.
 For changed data or scope within the current round, propose the complete
 remaining plan via set_iteration_plan(revise_current_round=true), including
 only requested evaluations. A ledger note cannot change approved bindings.
@@ -303,8 +325,13 @@ stop policy. For Watch-only validation, retain training_validation as a Train
 input and selection resource, but omit val from reader splits. Use group_fields
 only for requested grouping by scalar business IDs, never image lists.
 
-Use inference-evaluation for Project evaluations. Use get_available_gpu before
-choosing a GPU. For requires_checkpoint_watch=true, use the current training
+Use the latest callback IDs and sdk_query(operation="context") for current
+attempts, bound Studio IDs and recent recorded checkpoints. Do not run per-ID
+terminal lookups or guess out_id. Read checkpoint_status for the local ledger;
+use a platform inspection only for missing or stale evidence.
+Use inference-evaluation for Project evaluations. Use get_available_gpu for
+Eval Jobs when choosing a GPU, without duplicating a current probe.
+For requires_checkpoint_watch=true, use the current training
 output directory and a fresh directory per attempt. Use
 the agreed model and dataset for each one. Keep development comparisons separate
 from held-out tests. When selecting, check the actual candidates, their current
@@ -406,10 +433,19 @@ examples gives no permission to start an experiment.
 Choose skills by the requested action. Follow only links to available skills.
 - For an explicit experiment plan, training request or Studio Init, use
   model-evaluation-preparation. Preserve the user's choice before Init.
+  For a new SFT request (including SFT then RL), start with its first 35
+  lines and a shallow listing of the specified data directory together.
+  Read only the sections needed now. Use audit_image_splits and
+  stage_prediction_init for matching inputs. Defer planning and execution
+  references until verified Init evidence. Batch independent local probes.
   Use set_preparation_plan only for a requested plan or authorized project.
-  Planning alone never authorizes execution.
+  A training request permits preparation and Init. Saving the draft ends
+  preparation for this turn. Wait for the user to confirm the current plan
+  on its review card. Never use ask_user or a prior request as plan approval.
 - For a requested model evaluation or an authorized baseline run, use
-  inference-evaluation. Evaluation alone authorizes no training.
+  inference-evaluation. For prediction-only training Init the short procedure
+  in model-evaluation-preparation is sufficient.
+  Evaluation alone authorizes no training.
 - For reward design or calibration, use rubric-elicitation. Keep required
   sample and reward reviews with the user.
 

@@ -8,6 +8,28 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 仅检查数据、标注质量、训练可行性或索要 SFT 样例时，直接核查并交付结论或示例，不启动 Init 或创建计划。
 查看原图使用主模型自身的视觉能力。仅跟随当前 `available_skills` 中的技能链接。
 
+独立预检回合用 `plan_validate`，提供完整 `plan` 和 `entry_task_id`。只说明静态检查结果与尚需核对的文件或回执，不保存或启动项目。正常保存直接使用计划工具，按返回的字段路径一次修正所有已知问题。
+
+## 已有标注的 SFT 首次准备
+
+仅限明确要求训练、先制作预测基线的任务。用户要求直接评分、另有审核要求、已有回执或输入不明确时，按后文对应段落处理。保留用户限定的模型、资源、划分和人工审核。仅规划时不提交。
+1. 浅查指定目录，少量样本核对任务、原始标注、媒体顺序和训练读取字段。不要递归列出图片或展开整份输出。训练和验证使用相同输入约定，测试集隔离。先看重复属于辅助图还是完整输入，不能把辅助图当成检测样本。只选用与训练无重复输入的固定验证清单，用户指定的划分变更先确认。
+2. 未指定基座时，一批并行查询本地缓存（local 模式 find /workspace/models/ -name config.json）、中心仓（sdk_query get_node_info，names=["CloneAndCacheModel"]）和 get_available_gpu(purpose="workflow")，已知集群附 expected_cluster。合并核对候选来源、模态和权重，用 ask_user 提供少量适用候选、查看更多和自选。先选基座再启动 Init。单侧不可用时说明范围。训练参数留到规划阶段。
+3. 图文 JSONL 有顶层路径或路径数组时，在 terminal 的 sdk_local 中直接调用下列只读函数。按实际字段传入构成输入的全部文本列和媒体根目录。一次解码核对并汇总划分内重复、跨集同输入行和各位置共图计数。相同文件仅处理一次，无需再编写逐图扫描。另行核对 GT 语义、覆盖与 ID。用现有答案列做字段映射，避免改名重导。
+   `from pyromind_common.platform.dataset_scan import audit_image_splits`
+   `print(audit_image_splits(train, validation, media_root=root, media_field="images", prompt_fields=("prompt",)))`
+4. 对已核对的固定 JSONL，用 sdk_local 的 Python 调用下列函数暂存。使用真实列名与已确认配置。模型来自挂载目录时 model_source={"type":"storage"}，中心仓按仓库标识配置。映射只传输入字段，GT 独立用于评分。保留原提示，训练与 Init 使用同一系统指令。提交后验证文件字节和路径均冻结，禁止重跑会改写该文件的导出脚本。
+   `from pyromind_common.platform.evaluation import stage_prediction_init`
+   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
+5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。通过后在单独的 platform 终端执行下例，使用校验回执路径和上一步 replay_declaration_path。sdk_local 无凭证。初次提交前不探测空回执或 SDK 源码。
+   `import os, json`
+   `from pyromind_sdk import PyroMindAPIClient`
+   `from pyromind_common.platform.workflows import submit_validated_workflow`
+   `with PyroMindAPIClient(max_retries=0) as client:`
+   `    task = submit_validated_workflow(client, validated_workflow_path, out_id=json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"], replay_declaration_path=replay_declaration_path)`
+   `    print(task.task_id, task.status, flush=True)`
+6. SDK 自动写入 prepare-init.json，按下文规则只读核对回执。受理后结束本回合，等待回调。结果不确定时按原 out_id 核对，禁止直接重投。收到已核验回调后读本地结果和「可审阅计划」段落。先 SFT 再 RL 的首轮只规划 SFT 与选模，后续 RL 写入 plan.next_steps，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
+
 ## 信息是否足够
 
 以用户目标决定需要确认的信息，不要求无关项：
@@ -21,7 +43,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载路径。
 有限预览不能说明全量数据已经验证。只补齐当前决策所需的证据，足以执行或明确阻塞后即推进。
 阻塞当前步骤且无法查证的信息用 ask_user 确认。训练配置、候选评测集与阈值等可调整的建议写进计划供审阅。presentation 是对象，不是 JSON 字符串。
-保留基模选择、样本审核与 Rubric 确认等用户决策。训练请求已覆盖基线推理、训练与评测，范围内的阶段切换直接执行。
+保留基模选择、样本审核与 Rubric 确认等用户决策。训练请求可进行数据核验和基模 Init。进入研发前，用户必须在界面确认本版计划。
 遵守用户指定的方法、预算、审阅要求和停止条件。仅规划时交付预览，仅评测时交付结果，不扩大执行范围。
 重开准备后保留历史计划，使用新任务 ID。仅在明确复用同一任务的已核验预测时核对旧回执。
 新任务需独立的 Init 和预测回执，不沿用历史评分或授权。
@@ -40,14 +62,15 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 给出数据和训练目标时，先核对任务、标签语义、输入输出和基模。抽取原始样本，区分模型在实际使用时能看到的输入、模型应独立产出的结果、仅供判分的标注。对照用户目标、原始标签和辅助目录。来源冲突或拟改变任务形式时，先用 ask_user 展示一个原始示例和两种可能的输出，请用户选择后再制作题目或提交 Init。例如，直接生成检测结果和在给定答案中选优衡量不同能力。目标清晰时沿用原任务，无须例行追问。不得从 GRPO、偏好数据文件名或示例脚本推断必须改成选择题。
 
-选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用，有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
+选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用和角色。准备数据时一并核实输出挂载点的剩余空间。空间不足时保留现有文件，报告可用容量和受阻步骤。已挂载且可读的媒体优先直接引用绝对路径，仅生成新清单，避免为转换字段逐张复制。出现模板图与待检图等配对素材时，先按样本 ID 对照原始标注、正式输入和两侧数据转换规则，核实模型实际接收单图还是图组，避免把辅助图当作独立待检样本。有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
 训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
-用户未指定基模时，运行以下查询，合并本轮当前集群的缓存和中心仓候选：
+用户未指定基模时，合并本轮集群缓存和中心仓候选。用 local 执行 `find /workspace/models/ -name config.json -print`。
+中心仓优先调用 `sdk_query(operation="get_node_info", names=["CloneAndCacheModel"])`，读取 `nodes.CloneAndCacheModel.input.required.model[1].enum`。
+仅当工具不可用时，用 terminal 的 platform 模式运行以下查询。sdk_local 只做离线校验与暂存，不提供平台凭证。
 
 ```bash
-find /workspace/models/ -name config.json -print
 "$PYROMIND_SDK_PYTHON" - <<'PY'
 from pyromind_sdk import PyroMindAPIClient
 with PyroMindAPIClient(max_retries=0) as client:
@@ -61,21 +84,22 @@ PY
 按任务适配性、训练成本和可用资源排序，用 ask_user 推荐少量候选并说明取舍。还有候选时提供“查看更多模型”，
 允许自选来源。无合适候选时说明缺口。等用户选定基模后再执行 Init。
 
-按 [inference-evaluation](../inference-evaluation/SKILL.md) 调用 `get_available_gpu`，已知会话集群时传完整 `expected_cluster`。
+已明确型号时直接做 `validate_workflow_dsl` 资源预检。尚未选卡时按 [inference-evaluation](../inference-evaluation/SKILL.md) 调用 `get_available_gpu` 并传 `purpose="workflow"`，已知会话集群时传完整 `expected_cluster`。
 仅规划时用 `wait_for_available=false` 查一次快照，暂无可用卡时继续准备。
-GPU 任务其他输入就绪后，提交前用 `wait_for_available=true` 等待可用资源，按结果继续执行。遇到访问或查询错误先排查修复。
+尚未选卡且确需等卡时用 `wait_for_available=true` 等待可用资源，按结果继续执行。遇到访问或查询错误先排查修复。
 
 普通 GT 对照可用 `agent_rubric` 直接评分。后续要冻结 Reward 并和 checkpoint 对照时，即使有 GT 也优先用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测，冻结后复用原预测评分。`agent_rubric` 的 `init_task_prompt` 用于回执，不能代替推理请求中的系统提示。确保正式基线、训练及平台 Eval 使用同一系统提示、媒体处理方式，基线和 Eval 使用相同生成参数。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
 下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../inference-evaluation/references/rubric-authoring.md)选择评分器。示例仅演示文本答案精确匹配，按实际标注替换真值字段和评分项。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
-挂载模型处理图片时，先确认离线 processor 可用。缺依赖时按用户授权补齐，用同一 Python 复测后继续。
+挂载模型处理图片时，在同一个进程中加载一次离线 processor，用真实输入模板同时核验训练长样本与验证输入长度。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。缺依赖时按用户授权补齐，用同一 Python 复测后继续。
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
 `task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
 `images`；实际为结构化消息时将数据映射改为 `{"messages_field": "messages"}`。
 下例可保存为 `public_data/init/stage.py`，在终端起始目录执行
 `"$PYROMIND_SDK_PYTHON" public_data/init/stage.py`。
-`Path.cwd()` 是宿主提供的 Conversation root；同一 UUID 的配置输入在 `inputs/`，冻结输出在 `runs/`。
+`Path.cwd()` 是宿主提供的 Conversation root；每次暂存（含重试）都用新 UUID，在 `inputs/` 和 `runs/` 下创建对应子目录。保留旧目录和文件，无需清理。
+挂载模型用 `model_source = {"type": "storage"}`，绝对路径只传给 `EvaluationOptions.model_path`。
 
 ```python
 import hashlib
@@ -130,9 +154,9 @@ print(staged.replay_declaration_path)
 
 暂存成功后用返回的 `staged.workflow_path.relative_to(root)` 和 `staged.name` 调用 `validate_workflow_dsl`。暂存失败时先修正并重新生成工作流。仅在取得有效的 `validated_workflow_path` 后提交，名称沿用校验结果。`out_id` 来自 `PYROMIND_TASK_CONTEXTS` 映射的 `evaluation`。
 Prepare Init 先于计划，没有计划任务 ID。提交和回调只用 `prepare-init.json` 跟踪 Init，激活前不读写 Project 执行账本。
-提交脚本复用 staging 的 `run_id`、原始 `task_prompt` 和 `replay_declaration_path`。
+提交时 `out_id=json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"]`。暂存 UUID 仅用于定位目录和核对回执，不用作 out_id。复用原始 `task_prompt` 和 `replay_declaration_path`。
 带 GT 的 `agent_rubric` 必须通过 `init_task_prompt` 提供原始指令才能生成回执；预测型 Init 以冻结定义为准。
-SDK 自动写入 `prepare-init.json`，提交脚本只读核对，保留原回执。默认用途为 `training_plan`，用户明确只要评测时另传 `init_purpose="evaluation_only"`。
+首次提交前无需探测回执目录。用 terminal 的 platform 模式提交。受理后 SDK 自动写入 `prepare-init.json`，提交脚本只读核对，保留原回执。默认用途为 `training_plan`，用户明确只要评测时另传 `init_purpose="evaluation_only"`。
 
 ```python
 import json
@@ -157,7 +181,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 ```
 
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
-核对成功后报告任务号并结束本轮，不主动轮询状态、日志或进度文件。Runtime 收到终态回调后自动恢复。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
+受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 
@@ -167,6 +191,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 
 用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
 
+先 SFT 再 RL 时，首次计划只包含 SFT 和当轮选点，明确传 `training_method="sft"`。后续 RL 写入 plan.next_steps，待选点和奖励审批完成后另起迭代。不要把后续 RL 作为当前训练方式。用已核实的标准答案选 SFT checkpoint 时，在本轮计划里明确标签来源、匹配规则、指标和选优方向，登记完整参数的 GT Watch。不得让当前选点依赖选点后才审核的 Reward。若用户明确要求 SFT 也使用冻结奖励，先完成奖励审核和基线重评。
 首次训练准备在路线确定后，用 set_preparation_plan 提交 baseline_run_id、training_method 和 route_evidence。规则 RL 复用已确认的完整确定性奖励。本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
 已有完整基模预测时，提交 rubric_rl 训练计划前核对基线重评分已完成，且 `reward_manifest_sha256` 与批准版本一致。缺少匹配分数时按[冻结和计划](../rubric-elicitation/SKILL.md#冻结和计划)复用原预测重评分，等回执核验通过再提交计划。
 
@@ -174,8 +199,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 
 每轮 Eval 后，根据选定模型的逐项表现、可用监督或奖励、剩余预算和目标重新选择路线。
 SFT 冷启动后，模型已能产生有意义的候选且剩余质量差异可评分时，可转入 GRPO；
-仍缺基础能力时继续 SFT，达到目标或停止条件时结束。首轮 SFT 计划记录转 RL 的复评条件，
-后续依据真实结果决定。
+仍缺基础能力时继续 SFT，达到目标或停止条件时结束。用户要求先 SFT 再 RL 时，保留完整目标。若奖励依赖 SFT 选模结果，首轮可执行任务只列 SFT 和同一 Eval 阶段的选模，后续 RL 写入 plan.next_steps，待选模和奖励审核完成后在同一项目提交下一轮。不要把尚缺输入的 RL 任务放入首轮，也不要在 Train 阶段放选模任务。
 
 进入 RL 时读取 [rubric-elicitation](../rubric-elicitation/SKILL.md)。复用适用的已确认奖励，
 或使用本轮选定模型的真实预测完成定义、逐例复核和冻结。记录来源模型、checkpoint、
@@ -195,16 +219,21 @@ Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用�
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
 同轮更换数据、训练配置或验收范围时，用 `set_iteration_plan(revise_current_round=true)`
 提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
+SFT 提交前发现绑定的训练文件与目标不符时，用 record_plan_task 标为 blocked，next_action 传入含 status=check_failed、reason 和 evidence 的对象，写清实际差异。
+当 sdk_query(context).iteration.next_action 为 verify_training_data_revision 时，绑定核验通过的新训练文件，保留原 Init 和验证集，按同轮修订保存待确认计划。查重未通过时先核对原回执。没有平台任务时无需用户取消训练。
 冻结 GRPO 的 Train 在 `training_data.splits` 声明训练 reader 实际读取的文件，并填写实际字段和 collator。
 仅 Watch 评测读取验证集时，`splits` 只写 `train`，保留 Train 的 `training_validation` 输入和选模对同一固定验证集的引用。训练 reader 也读取验证集时再加 `val`。
 仅在用户要求分组隔离时填写 `group_fields`，只用标量业务字段，不填图片列表。仅验证时报告依赖验证结果，省去独立测试及其依赖。
 
 ## 可审阅计划
 
-首次准备信息足够后调用 set_preparation_plan(plan, entry_task_id)；无需保存 Checklist、
+保存计划前比对 Init、SFT 读取器和 checkpoint 的实际输入，核实记录数、媒体数量与顺序。用已核验回调的 baseline_dataset_path 绑定 Init 验证集，缺失时再用 sdk_query(context)。
+预测型 Init（baseline_predictions）在未映射系统字段时会把 task_prompt 注入 system 消息。SFT 使用分列数据时，先核对 system_prompt_field。若缺失，另存训练清单，逐行补入同一系统指令并核对其余字段、顺序和总数不变。计划中训练资源和 splits.train 均指向核验后的新文件，train_fields 增加 system_prompt_field。保留原文件与固定验证清单，已有等效系统消息时不重复添加。
+goal、resources、stages、tasks、edges 和 constraints 放在 plan 对象内，entry_task_id 与 plan 同级。
+首次准备信息足够后调用 set_preparation_plan，先填顶层 `entry_task_id`（第一项可执行任务的 ID），再填 `plan`。无需保存 Checklist、
 证据 ID、ready 标记或版本号。只规划用户需要的后续业务阶段。
 
-[节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。
+[节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。用 read 读取 `.agents/skills/model-evaluation-preparation/workflow-nodes.json`。
 stage.kind 选择节点 id，task.kind 选择该节点的任务 id，task.stage_id 引用 stage.id。
 Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`；Train 使用 `train_run`，Eval 结果汇总使用 `analysis`。任务类型校验失败时按目录能力说明修正后重提，类型名不匹配不代表能力缺失。
 从交付物反推每项决定所需的证据。外部资源用 `resource_id`，上游产物在 `tasks[].inputs` 用
@@ -223,7 +252,7 @@ Dataset 的格式转换、字段映射、清洗或标注均使用 `clean_label`�
 每轮 Train 必须评测所有保存的 checkpoint，即使只有一个。新建计划和新一轮计划都用同一个托管 Watch 选模流程，包含已经冻结 Reward 的项目。已批准的历史计划沿用原任务与回执。
 
 1. Train 的 `inputs` 用 `training_validation` 引用固定验证集。有 Prepare 基线时，用 `resource_id` 直接绑定基模 Init 实际评测的 `dataset_path`，选模任务引用同一个资源 ID。没有基线的项目也可引用 Dataset 产物的 `task_id` 和 `output_name`。Train 输出声明 `kind: "model"` 的模型产物。
-2. 每轮 Train 只规划一个选模任务，绑定 Train 模型产物和同一验证集，输出 `selected_model`（model）和 `selection_report`（report）。可提交 `model_eval`，Runtime 会在审批前将 Frozen Reward 选模规范为带 `checkpoint_source` 的 `analysis`。每次提交 Train 前登记 `run_checkpoint_eval(operation="watch")`。Runtime 为每个 checkpoint 调用平台 Eval，使用同版已批准的 Reward，收齐结果后按验证集选模。不要按 step 拆分计划或手动创建额外的 Studio 推理任务。
+2. 每轮 Train 只规划一个选模任务，绑定 Train 模型产物和同一验证集，输出 `selected_model`（model）和 `selection_report`（report）。可提交 `model_eval`，Runtime 会在审批前将 Frozen Reward 选模规范为带 `checkpoint_source` 的 `analysis`。准备阶段只声明依赖。计划生效后，由执行阶段在每次提交 Train 前登记 Watch。Runtime 为每个 checkpoint 调用平台 Eval，使用同版已批准的 Reward，收齐结果后按验证集选模。不要按 step 拆分计划或手动创建额外的 Studio 推理任务。
 3. 仅当用户明确要求独立测试时，另建 `model_eval`，引用选模任务的 `selected_model` 和单独留出的测试集。每个独测任务只绑定一个模型，输出一份 `evaluation`。需要和基模对照时，在同一 Eval 阶段为基模单列一个 `model_eval`，依赖选模报告，使用同一测试集、生成参数和评分器。两份回执齐全后按样本 ID 比较。测试分数不得参与选模。
 4. 冻结 Reward 评测的聚合指标为 `mean_overall_score` 和 `pass_rate`。当且仅当逐条 `passed` 定义为答对时，`pass_rate` 对应准确率。在计划中写明业务指标与平台字段的对应关系和选模方向。
 
@@ -297,10 +326,8 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 }
 ```
 
-用户已要求执行训练或模型改进闭环时，在 set_preparation_plan 传 start_execution=true，直接启动已授权范围内的计划。仅要求规划时保存预览，start_execution=false。
+set_preparation_plan 仅保存待确认草稿。收到 phase=ready 和 approval_required=true 后结束当前回合。用户在计划卡片点击「确认计划并启动」后，Runtime 才会派发入口并开放研发工具。原始训练请求、选定基座、奖励审批和 ask_user 答复均不能代替计划确认。
 Project 激活后使用 `record_plan_task`，按 `plan_sequence`、`task_id` 和 `attempt` 更新单个任务。Runtime 从平台回执关联任务 ID，负责登记训练模型、托管 Eval 结果和报告。仅旧版不支持结构化更新时，保留会话内 `public_data/workflowPLAN.json` 的已批准计划头，按任务 ID 更新 `runtime.tasks`。
-`start_execution=true` 返回 `phase="executing"` 后，保存计划与已有证据并结束当前准备回合。
-Runtime 会派发 Project 入口并装配正式执行工具；这是内部交接，继续原任务，无需用户再次确认。
 执行中按任务 ID 记录当前 `attempt` 和实际执行状态。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。
 例如 `"verified_outputs": {"train_messages": "/workspace/run/train.jsonl"}`，每个值只能是 `/workspace/` 绝对路径字符串，不能嵌套对象。

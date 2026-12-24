@@ -271,6 +271,7 @@ def _single_main_policy(policy):
     )
 
 
+@pytest.mark.parametrize("same_turn", [False, True])
 @pytest.mark.parametrize("custom_name", [False, True])
 @pytest.mark.parametrize(
     ("method", "init_outcome", "suspended"),
@@ -286,10 +287,12 @@ def _single_main_policy(policy):
 async def test_project_inherits_verified_sdk_init_without_resubmitting(
     preparation_setup,
     ready_request,
+    monkeypatch,
     method,
     init_outcome,
     suspended,
     custom_name,
+    same_turn,
     tmp_path,
 ):
     store, owner, policy = preparation_setup
@@ -340,6 +343,11 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     platform_status = "Succeeded"
 
     class Platform(FakeSubmission):
+        async def unique_training_receipt(
+            self, out_ids: tuple[str, ...], context: RequestContext
+        ) -> tuple[str, str] | None:
+            raise AssertionError("Baseline lookup must not recover training receipts")
+
         async def has_tasks_for_out_ids(
             self, out_ids: tuple[str, ...], context: RequestContext
         ) -> bool:
@@ -535,6 +543,14 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 "operation_id": "validate",
                 "name": "validate_workflow_dsl",
             }
+            product.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    type="status.changed",
+                    run_id="init-turn",
+                    payload={"status": "running"},
+                )
+            )
             for kind in ("operation.started", "operation.completed"):
                 if kind == "operation.completed":
                     payload["details"] = {
@@ -543,7 +559,12 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                         "raw_response": {"data": {"workflow": validated}},
                     }
                 runtime._store(scope).append(
-                    ProductEvent(conversation_id=scope, type=kind, payload=payload)
+                    ProductEvent(
+                        conversation_id=scope,
+                        type=kind,
+                        run_id="init-turn" if same_turn else "other-turn",
+                        payload=payload,
+                    )
                 )
             assert (await runtime.get_preparation(scope, ctx)).baseline is None
             accepted.update(id=validated["id"], edges=[{"source": "other"}])
@@ -551,7 +572,45 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             accepted.update(validated)
             platform_status = "Running"
             pending_report = storage.pop(out + "/report.json")
+            for kind in ("operation.started", "operation.completed"):
+                product.append(
+                    ProductEvent(
+                        conversation_id=scope,
+                        run_id="init-turn",
+                        type=kind,
+                        payload={
+                            "operation_id": "submit",
+                            "name": "terminal",
+                            "arguments": {"command": "python submit.py"},
+                            "output": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        "Workflow submission: "
+                                        "platform_create completed in 2.1s"
+                                    ),
+                                }
+                            ],
+                            "details": {"execution_mode": "platform"},
+                        },
+                    )
+                )
+            assert await runtime.pending_external_tasks(scope, "init-turn", ctx) == (
+                ("task-123",) if same_turn else ()
+            )
             assert (await runtime.get_preparation(scope, ctx)).baseline is None
+            assert await runtime.pending_external_tasks(scope, "init-turn", ctx) == (
+                ("task-123",) if same_turn else ()
+            )
+            assert await runtime.pending_external_tasks(scope, "later-user", ctx) == ()
+            product.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    type="status.changed",
+                    run_id="init-turn",
+                    payload={"status": "idle"},
+                )
+            )
             tracked = runtime._store(scope).load_snapshot().external_tasks
             assert [(job.task_id, job.status) for job in tracked] == [
                 ("task-123", "running")
@@ -624,7 +683,15 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         assert view.baseline.purpose == receipt["purpose"]
         before = product.load_snapshot().through_seq
         assert (await query("context"))["project_id"] is None
-        assert (await query("context"))["baseline_task_id"] == "task-123"
+        scope_info = await query("context")
+        assert scope_info["baseline_task_id"] == "task-123"
+        assert scope_info["baseline_status"] == "completed"
+        assert scope_info["baseline_run_id"]
+        assert "baseline_run_id" not in await query("get_task")
+        assert scope_info["baseline_dataset_path"] == args["dataset_path"]
+        assert "baseline_dataset_path" not in await query(
+            "context", replace(ctx, x_cluster="other")
+        )
         assert (await query("get_task"))["baseline_task_id"] == "task-123"
         other_cluster = replace(ctx, x_cluster="other")
         assert "baseline_task_id" not in await query("get_task", other_cluster)
@@ -651,8 +718,9 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ]
             for notification in notifications:
                 assert digest in notification.hidden_text
-                assert "already authorized by the user" in notification.hidden_text
-                assert "pending user approval" not in notification.hidden_text
+                assert (
+                    "save it for UI confirmation and stop" in notification.hidden_text
+                )
             assert not active.adapter.sent
 
         await verify_continuation([] if method == "rule_rl" else [run_id])
@@ -664,6 +732,26 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             route_evidence="A lacked the target geometry",
         )
         if method == "sft":
+            with monkeypatch.context() as patch:
+                mounted = Mock(spec=["file_sha256"])
+                mounted.file_sha256 = Mock(return_value="0" * 64)
+                patch.setattr(
+                    runtime, "recorded_workflow_storage", Mock(return_value=mounted)
+                )
+                patch.setattr(
+                    runtime, "dataset_replay_reader", AsyncMock(return_value=object())
+                )
+                with pytest.raises(ValueError, match="Fixed Init dataset changed"):
+                    await call(
+                        "set_preparation_plan",
+                        plan,
+                        replace(ctx, preparation_revision=view.revision),
+                    )
+                mounted.file_sha256.assert_called_once_with(
+                    view.baseline.request.dataset_path
+                )
+                assert store.get(owner).revision == view.revision
+                assert store.get(owner).project_id is None
             inputs = plan["plan"]["tasks"][0]["inputs"]
             model = {
                 "id": "base_model",

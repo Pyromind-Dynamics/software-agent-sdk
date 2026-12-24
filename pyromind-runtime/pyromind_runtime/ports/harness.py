@@ -116,6 +116,7 @@ class RestoreWorkflowResult(ContractModel):
 
 
 class ExternalTaskNotification(ContractModel):
+    stage_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
     correlation: TaskCorrelation | None = None
     task_id: str = Field(min_length=1)
     kind: str = Field(min_length=1)

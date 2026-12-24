@@ -25,7 +25,16 @@ export function inspectInputs(read: AgentTool, lane: ToolCoordinator): AgentTool
   return {
     name: "inspect_inputs",
     label: "Inspect inputs",
-    description: "Read 1–8 independent text fragments together. Prefer one batch over sequential read or terminal probes. Each result is capped at 4096 characters. Use read separately for images or longer excerpts.",
+    description: "Read 1–8 independent text fragments together. Prefer one batch over sequential read or terminal probes. Each fragment is capped at 200 lines and 4096 characters. Use read separately for images or longer excerpts.",
+    prepareArguments(args) {
+      if (!isRecord(args) || !Array.isArray(args.files)) return args;
+      // A limit is an upper bound. Preserve the requested offset and let
+      // the existing schema reject invalid paths, types and batch sizes.
+      return { ...args, files: args.files.map(file =>
+        isRecord(file) && typeof file.limit === "number" &&
+          Number.isSafeInteger(file.limit) && file.limit > 200
+          ? { ...file, limit: 200 } : file) };
+    },
     parameters: {
       type: "object", additionalProperties: false, required: ["files"],
       properties: { files: { type: "array", minItems: 1, maxItems: 8, items: {

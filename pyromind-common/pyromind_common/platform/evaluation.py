@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import httpx
@@ -161,6 +161,72 @@ def _score_environment(reward: dict[str, Any], mount_path: Path) -> str | None:
     return runtime_environment_prefix(
         sorted(dataflow_environment(profile)), profile=profile
     )
+
+
+def stage_prediction_init(
+    *,
+    source_path: str,
+    mapping: dict[str, Any],
+    model_path: str,
+    model_source: dict[str, Any],
+    task_prompt: str,
+    gpu_product: str,
+    gpu_count: int,
+    generation: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Stage one mounted prediction-only Init. No credentials, validation or submit."""
+    root = Path.cwd()
+    run = uuid4()
+    base = root / "public_data" / "init"
+    inputs = base / "inputs" / str(run)
+    staging = StagingDirectory.mounted(base / "runs" / str(run))
+    dataset = DatasetMapping.model_validate(mapping)
+    if dataset.reference_field is not None:
+        raise ValueError("Prediction Init takes inputs only. Omit reference_field")
+    with Path(source_path).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    config = EvaluationConfig.model_validate(
+        {
+            "mode": "baseline_predictions",
+            "task_prompt": task_prompt,
+            "baseline_dataset_sha256": digest,
+            "model_source": model_source,
+            **({"generation": generation} if generation is not None else {}),
+        }
+    )
+    inputs.mkdir(parents=True)
+    options = EvaluationOptions.model_validate(
+        {
+            "operation": "inference",
+            "input_path": source_path,
+            "model_path": model_path,
+            "gpu_product": gpu_product,
+            "gpu_count": gpu_count,
+            "dataset_config_path": str(
+                (inputs / "dataset_config.json").relative_to(root)
+            ),
+            "evaluation_config_path": str(
+                (inputs / "evaluation_config.json").relative_to(root)
+            ),
+        }
+    )
+    for name, obj in (("dataset_config", dataset), ("evaluation_config", config)):
+        (inputs / f"{name}.json").write_text(obj.model_dump_json(), encoding="utf-8")
+    staged = stage_evaluation(
+        options,
+        files=LocalFiles(root),
+        staging=staging,
+        run_id=run,
+        runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+    )
+    if staged.replay_declaration_path is None:
+        raise ValueError("Missing staged replay declaration")
+    return {
+        "run_id": str(run),
+        "name": staged.name,
+        "workflow_path": str(staged.workflow_path.relative_to(root)),
+        "replay_declaration_path": str(staged.replay_declaration_path),
+    }
 
 
 def stage_evaluation(

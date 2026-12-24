@@ -192,12 +192,38 @@ def _binding(item: PlanInput) -> tuple[str | None, str | None, str | None]:
     return item.resource_id, item.task_id, item.output_name
 
 
-def _training_split(item: PlanInput) -> str | None:
-    return (
-        item.training_split
-        or TRAINING_SPLIT_INPUTS.get(item.name)
-        or TRAINING_SPLIT_INPUTS.get(item.output_name or "")
-    )
+def dataset_output_split(plan: ExperimentContext, item: PlanInput) -> str | None:
+    if not item.task_id:
+        return None
+    for task in plan.tasks:
+        if task.id != item.task_id or not any(
+            s.id == task.stage_id and s.kind == "dataset" for s in plan.stages
+        ):
+            continue
+        for output in task.outputs:
+            if output.name != item.output_name:
+                continue
+            if output.training_split:
+                return output.training_split
+            if output.kind == "dataset":
+                return {
+                    "train_messages": "train",
+                    "validation_messages": "val",
+                    "val_messages": "val",
+                    "test_messages": "test",
+                }.get(output.name)
+    return None
+
+
+def _training_split(plan: ExperimentContext, item: PlanInput) -> str | None:
+    supplied = dataset_output_split(plan, item)
+    requested = item.training_split or TRAINING_SPLIT_INPUTS.get(item.name)
+    if supplied and requested and requested != supplied:
+        raise ValueError(
+            f"Dataset output {item.task_id}.{item.output_name} supplies {supplied}, "
+            f"but input {item.name} requires {requested}. Review the split binding."
+        )
+    return supplied or requested or TRAINING_SPLIT_INPUTS.get(item.output_name or "")
 
 
 def checkpoint_training_validation(
@@ -214,7 +240,7 @@ def checkpoint_training_validation(
     inputs = [
         item
         for item in train.inputs
-        if _training_split(item) == "val"
+        if _training_split(plan, item) == "val"
         or ("val" in splits and resources.get(item.resource_id or "") == splits["val"])
     ]
     if len(inputs) != 1:
@@ -264,7 +290,7 @@ def training_dataset_inputs(
     } | {
         _binding(item)
         for item in train.inputs
-        if _training_split(item) in ("val", "test")
+        if _training_split(plan, item) in ("val", "test")
     }
     bound: dict[str, PlanInput] = {}
     candidates: list[PlanInput] = []
@@ -272,11 +298,13 @@ def training_dataset_inputs(
         key = (item.task_id or "", item.output_name or "")
         if key not in exports:
             continue
-        split = _training_split(item)
+        split = _training_split(plan, item)
         if split in (None, "train") and _binding(item) in held_out:
             continue
         if split and split in spec.splits:
-            if split in bound and reviewing:
+            if split in bound and (
+                reviewing or _binding(bound[split]) != _binding(item)
+            ):
                 raise ValueError(f"{train.id}: multiple Dataset inputs for {split}")
             bound[split] = item
         elif not split and exports[key] == "dataset" and evaluation_role(item) is None:

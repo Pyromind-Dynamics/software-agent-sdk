@@ -231,3 +231,77 @@ test("the wait boundary preserves native policy blocks and finish-turn decisions
   assert.deepEqual(f.state.executed, []);
   assert.match(JSON.stringify(f.session.messages), /Existing policy/);
 });
+
+for (const mode of ["pending", "queued", "during-read", "other", "live"] as const) {
+  test(`Studio status during registration: ${mode}`, { timeout: 15_000 }, async t => {
+    t.mock.method(process, "exit", () => undefined);
+    let queries = 0;
+    let registered = false;
+    const f = await fixture(t, (_body, response) => {
+      if (f.requests.length > 1) return text(response, "Handled.");
+      // Registration can win the race while the model generates a status call.
+      registered = mode !== "live";
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      frame(response, { role: "assistant", tool_calls: [{
+        index: 0, id: "status-1", type: "function",
+        function: { name: "studio_task_status", arguments: '{"studio_task_id":"3788"}' },
+      }] });
+      frame(response, {}, "tool_calls");
+      response.end("data: [DONE]\n\n");
+    });
+    t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+      if (method === "external_task.waiting") {
+        if (mode === "during-read" && registered && params.run_id === "main") {
+          registered = false;
+          await notify();
+        }
+        return { task_ids: registered && params.run_id === "main" ? [mode === "other" ? "other-id" : "3788"] : [] };
+      }
+      assert.equal(method, "tool.execute");
+      assert.equal(params.tool_name, "studio_task_status");
+      queries++;
+      return { is_error: false, details: { status: "Running" }, content: [{ type: "text", text: "Running" }] };
+    });
+    const runtime = new PiAgentRuntime(f.peer);
+    t.after(async () => {
+      await runtime.handle("close", {});
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await rm(f.root, { recursive: true, force: true });
+    });
+    const names = ["sdk_query", "studio_task_status"];
+    await runtime.handle("start", { ...f.config, await_external_tasks: true, tool_catalog: "focused",
+      tool_allowlist: names, tools: names.map(name => ({
+        name, description: name, input_schema: { type: "object", properties: { studio_task_id: { type: "string" } } },
+      })) });
+    const session = (runtime as unknown as { session: AgentSession }).session;
+    const notify = () => runtime.handle("notify", { run_id: "3788:succeeded", content: "Callback delivered.",
+      details: { task_id: "3788", run_id: "main" } });
+    if (mode === "queued") {
+      const before = session.agent.beforeToolCall;
+      session.agent.beforeToolCall = async (call, signal) => {
+        await notify();
+        return before?.(call, signal);
+      };
+    }
+    await runtime.handle("prompt", { run_id: "main", content: [{ type: "text", text: "Continue." }] });
+    await eventually(() => f.events.some(e => e.kind === "run.finished" && e.runId === "main"));
+    const result = session.messages.find(m => m.role === "toolResult");
+    assert.ok(result?.role === "toolResult" && !result.isError);
+    assert.equal(f.events.some(e => e.kind === "tool.failed"), false);
+    assert.equal(queries, mode === "live" ? 1 : 0);
+    if (mode === "live") return;
+    const details = result.details as { status: string; data: { queried: boolean; task_id?: string } };
+    const hasCallback = mode === "queued" || mode === "during-read";
+    assert.equal(details.status, hasCallback ? "callback_queued" : "waiting_for_callback");
+    assert.equal(details.data.queried, false);
+    assert.equal(details.data.task_id, mode === "other" ? undefined : "3788");
+    assert.doesNotMatch(JSON.stringify(result), /other-id/);
+    if (!hasCallback) assert.equal(f.requests.length, 1);
+    if (mode === "pending") { registered = false; await notify(); }
+    if (mode !== "other") {
+      await eventually(() => f.events.filter(e => e.kind === "run.finished").length === 2);
+      assert.equal(f.requests.length, 2);
+      assert.match(JSON.stringify(f.requests[1]), /Callback delivered/);
+    }
+  });
+}

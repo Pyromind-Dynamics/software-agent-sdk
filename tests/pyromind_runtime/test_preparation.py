@@ -157,7 +157,6 @@ def test_plan_submission_schema():
         "reward_approval_id",
         "baseline_run_id",
         "route_evidence",
-        "start_execution",
     }
     assert {"training_method", "reward_approval_id"}.isdisjoint(schema["required"])
     assert {"goal", "stages", "tasks"} <= set(
@@ -618,23 +617,39 @@ async def test_runtime_snapshot_restore_and_project_notification(
                     },
                 )
             )
-            ready_request = ready_request.model_copy(update={"start_execution": True})
+        arguments = ready_request.model_dump(mode="json")
+        if start_execution:
+            arguments["start_execution"] = True
         result = await runtime.preparation_call(
             owner.conversation_id,
             "set_preparation_plan",
-            ready_request.model_dump(mode="json"),
+            arguments,
             replace(context, preparation_revision=revision),
         )
+        assert result["phase"] == "ready" and result["revision"] == 1
+        assert result["approval_required"] is True
         if start_execution:
-            assert result["phase"] == "executing"
-            project = store.project(owner)
-            assert project is not None
-            saved = runtime._store(owner.conversation_id).load_snapshot()
-            queued_ids = [task.get("task_id") for task in saved.experiment_queue or ()]
-            assert f"project-start:{project.project_id}" in queued_ids
-            assert "preparation-evidence:run-1" not in queued_ids
-            return
-        assert result == {"phase": "ready", "revision": 1}
+            assert (
+                not runtime._store(owner.conversation_id)
+                .load_snapshot()
+                .experiment_queue
+            )
+            with pytest.raises(ValueError, match="wait for queued requirements"):
+                await runtime.submit_command(
+                    owner.conversation_id,
+                    CreateProjectCommand(
+                        command_id="premature", expected_preparation_revision=1
+                    ),
+                    context,
+                )
+            runtime._store(owner.conversation_id).append(
+                ProductEvent(
+                    conversation_id=owner.conversation_id,
+                    type="status.changed",
+                    payload={"status": "idle"},
+                    run_id="preparing",
+                )
+            )
         snapshot = await runtime.get_snapshot(owner.conversation_id, context)
         assert snapshot.preparation is not None
         assert snapshot.preparation.phase == "ready"

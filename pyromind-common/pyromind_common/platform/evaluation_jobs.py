@@ -42,6 +42,7 @@ from pyromind_common.platform.evaluation_dataset_loader import (
     echomind_generation_matches,
     echomind_load_samples,
     echomind_openai_endpoint,
+    echomind_parse_numbered_xyxy,
     echomind_read_runner_config,
     echomind_split_generation,
     evaluation_sample_source,
@@ -91,6 +92,7 @@ class ClusterPreflightRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_cluster: str | None = None
     wait_for_available: bool = True
+    purpose: Literal["evaluation", "workflow"] = "evaluation"
 
 
 class CheckpointEvalRetry(BaseModel):
@@ -172,7 +174,9 @@ def _available_gpu_products(client: PyroMindAPIClient) -> list[str]:
     ]
 
 
-def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
+def check_evaluation_routes(
+    client: PyroMindAPIClient, *, include_jobs: bool = True
+) -> dict:
     """Probe the selected account and route without creating platform resources."""
 
     result: dict[str, Any] = {
@@ -180,6 +184,13 @@ def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
         "cluster": client.evaluations.cluster,
         "portal": client.evaluations.base_url,
     }
+
+    if not include_jobs:
+        try:
+            result["gpu"] = _available_gpu_products(client)
+        except (TokenError, PyroMindAPIError) as error:
+            result["gpu"] = evaluation_sdk_failure(error, "gpu")
+        return result
 
     # The GPU and Eval Jobs SDK clients own distinct HTTP sessions.
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -1100,6 +1111,39 @@ def validated_submission_script(
     return content
 
 
+def _check_sample_descriptor_paths(module: ast.Module) -> None:
+    """Catch direct file access on the runner's mapping before Studio submission."""
+    configs = {
+        target.id
+        for node in ast.walk(module)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "echomind_read_runner_config"
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    for call in ast.walk(module):
+        if not isinstance(call, ast.Call) or not call.args:
+            continue
+        if not isinstance(call.func, ast.Name) or call.func.id not in {"Path", "open"}:
+            continue
+        value = call.args[0]
+        if (
+            isinstance(value, ast.Subscript)
+            and isinstance(value.value, ast.Name)
+            and value.value.id in configs
+            and isinstance(value.slice, ast.Constant)
+            and value.slice.value == "sample_data"
+        ):
+            raise InvalidEvaluationScript(
+                f"Line {call.lineno}: sample_data from echomind_read_runner_config "
+                "is a descriptor, not a path. Pass it to echomind_load_samples. "
+                "Use evaluation_sample_source(descriptor) for a file path only "
+                "when it returns a nonempty string."
+            )
+
+
 def embed_evaluation_sample_loader(
     content: str, module: ast.Module, *, require_checkpoint_options: bool = False
 ) -> str:
@@ -1114,15 +1158,28 @@ def embed_evaluation_sample_loader(
         for node in nodes
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    for function in (
+    required = (
         echomind_load_samples,
         echomind_read_runner_config,
         echomind_openai_endpoint,
-    ):
-        name = function.__name__
-        if name in definitions or name not in calls:
-            raise InvalidEvaluationScript(f"Call the host-provided {name} directly")
+    )
+    names = [function.__name__ for function in required]
+    missing = [name for name in names if name not in calls]
+    redefined = [name for name in names if name in definitions]
+    if missing or redefined:
+        issues = []
+        if missing:
+            issues.append(
+                "Call the host-provided helpers directly: " + ", ".join(missing)
+            )
+        if redefined:
+            issues.append("Remove local helper definitions: " + ", ".join(redefined))
+        raise InvalidEvaluationScript(
+            ". ".join(issues)
+            + ". Submit the complete scorer, not a wrapper around another script."
+        )
 
+    _check_sample_descriptor_paths(module)
     if require_checkpoint_options and (
         echomind_checkpoint_options.__name__ not in calls
         or echomind_split_generation.__name__ in calls
@@ -1165,6 +1222,12 @@ def embed_evaluation_sample_loader(
         helpers = _EVAL_CHECKPOINT_HELPERS
     elif echomind_generation_matches.__name__ in calls:
         helpers = _EVAL_COMPARISON_HELPERS
+    if echomind_parse_numbered_xyxy.__name__ in calls:
+        if echomind_parse_numbered_xyxy.__name__ in definitions:
+            raise InvalidEvaluationScript(
+                "Remove the local definition of echomind_parse_numbered_xyxy"
+            )
+        helpers = (*helpers, echomind_parse_numbered_xyxy)
     loader = "\n".join(getsource(function) for function in helpers)
     lines.insert(header_end, "\n" + loader + "\n")
     return "".join(lines)
@@ -1174,6 +1237,9 @@ def authored_scoring_script(content: str) -> str:
     """Remove the injected runner helper block before sending a script for repair."""
     nodes = ast.parse(content, filename="score.py").body
     for functions in (
+        (*_EVAL_CHECKPOINT_HELPERS, echomind_parse_numbered_xyxy),
+        (*_EVAL_COMPARISON_HELPERS, echomind_parse_numbered_xyxy),
+        (*_EVAL_HOST_HELPERS, echomind_parse_numbered_xyxy),
         _EVAL_CHECKPOINT_HELPERS,
         _EVAL_COMPARISON_HELPERS,
         _EVAL_HOST_HELPERS,
@@ -1893,7 +1959,12 @@ class CheckpointEvaluation:
             }
             write_receipt(self.receipt, result)
             return result
-        if state.get("reason") == "Platform Eval Run lookup failed":
+        # An earlier ATIF read can also leave a 401 in the persisted receipt.
+        # Only a rejection from this inspection should invalidate its key.
+        if (
+            state.get("reason") == "Platform Eval Run lookup failed"
+            or state.get("http_status") == 401
+        ):
             for field in (
                 "reason",
                 "stage",
@@ -1909,6 +1980,9 @@ class CheckpointEvaluation:
             "live": run.get("live"),
         }
         result.pop("scoring_verified", None)
+        # Keep the previous publication proof in state for a PATCH retry.
+        if (state.get("platform_html_update_error") or {}).get("http_status") == 401:
+            result.pop("platform_html_update_error", None)
         for field in ("workflow_id", "task_id"):
             if run.get(field):
                 result[field] = run[field]

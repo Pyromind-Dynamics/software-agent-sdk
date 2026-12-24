@@ -386,3 +386,68 @@ def checkpoint_merge_node_schema():
             "output_name": ["merged_model_path"],
         }
     }
+
+
+@pytest.fixture
+def waiting_revision(tmp_path, monkeypatch):
+    """Start a single waiting attempt with a controllable Studio lookup."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+
+    from .fake_adapter import FakeAdapter
+
+    @asynccontextmanager
+    async def start(store, owner, policy, first):
+        project = store.activate(owner, first.revision, "activate", cluster="test")
+        cid = owner.conversation_id
+        context = RequestContext(
+            user_id=owner.user_id,
+            profile_id=owner.profile_id,
+            x_cluster="test",
+            preparation_revision=first.revision,
+        )
+        lookup = AsyncMock()
+        lookup.has_tasks_for_out_ids.return_value = False
+        runtime = ConversationRuntime(
+            tmp_path / "conversations",
+            FakeAdapter(),
+            preparation_store=store,
+            external_task_query=lookup,
+        )
+        monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda _: None)
+        try:
+            await runtime.create_conversation(
+                SessionSpec(
+                    conversation_id=cid,
+                    user_id=owner.user_id,
+                    profile_id=owner.profile_id,
+                    workspace_root=str(tmp_path / "conversations"),
+                    preparation_policy=policy,
+                    tool_allowlist=("set_iteration_plan", "ask_user"),
+                    command_allowlist=("enqueue_task",),
+                ),
+                context,
+            )
+            product = runtime._store(cid)
+            run = ExperimentExecutionView(
+                run_id=f"{project.project_id}:first:1",
+                project_id=project.project_id,
+                plan_sequence=project.plan_sequence,
+                plan_attempt=1,
+                task_id="first",
+                stage_id="evaluation",
+                task_name=project.plan.tasks[0].name,
+                role_id="main",
+                state="preparing",
+                report_state="not_started",
+            )
+            runtime._record_execution(product, run)
+            waiting = run.model_copy(update={"state": "needs_input"})
+            runtime._record_execution(product, waiting)
+            yield runtime, project, context, lookup, waiting
+        finally:
+            await runtime.close()
+
+    return start

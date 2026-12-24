@@ -255,3 +255,42 @@ def echomind_load_samples(value, base_dirs=()):
             )
         rows.append(row)
     return rows
+
+
+def echomind_parse_numbered_xyxy(text, classes, no_defect, *, first_index=None):
+    """Parse numbered class xyxy lines in whole pixels without rounding."""
+    import re
+
+    if first_index not in (None, 0, 1):
+        raise ValueError("first_index must be 0, 1 or None")
+    text = text.removesuffix("\n").removesuffix("\r")
+    if text == no_defect:
+        return [], True, []
+    if not text:
+        return [], False, [{"line": 1, "reason": "empty_answer"}]
+
+    pixel = r"[ \t]*([0-9]+)(?:\.0+)?[ \t]*"
+    pattern = re.compile(
+        r"(0|[1-9][0-9]*)\.[ \t]+(.+?)[ \t]+xyxy=\[" + ",".join([pixel] * 4) + r"\]"
+    )
+    if first_index is None:
+        first_index = 0 if text.startswith("0.") else 1
+    boxes = []
+    errors = []
+    for index, line in enumerate(text.replace("\r\n", "\n").split("\n")):
+        match = pattern.fullmatch(line)
+        if not match or match[2] not in classes:
+            errors.append({"line": index + 1, "reason": "invalid_line"})
+            continue
+        if match[1] != str(first_index + index):
+            errors.append({"line": index + 1, "reason": "incorrect_sequence_number"})
+        try:
+            x1, y1, x2, y2 = map(int, match.groups()[2:])
+        except ValueError:
+            errors.append({"line": index + 1, "reason": "invalid_coordinates"})
+            continue
+        if x2 <= x1 or y2 <= y1:
+            errors.append({"line": index + 1, "reason": "non_positive_box"})
+            continue
+        boxes.append((match[2], x1, y1, x2, y2))
+    return boxes, False, errors

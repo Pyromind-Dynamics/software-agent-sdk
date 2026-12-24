@@ -11,6 +11,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import httpx
 import pytest
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.evaluation import EvaluationClient
+from pyromind_sdk.token import TokenError
 
 import harness_adapter.pi_adapter.business_tool_host as host_module
 from harness_adapter.pi_adapter.actor_workspace import (
@@ -1124,6 +1127,7 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     assert set(tools["get_available_gpu"]["input_schema"]["properties"]) == {
         "expected_cluster",
         "wait_for_available",
+        "purpose",
     }
     result = await adapter._runner_request(
         session,
@@ -1157,6 +1161,9 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
         "retry",
         "retry_failed",
     ]
+    assert fields["attempt_id"]["pattern"] == "^[a-f0-9]{32}$"
+    assert "checkpoint_status" in fields["attempt_id"]["description"]
+    assert fields["run_id"]["minimum"] == 1
     assert fields["recipe"]["maxLength"] == 128
     assert "rubric" in fields["recipe"]["description"]
     assert fields["report_html"]["type"] == "string"
@@ -1176,6 +1183,44 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
         )
     exchange.assert_awaited_once()
     schedule.assert_not_called()
+
+    session.config["tool_allowlist"] = [
+        "terminal",
+        "get_available_gpu",
+        "validate_workflow_dsl",
+    ]
+    tools = {spec["name"]: spec for spec in adapter._tool_specs(session)}
+    assert (
+        "include_gpu_products"
+        in tools["validate_workflow_dsl"]["input_schema"]["properties"]
+    )
+    # A pair of concurrent Studio probes shares SDK setup, not an Eval Jobs request.
+    workflow = {"purpose": "workflow", "wait_for_available": False}
+    first, second = await asyncio.gather(
+        adapter._cluster_preflight(session, workflow),
+        adapter._cluster_preflight(session, workflow),
+    )
+    assert first["gpu"] == second["gpu"] == ["NVIDIA-H20"]
+    assert "jobs" not in first and second["joined"]
+    assert exchange.await_count == 2 and client.get_gpu_info.call_count == 2
+    client.evaluations.list_jobs.assert_called_once()
+    results = {
+        "details": {"valid": True, "available_resources": [], "timings_ms": {}},
+        "content": [],
+    }
+    await adapter._workflow_gpu_hints(session, results)
+    assert results["details"]["gpu_hints"]["gpu"] == ["NVIDIA-H20"]
+    assert client.get_gpu_info.call_count == 3
+    client.evaluations.list_jobs.assert_called_once()
+    results["details"]["available_resources"] = [
+        {"gpu_type": "A100", "max_gpu_count": 4},
+        {"gpu_type": None, "max_gpu_count": 0},
+    ]
+    await adapter._workflow_gpu_hints(session, results)
+    assert results["details"]["gpu_hints"]["gpu"] == ["A100"]
+    failed = {"details": {"valid": False, "available_resources": []}, "content": []}
+    await adapter._workflow_gpu_hints(session, failed)
+    assert not failed["content"] and client.get_gpu_info.call_count == 3
 
 
 @pytest.mark.parametrize(
@@ -1789,6 +1834,72 @@ async def test_inspect_cannot_register_or_supersede_an_attempt(
     work.submit.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("first_status", "second_status"), [(401, 200), (401, 401), (403, None)]
+)
+async def test_inspect_refreshes_rejected_key_once_without_resubmitting(
+    eval_session,
+    watched_checkpoint,
+    isolated_sdk_access_key_cache,
+    monkeypatch,
+    first_status,
+    second_status,
+):
+    adapter, session, ledger, _ = eval_session
+    watch, _, attempt = watched_checkpoint
+    monkeypatch.delattr(adapter._business_tools, "sdk_environment")
+    lookup = Mock(side_effect=["old-key", "new-key", "next-key"])
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", lookup)
+    receipt = {"phase": "submitted", "run_id": 695, "task_id": 3725}
+    ledger.record(attempt, receipt)
+    row = ledger.attempts(
+        session.context.user_id, session.session_id, "test-project", watch["route"]
+    )[0]
+    work = adapter._checkpoint_evaluation_work(
+        session,
+        CheckpointEvalRequest.model_validate(row["config"]),
+        "test-project",
+        watch["route"],
+    )
+    work.receipt.write_text(json.dumps(receipt))
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(work, "submit", Mock(side_effect=AssertionError))
+    reads = []
+
+    def get_run(client, run_id):
+        assert client.cluster == watch["route"]
+        reads.append((client.api_key, run_id))
+        status = first_status if len(reads) == 1 else second_status
+        if status != 200:
+            raise TokenError(f"token exchange rejected (HTTP {status})")
+        return {"task_id": 3725, "task_status": "Failed", "live": False}
+
+    monkeypatch.setattr(EvaluationClient, "get_run", get_run)
+    result = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    expected = [("old-key", 695)]
+    if first_status == 401:
+        expected.append(("new-key", 695))
+    assert reads == expected
+    assert lookup.call_count == len(expected)
+    assert result["attempt_id"] == attempt
+    assert result["task_id"] == 3725
+    assert "old-key" not in str(result) and "new-key" not in str(result)
+    if second_status == 200:
+        assert result["phase"] == "failed"
+        assert "http_status" not in result
+        assert ledger.terminal_receipt(attempt)["task_status"] == "Failed"
+    else:
+        assert result["http_status"] == first_status
+        assert ledger.terminal_receipt(attempt) is None
+    if second_status == 401:
+        env = await adapter._business_tools.sdk_environment(
+            adapter._control_tool_context(session)
+        )
+        assert env["PYROMIND_API_KEY"] == "next-key"
+
+
 async def test_inspect_preserves_database_receipt_when_local_cache_is_missing(
     eval_session, watched_checkpoint, monkeypatch
 ):
@@ -2337,6 +2448,30 @@ async def test_sdk_queries_reauthorize_and_only_join_inflight(
         await call(**args)
 
 
+def test_sdk_read_retries_http_401_with_new_redaction_key(
+    read_session, monkeypatch, isolated_sdk_access_key_cache
+):
+    adapter, session, host, _ = read_session
+    lookup = Mock(side_effect=["old-key", "fresh-key"])
+    monkeypatch.setattr(pyromind_api_client, "get_api_key", lookup)
+    read = Mock(
+        side_effect=[
+            PyroMindAPIError("unauthorized", status_code=401),
+            {"data": "fresh-key"},
+        ]
+    )
+    monkeypatch.setattr(host_module.sdk_reads, "read_platform", read)
+    result, _ = host.sdk_read(
+        adapter._control_tool_context(session),
+        Query(operation="get_node_info", names=["A"]),
+    )
+    assert "fresh-key" not in result
+    assert [c.args[0].studio.api_key for c in read.call_args_list] == [
+        "old-key",
+        "fresh-key",
+    ]
+
+
 def test_sdk_read_receipts_keep_all_pages_and_hide_credentials(
     read_session, monkeypatch
 ):
@@ -2359,6 +2494,12 @@ def test_sdk_read_receipts_keep_all_pages_and_hide_credentials(
     receipt = Query(operation="list_tasks_by_out_id", out_id="original")
     text, _ = host.sdk_read(context, receipt)
     assert [row["task_id"] for row in json.loads(text)["items"]] == ["first", "second"]
+    client.studio.list_tasks_by_out_id.side_effect = [
+        SimpleNamespace(items=[], next_cursor=None)
+    ]
+    text, _ = host.sdk_read(context, receipt)
+    assert json.loads(text)["receipt_status"] == "not_found"
+    assert "Do not resubmit" in json.loads(text)["next_action"]
     client.studio.get_node_info.return_value = {
         "A": {"token": "sensitive", "data": "private-key"},
         "B": {},
@@ -2382,7 +2523,25 @@ async def test_checkpoint_status_reads_receipts_without_running_inspection(
             "step": 50,
             "status": "running",
             "config": {"token": "sensitive"},
-        }
+            "receipt": {"error": "sensitive invalid_line"},
+        },
+        {
+            "kind": "checkpoint",
+            "status": "failed",
+            "receipt": {
+                "error": "FileNotFoundError: Required file not found: /sensitive"
+            },
+        },
+        {
+            "kind": "checkpoint",
+            "status": "failed",
+            "receipt": {"error": "invalid_line: sensitive"},
+        },
+        {
+            "kind": "checkpoint",
+            "status": "failed",
+            "receipt": {"error": "sensitive"},
+        },
     ]
     monkeypatch.setattr(adapter, "_checkpoint_store", ledger)
     monkeypatch.setattr(
@@ -2396,6 +2555,12 @@ async def test_checkpoint_status_reads_receipts_without_running_inspection(
     receipt = json.loads(result["content"][0]["text"])
     assert receipt["source"] == "recorded"
     assert receipt["attempts"][0]["step"] == 50
+    assert [r.get("failure_kind") for r in receipt["attempts"]] == [
+        None,
+        "required_file_missing",
+        "invalid_line",
+        None,
+    ]
     assert "sensitive" not in str(result)
     ledger.record.assert_not_called()
 
@@ -2481,3 +2646,763 @@ def test_gpu_and_eval_access_probes_overlap():
     result = check_evaluation_routes(client)
     assert result["gpu"] == ["H20"]
     assert result["jobs"] == {"reachable": True}
+
+
+async def test_validation_gpu_hints_are_opt_in_and_never_replace_validation(
+    sdk_session, monkeypatch
+):
+    adapter, session, host = sdk_session
+    session.config.update(
+        profile_id="echomind",
+        tool_allowlist=["terminal", "validate_workflow_dsl", "get_available_gpu"],
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    monkeypatch.setattr(adapter, "_workspace", AsyncMock(return_value=None))
+    probe = AsyncMock(return_value={"gpu": ["H20"]})
+    monkeypatch.setattr(adapter, "_cluster_preflight", probe)
+
+    async def validate(name, arguments, *args, **kwargs):
+        assert name == "validate_workflow_dsl" and arguments == {"dsl": "wf()"}
+        return {
+            "details": {
+                "valid": True,
+                "validated_workflow_path": "original",
+                "timings_ms": {},
+            },
+            "content": [],
+            "is_error": False,
+        }
+
+    validate_call = AsyncMock(side_effect=validate)
+    monkeypatch.setattr(host, "execute", validate_call)
+
+    async def call(**fields):
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "validate_workflow_dsl",
+                "arguments": {"dsl": "wf()", **fields},
+            },
+        )
+
+    assert "gpu_hints" not in (await call())["details"]
+    probe.assert_not_awaited()
+    result = await call(include_gpu_products=True)
+    assert result["details"]["gpu_hints"]["gpu"] == ["H20"]
+    assert result["details"]["validated_workflow_path"] == "original"
+    assert validate_call.await_count == 2
+    probe.assert_awaited_once_with(
+        session, {"purpose": "workflow", "wait_for_available": False}
+    )
+    session.config["tool_allowlist"].remove("get_available_gpu")
+    with pytest.raises(PermissionError):
+        await call(include_gpu_products=True)
+    assert validate_call.await_count == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["equivalent", "token", "route", "permission", "task"]
+)
+async def test_gpu_probe_rechecks_scope_across_refresh(
+    monkeypatch, sdk_session, change
+):
+    adapter, session, _ = sdk_session
+    session.config.update(
+        profile_id="echomind", tool_allowlist=["terminal", "get_available_gpu"]
+    )
+    session.context = replace(session.context, profile_id="echomind")
+    monkeypatch.setitem(adapter._sessions, session.session_id, session)
+    started, release = asyncio.Event(), asyncio.Event()
+    client = Mock()
+    client.evaluations.cluster = session.context.x_cluster
+    client.evaluations.base_url = "https://eval.example/api/v1"
+    client.get_gpu_info.return_value = [SimpleNamespace(display_name="NVIDIA-H20")]
+
+    async def acquire(_session):
+        started.set()
+        await release.wait()
+        return nullcontext(client)
+
+    monkeypatch.setattr(adapter, "_cluster_sdk_client", acquire)
+    args = {"expected_cluster": "current", "purpose": "workflow"}
+    probe = asyncio.create_task(adapter._cluster_preflight(session, args))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    previous = session.context
+    adapter.refresh_execution_context(
+        adapter._handle(session),
+        replace(
+            previous,
+            cookie="auth_token=rotated"
+            if change == "token"
+            else "theme=light; auth_token=request-token",
+            x_cluster="cn-east-1" if change == "route" else previous.x_cluster,
+        ),
+    )
+    assert session.context is not previous
+    if change == "permission":
+        session.config["tool_allowlist"] = ["terminal"]
+    if change == "task":
+        session.context = replace(session.context, plan_task_id="new-task")
+    if change != "equivalent":
+        release.set()
+        with pytest.raises(PermissionError, match="Changed cluster preflight"):
+            await probe
+        return
+
+    other = asyncio.create_task(
+        adapter._cluster_preflight(
+            session, {**args, "expected_cluster": previous.x_cluster}
+        )
+    )
+    await asyncio.sleep(0)
+    release.set()
+    first, second = await asyncio.gather(probe, other)
+    assert first["gpu"] == ["NVIDIA-H20"]
+    assert first["cluster"] == previous.x_cluster
+    assert second == {**first, "joined": True}
+    client.get_gpu_info.assert_called_once()
+    client.evaluations.list_jobs.assert_not_called()
+
+
+async def test_compact_plan_write_checks_merged_content_before_returning(read_session):
+    adapter, session, _, _ = read_session
+    merged = '{"runtime":{"tasks":{"t":{"business_status":"pending"}}}}'
+    patch = AsyncMock(return_value=merged)
+    plan, validate = AsyncMock(), AsyncMock()
+    adapter.set_project_validators(plan, AsyncMock())
+    adapter.set_plan_validation_handler(validate, patch=patch)
+    args = {"content": "{}", "task_update": {"task_id": "t"}}
+    result = await adapter._runner_request(
+        session, "workflow.plan_write.validate", args
+    )
+    assert result == {"content": merged}
+    plan.assert_awaited_once_with(session.session_id, session.context, merged)
+    validate.assert_awaited_once_with(session.session_id, merged, session.context)
+    validate.side_effect = ValueError("blocked")
+    with pytest.raises(ValueError, match="blocked"):
+        await adapter._runner_request(session, "workflow.plan_write.validate", args)
+
+
+async def test_query_recovery_and_batch_context_are_scoped(read_session, monkeypatch):
+    adapter, session, host, scope = read_session
+
+    async def query(**args):
+        return await adapter._runner_request(
+            session, "tool.execute", {"tool_name": "sdk_query", "arguments": args}
+        )
+
+    denied = await query(operation="get_task", task_id="wrong")
+    assert denied["details"]["failure_stage"] == "unbound_task"
+    assert "owned" in str(denied["content"]) and "wrong" not in str(denied)
+
+    malformed = await query(operation="list_tasks_by_out_id", out_id="")
+    assert malformed["details"]["failure_stage"] == "invalid_arguments"
+    scope.side_effect = ValueError("private out_id")
+    failed = await query(operation="list_tasks_by_out_id", out_id="wrong")
+    assert failed["details"]["failure_stage"] == "invalid_receipt"
+    assert "private" not in str(failed)
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    invalid = await query(operation="list_tasks_by_out_id", out_id="a" * 32)
+    assert "Never pass project_id" in str(invalid)
+    assert "studio_task_status" in str(invalid) and "a" * 32 not in str(invalid)
+    for operation in ("list_jobs", "list_tasks_by_out_id"):
+        job = await query(operation=operation, out_id="echomind-eval-" + "a" * 64)
+        assert job["details"]["failure_stage"] == "managed_eval_reference"
+        assert "checkpoint_status" in str(job) and "a" * 64 not in str(job)
+    scope.side_effect = PermissionError("private")
+    refused = await query(operation="list_jobs", out_id="echomind-eval-" + "a" * 64)
+    assert refused["details"]["failure_stage"] == "access_denied"
+    scope.side_effect = None
+    scope.return_value["project_id"] = "project"
+    session.config["resource_scope"] = "project"
+    store = Mock()
+    store.checkpoint_overview.return_value = (
+        21,
+        [
+            {
+                "id": "i",
+                "step": 250,
+                "kind": "checkpoint",
+                "updated_at": 123,
+                "receipt": {"run_id": 11, "phase": "submitted", "error": "private"},
+                "config": {"key": "secret"},
+            }
+        ],
+    )
+    monkeypatch.setattr(adapter, "_checkpoint_store", store)
+    assert "recorded_checkpoints" not in str(await query(operation="context"))
+    store.checkpoint_overview.assert_not_called()
+    session.config["tool_allowlist"].append("run_checkpoint_eval")
+    assert "recorded_checkpoints" not in str(await query(operation="context"))
+    store.checkpoint_overview.assert_not_called()
+    scope.return_value["checkpoint_read_allowed"] = True
+    result = await query(operation="context")
+    data = json.loads(result["content"][0]["text"])
+    assert data["checkpoint_attempt_count"] == 21
+    assert data["checkpoint_source"] == "recorded"
+    assert data["recorded_checkpoints"][0]["run_id"] == 11
+    assert data["recorded_checkpoints"][0]["updated_at"] == 123
+    assert "private" not in str(result) and "secret" not in str(result)
+    store.checkpoint_overview.assert_called_once_with(
+        session.context.user_id,
+        session.session_id,
+        "project",
+        session.context.x_cluster,
+    )
+    store.checkpoint_overview.side_effect = RuntimeError("private")
+    result = await query(operation="context")
+    data = json.loads(result["content"][0]["text"])
+    assert (
+        data["project_id"] == "project" and data["checkpoint_source"] == "unavailable"
+    )
+    assert "private" not in str(result)
+
+
+async def test_sdk_setup_inflight_shares_only_workspace_and_survives_cancellation(
+    sdk_session, monkeypatch
+):
+    adapter, session, host = sdk_session
+    credentials = AsyncMock(side_effect=lambda _: {"PYROMIND_API_KEY": "test-key"})
+    monkeypatch.setattr(host, "sdk_environment", credentials)
+    provider = AsyncMock(return_value={"PYROMIND_PROJECT_EXECUTIONS": "[]"})
+    adapter.set_sdk_context_provider(provider)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def setup(*args):
+        started.set()
+        await release.wait()
+        return {"PYROMIND_SDK_PYTHON": "/tmp/sdk/bin/python"}
+
+    prepare = AsyncMock(side_effect=setup)
+    monkeypatch.setattr(adapter, "_prepare_sdk_workspace", prepare)
+
+    def call():
+        return asyncio.create_task(
+            adapter._runner_request(session, "platform.sdk_environment", {})
+        )
+
+    first = call()
+    await asyncio.wait_for(started.wait(), 2)
+    second, third = call(), call()
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    a, b = await asyncio.gather(second, third)
+    assert a == b and a is not b
+    assert (
+        prepare.await_count == 1
+        and provider.await_count == 2
+        and credentials.await_count == 3
+    )
+    await call()
+    assert prepare.await_count == 2 and provider.await_count == 3
+
+
+async def test_sdk_setup_rejects_rotation_before_return(sdk_session, monkeypatch):
+    adapter, session, host = sdk_session
+    monkeypatch.setattr(
+        host,
+        "sdk_environment",
+        AsyncMock(return_value={"PYROMIND_API_KEY": "test-key"}),
+    )
+
+    async def change(*args):
+        session.context = replace(session.context, cookie="auth_token=changed")
+        return {}
+
+    monkeypatch.setattr(adapter, "_prepare_sdk_workspace", change)
+    with pytest.raises(PermissionError, match="identity changed"):
+        await adapter._runner_request(session, "platform.sdk_environment", {})
+
+
+def test_checkpoint_overview_bounds_and_isolates_receipts(tmp_path):
+    ledger = CheckpointEvaluations(tmp_path)
+    for step in range(20):
+        ledger.register(
+            owner="user",
+            conversation="c",
+            project="p",
+            route="r",
+            training_run="train",
+            node="node",
+            checkpoint=str(step),
+            step=step,
+            kind="checkpoint",
+            attempt=1,
+            config={"private": "x"},
+        )
+    count, rows = ledger.checkpoint_overview("user", "c", "p", "r")
+    assert count == 20
+    assert [row["step"] for row in rows] == list(range(4, 20))
+    assert all("config" not in row for row in rows)
+    assert ledger.checkpoint_overview("other", "c", "p", "r") == (0, [])
+
+
+def test_managed_checkpoint_hint_is_specific_to_invalid_train_graph():
+    from harness_adapter.pi_adapter.business_tool_host import _managed_checkpoint_hint
+
+    config = {"model_path": "org/model"}
+    graph = {
+        "nodes": [
+            {
+                "id": "m",
+                "data": {"nodeType": "ModelConfigBuilderNode", "config": config},
+            },
+            {
+                "id": "t",
+                "data": {
+                    "nodeType": "ModelTrainSFTNode",
+                    "config": {
+                        "output_path": "/workspace/output",
+                        "lora_config": {"rank": 8},
+                    },
+                },
+            },
+        ],
+        "edges": [{"source": "m", "target": "t", "targetHandle": "model_config"}],
+    }
+    details = {"raw_response": {"data": {"workflow": graph}}}
+    assert "ModelConfigBuilderNode.model_path" in (
+        _managed_checkpoint_hint(details) or ""
+    )
+    config["model_path"] = "/workspace/model"
+    assert _managed_checkpoint_hint(details) is None
+    assert _managed_checkpoint_hint({}) is None
+
+
+@pytest.mark.parametrize(
+    ("reason", "kind"),
+    [
+        ("Reference ID mismatch: 0 missing, 225 unexpected", "reference_id_mismatch"),
+        ("expected str, bytes or os.PathLike object, not dict", "path_received_dict"),
+    ],
+)
+def test_failure_hints_do_not_expose_logs(reason, kind):
+    from harness_adapter.pi_adapter.focused_reads import failure_summary
+
+    row = {"status": "failed", "receipt": {"error": "private " + reason}}
+    assert failure_summary(row) == {"failure_kind": kind}
+    assert failure_summary({**row, "status": "submitted"}) == {}
+
+
+async def test_standard_watch_inspect_routes_to_single_script_repair(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, _, attempt = watched_checkpoint
+    failure = {
+        "phase": "failed",
+        "run_id": 695,
+        "task_status": "Failed",
+        "error": "Malformed GT answer: invalid_line",
+        "script_sha256": "a" * 64,
+    }
+    ledger.record(attempt, failure)
+    inspect = {"operation": "inspect", "run_id": 695}
+    receipt = await adapter._checkpoint_eval(session, inspect)
+    assert receipt["retry_request"] == {"operation": "retry", "attempt_id": attempt}
+    with pytest.raises(ValueError, match="operation='retry'"):
+        await adapter._checkpoint_eval(
+            session,
+            {"operation": "retry_failed", "training_run": watch["training_run"]},
+        )
+    exchange.assert_not_awaited()
+    work = Mock()
+    work.read.return_value = {}
+    work.restore_script.return_value = False
+    work.repair_source.return_value = "# original scorer"
+    work.storage.read.return_value = b'{"id":"a","question":"Q"}\n'
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.prepare_full_checkpoint_for_inference",
+        Mock(),
+    )
+    runner = AsyncMock(return_value={"phase": "waiting_submission"})
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    await adapter._checkpoint_eval(session, receipt["retry_request"])
+    work.repair_source.assert_called_once_with(failure["script_sha256"])
+    assert runner.await_args is not None
+    evidence = runner.await_args.args[2]
+    assert evidence["previous_script"] == "# original scorer"
+    assert evidence["previous_failure"] == failure["error"]
+    assert evidence["sample_data"] == watch["config"]["sample_data"]
+    assert evidence["attempt"] == 2
+    assert "retry_request" not in await adapter._checkpoint_eval(session, inspect)
+    with pytest.raises(ValueError, match="newer checkpoint"):
+        await adapter._checkpoint_eval(session, receipt["retry_request"])
+    runner.assert_awaited_once()
+    work.submit.assert_not_called()
+
+
+def test_prepare_catalog_defers_checkpoint_tools_until_execution(
+    read_session, monkeypatch
+):
+    adapter, session, _, _ = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    adapter.set_preparation_handler(AsyncMock(), AsyncMock())
+    grants = session.config["tool_allowlist"]
+    grants.extend(["set_preparation_plan", "run_checkpoint_eval"])
+
+    def catalog():
+        return {spec["name"]: spec for spec in adapter._tool_specs(session)}
+
+    prepare = catalog()
+    assert "set_preparation_plan" in prepare and "plan_validate" in prepare
+    for name in ("set_preparation_plan", "plan_validate"):
+        assert "start_execution" not in prepare[name]["input_schema"]["properties"]
+        assert "start_execution" not in prepare[name]["description"]
+    assert not {"run_checkpoint_eval", "eval_inspect"} & prepare.keys()
+    fields = prepare["sdk_query"]["input_schema"]["properties"]
+    assert "task_id" not in fields
+    assert set(fields["operation"]["enum"]) == {
+        "context",
+        "get_node_info",
+        "list_tasks_by_out_id",
+        "list_jobs",
+    }
+    grants.remove("set_preparation_plan")
+    execute = catalog()
+    assert {"run_checkpoint_eval", "eval_inspect"} <= execute.keys()
+    assert (
+        "checkpoint_status"
+        in execute["sdk_query"]["input_schema"]["properties"]["operation"]["enum"]
+    )
+
+
+@pytest.mark.parametrize(
+    "change", ["command", "revision", "key", "success", "callback", "other_run"]
+)
+async def test_plan_repair_is_single_use_and_never_inherits_approvals(
+    read_session, monkeypatch, change
+):
+    from pyromind_runtime.domain.preparation import PlanCorrectionRequired
+
+    adapter, session, _, _ = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    session.config["tool_allowlist"].append("set_preparation_plan")
+    save = AsyncMock(
+        side_effect=[PlanCorrectionRequired("bad stage"), {"phase": "review"}]
+    )
+    adapter.set_preparation_handler(save, AsyncMock())
+
+    origin = None if change in {"callback", "other_run"} else "cmd"
+    if origin is None:
+        session.files.save_inflight({"run_id": "r1"})
+
+    async def call(arguments, command=origin, version=1):
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "set_preparation_plan",
+                "origin_command_id": command,
+                "preparation_revision": version,
+                "arguments": arguments,
+            },
+        )
+
+    with pytest.raises(ValueError, match="repair_id=") as error:
+        await call(
+            {
+                "plan": {"goal": "keep", "stages": [1]},
+                "start_execution": True,
+                "reward_approval_id": "old",
+                "entry_task_id": "old",
+            }
+        )
+    key = str(error.value).split("=", 1)[1].split(".")[0]
+    patch = {"repair_id": key, "plan": {"stages": [2]}, "entry_task_id": "new"}
+    if change == "other_run":
+        session.files.save_inflight({"run_id": "r2"})
+    if change in {"success", "callback"}:
+        await call(patch)
+        assert save.await_args is not None
+        assert save.await_args.args[2] == {
+            "plan": {"goal": "keep", "stages": [2]},
+            "entry_task_id": "new",
+        }
+    else:
+        with pytest.raises(ValueError, match="expired"):
+            await call(
+                {**patch, "repair_id": "other" if change == "key" else key},
+                "other" if change == "command" else origin,
+                2 if change == "revision" else 1,
+            )
+        assert save.await_count == 1
+    with pytest.raises(ValueError, match="expired"):
+        await call(patch)
+
+
+async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, caplog):
+    adapter, session, host, scope = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    read = Mock(return_value=('{"task_id":"owned","status":"Running"}', {}))
+    monkeypatch.setattr(host, "sdk_read", read)
+
+    async def call(**args):
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {"tool_name": "studio_task_status", "arguments": args},
+        )
+
+    specs = {s["name"]: s["input_schema"] for s in adapter._tool_specs(session)}
+    assert "studio_task_status" in specs
+    assert "get_task" not in specs["sdk_query"]["properties"]["operation"]["enum"]
+    fields = specs["sdk_query"]["properties"]
+    assert "get_node_info only" in fields["names"]["description"]
+    assert "signed receipt" in fields["out_id"]["description"]
+    invalid = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {
+            "tool_name": "sdk_query",
+            "arguments": {"operation": "context", "names": ["DeepPCB"]},
+        },
+    )
+    assert invalid["is_error"] and "only operation" in str(invalid)
+    read.assert_not_called()
+    assert (await call(plan_task_id="missing"))["details"]["code"] == "unbound_task"
+    assert (await call(studio_task_id="foreign"))["details"]["retryable"] is False
+    assert (await call(plan_task_id="train", studio_task_id="owned"))["is_error"]
+    scope.return_value["executions"][0]["platform_task_ids"].append("new")
+    ambiguous = await call(plan_task_id="train")
+    assert ambiguous["details"]["data"]["candidates"] == ["owned", "new"]
+    read.assert_not_called()
+    scope.return_value["executions"][0]["platform_task_ids"].pop()
+    scope.reset_mock()
+    task = await call(plan_task_id="train")
+    assert task["details"]["status"] == "Running"
+    assert task["details"]["data"]["binding"] == "plan_task_id"
+    scope.assert_awaited_once()
+    read.assert_called_once()
+    with pytest.raises(PermissionError):
+        await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "studio_task_status",
+                "origin": {"type": "subagent"},
+                "arguments": {"studio_task_id": "owned"},
+            },
+        )
+    for group in ["0", "shadow", "bad"]:
+        monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", group)
+        assert "studio_task_status" not in {
+            s["name"] for s in adapter._tool_specs(session)
+        }
+        with pytest.raises(PermissionError):
+            await call(studio_task_id="owned")
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "shadow")
+    with caplog.at_level("INFO"):
+        response = await adapter._sdk_read(
+            session, "sdk_query", {"operation": "get_task", "task_id": "owned"}
+        )
+    assert (
+        not response["is_error"]
+        and "shadow studio_task_status match=True" in caplog.text
+    )
+    assert read.call_count == 2
+
+
+async def test_eval_inspect_projects_receipt_without_waking_monitor(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    watch, _, attempt = watched_checkpoint
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    monitor = Mock()
+    monkeypatch.setattr(adapter, "_schedule_evaluations", monitor)
+    ledger.record(
+        attempt,
+        {
+            "phase": "failed",
+            "run_id": 49,
+            "task_status": "Failed",
+            "error": "FileNotFoundError: Required file not found: /private media",
+        },
+    )
+    args = (session.context.user_id, session.session_id, "test-project", watch["route"])
+    before = ledger.attempts(*args)
+    specs = {s["name"]: s["input_schema"] for s in adapter._tool_specs(session)}
+    assert "operation" not in specs["eval_inspect"]["properties"]
+    assert (
+        "inspect" not in specs["run_checkpoint_eval"]["properties"]["operation"]["enum"]
+    )
+
+    async def call(**kwargs):
+        return await adapter._runner_request(
+            session, "tool.execute", {"tool_name": "eval_inspect", "arguments": kwargs}
+        )
+
+    for invalid in [
+        {},
+        {"attempt_id": "bad"},
+        {"run_id": 49, "attempt_id": attempt},
+        {"run_id": True},
+        {"run_id": 49, "operation": "retry"},
+        {"run_id": 49, "expected_cluster": "foreign"},
+        {"run_id": 50},
+    ]:
+        assert (await call(**invalid))["is_error"]
+    for query in [{"run_id": 49}, {"attempt_id": attempt}]:
+        result = await call(**query)
+        assert result["details"]["status"] == "failed"
+        assert result["details"]["data"]["retry_request"] == {
+            "operation": "retry",
+            "attempt_id": attempt,
+        }
+        assert "private media" not in str(result)
+        assert result["details"]["data"]["failure_kind"] == "required_file_missing"
+    assert before == ledger.attempts(*args)
+    exchange.assert_not_awaited()
+    monitor.assert_not_called()
+
+
+async def test_frozen_read_pages_are_bounded_and_scoped(read_session, monkeypatch):
+    adapter, session, _, _ = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    content = '文件\n"\\\t' * 1000
+    version = AsyncMock(return_value={"artifact_id": "frozen", "text": content})
+    adapter.set_version_handler(version)
+
+    async def call(**kwargs):
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "artifact_read",
+                "arguments": {"artifact_id": "frozen", **kwargs},
+                "tool_call_id": "read-1",
+            },
+        )
+
+    with pytest.raises(PermissionError):
+        await call()
+    session.config["tool_allowlist"].append("product_versions")
+    assert (await call(action="save"))["is_error"]
+    version.assert_not_awaited()
+    cursor = 0
+    parts = []
+    while cursor is not None:
+        result = await call(cursor=cursor, limit=4096)
+        assert len(result["content"][0]["text"]) <= 4096
+        page = result["details"]["data"]
+        assert page["cursor"] == cursor
+        parts.append(page["text"])
+        cursor = page["next_cursor"]
+    assert "".join(parts) == content
+    assert all(
+        c.args[0] == session.session_id
+        and c.args[1].action == "read"
+        and c.args[3] == session.context
+        for c in version.await_args_list
+    )
+    version.side_effect = PermissionError("private")
+    error = await call()
+    assert error["is_error"] and "private" not in str(error)
+
+
+async def test_focused_inspection_only_recommends_latest_frozen_step(
+    eval_session, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    config = {
+        "frozen_reward": {"approval_id": "approved"},
+        "node_id": "eval",
+        "managed": True,
+    }
+    watch = {
+        "directory": "/m",
+        "training_run": "train",
+        "project": "test-project",
+        "config": config,
+    }
+    failed = {
+        "training_run": "train",
+        "node": "eval",
+        "status": "failed",
+        "id": "a" * 32,
+        "kind": "checkpoint",
+        "attempt": 1,
+        "checkpoint": "/m/checkpoint-10",
+        "step": 10,
+        "config": config,
+        "receipt": {"phase": "failed", "run_id": 695, "task_status": "Failed"},
+    }
+    rows = [failed]
+    monkeypatch.setattr(ledger, "watches", Mock(return_value=[watch]))
+    monkeypatch.setattr(ledger, "attempts", Mock(return_value=rows))
+
+    async def inspect():
+        result = await adapter._runner_request(
+            session,
+            "tool.execute",
+            {"tool_name": "eval_inspect", "arguments": {"run_id": 695}},
+        )
+        return result["details"]["data"].get("retry_request")
+
+    assert await inspect() == {
+        "operation": "retry_failed",
+        "training_run": "train",
+        "step": 10,
+    }
+    rows.append(
+        {**failed, "id": "b" * 32, "attempt": 2, "receipt": {}, "status": "waiting"}
+    )
+    assert await inspect() is None
+    exchange.assert_not_awaited()
+
+
+async def test_focused_plan_check_is_read_only_and_requires_main(
+    read_session, monkeypatch
+):
+    adapter, session, _, _ = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    session.config["tool_allowlist"].append("set_iteration_plan")
+    check = AsyncMock(return_value={"revision": 3, "issues": []})
+    adapter.set_preparation_handler(check, AsyncMock())
+    args = {"plan": {"tasks": []}, "start_execution": True}
+    params = {
+        "tool_name": "plan_validate",
+        "arguments": args,
+        "preparation_revision": 3,
+    }
+    result = await adapter._runner_request(session, "tool.execute", params)
+    assert result["details"]["status"] == "valid_static"
+    check.assert_awaited_once_with(
+        session.session_id,
+        "plan_validate",
+        args,
+        replace(session.context, preparation_revision=3),
+    )
+    with pytest.raises(PermissionError):
+        await adapter._runner_request(
+            session, "tool.execute", {**params, "origin": {"type": "subagent"}}
+        )
+    assert check.await_count == 1
+
+
+async def test_inspect_does_not_wait_for_scorer_or_submission_slot(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    _, _, identity = watched_checkpoint
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    monkeypatch.setattr(adapter, "_eval_slots", asyncio.Semaphore(0))
+    async with session.eval_lock, asyncio.timeout(2):
+        response = await adapter._runner_request(
+            session,
+            "tool.execute",
+            {"tool_name": "eval_inspect", "arguments": {"attempt_id": identity}},
+        )
+    assert response["details"]["data"]["attempt_id"] == identity
+    assert not response["is_error"]
+    exchange.assert_not_awaited()

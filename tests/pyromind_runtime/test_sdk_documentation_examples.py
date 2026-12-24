@@ -320,6 +320,29 @@ def test_init_template_stages_separate_inputs_once_locally(
             {**config.model_dump(), "operation": "inference"}
         )
     assert misplaced.value.errors()[0]["loc"] == ("operation",)
+    if not scored:
+        args: dict[str, Any] = dict(
+            source_path=str(source),
+            mapping={"user_prompt_field": "user_prompt", "media_field": "images"},
+            model_path=namespace["model_path"],
+            model_source=namespace["model_source"],
+            task_prompt=namespace["task_prompt"],
+            gpu_product=namespace["gpu_product"],
+            gpu_count=namespace["gpu_count"],
+        )
+        compact = evaluation.stage_prediction_init(**args)
+        assert compact["run_id"] != str(namespace["run_id"])
+        assert Path(compact["workflow_path"]).is_file()
+        assert Path(compact["replay_declaration_path"]).is_file()
+        generated = stage.call_args.args[0]
+        for field in ("dataset_config_path", "evaluation_config_path"):
+            assert json.loads(
+                Path(getattr(generated, field)).read_text()
+            ) == json.loads(Path(getattr(options, field)).read_text())
+        args["mapping"]["reference_field"] = "answer"
+        with pytest.raises(ValueError, match="inputs only"):
+            evaluation.stage_prediction_init(**args)
+        assert stage.call_count == 2
     network.assert_not_called()
 
 

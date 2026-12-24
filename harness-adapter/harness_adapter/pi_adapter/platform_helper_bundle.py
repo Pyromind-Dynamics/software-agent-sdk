@@ -31,6 +31,7 @@ HELPER_SOURCE_FILES = (
     "__init__.py",
     "platform/__init__.py",
     "platform/paths.py",
+    "platform/dataset_scan.py",
     "platform/credentials.py",
     "platform/llm_config.py",
     "platform/reward_worker.py",

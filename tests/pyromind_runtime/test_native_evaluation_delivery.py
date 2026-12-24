@@ -294,7 +294,10 @@ async def test_independent_model_eval_tracks_its_execution_and_scope(
             if entry["kind"] == "evaluation_failure"
         ]
         assert len(messages) == 1 and key in messages[0]["instruction"]
-        assert "inspect" in messages[0]["instruction"]
+        instruction = messages[0]["instruction"]
+        assert "eval_inspect when listed" in instruction
+        assert "otherwise use the inspect operation" in instruction
+        assert "Do not pass training_run" in instruction
         ledger.register(
             owner=context.user_id,
             conversation=project.conversation_id,

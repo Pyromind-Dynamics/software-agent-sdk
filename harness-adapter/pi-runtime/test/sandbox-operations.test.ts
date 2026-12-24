@@ -8,6 +8,7 @@ import test from "node:test";
 import {
   createSandboxFileOperations,
   FallbackSandboxFileClient,
+  resolvePlanWrite,
   SandboxEndpointSession,
   SandboxFileClient,
   SandboxFileError,
@@ -423,4 +424,41 @@ test("the project plan always uses the mounted workspace even if the portal serv
   assert.deepEqual(api.writes, []);
   assert.deepEqual(terminal.accesses, [path]);
   assert.deepEqual(terminal.writes, [path + ':{"阶段":"评测"}']);
+});
+
+test("compact updates persist only the host-validated full plan", async () => {
+  const path = "/workspace/conversation/public_data/workflowPLAN.json";
+  let saved = '{"runtime":{"tasks":{}}}';
+  const original = saved;
+  const merged = '{"runtime":{"tasks":{"x":{"attempt":1}}}}';
+  const changes = { task_update: { task_id: "x" } };
+  const client = {
+    read: async () => Buffer.from(saved), access: async () => {},
+    write: async (_: string, content: string | Buffer) => { saved = content.toString(); },
+  };
+  const operations = createSandboxFileOperations(client, undefined, undefined, async (text, update) => {
+    assert.equal(text, original);
+    assert.deepEqual(update, changes.task_update);
+    return { content: merged };
+  });
+  await operations.write.writeFile(path, JSON.stringify(changes));
+  assert.equal(saved, merged);
+  const failed = createSandboxFileOperations(client, undefined, undefined, async () => ({}));
+  await assert.rejects(failed.write.writeFile(path, JSON.stringify(changes)), /No validated/);
+  await assert.rejects(failed.write.writeFile(path, JSON.stringify({ ...changes, plan: {} })), /only a task_update/);
+  assert.equal(saved, merged);
+});
+
+test("only a definite missing plan initializes a ledger", async () => {
+  const text = JSON.stringify({ task_update: { task_id: "x" } });
+  const validate = async (content: string) => {
+    assert.equal(content, "");
+    return { content: "initialized" };
+  };
+  const missing = async () => { throw Object.assign(new Error(), { code: "ENOENT" }); };
+  assert.equal(await resolvePlanWrite(text, missing, validate), "initialized");
+  for (const error of [new SandboxFileError("unavailable", 404), new Error("timeout")]) {
+    await assert.rejects(resolvePlanWrite(text, async () => { throw error; }, validate), error);
+  }
+  await assert.rejects(resolvePlanWrite(text, async () => Buffer.alloc(0), validate), /Empty workflow/);
 });

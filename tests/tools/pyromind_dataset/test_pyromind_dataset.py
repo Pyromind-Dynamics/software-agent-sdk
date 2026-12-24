@@ -651,6 +651,7 @@ def test_get_storage_url_keeps_valid_links_and_marks_wrong_path(monkeypatch, tmp
             paths=[
                 "/workspace/datasets/run/report.json",
                 "/workspace/public_data/workflowPLAN.json",
+                "/target-workspace/public_data/workflowPLAN.json",
             ]
         ),
         cast(Any, conversation),
@@ -659,7 +660,10 @@ def test_get_storage_url_keeps_valid_links_and_marks_wrong_path(monkeypatch, tmp
     assert not observation.is_error
     assert observation.invalid_arguments
     assert [entry.path for entry in observation.urls] == [
-        "/workspace/datasets/run/report.json"
+        "/workspace/datasets/run/report.json",
+        "/workspace/public_data/workflowPLAN.json",
     ]
-    assert requests == ["/datasets/run/report.json"]
+    assert requests == ["/datasets/run/report.json", "/public_data/workflowPLAN.json"]
+    assert len(observation.failures) == 1
+    assert observation.failures[0].startswith("/target-workspace/")
     assert "Retry only the corrected paths" in observation.text

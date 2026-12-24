@@ -91,6 +91,7 @@ export interface PiSessionOptions {
   onRepetitionDetected?: () => void;
   automaticTurnsSuspended?: () => boolean;
   completionReviewAllowed?: () => Promise<boolean>;
+  externalTaskWait?: (signal?: AbortSignal) => Promise<{ queued: boolean; taskIds: string[] } | undefined>;
   onSubagentWake?: (text: string) => void;
   currentUserCommandId?: () => string | undefined;
   /** Test seam: the terminal socket used by a sandbox session. */
@@ -224,6 +225,7 @@ export async function createPiSession(
   if (!Number.isSafeInteger(contextBudget) || contextBudget <= 0) {
     throw new Error("PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS must be a positive safe integer");
   }
+  const echomind = params.preparation_dialogue === true || params.project_dialogue === true;
   const enableDelegation = config.toolAllowlist?.includes("subagent") ?? true;
   const nativeDelivery = enableDelegation && !!config.delegatedRoles?.length;
   if (nativeDelivery) subagentLiveness();
@@ -396,8 +398,28 @@ export async function createPiSession(
       ? terminal.wrap(guarded, peer, role?.name, true)
       : coordinator.wrap(guarded, peer, role?.name);
   };
-  const tools = observedTools.map((tool) => {
+  const tools = observedTools.map((tool): AgentTool => {
     const guarded = guard(tool, allowedSkillRoots, mainTerminal);
+    const wait = sessionOptions.externalTaskWait;
+    if (wait && tool.name === "studio_task_status") {
+      return { ...guarded, async execute(id, args, signal, update) {
+        const pending = await wait(signal);
+        if (!pending) return guarded.execute(id, args, signal, update);
+        // This is a turn boundary, not a platform status. Do not expose other
+        // pending IDs or infer a plan binding from the current run.
+        const ref = isRecord(args) && typeof args.studio_task_id === "string" &&
+          args.plan_task_id == null ? args.studio_task_id : undefined;
+        const receipt = {
+          status: pending.queued ? "callback_queued" : "waiting_for_callback",
+          source: "runtime", observed_at: new Date().toISOString(),
+          data: { scope: "turn", queried: false,
+            ...(ref && pending.taskIds.includes(ref) ? { task_id: ref } : {}) },
+          next_action: "End this turn. The scheduler will deliver the callback. Do not poll or resubmit.",
+        };
+        return { content: [{ type: "text", text: JSON.stringify(receipt) }],
+          details: receipt, terminate: true };
+      } };
+    }
     return params.await_external_tasks === true && tool.name === "terminal"
       ? { ...guarded, executionMode: "sequential" as const }
       : guarded;
@@ -499,8 +521,8 @@ export async function createPiSession(
         });
       }] : []),
       createToolResultExtension(recorder),
-      createNoProgressGuardExtension(recorder),
-      ...((params.preparation_dialogue === true || params.project_dialogue === true)
+      createNoProgressGuardExtension(recorder, echomind),
+      ...(echomind
         ? [createCompletionReviewExtension(async (messages, signal) => {
           const answer = await modelRuntime.streamSimple(model, {
             systemPrompt: "Review whether the assistant can end the current work. " +
@@ -541,7 +563,8 @@ export async function createPiSession(
         }, () => sessionOptions.automaticTurnsSuspended?.() ?? false,
         sessionOptions.completionReviewAllowed)] : []),
       { name: "no-spin", factory: createNoSpinExtension(sessionOptions.onRepetitionDetected) },
-      capabilityCeiling(config.toolAllowlist),
+      capabilityCeiling(config.toolAllowlist, echomind, recorder,
+        params.tool_catalog === "focused" || params.tool_catalog === "shadow" ? params.tool_catalog : "legacy"),
       (pi) => {
         if (params.chat_turn_history !== true) return;
         pi.on("context", async (event) => {

@@ -8,14 +8,27 @@ description: Formally run an existing Pyromind Storage workflow and follow its t
 Use `public_data/workflow_canvas/workflow.py` for the generated canvas, or the
 actual `/workspace/.../workflow.py` Storage path.
 
-1. Call `validate_workflow_dsl` on the intended DSL. Keep the same `dsl_path`
+Use an existing receipt first. When a status check is needed, use
+`studio_task_status(plan_task_id="train")` with the actual plan task ID, or
+pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
+`operation="get_task"` and a bound Studio ID. Never resubmit on lookup failure.
+
+1. For managed LoRA, verify the approved base weights in Storage first.
+   Set ModelConfigBuilderNode.model_path directly to that /workspace/ directory.
+   A registry ID or download edge cannot serve as the fixed base for merging.
+   Call `validate_workflow_dsl` on the intended DSL. Keep the same `dsl_path`
    and pass the returned `validated_workflow_path` unchanged as a receipt.
    Leave the receipt unopened. If it is missing or `artifact_unavailable` is
    returned, fix the issue and revalidate before submission. Revalidate edits.
 2. For each EchoMind Train attempt, register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
    before submission and confirm `managed=true`. Fix any rejected binding first.
    This includes Frozen Reward. Use the same validation dataset as Prepare Init.
-   The Watch binds the approved Reward and evaluates all checkpoints in one plan task.
+   Check sdk_query(context).executions[].checkpoint_watch. For explicit mode
+   use training_run, directory, recipe, rubric, gpu_product and the approved
+   verification data. Standard GT selection uses its verified labels and metric.
+   Only a scored Init with frozen Reward supports the short form.
+   Before large writes check free space on the output mount. If insufficient,
+   report the path and available space. Never delete existing artifacts.
    Only previously approved Frozen Reward plans with a Studio selection task
    retain their [original protocol](../frozen-reward-evaluation/SKILL.md).
    A rejected Watch does not authorize a switch to Studio.
@@ -50,6 +63,12 @@ Scheduler fields are advisory; submit a prepared workflow within the authorized
 scope when its actual inputs are ready. Use the validated DSL path (default
 `public_data/workflow_canvas/workflow.py`). For a standalone workflow, select
 `workflow_run` from `PYROMIND_TASK_CONTEXTS`.
+
+For Train, take the matching execution from `sdk_query(context)`. Use
+`project_task_out_id(**execution["project_task_out_id_args"])` when supplied.
+The example spells out those same arguments. The local value `plan_task_id`
+is `execution["task_id"]`. The keyword is `task_id`, and Train uses
+`workflow_run` even though the plan kind is `train_run`.
 
 ```python
 import json

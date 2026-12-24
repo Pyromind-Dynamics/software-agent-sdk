@@ -2240,3 +2240,79 @@ async def test_train_rejects_invented_prerequisites_when_writing_ledger(
         (run,) = plan_executions(case.project, [{**case.row, "next_action": observed}])
         assert run.state == "needs_input"
         assert run.waiting_reason == reason
+        assert run.train_block and run.train_block.model_dump() == observed
+
+
+@pytest.mark.parametrize("mode", ["error", "wrong_directory", "changed", "stale"])
+async def test_watch_recovers_only_one_current_signed_attempt(
+    stopped_project, monkeypatch, mode
+):
+    case = stopped_project
+    runtime = case.runtime
+    run = _blocked_training_attempt(case)
+    project = case.project
+    snapshot = case.store.load_snapshot()
+    status = runtime._iteration_status(snapshot, project)
+    assert not status["can_revise"] and status["blocking_tasks"] == [run.task_id]
+    ref = ProjectTaskReference(
+        project_id=project.project_id,
+        task_id=run.task_id,
+        attempt=run.plan_attempt or 1,
+        plan_sequence=project.plan_sequence,
+    )
+    signature = TaskCorrelation(
+        conversation_id=project.conversation_id,
+        cluster=project.cluster,
+        task_kind="workflow_run",
+        execution=ref,
+        origin_run_id="original",
+    )
+    address = case.store.issue_task_out_id(signature)
+    query = AsyncMock()
+    query.unique_training_receipt.return_value = (
+        "stale" if mode == "stale" else address,
+        "3602",
+    )
+
+    async def detail(*args):
+        if mode == "changed":
+            case.store.issue_task_out_id(
+                signature.model_copy(update={"origin_run_id": "other"})
+            )
+        return {"task_id": "3602", "status": "Error"}
+
+    query.query.side_effect = detail
+    runtime._external_task_query = query
+    runtime._accepted_workflow_reader = AsyncMock(return_value={})
+    monkeypatch.setattr(
+        "pyromind_runtime.application.conversation_runtime.checkpoint_producer",
+        lambda _: SimpleNamespace(
+            directory="/other" if mode == "wrong_directory" else "/ck"
+        ),
+    )
+    deliver = AsyncMock()
+    monkeypatch.setattr(runtime, "deliver_external_task_status", deliver)
+
+    async def recover():
+        return await runtime.checkpoint_training_task(
+            project.conversation_id,
+            case.context,
+            {
+                "training_node": run.task_id,
+                "training_run": run.run_id,
+                "directory": "/ck",
+                "config": {},
+            },
+        )
+
+    result = await recover()
+    if mode == "error":
+        assert result == ("3602", "failed")
+        assert deliver.await_args is not None
+        assert deliver.await_args.kwargs["correlation"].execution == ref
+        assert deliver.await_args.kwargs["trusted_platform"]
+    else:
+        assert result is None
+        deliver.assert_not_awaited()
+    assert await recover() is None
+    query.unique_training_receipt.assert_awaited_once()

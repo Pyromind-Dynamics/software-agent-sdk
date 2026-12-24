@@ -305,11 +305,52 @@ def test_sample_identity_digest_is_sorted_utf8_json_not_an_ordered_digest():
     assert sample_ids_digest([rows[0], rows[0]]) is None
 
 
+@pytest.mark.parametrize("access", ["Path", "open"])
+def test_runner_descriptor_is_not_a_file_path(environment, access):
+    request, _, create, client = environment
+    work = create(request)
+    script = (
+        "from pathlib import Path\n"
+        "cfg = echomind_read_runner_config('config.json')\n"
+        "echomind_load_samples(cfg['sample_data'])\n"
+        "echomind_openai_endpoint(cfg)\n"
+    )
+    with pytest.raises(InvalidEvaluationScript, match="evaluation_sample_source"):
+        work.submit(
+            client, script + f"{access}(cfg['sample_data'])", require_sample_loader=True
+        )
+    client.evaluations.create_job.assert_not_called()
+    assert executable_evaluation_script(
+        script
+        + "path = evaluation_sample_source(cfg['sample_data'])\nif path: Path(path)",
+        require_sample_loader=True,
+    )
+
+
 def test_missing_dataset_loader_is_rejected_before_creating_platform_job(environment):
     request, _, create, client = environment
     work = create(request)
-    with pytest.raises(InvalidEvaluationScript, match="echomind_load_samples"):
+    with pytest.raises(InvalidEvaluationScript) as error:
         work.submit(client, "print('no dataset reader')", require_sample_loader=True)
+    for name in (
+        "echomind_load_samples",
+        "echomind_read_runner_config",
+        "echomind_openai_endpoint",
+    ):
+        assert name in str(error.value)
+    with pytest.raises(InvalidEvaluationScript) as mixed:
+        work.submit(
+            client,
+            "def echomind_load_samples(data): return data\n"
+            "echomind_load_samples([])\nechomind_openai_endpoint({})",
+            require_sample_loader=True,
+        )
+    assert (
+        "Call the host-provided helpers directly: echomind_read_runner_config"
+        in str(mixed.value)
+    )
+    assert "Remove local helper definitions: echomind_load_samples" in str(mixed.value)
+    assert "echomind_openai_endpoint" not in str(mixed.value)
     with pytest.raises(InvalidEvaluationScript, match="echomind_read_runner_config"):
         work.submit(client, "echomind_load_samples([])", require_sample_loader=True)
     client.evaluations.create_job.assert_not_called()
@@ -1186,6 +1227,27 @@ def test_sdk_baseline_imports_all_predictions_beyond_preview(
     assert baseline and baseline.sample_ids == ("first", "second")
     assert baseline.request.dataset_path == "/data/baseline.jsonl"
     assert b"answer 2" in storage[f"{report}/predictions.jsonl"]
+
+
+def test_atif_retry_drops_stale_401_while_waiting_for_data(environment):
+    request, _, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.side_effect = [
+        TokenError("token exchange rejected (HTTP 401)"),
+        {"atifs": []},
+    ]
+    assert work.inspect(client)["http_status"] == 401
+    waiting = work.inspect(client)
+    assert waiting["phase"] == "waiting_report"
+    assert waiting["reason"] == "ATIF not available"
+    assert "http_status" not in waiting
+    assert work.read() == waiting
+    client.evaluations.create_run.assert_called_once()
 
 
 @pytest.mark.parametrize("http_status", [400, 404])
@@ -3386,3 +3448,74 @@ def test_completed_report_upgrade_cannot_replace_scoring(tmp_path):
     assert store.terminal_receipt(key) == old
     store.record(key, new)
     assert store.terminal_receipt(key) == new
+
+
+def test_numbered_xyxy_runner_and_repair_round_trip():
+    from pyromind_common.platform.evaluation_jobs import authored_scoring_script
+
+    source = """def main(config_path, text):
+    config = echomind_read_runner_config(config_path)
+    samples = echomind_load_samples(config["sample_data"])
+    endpoint = echomind_openai_endpoint(config)
+    return echomind_parse_numbered_xyxy(text, ("open", "pin-hole"), "无缺陷模板")
+"""
+    script = executable_evaluation_script(source, require_sample_loader=True)
+    assert authored_scoring_script(script) == source
+    assert (
+        executable_evaluation_script(
+            script, require_sample_loader=True, replace_embedded_loader=True
+        )
+        == script
+    )
+    for helper in ("echomind_checkpoint_options", "echomind_generation_matches"):
+        combined = source.replace(
+            "    return echomind_parse",
+            f"    {helper}(config, len(samples))\n    return echomind_parse",
+        )
+        executable = executable_evaluation_script(
+            combined,
+            require_sample_loader=True,
+            require_checkpoint_options=helper == "echomind_checkpoint_options",
+        )
+        assert authored_scoring_script(executable) == combined
+        assert executable.count("def echomind_parse_numbered_xyxy(") == 1
+        assert executable.count(f"def {helper}(") == 1
+    namespace = {}
+    exec(script, namespace)
+    parse = namespace["echomind_parse_numbered_xyxy"]
+    args = (("open", "pin-hole"), "无缺陷模板")
+    gold = (
+        "0. open xyxy=[186.00, 401.00, 227.00, 428.00]\r\n"
+        "1. pin-hole xyxy=[567.00, 320.00, 598.00, 347.00]\r\n"
+    )
+    prediction = "1. open xyxy=[186,401,227,428]\n2. pin-hole xyxy=[567,320,598,347]"
+    assert (
+        parse(gold, *args)
+        == parse(prediction, *args)
+        == (
+            [("open", 186, 401, 227, 428), ("pin-hole", 567, 320, 598, 347)],
+            False,
+            [],
+        )
+    )
+    assert parse("无缺陷模板\n", *args) == ([], True, [])
+    assert (
+        parse(gold, *args, first_index=1)[2][0]["reason"] == "incorrect_sequence_number"
+    )
+    for wrong, reason in (
+        (gold.replace("186.00", "186.01"), "invalid_line"),
+        (gold.replace("open", "unknown"), "invalid_line"),
+        (gold.replace("1. pin", "2. pin"), "incorrect_sequence_number"),
+        (gold.replace("227.00", "100.00"), "non_positive_box"),
+        ("", "empty_answer"),
+    ):
+        assert parse(wrong, *args)[2][0]["reason"] == reason
+    with pytest.raises(InvalidEvaluationScript, match="local definition"):
+        executable_evaluation_script(
+            source + "def echomind_parse_numbered_xyxy(*args): pass\n",
+            require_sample_loader=True,
+        )
+    unrelated = source.replace("echomind_parse_numbered_xyxy", "tuple")
+    assert "echomind_parse_numbered_xyxy" not in executable_evaluation_script(
+        unrelated, require_sample_loader=True
+    )

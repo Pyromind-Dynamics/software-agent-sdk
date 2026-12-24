@@ -536,6 +536,7 @@ async def started_echomind_project(preparation_setup, tmp_path):
         await wait_for(lambda: bool(adapter.external_task_notifications))
         first = adapter.external_task_notifications[0][1]
         assert first.kind == "project_start"
+        assert first.stage_kind == "measure"
         started = HarnessEvent(
             session_id=cid,
             type="status.changed",
@@ -579,6 +580,7 @@ async def test_local_project_continuation_precedes_a_later_requirement(
     await wait_for(lambda: len(adapter.external_task_notifications) >= 2)
     continuation = adapter.external_task_notifications[1][1]
     assert continuation.task_id == f"project-continue:{project_id}:baseline"
+    assert continuation.stage_kind == "measure"
     assert "/workspace/prepared.jsonl" in continuation.hidden_text
     assert adapter.external_task_notifications[1][1].kind == "project_continue"
     await wait_for(lambda: len(adapter.external_task_notifications) >= 3)

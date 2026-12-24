@@ -494,3 +494,20 @@ def test_disconnected_scan_keeps_progress_and_rejects_duplicate(tmp_path: Path):
         (Path(directory) / "status.json").read_bytes()
     )
     assert result.exit_code == 0 and result.progress["checked"] == 64
+
+
+async def test_checked_command_and_upload_capture_only_storage_category():
+    async def execute(socket: web.WebSocketResponse) -> None:
+        await socket.receive_json()
+        await socket.send_bytes(b"\x02private-path: No space left on device")
+        await socket.send_json({"type": "exit", "code": 1})
+
+    async with _workspace(execute) as workspace:
+        for call in (
+            lambda: workspace.checked_command("mkdir -p test"),
+            lambda: workspace.write_file("/workspace/test.txt", b"hello"),
+        ):
+            with pytest.raises(agent_workspace.AgentSetupCommandError) as failed:
+                await asyncio.to_thread(call)
+            assert failed.value.storage_error == "ENOSPC"
+            assert "private-path" not in str(failed.value)

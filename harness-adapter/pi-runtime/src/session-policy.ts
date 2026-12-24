@@ -2,17 +2,137 @@ import { realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ObservationRecorder } from "./observability/recorder.js";
+import { isRecord } from "./protocol.js";
 import { inside } from "./workspace-policy.js";
 
-export function capabilityCeiling(allowed: string[] | undefined) {
+// Scheduler notifications can narrow the session grant, never add capabilities.
+// A report already contains verified evidence and links. No shell or delegation.
+const reportTools = ["read", "find", "grep", "get_storage_url", "product_versions"];
+const workTools = [
+  ...reportTools, "inspect_inputs", "write", "edit", "terminal", "ask_user",
+  "sdk_describe", "sdk_query", "get_project_assets", "record_plan_task",
+];
+const workflowTools = [
+  ...workTools, "get_available_gpu", "validate_workflow_dsl", "submit_workflow",
+  "subagent",
+];
+const evaluationTools = [
+  ...workflowTools, "get_project_reward", "run_checkpoint_eval", "training_analysis",
+];
+const preparationTools = [
+  ...workflowTools, "set_preparation_plan", "review_reward_cases", "get_project_reward",
+];
+
+const repairTools = [
+  ...reportTools, "inspect_inputs", "ask_user", "write", "edit", "validate_workflow_dsl",
+  "sdk_query", "sdk_describe", "get_project_assets",
+];
+const scopes = {
+  plan_preflight: [...reportTools, "plan_validate", "get_project_assets", "inspect_inputs", "sdk_query"],
+  echomind_resource_repair: [...repairTools, "propose_runtime_resources"],
+  echomind_debug_repair: [...repairTools, "graph_repair_proposal", "terminal"],
+  report_handoff: reportTools,
+  evaluation_failure: evaluationTools,
+  preparation: preparationTools,
+  dataset: [...workflowTools, "set_iteration_plan", "get_project_reward", "df_submit_pipeline", "df_check_progress", "df_stop_task"],
+  train: [...evaluationTools, "set_iteration_plan", "review_iteration_reward"],
+  init: [...evaluationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"],
+  eval: [...evaluationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"],
+};
+
+function notificationScope(details: unknown): keyof typeof scopes | undefined {
+  if (!isRecord(details)) return;
+  switch (details.kind) {
+    case "echomind_resource_repair":
+    case "echomind_debug_repair":
+    case "report_handoff":
+    case "evaluation_failure": return details.kind;
+    case "preparation_init":
+    case "preparation_eval_failure":
+    case "preparation_evidence":
+    case "preparation_review": return "preparation";
+    case "project_start":
+    case "project_continue":
+    case "workflow_run":
+    case "data_preparation":
+    case "evaluation":
+      switch (details.stage_kind) {
+        case "dataset":
+        case "train":
+        case "init":
+        case "eval": return details.stage_kind;
+      }
+  }
+}
+
+export function capabilityCeiling(
+  allowed: string[] | undefined, echomind = false, recorder?: ObservationRecorder,
+  catalog: "legacy" | "shadow" | "focused" = "legacy",
+) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
     const ceiling = new Set(allowed);
-    const activate = () => pi.setActiveTools(pi.getAllTools().map(tool => tool.name).filter(name => ceiling.has(name)));
-    pi.on("session_start", activate);
-    pi.on("before_agent_start", activate);
+    let active = ceiling;
+    let scope: keyof typeof scopes | undefined;
+    const activate = (next?: keyof typeof scopes, trigger?: unknown) => {
+      scope = next;
+      active = scope ? new Set(scopes[scope].filter(name => ceiling.has(name))) : new Set(ceiling);
+      if (echomind || catalog === "focused") {
+        const frozen = scope === "report_handoff" || scope === "echomind_resource_repair" ||
+          scope === "echomind_debug_repair" || scope === "plan_preflight";
+        if (scope !== "plan_preflight") active.delete("plan_validate");
+        if (frozen && active.has("product_versions") && ceiling.has("artifact_read")) {
+          active.delete("product_versions");
+          active.add("artifact_read");
+        } else active.delete("artifact_read");
+        // Scheduler starts already carry the approved plan. Single-receipt
+        // lookups belong to explicit requests and matching callbacks.
+        for (const [parent, child, relevant] of [
+          ["sdk_query", "studio_task_status", !scope || trigger === "workflow_run" || trigger === "data_preparation"],
+          ["run_checkpoint_eval", "eval_inspect", !scope || trigger === "evaluation" || scope === "evaluation_failure"],
+        ] as const) {
+          if (relevant && active.has(parent) && ceiling.has(child)) active.add(child);
+          else active.delete(child);
+        }
+      }
+      const available = pi.getAllTools().map(tool => tool.name).filter(name => ceiling.has(name));
+      const enabled = available.filter(name => active.has(name));
+      pi.setActiveTools(enabled);
+      return { available: available.length, enabled: enabled.length };
+    };
+    pi.on("session_start", () => { activate(); });
+    pi.on("before_agent_start", event => {
+      const external = echomind && event.messageType === "custom" &&
+        (event.message.customType === "pyromind.external_task" || event.message.customType === "pyromind.recovery");
+      const preview = (echomind || catalog === "focused") && ceiling.has("plan_validate") &&
+        (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan")) &&
+        event.messageType === "user" &&
+        /(?:^|[。！？；\n])\s*(?:请|帮我|请帮我)?(?:仅|只|单独)?(?:预检|校验|验证)(?:一下|这份|当前|训练|准备|迭代|实验|项目|的|该|这个)*计划|^\s*(?:plan_validate\b|(?:only )?(?:validate|preflight) (?:the )?plan\b)/i.test(event.prompt ?? "") &&
+        !/(?:然后|再|并|通过后).{0,8}(?:保存|启动|提交|执行)|(?:and|then) (?:save|start|submit)/i.test(event.prompt);
+      const details = external ? event.message.details : undefined;
+      const counts = activate(preview ? "plan_preflight" : notificationScope(details),
+        isRecord(details) ? details.kind : undefined);
+      if (echomind) recorder?.toolScope(scope ?? "conversation", counts, catalog);
+    });
     pi.on("tool_call", event => {
-      if (!ceiling.has(event.toolName)) return { block: true, reason: "Tool is not enabled for this conversation" };
+      if (event.toolName === "sdk_query" && active.has("studio_task_status") &&
+          event.input.operation === "get_task") return { block: true, reason: "Use studio_task_status with one bound task reference." };
+      if (event.toolName === "run_checkpoint_eval" && active.has("eval_inspect") &&
+          event.input.operation === "inspect") return { block: true, reason: "Use eval_inspect with one attempt_id or run_id." };
+      // product_versions also has write operations. Only frozen evidence reads
+      // belong in the handoff and proposal turns.
+      if ((scope === "plan_preflight" || scope === "report_handoff" || scope === "echomind_resource_repair" ||
+          scope === "echomind_debug_repair") && event.toolName === "product_versions" &&
+          (!("action" in event.input) || event.input.action !== "read")) {
+        return { block: true, reason: "Only product_versions(action=read) is available for frozen evidence." };
+      }
+      if (!active.has(event.toolName)) return {
+        block: true,
+        reason: ceiling.has(event.toolName)
+          ? "Tool outside this stage. Use the supplied evidence and leave follow-up work to the scheduler."
+          : "Tool is not enabled for this conversation",
+      };
     });
   };
 }

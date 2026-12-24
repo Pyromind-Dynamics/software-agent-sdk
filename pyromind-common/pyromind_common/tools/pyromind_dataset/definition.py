@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import httpx
 from pydantic import BaseModel, Field
@@ -263,6 +263,13 @@ class UploadFileToPyromindExecutor(
         return headers
 
 
+class StorageTransfer(NamedTuple):
+    """One trusted operation, with isolated portal and signed-URL connections."""
+
+    portal: httpx.Client
+    objects: httpx.Client
+
+
 def upload_local_file_to_pyromind(
     *,
     local_path: Path,
@@ -270,6 +277,7 @@ def upload_local_file_to_pyromind(
     storage_base_url: str,
     headers: dict[str, str],
     timeout: float,
+    transfer: StorageTransfer | None = None,
 ) -> str:
     """Upload a trusted local runtime file and return its Storage path."""
     last_error: _TransientStorageError | None = None
@@ -280,6 +288,7 @@ def upload_local_file_to_pyromind(
                 target_dir=target_dir,
                 storage_base_url=storage_base_url,
                 headers=headers,
+                transfer=transfer,
                 timeout=timeout,
             )
         except _TransientStorageError as exc:
@@ -296,13 +305,15 @@ def _upload_local_file_once(
     storage_base_url: str,
     headers: dict[str, str],
     timeout: float,
+    transfer: StorageTransfer | None = None,
 ) -> str:
     filename = local_path.name
     storage_path = str(PurePosixPath(target_dir) / filename)
     file_size = local_path.stat().st_size
     base_url = platform_portal_url(storage_base_url, headers).rstrip("/")
     try:
-        response = httpx.post(
+        post = transfer.portal.post if transfer else httpx.post
+        response = post(
             f"{base_url}/presigned_upload_url",
             headers=platform_headers(headers),
             json={
@@ -353,14 +364,16 @@ def _upload_local_file_once(
             "Pyromind storage presigned_upload_url API response is missing "
             "upload_url data."
         )
-    _presigned_put(
-        upload_url,
-        content=local_path.open("rb"),
-        method=str(data_result.get("method") or "PUT").upper(),
-        extra_headers=data_result.get("headers"),
-        timeout=timeout,
-        error_label="Pyromind storage presigned upload",
-    )
+    with local_path.open("rb") as stream:
+        _presigned_put(
+            upload_url,
+            content=stream,
+            method=str(data_result.get("method") or "PUT").upper(),
+            extra_headers=data_result.get("headers"),
+            timeout=timeout,
+            error_label="Pyromind storage presigned upload",
+            transfer=transfer,
+        )
     return storage_path
 
 
@@ -372,11 +385,13 @@ def _presigned_put(
     extra_headers: Any,
     timeout: float,
     error_label: str,
+    transfer: StorageTransfer | None = None,
 ) -> None:
     """PUT bytes/file-object to one presigned upload URL, raising ValueError."""
     upload_headers = extra_headers if isinstance(extra_headers, dict) else {}
     try:
-        upload_response = httpx.request(
+        request = transfer.objects.request if transfer else httpx.request
+        upload_response = request(
             method, url, content=content, headers=upload_headers, timeout=timeout
         )
     except httpx.RequestError as exc:
@@ -482,6 +497,7 @@ def request_storage_url(
     headers: dict[str, str],
     timeout: float,
     force_download: bool | None = None,
+    transfer: StorageTransfer | None = None,
 ) -> str:
     """Return the pre-signed Storage URL for one object.
 
@@ -493,7 +509,8 @@ def request_storage_url(
         body["force_download"] = force_download
     base_url = platform_portal_url(storage_base_url, headers).rstrip("/")
     try:
-        response = httpx.post(
+        post = transfer.portal.post if transfer else httpx.post
+        response = post(
             f"{base_url}/get_url",
             headers=platform_headers(headers),
             json=body,
@@ -532,6 +549,7 @@ def download_file_from_pyromind(
     timeout: float,
     max_bytes: int,
     attempts: int = 3,
+    transfer: StorageTransfer | None = None,
 ) -> bytes:
     """Download a bounded file, retrying only temporary read failures."""
     for attempt in range(attempts):
@@ -540,6 +558,7 @@ def download_file_from_pyromind(
                 storage_path=storage_path,
                 storage_base_url=storage_base_url,
                 headers=headers,
+                transfer=transfer,
                 timeout=timeout,
                 max_bytes=max_bytes,
             )
@@ -557,6 +576,7 @@ def _download_file_once(
     headers: dict[str, str],
     timeout: float,
     max_bytes: int,
+    transfer: StorageTransfer | None = None,
 ) -> bytes:
     """Download one bounded storage file for non-data control-plane checks."""
     if max_bytes < 1:
@@ -565,12 +585,14 @@ def _download_file_once(
         storage_path=storage_path,
         storage_base_url=storage_base_url,
         headers=headers,
+        transfer=transfer,
         timeout=timeout,
     )
 
     content = bytearray()
     try:
-        with httpx.stream(
+        stream = transfer.objects.stream if transfer else httpx.stream
+        with stream(
             "GET",
             url,
             # Signed-URL GETs are CDN-cached; bypass so freshly written

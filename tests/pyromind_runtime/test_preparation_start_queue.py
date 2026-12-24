@@ -151,9 +151,7 @@ async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
     result = await runtime.preparation_call(
         owner.conversation_id,
         "set_preparation_plan",
-        request.model_copy(update={"start_execution": start_execution}).model_dump(
-            mode="json"
-        ),
+        {**request.model_dump(mode="json"), "start_execution": start_execution},
         context,
     )
     store = runtime._store(owner.conversation_id)
@@ -173,27 +171,17 @@ async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
         item.get("kind") == "preparation_evidence"
         for item in store.load_snapshot().experiment_queue or ()
     )
-    project = preparation.project(owner)
-    if start_execution:
-        assert result["phase"] == "executing" and project is not None
-        assert (
-            len(
-                [
-                    event
-                    for event in events
-                    if event.type == "task.queued"
-                    and event.payload.get("task_id")
-                    == f"project-start:{project.project_id}"
-                ]
-            )
-            == 1
-        )
-    else:
-        assert result == {
-            "phase": "ready",
-            "revision": context.preparation_revision + 1,
-        }
-        assert preparation.get(owner).plan is not None and project is None
+    assert result["phase"] == "ready"
+    assert result["revision"] == context.preparation_revision + 1
+    assert result["approval_required"] is True
+    assert preparation.get(owner).plan is not None
+    assert preparation.project(owner) is None
+    assert not any(
+        e.type == "task.queued" and e.payload.get("kind") == "project_start"
+        for e in events
+    )
+    assert store.permits_tool("set_preparation_plan")
+    assert not store.permits_tool("write")
 
 
 async def test_plan_tool_returns_while_notification_dispatch_holds_lock(
@@ -206,21 +194,14 @@ async def test_plan_tool_returns_while_notification_dispatch_holds_lock(
             runtime.preparation_call(
                 owner.conversation_id,
                 "set_preparation_plan",
-                request.model_copy(update={"start_execution": True}).model_dump(
-                    mode="json"
-                ),
+                {**request.model_dump(mode="json"), "start_execution": True},
                 context,
             ),
             timeout=2,
         )
-    assert result["phase"] == "executing"
-    project = preparation.project(owner)
-    assert project is not None
-    queued = runtime._store(owner.conversation_id).load_snapshot().experiment_queue
-    assert queued is not None
-    assert [(item["kind"], item["task_id"]) for item in queued] == [
-        ("project_start", f"project-start:{project.project_id}")
-    ]
+    assert result["phase"] == "ready" and result["approval_required"] is True
+    assert preparation.project(owner) is None
+    assert not runtime._store(owner.conversation_id).load_snapshot().experiment_queue
 
 
 @pytest.mark.parametrize("kind", ["requirement", "chat_message", "unknown_internal"])
@@ -235,11 +216,10 @@ async def test_pending_work_preserves_saved_plan_and_blocks_execution(
     result = await runtime.preparation_call(
         owner.conversation_id,
         "set_preparation_plan",
-        request.model_copy(update={"start_execution": True}).model_dump(mode="json"),
+        {**request.model_dump(mode="json"), "start_execution": True},
         context,
     )
-    assert result["phase"] == "ready" and result["execution_status"] == "blocked"
-    assert {"kind": kind, "task_id": "pending-user-work"} in result["blockers"]
+    assert result["phase"] == "ready" and result["approval_required"] is True
     assert "Plan saved" in result["message"]
     assert preparation.get(owner).plan is not None
     assert preparation.project(owner) is None
@@ -279,16 +259,19 @@ async def test_questions_and_permissions_still_block_project_start(
     result = await runtime.preparation_call(
         owner.conversation_id,
         "set_preparation_plan",
-        request.model_copy(update={"start_execution": True}).model_dump(mode="json"),
+        {**request.model_dump(mode="json"), "start_execution": True},
         context,
     )
-    assert result["phase"] == "ready" and result["execution_status"] == "blocked"
-    expected = (
-        {"kind": "input", "request_id": "question"}
-        if kind == "input"
-        else {"kind": "permission", "permission_id": "authorization"}
-    )
-    assert expected in result["blockers"]
+    assert result["phase"] == "ready" and result["approval_required"] is True
+    with pytest.raises(ValueError, match="wait for queued requirements") as blocked:
+        await runtime.submit_command(
+            owner.conversation_id,
+            CreateProjectCommand(
+                command_id="create", expected_preparation_revision=result["revision"]
+            ),
+            context,
+        )
+    assert any(x["kind"] == kind for x in getattr(blocked.value, "blockers"))
     saved = store.load_snapshot()
     assert (len(saved.pending_inputs), len(saved.pending_permissions)) == (
         (1, 0) if kind == "input" else (0, 1)
@@ -323,3 +306,58 @@ async def test_failed_plan_submission_does_not_consume_baseline_notification(
         item.get("task_id") for item in store.load_snapshot().experiment_queue or ()
     ] == ["preparation-evidence:baseline-1"]
     assert not any(event.type == "task.dispatched" for event in store.replay())
+
+
+async def test_plan_preflight_never_consumes_evidence_or_starts(queued_preparation):
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
+    store = runtime._store(owner.conversation_id)
+    events = list(store.replay())
+    arguments = request.model_dump(mode="json")
+    arguments["start_execution"] = True
+
+    async def check(actor):
+        return await runtime.preparation_call(
+            owner.conversation_id, "plan_validate", arguments, actor
+        )
+
+    assert not (await check(context))["issues"]
+    stale = await check(replace(context, preparation_revision=before.revision - 1))
+    assert stale["issues"][0]["code"] == "stale_revision"
+    arguments.pop("entry_task_id")
+    arguments["plan"]["tasks"][0]["kind"] = "wrong"
+    result = await check(context)
+    assert any("Allowed for" in issue["correction"] for issue in result["issues"])
+    assert {issue["field"] for issue in result["issues"]} == {
+        "entry_task_id",
+        "plan.tasks[0].kind",
+    }
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None
+    assert list(store.replay()) == events
+
+
+async def test_unapproved_rl_recommends_current_round_without_auto_switch(
+    queued_preparation, monkeypatch
+):
+    from pyromind_runtime.domain.preparation import PlanCorrectionRequired
+
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
+    arguments = request.model_dump(mode="json")
+    store = runtime._store(owner.conversation_id)
+    policy = store.preparation_policy()
+    assert policy
+    modern = policy.model_copy(update={"allowed_roles": ()})
+    monkeypatch.setattr(type(store), "preparation_policy", lambda self: modern)
+    arguments.update(training_method="rubric_rl", start_execution=True)
+    result = await runtime.preparation_call(
+        owner.conversation_id, "plan_validate", arguments, context
+    )
+    assert result["issues"][0]["code"] == "reward_required"
+    with pytest.raises(PlanCorrectionRequired, match="training_method=sft"):
+        await runtime.preparation_call(
+            owner.conversation_id, "set_preparation_plan", arguments, context
+        )
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None

@@ -15,10 +15,14 @@ from pyromind_runtime.application.plan_execution import (
     platform_results_ready,
     validate_plan_size,
     validate_plan_write,
+    validate_train_blocks,
 )
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
-from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.experiment_execution import (
+    ExperimentExecutionView,
+    TrainBlock,
+)
 from pyromind_runtime.domain.experiment_plans import (
     PLAN_DOCUMENT_MAX_BYTES,
     ExperimentTask,
@@ -42,9 +46,19 @@ class PlanTaskUpdate(ContractModel):
     attempt: int = Field(default=1, ge=1, strict=True)
     business_status: Literal["pending", "in_progress", "blocked", "completed", "failed"]
     decision: str | None = None
-    next_action: str | None = None
+    next_action: TrainBlock | str | None = Field(
+        default=None,
+        description="Before Train submission report a block with status, reason "
+        "and evidence as an object. Use text for ordinary follow-up.",
+    )
     evidence_paths: tuple[str, ...] = ()
-    verified_outputs: dict[str, str] = Field(default_factory=dict)
+    verified_outputs: dict[str, str] = Field(
+        default_factory=dict,
+        description=(
+            "Omit for Train and Eval, including final_model and reports. "
+            "For Dataset use declared output names and verified paths only."
+        ),
+    )
 
 
 def _ledger(text: str | None, project: ProjectView) -> dict:
@@ -152,7 +166,9 @@ def _check_evidence(
     allowed = {out.name for out in task.outputs if out.kind not in {"report", "model"}}
     if stage in {"train", "eval"} or not update.verified_outputs.keys() <= allowed:
         raise ValueError(
-            "Use declared data outputs only. Runtime owns models and reports"
+            "Use declared data outputs only. Runtime owns models and reports. "
+            "Omit verified_outputs for Train and Eval. Put supporting files "
+            "in evidence_paths."
         )
     if bound or task.requires_dataset_studio:
         directories = (
@@ -196,6 +212,20 @@ def update_plan_task(
     ):
         raise ValueError("A settled task cannot be reopened in the same attempt")
     patch = update.model_dump(mode="json", exclude_none=True)
+    if isinstance(update.next_action, TrainBlock) and stage.kind != "train":
+        raise ValueError("Structured next_action requires a Train task")
+    if stage.kind == "train" and update.business_status == "blocked":
+        if isinstance(update.next_action, str):
+            # Older skill examples serialized the same object as a string.
+            try:
+                action = json.loads(update.next_action)
+            except ValueError:
+                action = None
+            if isinstance(action, dict):
+                patch["next_action"] = TrainBlock.model_validate(action).model_dump(
+                    mode="json"
+                )
+        validate_train_blocks(project, [{"id": task.id, **patch}], snapshot)
     validate_persisted_payload(patch)
     paths = [normalize_workspace_path(path) for path in update.evidence_paths]
     previous = record.get("evidence_paths", [])
@@ -211,4 +241,25 @@ def update_plan_task(
     rows[task.id] = {**record, **patch}
     result = _serialize_ledger(document)
     validate_plan_write(result, project)
+    # This hint is transient. A training handoff must not park independent
+    # tasks or a different attempt, even if the agent says it is in progress.
+    if (
+        stage.kind == "train"
+        and update.business_status == "in_progress"
+        and run
+        and run.platform_task_id
+        and all(
+            other.id == task.id or any(i.task_id == task.id for i in other.inputs)
+            for other in project.plan.tasks
+        )
+        and any(
+            job.task_id == run.platform_task_id
+            and job.kind == "workflow_run"
+            and job.graph_run_id is None
+            and job.status in {"pending", "running"}
+            and (job.correlation is None or job.correlation.type == "main")
+            for job in snapshot.external_tasks
+        )
+    ):
+        return result, {**patch, "await_training_callback": True}
     return result, patch

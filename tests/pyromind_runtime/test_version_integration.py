@@ -732,6 +732,10 @@ async def test_tool_entry_points_share_runtime_semantics(version_runtime, tmp_pa
     }
     saved = await host.execute("product_versions", args, tool_context)
     assert saved["details"]["state"] == "ready"
+    assert {"version.snapshot_commit", "version.publish"} <= saved["details"][
+        "timings_ms"
+    ].keys()
+    assert "timings_ms" not in saved["content"][0]["text"]
     tool = ProductVersionsTool.create(
         callback=runtime.version_call,
         scope="c",
@@ -1465,3 +1469,65 @@ def test_parallel_bundle_upload_publishes_manifest_last(tmp_path, monkeypatch):
     objects[target + "/content/a.txt"] = b"changed"
     with pytest.raises(ValueError, match="digest changed"):
         snapshots.verify(result, context)
+
+
+def test_single_snapshot_reuses_separate_clients_and_verifies_in_parallel(
+    tmp_path, monkeypatch
+):
+    from threading import Barrier
+
+    import httpx
+
+    original_client = httpx.Client
+    clients = []
+    barrier = Barrier(3, timeout=4)
+    objects = {"/src/train.py": b"print(1)"}
+    seen = []
+
+    def transport(request):
+        if request.url.host == "portal.test":
+            assert request.headers["authorization"] == "test-token"
+            body = json.loads(request.content)
+            path = body["path"]
+            if request.url.path.endswith("/presigned_upload_url"):
+                path = str(Path(path) / body["filename"])
+                data = {"upload_url": "https://objects.test" + path}
+            else:
+                data = {"url": "https://objects.test" + path}
+            return httpx.Response(
+                200,
+                json={"success": True, "data": data},
+                headers={"set-cookie": "portal=private; Path=/"},
+            )
+        assert (
+            "authorization" not in request.headers and "cookie" not in request.headers
+        )
+        path = request.url.path
+        seen.append((request.method, path))
+        if path == "/v/manifest.json" or (
+            request.method == "GET" and path.startswith("/v/")
+        ):
+            assert "/v/content/train.py" in objects and "/v/files.json" in objects
+            barrier.wait()
+        if request.method == "PUT":
+            objects[path] = request.content
+            return httpx.Response(200)
+        return httpx.Response(200, content=objects[path])
+
+    def create():
+        client = original_client(transport=httpx.MockTransport(transport))
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(platform.httpx, "Client", create)
+    monkeypatch.setattr(
+        platform, "_default_storage_base_url", lambda: "https://portal.test"
+    )
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    receipt = snapshots.save(
+        SnapshotSource(storage_ref="/src/train.py"),
+        "/v",
+        RequestContext(user_id="42", authorization="test-token"),
+    )
+    assert receipt.storage_ref == "/v/content/train.py"
+    assert len(seen) == 6 and len(clients) == 2 and all(c.is_closed for c in clients)

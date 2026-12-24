@@ -48,6 +48,23 @@ def test_cached_key_reuses_effective_identity_across_timeouts(key_exchange):
     exchange.assert_called_once()
 
 
+def test_rejected_key_only_invalidates_matching_cached_identity(key_exchange):
+    exchange, _ = key_exchange
+    exchange.side_effect = ["old", "other", "fresh"]
+    headers = {"x-cluster": "cn-east-1#pre2"}
+    read = pyromind_api_client.get_cached_api_key
+    invalidate = pyromind_api_client.invalidate_cached_api_key
+    assert read("pre2", "session", headers) == "old"
+    assert read("pre2", "other-session", headers) == "other"
+    invalidate("pre2", "session", headers, "old")
+    assert read("pre2", "session", headers) == "fresh"
+    # A second in-flight request was still using the first key.
+    invalidate("pre2", "session", headers, "old")
+    assert read("pre2", "session", headers) == "fresh"
+    assert read("pre2", "other-session", headers) == "other"
+    assert exchange.call_count == 3
+
+
 def test_cached_key_refreshes_after_expiry(key_exchange):
     exchange, clock = key_exchange
     exchange.side_effect = ["first-access-key", "renewed-access-key"]

@@ -11,6 +11,7 @@ from pyromind_agent_server.profiles import (
     ECHOMIND_PRODUCT_PROFILE,
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.plan_execution import plan_executions
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import CreateProjectCommand
 from pyromind_runtime.domain.content import JsonObject
@@ -231,34 +232,35 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         result = await runtime.preparation_call(
             owner.conversation_id, tool, body, context
         )
-        assert result["project_id"] == original.project_id
-        assert result["plan_sequence"] == result["revision"] == revision + 1
+        assert result["revision"] == revision + 1
+        assert result["phase"] == "ready"
+        assert result["approval_required"] is True
+        assert not product.load_snapshot().experiment_queue
         if restart:
-            assert result["phase"] == "executing"
+            assert store.project(owner) is None
         else:
-            assert result["phase"] == "ready"
-            assert result["approval_required"] is True
+            assert result["project_id"] == original.project_id
+            assert result["plan_sequence"] == result["revision"]
             assert store.project(owner) == original
-            assert not product.load_snapshot().experiment_queue
             before = json.loads(
                 (await runtime.platform_sdk_context(owner.conversation_id, context))[
                     "PYROMIND_PROJECT_EXECUTIONS"
                 ]
             )
             assert all(row["task_id"] != "second" for row in before)
-            monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
-            assert isinstance(result["revision"], int)
-            confirmation = CreateProjectCommand(
-                command_id="confirm-next-plan",
-                expected_preparation_revision=result["revision"],
-            )
-            receipt = await runtime._create_project(
-                owner.conversation_id, confirmation, context
-            )
-            assert receipt.status == "completed"
-            assert receipt == await runtime._create_project(
-                owner.conversation_id, confirmation, context
-            )
+        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+        assert isinstance(result["revision"], int)
+        confirmation = CreateProjectCommand(
+            command_id="confirm-next-plan",
+            expected_preparation_revision=result["revision"],
+        )
+        receipt = await runtime._create_project(
+            owner.conversation_id, confirmation, context
+        )
+        assert receipt.status == "completed"
+        assert receipt == await runtime._create_project(
+            owner.conversation_id, confirmation, context
+        )
         assert store.get(owner).phase == "active"
         snapshot = product.load_snapshot()
         assert old in (snapshot.experiment_executions or ())
@@ -269,7 +271,7 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         assert len(snapshot.experiment_queue or ()) == 1
         assert snapshot.experiment_queue is not None
         assert snapshot.experiment_queue[0]["task_id"] == (
-            f"project-start:{original.project_id}:{result['plan_sequence']}"
+            f"project-start:{original.project_id}:{result['revision']}"
         )
         project = store.project(owner)
         assert project is not None
@@ -733,7 +735,7 @@ def test_iteration_dependencies_follow_changed_inputs_across_new_ids(ready_reque
 
 @pytest.mark.parametrize("signed", [False, True])
 async def test_dataset_revision_rechecks_before_switching(
-    preparation_setup, ready_request, tmp_path, monkeypatch, signed
+    preparation_setup, ready_request, waiting_revision, monkeypatch, signed
 ):
     from pyromind_runtime.domain.events import ProductEvent
     from pyromind_runtime.domain.preparation import PreparationPolicy
@@ -759,52 +761,10 @@ async def test_dataset_revision_rechecks_before_switching(
     request["plan"]["tasks"][0]["kind"] = "clean_label"
     ready = type(ready_request).model_validate(request)
     first = Preparations(store).set_plan(owner, ready, policy, 0)
-    project = store.activate(owner, first.revision, "activate", cluster="test")
     cid = owner.conversation_id
-    context = RequestContext(
-        user_id=owner.user_id,
-        profile_id=owner.profile_id,
-        x_cluster="test",
-        preparation_revision=first.revision,
-    )
-    lookup = AsyncMock()
-    lookup.has_tasks_for_out_ids.return_value = False
-    runtime = ConversationRuntime(
-        tmp_path / "conversations",
-        FakeAdapter(),
-        preparation_store=store,
-        external_task_query=lookup,
-    )
-    monkeypatch.setattr(runtime, "_schedule_notification_retry", lambda _: None)
-    try:
-        await runtime.create_conversation(
-            SessionSpec(
-                conversation_id=cid,
-                user_id=owner.user_id,
-                profile_id=owner.profile_id,
-                workspace_root=str(tmp_path / "conversations"),
-                preparation_policy=policy,
-                tool_allowlist=("set_iteration_plan", "ask_user"),
-                command_allowlist=("enqueue_task",),
-            ),
-            context,
-        )
+    async with waiting_revision(store, owner, policy, first) as session:
+        runtime, project, context, lookup, waiting = session
         product = runtime._store(cid)
-        run = ExperimentExecutionView(
-            run_id=f"{project.project_id}:first:1",
-            project_id=project.project_id,
-            plan_sequence=project.plan_sequence,
-            plan_attempt=1,
-            task_id="first",
-            stage_id="evaluation",
-            task_name="Dataset",
-            role_id="main",
-            state="preparing",
-            report_state="not_started",
-        )
-        runtime._record_execution(product, run)
-        waiting = run.model_copy(update={"state": "needs_input"})
-        runtime._record_execution(product, waiting)
         body = next_request(ready).model_dump(mode="json")
         body.update(revise_current_round=True, start_execution=False)
 
@@ -910,5 +870,183 @@ async def test_dataset_revision_rechecks_before_switching(
         snapshot = product.load_snapshot()
         assert waiting in (snapshot.experiment_executions or ())
         assert len(snapshot.experiment_queue or ()) == 1
-    finally:
-        await runtime.close()
+
+
+async def test_unsubmitted_sft_revision_rechecks_before_switching(
+    preparation_setup, ready_request, waiting_revision, monkeypatch
+):
+    from pyromind_runtime.domain.preparation import PreparationPolicy
+    from pyromind_runtime.domain.task_correlation import (
+        ProjectTaskReference,
+        TaskCorrelation,
+    )
+
+    store, owner, _ = preparation_setup
+    policy = PreparationPolicy.model_validate(
+        {
+            "workflow_nodes": [
+                {"id": "train", "name": "Train", "tasks": [{"id": "train_run"}]}
+            ]
+        }
+    )
+    request = ready_request.model_dump(mode="json")
+    request["training_method"] = "sft"
+    request["plan"]["stages"][0]["kind"] = "train"
+    original = "/workspace/single.jsonl"
+    request["plan"]["resources"][0]["storage_path"] = original
+    request["plan"]["resources"].append(
+        {"id": "val", "name": "Validation", "storage_path": "/workspace/fixed.jsonl"}
+    )
+    request["plan"]["tasks"][0]["inputs"].append(
+        {"name": "training_validation", "resource_id": "val"}
+    )
+    request["plan"]["tasks"][0].update(
+        kind="train_run",
+        training_data={
+            "splits": {"train": original},
+            "train_fields": {"messages_field": "messages"},
+        },
+    )
+    ready = type(ready_request).model_validate(request)
+    first = Preparations(store).set_plan(
+        owner, ready, policy, 0, training_verifier=lambda _: {}
+    )
+    cid = owner.conversation_id
+    async with waiting_revision(store, owner, policy, first) as session:
+        runtime, project, context, lookup, waiting = session
+        product = runtime._store(cid)
+        body = next_request(ready).model_dump(mode="json")
+        body.update(revise_current_round=True, start_execution=False)
+
+        async def save():
+            return await runtime.preparation_call(
+                cid, "set_iteration_plan", body, context
+            )
+
+        verified = []
+
+        def verify(spec):
+            verified.append(spec.splits["train"])
+            return {}
+
+        monkeypatch.setattr(
+            runtime,
+            "dataset_replay_reader",
+            AsyncMock(return_value=SimpleNamespace(verify_training_data=verify)),
+        )
+        data = body["plan"]["tasks"][0]["training_data"]
+        data.pop("split_unit", None)
+        paired = "/workspace/paired.jsonl"
+        body["plan"]["resources"][0]["storage_path"] = paired
+        data["splits"]["train"] = paired
+        reason = {
+            "status": "check_failed",
+            "reason": "Need paired images",
+            "evidence": "one image per row",
+        }
+        for invalid in [
+            "paused",
+            {**reason, "status": "submission_uncertain"},
+            {**reason, "evidence": ""},
+        ]:
+            runtime._record_execution(
+                product,
+                waiting.model_copy(update={"waiting_reason": json.dumps(invalid)}),
+            )
+            with pytest.raises(ValueError, match="is waiting"):
+                await save()
+        assert runtime._failed_training_check(
+            project, waiting.model_copy(update={"waiting_reason": json.dumps(reason)})
+        )
+        row = {
+            "id": waiting.task_id,
+            "stage_id": project.plan.tasks[0].stage_id,
+            "attempt": 1,
+            "business_status": "blocked",
+            "next_action": reason,
+        }
+        [waiting] = plan_executions(project, [row])
+        assert waiting.waiting_reason == reason["reason"]
+        assert not runtime._failed_training_check(
+            project, waiting.model_copy(update={"waiting_reason": "paused"})
+        )
+        for invalid in (
+            {**reason, "status": "submission_uncertain", "reason": json.dumps(reason)},
+            {**reason, "evidence": " "},
+        ):
+            [other] = plan_executions(project, [{**row, "next_action": invalid}])
+            assert not runtime._failed_training_check(project, other)
+        runtime._record_execution(product, waiting)
+        status = runtime._iteration_status(product.load_snapshot(), project)
+        assert status["next_action"] == "verify_training_data_revision"
+        for field, value in [
+            ("revise_current_round", False),
+            ("start_execution", True),
+            ("training_method", "rule_rl"),
+        ]:
+            previous = body[field]
+            body[field] = value
+            with pytest.raises(ValueError, match="is waiting"):
+                await save()
+            body[field] = previous
+        for splits in [
+            {"train": original},
+            {"train": paired, "val": "/workspace/new.jsonl"},
+        ]:
+            data["splits"] = splits
+            with pytest.raises(ValueError, match="is waiting"):
+                await save()
+        data["splits"] = {"train": paired}
+        validation = body["plan"]["resources"][1]
+        validation["storage_path"] = "/workspace/other.jsonl"
+        with pytest.raises(ValueError, match="is waiting"):
+            await save()
+        validation["storage_path"] = "/workspace/fixed.jsonl"
+        with pytest.raises(ValueError, match="verify"):
+            await save()
+        ref = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id="first",
+            attempt=1,
+        )
+
+        address = product.issue_task_out_id(
+            TaskCorrelation(
+                conversation_id=cid,
+                task_kind="workflow_run",
+                cluster="test",
+                execution=ref,
+                origin_run_id="turn",
+            )
+        )
+        lookup.has_tasks_for_out_ids.side_effect = OSError("unavailable")
+        with pytest.raises(ValueError, match="verify"):
+            await save()
+        lookup.has_tasks_for_out_ids.side_effect = None
+        lookup.has_tasks_for_out_ids.return_value = True
+        with pytest.raises(ValueError, match="was submitted"):
+            await save()
+        assert not verified
+        lookup.has_tasks_for_out_ids.return_value = False
+        result = await save()
+        assert verified == [paired]
+        assert set(lookup.has_tasks_for_out_ids.call_args.args[0]) == {address}
+        assert result["approval_required"] and store.project(owner) == project
+        assert not product.load_snapshot().experiment_queue
+        revision = result["revision"]
+        assert isinstance(revision, int)
+        command = CreateProjectCommand(
+            command_id="confirm", expected_preparation_revision=revision
+        )
+        monkeypatch.setattr(runtime, "_ensure_active", AsyncMock())
+        lookup.has_tasks_for_out_ids.return_value = True
+        with pytest.raises(ValueError, match="was submitted"):
+            await runtime._create_project(cid, command, context)
+        assert store.project(owner) == project
+        lookup.has_tasks_for_out_ids.return_value = False
+        assert (
+            await runtime._create_project(cid, command, context)
+        ).status == "completed"
+        assert store.project(owner).plan.tasks[0].id == "second"
+        assert len(product.load_snapshot().experiment_queue or ()) == 1

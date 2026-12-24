@@ -120,7 +120,10 @@ def checkpoint_producer(
     base = _storage_model_path(model_config)
     if base is None:
         raise ValueError(
-            "LoRA checkpoint evaluation needs the training base model in Storage"
+            "LoRA checkpoint evaluation needs the training base model in Storage. "
+            "Set ModelConfigBuilderNode.model_path directly to the verified "
+            "/workspace/ base directory, not a registry ID or download edge. "
+            "Revalidate the corrected DSL before submission"
         )
     return CheckpointProducer(directory, "lora", base, model_config.get("model_type"))
 
