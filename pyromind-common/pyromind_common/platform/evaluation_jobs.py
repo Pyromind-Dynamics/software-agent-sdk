@@ -603,8 +603,9 @@ def _init_generation(
         config = json.loads(storage.read(path))
         if (
             not isinstance(config, dict)
-            or config.get("mode") != "baseline_predictions"
-            or config.get("baseline_dataset_sha256") != dataset_sha256
+            or config.get("mode") not in ("baseline_predictions", "agent_rubric")
+            or config.get("baseline_dataset_sha256")
+            != (dataset_sha256 if config["mode"] == "baseline_predictions" else None)
             or not config.get("generation")
         ):
             return None
@@ -628,6 +629,7 @@ def source_sample_identity(
     sample_data: str,
     *,
     frozen_reward: dict[str, str] | None = None,
+    init_baseline: dict | None = None,
 ) -> dict:
     try:
         rows, raw = _mounted_evaluation_dataset(storage, sample_data)
@@ -637,27 +639,41 @@ def source_sample_identity(
                 "Frozen Eval could not parse the bound dataset"
             ) from error
         raise
-    return _sample_identity(rows, raw, frozen_reward)
+    return _sample_identity(rows, raw, frozen_reward, init_baseline)
 
 
 def _sample_identity(
-    rows: list[dict], raw: bytes, frozen_reward: dict[str, str] | None
+    rows: list[dict],
+    raw: bytes,
+    frozen_reward: dict[str, str] | None,
+    init_baseline: dict | None = None,
 ) -> dict:
     ids = sample_ids_digest(rows)
+    dataset_sha = hashlib.sha256(raw).hexdigest()
     binding = {}
     if frozen_reward is not None:
         if not rows or not ids:
             raise InvalidEvaluationScript(
                 "Frozen Eval requires a readable mounted dataset with unique IDs"
             )
-        binding = {
-            "dataset_sha256": hashlib.sha256(raw).hexdigest(),
-            "reward_manifest_sha256": frozen_reward["manifest_sha256"],
-        }
+        binding = {"reward_manifest_sha256": frozen_reward["manifest_sha256"]}
+    elif (
+        init_baseline
+        and init_baseline.get("dataset_sha256") == dataset_sha
+        and init_baseline.get("num_samples") == len(rows)
+        and init_baseline.get("sample_ids_sha256") != ids
+        and isinstance(field := init_baseline.get("id_field"), str)
+        and all(row.get(field) is not None for row in rows)
+    ):
+        # Init stringifies the mapped sample ID. A native ID may identify a
+        # shared input (e.g. an image), not the individual question.
+        mapped = sample_ids_digest([{"id": str(row[field])} for row in rows])
+        if mapped and mapped == init_baseline.get("sample_ids_sha256"):
+            ids = mapped
     if not rows:
         return {}
     return {
-        "dataset_sha256": hashlib.sha256(raw).hexdigest(),
+        "dataset_sha256": dataset_sha,
         "expected_sample_count": len(rows),
         "expected_sample_ids_sha256": ids,
         **binding,
@@ -674,11 +690,11 @@ def source_sample_examples(storage: EvaluationStorage, sample_data: str) -> list
 
 
 def source_sample_evidence(
-    storage: EvaluationStorage, sample_data: str
+    storage: EvaluationStorage, sample_data: str, *, init_baseline: dict | None = None
 ) -> tuple[dict, list[str]]:
     """Bind scoring examples and expected sample IDs to the same file read."""
     rows, raw = _mounted_evaluation_dataset(storage, sample_data)
-    return _sample_identity(rows, raw, None), _sample_examples(rows)
+    return _sample_identity(rows, raw, None, init_baseline), _sample_examples(rows)
 
 
 def _sample_examples(rows: list[dict]) -> list[str]:
@@ -1690,6 +1706,7 @@ class CheckpointEvaluation:
                                 self.storage,
                                 self.request.sample_data,
                                 frozen_reward=self.request.frozen_reward,
+                                init_baseline=init_baseline,
                             )
                             if require_sample_loader or self.request.frozen_reward
                             else {}

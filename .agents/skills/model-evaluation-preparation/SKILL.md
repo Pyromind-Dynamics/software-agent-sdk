@@ -12,13 +12,14 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 
 ## 已有标注的 SFT 首次准备
 
-仅限明确要求训练、先制作预测基线的任务。用户要求直接评分、另有审核要求、已有回执或输入不明确时，按后文对应段落处理。保留用户限定的模型、资源、划分和人工审核。仅规划时不提交。
+仅限明确要求训练的任务。已有回执或输入不明确时，按后文对应段落处理。保留用户限定的模型、资源、划分和人工审核。仅规划时不提交。
 1. 浅查指定目录，少量样本核对任务、原始标注、媒体顺序和训练读取字段。不要递归列出图片或展开整份输出。训练和验证使用相同输入约定，测试集隔离。先看重复属于辅助图还是完整输入，不能把辅助图当成检测样本。只选用与训练无重复输入的固定验证清单，用户指定的划分变更先确认。
 2. 未指定基座时，一批并行查询本地缓存（local 模式 find /workspace/models/ -name config.json）、中心仓（sdk_query get_node_info，names=["CloneAndCacheModel"]）和 get_available_gpu(purpose="workflow")，已知集群附 expected_cluster。合并核对候选来源、模态和权重，用 ask_user 提供少量适用候选、查看更多和自选。先选基座再启动 Init。单侧不可用时说明范围。训练参数留到规划阶段。
 3. 图文 JSONL 有顶层路径或路径数组时，在 terminal 的 sdk_local 中直接调用下列只读函数。按实际字段传入构成输入的全部文本列和媒体根目录。一次解码核对并汇总划分内重复、跨集同输入行和各位置共图计数。相同文件仅处理一次，无需再编写逐图扫描。另行核对 GT 语义、覆盖与 ID。用现有答案列做字段映射，避免改名重导。
    `from pyromind_common.platform.dataset_scan import audit_image_splits`
    `print(audit_image_splits(train, validation, media_root=root, media_field="images", prompt_fields=("prompt",)))`
-4. 对已核对的固定 JSONL，用 sdk_local 的 Python 调用下列函数暂存。使用真实列名与已确认配置。模型来自挂载目录时 model_source={"type":"storage"}，中心仓按仓库标识配置。映射只传输入字段，GT 独立用于评分。保留原提示，训练与 Init 使用同一系统指令。提交后验证文件字节和路径均冻结，禁止重跑会改写该文件的导出脚本。
+4. 先确定评分方式。已有真值和明确的确定性评分规则时，直接按「训练前 Init」的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
+   仅在用户只要预测、评分规则待定或需冻结 Reward 时，使用下列预测流程。用 sdk_local 暂存固定 JSONL，按实际列名映射唯一的 `id_field` 和输入。挂载模型使用 model_source={"type":"storage"}。提交后保留验证文件原路径和内容。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
    `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
 5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。通过后在单独的 platform 终端执行下例，使用校验回执路径和上一步 replay_declaration_path。sdk_local 无凭证。初次提交前不探测空回执或 SDK 源码。
@@ -91,7 +92,7 @@ PY
 普通 GT 对照可用 `agent_rubric` 直接评分。后续要冻结 Reward 并和 checkpoint 对照时，即使有 GT 也优先用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测，冻结后复用原预测评分。`agent_rubric` 的 `init_task_prompt` 用于回执，不能代替推理请求中的系统提示。确保正式基线、训练及平台 Eval 使用同一系统提示、媒体处理方式，基线和 Eval 使用相同生成参数。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
-下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../inference-evaluation/references/rubric-authoring.md)选择评分器。示例仅演示文本答案精确匹配，按实际标注替换真值字段和评分项。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
+下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../inference-evaluation/references/rubric-authoring.md)选择评分器。示例演示区分大小写的文本精确匹配，按实际规则选择真值字段、评分项和大小写设置。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
 挂载模型处理图片时，在同一个进程中加载一次离线 processor，用真实输入模板同时核验训练长样本与验证输入长度。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。缺依赖时按用户授权补齐，用同一 Python 复测后继续。
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
 `task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
@@ -121,7 +122,7 @@ if scored:
     mapping["reference_field"] = "answer"
     config = {"mode": "agent_rubric", "rubrics": [{
         "name": "answer", "criterion": "答案与真值一致", "weight": 1,
-        "evaluator": {"type": "exact_match"},
+        "evaluator": {"type": "exact_match", "case_sensitive": True},
     }]}
 else:
     config = {

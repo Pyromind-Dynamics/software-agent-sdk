@@ -5919,6 +5919,8 @@ class ConversationRuntime:
             else:
                 reference.update(
                     dataset_sha256=baseline.request.dataset_sha256,
+                    predictions_sha256=baseline.predictions_sha256,
+                    id_field=baseline.request.dataset_mapping.get("id_field", "id"),
                     evaluation_config_path=f"{baseline.output_dir.rstrip('/')}/evaluation_config.json",
                 )
             criteria["baseline"] = reference

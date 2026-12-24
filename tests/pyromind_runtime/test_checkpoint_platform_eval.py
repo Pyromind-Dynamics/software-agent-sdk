@@ -36,6 +36,7 @@ from pyromind_common.platform.evaluation_jobs import (
     report_media_paths,
     restore_default_atif_manifest,
     sample_ids_digest,
+    source_sample_evidence,
     source_sample_examples,
     source_sample_identity,
     stage_report_assets,
@@ -303,6 +304,39 @@ def test_sample_identity_digest_is_sorted_utf8_json_not_an_ordered_digest():
     assert sample_ids_digest(rows) == expected
     assert sample_ids_digest(rows[::-1]) == expected
     assert sample_ids_digest([rows[0], rows[0]]) is None
+
+
+def test_checkpoint_uses_the_init_id_mapping_only_on_the_same_dataset(environment):
+    request, storage, create, client = environment
+    raw = storage["/data/valid.jsonl"] = (
+        b'{"id":"shared","question":1}\n{"id":"shared","question":2}\n'
+    )
+    expected = sample_ids_digest([{"id": "1"}, {"id": "2"}])
+    baseline = {
+        "dataset_sha256": hashlib.sha256(raw).hexdigest(),
+        "id_field": "question",
+        "sample_ids_sha256": expected,
+        "num_samples": 2,
+    }
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+        "options = echomind_checkpoint_options(config, len(rows))"
+    )
+    state = create(request).submit(
+        client, source, require_sample_loader=True, init_baseline=baseline
+    )
+    assert state["expected_sample_ids_sha256"] == expected
+    evidence, _ = source_sample_evidence(
+        storage, request.sample_data, init_baseline=baseline
+    )
+    assert evidence["expected_sample_ids_sha256"] == expected
+    storage["/data/valid.jsonl"] = raw + b"\n"
+    changed, _ = source_sample_evidence(
+        storage, request.sample_data, init_baseline=baseline
+    )
+    assert changed["expected_sample_ids_sha256"] is None
 
 
 @pytest.mark.parametrize("access", ["Path", "open"])
@@ -2311,6 +2345,109 @@ def test_checkpoint_comparison_uses_baseline_only_for_matching_samples(
     assert load_checkpoint_baseline(storage, reference, reports) is None
 
 
+def test_scored_init_keeps_pass_rate_and_rejects_changed_data_with_same_ids():
+    path = "/init/metrics.json"
+    storage = Storage({path: b'{"total":2,"pass_rate":0.5,"mean_overall_score":0.6}'})
+    reference = {
+        "metrics_path": path,
+        "num_samples": 2,
+        "dataset_sha256": "original",
+        "sample_ids_sha256": "ids",
+    }
+    report = {
+        "status": "completed",
+        "verified_sample_ids_sha256": "ids",
+        "dataset_sha256": "original",
+    }
+    result = load_checkpoint_baseline(storage, reference, [report])
+    assert result and {m["label"]: m["value"] for m in result["metrics"]} == {
+        "evaluated_samples": 2,
+        "pass_rate": 0.5,
+        "mean_overall_score": 0.6,
+    }
+    report["dataset_sha256"] = "changed"
+    assert load_checkpoint_baseline(storage, reference, [report]) is None
+
+
+@pytest.mark.parametrize("case_sensitive,expected", [(True, 0.5), (False, 1.0)])
+def test_unscored_init_is_scored_offline_only_with_matching_evidence(
+    case_sensitive, expected
+):
+    raw = (
+        b'{"id":"a","prediction":" yes ","sample":{"key":"a","truth":"YES"}}\n'
+        b'{"id":"b","prediction":"NO","sample":{"key":"b","truth":"NO"}}\n'
+    )
+    checksum = hashlib.sha256(raw).hexdigest()
+    ids = sample_ids_digest([{"id": "a"}, {"id": "b"}])
+    reference = {
+        "metrics_path": "/init/metrics.json",
+        "predictions_sha256": checksum,
+        "sample_ids_sha256": ids,
+        "dataset_sha256": "fixed",
+        "num_samples": 2,
+        "id_field": "key",
+    }
+    path = "/evaluations/output/runs/42/predictions.jsonl"
+    storage = Storage(
+        {
+            "/init/report.json": json.dumps(
+                {
+                    "status": "succeeded",
+                    "scoring_status": "unscored",
+                    "predictions_sha256": checksum,
+                }
+            ).encode(),
+            "/init/predictions.jsonl": raw,
+            path: b'{"id":"b","prediction":"NO"}\n{"id":"a","prediction":"YES"}\n',
+        }
+    )
+    rule = {
+        "metric": "accuracy",
+        "reference_field": "truth",
+        "case_sensitive": case_sensitive,
+    }
+    report = {
+        "status": "completed",
+        "verified_execution": {"run_id": 42},
+        "predictions_path": "/workspace" + path,
+        "verified_sample_ids_sha256": ids,
+        "dataset_sha256": "fixed",
+        "metrics": {"accuracy": 1.0, "exact_match_rule": rule},
+    }
+    before = storage.copy()
+    result = load_checkpoint_baseline(storage, reference, [report])
+    assert result and result["predictions_sha256"] == checksum
+    assert {m["label"]: m["value"] for m in result["metrics"]} == {
+        "evaluated_samples": 2,
+        "accuracy": expected,
+    }
+    assert storage == before
+    other_rule = {**rule, "case_sensitive": not case_sensitive}
+    other = {**report, "metrics": {"accuracy": 1.0, "exact_match_rule": other_rule}}
+    assert load_checkpoint_baseline(storage, reference, [report, other]) is None
+    for change in (
+        {"dataset_sha256": "another"},
+        {"verified_sample_ids_sha256": None},
+        {"verified_execution": {"run_id": 43}},
+        {"metrics": {"accuracy": 1.0}},
+        {"metrics": {"accuracy": 0.5, "exact_match_rule": rule}},
+        {
+            "metrics": {
+                "accuracy": 1.0,
+                "exact_match_rule": {**rule, "reference_field": "missing"},
+            }
+        },
+    ):
+        assert (
+            load_checkpoint_baseline(storage, reference, [{**report, **change}]) is None
+        )
+    storage[path] = b'{"id":"a","prediction":"YES"}\n' * 2
+    assert load_checkpoint_baseline(storage, reference, [report]) is None
+    storage[path] = before[path]
+    storage["/init/predictions.jsonl"] = raw + b"\n"
+    assert load_checkpoint_baseline(storage, reference, [report]) is None
+
+
 @pytest.mark.parametrize(
     ("declared_type", "base_type", "loader"),
     [
@@ -3122,6 +3259,10 @@ def test_checkpoint_never_guesses_init_generation(environment):
     }
     storage[path] = json.dumps(config).encode()
     assert _init_generation(storage, baseline, "b" * 64) is None
+    assert _init_generation(storage, baseline, sha) == config["generation"]
+    storage[path] = json.dumps(
+        {"mode": "agent_rubric", "generation": config["generation"]}
+    ).encode()
     assert _init_generation(storage, baseline, sha) == config["generation"]
     for replacement in (
         {"baseline_dataset_sha256": "b" * 64},
