@@ -3370,7 +3370,10 @@ class PiAdapter:
                 )
             if not evidence["script_exists"]:
                 identity, examples = await asyncio.to_thread(
-                    source_sample_evidence, work.storage, request.sample_data
+                    source_sample_evidence,
+                    work.storage,
+                    request.sample_data,
+                    init_baseline=baseline if isinstance(baseline, dict) else None,
                 )
                 evidence["dataset_identity"] = {
                     **identity,
