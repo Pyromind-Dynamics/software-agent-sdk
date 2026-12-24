@@ -79,7 +79,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 
 - `task_prompt.md` 保存基线任务指令原文。已激活项目进入 RL 复核前，用 `sdk_query(operation="iteration_baseline")` 读取 `task_prompt`，按原文写入，不从样本或报告重构指令。`approved=false` 仍需复核。用 `Path.write_text(task_prompt, encoding="utf-8")` 避免额外换行。
 - `rubric.json` 按上文写入 `expected_output`、`items`、`rationale` 和 `aggregation`。为条目提供稳定的 `id`，用于跨措辞版本关联同一规则。旧版省略时 Runtime 根据文字生成。评分脚本用到的等级、判分器等扩展字段会随规则一起冻结。
-- `reward.py`，提供 `parse_record(record)`、`score_case(case, response)` 和批量入口 `studio_reward`。`studio_reward` 按输入顺序批量调用同一个 `score_case`，卡片上的分项、依据和总分直接取自当前候选 score_case 的返回值。混合评分按同一份 rubric 中的条目标识分派给代码或 Judge；修改条目后，用一条能触发纠正的预测跑两个入口，检查修正项由预期判分器执行。输出不合规可记低分，缺输入、配置或运行失败应抛错。`parse_record` 返回字典，推理输入可没有 `response`。`score_case` 返回 0～1 的数值，或含 `overall_score` 和可选 `passed` 的字典。`studio_reward` 必须按顺序返回与 completions 等长的有限数值列表，每项在 [0, 1] 内。单例结果为字典时只取 `overall_score`。使用 GT 的代码奖励可定义 `studio_reward(completions, cases)`，由平台把 `ground_truth` 或 `gt` 转成 cases。若自行接收 `**kwargs` 且 cases 可选，须自行处理这两种标签字段。用同批预测核对逐条和批量得分，输入长度不一致时抛错。附件依赖仅使用包内文件。预览通过直接读取和执行源码运行，避免在冻结目录生成缓存。
+- `reward.py`，提供 `parse_record(record)`、`score_case(case, response)` 和批量入口 `studio_reward`。`studio_reward` 按输入顺序批量调用同一个 `score_case`，卡片上的分项、依据和总分直接取自当前候选 score_case 的返回值。混合评分按同一份 rubric 中的条目标识分派给代码或 Judge；修改条目后，用一条能触发纠正的预测跑两个入口，检查修正项由预期判分器执行。输出不合规可记低分，缺输入、配置或运行失败应抛错。`parse_record` 返回字典，推理输入可没有 `response`。`score_case` 返回 0～1 的数值，或含 `overall_score` 和可选 `passed` 的字典。`studio_reward` 必须按顺序返回与 completions 等长的有限数值列表，每项在 [0, 1] 内。单例结果为字典时只取 `overall_score`。使用 GT 的代码奖励可定义 `studio_reward(completions, cases)`，由平台把 `ground_truth` 或 `gt` 转成 cases。若自行接收 `**kwargs` 且 cases 可选，须自行处理这两种标签字段。用同批预测核对逐条和批量得分，输入长度不一致时抛错。候选单文件上限 64 KiB。冻结包不收录 references.json 等临时附件。评分依赖只能来自已核验的样本字段或冻结成员。送审前在仅含候选冻结成员的独立目录验证，不要从草稿目录读取标签。预览通过直接读取和执行源码运行，避免在冻结目录生成缓存。
 - 逐例复核的 `calibration_review.json` 可省略，平台会用已核验批次的机器等级和分数生成校准摘要。如提供，使用数组 `[{"case_id":"…","score":0.8,"summary":"机器判分依据","predictions_sha256":"…"}]`，逐条对应本批预测。用户反馈和冻结批准仅来自真实复核操作。
 - LLM 或混合判分需要 `calibration.json`，保存经确认的判分示例，特别是用户纠正过的边界例和理由。模型与密钥通过环境配置，按固定 schema 验证响应，失败应明确报错。
 
@@ -92,8 +92,14 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 
 用户明确要求对新模型或完整验证集重新推理生成 RL Init 时，改用 inference-evaluation 的「已激活项目更换 RL 基线」。
 
-以下步骤仅用于基线重评分。后续轮次审核通过后，终端从 `json.loads(os.environ["PYROMIND_ITERATION_BASELINE"])` 读取本次绑定。使用其中的 frozen_reward 和 out_id，source_manifest.evaluations 必须只有一条 role=baseline、step=0、record_format=inference_prediction、path=predictions_path、sha256=predictions_sha256 的记录。每个训练 checkpoint 仍由托管 Watch 逐个提交平台推理和评分。
-`frozen_reward` 取批准的快照。`options` 用已有预测契约构造（`operation="score"`），绑定基线 source_manifest.json 和原预测。已有评分的普通 Init 可用原预测和验证集摘要生成清单。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
+已激活项目重评原 Init 时，直接在 platform 终端执行以下代码，approval_id 用本轮复核工具返回的值。SDK 核验批准版本与原预测摘要，在当前会话目录写出 CPU 评分工作流。无需手写清单、查 SDK 源码或重新暂存。返回的 workflow_path 和 name 交给 validate_workflow_dsl，保留 run_id、output_dir 和 replay_declaration_path 供下文提交和回调使用。已提交或状态不明时先查原回执。训练 checkpoint 仍由托管 Watch 逐个评测。
+
+```python
+from pyromind_common.platform.evaluation import stage_iteration_score
+print(stage_iteration_score(approval_id=approval_id))
+```
+
+以下暂存示例仅供首次 Prepare 使用。options 设置 operation=score，source_manifest_path 用当前会话下的本地相对路径。用原预测和验证集摘要生成清单，evaluations 只放一条 role=baseline、step=0、record_format=inference_prediction、path 和 sha256 对应原预测的记录。frozen_reward 取本次批准的快照。`root` 为当前会话终端的起始目录（`Path.cwd()`），`staging`、`run_id` 为本次 CPU 评分的运行目录和 UUID。
 
 ```python
 from pyromind_common.platform.evaluation import stage_evaluation
@@ -122,6 +128,8 @@ with PyroMindAPIClient(max_retries=0) as client:
     )
 print(task.task_id, task.status)
 ```
+
+提交前保存暂存结果，提交成功即等待回调，不要另调 write 补回执。回调已给出任务状态，直接核验 batch_result.json 的 completed_scores、摘要和预测一致性，不再查询任务状态。
 
 后续轮次用审核通过回执中的 `frozen_reward` 重评，保留原 Init 回执。成功后用 `set_iteration_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`（本轮审核返回的 approval_id）和 `baseline_score`（本次重评分的 run_id、字符串 task_id、output_dir）。沿用当前已绑定的奖励时省略 baseline_score。计划切换前 `get_project_reward` 仍表示当前生效版本。
 同轮训练提交前修复 Reward 入口时，先核对当前生效版本和 `PYROMIND_ITERATION_BASELINE` 中已批准待切换的版本，区分审批与入口绑定错误。已有同版重评分成功回执时直接复用，不重跑 Init、不重复复核。原训练处于 `needs_input` 且尚未提交时，用 `revise_current_round=true` 提交剩余训练和选模计划，复用已验收的数据与原验证集。确认后按新训练任务绑定 Watch，保留历史 Watch。

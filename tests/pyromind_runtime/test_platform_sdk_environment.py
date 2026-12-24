@@ -3177,6 +3177,17 @@ async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, cap
     assert (await call(plan_task_id="missing"))["details"]["code"] == "unbound_task"
     assert (await call(studio_task_id="foreign"))["details"]["retryable"] is False
     assert (await call(plan_task_id="train", studio_task_id="owned"))["is_error"]
+    scope.return_value["evaluation_callback"] = {
+        "task_id": "3848",
+        "status": "succeeded",
+        "error_summary": "private",
+    }
+    callback = await call(studio_task_id="3848")
+    assert callback["details"]["source"] == "studio_callback"
+    assert callback["details"]["status"] == "succeeded"
+    assert "private" not in str(callback)
+    assert (await call(studio_task_id="3849"))["is_error"]
+    read.assert_not_called()
     scope.return_value["executions"][0]["platform_task_ids"].append("new")
     ambiguous = await call(plan_task_id="train")
     assert ambiguous["details"]["data"]["candidates"] == ["owned", "new"]

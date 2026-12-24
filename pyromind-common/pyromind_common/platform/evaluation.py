@@ -229,6 +229,63 @@ def stage_prediction_init(
     }
 
 
+def stage_iteration_score(*, approval_id: str) -> dict[str, str]:
+    """Stage only the bound Init predictions. Never validate or submit a workflow."""
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    if (
+        not approval_id
+        or binding.get("approval_id") != approval_id
+        or not binding.get("frozen_reward")
+        or not binding.get("validation")
+    ):
+        raise PermissionError("A matching approved iteration baseline is required")
+    root = Path.cwd()
+    source = Path(to_agent_storage_path(binding["predictions_path"]))
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != binding.get(
+            "predictions_sha256"
+        ):
+            raise ValueError("Init predictions changed after approval")
+    run = uuid4()
+    staging = StagingDirectory.mounted(root / "public_data/init/scores" / str(run))
+    manifest = {
+        "schema_version": 2,
+        "datasets": {"validation": binding["validation"]},
+        "evaluations": [
+            {
+                "role": "baseline",
+                "step": 0,
+                "dataset_role": "validation",
+                "record_format": "inference_prediction",
+                "path": binding["predictions_path"],
+                "sha256": binding["predictions_sha256"],
+            }
+        ],
+    }
+    local = staging.write("source_manifest.json", json.dumps(manifest).encode())
+    staged = stage_evaluation(
+        EvaluationOptions(
+            operation="score",
+            input_path=binding["predictions_path"],
+            source_manifest_path=str(local.relative_to(root)),
+        ),
+        files=LocalFiles(root),
+        staging=staging,
+        runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+        run_id=run,
+        frozen_reward=binding["frozen_reward"],
+    )
+    if staged.replay_declaration_path is None:
+        raise ValueError("Missing staged replay declaration")
+    return {
+        "run_id": str(run),
+        "name": staged.name,
+        "workflow_path": str(staged.workflow_path.relative_to(root)),
+        "replay_declaration_path": str(staged.replay_declaration_path),
+        "output_dir": staging.storage,
+    }
+
+
 def stage_evaluation(
     options: EvaluationOptions,
     *,

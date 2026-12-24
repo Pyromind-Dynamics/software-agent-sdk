@@ -594,6 +594,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
             assert env["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
             binding = json.loads(env["PYROMIND_ITERATION_BASELINE"])
             assert binding["predictions_sha256"] == digest
+            assert binding["validation"] == {"path": "/test.jsonl", "sha256": "a" * 64}
             assert (
                 binding["frozen_reward"] == approved.approval_result()["frozen_reward"]
             )
@@ -651,6 +652,28 @@ async def test_only_reviewed_candidate_can_be_frozen(
                     "correlation": correlation.model_dump(mode="json"),
                 },
             )
+
+            async def read_status():
+                return await runtime.platform_sdk_read_scope(
+                    scope, context, "sdk_query", "get_task", None
+                )
+
+            with monkeypatch.context() as guard:
+                initial = product.load_snapshot()
+                guard.setattr(runtime, "_capture_plan_progress", AsyncMock())
+                guard.setattr(type(product), "load_snapshot", lambda self: initial)
+                assert "evaluation_callback" not in await read_status()
+                initial = initial.model_copy(
+                    update={"active_run_id": "callback:123:succeeded:notice"}
+                )
+                assert (await read_status())["evaluation_callback"] == {
+                    "task_id": "123",
+                    "status": "succeeded",
+                }
+                guard.setattr(
+                    type(product), "verify_task_correlation", lambda *_: False
+                )
+                assert "evaluation_callback" not in await read_status()
             manifest = approved.snapshot.storage_ref + "/manifest.json"
             rows = out + "/steps/0/predictions.jsonl"
             outputs = {

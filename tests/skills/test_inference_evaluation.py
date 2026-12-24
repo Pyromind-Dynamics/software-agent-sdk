@@ -2662,6 +2662,33 @@ def studio_reward(completions, *, cases):
         scored["steps"][0]["metrics"]["source_sha256"] == summary["predictions_sha256"]
     )
     assert scored["reward_manifest_sha256"] == digest
+    with monkeypatch.context() as guard:
+
+        def missing(*args, **kwargs):
+            raise FileNotFoundError("references.json")
+
+        guard.setattr(evaluate_predictions, "stable_case", missing)
+        with pytest.raises(ValueError, match="required file"):
+            evaluate_predictions.evaluate_batch(
+                baseline_manifest,
+                {},
+                tmp_path / "unused.py",
+                tmp_path / "missing",
+                str(uuid4()),
+                tmp_path,
+                frozen_reward=binding,
+            )
+        guard.setattr(evaluate_predictions, "records", lambda _: iter(()))
+        with pytest.raises(ValueError, match="no usable scores"):
+            evaluate_predictions.evaluate_batch(
+                baseline_manifest,
+                {},
+                tmp_path / "unused.py",
+                tmp_path / "empty",
+                str(uuid4()),
+                tmp_path,
+                frozen_reward=binding,
+            )
     assert scored["steps"][0]["metrics"]["request_count"] == 0
     assert len(state["requests"]) == request_count
 

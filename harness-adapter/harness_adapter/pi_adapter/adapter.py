@@ -5894,6 +5894,27 @@ class PiAdapter:
             else:
                 if not actor.x_cluster or scope.get("cluster") != actor.x_cluster:
                     raise PermissionError("Unbound cluster")
+                callback = scope.get("evaluation_callback")
+                if (
+                    reference
+                    and reference.studio_task_id
+                    and operation == "get_task"
+                    and isinstance(callback, dict)
+                    and callback.get("task_id") == reference.studio_task_id
+                    and isinstance(callback.get("status"), str)
+                    and callback["status"]
+                    in ("succeeded", "failed", "terminated", "stopped")
+                ):
+                    return focused_reads.result(
+                        "studio_callback",
+                        str(callback["status"]),
+                        {
+                            "task_id": reference.studio_task_id,
+                            "status": callback["status"],
+                        },
+                        "Use this callback. Verify scoring outputs separately. "
+                        "Do not poll or resubmit.",
+                    )
                 if request.task_id:
                     executions = scope.get("executions")
                     bound = isinstance(executions, list) and any(
