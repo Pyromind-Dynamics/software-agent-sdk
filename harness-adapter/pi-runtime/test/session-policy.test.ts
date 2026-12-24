@@ -155,7 +155,7 @@ test("focused reads replace only the granted operation in the current turn", () 
   assert.equal(call({ toolName: "set_preparation_plan", input: {} }).block, true);
   for (const [kind, lookups] of [
     ["project_start", []], ["project_continue", []],
-    ["workflow_run", ["studio_task_status"]], ["evaluation_failure", ["eval_inspect"]],
+    ["workflow_run", ["studio_task_status", "eval_inspect"]], ["evaluation_failure", ["eval_inspect"]],
   ] as const) {
     start({ messageType: "custom", message: { customType: "pyromind.external_task", details: { kind, stage_kind: "train" } } });
     assert.deepEqual(active.filter(name => ["studio_task_status", "eval_inspect"].includes(name)), lookups);

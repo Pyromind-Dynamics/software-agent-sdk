@@ -90,7 +90,8 @@ export function capabilityCeiling(
         // lookups belong to explicit requests and matching callbacks.
         for (const [parent, child, relevant] of [
           ["sdk_query", "studio_task_status", !scope || trigger === "workflow_run" || trigger === "data_preparation"],
-          ["run_checkpoint_eval", "eval_inspect", !scope || trigger === "evaluation" || scope === "evaluation_failure"],
+          ["run_checkpoint_eval", "eval_inspect", !scope || trigger === "evaluation" || scope === "evaluation_failure" ||
+            (trigger === "workflow_run" && scope === "train")],
         ] as const) {
           if (relevant && active.has(parent) && ceiling.has(child)) active.add(child);
           else active.delete(child);

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from datetime import UTC, datetime
@@ -12,6 +13,9 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalInspection
+from pyromind_runtime.application.checkpoint_summary import (
+    verified_checkpoint_execution,
+)
 
 
 PARENTS = {
@@ -97,10 +101,13 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "context and checkpoint_status take only operation. Choose one: "
             "context for bindings, splits, blockers and recent recorded_checkpoints; "
             "checkpoint_status for all Eval steps, attempts, task/run IDs and known "
-            "failure types. If Studio ID is known, use studio_task_status and "
+            "failure types, with verified scores when available. "
+            "For Eval task IDs use checkpoint_status alone. "
+            "For Train task IDs use studio_task_status and "
             "checkpoint_status for combined status, then answer without further "
             "reads when covered. inspect_workflow_task diagnoses a bound workflow "
-            "failure. iteration_baseline is for active RL. Never resubmit on "
+            "failure. For active RL use iteration_baseline for the exact "
+            "task_prompt before review or approved Reward metadata. Never resubmit on "
             "missing evidence."
         )
         if preparing:
@@ -139,7 +146,7 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         schema.pop("required")
         add(
             "eval_inspect",
-            "Read saved Eval evidence by one run_id or attempt_id from "
+            "Read Eval evidence and verified metrics by run_id or attempt_id from "
             "checkpoint_status. Skip if the summary already answers the question. "
             "No submit, retry or refresh. Retry requires separate "
             "authorization.",
@@ -187,6 +194,61 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         schema["required"] = ["plan"]
     return specs + additions
+
+
+# Never project arbitrary script keys, raw predictions or paths into tool results.
+_SCORE_FIELDS = (
+    "num_samples",
+    "sample_coverage",
+    "mean_overall_score",
+    "pass_rate",
+    "accuracy",
+    "exact_match",
+    "f1",
+    "macro_f1",
+    "micro_f1",
+    "box_f1_iou50",
+    "precision",
+    "recall",
+    "micro_precision",
+    "micro_recall",
+    "iou_threshold",
+    "tp",
+    "fp",
+    "fn",
+)
+
+
+def score_summary(row: dict) -> dict:
+    """Expose scores only for a completed checkpoint with matching evidence."""
+    if row.get("kind") != "checkpoint" or row.get("status") != "completed":
+        return {}
+    receipt = row.get("receipt") or {}
+    aggregate = receipt.get("aggregate_metrics")
+    if (
+        receipt.get("scoring_verified") is not True
+        or receipt.get("result_validation_failed")
+        or not isinstance(aggregate, dict)
+        or not isinstance(row.get("config"), dict)
+        or not all(
+            row.get(key) is not None
+            for key in ("training_run", "node", "step", "checkpoint")
+        )
+        or not verified_checkpoint_execution(row)
+    ):
+        return {}
+    values = aggregate.get("metrics", aggregate)
+    if not isinstance(values, dict):
+        return {}
+    metrics = {}
+    for key in _SCORE_FIELDS:
+        source = aggregate if key == "num_samples" and key in aggregate else values
+        value = source.get(key)
+        if (type(value) is int and abs(value) < 2**53) or (
+            type(value) is float and math.isfinite(value)
+        ):
+            metrics[key] = value
+    return {"verified_metrics": metrics} if metrics else {}
 
 
 def failure_summary(row: dict) -> dict[str, str]:
@@ -301,7 +363,11 @@ def task_status(response: dict, task_id: str, binding: str) -> dict:
             "studio",
             "unknown",
             {},
-            "Check the bound task in sdk_query context or wait for its receipt. "
+            "For a managed Eval task use sdk_query(operation='checkpoint_status') "
+            "and match its task_id. For training use the bound task ID from context. "
+            "Never resubmit on query failure."
+            if stage == "unbound_task"
+            else "Check the bound task in sdk_query context or wait for its receipt. "
             "Never resubmit on query failure.",
             code=stage,
             field=binding,

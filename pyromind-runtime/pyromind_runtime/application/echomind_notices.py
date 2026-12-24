@@ -3,6 +3,7 @@ from collections.abc import Iterator
 from pathlib import PurePosixPath
 from urllib.parse import urlencode
 
+from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
@@ -71,6 +72,12 @@ def ready_report_messages(
     stages: dict[str, tuple[str, int | None, str]] = {}
     for run in snapshot.experiment_executions or ():
         if run.role_id != "main" or not run.report_required:
+            continue
+        # Selection replaces the provisional report with a new version on the same run.
+        if (
+            run.state == "waiting_analysis"
+            and CHECKPOINT_SELECTION_PENDING in run.blockers
+        ):
             continue
         node = {
             "init": "Baseline",

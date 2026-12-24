@@ -5505,6 +5505,7 @@ class PiAdapter:
         return count, [
             {
                 **focused_reads.failure_summary(row),
+                **({} if overview else focused_reads.score_summary(row)),
                 **{
                     key: row.get(key)
                     for key in (
@@ -5698,6 +5699,7 @@ class PiAdapter:
             attempt_id=saved["id"], step=saved["step"], attempt=saved["attempt"]
         )
         data.update(focused_reads.failure_summary(saved))
+        data.update(focused_reads.score_summary(saved))
         if (
             saved["kind"] == "checkpoint"
             and saved["config"]

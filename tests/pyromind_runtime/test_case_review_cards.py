@@ -327,6 +327,11 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 "PYROMIND_ITERATION_BASELINE"
                 not in await runtime.platform_sdk_context(scope, context)
             )
+            metadata = await runtime.platform_sdk_read_scope(
+                scope, context, "sdk_query", "iteration_baseline", None
+            )
+            assert metadata == {"approved": False, "task_prompt": "read"}
+            assert store.get(owner) == before
         prefix = "public_data/rubric_work"
         directory = root / scope / prefix / "candidate"
         directory.mkdir(parents=True)

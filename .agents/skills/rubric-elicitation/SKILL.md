@@ -77,7 +77,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 
 候选子目录内准备：
 
-- `task_prompt.md` 保存基线任务指令原文，用 `Path.write_text(task_prompt, encoding="utf-8")` 避免额外换行。
+- `task_prompt.md` 保存基线任务指令原文。已激活项目进入 RL 复核前，用 `sdk_query(operation="iteration_baseline")` 读取 `task_prompt`，按原文写入，不从样本或报告重构指令。`approved=false` 仍需复核。用 `Path.write_text(task_prompt, encoding="utf-8")` 避免额外换行。
 - `rubric.json` 按上文写入 `expected_output`、`items`、`rationale` 和 `aggregation`。为条目提供稳定的 `id`，用于跨措辞版本关联同一规则。旧版省略时 Runtime 根据文字生成。评分脚本用到的等级、判分器等扩展字段会随规则一起冻结。
 - `reward.py`，提供 `parse_record(record)`、`score_case(case, response)` 和批量入口 `studio_reward`。`studio_reward` 按输入顺序批量调用同一个 `score_case`，卡片上的分项、依据和总分直接取自当前候选 score_case 的返回值。混合评分按同一份 rubric 中的条目标识分派给代码或 Judge；修改条目后，用一条能触发纠正的预测跑两个入口，检查修正项由预期判分器执行。输出不合规可记低分，缺输入、配置或运行失败应抛错。`parse_record` 返回字典，推理输入可没有 `response`。`score_case` 返回 0～1 的数值，或含 `overall_score` 和可选 `passed` 的字典。`studio_reward` 必须按顺序返回与 completions 等长的有限数值列表，每项在 [0, 1] 内。单例结果为字典时只取 `overall_score`。使用 GT 的代码奖励可定义 `studio_reward(completions, cases)`，由平台把 `ground_truth` 或 `gt` 转成 cases。若自行接收 `**kwargs` 且 cases 可选，须自行处理这两种标签字段。用同批预测核对逐条和批量得分，输入长度不一致时抛错。附件依赖仅使用包内文件。预览通过直接读取和执行源码运行，避免在冻结目录生成缓存。
 - 逐例复核的 `calibration_review.json` 可省略，平台会用已核验批次的机器等级和分数生成校准摘要。如提供，使用数组 `[{"case_id":"…","score":0.8,"summary":"机器判分依据","predictions_sha256":"…"}]`，逐条对应本批预测。用户反馈和冻结批准仅来自真实复核操作。

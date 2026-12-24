@@ -818,7 +818,14 @@ def validate_inference_metrics(metrics: dict | None, request: CheckpointEvalRequ
             and (
                 node is metrics
                 or node is metrics.get("metrics")
-                or "prediction_source" in node
+                or (
+                    "prediction_source" in node
+                    and not (
+                        node is metrics.get("baseline")
+                        and node["prediction_source"]
+                        == "registered_baseline_predictions"
+                    )
+                )
             )
             and node.get("model_path") is not None
             and node["model_path"] != request.model_path
@@ -945,6 +952,62 @@ def rank_checkpoint_reports(
             step for step, scores in scores_by_step.items() if scores == best
         ),
     }
+
+
+def _storage_atif_preview(
+    storage: EvaluationStorage, run_id: int, manifest: dict, predictions: list[dict]
+) -> list[dict]:
+    """Read a bounded preview from the verified run, never another run or dataset."""
+    paths = manifest.get("result_atif_paths")
+    if not isinstance(paths, list) or not 0 < len(paths) <= len(predictions):
+        return []
+    answers = {
+        row.get("id", row.get("sample_id")): row.get("prediction")
+        for row in predictions
+    }
+    records = []
+    seen = set()
+    try:
+        for index, ref in enumerate(paths[:8]):
+            if (
+                not isinstance(ref, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]{0,507}\.json", ref)
+                or any(part.startswith(".") or not part for part in ref.split("/"))
+            ):
+                return []
+            path = run_output_path(run_id, ref)
+            payload = storage.read(path)
+            if len(payload) > 2 * 1024 * 1024:
+                return []
+            atif = json.loads(payload)
+            if not isinstance(atif, dict) or not isinstance(atif.get("steps"), list):
+                return []
+            key = atif.get("trajectory_id")
+            if (
+                not isinstance(key, str)
+                or key in seen
+                or not isinstance(answers.get(key), str)
+            ):
+                return []
+            replies = [
+                step.get("content")
+                for step in atif["steps"]
+                if isinstance(step, dict) and step.get("role") == "assistant"
+            ]
+            if replies != [answers[key]] or not isinstance(atif.get("extra", {}), dict):
+                return []
+            seen.add(key)
+            records.append(
+                {
+                    "index": index,
+                    "name": PurePosixPath(path).name,
+                    "path": "/workspace" + path,
+                    "atif": atif,
+                }
+            )
+    except (EvaluationStorageMissingError, ValueError):
+        return []
+    return records
 
 
 def restore_default_atif_manifest(
@@ -1910,6 +1973,73 @@ class CheckpointEvaluation:
                 client, status_changed, validate_html, copy_assets, defer_report
             )
 
+    def _report_atifs(
+        self,
+        client: PyroMindAPIClient,
+        run: dict,
+        result: dict,
+        manifest: dict,
+        rows: list[dict],
+    ) -> list[dict]:
+        """Return report examples or record why publication must wait."""
+        try:
+            records = client.evaluations.read_atifs(result["run_id"]).get("atifs", [])
+        except (TokenError, PyroMindAPIError) as error:
+            if isinstance(error, PyroMindAPIError) and (
+                error.status_code == 404
+                or (error.status_code == 400 and run.get("error_message"))
+            ):
+                try:
+                    restored = restore_default_atif_manifest(
+                        self.storage, result["run_id"], run
+                    )
+                except EvaluationStorageUnavailableError:
+                    restored = False
+                if restored:
+                    result.update(
+                        phase="waiting_report",
+                        reason="Recovered ATIF manifest at the registered path",
+                        recovered_atif_manifest=True,
+                    )
+                    return []
+            detail = evaluation_sdk_failure(error, "read_atifs")
+            http_status = detail.get("http_status")
+            business_code = str(detail.get("error_code"))
+            invalid_preview = http_status in {413, 422} or (
+                http_status == 400 and business_code in {"413", "422"}
+            )
+            records = []
+            if invalid_preview and result.get("scoring_verified") and rows:
+                records = _storage_atif_preview(
+                    self.storage, result["run_id"], manifest, rows
+                )
+            if records:
+                result["atif_source"] = "verified_run_storage"
+            else:
+                reason = "Platform ATIF read failed"
+                if http_status == 404:
+                    reason = "ATIF not available"
+                    detail.pop("error", None)
+                elif http_status == 400 and run.get("error_message"):
+                    reason = "The run finished without a readable ATIF"
+                    detail.pop("error", None)
+                elif invalid_preview:
+                    reason = "Invalid or oversized ATIF preview"
+                    detail.pop("error", None)
+                result.update(phase="waiting_report", reason=reason, **detail)
+                return []
+        metrics_source = (
+            f"/workspace/evaluations/output/runs/{result['run_id']}/metrics.json"
+        )
+        records = [record for record in records if record.get("path") != metrics_source]
+        if not records or not all(
+            isinstance(r.get("atif"), dict) and isinstance(r["atif"].get("steps"), list)
+            for r in records
+        ):
+            result.update(phase="waiting_report", reason="ATIF not available")
+            return []
+        return records
+
     def _inspect(
         self,
         client: PyroMindAPIClient,
@@ -1980,6 +2110,7 @@ class CheckpointEvaluation:
             "live": run.get("live"),
         }
         result.pop("scoring_verified", None)
+        result.pop("atif_source", None)
         # Keep the previous publication proof in state for a PATCH retry.
         if (state.get("platform_html_update_error") or {}).get("http_status") == 401:
             result.pop("platform_html_update_error", None)
@@ -2004,70 +2135,6 @@ class CheckpointEvaluation:
             if status_changed:
                 status_changed(result.copy())
 
-        try:
-            records = client.evaluations.read_atifs(state["run_id"]).get("atifs", [])
-        except (TokenError, PyroMindAPIError) as error:
-            if isinstance(error, PyroMindAPIError) and (
-                error.status_code == 404
-                or (error.status_code == 400 and run.get("error_message"))
-            ):
-                try:
-                    restored = restore_default_atif_manifest(
-                        self.storage, state["run_id"], run
-                    )
-                except EvaluationStorageUnavailableError:
-                    restored = False
-                if restored:
-                    result.update(
-                        phase="waiting_report",
-                        reason="Recovered ATIF manifest at the registered path",
-                        recovered_atif_manifest=True,
-                    )
-                    write_receipt(self.receipt, result)
-                    return result
-            detail = evaluation_sdk_failure(error, "read_atifs")
-            http_status = detail.get("http_status")
-            reason = "Platform ATIF read failed"
-            if http_status == 404:
-                reason = "ATIF not available"
-                detail.pop("error", None)
-            elif http_status == 400 and run.get("error_message"):
-                reason = "The run finished without a readable ATIF"
-                detail.pop("error", None)
-            elif http_status in {413, 422}:
-                reason = (
-                    "Platform ATIF output exceeds limits or has an invalid manifest"
-                )
-                detail.pop("error", None)
-            result.update(phase="waiting_report", reason=reason, **detail)
-            write_receipt(self.receipt, result)
-            return result
-        metrics_source = (
-            f"/workspace/evaluations/output/runs/{state['run_id']}/metrics.json"
-        )
-        records = [record for record in records if record.get("path") != metrics_source]
-        if not records or not all(
-            isinstance(r.get("atif"), dict) and isinstance(r["atif"].get("steps"), list)
-            for r in records
-        ):
-            result.update(phase="waiting_report", reason="ATIF not available")
-            write_receipt(self.receipt, result)
-            return result
-
-        # The placeholder and scoring script are internal. Deliver the finished
-        # report through the Storage port under a visible, run-scoped prefix.
-        output = f"/evaluations/reports/run-{state['run_id']}"
-        html_path = output + "/report.html"
-        layout = report_layout(self.request.layout, records)
-        metrics = []
-        for record in records:
-            metrics.append(
-                {
-                    "index": record.get("index"),
-                    "name": record.get("name"),
-                    "eval": (record["atif"].get("extra") or {}).get("eval") or {},
-                }
-            )
         try:
             manifest = read_run_output_manifest(self.storage, state["run_id"])
             expected = state.get("expected_sample_count") or declared_sample_count(
@@ -2159,6 +2226,25 @@ class CheckpointEvaluation:
                     )
                     write_receipt(self.receipt, result)
                     return result
+            records = self._report_atifs(client, run, result, manifest, rows)
+            if not records:
+                write_receipt(self.receipt, result)
+                return result
+
+            # The placeholder and scoring script are internal. Deliver the finished
+            # report through the Storage port under a visible, run-scoped prefix.
+            output = f"/evaluations/reports/run-{state['run_id']}"
+            html_path = output + "/report.html"
+            layout = report_layout(self.request.layout, records)
+            metrics = []
+            for record in records:
+                metrics.append(
+                    {
+                        "index": record.get("index"),
+                        "name": record.get("name"),
+                        "eval": (record["atif"].get("extra") or {}).get("eval") or {},
+                    }
+                )
             storage_assets, missing_assets = stage_report_assets(
                 client,
                 self.storage,

@@ -269,7 +269,11 @@ def prepare_reviewed_candidate(
 ) -> dict[str, str]:
     prompt = baseline.request.task_prompt
     if files["task_prompt.md"] not in (prompt, prompt + "\n", prompt + "\r\n"):
-        raise ValueError("Candidate task prompt differs from the reviewed baseline")
+        raise ValueError(
+            "Candidate task prompt differs from the reviewed baseline. "
+            "Copy the exact Init task_prompt to task_prompt.md. In an active "
+            "RL iteration use sdk_query(operation='iteration_baseline') if available."
+        )
 
     if "calibration_review.json" in files:
         calibration = json.loads(files["calibration_review.json"])

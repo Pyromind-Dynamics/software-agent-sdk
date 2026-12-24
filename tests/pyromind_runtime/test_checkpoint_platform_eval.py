@@ -3519,3 +3519,125 @@ def test_numbered_xyxy_runner_and_repair_round_trip():
     assert "echomind_parse_numbered_xyxy" not in executable_evaluation_script(
         unrelated, require_sample_loader=True
     )
+
+
+@pytest.mark.parametrize("code", ["413", "422"])
+def test_scored_run_unblocks_queue_before_atif_preview(environment, code):
+    request, storage, create, client = environment
+    root = "/evaluations/output/runs/8/"
+    work = create(request)
+    samples = [{"id": str(i), "prediction": "answer"} for i in range(51)]
+    body = "".join(json.dumps(row) + "\n" for row in samples).encode()
+    storage["/data/valid.jsonl"] = body
+    storage[root + "predictions.jsonl"] = body
+    storage[root + "metrics.json"] = json.dumps(
+        {
+            "model_path": request.model_path,
+            "accuracy": 0.5,
+            "baseline": {
+                "model_path": "/workspace/base",
+                "prediction_source": "registered_baseline_predictions",
+            },
+        }
+    ).encode()
+    paths = [f"atif_{i}.json" for i in range(len(samples))]
+    storage[root + ".runner/result.json"] = json.dumps(
+        {
+            "num_samples": len(samples),
+            "predictions_path": "predictions.jsonl",
+            "result_atif_paths": paths,
+        }
+    ).encode()
+    storage[root + ".runner/config.json"] = json.dumps(
+        {
+            "run_id": 8,
+            "extra_params": {
+                "model_path": request.model_path,
+                "checkpoint_step": request.step,
+            },
+        }
+    ).encode()
+    for i in range(8):
+        storage[root + paths[i]] = json.dumps(
+            {
+                "trajectory_id": str(i),
+                "steps": [{"role": "assistant", "content": "answer"}],
+            }
+        ).encode()
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.side_effect = PyroMindAPIError(
+        "invalid", status_code=400, error_code=code
+    )
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)"
+    )
+    work.submit(client, source, require_sample_loader=True)
+    first = work.inspect(client, defer_report=True)
+    assert first["phase"] == "waiting_report" and first["scoring_verified"]
+    client.evaluations.read_atifs.assert_not_called()
+    result = work.inspect(client, defer_report=True)
+    assert result["phase"] == "report_ready"
+    assert result["atif_source"] == "verified_run_storage"
+    assert len(result["atif_paths"]) == 8
+    assert result["aggregate_metrics"]["num_samples"] == 51
+    assert result["verified_sample_ids_sha256"]
+    client.evaluations.create_run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "../9/atif.json",
+        "/workspace/another.json",
+        ".runner/config.json",
+        "a/%2e%2e/secret.json",
+        "atif.json",
+    ],
+)
+def test_preview_does_not_trust_other_paths_or_predictions(ref):
+    from pyromind_common.platform.evaluation_jobs import _storage_atif_preview
+
+    storage = Mock()
+    storage.read.return_value = (
+        b'{"trajectory_id":"one","steps":[{"role":"assistant","content":"wrong"}]}'
+    )
+    assert not _storage_atif_preview(
+        storage,
+        8,
+        {"result_atif_paths": [ref]},
+        [{"id": "one", "prediction": "answer"}],
+    )
+    if ref != "atif.json":
+        storage.read.assert_not_called()
+
+
+def test_baseline_exception_does_not_relax_checkpoint_identity(environment):
+    from pyromind_common.platform.evaluation_jobs import validate_inference_metrics
+
+    request, *_ = environment
+    for bad in (
+        {
+            "model_path": "/workspace/other",
+            "prediction_source": "registered_baseline_predictions",
+        },
+        {
+            "metrics": {
+                "model_path": "/workspace/other",
+                "prediction_source": "registered_baseline_predictions",
+            }
+        },
+        {
+            "baseline": {
+                "checkpoint_path": "/workspace/other",
+                "prediction_source": "registered_baseline_predictions",
+            }
+        },
+        {"baseline": {"prediction_source": "reused"}},
+    ):
+        with pytest.raises(ValueError):
+            validate_inference_metrics(bad, request)

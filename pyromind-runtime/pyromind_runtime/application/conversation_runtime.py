@@ -4714,6 +4714,16 @@ class ConversationRuntime:
             draft = state.iteration_draft
             bundle = draft.approved_bundle() if draft else None
             if bundle is None or bundle.cluster != cluster:
+                if (
+                    bundle is None
+                    and state.phase == "active"
+                    and project.baseline.status == "completed"
+                ):
+                    # Candidates must use the reviewed Init instruction byte for byte.
+                    return {
+                        "approved": False,
+                        "task_prompt": project.baseline.request.task_prompt,
+                    }
                 return {"approved": False}
             return {
                 "approved": True,

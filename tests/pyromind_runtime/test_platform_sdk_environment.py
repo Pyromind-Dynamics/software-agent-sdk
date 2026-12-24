@@ -3271,6 +3271,81 @@ async def test_eval_inspect_projects_receipt_without_waking_monitor(
     monitor.assert_not_called()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+async def test_checkpoint_scores_are_verified_bounded_and_read_only(
+    read_session, monkeypatch, nested
+):
+    adapter, session, host, _ = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    session.config["tool_allowlist"].append("run_checkpoint_eval")
+    ledger = MagicMock()
+    binding = {"step": 396, "training_run": "sft", "checkpoint": "/private/396"}
+    scores = {
+        "box_f1_iou50": 0.78,
+        "fp": 0,
+        "tp": True,
+        "recall": float("inf"),
+        "precision": "sensitive",
+        "private": 42,
+        "fn": 10**100,
+    }
+    receipt = {
+        "phase": "report_ready",
+        "run_id": 736,
+        "scoring_verified": True,
+        "verified_execution": {
+            **binding,
+            "run_id": 736,
+            "stage": "select",
+            "model_path": "model",
+        },
+        "aggregate_metrics": {
+            "num_samples": 225,
+            **({"metrics": scores} if nested else scores),
+        },
+    }
+    row = {
+        "kind": "checkpoint",
+        "id": "a" * 32,
+        "attempt": 1,
+        "status": "completed",
+        "receipt": receipt,
+        "node": "select",
+        **binding,
+        "config": {**binding, "node_id": "select", "model_path": "model"},
+    }
+    ledger.attempts.return_value = [row]
+    monkeypatch.setattr(adapter, "_checkpoint_store", ledger)
+    monkeypatch.setattr(
+        host, "sdk_environment", AsyncMock(side_effect=AssertionError())
+    )
+
+    async def read(name, args):
+        result = await adapter._runner_request(
+            session, "tool.execute", {"tool_name": name, "arguments": args}
+        )
+        assert "sensitive" not in str(result) and "private" not in str(result)
+        return json.loads(result["content"][0]["text"])
+
+    expected = {"num_samples": 225, "box_f1_iou50": 0.78, "fp": 0}
+    report = await read("eval_inspect", {"run_id": 736})
+    assert report["data"]["verified_metrics"] == expected
+    summary = await read("sdk_query", {"operation": "checkpoint_status"})
+    assert summary["attempts"][0]["verified_metrics"] == expected
+    for change in (
+        {"scoring_verified": False},
+        {"phase": "submitted"},
+        {"result_validation_failed": True},
+        {"verified_execution": {**receipt["verified_execution"], "step": 132}},
+    ):
+        row["receipt"] = {**receipt, **change}
+        assert (
+            "verified_metrics"
+            not in (await read("eval_inspect", {"run_id": 736}))["data"]
+        )
+    ledger.record.assert_not_called()
+
+
 async def test_frozen_read_pages_are_bounded_and_scoped(read_session, monkeypatch):
     adapter, session, _, _ = read_session
     monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
