@@ -131,6 +131,8 @@ print(task.task_id, task.status)
 
 提交前保存暂存结果，提交成功即等待回调，不要另调 write 补回执。回调已给出任务状态，直接核验 batch_result.json 的 completed_scores、摘要和预测一致性，不再查询任务状态。
 
+复用 SFT 训练集时，先核对已登记的读入字段。分列样本的 training_data.train_fields 必须保留 assistant_response_field，指向实际答案列，同时保留原有提示词、图像和系统指令映射。消息格式样本沿用 messages_field。不要把答案列并入模型输入。
+
 后续轮次用审核通过回执中的 `frozen_reward` 重评，保留原 Init 回执。成功后用 `set_iteration_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`（本轮审核返回的 approval_id）和 `baseline_score`（本次重评分的 run_id、字符串 task_id、output_dir）。沿用当前已绑定的奖励时省略 baseline_score。计划切换前 `get_project_reward` 仍表示当前生效版本。
 同轮训练提交前修复 Reward 入口时，先核对当前生效版本和 `PYROMIND_ITERATION_BASELINE` 中已批准待切换的版本，区分审批与入口绑定错误。已有同版重评分成功回执时直接复用，不重跑 Init、不重复复核。原训练处于 `needs_input` 且尚未提交时，用 `revise_current_round=true` 提交剩余训练和选模计划，复用已验收的数据与原验证集。确认后按新训练任务绑定 Watch，保留历史 Watch。
 
