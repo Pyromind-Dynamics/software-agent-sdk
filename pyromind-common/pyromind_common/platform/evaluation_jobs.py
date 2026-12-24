@@ -58,6 +58,7 @@ from pyromind_common.platform.evaluation_html import (
     validate_report_fragment,
 )
 from pyromind_common.platform.frozen_checkpoint import (
+    MAX_ATIF_PREVIEW_FILES,
     frozen_checkpoint_script,
     previous_descriptor_worker,
     previous_diagnostic_worker,
@@ -1033,7 +1034,7 @@ def restore_default_atif_manifest(
         )
     except (EvaluationStorageMissingError, AttributeError, ValueError):
         return False
-    if not isinstance(paths, list) or not 1 <= len(paths) <= 50:
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_ATIF_PREVIEW_FILES:
         return False
     for path in paths:
         if not isinstance(path, str):

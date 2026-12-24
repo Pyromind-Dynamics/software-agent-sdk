@@ -167,6 +167,9 @@ for (const mode of ["stop", "repeat", "revise"]) {
       assert.match(JSON.stringify(body), /Local inference supports requests without credentials/);
       assert.match(JSON.stringify(body), /workers, timeout_seconds, max_retries = echomind_checkpoint_options\(config, len\(samples\), approved_generation\)/);
       assert.match(JSON.stringify(body), /ATIF-relative path without parent segments/);
+      assert.ok(JSON.stringify(body).includes(
+        "/evaluations/runs/{id}/atif and /evaluations/runs/{id}/atifs accept at most 50 ATIF files"
+      ));
       if (calls > 1) assert.match(JSON.stringify(body), /STOP/);
       sendText(response, stop && calls > 1 ? "STOP" : `print(${repeat ? 1 : calls})`);
     });

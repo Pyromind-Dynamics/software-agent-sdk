@@ -926,6 +926,25 @@ def test_terminal_run_needs_readable_atif(environment):
     )
 
 
+@pytest.mark.parametrize("count", [50, 51])
+def test_restore_atif_manifest_respects_preview_limit(environment, count):
+    _, storage, _, _ = environment
+    output = "/evaluations/output/runs/8"
+    default = output + "/trajectory.atif.json"
+    run = {
+        "result_atif_source": "job_input",
+        "result_atif_path": f"/workspace{default}",
+    }
+    paths = [f"/workspace{output}/atif/{i}/atif.json" for i in range(count)]
+    manifest = json.dumps({"atif_files": paths}).encode()
+    storage[output + "/atif_manifest.json"] = manifest
+    assert restore_default_atif_manifest(storage, 8, run) is (count == 50)
+    if count == 50:
+        assert storage[default] == manifest
+    else:
+        assert default not in storage
+
+
 def test_succeeded_run_recovers_its_default_manifest_after_platform_fallback(
     environment,
 ):
@@ -2532,6 +2551,44 @@ def frozen_eval(environment, tmp_path):
     worker: dict[str, Any] = {"__name__": "test_worker"}
     exec(script, worker)
     return work, worker, state, binding
+
+
+@pytest.mark.parametrize("count", [50, 51])
+def test_frozen_eval_caps_both_atif_previews_without_sampling_scores(
+    frozen_eval, tmp_path, count
+):
+    _, worker, _, binding = frozen_eval
+    dataset = tmp_path / "valid.jsonl"
+    dataset.write_text(
+        "".join(
+            json.dumps({"id": str(i), "user_prompt": "Check", "gt": "one"}) + "\n"
+            for i in range(count)
+        )
+    )
+    root = tmp_path / "run"
+    config = {
+        "output_path": str(root),
+        "atif_output_path": str(root / "trajectory.atif.json"),
+        "runner_result_path": str(root / ".runner" / "result.json"),
+        "sample_data": {"dataset": {"path": str(dataset)}},
+        "openai_endpoint": "http://eval.invalid/v1",
+    }
+    worker["api"] = lambda base, route, controls, payload=None: (
+        {"data": [{"id": "model"}]}
+        if route == "/models"
+        else {"choices": [{"message": {"content": "one"}}]}
+    )
+    worker["run"](config, binding, tmp_path)
+    manifest = json.loads((root / "trajectory.atif.json").read_text())
+    result = json.loads((root / ".runner" / "result.json").read_text())
+    preview = result["result_atif_paths"]
+    assert len(preview) == len(set(preview)) == 50
+    assert manifest["atif_files"] == [str(root / ref) for ref in preview]
+    assert all((root / ref).is_file() for ref in preview)
+    assert len(list(root.glob("atif/*/atif.json"))) == count
+    assert len((root / "predictions.jsonl").read_text().splitlines()) == count
+    metrics = json.loads((root / "metrics.json").read_text())
+    assert result["num_samples"] == metrics["num_samples"] == count
 
 
 @pytest.mark.parametrize("tamper", [None, "dataset_sha256", "mean_overall_score"])

@@ -41,6 +41,8 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 
 ### 平台 Eval 报告展示
 
+`/evaluations/runs/{id}/atif` 和 `/evaluations/runs/{id}/atifs` 的预览清单最多包含 **50 个 ATIF 文件**。多样本时，`atif_files`（绝对路径）和 `result_atif_paths`（相对输出目录的路径）必须引用同一批文件，每个文件最多 20 MB，合计最多 50 MB。超过上限时只抽样展示。全量样本仍要推理、评分并保存轨迹和预测，`num_samples` 和指标按全量统计。不要因预览超限重提评测。
+
 登记 Watch 时，Main 根据任务目标、真实输入、GT、基模预测和已批准评分项编写一次 `report_html`。将它与 `training_node`、`directory` 一起传入，保留 Init 自动继承。平台为每个 checkpoint 绑定本轮数据，重试及发布后的飞轮复用该布局。任务未变时沿用已有布局。此字段只控制平台评测详情，RSI 侧栏仍由 Stage Report Agent 独立维护。
 
 使用不超过 12,288 字符的闭合 HTML 片段。只写标题、说明、分栏和空数据位置。允许 section、div、h2、h3、p、strong、small、span，class 可为 panel、columns 或 stack。不要传入脚本、样式、事件、链接、图片地址、标识符、真实样本或预填分数。每个 data-eval 只用一次，至少有 prediction 或 comparison。
