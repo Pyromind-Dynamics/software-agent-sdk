@@ -268,6 +268,25 @@ export async function createPiSession(
     },
   });
   const { modelRuntime, model } = await createPiModelRuntime(config);
+  // Pi shares the compaction signal across the history and split-turn summaries.
+  // Scope the hint to those requests without capping output or changing the cut.
+  const autoSummaries = new WeakSet<AbortSignal>();
+  if (echomind) {
+    const stream = modelRuntime.streamSimple.bind(modelRuntime);
+    modelRuntime.streamSimple = (requestModel, context, options) => {
+      const system = context.messages[0];
+      if (options?.signal && autoSummaries.has(options.signal) &&
+          system?.role === "system" && typeof system.content === "string") {
+        const content = system.content + "\n\nKeep the EchoMind handoff compact. Aim for 800 tokens, " +
+          "using more when necessary. Preserve the user goal, constraints, approvals, exact task and " +
+          "attempt IDs, dataset and reward bindings, verified results, pending callbacks, blockers " +
+          "and next action. Collapse repeated lookups and superseded errors. Refer to artifacts " +
+          "by exact path instead of copying code, raw logs or long data. Never include secrets.";
+        return stream(requestModel, { ...context, messages: [{ ...system, content }, ...context.messages.slice(1)] }, options);
+      }
+      return stream(requestModel, context, options);
+    };
+  }
   recordFinalProviderPayload(modelRuntime, recorder);
   const terminalEnvironment = params.terminal_environment ?? {};
   if (!isRecord(terminalEnvironment) || Object.values(terminalEnvironment).some((v) => typeof v !== "string")) throw new Error("invalid terminal environment");
@@ -509,7 +528,8 @@ export async function createPiSession(
       (pi) => langfusePlugin(pi, recorder),
       (pi) => {
         idleSummary?.install(pi);
-        pi.on("session_before_compact", ({ preparation }) => {
+        pi.on("session_before_compact", ({ preparation, reason, signal, customInstructions }) => {
+          if (echomind && reason === "threshold" && !customInstructions) autoSummaries.add(signal);
           // Pi also uses the threshold reserve as its summary output budget.
           preparation.settings.reserveTokens = Math.min(
             preparation.settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens,

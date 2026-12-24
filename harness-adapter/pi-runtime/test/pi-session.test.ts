@@ -22,8 +22,11 @@ for (const [window, configured, threshold] of [
     let responses = 0;
     let summaries = 0;
     const summary = "Goal: inspect both inputs. Constraint: CPU only. Task: task-42.";
+    const isReview = (body: { messages: unknown }) =>
+      JSON.stringify(body.messages).includes("Review whether the assistant can end");
     const { config, peer, requests, root } = await fixture(t, (body, response) => {
       const budget = body.max_tokens ?? body.max_completion_tokens;
+      if (isReview(body)) return text(response, '{"continue":false,"next_action":""}');
       if (budget <= 16_384) {
         assert.ok(budget > 0);
         summaries++;
@@ -57,9 +60,10 @@ for (const [window, configured, threshold] of [
         text: evidence.repeat(Math.ceil(threshold * (executions === 1 ? 2 : 2.6) / evidence.length)),
       }] };
     });
-    const params = { ...config, project_memory: withMemory, tool_allowlist: ["evidence"],
+    const params = { ...config, project_dialogue: withMemory, project_memory: withMemory, tool_allowlist: ["evidence"],
       model: { ...(config.model as object), context_window: window },
     };
+    const mainRequests = () => requests.filter(body => !isReview(body));
     const { session } = await createPiSession(params, peer);
     try {
       assert.equal(session.model?.contextWindow, window);
@@ -69,8 +73,13 @@ for (const [window, configured, threshold] of [
         requests: requests.map(body => [body.max_tokens ?? body.max_completion_tokens, JSON.stringify(body.messages).length]),
       }));
       assert.equal(responses, 3);
+      for (const body of requests) {
+        const budget = body.max_tokens ?? body.max_completion_tokens;
+        const compact = !isReview(body) && budget <= 16_384;
+        assert.equal(JSON.stringify(body.messages).includes("Keep the EchoMind handoff compact"), withMemory && compact);
+      }
       assert.ok(session.sessionManager.getEntries().some(entry => entry.type === "compaction"));
-      const messages = requests.at(-1).messages;
+      const messages = mainRequests().at(-1).messages;
       assert.ok(JSON.stringify(messages).includes(summary));
       const call = messages.find((message: { tool_calls?: unknown[] }) => message.tool_calls?.length);
       assert.equal(call.tool_calls[0].id, "call-2");
@@ -79,7 +88,7 @@ for (const [window, configured, threshold] of [
       assert.ok(JSON.stringify(messages).includes("Full output: pi/terminal-output/"));
       assert.ok(!JSON.stringify(messages).includes("EARLY_EVIDENCE"));
       assert.equal(memoryReads, withMemory ? 1 : 0);
-      assert.ok(requests.slice(0, -1).every(request => !JSON.stringify(request.messages).includes("PROJECT:")));
+      assert.ok(mainRequests().slice(0, -1).every(request => !JSON.stringify(request.messages).includes("PROJECT:")));
       if (withMemory) {
         assert.equal(JSON.stringify(messages).split("PROJECT: evaluate task-42 only").length, 2);
         assert.ok(!JSON.stringify(session.sessionManager.getEntries()).includes("PROJECT:"));
@@ -88,9 +97,9 @@ for (const [window, configured, threshold] of [
     const restored = await createPiSession(params, peer);
     try {
       await restored.session.prompt("Continue using the same task.");
-      assert.ok(JSON.stringify(requests.at(-1).messages).includes(summary));
+      assert.ok(JSON.stringify(mainRequests().at(-1).messages).includes(summary));
       if (withMemory) {
-        const sent = JSON.stringify(requests.at(-1).messages);
+        const sent = JSON.stringify(mainRequests().at(-1).messages);
         assert.ok(sent.includes("PROJECT: report task-42, no inference"));
         assert.ok(!sent.includes("PROJECT: evaluate"));
       }
