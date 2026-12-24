@@ -15,6 +15,7 @@ from pyromind_runtime.domain.experiment_execution import (
 )
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.snapshot import (
+    ContextUsage,
     ConversationSnapshot,
     ConversationStatus,
     ExecutionNoticeLink,
@@ -22,6 +23,7 @@ from pyromind_runtime.domain.snapshot import (
     OperationActivity,
     PendingPermission,
     PlanState,
+    RunTiming,
     TaskRunProgress,
     TimelineCompaction,
     TimelineMessage,
@@ -243,6 +245,31 @@ def _latest(current: datetime | None, candidate: datetime) -> datetime:
     return max(as_utc(current), as_utc(candidate))
 
 
+def run_timing(previous: RunTiming | None, event: ProductEvent) -> RunTiming | None:
+    """Resume and duplicate starts retain the first start. Ignore unrelated updates."""
+    status = event.payload.get("status")
+    if status == "running":
+        return RunTiming(
+            started_at=previous.started_at if previous else event.occurred_at
+        )
+    if (
+        previous
+        and not previous.completed_at
+        and status
+        in {
+            "idle",
+            "finished",
+            "paused",
+            "error",
+            "closed",
+            "stuck",
+            "waiting_for_external_task",
+        }
+    ):
+        return previous.model_copy(update={"completed_at": event.occurred_at})
+    return None
+
+
 class SnapshotProjector:
     def reduce(
         self,
@@ -256,6 +283,15 @@ class SnapshotProjector:
                 f"expected seq {snapshot.through_seq + 1}, found {event.seq}"
             )
 
+        if event.type in {"message.completed", "context_compaction.updated"}:
+            measurement = event.payload.get("context_usage")
+            if isinstance(measurement, dict):
+                try:
+                    usage = ContextUsage.model_validate(measurement)
+                except ValueError:
+                    pass
+                else:
+                    snapshot = snapshot.model_copy(update={"context_usage": usage})
         handler = getattr(self, f"_on_{event.type.replace('.', '_')}", None)
         updated = handler(snapshot, event) if handler is not None else snapshot
         return updated.model_copy(
@@ -371,6 +407,14 @@ class SnapshotProjector:
                 code="unsupported_status",
                 message=f"Unsupported conversation status: {status}",
             )
+        if event.run_id:
+            timing = run_timing(snapshot.run_timings.get(event.run_id), event)
+            if timing is not None:
+                snapshot = snapshot.model_copy(
+                    update={
+                        "run_timings": {**snapshot.run_timings, event.run_id: timing}
+                    }
+                )
         if (
             event.run_id
             and event.task_id

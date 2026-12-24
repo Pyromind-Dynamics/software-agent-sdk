@@ -15,6 +15,7 @@ from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
+    ContextUsage,
     OperationActivity,
     WorkflowState,
 )
@@ -242,6 +243,13 @@ class BackgroundExecutionContext(Protocol):
     def refresh_execution_context(
         self, handle: SessionHandle, context: RequestContext
     ) -> None: ...
+
+
+@runtime_checkable
+class SessionContextReader(Protocol):
+    async def session_context_usage(self, conversation_id: str) -> ContextUsage | None:
+        """Read a saved session without starting an agent."""
+        ...
 
 
 @runtime_checkable

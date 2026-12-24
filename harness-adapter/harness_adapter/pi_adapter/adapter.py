@@ -214,6 +214,7 @@ from pyromind_runtime.domain.reward_bundle import (
 )
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
+    ContextUsage,
     ConversationSnapshot,
     ExternalTaskState,
     OperationActivity,
@@ -4436,6 +4437,45 @@ class PiAdapter:
                 else:
                     await self._discard_sandbox(session)
             raise
+
+    async def session_context_usage(self, conversation_id: str) -> ContextUsage | None:
+        # Older logs predate live context measurements. Never use cumulative cost
+        # counters or a pre-compaction assistant message as the current context.
+        def read() -> ContextUsage | None:
+            files = PiSessionFiles(self._safe_conversation_dir(conversation_id))
+            if files.directory.is_symlink() or files.session_path.is_symlink():
+                return None
+            config = files.load_session().get("model")
+            window = config.get("context_window") if isinstance(config, dict) else None
+            if type(window) is not int or window < 1:
+                return None
+            tokens = None
+            log = files.session_log_path
+            if log.is_file() and not log.is_symlink():
+                with log.open("rb") as stream:
+                    offset = max(0, stream.seek(0, 2) - 262144)
+                    stream.seek(offset)
+                    lines = stream.read(262144).splitlines()
+                for line in reversed(lines[1 if offset else 0 :]):
+                    entry = json.loads(line)
+                    if entry.get("type") == "compaction":
+                        break
+                    msg = entry.get("message") or {}
+                    if msg.get("role") != "assistant" or msg.get("stopReason") in {
+                        "error",
+                        "aborted",
+                    }:
+                        continue
+                    value = (msg.get("usage") or {}).get("totalTokens")
+                    if type(value) is int and value > 0:
+                        tokens = value
+                    break
+            return ContextUsage(context_window=window, tokens=tokens)
+
+        try:
+            return await asyncio.to_thread(read)
+        except (OSError, ValueError, AttributeError, RuntimeError):
+            return None
 
     async def session_model_id(self, conversation_id: str) -> str | None:
         session = self._sessions.get(conversation_id)

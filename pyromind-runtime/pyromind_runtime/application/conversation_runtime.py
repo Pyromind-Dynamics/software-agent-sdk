@@ -516,6 +516,7 @@ from pyromind_runtime.ports.harness import (
     ProjectReportAgent,
     ProjectStageAnalyzer,
     RestoreWorkflowSpec,
+    SessionContextReader,
     SessionHandle,
     SessionLivenessAdapter,
     SessionModelReader,
@@ -13942,6 +13943,13 @@ class ConversationRuntime:
         try:
             store = await self._authorized_store(conversation_id, context)
             snapshot = await self._load_saved_snapshot(conversation_id, store, context)
+            snapshot = await asyncio.to_thread(store.with_run_timings, snapshot)
+            if snapshot.context_usage is None:
+                adapter = self.adapters.get(store.harness_id())
+                if isinstance(adapter, SessionContextReader):
+                    usage = await adapter.session_context_usage(conversation_id)
+                    if usage:
+                        snapshot = snapshot.model_copy(update={"context_usage": usage})
             if store.needs_operation_times(snapshot):
                 snapshot = await asyncio.to_thread(store.with_operation_times, snapshot)
             if snapshot.project_identity and snapshot.project_identity.cluster:

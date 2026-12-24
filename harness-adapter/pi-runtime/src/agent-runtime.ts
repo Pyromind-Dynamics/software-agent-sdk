@@ -258,6 +258,19 @@ export class PiAgentRuntime {
           const commandId = this.immediateCommands.get(event.message);
           if (commandId) translated.payload.message_id = `immediate:${commandId}`;
         }
+        // Keep main-context occupancy separate from cumulative agent and child costs.
+        if ((translated.kind === "message.completed" && event.type === "message_end" &&
+             event.message.role === "assistant") ||
+            (translated.kind === "context_compaction.updated" && translated.payload.status === "completed")) {
+          // The session can still point to the preceding assistant during message_end.
+          const total = event.type === "message_end" && event.message.role === "assistant"
+            ? event.message.usage.totalTokens : 0;
+          const usage = session.getContextUsage();
+          if (usage) translated.payload.context_usage = {
+            context_window: usage.contextWindow,
+            tokens: translated.kind === "context_compaction.updated" ? null : total > 0 ? total : usage.tokens,
+          };
+        }
         if (translated.kind !== "usage.updated") this.peer.emit(translated);
       }
     });

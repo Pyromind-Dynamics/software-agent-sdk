@@ -454,3 +454,59 @@ def test_input_resolution_preserves_history_outcome(outcome, failure_first):
     assert operation.error_code == "tool_execution_failed"
     assert restored.status == "paused"
     assert not restored.pending_inputs
+
+
+def test_run_clock_includes_model_wait_and_does_not_reset_on_resume():
+    projector = SnapshotProjector()
+    snapshot = _snapshot()
+    times = []
+    for i, status in enumerate(
+        ("running", "waiting_for_input", "running", "idle", "idle"), 1
+    ):
+        event = _event(i, "status.changed", {"status": status}).model_copy(
+            update={"run_id": "run"}
+        )
+        times.append(event.occurred_at)
+        snapshot = projector.reduce(snapshot, event)
+        if i < 4:
+            assert snapshot.run_timings["run"].completed_at is None
+    assert snapshot.run_timings["run"].started_at == times[0]
+    assert snapshot.run_timings["run"].completed_at == times[3]
+
+
+def test_context_occupancy_is_not_cumulative_usage():
+    projector = SnapshotProjector()
+    snapshot = projector.reduce(
+        _snapshot(),
+        _event(
+            1,
+            "message.completed",
+            {
+                "message_id": "a",
+                "role": "assistant",
+                "content": [],
+                "context_usage": {"context_window": 128000, "tokens": 52000},
+            },
+        ),
+    )
+    snapshot = projector.reduce(
+        snapshot, _event(2, "usage.updated", {"input_tokens": 800000})
+    )
+    assert snapshot.context_usage and snapshot.context_usage.tokens == 52000
+    snapshot = projector.reduce(
+        snapshot,
+        _event(
+            3,
+            "context_compaction.updated",
+            {
+                "status": "completed",
+                "context_usage": {"context_window": 128000, "tokens": None},
+            },
+        ),
+    )
+    assert (
+        snapshot.context_usage
+        and snapshot.context_usage.tokens is None
+        and snapshot.context_usage.context_window == 128000
+    )
+    assert snapshot.usage.input_tokens == 800000
