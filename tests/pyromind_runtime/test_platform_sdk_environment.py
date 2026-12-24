@@ -3153,6 +3153,41 @@ async def test_plan_repair_is_single_use_and_never_inherits_approvals(
         await call(patch)
 
 
+@pytest.mark.parametrize("state", ["queued", "preparing", "needs_input"])
+async def test_focused_status_distinguishes_an_unbound_plan_attempt(
+    read_session, monkeypatch, state
+):
+    adapter, session, host, scope = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    read = Mock()
+    monkeypatch.setattr(host, "sdk_read", read)
+    row = {
+        "task_id": "rl",
+        "attempt": 2,
+        "state": state,
+        "platform_task_ids": [],
+    }
+    scope.return_value["executions"] = [row]
+
+    async def query():
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {"tool_name": "studio_task_status", "arguments": {"plan_task_id": "rl"}},
+        )
+
+    answer = await query()
+    assert not answer["is_error"]
+    payload = answer["details"]
+    assert payload["source"] == "plan" and payload["status"] == "no_binding"
+    assert payload["data"] == {"plan_task_id": "rl", "state": state, "attempt": 2}
+    assert "Submission is unknown" in payload["next_action"]
+    for bad in [[row, row], [{**row, "state": "succeeded"}], [{**row, "attempt": 0}]]:
+        scope.return_value["executions"] = bad
+        assert (await query())["details"]["code"] == "unbound_task"
+    read.assert_not_called()
+
+
 async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, caplog):
     adapter, session, host, scope = read_session
     monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")

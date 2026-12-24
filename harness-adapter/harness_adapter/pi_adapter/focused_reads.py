@@ -131,7 +131,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if preparing
             else "For a Studio task use this directly, without context or out_id. "
             "Check one plan_task_id or studio_task_id (including baseline_task_id). "
-            "Never pass Eval IDs or infer permission to resubmit.",
+            "Skip if context already shows no bound task. Never poll or infer "
+            "permission to resubmit. Never pass Eval IDs.",
             TaskReference.model_json_schema(),
         )
     if evaluation := by_name.get("run_checkpoint_eval"):
@@ -339,6 +340,33 @@ def artifact(page: ArtifactPage, text: str) -> dict:
         if not response["is_error"] or end - start <= 1:
             return response
         end = start + (end - start) // 2
+
+
+def pending_binding(scope: dict, plan_task_id: str) -> dict | None:
+    """A plan attempt without a Studio binding says nothing about submission."""
+    rows = [
+        row
+        for row in scope.get("executions") or ()
+        if isinstance(row, dict) and row.get("task_id") == plan_task_id
+    ]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    attempt = row.get("attempt")
+    if (
+        row.get("platform_task_ids") != []
+        or row.get("state") not in ("queued", "preparing", "needs_input")
+        or type(attempt) is not int
+        or attempt < 1
+    ):
+        return None
+    return result(
+        "plan",
+        "no_binding",
+        {"plan_task_id": plan_task_id, "attempt": attempt, "state": row["state"]},
+        "No Studio ID is bound locally. Submission is unknown. Do not poll or "
+        "resubmit. Use the signed receipt check for this attempt.",
+    )
 
 
 def candidates(scope: dict, plan_task_id: str) -> list[str]:

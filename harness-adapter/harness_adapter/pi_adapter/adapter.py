@@ -5853,6 +5853,10 @@ class PiAdapter:
                 ):
                     raise PermissionError("SDK identity changed")
                 ids = focused_reads.candidates(scope, reference.plan_task_id)
+                if not ids:
+                    local = focused_reads.pending_binding(scope, reference.plan_task_id)
+                    if local is not None:
+                        return local
                 if len(ids) != 1:
                     return focused_reads.result(
                         "studio",
