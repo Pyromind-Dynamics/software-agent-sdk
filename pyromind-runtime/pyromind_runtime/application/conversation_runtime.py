@@ -5279,8 +5279,6 @@ class ConversationRuntime:
                         origin_run_id=origin_run_id,
                     )
                 )
-                if active and origin_run_id:
-                    active.iteration_registration = (origin_run_id, asyncio.Event())
                 task_contexts["baseline_score"] = address
                 environment["PYROMIND_TASK_CONTEXTS"] = json.dumps(task_contexts)
                 environment["PYROMIND_ITERATION_BASELINE"] = json.dumps(
@@ -5314,6 +5312,20 @@ class ConversationRuntime:
                         },
                     }
                 )
+        # A standalone reader check can precede Train on an approved RL turn.
+        # Its signed registration, like Init rescoring, can lag terminal exit.
+        if (
+            active
+            and origin_run_id
+            and (
+                "PYROMIND_ITERATION_BASELINE" in environment
+                or any(
+                    item.get("reward_manifest_sha256") and item.get("is_current_turn")
+                    for item in executions
+                )
+            )
+        ):
+            active.iteration_registration = (origin_run_id, asyncio.Event())
         if preparing and policy and policy.baseline_required_for:
             environment["PYROMIND_PREPARATION_CONVERSATION_ID"] = conversation_id
             if self._preparations is not None:

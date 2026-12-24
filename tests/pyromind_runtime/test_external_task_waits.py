@@ -255,8 +255,10 @@ async def test_adapter_turn_settlement_uses_runtime_facts_and_session_context(tm
         await adapter._runner_request(session, "execution.can_settle_turn", {})
 
 
+@pytest.mark.parametrize("kind", ["data_preparation", "workflow_run", "workflow_debug"])
 async def test_iteration_submit_waits_for_local_registration_not_terminal_id(
     waiting_runtime,
+    kind,
 ):
     runtime, _, context = waiting_runtime
     store = await runtime._ensure_active("waiting", context)
@@ -269,14 +271,14 @@ async def test_iteration_submit_waits_for_local_registration_not_terminal_id(
             return await super().wait()
 
     active.iteration_registration = ("origin", Registration())
-    for kind in ("status.changed", "operation.started", "operation.completed"):
+    for event_type in ("status.changed", "operation.started", "operation.completed"):
         store.append(
             ProductEvent(
                 conversation_id="waiting",
                 run_id="origin",
-                type=kind,
+                type=event_type,
                 payload={"status": "running"}
-                if kind == "status.changed"
+                if event_type == "status.changed"
                 else {
                     "operation_id": "submit",
                     "name": "terminal",
@@ -303,7 +305,7 @@ async def test_iteration_submit_waits_for_local_registration_not_terminal_id(
         {
             "task_id": "from-ledger",
             "run_id": "origin",
-            "kind": "data_preparation",
+            "kind": kind,
             "status": "running",
         },
     )

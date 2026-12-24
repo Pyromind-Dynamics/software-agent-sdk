@@ -157,6 +157,51 @@ async def _start_user_turn(case, command, *, context=None):
     )
 
 
+@pytest.mark.parametrize("approved", [True, False])
+async def test_reader_registration_only_armed_for_current_rl_train(
+    stopped_project, monkeypatch, approved
+):
+    case = stopped_project
+    scope = case.project.conversation_id
+    stage = case.project.plan.stages[0].model_copy(update={"kind": "train"})
+    task = case.task.model_copy(update={"kind": "train_run"})
+    project = case.project.model_copy(
+        update={
+            "reward_bundle": SimpleNamespace(manifest_digest="a" * 64)
+            if approved
+            else None,
+            "plan": case.project.plan.model_copy(
+                update={"stages": (stage,), "tasks": (task,)}
+            ),
+        }
+    )
+    monkeypatch.setattr(case.runtime, "get_project", AsyncMock(return_value=project))
+    target = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=task.id,
+        attempt=2,
+    )
+    monkeypatch.setattr(
+        case.runtime, "_project_turn_reference", AsyncMock(return_value=target)
+    )
+    case.store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id="reader",
+            type="status.changed",
+            payload={"status": "running"},
+        )
+    )
+    env = await case.runtime.platform_sdk_context(scope, case.context)
+    assert json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]["is_current_turn"]
+    registration = case.active.iteration_registration
+    if approved:
+        assert registration and registration[0] == "reader"
+    else:
+        assert registration is None
+
+
 @pytest.mark.parametrize("business_status", ["pending", "in_progress"])
 async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
     stopped_project, business_status
