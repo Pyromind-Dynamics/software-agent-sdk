@@ -2361,3 +2361,81 @@ async def test_watch_recovers_only_one_current_signed_attempt(
         deliver.assert_not_awaited()
     assert await recover() is None
     query.unique_training_receipt.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case_kind", ["conflict", "other", "evaluated", "submitted"])
+async def test_verified_recheck_preserves_input_watch(stopped_project, case_kind):
+    case = stopped_project
+    run = _blocked_training_attempt(case)
+    runtime = case.runtime
+    project = case.project
+    source = "/workspace/models/step-396"
+    task = project.plan.tasks[0].model_copy(
+        update={"inputs": (PlanInput(name="base_model", resource_id="source"),)}
+    )
+    plan = project.plan.model_copy(
+        update={
+            "tasks": (task,),
+            "resources": (
+                PlanResource(id="source", name="model", storage_path=source),
+            ),
+        }
+    )
+    project = project.model_copy(
+        update={
+            "plan": plan,
+            "reward_bundle": SimpleNamespace(manifest_digest="a" * 64),
+        }
+    )
+    runtime.get_project.return_value = project
+    assert runtime._watch_targets_input(project, task, source)
+    assert not runtime._watch_targets_input(project, task, source + "0")
+    ref = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=run.task_id,
+        attempt=2,
+    )
+    case.store.issue_task_out_id(
+        TaskCorrelation(
+            conversation_id=project.conversation_id,
+            cluster=project.cluster,
+            task_kind="workflow_run",
+            execution=ref,
+            origin_run_id="previous",
+        )
+    )
+    runtime._external_task_query = AsyncMock()
+    runtime._external_task_query.has_tasks_for_out_ids.return_value = (
+        case_kind == "submitted"
+    )
+    ledger = Mock()
+    runtime.checkpoint_evaluations = ledger
+    ledger.watches.return_value = [
+        {
+            "project": project.project_id,
+            "training_node": task.id,
+            "training_run": run.run_id,
+            "config": {"managed": True},
+            "directory": source if case_kind != "other" else "/workspace/outputs",
+        }
+    ]
+    ledger.attempts.return_value = (
+        [{"training_run": run.run_id}] if case_kind == "evaluated" else []
+    )
+    command = UserMessageCommand(
+        command_id="check-watch",
+        immediate=True,
+        train_recheck_run_id=run.run_id,
+        content=(TextContent(text="复查并继续训练"),),
+    )
+    if case_kind == "submitted":
+        with pytest.raises(ProductRuntimeError, match="未启动新的训练"):
+            await runtime.submit_command(project.conversation_id, command, case.context)
+    else:
+        [entry] = await _start_user_turn(case, command)
+        assert entry["attempt"] == (3 if case_kind == "conflict" else 2)
+        assert entry["is_current_turn"] == (case_kind == "conflict")
+    ledger.watch.assert_not_called()
+    assert run in case.store.load_snapshot().experiment_executions
+    assert not case.active.watch_rechecks

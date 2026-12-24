@@ -444,6 +444,7 @@ from pyromind_runtime.domain.stage_analysis import (
 )
 from pyromind_runtime.domain.storage_paths import (
     AGENT_STORAGE_ROOT,
+    StoragePathError,
     from_storage_api_path,
     is_adopted_model_path,
     normalize_workspace_path,
@@ -642,6 +643,9 @@ class _ActiveConversation:
     workflow_task_context: set[str] = field(default_factory=set)
     notification_resume_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     chat_dispatching: str | None = None
+    watch_rechecks: dict[
+        str, tuple[ExperimentExecutionView, ExperimentExecutionView]
+    ] = field(default_factory=dict)
     project_user_turns: dict[str, str] = field(default_factory=dict)
     stopping: asyncio.Event | None = None
 
@@ -3999,6 +4003,61 @@ class ConversationRuntime:
                     return False
         return True
 
+    @staticmethod
+    def _watch_targets_input(
+        project: ProjectView, task: ExperimentTask, directory: str
+    ) -> bool:
+        inputs = {item.resource_id for item in task.inputs if item.resource_id}
+        for resource in project.plan.resources:
+            if resource.id not in inputs or not resource.storage_path:
+                continue
+            try:
+                if to_storage_api_path(resource.storage_path) == to_storage_api_path(
+                    directory
+                ):
+                    return True
+            except StoragePathError:
+                continue
+        return False
+
+    async def _input_watch_conflict(
+        self,
+        project: ProjectView,
+        run: ExperimentExecutionView,
+        task: ExperimentTask,
+        context: RequestContext,
+    ) -> bool:
+        ledger = self.checkpoint_evaluations
+        if ledger is None or not project.cluster or not project.reward_bundle:
+            return False
+        watches = await asyncio.to_thread(
+            ledger.watches,
+            context.user_id,
+            project.cluster,
+            conversation=project.conversation_id,
+        )
+        matches = [
+            w
+            for w in watches
+            if w["project"] == project.project_id
+            and w["training_run"] == run.run_id
+            and w["training_node"] == task.id
+        ]
+        if (
+            len(matches) != 1
+            or not matches[0]["config"].get("managed")
+            or not self._watch_targets_input(project, task, matches[0]["directory"])
+        ):
+            return False
+        attempts = await asyncio.to_thread(
+            ledger.attempts,
+            context.user_id,
+            project.conversation_id,
+            project.project_id,
+            project.cluster,
+        )
+        return not any(item["training_run"] == run.run_id for item in attempts)
+
     async def _bind_project_user_turn(
         self,
         active: _ActiveConversation,
@@ -4039,6 +4098,7 @@ class ConversationRuntime:
         if self._submission_prerequisites(store, snapshot, project, task):
             return
         if command.train_recheck_run_id:
+            conflict = await self._input_watch_conflict(project, run, task, context)
             try:
                 await self._verify_unsubmitted_attempt(
                     store, project, run, context, confirming=True
@@ -4050,6 +4110,26 @@ class ConversationRuntime:
                 ) from exc
             if active.project_user_turns:
                 raise ProductRuntimeError("command_conflict", "已有任务正在复查。")
+            if conflict:
+                # The previous Watch is immutable. Only an explicit recheck with
+                # negative Studio receipts can open the next attempt.
+                reference = reference.model_copy(
+                    update={"attempt": reference.attempt + 1}
+                )
+                replacement = next(
+                    plan_executions(
+                        project,
+                        [
+                            {
+                                "id": task.id,
+                                "stage_id": task.stage_id,
+                                "attempt": reference.attempt,
+                                "business_status": "in_progress",
+                            }
+                        ],
+                    )
+                )
+                active.watch_rechecks[command.command_id] = (run, replacement)
         active.project_user_turns[command.command_id] = self._continuation_id(
             project, run.task_id, reference.attempt
         )
@@ -5227,6 +5307,9 @@ class ConversationRuntime:
                             for row in watched
                             if row["project"] == project.project_id
                             and row["training_run"] == run_id
+                            and not self._watch_targets_input(
+                                project, task, row["directory"]
+                            )
                             and row["training_node"] == task.id
                             and row["config"].get("managed")
                             and self._approved_checkpoint_watch(
@@ -5706,6 +5789,12 @@ class ConversationRuntime:
             raise ValueError(
                 "Checkpoint watch training_node or training_run does not match "
                 "the current approved Train task and attempt"
+            )
+        if self._watch_targets_input(project, train, request.directory):
+            raise ValueError(
+                "Watch directory matches a Train input. Use the fresh output_path "
+                "from the validated Train DSL, never the starting model directory. "
+                "A standalone reader check needs no Train Watch."
             )
         eval_stage = checkpoint_eval_stage_id(
             project, store.preparation_policy(), train.id, request.node_id
@@ -15252,6 +15341,7 @@ class ConversationRuntime:
                 response = await active.adapter.send(active.handle, command, context)
             except Exception as exc:
                 active.project_user_turns.pop(command.command_id, None)
+                active.watch_rechecks.pop(command.command_id, None)
                 self._finish_observation(conversation_id, command.command_id, "error")
                 if isinstance(command, UserMessageCommand):
                     self._first_delta_started_at.pop(
@@ -15270,6 +15360,7 @@ class ConversationRuntime:
                 raise
             if response.get("accepted") is False:
                 active.project_user_turns.pop(command.command_id, None)
+                active.watch_rechecks.pop(command.command_id, None)
             if first_command:
                 self._first_command_pending.discard(conversation_id)
                 self._log_timing(
@@ -18417,6 +18508,26 @@ class ConversationRuntime:
                     and persisted.run_id
                     and (active := self._active.get(handle.session_id)) is not None
                 ):
+                    staged = active.watch_rechecks.pop(persisted.run_id, None)
+                    if (
+                        staged
+                        and persisted.payload.get("status") == "running"
+                        and (
+                            persisted.task_id
+                            == active.project_user_turns.get(persisted.run_id)
+                        )
+                    ):
+                        previous, replacement = staged
+                        current = await self.get_project(
+                            handle.session_id, active.context
+                        )
+                        if (
+                            current
+                            and current.plan_sequence == previous.plan_sequence
+                            and self._waiting_training(store.load_snapshot(), current)
+                            == previous
+                        ):
+                            self._record_execution(store, replacement)
                     active.project_user_turns.pop(persisted.run_id, None)
                 if product_event.type == "input.requested":
                     # A new pending question invalidates the recovery result.
