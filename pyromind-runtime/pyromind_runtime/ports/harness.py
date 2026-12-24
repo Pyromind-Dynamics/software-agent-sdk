@@ -15,6 +15,7 @@ from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
+    ContextUsage,
     OperationActivity,
     WorkflowState,
 )
@@ -118,6 +119,7 @@ class RestoreWorkflowResult(ContractModel):
 
 
 class ExternalTaskNotification(ContractModel):
+    stage_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
     correlation: TaskCorrelation | None = None
     task_id: str = Field(min_length=1)
     kind: str = Field(min_length=1)
@@ -241,6 +243,13 @@ class BackgroundExecutionContext(Protocol):
     def refresh_execution_context(
         self, handle: SessionHandle, context: RequestContext
     ) -> None: ...
+
+
+@runtime_checkable
+class SessionContextReader(Protocol):
+    async def session_context_usage(self, conversation_id: str) -> ContextUsage | None:
+        """Read a saved session without starting an agent."""
+        ...
 
 
 @runtime_checkable

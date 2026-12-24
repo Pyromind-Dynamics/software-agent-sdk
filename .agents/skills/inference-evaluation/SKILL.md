@@ -25,11 +25,13 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 
 有 Prepare 基线时，各 checkpoint 使用基模 Init 的固定验证清单、输入映射和任务指令。已绑定 Frozen Reward 时，用 `get_project_reward` 核对版本，Watch 自动绑定已批准的 Reward，不额外传 `frozen_reward`，不自行改写评分器。只有已批准、保留 Studio 选模任务的历史计划依照[原有回执](../frozen-reward-evaluation/SKILL.md#历史-studio-计划)执行。
 
+非 Frozen Reward 且计分依赖标准答案时，登记 Watch 前核对实际答案来源。Init 清单可能只有推理输入。标签独立存放时，核对已批准的验证集、唯一 ID 全量对应关系、提示词及有序媒体内容，在 rubric 写明标签文件、字段和按 ID 关联规则。保留 Init 清单作为推理输入，禁止按行号猜测、将标签发给模型或用测试集补标签。
+
 Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展开后的输入加预留输出须能放入推理上下文。挂载模型处理图片时须实测，缺依赖时按用户授权补齐，可用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 指定解释器后重新暂存。超限时核对分辨率、输出需求和上下文上限，保留原评测清单。
 
-1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。另按下文编排 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。先调用 `get_available_gpu` 选卡，传 `gpu_product`、完整 `expected_cluster`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。另按下文编排 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。需要选卡且本轮尚未查过时调用 `get_available_gpu` 选卡，默认省略 `expected_cluster`，显式指定时使用项目绑定的完整集群名。Watch 传 `gpu_product`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
 2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
-3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。复查同一 Watch 获取各 step 的最新状态，按 `attempt_id` 或 `run_id` 用 `operation="inspect"` 核对异常，避免重复提交。
+3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后逐个提交平台推理和评分。用 `sdk_query(operation="checkpoint_status")` 一次核对各 step、task_id、run_id 和评分状态，信息齐全就停止查询。仅需单条细节且工具可用时，用 `eval_inspect` 传 attempt_id 或 run_id。托管评测的 task_id 不属于训练任务。缺少明细时保留已有回执，等待调度。
 4. Train 成功后核对保存的全部 step 和平台有效结果。漏评、等待、失败都要先处理，收齐后才按验证集结果选模。对比基模与各 checkpoint 时核对样本、评分依据及覆盖率。只有计划明确要求独立 test 时，使用已登记的 `selected_model` 和 `operation="submit"` 单独评测，测试结果不参与选模。
 
 `eval_step_n.jsonl`、训练指标仅供诊断。不得用终端算分、CPU `operation="score"`、已有预测或只评最终模型替代上述流程。
@@ -38,6 +40,8 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 - 比较时核对每份回执对应的模型、样本集合、生成参数与冻结的 recipe 和 Rubric。基模与候选的输入、生成、解析或计分口径不一致时列出差异，不据此判断训练收益。说明指标方向、覆盖和并列规则。缺少必要成绩时明确缺口，不能把最后保存的权重当成胜者。
 
 ### 平台 Eval 报告展示
+
+`/evaluations/runs/{id}/atif` 和 `/evaluations/runs/{id}/atifs` 的预览清单最多包含 **50 个 ATIF 文件**。多样本时，`atif_files`（绝对路径）和 `result_atif_paths`（相对输出目录的路径）必须引用同一批文件，每个文件最多 20 MB，合计最多 50 MB。超过上限时只抽样展示。全量样本仍要推理、评分并保存轨迹和预测，`num_samples` 和指标按全量统计。不要因预览超限重提评测。
 
 登记 Watch 时，Main 根据任务目标、真实输入、GT、基模预测和已批准评分项编写一次 `report_html`。将它与 `training_node`、`directory` 一起传入，保留 Init 自动继承。平台为每个 checkpoint 绑定本轮数据，重试及发布后的飞轮复用该布局。任务未变时沿用已有布局。此字段只控制平台评测详情，RSI 侧栏仍由 Stage Report Agent 独立维护。
 
@@ -60,9 +64,14 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 
 ### 评分与恢复
 
+标准 GT 的 checkpoint 确认失败后，先核对原 attempt 的回执。需要修复时按回执的 `retry_request` 调用 `operation="retry"`，只给原 attempt_id 或 run_id。宿主按校验和取回原评分脚本，将失败原因和脚本交给评分 Agent 修复，复用原 Watch 和输入。不要因会话目录没有脚本而停止，也不要重登 Watch。若已有更新尝试，先检查新尝试。
+
+按“序号. 类别 xyxy=[x1, y1, x2, y2]”逐行解析整数像素框时，按实际标签核对起始序号和数字格式。GT 和预测都用宿主的 `echomind_parse_numbered_xyxy`，不得把带零小数的整数坐标判为非法，也不得将非整数四舍五入。按既定规则处理错误，不能跳过 GT 样本。
+
 Frozen Reward 的托管评测沿用已批准快照与平台评分脚本。用户要求重新提交评测时，核对原训练轮次和失败回执，调用 `run_checkpoint_eval(operation="retry_failed", training_run="<原训练 Run>")`。仅重试指定步骤时另传 `step`。工具按步骤复用原模型、sample_data 和冻结 Reward，自动递增 attempt。不要重新登记 Watch 或重写输入。仅最新一次平台运行已确认失败的步骤会入队。queued 仅表示入队，用返回的 attempt_id 查询实际提交结果。无可重试项时核实原回执，禁止循环重试。
 
 以下脚本调整与重计分仅适用于独立评分或其他允许调整评分器的任务。
+用 `scoring_script_path` 修复失败的 checkpoint 时提交完整评分脚本，沿用原 Watch 的 rubric 和输入。直接调用宿主提供的 `echomind_read_runner_config`、`echomind_load_samples`、`echomind_openai_endpoint`，不重定义或仅用包装脚本转调原文件。
 复用脚本先核对实际入口、参数和输出。区分负责推理的完整程序与只读预测的计分函数或 CLI。
 将已确认的调用方式和独立标签来源写入 Rubric。可在隔离环境用小样验证计分，包括无效输出。
 
@@ -119,7 +128,7 @@ Frozen Reward 的托管评测沿用已批准快照与平台评分脚本。用户
 `dataset_config_path`、`evaluation_config_path`，参见
 [执行契约](references/command-node-pipeline.md)。
 
-需要 GPU 且提供查询工具时，提交前调用 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。无可用 GPU 时工具会持续重查，资源恢复后从返回的 `gpu` 列表选择 `gpu_product` 并继续当前任务。仅查询即时状态时传 `wait_for_available=false`。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
+Studio 工作流已选卡或仅用 CPU 时直接调用 `validate_workflow_dsl`，需要同时查看备选型号可传 `include_gpu_products=true`。写 DSL 前确需选卡时用 `get_available_gpu(purpose="workflow")`，跳过 Eval Jobs。平台 Eval Jobs 需要选卡时调用默认的 `get_available_gpu`，已知会话集群时传入完整的 `expected_cluster`。无可用 GPU 时工具会持续重查，资源恢复后从返回的 `gpu` 列表选择 `gpu_product` 并继续当前任务。仅查询即时状态时传 `wait_for_available=false`。返回的 `jobs` 表示平台 Eval Jobs 的访问状态。预检只读，Prepare 的基模评测通过 Studio Init 提交。
 独立 SDK 客户端可用 `client.get_gpu_info(available_only=True)` 查询当前集群，返回项的 `display_name` 对应 `gpu_product`。
 
 GPU 按任务实际需求选择：结合模型规模与精度、上下文长度、媒体分辨率和并发估算显存，

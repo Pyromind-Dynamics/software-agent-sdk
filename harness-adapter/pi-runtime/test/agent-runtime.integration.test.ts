@@ -167,6 +167,9 @@ for (const mode of ["stop", "repeat", "revise"]) {
       assert.match(JSON.stringify(body), /Local inference supports requests without credentials/);
       assert.match(JSON.stringify(body), /workers, timeout_seconds, max_retries = echomind_checkpoint_options\(config, len\(samples\), approved_generation\)/);
       assert.match(JSON.stringify(body), /ATIF-relative path without parent segments/);
+      assert.ok(JSON.stringify(body).includes(
+        "/evaluations/runs/{id}/atif and /evaluations/runs/{id}/atifs accept at most 50 ATIF files"
+      ));
       if (calls > 1) assert.match(JSON.stringify(body), /STOP/);
       sendText(response, stop && calls > 1 ? "STOP" : `print(${repeat ? 1 : calls})`);
     });
@@ -321,7 +324,12 @@ test("AgentSession resolves an uncovered workflow node through the knowledge ind
     else if (requests.length === 6) sendToolCall(response, "validate_workflow_dsl", {
       dsl_path: "public_data/workflow_canvas/workflow.py",
     }, "call-validate");
-    else sendText(response, "CustomCommandNode workflow generated and validated.");
+    else sendEvents(response, [
+      chunk({ role: "assistant" }, null),
+      chunk({ content: "CustomCommandNode workflow generated and validated." }, null),
+      chunk({}, "stop"),
+      { ...chunk({}, null), choices: [], usage: { prompt_tokens: 4300, completion_tokens: 20, total_tokens: 4320 } },
+    ]);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   context.after(() => server.close());
@@ -360,6 +368,7 @@ test("AgentSession resolves an uncovered workflow node through the knowledge ind
     model: {
       provider: "openai",
       id: "custom-chat-model",
+      context_window: 128000,
       api_key: "test-key",
       base_url: `http://127.0.0.1:${address.port}/v1`,
     },
@@ -395,6 +404,8 @@ test("AgentSession resolves an uncovered workflow node through the knowledge ind
   assert.equal(typeof finishedEvents[0]!.payload.checkpoint_entry_id, "string");
   const assistantStarts = events.filter((event) => event.kind === "message.started" && event.payload.role === "assistant");
   assert.equal(new Set(assistantStarts.map((event) => event.payload.message_id)).size, assistantStarts.length);
+  const lastAssistant = events.findLast(event => event.kind === "message.completed" && event.payload.role === "assistant");
+  assert.deepEqual(lastAssistant?.payload.context_usage, { context_window: 128000, tokens: 4320 });
   for (const start of assistantStarts) {
     const deltas = events.filter((event) => event.kind === "message.delta" && event.payload.message_id === start.payload.message_id);
     const completed = events.find((event) => event.kind === "message.completed" && event.payload.message_id === start.payload.message_id);

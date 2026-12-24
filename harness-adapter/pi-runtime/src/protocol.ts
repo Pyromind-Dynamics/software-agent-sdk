@@ -3,7 +3,7 @@ export const MAX_FRAME_BYTES = 1024 * 1024;
 const PLAN_DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
 // An RPC string may double the size of a serialized plan through JSON escaping.
 const MAX_PLAN_FRAME_BYTES = 2 * PLAN_DOCUMENT_MAX_BYTES + MAX_FRAME_BYTES;
-const PLAN_TOOLS = new Set(["set_preparation_plan", "set_iteration_plan", "record_plan_task"]);
+const PLAN_TOOLS = new Set(["set_preparation_plan", "set_iteration_plan", "plan_validate", "record_plan_task"]);
 const PLAN_NOTIFICATIONS = new Set(["project_start", "project_continue", "preparation_review"]);
 
 export type JsonPrimitive = string | number | boolean | null;

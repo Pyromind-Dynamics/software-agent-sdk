@@ -320,6 +320,29 @@ def test_init_template_stages_separate_inputs_once_locally(
             {**config.model_dump(), "operation": "inference"}
         )
     assert misplaced.value.errors()[0]["loc"] == ("operation",)
+    if not scored:
+        args: dict[str, Any] = dict(
+            source_path=str(source),
+            mapping={"user_prompt_field": "user_prompt", "media_field": "images"},
+            model_path=namespace["model_path"],
+            model_source=namespace["model_source"],
+            task_prompt=namespace["task_prompt"],
+            gpu_product=namespace["gpu_product"],
+            gpu_count=namespace["gpu_count"],
+        )
+        compact = evaluation.stage_prediction_init(**args)
+        assert compact["run_id"] != str(namespace["run_id"])
+        assert Path(compact["workflow_path"]).is_file()
+        assert Path(compact["replay_declaration_path"]).is_file()
+        generated = stage.call_args.args[0]
+        for field in ("dataset_config_path", "evaluation_config_path"):
+            assert json.loads(
+                Path(getattr(generated, field)).read_text()
+            ) == json.loads(Path(getattr(options, field)).read_text())
+        args["mapping"]["reference_field"] = "answer"
+        with pytest.raises(ValueError, match="inputs only"):
+            evaluation.stage_prediction_init(**args)
+        assert stage.call_count == 2
     network.assert_not_called()
 
 
@@ -474,3 +497,74 @@ def test_comparison_skill_example_waits_for_both_registered_reports():
     for candidate in candidates:
         assert eligible({candidate}) == []
     assert eligible(set(candidates)) == ["compare"]
+
+
+def test_stage_approved_iteration_score_from_mounted_init(tmp_path, monkeypatch):
+    root = tmp_path / ".pyromind-agent" / "session"
+    source = root / "public_data/init/runs/original/predictions.jsonl"
+    source.parent.mkdir(parents=True)
+    source.write_text('{"id":"sample","prediction":"ok"}')
+    (root / ".agents").symlink_to(ROOT / ".agents", target_is_directory=True)
+    monkeypatch.chdir(root)
+    network = Mock(side_effect=AssertionError("Staging must stay offline"))
+    monkeypatch.setattr(httpx.Client, "send", network)
+    monkeypatch.setattr(StudioClient, "create", network)
+    storage = "/" + str(source.relative_to(tmp_path))
+    binding = {
+        "approval_id": "approved",
+        "baseline_run_id": "original",
+        "predictions_path": storage,
+        "predictions_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "frozen_reward": {"directory": "/reward", "manifest_sha256": "a" * 64},
+        "validation": {"path": "/validation.jsonl", "sha256": "b" * 64},
+        "out_id": "signed-address",
+    }
+
+    def mounted(cls, path):
+        return cls(path, "/workspace/" + str(path.relative_to(tmp_path)))
+
+    monkeypatch.setattr(preparation.StagingDirectory, "mounted", classmethod(mounted))
+    monkeypatch.setattr(
+        evaluation,
+        "to_agent_storage_path",
+        lambda path: str(tmp_path / path.lstrip("/")),
+    )
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    monkeypatch.setenv("PYROMIND_ITERATION_BASELINE", json.dumps(binding))
+    with pytest.raises(PermissionError):
+        evaluation.stage_iteration_score(approval_id="stale")
+    manifest = source.with_name("run_manifest.json")
+    original = {"run_id": "original", "dataset_sha256": "b" * 64}
+    manifest.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match="generation evidence"):
+        evaluation.stage_iteration_score(approval_id="approved")
+    generation = dict(
+        workers=2,
+        max_tokens=300,
+        temperature=0.5,
+        timeout_seconds=90,
+        max_retries=1,
+        limit=0,
+    )
+    manifest.write_text(json.dumps({**original, "generation": generation}))
+    receipt = evaluation.stage_iteration_score(approval_id="approved")
+    workflow = Path(receipt["workflow_path"])
+    assert not workflow.is_absolute() and workflow.is_file()
+    assert Path(receipt["replay_declaration_path"]).is_file()
+    assert receipt["output_dir"] == "/workspace/" + str(
+        (root / workflow.parent).relative_to(tmp_path)
+    )
+    definition = json.loads(
+        (workflow.parent / "evaluation-definition.json").read_bytes()
+    )
+    assert workflows.matches_iteration_baseline(definition)
+    assert definition["source_manifest"]["evaluations"][0]["generation"] == generation
+    assert (
+        definition["source_manifest"]["datasets"]["validation"] == binding["validation"]
+    )
+    assert "signed-address" not in str(receipt)
+    source.write_text("changed")
+    with pytest.raises(ValueError, match="predictions changed"):
+        evaluation.stage_iteration_score(approval_id="approved")
+    assert len(list(workflow.parent.parent.iterdir())) == 1
+    network.assert_not_called()

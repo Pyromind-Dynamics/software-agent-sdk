@@ -9,6 +9,11 @@ import json
 from pyromind_common.platform.paths import platform_skills_root
 
 
+# /evaluations/runs/{id}/atif and /evaluations/runs/{id}/atifs cap the
+# registered preview, never the number of samples scored or stored.
+MAX_ATIF_PREVIEW_FILES = 50
+
+
 def frozen_checkpoint_script(
     binding: dict[str, str],
     *,
@@ -524,8 +529,8 @@ _METRICS = r"""            "num_samples": count,
     )
     selected = []
     remaining = 50_000_000
-    for i in range(min(50, count)):
-        path = paths[round(i * (count - 1) / max(1, min(50, count) - 1))]
+    for i in range(min(__ATIF_LIMIT__, count)):
+        path = paths[round(i * (count - 1) / max(1, min(__ATIF_LIMIT__, count) - 1))]
         size = path.stat().st_size
         if size <= min(20_000_000, remaining):
             selected.append(path)
@@ -557,4 +562,4 @@ def main(binding):
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
     run(echomind_read_runner_config(args.config), binding)
-"""
+""".replace("__ATIF_LIMIT__", str(MAX_ATIF_PREVIEW_FILES))

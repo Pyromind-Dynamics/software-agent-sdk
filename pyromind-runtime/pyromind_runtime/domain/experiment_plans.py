@@ -141,6 +141,14 @@ class PlanInput(ContractModel):
 
 
 class PlanOutput(ContractModel):
+    training_split: Literal["train", "val", "test"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Reader split supplied by this Dataset output to downstream "
+            "Train tasks. Omit for raw inputs and reports."
+        ),
+    )
     name: str = Field(min_length=1)
     description: str = ""
     kind: ArtifactKind | None = Field(

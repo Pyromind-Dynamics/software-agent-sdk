@@ -11,7 +11,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import httpx
@@ -28,6 +28,7 @@ from pyromind_common.platform.evaluation_core import (
     EvaluationConfig,
     EvaluationOptions,
     EvaluationProductsOptions,
+    GenerationOptions,
     InferenceOptions,
     PredictionEvaluationOptions,
     ValidationSelection,
@@ -161,6 +162,140 @@ def _score_environment(reward: dict[str, Any], mount_path: Path) -> str | None:
     return runtime_environment_prefix(
         sorted(dataflow_environment(profile)), profile=profile
     )
+
+
+def stage_prediction_init(
+    *,
+    source_path: str,
+    mapping: dict[str, Any],
+    model_path: str,
+    model_source: dict[str, Any],
+    task_prompt: str,
+    gpu_product: str,
+    gpu_count: int,
+    generation: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Stage one mounted prediction-only Init. No credentials, validation or submit."""
+    root = Path.cwd()
+    run = uuid4()
+    base = root / "public_data" / "init"
+    inputs = base / "inputs" / str(run)
+    staging = StagingDirectory.mounted(base / "runs" / str(run))
+    dataset = DatasetMapping.model_validate(mapping)
+    if dataset.reference_field is not None:
+        raise ValueError("Prediction Init takes inputs only. Omit reference_field")
+    with Path(source_path).open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    config = EvaluationConfig.model_validate(
+        {
+            "mode": "baseline_predictions",
+            "task_prompt": task_prompt,
+            "baseline_dataset_sha256": digest,
+            "model_source": model_source,
+            **({"generation": generation} if generation is not None else {}),
+        }
+    )
+    inputs.mkdir(parents=True)
+    options = EvaluationOptions.model_validate(
+        {
+            "operation": "inference",
+            "input_path": source_path,
+            "model_path": model_path,
+            "gpu_product": gpu_product,
+            "gpu_count": gpu_count,
+            "dataset_config_path": str(
+                (inputs / "dataset_config.json").relative_to(root)
+            ),
+            "evaluation_config_path": str(
+                (inputs / "evaluation_config.json").relative_to(root)
+            ),
+        }
+    )
+    for name, obj in (("dataset_config", dataset), ("evaluation_config", config)):
+        (inputs / f"{name}.json").write_text(obj.model_dump_json(), encoding="utf-8")
+    staged = stage_evaluation(
+        options,
+        files=LocalFiles(root),
+        staging=staging,
+        run_id=run,
+        runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+    )
+    if staged.replay_declaration_path is None:
+        raise ValueError("Missing staged replay declaration")
+    return {
+        "run_id": str(run),
+        "name": staged.name,
+        "workflow_path": str(staged.workflow_path.relative_to(root)),
+        "replay_declaration_path": str(staged.replay_declaration_path),
+    }
+
+
+def stage_iteration_score(*, approval_id: str) -> dict[str, str]:
+    """Stage only the bound Init predictions. Never validate or submit a workflow."""
+    binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
+    if (
+        not approval_id
+        or binding.get("approval_id") != approval_id
+        or not binding.get("frozen_reward")
+        or not binding.get("validation")
+    ):
+        raise PermissionError("A matching approved iteration baseline is required")
+    root = Path.cwd()
+    source = Path(to_agent_storage_path(binding["predictions_path"]))
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != binding.get(
+            "predictions_sha256"
+        ):
+            raise ValueError("Init predictions changed after approval")
+    original = json.loads(source.with_name("run_manifest.json").read_bytes())
+    generation = original.get("generation")
+    if (
+        original.get("run_id") != binding.get("baseline_run_id")
+        or original.get("dataset_sha256") != binding["validation"]["sha256"]
+        or not isinstance(generation, dict)
+        or not GenerationOptions.model_fields.keys() <= generation.keys()
+    ):
+        raise ValueError("Init manifest lacks matching generation evidence")
+    GenerationOptions.model_validate(generation, strict=True)
+    run = uuid4()
+    staging = StagingDirectory.mounted(root / "public_data/init/scores" / str(run))
+    manifest = {
+        "schema_version": 2,
+        "datasets": {"validation": binding["validation"]},
+        "evaluations": [
+            {
+                "role": "baseline",
+                "step": 0,
+                "dataset_role": "validation",
+                "record_format": "inference_prediction",
+                "generation": generation,
+                "path": binding["predictions_path"],
+                "sha256": binding["predictions_sha256"],
+            }
+        ],
+    }
+    local = staging.write("source_manifest.json", json.dumps(manifest).encode())
+    staged = stage_evaluation(
+        EvaluationOptions(
+            operation="score",
+            input_path=binding["predictions_path"],
+            source_manifest_path=str(local.relative_to(root)),
+        ),
+        files=LocalFiles(root),
+        staging=staging,
+        runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
+        run_id=run,
+        frozen_reward=binding["frozen_reward"],
+    )
+    if staged.replay_declaration_path is None:
+        raise ValueError("Missing staged replay declaration")
+    return {
+        "run_id": str(run),
+        "name": staged.name,
+        "workflow_path": str(staged.workflow_path.relative_to(root)),
+        "replay_declaration_path": str(staged.replay_declaration_path),
+        "output_dir": staging.storage,
+    }
 
 
 def stage_evaluation(

@@ -1,4 +1,5 @@
 import json
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -538,3 +539,12 @@ def test_text_identity_preserves_literal_special_tag_text(tmp_path):
     assert _verifier()["verify_existing_splits"](
         {"train": path}, tmp_path, train_fields=fields, split_unit="record"
     )
+
+
+def test_flat_reader_error_identifies_missing_answer_mapping():
+    validate = runpy.run_path(str(VERIFIER))["validate_train_fields"]
+    fields = {"user_prompt_field": "prompt", "image_field": "images"}
+    with pytest.raises(ValueError, match="train_fields.assistant_response_field"):
+        validate(fields)
+    validate({**fields, "assistant_response_field": "answer"})
+    validate({"messages_field": "messages"})

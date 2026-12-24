@@ -4,11 +4,15 @@ import json
 import pytest
 
 from harness_adapter.pi_adapter import PiAdapter
-from harness_adapter.pi_adapter.adapter import _PiSession, _plan_tool_result
+from harness_adapter.pi_adapter.adapter import (
+    _PiSession,
+    _plan_tool_result,
+)
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
 from harness_adapter.pi_adapter.protocol import encode_frame
 from pyromind_runtime.application.plan_execution import (
     PLAN_PATH,
+    plan_executions,
     read_plan_tasks,
     validate_plan_write,
 )
@@ -102,6 +106,57 @@ def test_reject_shadowed_fields_on_write_but_read_legacy_history(project):
     assert read_plan_tasks(text, project)[0]["verified_outputs"] == {}
     with pytest.raises(ValueError, match=r"\$.tasks\[0\].id"):
         validate_plan_write('{"tasks":[{"id":"data","id":"train"}]}')
+
+
+@pytest.mark.parametrize("encoded", [True, False])
+def test_unsubmitted_train_block_carries_validated_evidence(project, snapshot, encoded):
+    action = {
+        "status": "check_failed",
+        "reason": "Review reader",
+        "evidence": "missing answer",
+    }
+    task = project.plan.tasks[1].model_copy(update={"kind": "train_run"})
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": (task,)})}
+    )
+
+    def record(value):
+        update = PlanTaskUpdate.model_validate(
+            dict(
+                task_id="train",
+                plan_sequence=2,
+                business_status="blocked",
+                next_action=json.dumps(value) if encoded else value,
+            )
+        )
+        return update_plan_task(None, project, snapshot, update)
+
+    requirement = "Verify completion mapping before submitting GRPO."
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"constraints": (requirement,)})}
+    )
+    required = {**action, "status": "required_check", "evidence": requirement}
+    assert record(required)[1]["next_action"] == required
+    with pytest.raises(ValueError, match="approved text alone"):
+        record({**required, "evidence": f'Plan: "{requirement}" Preview missing.'})
+    assert (
+        "exact approved"
+        in PlanTaskUpdate.model_json_schema()["$defs"]["TrainBlock"]["properties"][
+            "evidence"
+        ]["description"]
+    )
+
+    text, receipt = record(action)
+    assert receipt["next_action"] == action
+    rows = read_plan_tasks(text, project)
+    assert rows[0]["next_action"] == action
+    [run] = plan_executions(project, rows)
+    assert run.waiting_reason == action["reason"]
+    restored = ExperimentExecutionView.model_validate_json(run.model_dump_json())
+    assert restored.train_block and restored.train_block.model_dump() == action
+    for bad in ({"status": "unknown"}, {"evidence": " "}, {"status": "required_check"}):
+        with pytest.raises(ValueError):
+            record({**action, **bad})
 
 
 def test_updates_are_bound_to_the_current_attempt_and_receipt(project, snapshot):
@@ -231,3 +286,41 @@ async def test_main_tool_serializes_independent_task_updates(
     session.config["tool_allowlist"] = ["read"]
     with pytest.raises(PermissionError):
         await patch("data")
+
+
+def test_training_wait_hint_only_for_dependent_work(project, snapshot):
+    (run,) = snapshot.experiment_executions
+    (job,) = snapshot.external_tasks
+    snapshot = snapshot.model_copy(
+        update={
+            "experiment_executions": (
+                run.model_copy(
+                    update={"stage_id": "tr", "task_id": "train", "state": "running"}
+                ),
+            ),
+            "external_tasks": (
+                job.model_copy(update={"kind": "workflow_run", "status": "running"}),
+            ),
+        }
+    )
+    update = PlanTaskUpdate(
+        task_id="train", plan_sequence=2, business_status="in_progress"
+    )
+    assert (
+        "await_training_callback"
+        not in update_plan_task(None, project, snapshot, update)[1]
+    )
+    train = project.plan.tasks[1]
+    only = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": (train,)})}
+    )
+    content, receipt = update_plan_task(None, only, snapshot, update)
+    assert receipt["await_training_callback"] is True
+    assert "await_training_callback" not in content
+    finished = snapshot.model_copy(
+        update={"external_tasks": (job.model_copy(update={"kind": "workflow_run"}),)}
+    )
+    assert (
+        "await_training_callback"
+        not in update_plan_task(None, only, finished, update)[1]
+    )

@@ -882,6 +882,12 @@ def project_task_out_id(
         )
     out_id = matches[0].out_ids.get(task_kind)
     if not out_id or not out_id.strip():
+        if task_kind == "train_run" and matches[0].out_ids.get("workflow_run"):
+            raise ValueError(
+                "train_run is a plan kind. For Train, use project_task_out_id "
+                "with task_kind='workflow_run' and the same project_id, task_id "
+                "and attempt. This lookup created no Studio task."
+            )
         raise ValueError("Project task has no recorded association for this task_kind")
     return out_id
 
@@ -1182,6 +1188,21 @@ def submit_workflow(
             os.environ.get("PYROMIND_TASK_CONTEXTS", "{}")
         )
     )
+    # Init staging returns a run UUID, not the callback address. Only this
+    # conversation's own Init can resolve that UUID to its evaluation context.
+    if (
+        not executions
+        and (owner := os.environ.get("PYROMIND_PREPARATION_CONVERSATION_ID"))
+        and out_id not in addresses.values()
+        and (init := init_inference(workflow.get("nodes"), owner))
+        and out_id == init.run_id
+    ):
+        if not (address := addresses.get("evaluation", "").strip()):
+            raise ValueError(
+                "Init requires PYROMIND_TASK_CONTEXTS['evaluation']. "
+                "The staged run_id cannot receive callbacks."
+            )
+        out_id = address
     if "workflow_debug" in addresses:
         test_mode = any(
             isinstance(item, dict) and item.get("execution_mode") == "test"
@@ -1234,6 +1255,18 @@ def submit_workflow(
                 )
         _check_dataset_sample(workflow, dataset_sample_dir)
     if execution is not None and execution.requires_checkpoint_watch:
+        if not has_checkpoint_trainer(workflow) and any(
+            node.get("data", {}).get("nodeType") == "ModelValidateGRPODataloaderNode"
+            for node in workflow.get("nodes", [])
+        ):
+            raise ValueError(
+                "GRPO reader validation cannot use Train's callback. For an "
+                "authorized standalone check, validate_workflow_dsl(test_mode=True) "
+                "then submit_validated_workflow with PYROMIND_TASK_CONTEXTS"
+                "['workflow_debug'] and DebugBudget.load(Path(os.environ"
+                "['PYROMIND_DEBUG_STATE_PATH'])). Verify actual mappings before "
+                "training. Keep the Train attempt and Watch unchanged."
+            )
         if execution.checkpoint_directory is None:
             raise ValueError(
                 "Register the Eval checkpoint watch before starting training"
@@ -1721,7 +1754,9 @@ def submit_validated_workflow(
     init_purpose: Literal["training_plan", "evaluation_only"] = "training_plan",
     init_task_prompt: str | None = None,
 ) -> TrainingTaskCreateResponse:
-    """Submit the exact validated definition once, with its execution context."""
+    """Submit once. For Prepare Init, use PYROMIND_TASK_CONTEXTS['evaluation']
+    as out_id. The staged run_id identifies files, not the Studio callback.
+    """
     path = Path(validated_workflow_path)
     workflow = parse_validation_receipt(
         path, path.read_bytes(), debug=budget is not None

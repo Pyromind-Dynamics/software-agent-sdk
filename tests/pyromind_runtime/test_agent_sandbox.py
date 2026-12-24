@@ -892,3 +892,68 @@ async def test_failed_sdk_prewarm_can_retry_on_demand(platform, monkeypatch):
     assert await manager.sdk_python(context, files) == "/opt/sdk/python"
     assert setup.call_count == 2
     await manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "code"),
+    [
+        ("mkdir: No space left on device", "ENOSPC"),
+        ("[Errno 122] Disk quota exceeded", "EDQUOT"),
+        ("Permission denied", None),
+    ],
+)
+async def test_workspace_capacity_failure_is_safe_and_not_retried(
+    platform, monkeypatch, caplog, diagnostic, code
+):
+    manager, _, client, session = platform
+    context, files = session()
+    error = agent_sandbox.AgentSetupCommandError(
+        1, stderr="private-command " + diagnostic
+    )
+    prepare = Mock(side_effect=error)
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", prepare)
+    with pytest.raises(AgentSandboxUnavailable) as failed:
+        await manager.workspace(context, files)
+    message = str(failed.value)
+    assert prepare.call_count == client.connect.await_count == 1
+    assert "private-command" not in message + caplog.text + repr(error)
+    if code:
+        assert f"storage_error={code}" in message
+        assert "Stop sandbox calls" in message
+    else:
+        assert "storage_error=" not in message
+    await manager.shutdown()
+
+
+@pytest.mark.parametrize("recovery", ["turn", "refresh", "expiry"])
+async def test_sibling_tools_share_quota_failure_only_within_turn(
+    platform, monkeypatch, recovery
+):
+    manager, _, client, session = platform
+    context, files = session()
+    files.save_inflight({"run_id": "turn-1"})
+    clock = Mock(return_value=10.0)
+    monkeypatch.setattr(agent_sandbox, "monotonic", clock)
+    prepare = Mock(
+        side_effect=[
+            agent_sandbox.AgentSetupCommandError(1, stderr="Disk quota exceeded"),
+            None,
+        ]
+    )
+    monkeypatch.setattr(agent_sandbox, "prepare_actor_workspace", prepare)
+    results = await asyncio.gather(
+        *(manager.workspace(context, files) for _ in range(4)), return_exceptions=True
+    )
+    assert all(
+        isinstance(item, AgentSandboxUnavailable) and "EDQUOT" in str(item)
+        for item in results
+    )
+    assert prepare.call_count == client.connect.await_count == 1
+    if recovery == "turn":
+        files.save_inflight({"run_id": "turn-2"})
+    if recovery == "expiry":
+        clock.return_value = 56.0
+    await manager.ensure(context, files, refresh=recovery == "refresh")
+    assert prepare.call_count == client.connect.await_count == 2
+    assert files.load_sandbox()["workspace_ready"]
+    await manager.shutdown()

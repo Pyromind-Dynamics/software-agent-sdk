@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,6 +19,9 @@ from typing import Any, Literal, cast
 import httpx
 from filelock import FileLock
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.token import TokenError
 
 from harness_adapter.pi_adapter import sdk_reads
 from harness_adapter.pi_adapter.actor_workspace import ActorStartupUnconfirmed
@@ -43,10 +47,15 @@ from harness_adapter.version_tools import (
 )
 from harness_adapter.workflow_validation import check_workflow_resources
 from pyromind_common.platform.auth import parse_auth_token_from_cookie_header
+from pyromind_common.platform.checkpoint_graph import (
+    checkpoint_producer,
+    has_checkpoint_trainer,
+)
 from pyromind_common.platform.credentials import (
     WORB_API_KEY_ENV,
     is_dataset_key_parameter,
 )
+from pyromind_common.platform.evaluation_jobs import evaluation_sdk_failure
 from pyromind_common.platform.workflows import parse_validation_receipt
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
@@ -103,7 +112,10 @@ from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
     platform_cluster_target,
 )
-from pyromind_common.tools.utils.pyromind_api_client import AccessKeyExchangeError
+from pyromind_common.tools.utils.pyromind_api_client import (
+    AccessKeyExchangeError,
+    invalidate_cached_api_key,
+)
 from pyromind_common.tools.utils.workspace_files import read_workspace_text
 from pyromind_common.tools.workflow.inspect_workflow_task import InspectWorkflowTaskTool
 from pyromind_common.tools.workflow.task_submission import (
@@ -130,6 +142,7 @@ from pyromind_runtime.domain.storage_paths import resolve_conversation_storage_p
 from pyromind_runtime.domain.task_correlation import TaskOrigin
 from pyromind_runtime.domain.versions import VersionToolRequest
 from pyromind_runtime.ports.harness import ResourceReporter
+from pyromind_runtime.ports.observability import tool_timings
 
 
 _STORAGE_COOKIE_SECRET = "PYROMIND_STORAGE_AUTH_COOKIE"
@@ -411,6 +424,25 @@ class ToolExecutionContext:
             )
 
 
+def _managed_checkpoint_hint(details: dict[str, Any]) -> str | None:
+    # Structural validation is also used outside managed Train. Only advise
+    # here. The signed SDK context enforces Watch constraints at submission.
+    response = details.get("raw_response")
+    data = response.get("data") if isinstance(response, dict) else None
+    graph = data.get("workflow") if isinstance(data, dict) else None
+    if not isinstance(graph, dict):
+        return None
+    try:
+        if has_checkpoint_trainer(graph):
+            checkpoint_producer(graph)
+    except ValueError as exc:
+        return f"Before managed checkpoint evaluation: {exc}."
+    except (AttributeError, KeyError, TypeError):
+        # The publication path handles incomplete validation receipts.
+        return None
+    return None
+
+
 def _legacy_task_associations(context: ToolExecutionContext) -> list[dict[str, str]]:
     root = context.workspace_root.parent / TASK_ASSOCIATION_DIRNAME
     try:
@@ -657,6 +689,47 @@ RuntimeResourceProposer = Callable[
 _RUNTIME_RESOURCE_PROPOSAL_TOOL = "propose_runtime_resources"
 
 
+def with_sdk_auth_retry[T](
+    actor: RequestContext,
+    client: PyroMindAPIClient,
+    operation: Callable[[PyroMindAPIClient], T],
+    *,
+    rejected: Callable[[T], bool] | None = None,
+) -> T:
+    """Retry one read or receipt-protected operation under the original identity."""
+    token = _auth_token(actor)
+    if not token:
+        return operation(client)
+    headers = _forward_headers(actor, include_cookie=True)
+    env, cluster = platform_cluster_target(actor.x_cluster)
+    with ExitStack() as stack:
+        for attempt in range(2):
+            try:
+                result = operation(client)
+            except (TokenError, PyroMindAPIError) as error:
+                if evaluation_sdk_failure(error, "sdk").get("http_status") != 401:
+                    raise
+                invalidate_cached_api_key(env, token, headers, client.studio.api_key)
+                if attempt:
+                    raise
+            else:
+                if rejected is None or not rejected(result):
+                    return result
+                invalidate_cached_api_key(env, token, headers, client.studio.api_key)
+                if attempt:
+                    return result
+            client = stack.enter_context(
+                create_workflow_api_client(
+                    env=env,
+                    cluster=cluster,
+                    auth_token=token,
+                    headers=headers,
+                    cache_access_key=True,
+                )
+            )
+    raise AssertionError("unreachable")
+
+
 class PyromindBusinessToolHost:
     """Expose Pyromind business executors through Pi's JSONL bridge."""
 
@@ -816,9 +889,14 @@ class PyromindBusinessToolHost:
             if client.studio.cluster != actor.x_cluster:
                 raise PermissionError("SDK read cluster mismatch")
             ready = time.monotonic()
-            data = sdk_reads.read_platform(client, request)
+
+            def read(sdk: PyroMindAPIClient) -> str:
+                data = sdk_reads.read_platform(sdk, request)
+                return sdk_reads.bounded_output(data, sdk.studio.api_key)
+
+            text = with_sdk_auth_retry(actor, client, read)
             finished = time.monotonic()
-            return sdk_reads.bounded_output(data, client.studio.api_key), {
+            return text, {
                 "credentials": round((ready - started) * 1000),
                 "platform": round((finished - ready) * 1000),
             }
@@ -1075,47 +1153,54 @@ class PyromindBusinessToolHost:
         if name == ProductVersionsTool.name:
             if self.version_call is None:
                 raise ValueError("version management is unavailable")
-            try:
-                action = ProductVersionsAction.model_validate(arguments)
-                params = action.arguments
-                if action.action == "bind_execution_metadata":
-                    params = await asyncio.to_thread(
-                        _execution_metadata_arguments, params, context
+            with tool_timings() as timings:
+                try:
+                    action = ProductVersionsAction.model_validate(arguments)
+                    params = action.arguments
+                    if action.action == "bind_execution_metadata":
+                        params = await asyncio.to_thread(
+                            _execution_metadata_arguments, params, context
+                        )
+                    result = await self.version_call(
+                        context.conversation_id,
+                        VersionToolRequest(action=action.action, arguments=params),
+                        action.command_id,
+                        context.request_context,
                     )
-                result = await self.version_call(
-                    context.conversation_id,
-                    VersionToolRequest(action=action.action, arguments=params),
-                    action.command_id,
-                    context.request_context,
-                )
-                return BusinessToolResult(
-                    is_error=False,
-                    content=[
-                        {"type": "text", "text": json.dumps(result, ensure_ascii=False)}
-                    ],
-                    details=result,
-                ).as_dict()
-            except (ValueError, PermissionError) as exc:
-                return BusinessToolResult(
-                    is_error=True,
-                    content=[
-                        {
-                            "type": "text",
-                            "text": (
-                                "Invalid version operation arguments: "
-                                + "; ".join(
-                                    f"{'.'.join(map(str, item['loc']))}: {item['msg']}"
-                                    for item in exc.errors(
-                                        include_input=False, include_url=False
+                    return BusinessToolResult(
+                        is_error=False,
+                        content=[
+                            {
+                                "type": "text",
+                                "text": json.dumps(result, ensure_ascii=False),
+                            }
+                        ],
+                        details={**result, "timings_ms": timings}
+                        if timings
+                        else result,
+                    ).as_dict()
+                except (ValueError, PermissionError) as exc:
+                    return BusinessToolResult(
+                        is_error=True,
+                        content=[
+                            {
+                                "type": "text",
+                                "text": (
+                                    "Invalid version operation arguments: "
+                                    + "; ".join(
+                                        f"{'.'.join(map(str, item['loc']))}: "
+                                        f"{item['msg']}"
+                                        for item in exc.errors(
+                                            include_input=False, include_url=False
+                                        )
                                     )
                                 )
-                            )
-                            if isinstance(exc, ValidationError)
-                            else str(exc),
-                        }
-                    ],
-                    details={},
-                ).as_dict()
+                                if isinstance(exc, ValidationError)
+                                else str(exc),
+                            }
+                        ],
+                        details={"timings_ms": timings} if timings else {},
+                    ).as_dict()
         if name == "submit_workflow":
             if self._workflow_preparer is None:
                 raise ValueError("workflow submission is unavailable")
@@ -1205,6 +1290,8 @@ class PyromindBusinessToolHost:
                 and origin.type == "main"
                 and raw["details"].get("valid") is True
             ):
+                if hint := _managed_checkpoint_hint(raw["details"]):
+                    raw["content"].append({"type": "text", "text": "\n" + hint})
                 publish_started = time.monotonic()
                 artifact = await self._publish_validated_workflow(
                     raw["details"], context

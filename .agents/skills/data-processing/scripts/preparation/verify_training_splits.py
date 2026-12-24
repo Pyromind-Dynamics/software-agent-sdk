@@ -711,7 +711,11 @@ def validate_train_fields(fields: dict[str, str]) -> None:
         and "messages_field" not in fields
         and "assistant_response_field" not in fields
     ):
-        raise ValueError("Flat reader requires an answer field")
+        raise ValueError(
+            "Flat reader requires an answer field. Set "
+            "training_data.train_fields.assistant_response_field to the existing "
+            "answer column, or use messages_field for message records."
+        )
 
 
 def validate_source_fields(fields: dict[str, str]) -> None:

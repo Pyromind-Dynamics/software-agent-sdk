@@ -11,6 +11,7 @@ import type {
 import { readAgentFile, writeAgentFile, type AgentSandbox } from "./sandbox-agent.js";
 import type { SandboxReadMirror } from "./sandbox-paths.js";
 import { ActorRequestError, actorFileUrl, actorRequest, runActorCommand } from "./sandbox-actor.js";
+import { type JsonObject } from "./protocol.js";
 import { bounded } from "./terminal-channel.js";
 
 /** Endpoint bundle handed to the runner by the control plane on demand. */
@@ -533,6 +534,38 @@ export function detectImageMimeType(buffer: Buffer): string | undefined {
   return IMAGE_MAGIC.find((candidate) => candidate.matches(buffer))?.mimeType;
 }
 
+type ValidatePlan = (content: string, taskUpdate?: JsonObject) => Promise<unknown>;
+
+// Pi serializes file mutations for the same path. Read the current ledger inside
+// that queue, and never let a compact update reach storage as a replacement.
+export async function resolvePlanWrite(
+  content: string, readCurrent: () => Promise<Buffer>, validate?: ValidatePlan,
+): Promise<string> {
+  let input: unknown;
+  try { input = JSON.parse(content); }
+  catch { throw new Error("The workflow plan is incomplete or invalid JSON. Use a compact task_update or a precise edit."); }
+  if (isRecord(input) && "task_update" in input) {
+    if (!validate || !isRecord(input.task_update) || Object.keys(input).length !== 1) {
+      throw new Error("Provide only a task_update object for an initialized workflow plan.");
+    }
+    // Only a definite missing path permits creation. A timeout, permission
+    // error, generic 404 or empty file must never reset an existing ledger.
+    const original = await readCurrent().catch((error: unknown) => {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (original?.length === 0) throw new Error("Empty workflow plan. Inspect before repairing.");
+    if (original && original.length > 1024 * 1024) throw new Error("Workflow plan exceeds 1 MiB");
+    const result = await validate(original?.toString("utf8") ?? "", input.task_update as JsonObject);
+    if (!isRecord(result) || typeof result.content !== "string" || !result.content) {
+      throw new Error("No validated workflow plan returned. The ledger was not changed.");
+    }
+    return result.content;
+  }
+  await validate?.(content);
+  return content;
+}
+
 export interface SandboxFileOperations {
   read: ReadOperations;
   write: WriteOperations;
@@ -563,7 +596,7 @@ export function createSandboxFileOperations(
   client: SandboxFileClientLike,
   mirror?: SandboxReadMirror,
   signal?: AbortSignal,
-  validatePlan?: (content: string) => Promise<unknown>,
+  validatePlan?: ValidatePlan,
 ): SandboxFileOperations {
   let cached: { path: string; buffer: Buffer } | undefined;
   const readBytes = async (path: string): Promise<Buffer> => {
@@ -598,12 +631,7 @@ export function createSandboxFileOperations(
   const writeFile = async (path: string, content: string): Promise<void> => {
     const isPlan = isWorkflowPlan(path);
     if (isPlan) {
-      try {
-        JSON.parse(content);
-      } catch {
-        throw new Error("The workflow plan is incomplete or invalid JSON. Read the plan and write a complete document.");
-      }
-      await validatePlan?.(content);
+      content = await resolvePlanWrite(content, () => client.read(path, 1024 * 1024 + 1, signal), validatePlan);
     }
     signal?.throwIfAborted();
     await client.write(path, content, signal);

@@ -640,6 +640,7 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
     assert isinstance(adapter, FakeAdapter)
     notification = adapter.external_task_notifications[-1][1]
     assert notification.task_id == "training-1"
+    assert notification.stage_kind == "train"
     assert notification.blocks_origin_turn is False
 
 

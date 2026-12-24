@@ -21,6 +21,29 @@ const REPEATED_RESULT_NOTICE =
 const REPEATED_RESULT_NOTICE_AT = 2;
 const REPEATED_CALL_BLOCK_AT = 3;
 
+// A corrected request may have very different arguments but still fail at the
+// same boundary. Coach on the second failure, never reject a changed request.
+function recoveryHint(tool: string, operation: unknown): string | undefined {
+  switch (tool) {
+    case "studio_task_status":
+      return "Check the bound ID or wait for the original callback. Do not resubmit.";
+    case "eval_inspect":
+      return "Copy one Eval attempt_id or run_id from checkpoint_status.";
+    case "plan_validate":
+    case "set_preparation_plan":
+    case "set_iteration_plan":
+      return "Two plan calls failed. Reconcile both errors before retrying. Check plan nesting, entry_task_id, stage kinds and the fixed Init binding against the latest context. Reuse current evidence and change only the failing inputs.";
+    case "sdk_query":
+      if (operation === "get_task" || operation === "inspect_workflow_task")
+        return "Two task lookups failed. Reuse the callback or check bound Studio task IDs in context. Do not guess IDs or resubmit.";
+      break;
+    case "run_checkpoint_eval":
+      if (operation === "inspect")
+        return "Two inspections failed. Use an existing attempt_id from checkpoint_status. Do not substitute a task ID or training_run.";
+  }
+  return undefined;
+}
+
 /**
  * Polling tools report the same state until an external task moves on, so an
  * unchanged answer is expected rather than a stalled search.
@@ -40,6 +63,7 @@ const INVALID_ARGUMENTS_BLOCK_REASON =
 interface CallOutcome {
   digest: string;
   repeats: number;
+  failed: boolean;
 }
 
 type ObservationBlock = TextContent | ImageContent;
@@ -94,27 +118,41 @@ function isArgumentError(
 
 export function createNoProgressGuardExtension(
   recorder?: ObservationRecorder,
+  echomind = false,
 ): InlineExtension {
   return (pi) => {
     const outcomes = new Map<string, CallOutcome>();
     const blockedCalls = new Set<string>();
     const invalidCalls = new Set<string>();
+    let priorFailure: string | undefined;
+    if (echomind) pi.on("agent_start", () => {
+      // A callback or user request can introduce new receipts even when the
+      // tool arguments have not changed since the preceding run.
+      outcomes.clear();
+      blockedCalls.clear();
+      invalidCalls.clear();
+      priorFailure = undefined;
+    });
 
     pi.on("tool_call", (event) => {
       const key = callKey(event.toolName, event.input);
       const unguarded = UNGUARDED_TOOLS.has(event.toolName);
+      const outcome = outcomes.get(key);
+      const plan = event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan" || event.toolName === "plan_validate";
+      const limit = echomind && plan && outcome?.failed ? 2 : REPEATED_CALL_BLOCK_AT;
       const invoke = () => {
         if (unguarded) return undefined;
         if (invalidCalls.has(key)) {
           blockedCalls.add(event.toolCallId);
           return { block: true, reason: INVALID_ARGUMENTS_BLOCK_REASON };
         }
-        const outcome = outcomes.get(key);
-        if (outcome === undefined || outcome.repeats < REPEATED_CALL_BLOCK_AT) {
+        if (outcome === undefined || outcome.repeats < limit) {
           return undefined;
         }
         blockedCalls.add(event.toolCallId);
-        return { block: true, reason: BLOCK_REASON };
+        return { block: true, reason: limit === 2
+          ? "This plan already failed twice with the same result. Correct the reported issue or obtain new evidence before resubmitting."
+          : BLOCK_REASON };
       };
       return recorder
         ? recorder.hook(
@@ -125,7 +163,7 @@ export function createNoProgressGuardExtension(
               tool_call_id: event.toolCallId,
               unguarded,
               prior_repeats: outcomes.get(key)?.repeats ?? 0,
-              block_at: REPEATED_CALL_BLOCK_AT,
+              block_at: limit,
             },
             event.toolCallId,
             invoke,
@@ -135,18 +173,28 @@ export function createNoProgressGuardExtension(
 
     pi.on("tool_result", (event) => {
       const key = callKey(event.toolName, event.input);
-      const digest = digestObservation(event.content);
-      const priorRepeats = outcomes.get(key)?.digest === digest
-        ? outcomes.get(key)!.repeats
-        : 0;
+      // Observation time changes on every read. Keep status, evidence, cursors and
+      // the artifact text itself in the comparison.
+      const snapshot = isRecord(event.details) && typeof event.details.observed_at === "string" &&
+        ["studio_task_status", "eval_inspect", "artifact_read", "plan_validate"].includes(event.toolName);
+      const digest = digestObservation(snapshot ? event.content.map(block => block.type === "text"
+        ? { ...block, text: block.text.replace(/"observed_at":"[^"]+",/, "") } : block) : event.content);
       const unguarded = UNGUARDED_TOOLS.has(event.toolName);
       const details = isRecord(event.details) ? event.details : undefined;
       const failed = event.isError || details?.resultCategory === "failure";
+      const prior = outcomes.get(key);
+      const priorRepeats = prior?.digest === digest && prior.failed === failed ? prior.repeats : 0;
       const retryable = failed && details?.retryable === true;
       const workspaceChanged = !failed && details?.workspace_changed === true;
       const invalid = details?.invalid_arguments === true || isArgumentError(failed, event.content);
       const addNotice = !blockedCalls.has(event.toolCallId) && !unguarded &&
         !retryable && !workspaceChanged && !invalid && priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT;
+      const failure = echomind && failed && !retryable && !blockedCalls.has(event.toolCallId)
+        ? recoveryHint(event.toolName, event.input.operation) : undefined;
+      const operation = event.toolName + ":" + String(event.input.operation ?? "");
+      const hint = failure && priorFailure === operation ? failure : undefined;
+      priorFailure = failure ? operation : undefined;
+      const notice = hint ?? (addNotice ? REPEATED_RESULT_NOTICE : undefined);
       const invoke = () => {
         const blocked = blockedCalls.delete(event.toolCallId);
         if (retryable) {
@@ -159,19 +207,13 @@ export function createNoProgressGuardExtension(
           outcomes.clear();
           return undefined;
         }
-        if (invalid) {
-          invalidCalls.add(key);
-          return undefined;
-        }
-        if (unguarded) return undefined;
-        const previous = outcomes.get(key);
-        const repeats = previous?.digest === digest ? previous.repeats + 1 : 1;
-        outcomes.set(key, { digest, repeats });
-        if (repeats !== REPEATED_RESULT_NOTICE_AT) return undefined;
+        if (invalid) invalidCalls.add(key);
+        else if (!unguarded) outcomes.set(key, { digest, repeats: priorRepeats + 1, failed });
+        if (!notice) return undefined;
         return {
           content: [
             ...event.content,
-            { type: "text" as const, text: REPEATED_RESULT_NOTICE },
+            { type: "text" as const, text: notice },
           ],
         };
       };
@@ -192,9 +234,7 @@ export function createNoProgressGuardExtension(
                 (total, block) => total + (block.type === "text" ? block.text.length : block.data.length),
                 0,
               ),
-              ...(addNotice
-                ? { added_text: REPEATED_RESULT_NOTICE }
-                : {}),
+              ...(notice ? { added_text: notice } : {}),
             },
             event.toolCallId,
             invoke,

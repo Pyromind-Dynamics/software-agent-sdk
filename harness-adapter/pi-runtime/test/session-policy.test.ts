@@ -92,3 +92,110 @@ test("sandbox reads leave remote and workspace paths to the execution plane", as
     "public_data/generated/output.jsonl",
   ]);
 });
+
+test("EchoMind scopes notifications, retries and direct tool calls to the granted stage", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active: string[] = [];
+  const allowed = ["read", "terminal", "edit", "record_plan_task", "run_checkpoint_eval",
+    "product_versions", "graph_repair_proposal", "propose_runtime_resources",
+    "training_analysis", "set_iteration_plan", "set_preparation_plan", "review_iteration_reward"];
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getAllTools: () => [...allowed, "subagent"].map(name => ({ name })),
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI;
+  capabilityCeiling(allowed, true)(pi);
+  const start = handlers.get("before_agent_start")!;
+  const notify = (kind: string, stage_kind?: string, customType = "pyromind.external_task") => {
+    start({ messageType: "custom", message: { customType, details: { kind, stage_kind } } });
+    assert(!active.includes("subagent"));
+    for (const toolName of allowed) assert.equal(!!handlers.get("tool_call")!({ toolName, input: { action: "read" } })?.block, !active.includes(toolName));
+  };
+  notify("project_start", "dataset");
+  assert(!active.includes("run_checkpoint_eval") && active.includes("record_plan_task"));
+  notify("project_continue", "train");
+  assert(active.includes("run_checkpoint_eval") && active.includes("set_iteration_plan"));
+  notify("workflow_run", "dataset");
+  assert(!active.includes("run_checkpoint_eval"));
+  notify("preparation_evidence");
+  assert(active.includes("set_preparation_plan") && !active.includes("training_analysis"));
+  notify("evaluation_failure");
+  assert(active.includes("run_checkpoint_eval") && !active.includes("set_iteration_plan"));
+  notify("report_handoff", "train", "pyromind.recovery");
+  assert.deepEqual(active, ["read", "product_versions"]);
+  assert(handlers.get("tool_call")!({ toolName: "product_versions", input: { action: "save" } }).block);
+  notify("echomind_resource_repair");
+  assert(active.includes("propose_runtime_resources") && !active.includes("terminal"));
+  notify("echomind_debug_repair");
+  assert(active.includes("graph_repair_proposal") && !active.includes("propose_runtime_resources"));
+  start({ messageType: "user", prompt: "report_handoff" });
+  assert.deepEqual(active, allowed);
+  notify("project_start", "unknown");
+  assert.deepEqual(active, allowed);
+});
+
+test("focused reads replace only the granted operation in the current turn", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active: string[] = [];
+  const names = ["read", "terminal", "product_versions", "artifact_read", "plan_validate",
+    "set_preparation_plan", "studio_task_status", "sdk_query", "run_checkpoint_eval", "eval_inspect"];
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getAllTools: () => names.map(name => ({ name })),
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI;
+  capabilityCeiling(names, true)(pi);
+  const start = handlers.get("before_agent_start")!;
+  const call = handlers.get("tool_call")!;
+  start({ messageType: "custom", message: { customType: "pyromind.recovery", details: { kind: "report_handoff" } } });
+  assert.deepEqual(active, ["read", "artifact_read"]);
+  assert.equal(call({ toolName: "product_versions", input: { action: "read" } }).block, true);
+  start({ messageType: "user", prompt: "只预检当前计划，不要保存" });
+  assert.deepEqual(active, ["read", "artifact_read", "plan_validate", "sdk_query"]);
+  assert.equal(call({ toolName: "set_preparation_plan", input: {} }).block, true);
+  for (const [kind, lookups] of [
+    ["project_start", []], ["project_continue", []],
+    ["workflow_run", ["studio_task_status", "eval_inspect"]], ["evaluation_failure", ["eval_inspect"]],
+  ] as const) {
+    start({ messageType: "custom", message: { customType: "pyromind.external_task", details: { kind, stage_kind: "train" } } });
+    assert.deepEqual(active.filter(name => ["studio_task_status", "eval_inspect"].includes(name)), lookups);
+  }
+  start({ messageType: "user", prompt: "校验计划并保存" });
+  assert.ok(active.includes("set_preparation_plan") && active.includes("eval_inspect"));
+  assert.ok(!active.includes("plan_validate") && !active.includes("artifact_read"));
+  assert.equal(call({ toolName: "sdk_query", input: { operation: "get_task" } }).block, true);
+  assert.equal(call({ toolName: "run_checkpoint_eval", input: { operation: "inspect" } }).block, true);
+  assert.equal(call({ toolName: "run_checkpoint_eval", input: { operation: "retry" } }), undefined);
+});
+
+test("preflight aliases do not grant missing parent operations", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active: string[] = [];
+  const names = ["read", "studio_task_status", "eval_inspect", "plan_validate", "artifact_read"];
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getAllTools: () => names.map(name => ({ name })),
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI;
+  capabilityCeiling(names, true)(pi);
+  handlers.get("before_agent_start")!({ messageType: "user", prompt: "只预检计划" });
+  assert.deepEqual(active, ["read"]);
+});
+
+test("research preparation keeps delegation on callbacks and isolates plan preflight", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active: string[] = [];
+  const names = ["read", "platform_agent", "prepare_experiment", "plan_validate", "tool_search", "get_storage_url"];
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getAllTools: () => names.map(name => ({ name })),
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI;
+  capabilityCeiling(names, true, undefined, "focused", new Set(["get_storage_url"]))(pi);
+  const start = handlers.get("before_agent_start")!;
+  start({ messageType: "custom", message: { customType: "pyromind.external_task", details: { kind: "preparation_evidence" } } });
+  assert.deepEqual(active, ["read", "platform_agent", "prepare_experiment", "tool_search"]);
+  start({ messageType: "user", prompt: "只预检当前计划" });
+  assert.deepEqual(active, ["read", "plan_validate"]);
+  assert.equal(handlers.get("tool_call")!({ toolName: "prepare_experiment", input: {} }).block, true);
+});

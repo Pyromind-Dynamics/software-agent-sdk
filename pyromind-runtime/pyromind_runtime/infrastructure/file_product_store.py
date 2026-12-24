@@ -15,7 +15,10 @@ from pathlib import Path
 
 from pydantic import Field, TypeAdapter, ValidationError, model_serializer
 
-from pyromind_runtime.application.snapshot_projector import SnapshotProjector
+from pyromind_runtime.application.snapshot_projector import (
+    SnapshotProjector,
+    run_timing,
+)
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import (
@@ -29,7 +32,7 @@ from pyromind_runtime.domain.experiment_plans import PlanOwner
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.session_policy import SessionPolicy
-from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.domain.snapshot import ConversationSnapshot, RunTiming
 from pyromind_runtime.domain.task_correlation import (
     ProjectTaskReference,
     SignedTaskReference,
@@ -39,6 +42,31 @@ from pyromind_runtime.domain.task_correlation import (
 )
 from pyromind_runtime.domain.user_input import UserInputResolution
 from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
+
+
+@lru_cache(maxsize=32)
+def _legacy_run_times(
+    path: Path, inode: int, conversation_id: str, runs: frozenset[str]
+) -> dict[str, RunTiming]:
+    # Cache only closed runs. Never retain prompts or scan the log on every refresh.
+    result: dict[str, RunTiming] = {}
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_ino != inode:
+            return {}
+        for line in stream:
+            if b'"status.changed"' not in line or not line.endswith(b"\n"):
+                continue
+            event = ProductEvent.model_validate_json(line)
+            if (
+                event.conversation_id == conversation_id
+                and event.type == "status.changed"
+                and event.run_id
+                and event.run_id in runs
+            ):
+                timing = run_timing(result.get(event.run_id), event)
+                if timing:
+                    result[event.run_id] = timing
+    return {k: v for k, v in result.items() if v.completed_at}
 
 
 @lru_cache(maxsize=32)
@@ -1226,6 +1254,30 @@ class FileProductStore:
         reconciled = metadata.model_copy(update={"last_sequence": len(events)})
         self._atomic_write(self.metadata_path, reconciled.model_dump_json())
         return reconciled
+
+    def with_run_timings(self, snapshot: ConversationSnapshot) -> ConversationSnapshot:
+        missing = frozenset(
+            item.run_id
+            for item in snapshot.timeline
+            if (item.kind == "message" or item.kind == "operation")
+            and item.run_id
+            and item.run_id != snapshot.active_run_id
+            and item.run_id not in snapshot.run_timings
+        )
+        if not missing:
+            return snapshot
+        try:
+            times = _legacy_run_times(
+                self.events_path,
+                self.events_path.stat().st_ino,
+                snapshot.conversation_id,
+                missing,
+            )
+        except (ValueError, OSError):
+            return snapshot
+        return snapshot.model_copy(
+            update={"run_timings": {**times, **snapshot.run_timings}}
+        )
 
     @staticmethod
     def needs_operation_times(snapshot: ConversationSnapshot) -> bool:

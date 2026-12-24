@@ -185,6 +185,7 @@ async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
     )
     assert store.permits_tool("set_preparation_plan")
     assert not store.permits_tool("ask_user")
+    assert not store.permits_tool("write")
 
 
 async def test_plan_tool_returns_while_notification_dispatch_holds_lock(
@@ -404,3 +405,57 @@ async def test_researcher_must_bind_the_verified_baseline_and_analysis(
         and e.payload.get("kind") in {"preparation_init", "project_start"}
         for e in runtime._store(scope).replay()
     )
+
+
+async def test_plan_preflight_never_consumes_evidence_or_starts(queued_preparation):
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
+    store = runtime._store(owner.conversation_id)
+    events = list(store.replay())
+    arguments = request.model_dump(mode="json")
+
+    async def check(actor):
+        return await runtime.preparation_call(
+            owner.conversation_id, "plan_validate", arguments, actor
+        )
+
+    assert not (await check(context))["issues"]
+    stale = await check(replace(context, preparation_revision=before.revision - 1))
+    assert stale["issues"][0]["code"] == "stale_revision"
+    arguments.pop("entry_task_id")
+    arguments["plan"]["tasks"][0]["kind"] = "wrong"
+    result = await check(context)
+    assert any("Allowed for" in issue["correction"] for issue in result["issues"])
+    assert {issue["field"] for issue in result["issues"]} == {
+        "entry_task_id",
+        "plan.tasks[0].kind",
+    }
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None
+    assert list(store.replay()) == events
+
+
+async def test_unapproved_rl_recommends_current_round_without_auto_switch(
+    queued_preparation, monkeypatch
+):
+    from pyromind_runtime.domain.preparation import PlanCorrectionRequired
+
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
+    arguments = request.model_dump(mode="json")
+    store = runtime._store(owner.conversation_id)
+    policy = store.preparation_policy()
+    assert policy
+    modern = policy.model_copy(update={"allowed_roles": ()})
+    monkeypatch.setattr(type(store), "preparation_policy", lambda self: modern)
+    arguments.update(training_method="rubric_rl")
+    result = await runtime.preparation_call(
+        owner.conversation_id, "plan_validate", arguments, context
+    )
+    assert result["issues"][0]["code"] == "reward_required"
+    with pytest.raises(PlanCorrectionRequired, match="training_method=sft"):
+        await runtime.preparation_call(
+            owner.conversation_id, "set_preparation_plan", arguments, context
+        )
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None

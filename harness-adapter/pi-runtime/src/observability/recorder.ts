@@ -146,6 +146,12 @@ export class ObservationRecorder {
     this.fact("Harness snapshot", this.options.snapshot);
   }
 
+  toolScope(scope: string, counts: { available: number; enabled: number }, catalog: string): void {
+    this.attempt(() => this.root?.update({ metadata: {
+      tool_catalog: catalog, tool_scope: scope, available_tool_count: counts.available, enabled_tool_count: counts.enabled,
+    } }));
+  }
+
   toolStarted(id: string, tool: LangfuseTool): void { this.tools.set(id, tool); }
   toolEnded(id: string): void {
     const tool = this.tools.get(id);

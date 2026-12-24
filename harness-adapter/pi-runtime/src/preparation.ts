@@ -7,7 +7,7 @@ import { redact } from "./observability/recorder.js";
 
 export const researchTools = new Set([
   "read", "find", "grep", "inspect_inputs", "write", "edit", "terminal", "ask_user",
-  "platform_agent", "prepare_experiment", "tool_search", "review_reward_cases", "get_storage_url",
+  "platform_agent", "prepare_experiment", "plan_validate", "tool_search", "review_reward_cases", "get_storage_url",
 ]);
 
 const inspectionTools = new Set(["read", "find", "grep", "sdk_describe", "sdk_query", "get_available_gpu"]);

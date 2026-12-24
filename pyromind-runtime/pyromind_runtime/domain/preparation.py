@@ -463,13 +463,24 @@ class PreparationView(PreparationState):
         return cls(**data, policy=policy)
 
 
+class PlanCorrectionRequired(ValueError):
+    """A rejected draft with actionable field errors and no saved revision."""
+
+
 class SetPreparationPlan(ContractModel):
     plan: ExperimentContext
     entry_task_id: str = Field(
         min_length=1, description="ID from plan.tasks of the task to run first"
     )
 
-    training_method: TrainingMethod | None = None
+    training_method: TrainingMethod | None = Field(
+        default=None,
+        description=(
+            "Method of the current Train round only. For SFT followed by RL, "
+            "set sft now and put future RL in plan.next_steps. Use rubric_rl only "
+            "for a current RL round with an approved Reward."
+        ),
+    )
     baseline_run_id: str | None = Field(
         default=None, description="Defaults to the conversation's completed baseline."
     )
@@ -490,7 +501,15 @@ class SetPreparationPlan(ContractModel):
     @field_validator("plan")
     @classmethod
     def check_training_inputs(cls, plan: ExperimentContext) -> ExperimentContext:
+        dataset_stages = {s.id for s in plan.stages if s.kind == "dataset"}
         for task in plan.tasks:
+            for output in task.outputs:
+                if output.training_split and (
+                    task.stage_id not in dataset_stages or output.kind != "dataset"
+                ):
+                    raise ValueError(
+                        "training_split requires a Dataset output of kind dataset"
+                    )
             if task.training_data and task.training_data.split_unit != "record":
                 raise ValueError(
                     "Omit split_unit. Training data is checked by model input. "

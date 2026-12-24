@@ -11,7 +11,12 @@ MAX_FRAME_BYTES = 1024 * 1024
 # JSON text embedded in an RPC string can double in size when escaped.
 MAX_PLAN_FRAME_BYTES = 2 * PLAN_DOCUMENT_MAX_BYTES + MAX_FRAME_BYTES
 PLAN_NOTIFICATION_KINDS = ("project_start", "project_continue", "preparation_review")
-_PLAN_TOOLS = ("set_preparation_plan", "set_iteration_plan", "record_plan_task")
+_PLAN_TOOLS = (
+    "set_preparation_plan",
+    "set_iteration_plan",
+    "record_plan_task",
+    "plan_validate",
+)
 
 
 class SandboxEndpointError(ValueError):

@@ -33,6 +33,10 @@ class WorkflowSubmissionPort(Protocol):
 
 
 class ExternalTaskQueryPort(Protocol):
+    async def unique_training_receipt(
+        self, out_ids: tuple[str, ...], context: RequestContext
+    ) -> tuple[str, str] | None: ...
+
     async def has_tasks_for_out_ids(
         self, out_ids: tuple[str, ...], context: RequestContext
     ) -> bool: ...
