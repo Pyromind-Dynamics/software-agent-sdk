@@ -533,11 +533,7 @@ def test_resume_legacy_iteration_review_keeps_active_reward_separate(frozen_plan
     )
     restored = PreparationState.model_validate_json(legacy.model_dump_json())
     request = SetIterationPlan.model_validate(
-        {
-            **_request().model_dump(),
-            "reward_approval_id": "next",
-            "start_execution": True,
-        }
+        {**_request().model_dump(), "reward_approval_id": "next"}
     )
     assert restored.plan_sequence == 2
     assert restored.iteration_bundle(request) == candidate

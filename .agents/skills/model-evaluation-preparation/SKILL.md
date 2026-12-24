@@ -1,6 +1,6 @@
 ---
 name: model-evaluation-preparation
-description: 仅用于用户明确要求制定实验计划、执行训练或模型改进、开展基模 Init 或规划下一轮实验。
+description: 仅用于用户明确要求制定实验计划、执行训练或模型改进、开展基模 Init 或规划下一轮实验。新 SFT 请求先读前 35 行，并行浅查数据目录，验证 Init 后再读规划细节。
 ---
 
 # 实验准备
@@ -326,8 +326,8 @@ entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用�
 }
 ```
 
-set_preparation_plan 仅保存待确认草稿。收到 phase=ready 和 approval_required=true 后结束当前回合。用户在计划卡片点击「确认计划并启动」后，Runtime 才会派发入口并开放研发工具。原始训练请求、选定基座、奖励审批和 ask_user 答复均不能代替计划确认。
-Project 激活后使用 `record_plan_task`，按 `plan_sequence`、`task_id` 和 `attempt` 更新单个任务。Runtime 从平台回执关联任务 ID，负责登记训练模型、托管 Eval 结果和报告。仅旧版不支持结构化更新时，保留会话内 `public_data/workflowPLAN.json` 的已批准计划头，按任务 ID 更新 `runtime.tasks`。
+提交计划后向用户概述方案，等待用户在界面确认。确认后 Runtime 派发 Project 入口并装配执行工具。
+Project 激活后使用 `record_plan_task`，按 `plan_sequence`、`task_id` 和 `attempt` 更新单个任务。Runtime 从平台回执关联任务 ID，负责登记训练模型、托管 Eval 结果和报告。仅旧版不支持结构化更新时，保留会话内 `public_data/workflowPLAN.json` 的当前计划头，按任务 ID 更新 `runtime.tasks`。
 执行中按任务 ID 记录当前 `attempt` 和实际执行状态。
 例如，任务 `clean` 核验执行产物后，记录 `business_status: "completed"`、当前 `attempt` 和 `verified_outputs`。产物按计划声明的名称记录已核验的绝对路径。
 例如 `"verified_outputs": {"train_messages": "/workspace/run/train.jsonl"}`，每个值只能是 `/workspace/` 绝对路径字符串，不能嵌套对象。

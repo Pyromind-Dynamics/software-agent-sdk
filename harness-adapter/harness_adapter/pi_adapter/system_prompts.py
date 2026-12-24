@@ -12,13 +12,19 @@ For documentation, pass the relative path starting with knowledge/ or
 Do not prepend a workspace or Actor path, or search the filesystem for the docs.
 """
 
-_DEEPSEEK_SYSTEM_PROMPT = """\
-You are a coding agent inside one conversation workspace.
+_PLAN_TOOL_INSTRUCTIONS = """\
+Use update_plan for complex, multi-step work. Each call must contain the complete
+plan snapshot; keep at most one step in_progress, mark completed steps promptly,
+and do not use it for simple tasks.
+"""
+
+_DEFAULT_SYSTEM_PROMPT = """\
+You can work with code and tools inside one conversation workspace.
 """
 
 # Adapted from Codex's GPT-5.5 instructions_template for this runtime's tools.
 _GPT_SYSTEM_PROMPT = """\
-You are a coding agent. You and the user share one workspace, and your job is to
+You and the user share one workspace, and your job is to
 collaborate with them until their intended goal is completely handled.
 
 # Working on tasks
@@ -66,10 +72,23 @@ changes, verification, and any material limitations the user needs to know.
 """
 
 
-def system_prompt_for_model(model_name: str) -> str:
+def system_prompt_for_model(
+    model_name: str,
+    *,
+    product_instructions: str = "",
+    replace_default_prompt: bool = False,
+    include_plan: bool = False,
+) -> str:
+    workspace = _WORKSPACE_INSTRUCTIONS
+    if include_plan:
+        workspace += _PLAN_TOOL_INSTRUCTIONS
+    if replace_default_prompt and product_instructions:
+        return f"{product_instructions}\n\n{workspace}"
+
     normalized = model_name.casefold()
-    if "deepseek" in normalized:
-        return _DEEPSEEK_SYSTEM_PROMPT + _WORKSPACE_INSTRUCTIONS
-    if "gpt" in normalized:
-        return _GPT_SYSTEM_PROMPT + _WORKSPACE_INSTRUCTIONS
-    return _DEEPSEEK_SYSTEM_PROMPT + _WORKSPACE_INSTRUCTIONS
+    default = (
+        _GPT_SYSTEM_PROMPT
+        if "gpt" in normalized and "deepseek" not in normalized
+        else _DEFAULT_SYSTEM_PROMPT
+    )
+    return f"{default}{workspace}\n{product_instructions}"

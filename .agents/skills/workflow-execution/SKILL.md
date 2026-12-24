@@ -39,7 +39,13 @@ pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
    and status in that submission call and record the receipt as progress.
    Runtime waits for the terminal callback and resumes execution automatically.
    On callback, verify outputs and continue the user's goal. Track Prepare Init
-   through `prepare-init.json`. Update the ledger only for active Project tasks.
+   through `prepare-init.json`. On Project start or recovery, use
+   `get_project_assets` when available to reuse verified inputs and results.
+   For active Project tasks, use `record_plan_task` separately from terminal
+   submission. Record the attempt before submission and status afterward.
+   Runtime binds task IDs from receipts. Only legacy sessions without this
+   tool need write/edit on the conversation's `public_data/workflowPLAN.json`.
+   If recording fails, retry the ledger update without resubmitting the job.
    On `WorkflowSubmissionUncertain`, use `client.studio.list_tasks_by_out_id(out_id)`
    and callbacks to reconcile the exact task. Multiple tasks can share an out_id.
    Never pick the first result or repeat an unconfirmed submission.

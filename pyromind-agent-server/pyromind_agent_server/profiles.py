@@ -24,6 +24,7 @@ class ConversationProfile:
     profile_id: str | None = None
     harness_id: str | None = None
     instructions: str = ""
+    replace_default_prompt: bool = False
     tool_allowlist: tuple[str, ...] | None = None
     skill_allowlist: tuple[str, ...] | None = None
     development_tool_allowlist: tuple[str, ...] | None = None
@@ -125,7 +126,8 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=92,
+    configuration_version=93,
+    replace_default_prompt=True,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
     route_prefix="/api/v2/echomind/conversations",

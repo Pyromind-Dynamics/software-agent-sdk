@@ -15,6 +15,7 @@ import { WorkflowExecution, type ExecutionAccess } from "./workflow-execution.js
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { join } from "node:path";
+import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import {
   type AgentEndEvent,
@@ -29,11 +30,12 @@ import {
   type ExtensionAPI,
   type ExtensionHandler,
 } from "@earendil-works/pi-coding-agent";
-import { createPiModelRuntime, deepSeekModelFamily, type PiModelConfig } from "./pi-model.js";
+import { createPiModelRuntime, parseThinkingLevel, type PiModelConfig } from "./pi-model.js";
 import { createNoProgressGuardExtension } from "./no-progress-guard.js";
 import { createNoSpinExtension } from "./no-spin-extension.js";
 import { createCompletionReviewExtension } from "./completion-review.js";
 import { createToolResultExtension } from "./tool-results.js";
+import { outputPreview, withOutputReads } from "./tool-output.js";
 import { isRecord, type JsonObject, type JsonValue } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import type { AgentSandbox } from "./sandbox-agent.js";
@@ -65,7 +67,7 @@ import type {
 interface PiSessionConfig extends PiModelConfig {
   sessionId: string;
   systemPrompt: string;
-  thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  thinkingLevel: ModelThinkingLevel;
   workspaceRoot: string;
   terminalBackend: PiTerminalBackend;
   platformSdkEnabled: boolean;
@@ -350,7 +352,8 @@ export async function createPiSession(
   if (!executionAccess) throw new Error("execution environment was not initialized");
   const coordinator = new ToolCoordinator();
   const mainTerminal = new ToolCoordinator();
-  const retrieval = createRetrievalTools(sandboxTools?.main.access ?? executionAccess, options.readMirror);
+  const mainAccess = sandboxTools?.main.access ?? executionAccess;
+  const retrieval = createRetrievalTools(mainAccess, options.readMirror);
   rawTools.push(...(sandboxTools ? retrieval : retrieval.map((tool): AgentTool => ({
       ...tool,
       execute: (id, args, signal, update) => coordinator.run(
@@ -399,7 +402,9 @@ export async function createPiSession(
       : coordinator.wrap(guarded, peer, role?.name);
   };
   const tools = observedTools.map((tool): AgentTool => {
-    const guarded = guard(tool, allowedSkillRoots, mainTerminal);
+    const guarded = guard(
+      withOutputReads(tool, config.workspaceRoot, mainAccess), allowedSkillRoots, mainTerminal,
+    );
     const wait = sessionOptions.externalTaskWait;
     if (wait && tool.name === "studio_task_status") {
       return { ...guarded, async execute(id, args, signal, update) {
@@ -522,6 +527,9 @@ export async function createPiSession(
       }] : []),
       createToolResultExtension(recorder),
       createNoProgressGuardExtension(recorder, echomind),
+      outputPreview(
+        config.workspaceRoot, secrets, config.tools.filter(tool => !tool.interactive).map(tool => tool.name),
+      ),
       ...(echomind
         ? [createCompletionReviewExtension(async (messages, signal) => {
           const answer = await modelRuntime.streamSimple(model, {
@@ -767,11 +775,6 @@ function parseConfig(value: JsonObject): PiSessionConfig {
   }
   const model = record(value, "model");
   const modelId = requiredString(model, "id");
-  const defaultThinking = model.api !== "openai-responses" && deepSeekModelFamily(modelId) ? "high" : "off";
-  const thinking = typeof model.thinking_level === "string" ? model.thinking_level : defaultThinking;
-  if (!["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(thinking)) {
-    throw new Error("invalid thinking level");
-  }
   const api = model.api;
   if (api !== undefined && api !== "openai-completions" && api !== "openai-responses") {
     throw new Error("invalid model API");
@@ -785,7 +788,7 @@ function parseConfig(value: JsonObject): PiSessionConfig {
     api,
     contextWindow: positiveInteger(model.context_window, "context_window"),
     systemPrompt: typeof value.system_prompt === "string" ? value.system_prompt : "You are a coding agent.",
-    thinkingLevel: thinking as PiSessionConfig["thinkingLevel"],
+    thinkingLevel: parseThinkingLevel(model.thinking_level),
     workspaceRoot: requiredString(value, "workspace_root"),
     terminalBackend: terminalBackend(value),
     platformSdkEnabled: value.platform_sdk_enabled === true,

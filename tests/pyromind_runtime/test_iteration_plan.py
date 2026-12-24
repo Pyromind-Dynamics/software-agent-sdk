@@ -37,7 +37,6 @@ from .test_preparation import (
 def next_request(request):
     body = request.model_dump(mode="json")
     body["entry_task_id"] = "second"
-    body["start_execution"] = True
     body["plan"]["tasks"][0]["id"] = "second"
     body["plan"]["tasks"][0]["stage_id"] = "evaluation2"
     body["plan"]["stages"][0]["id"] = "evaluation2"
@@ -232,9 +231,9 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         result = await runtime.preparation_call(
             owner.conversation_id, tool, body, context
         )
-        assert result["revision"] == revision + 1
         assert result["phase"] == "ready"
         assert result["approval_required"] is True
+        assert result["revision"] == revision + 1
         assert not product.load_snapshot().experiment_queue
         if restart:
             assert store.project(owner) is None
@@ -261,6 +260,8 @@ async def test_runtime_iteration_keeps_history_and_uses_new_context(
         assert receipt == await runtime._create_project(
             owner.conversation_id, confirmation, context
         )
+        assert receipt.response["project_id"] == original.project_id
+        assert receipt.response["plan_sequence"] == result["revision"]
         assert store.get(owner).phase == "active"
         snapshot = product.load_snapshot()
         assert old in (snapshot.experiment_executions or ())
@@ -766,7 +767,7 @@ async def test_dataset_revision_rechecks_before_switching(
         runtime, project, context, lookup, waiting = session
         product = runtime._store(cid)
         body = next_request(ready).model_dump(mode="json")
-        body.update(revise_current_round=True, start_execution=False)
+        body["revise_current_round"] = True
 
         async def save():
             return await runtime.preparation_call(
@@ -916,7 +917,7 @@ async def test_unsubmitted_sft_revision_rechecks_before_switching(
         runtime, project, context, lookup, waiting = session
         product = runtime._store(cid)
         body = next_request(ready).model_dump(mode="json")
-        body.update(revise_current_round=True, start_execution=False)
+        body.update(revise_current_round=True)
 
         async def save():
             return await runtime.preparation_call(
@@ -979,9 +980,12 @@ async def test_unsubmitted_sft_revision_rechecks_before_switching(
         runtime._record_execution(product, waiting)
         status = runtime._iteration_status(product.load_snapshot(), project)
         assert status["next_action"] == "verify_training_data_revision"
+        with pytest.raises(ValueError, match="start_execution"):
+            await runtime.preparation_call(
+                cid, "set_iteration_plan", {**body, "start_execution": True}, context
+            )
         for field, value in [
             ("revise_current_round", False),
-            ("start_execution", True),
             ("training_method", "rule_rl"),
         ]:
             previous = body[field]

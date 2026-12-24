@@ -40,11 +40,6 @@ from harness_adapter.pi_adapter.sandbox_runtime import (
     STORAGE_HOST_PATH,
 )
 from harness_adapter.pi_adapter.sandbox_workspace import SandboxWorkspace
-from harness_adapter.pi_adapter.tool_output import (
-    MIN_POLICY_INLINE_BYTES,
-    PLATFORM_MAX_INLINE_TEXT_BYTES,
-    ToolOutputPolicy,
-)
 from pyromind_agent_server.api.schemas import AgentLLMConfig
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.workflow.validate_workflow_dsl import (
@@ -1183,7 +1178,9 @@ async def test_runner_loads_sandbox_skills_and_business_tools(
             conversation_id="conversation-skills",
             user_id="42",
             workspace_root=str(conversations / "conversation-skills"),
-            model_configuration={"model": model_name, "api_key": "test-key"},
+            model_configuration=AgentLLMConfig(
+                model=model_name, api_key="test-key", thinking_level="medium"
+            ).model_dump(mode="json"),
             product_instructions="Follow the session's product instructions.",
         ),
         RequestContext(user_id="42"),
@@ -1243,6 +1240,7 @@ async def test_runner_loads_sandbox_skills_and_business_tools(
     )
     try:
         assert captured["system_prompt"] == prompt
+        assert captured["model"]["thinking_level"] == "medium"
     finally:
         await restarted.close(restored)
 
@@ -1288,12 +1286,10 @@ async def test_sandbox_session_prompt_steers_storage_reads(
             "Platform task state comes from platform APIs, never from this workspace"
             in prompt
         )
-        assert (
-            "With SDK access, query task and node status or logs using the SDK"
-            in prompt
-        )
-        assert "Otherwise use the available\ninspect_workflow_task tool" in prompt
-        assert "Do not search the filesystem or" in prompt
+        assert "get_storage_url" in prompt
+        assert "complete signed URL" in prompt
+        assert "inspect_workflow_task tool" not in prompt
+        assert "submit_validated_workflow" not in prompt
         assert f"Use {DEFAULT_MOUNT_PATH}/<path> for Storage files everywhere" in prompt
         assert "remove or replace that prefix" in prompt
         # The removed alias must not come back through the prompt.
@@ -1628,38 +1624,51 @@ def test_business_tool_cancel_only_interrupts_the_matching_call() -> None:
     assert missing["confirmed"] is False
 
 
-async def test_business_tool_host_rejects_invalid_output_policy_during_call(
+async def test_business_tool_finalizer_preserves_blocks_at_transport_limit(
     tmp_path: Path,
 ) -> None:
-    host = _business_tool_host()
-    host._factories["invalid_policy_tool"] = cast(
-        Any,
-        lambda _context: SimpleNamespace(
-            meta={"output_policy": {"strategy": "middle"}}
+    body = "x" * (50 * 1024 - 3)
+    image = {"type": "image", "mimeType": "image/png", "data": "AA=="}
+    response = await _business_tool_host()._finalize_result(
+        BusinessToolResult(
+            is_error=False,
+            content=[
+                {"type": "text", "text": "\ud800"},
+                image,
+                {"type": "text", "text": body},
+            ],
+            details={"count": 2},
         ),
+        context=_tool_context(tmp_path, "conversation-inline"),
+        tool_name="inline_output",
+        tool_call_id="call-inline",
     )
 
-    with pytest.raises(ValueError, match="invalid strategy"):
-        await host.execute(
-            "invalid_policy_tool",
-            {},
-            _tool_context(tmp_path, "conversation-invalid-policy"),
-        )
+    assert response["content"] == [
+        {"type": "text", "text": "�"},
+        image,
+        {"type": "text", "text": body},
+    ]
+    assert response["details"] == {"count": 2}
+    assert not (tmp_path / "pi/terminal-output").exists()
 
 
 async def test_business_tool_finalizer_persists_output_and_fits_runner_frame(
     tmp_path: Path,
 ) -> None:
-    text = "你" * 100_000
+    text = "你" * 100_000 + "\nend\n"
+    image = {"type": "image", "mimeType": "image/png", "data": "AA=="}
     response = await _business_tool_host()._finalize_result(
         BusinessToolResult(
             is_error=False,
-            content=[{"type": "text", "text": text}],
+            content=[
+                {"type": "text", "text": text[:-5]},
+                image,
+                {"type": "text", "text": text[-5:]},
+            ],
             details={"listing": "x" * 250_000},
             signals=[{"type": "test.signal"}],
         ),
-        policy=ToolOutputPolicy(),
-        policy_source="platform_default",
         context=_tool_context(tmp_path, "conversation-large-output"),
         tool_name="large_output",
         tool_call_id="call-1",
@@ -1667,8 +1676,15 @@ async def test_business_tool_finalizer_persists_output_and_fits_runner_frame(
 
     metadata = response["details"]["output_truncation"]
     assert metadata["truncated"] is True
-    assert metadata["original_bytes"] == 300_000
-    assert metadata["retained_bytes"] <= PLATFORM_MAX_INLINE_TEXT_BYTES
+    assert metadata["original_bytes"] == len(text.encode())
+    assert metadata["original_lines"] == 2
+    assert response["signals"] == [{"type": "test.signal"}]
+    assert response["content"][1] == image
+    visible = response["content"][0]["text"]
+    assert visible.startswith("你") and visible.endswith("\nend\n")
+    assert "�" not in visible
+    assert metadata["retained_bytes"] == len(visible.encode())
+    assert metadata["retained_bytes"] <= 50 * 1024
     assert metadata["persistence_failed"] is False
     output_path = tmp_path / metadata["path"]
     assert output_path.read_text(encoding="utf-8") == text
@@ -1700,11 +1716,9 @@ async def test_business_tool_finalizer_truncates_when_persistence_fails(
     response = await _business_tool_host()._finalize_result(
         BusinessToolResult(
             is_error=False,
-            content=[{"type": "text", "text": "x" * 1_000}],
+            content=[{"type": "text", "text": "x" * (50 * 1024 + 1)}],
             details={},
         ),
-        policy=ToolOutputPolicy(max_inline_bytes=MIN_POLICY_INLINE_BYTES),
-        policy_source="tool_meta",
         context=_tool_context(tmp_path, "conversation-persistence-failure"),
         tool_name="large_output",
         tool_call_id="call-2",
@@ -1714,8 +1728,8 @@ async def test_business_tool_finalizer_truncates_when_persistence_fails(
     visible_text = "".join(block.get("text", "") for block in response["content"])
     assert metadata["persistence_failed"] is True
     assert metadata["path"] is None
-    assert metadata["retained_bytes"] <= MIN_POLICY_INLINE_BYTES
-    assert "full output unavailable" in visible_text
+    assert metadata["retained_bytes"] <= 50 * 1024
+    assert "Full output unavailable" in visible_text
     assert "pi/terminal-output" not in visible_text
 
 
@@ -1729,7 +1743,7 @@ def _sandbox_workspace(conversation_id: str) -> SandboxWorkspace:
     )
 
 
-async def test_business_tool_finalizer_publishes_spill_to_sandbox_workspace(
+async def test_business_tool_finalizer_keeps_spill_on_runner_with_remote_workspace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1759,8 +1773,6 @@ async def test_business_tool_finalizer_publishes_spill_to_sandbox_workspace(
             content=[{"type": "text", "text": text}],
             details={},
         ),
-        policy=ToolOutputPolicy(),
-        policy_source="platform_default",
         context=context,
         tool_name="large_output",
         tool_call_id="call-3",
@@ -1768,70 +1780,22 @@ async def test_business_tool_finalizer_publishes_spill_to_sandbox_workspace(
 
     metadata = response["details"]["output_truncation"]
     assert metadata["persistence_failed"] is False
-    assert len(uploads) == 1
-    sandbox_id, destination, payload = uploads[0]
-    assert sandbox_id == "sandbox-1"
-    assert destination == (
-        f"/target-workspace/.pyromind-agent/{conversation_id}/{metadata['path']}"
-    )
-    assert payload.decode("utf-8") == text
+    assert not uploads
     assert (tmp_path / metadata["path"]).read_text(encoding="utf-8") == text
 
 
-async def test_business_tool_finalizer_marks_unavailable_when_publish_fails(
+async def test_business_tool_error_retains_diagnostics_and_archive(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def failing_write_sandbox_file(
-        client: Any, *, ws_base_url: str, sandbox_id: str, path: str, source: Path
-    ) -> None:
-        raise OSError("sandbox unreachable")
+    text = "first" + "e" * 100_000 + "last"
 
-    monkeypatch.setattr(
-        sandbox_workspace_module,
-        "write_sandbox_file",
-        failing_write_sandbox_file,
-    )
-    conversation_id = "conversation-sandbox-publish-failure"
-    context = ToolExecutionContext(
-        conversation_id=conversation_id,
-        workspace_root=tmp_path,
-        request_context=RequestContext(user_id="42"),
-        model_configuration={"model": "gpt-5"},
-        workspace=_sandbox_workspace(conversation_id),
-    )
-
-    response = await _business_tool_host()._finalize_result(
-        BusinessToolResult(
-            is_error=False,
-            content=[{"type": "text", "text": "z" * 300_000}],
-            details={},
-        ),
-        policy=ToolOutputPolicy(),
-        policy_source="platform_default",
-        context=context,
-        tool_name="large_output",
-        tool_call_id="call-4",
-    )
-
-    metadata = response["details"]["output_truncation"]
-    visible_text = "".join(block.get("text", "") for block in response["content"])
-    assert metadata["persistence_failed"] is True
-    assert metadata["path"] is None
-    assert "Full output could not be persisted" in visible_text
-
-
-async def test_business_tool_error_uses_declared_output_policy(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
     class FakeAction(BaseModel):
         pass
 
     class FakeBlock:
         @staticmethod
         def model_dump(**_kwargs):
-            return {"type": "text", "text": "e" * 1_000}
+            return {"type": "text", "text": text}
 
     class FakeObservation:
         is_error = True
@@ -1844,19 +1808,12 @@ async def test_business_tool_error_uses_declared_output_policy(
     class FakeTool:
         action_type = FakeAction
         executor = None
-        meta: ClassVar[dict[str, Any]] = {
-            "output_policy": {
-                "max_inline_bytes": MIN_POLICY_INLINE_BYTES + 20,
-                "strategy": "tail",
-            }
-        }
 
         def __call__(self, _action, _facade):
             return FakeObservation()
 
     host = _business_tool_host()
     host._factories["large_error"] = cast(Any, lambda _context: FakeTool())
-    caplog.set_level("INFO")
     response = await host.execute(
         "large_error",
         {},
@@ -1866,12 +1823,10 @@ async def test_business_tool_error_uses_declared_output_policy(
 
     metadata = response["details"]["output_truncation"]
     assert response["is_error"] is True
-    assert metadata["triggered_by"] == "bytes"
-    assert metadata["retained_bytes"] <= MIN_POLICY_INLINE_BYTES + 20
-    assert (tmp_path / metadata["path"]).is_file()
-    assert "policy_source=tool_meta" in caplog.text
-    assert "triggered_by=bytes" in caplog.text
-    assert "omitted_chars=" in caplog.text
+    visible = response["content"][0]["text"]
+    assert visible.startswith("first") and visible.endswith("last")
+    assert metadata["retained_bytes"] <= 50 * 1024
+    assert (tmp_path / metadata["path"]).read_text(encoding="utf-8") == text
 
 
 async def test_validation_result_uses_the_same_finalizer(
@@ -1900,7 +1855,7 @@ async def test_validation_result_uses_the_same_finalizer(
     metadata = response["details"]["output_truncation"]
     assert response["is_error"] is True
     assert metadata["original_bytes"] == 260_000
-    assert metadata["retained_bytes"] <= PLATFORM_MAX_INLINE_TEXT_BYTES
+    assert metadata["retained_bytes"] <= 50 * 1024
     assert (tmp_path / metadata["path"]).is_file()
 
 
@@ -2022,6 +1977,11 @@ def test_session_config_persists_model_api_resolution() -> None:
             }
         )["api"]
         == "openai-responses"
+    )
+    assert "thinking_level" not in model_config({"model": "gpt-5"})
+    assert (
+        model_config({"model": "gpt-5", "thinking_level": "off"})["thinking_level"]
+        == "off"
     )
     assert "api" not in model_config({"model": "gpt-5"})
     assert "context_window" not in model_config({"model": "gpt-5"})

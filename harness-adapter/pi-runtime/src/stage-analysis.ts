@@ -1,4 +1,4 @@
-import { createPiModelRuntime } from "./pi-model.js";
+import { createPiModelRuntime, parseThinkingLevel } from "./pi-model.js";
 import { isRecord, type JsonObject } from "./protocol.js";
 import { providerRetryAfterMs, providerStatus, type StageObservation } from "./observability/stage-observation.js";
 
@@ -47,6 +47,7 @@ export async function stageModel(request: JsonObject) {
   const { modelRuntime, model } = await createPiModelRuntime({
     provider: modelConfig.provider,
     modelId: modelConfig.id,
+    thinkingLevel: parseThinkingLevel(modelConfig.thinking_level),
     apiKey: modelConfig.api_key,
     ...(typeof modelConfig.base_url === "string" ? { baseUrl: modelConfig.base_url } : {}),
     ...(modelConfig.api === "openai-completions" || modelConfig.api === "openai-responses"

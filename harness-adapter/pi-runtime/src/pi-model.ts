@@ -1,4 +1,4 @@
-import { type Api, clampThinkingLevel, InMemoryCredentialStore, type Model, type Models } from "@earendil-works/pi-ai";
+import { type Api, clampThinkingLevel, InMemoryCredentialStore, type Model, type Models, type ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { stream as streamModel, streamSimple as streamModelSimple } from "@earendil-works/pi-ai/compat";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { modelIdleTimeoutMs, modelStreamWithIdleTimeout } from "./model-stream.js";
@@ -10,6 +10,25 @@ export interface PiModelConfig {
   baseUrl?: string;
   api?: "openai-completions" | "openai-responses";
   contextWindow?: number;
+  thinkingLevel?: ModelThinkingLevel;
+}
+
+export function parseThinkingLevel(value: unknown): ModelThinkingLevel {
+  switch (value) {
+    case null:
+    case undefined:
+      return "high";
+    case "off":
+    case "minimal":
+    case "low":
+    case "medium":
+    case "high":
+    case "xhigh":
+    case "max":
+      return value;
+    default:
+      throw new Error("invalid thinking level");
+  }
 }
 
 export async function createPiModelRuntime(config: PiModelConfig): Promise<{
@@ -54,15 +73,17 @@ export async function createPiModelRuntime(config: PiModelConfig): Promise<{
   }
   await modelRuntime.setRuntimeApiKey(config.provider, config.apiKey);
   const stream = modelRuntime.streamSimple.bind(modelRuntime);
+  const level = parseThinkingLevel(config.thinkingLevel);
   modelRuntime.streamSimple = (requestModel, context, options) => {
     const deepSeek = requestModel.api === "openai-completions" && deepSeekModelFamily(requestModel.id);
     const requested = options?.maxTokens ?? outputLimit ?? (deepSeek ? 256_000 : undefined);
-    if (requested === undefined) return stream(requestModel, context, options);
+    const reasoning = options?.reasoning ?? (level === "off" ? undefined : level);
     return stream(requestModel, context, {
-      // Pi explicitly passes reasoning: undefined when the session selects off.
-      ...(deepSeek ? { reasoning: "high" as const } : {}),
       ...options,
-      maxTokens: Math.min(requested, requestModel.maxTokens, outputLimit ?? requested),
+      reasoning: requestModel.reasoning ? reasoning : undefined,
+      ...(requested !== undefined && {
+        maxTokens: Math.min(requested, requestModel.maxTokens, outputLimit ?? requested),
+      }),
     });
   };
   return { modelRuntime, model };
@@ -126,10 +147,10 @@ export function resolveModel(
     id: config.modelId,
     name: config.modelId,
     baseUrl: config.baseUrl,
-    reasoning: isSol,
+    reasoning: true,
     input: isSol ? ["text", "image"] : ["text"],
-    // Pi otherwise changes the gateway's system role to developer when reasoning is enabled.
-    ...(isSol ? { compat: { supportsDeveloperRole: false } } : {}),
+    // Uncatalogued chat gateways may accept system messages only.
+    compat: { supportsDeveloperRole: false },
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     contextWindow,
     maxTokens: contextWindow,

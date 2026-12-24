@@ -207,6 +207,7 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
                 "baseline_run_id",
                 "route_evidence",
             }
+            assert "start_execution" not in json.dumps(captured[0]["tools"])
             if concurrent_edit:
                 assert "Review context changed" in json.dumps(captured[2]["messages"])
     finally:

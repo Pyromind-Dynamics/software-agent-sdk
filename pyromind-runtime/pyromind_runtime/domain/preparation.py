@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal
 
 from pydantic import Field, GetJsonSchemaHandler, field_validator, model_validator
-from pydantic.json_schema import JsonSchemaValue, SkipJsonSchema
+from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
 from pyromind_runtime.domain.base import AwareDatetime, ContractModel, utc_now
@@ -466,9 +466,6 @@ class PlanCorrectionRequired(ValueError):
 
 class SetPreparationPlan(ContractModel):
     plan: ExperimentContext
-    # Older conversations can send this flag. Only a versioned user command
-    # can activate a draft, so never advertise or persist it on initial plans.
-    start_execution: SkipJsonSchema[bool] = Field(default=False, exclude=True)
     entry_task_id: str = Field(
         min_length=1, description="ID from plan.tasks of the task to run first"
     )
@@ -649,10 +646,6 @@ class SetIterationPlan(SetPreparationPlan):
             "Supply a complete remaining plan with fresh task IDs, concrete "
             "input resources and only the requested evaluations."
         ),
-    )
-    start_execution: bool = Field(
-        default=False,
-        description="Save the next plan for user confirmation before execution.",
     )
     baseline_score: IterationScoreReceipt | None = Field(
         default=None,

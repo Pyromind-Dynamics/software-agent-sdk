@@ -31,7 +31,11 @@ for (const [window, configured, threshold] of [
       }
       if (++responses > 2) return text(response, "Completed.");
       response.writeHead(200, { "content-type": "text/event-stream" });
-      frame(response, { role: "assistant", tool_calls: [{ index: 0,
+      // Build context pressure in conversation text. Tool transcripts now
+      // contain bounded previews, even for very large evidence files.
+      const content = Array.from({ length: Math.ceil(threshold * (responses === 1 ? 2 : 2.6) / 8) },
+        (_, index) => String(index).padStart(7, "0")).join(" ");
+      frame(response, { role: "assistant", content, tool_calls: [{ index: 0,
         id: `call-${responses}`, type: "function",
         function: { name: "evidence", arguments: "{}" },
       }] });
@@ -72,6 +76,7 @@ for (const [window, configured, threshold] of [
       assert.equal(call.tool_calls[0].id, "call-2");
       assert.equal(messages.find((message: { role: string }) => message.role === "tool").tool_call_id, "call-2");
       assert.ok(JSON.stringify(messages).includes("RECENT_EVIDENCE"));
+      assert.ok(JSON.stringify(messages).includes("Full output: pi/terminal-output/"));
       assert.ok(!JSON.stringify(messages).includes("EARLY_EVIDENCE"));
       assert.equal(memoryReads, withMemory ? 1 : 0);
       assert.ok(requests.slice(0, -1).every(request => !JSON.stringify(request.messages).includes("PROJECT:")));

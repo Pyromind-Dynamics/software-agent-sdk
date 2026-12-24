@@ -594,9 +594,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
             )
             data = ready_request.model_dump(mode="json")
             data["plan"]["tasks"][0]["id"] = "next"
-            data.update(
-                entry_task_id="next", start_execution=True, training_method="rubric_rl"
-            )
+            data.update(entry_task_id="next", training_method="rubric_rl")
             request = SetIterationPlan.model_validate(data)
             with pytest.raises(ValueError, match="reward_approval_id"):
                 state.iteration_bundle(request)

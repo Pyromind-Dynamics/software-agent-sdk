@@ -4,6 +4,51 @@ import type { Context } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { createPiModelRuntime } from "../src/pi-model.js";
 
+for (const [level, expected] of [[undefined, "high"], ["off", undefined], ["low", "low"]] as const) {
+  test(`Sol gateway honors session thinking level ${level ?? "default"}`, async () => {
+    const { modelRuntime, model } = await createPiModelRuntime({
+      provider: "openai", modelId: "gpt-6.2-sol", apiKey: "test-key",
+      baseUrl: "http://gateway.invalid/v1", thinkingLevel: level,
+    });
+    let body: Record<string, unknown> = {};
+    const answer = await modelRuntime.streamSimple(model, {
+      messages: [{ role: "user", content: "hello", timestamp: 1 }],
+    }, {
+      maxRetries: 0,
+      fetch: async (_url, init) => {
+        body = JSON.parse(String(init?.body));
+        return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    }).result();
+    assert.equal(answer.stopReason, "stop", answer.errorMessage);
+    assert.equal(body.reasoning_effort, expected);
+  });
+}
+
+test("Responses requests use native high reasoning by default", async () => {
+  const { modelRuntime, model } = await createPiModelRuntime({
+    provider: "openai", modelId: "gpt-6.2-sol", apiKey: "test-key",
+    baseUrl: "http://gateway.invalid/v1", api: "openai-responses",
+  });
+  let body: Record<string, unknown> = {};
+  const answer = await modelRuntime.streamSimple(model, {
+    messages: [{ role: "user", content: "hello", timestamp: 1 }],
+  }, {
+    maxRetries: 0,
+    fetch: async (_url, init) => {
+      body = JSON.parse(String(init?.body));
+      return new Response('event: response.completed\ndata: {"type":"response.completed","response":{"id":"test","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":0,"total_tokens":1}}}\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  }).result();
+  assert.equal(answer.stopReason, "stop", answer.errorMessage);
+  assert.equal((body.reasoning as { effort: string }).effort, "high");
+  assert.equal(body.reasoning_effort, undefined);
+});
+
 test("Sol gateway forwards user and read-tool images and honors requested reasoning", async () => {
   const { modelRuntime, model } = await createPiModelRuntime({
     provider: "openai", modelId: "gpt-6.2-sol", apiKey: "test-key",
@@ -35,12 +80,12 @@ test("Sol gateway forwards user and read-tool images and honors requested reason
   assert.equal(body.messages.at(-1).content.at(-1).image_url.url, "data:image/jpeg;base64,Ag==");
 });
 
-test("unknown gateway aliases keep conservative capabilities", async () => {
+test("unknown gateway aliases default to reasoning without assuming vision", async () => {
   const { model } = await createPiModelRuntime({
     provider: "openai", modelId: "gpt-6.2-other", apiKey: "test-key", baseUrl: "http://gateway.invalid/v1",
   });
   assert.deepEqual(model.input, ["text"]);
-  assert.equal(model.reasoning, false);
+  assert.equal(model.reasoning, true);
 });
 
 for (const maxTokens of [undefined, 2048, 8192]) {
@@ -71,7 +116,7 @@ for (const maxTokens of [undefined, 2048, 8192]) {
     assert.equal(answer.stopReason, "stop", answer.errorMessage);
     assert.deepEqual(answer.content, [{ type: "text", text: "你好！" }]);
     assert.equal(model.thinkingLevelMap?.off, null);
-    assert.deepEqual(payload?.reasoning, reasoning ? { effort: "high" } : undefined);
+    assert.deepEqual(payload?.reasoning, { effort: "high" });
     assert.equal(payload?.max_tokens ?? payload?.max_completion_tokens, maxTokens);
   });
 }
@@ -118,6 +163,7 @@ for (const endpoint of ["https://openrouter.ai/api/v1", "https://api.openai.com/
         },
       }).result();
       assert.equal(answer.stopReason, "stop", answer.errorMessage);
+      assert.equal(payload?.reasoning_effort, undefined);
       assert.equal(payload?.max_tokens ?? payload?.max_completion_tokens ?? payload?.max_output_tokens, requested === 512 ? 512 : 1024);
     }
   });

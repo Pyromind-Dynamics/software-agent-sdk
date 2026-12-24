@@ -55,10 +55,11 @@ _GATEWAY_MODEL = "deepseek/deepseek-v4.1-flash-1017"
     [
         (False, "test", False),
         (True, "test", False),
+        (False, "gpt-6.2-sol", False),
         (False, _GATEWAY_MODEL, True),
         (False, _GATEWAY_MODEL, False),
     ],
-    ids=["user", "queue", "deepseek-control", "deepseek"],
+    ids=["user", "queue", "gpt", "deepseek-control", "deepseek"],
 )
 @pytest.mark.parametrize("state_format", ["task_records", "tasks"])
 async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
@@ -458,6 +459,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                     delegated_roles=profile.delegated_roles,
                     command_allowlist=profile.command_allowlist,
                     product_instructions=profile.instructions,
+                    replace_default_prompt=profile.replace_default_prompt,
                     model_configuration={
                         "model": model_id,
                         "base_url": str(server.make_url("/v1")),
@@ -654,6 +656,18 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             assert snapshot.experiment_executions
             assert all(r.state == "succeeded" for r in snapshot.experiment_executions)
             execution_prompt = requests[2]["messages"][0]["content"]
+            for request in (requests[0], requests[2]):
+                assert request["reasoning_effort"] == "high"
+            for prompt in (preparation_prompt, execution_prompt):
+                role = "You are EchoMind, a senior algorithm engineer."
+                assert prompt.startswith(role + "\n")
+                assert prompt.count(role) == 1
+                assert "# Working on tasks" not in prompt
+                assert "You can work with code and tools" not in prompt
+                assert prompt.count("Prefer read for ordinary file inspection") == 1
+                assert "You are a coding agent" not in prompt
+                assert "from pyromind_sdk import" not in prompt
+                assert "retry the ledger update" not in prompt
             assert profile.development_product_instructions in execution_prompt
             assert profile.instructions not in execution_prompt
             if model_id == _GATEWAY_MODEL and not legacy_control:
@@ -766,7 +780,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
         await runtime.close()
 
 
-@pytest.mark.parametrize("old_configuration_version", [72, 83])
+@pytest.mark.parametrize("old_configuration_version", [72, 83, 90])
 async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
     preparation_setup, ready_request, tmp_path, monkeypatch, old_configuration_version
 ):
@@ -885,9 +899,10 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
             adapter.session_policies[-1][1].tool_allowlist or ()
         )
         assert "stage-dashboard" in store.access_policy()["skill_allowlist"]
-        assert "Stage Report Agent owns RSI HTML dashboards" in (
-            adapter.session_policies[-1][1].product_instructions or ""
-        )
+        restored = adapter.session_policies[-1][1]
+        assert "stage-dashboard" in (restored.skill_allowlist or ())
+        assert "senior algorithm engineer" in (restored.product_instructions or "")
+        assert "workflowPLAN.json" not in (restored.product_instructions or "")
         assert store.access_policy()["delegated_roles"] == (
             "workflow_failure_diagnosis",
         )

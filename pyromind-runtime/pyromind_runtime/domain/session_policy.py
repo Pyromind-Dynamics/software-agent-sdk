@@ -16,5 +16,6 @@ class SessionPolicy(ContractModel):
     development_product_instructions: str | None = None
     configuration_version: int = 0
     product_instructions: str | None = None
+    replace_default_prompt: bool | None = None
     delegated_roles: tuple[JsonObject, ...] | None = None
     command_allowlist: tuple[str, ...] | None = None

@@ -577,7 +577,7 @@ _PREPARATION_INIT_INSTRUCTION = (
     "/workspace/agent-runs/<conversation_id>/prepare-init.json. "
     "Verify the receipt before returning. If missing, repair it from the accepted "
     "task instead of resubmitting. After the verified baseline returns, "
-    "save the plan and end this turn for user confirmation in the UI."
+    "save the plan, summarize it briefly and wait for UI confirmation."
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -619,14 +619,6 @@ _FORK_EVENT_TYPES = frozenset(
 _EVICTABLE_STATUSES = frozenset({"idle", "finished", "error", "stuck", "paused"})
 _SUBSCRIBER_QUEUE_MAX = 2000
 _DELTA_EVENT_TYPES = frozenset({"message.delta"})
-
-
-class _ProjectStartBlocked(ValueError):
-    def __init__(self, blockers: list[JsonObject]) -> None:
-        self.blockers: list[JsonValue] = list(blockers)
-        super().__init__(
-            "wait for queued requirements, preparation and pending questions to finish"
-        )
 
 
 @dataclass(slots=True)
@@ -2590,7 +2582,8 @@ class ConversationRuntime:
             "For baseline_predictions without a mapped system field, the "
             "runner injects task_prompt as system. Check the training reader "
             "and prepare a matching train file before binding it. "
-            "If preparing a plan, save it for UI confirmation and stop. "
+            "If preparing a plan, save it for UI confirmation and stop "
+            "after a brief summary. "
             "Only the user can start the saved plan.\n" + json.dumps(evidence),
             origin_turn_id=latest_origin(scope),
         )
@@ -2849,7 +2842,6 @@ class ConversationRuntime:
                 "training_method": "sft",
                 "entry_task_kind": "train_run",
                 "train": "Change only the train file. Keep Init and held-out splits.",
-                "start_execution": False,
                 "requires_confirmation": True,
             }
         if action == "verify_dataset_revision":
@@ -2914,7 +2906,6 @@ class ConversationRuntime:
             current.training_method != "sft"
             or request.training_method not in (None, "sft")
             or not request.revise_current_round
-            or request.start_execution
             or request.new_init
             or request.baseline_score
             or request.reward_approval_id
@@ -3130,7 +3121,7 @@ class ConversationRuntime:
                         "sdk_query(context) resolved_training_splits and receipts. "
                         "Only a documented pre-submit check_failed allows replacing "
                         "the train file with revise_current_round=true, "
-                        "start_execution=false, a fresh train_run and fixed validation."
+                        "a fresh train_run and fixed validation."
                     )
                 raise ValueError(
                     f"Training {waiting.task_id} is waiting. Check sdk_query(context) "
@@ -3231,7 +3222,7 @@ class ConversationRuntime:
             "plan": updated.plan.model_dump(mode="json") if updated.plan else None,
             "message": (
                 ("Same-round revision" if request.revise_current_round else "Next plan")
-                + " saved for user confirmation. End this turn; "
+                + " saved for user confirmation. Summarize it briefly and wait, "
                 "do not submit its tasks before UI confirmation."
             ),
         }
@@ -3338,7 +3329,10 @@ class ConversationRuntime:
             "phase": updated.phase,
             "revision": updated.revision,
             "approval_required": True,
-            "message": "Plan saved. Wait for user confirmation on the plan card.",
+            "message": (
+                "Plan saved for review. Summarize it and wait for confirmation "
+                "in the UI before execution."
+            ),
         }
 
     def _discard_stale_preparation_evidence(
@@ -3415,9 +3409,8 @@ class ConversationRuntime:
                         conversation_id,
                         f"requirement:extension:{command.command_id}",
                         "requirement",
-                        "The user confirmed the existing Project plan. Continue "
-                        "the approved tasks with fresh execution context; "
-                        "reuse earlier results.",
+                        "The Project plan extension is active. Continue its tasks "
+                        "with fresh execution context and reuse earlier results.",
                     )
                 self._notify_preparation(conversation_id, "project.changed")
                 self._schedule_notification_retry(conversation_id)
@@ -3436,20 +3429,11 @@ class ConversationRuntime:
             draft = await self._plan_io(self._preparations.store.get, owner)
             pending_iteration = draft.phase == "ready" and bool(draft.plan_history)
             if project is None or pending_iteration:
-                blockers: list[JsonObject] = []
-                if snapshot.status == "running":
-                    blockers.append({"kind": "running"})
-                blockers.extend(
-                    {"kind": "input", "request_id": item.request_id}
-                    for item in snapshot.pending_inputs
-                )
-                blockers.extend(
-                    {"kind": "permission", "permission_id": item.permission_id}
-                    for item in snapshot.pending_permissions
-                )
-                blockers.extend(
-                    {"kind": item.get("kind"), "task_id": item["task_id"]}
-                    for item in snapshot.experiment_queue or ()
+                blocked = bool(
+                    snapshot.status == "running"
+                    or snapshot.pending_inputs
+                    or snapshot.pending_permissions
+                    or snapshot.experiment_queue
                 )
                 if pending_iteration and project is not None:
                     previous = draft.plan_history[-1]
@@ -3472,7 +3456,7 @@ class ConversationRuntime:
                             raise ValueError(
                                 "Original execution changed; review the plan again"
                             )
-                        if not blockers:
+                        if not blocked:
                             await self._verify_unsubmitted_attempt(
                                 store,
                                 project,
@@ -3481,14 +3465,13 @@ class ConversationRuntime:
                                 confirming=True,
                                 dataset=dataset,
                             )
-                    else:
-                        blockers.extend(
-                            {"kind": "execution", "task_id": run.task_id}
-                            for run in self._iteration_blockers(snapshot, project)
-                        )
-                if blockers:
-                    raise _ProjectStartBlocked(blockers)
-            if project is None or pending_iteration:
+                    elif self._iteration_blockers(snapshot, project):
+                        blocked = True
+                if blocked:
+                    raise ValueError(
+                        "wait for queued requirements, preparation and pending "
+                        "questions to finish"
+                    )
                 draft = await self._plan_io(
                     self._preparations.refresh_draft, owner, approving=True
                 )
@@ -3596,9 +3579,8 @@ class ConversationRuntime:
             conversation_id,
             task_id,
             "project_start",
-            "The user approved this plan. Maintain the accepted plan at "
-            f"{PLAN_PATH} with record_plan_task when available. "
-            f"{action} within the approved scope. "
+            "The Project is active. "
+            f"{action} within the current scope. "
             f"{plan_evidence_instruction(project)}"
             "Reuse existing submissions on recovery.\n"
             + json.dumps(data, ensure_ascii=False),
@@ -4323,6 +4305,13 @@ class ConversationRuntime:
             task_id = str(item["task_id"])
             command_id = task_id.removeprefix("requirement:")
             instruction = str(item["instruction"])
+            # Older queued notices attributed all plan choices to the user.
+            if kind == "project_start":
+                instruction = instruction.removeprefix("The user approved this plan. ")
+            elif kind == "requirement" and task_id.startswith("requirement:extension:"):
+                instruction = instruction.removeprefix(
+                    "The user confirmed the existing Project plan. "
+                )
             if kind == "project_start" and isinstance(
                 active.adapter, WorkspaceTextInitializer
             ):

@@ -24,6 +24,9 @@ class AgentLLMConfig(BaseModel):
         default_factory=lambda: os.environ.get("LLM_BASE_URL"),
     )
     api: Literal["openai-completions", "openai-responses"] | None = None
+    thinking_level: (
+        Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"] | None
+    ) = None
     context_window: int | None = Field(default=None, gt=0)
     timeout: int | None = Field(
         default=None,

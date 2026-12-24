@@ -32,39 +32,9 @@ SDK_REMOTE_STORAGE_TOOL_NAMES = frozenset(
     }
 )
 PLATFORM_SDK_INSTRUCTIONS = """\
-Platform SDK access is enabled for this main terminal. Run SDK Python scripts
-with "$PYROMIND_SDK_PYTHON", including import and signature checks with `-c` or
-a heredoc. Only use that interpreter's result to diagnose missing SDK packages.
-Authentication, base URL and cluster are supplied automatically. SDK requests
-use the current signed-in platform account permissions.
-Keep passwords out of commands, logs and replies.
-If TLS certificate verification fails, report the endpoint and the trust error.
-Keep certificate verification enabled and use the operator-configured CA bundle.
-The SDK client and platform helpers use these imports:
-```python
-from pyromind_sdk import PyroMindAPIClient
-from pyromind_common.platform.preparation import run_pipeline_locally
-from pyromind_common.platform.workflows import submit_validated_workflow
-from pyromind_common.platform.evaluation_core import (
-    EvaluationOptions, EvaluationConfig, DatasetMapping, GenerationOptions,
-)
-```
-Validate workflow.py with validate_workflow_dsl. Pass its validated_workflow_path
-directly to submit_validated_workflow with PyroMindAPIClient(max_retries=0)
-and the unchanged out_id supplied for this task. Do not open or edit the receipt.
-For uncertain submissions with an existing signed out_id, prefer sdk_query
-operation=list_tasks_by_out_id if available. Otherwise use
-client.studio.list_tasks_by_out_id(out_id) in platform mode.
-Keep all returned task IDs and reconcile the specific submission before retrying.
-Skills name the methods to call. For parameter details, consult only the relevant
-section of knowledge/sdk/agent-operations.mdx.
-For task and node status or bounded logs, call
-pyromind_common.platform.inspection.inspect_workflow_task(client, task_id, ...).
-For sandbox creation, use PYROMIND_SANDBOX_DEFAULT_IMAGE unless the user specifies
-an image. When sandbox_terminal is listed, use it for sandbox commands.
-In the remote sandbox, Storage is already mounted: publish and read files through
-the actual mount rather than upload/download tools. Read progress.json and report
-files in the known run output directory; use get_storage_url for artifact links.
+The main terminal has authenticated SDK access via "$PYROMIND_SDK_PYTHON".
+For SDK operations, read the relevant section of knowledge/sdk/agent-operations.mdx.
+Keep credentials private and TLS certificate verification enabled.
 """
 
 

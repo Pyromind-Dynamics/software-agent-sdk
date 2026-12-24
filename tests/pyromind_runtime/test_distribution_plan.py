@@ -22,14 +22,18 @@ from .test_preparation import preparation_setup as preparation_setup
 def test_distribution_task_routing(model):
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
     planning = Path(__file__).resolve().parents[2] / ".agents/skills"
-    assert "model-evaluation-preparation" in profile.instructions
+    assert "model-evaluation-preparation" in (profile.skill_allowlist or ())
     assert (
         "distribution_analysis"
         in (planning / "model-evaluation-preparation/SKILL.md").read_text()
     )
     assert "distribution_analysis" not in profile.instructions
-    assert "distribution-analysis.md" in (
+    assert "distribution-analysis.md" not in (
         profile.development_product_instructions or ""
+    )
+    assert (
+        "distribution-analysis.md"
+        in (planning / "data-processing/SKILL.md").read_text()
     )
     assert "data-processing" in (profile.development_skill_allowlist or ())
     assert "distribution_analysis" not in DEFAULT_PRODUCT_PROFILE.instructions
