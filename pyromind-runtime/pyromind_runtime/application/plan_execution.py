@@ -403,7 +403,10 @@ def validate_train_blocks(
             )
             if not any(action["evidence"].strip() in text for text in approved):
                 raise ValueError(
-                    "Unrecognized Train requirement. " + _TRAIN_BLOCK_GUIDANCE
+                    "For an unsubmitted Train with required_check, set "
+                    "evidence to the approved text alone without added quotes "
+                    "or explanations. Put the explanation in reason. If no "
+                    "approved requirement applies, keep in_progress."
                 )
 
 

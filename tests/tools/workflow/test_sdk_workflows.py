@@ -2563,6 +2563,52 @@ def test_sdk_local_dsl_rejection_never_submits_the_receipt(
     assert not studio_http.requests
 
 
+@pytest.mark.parametrize("directory", [None, "/workspace/train"])
+def test_grpo_reader_probe_never_claims_train(
+    studio_http, direct_sdk, monkeypatch, tmp_path, directory
+):
+    entry = {
+        "project_id": "p",
+        "task_id": "train",
+        "attempt": 1,
+        "out_ids": {"workflow_run": "train", "workflow_debug": "bound"},
+        "requires_checkpoint_watch": True,
+        "checkpoint_directory": directory,
+    }
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"workflow_debug":"debug"}')
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    workflow = {
+        "name": "check",
+        "id": "probe",
+        "nodes": [
+            {
+                "id": "v",
+                "data": {"nodeType": "ModelValidateGRPODataloaderNode", "config": {}},
+            }
+        ],
+        "edges": [],
+    }
+    with pytest.raises(ValueError, match="workflow_debug"):
+        submit_workflow(direct_sdk, workflow, out_id="train")
+    document = json.dumps(prepare_debug_workflow(workflow)).encode()
+    path = tmp_path / f"{hashlib.sha256(document).hexdigest()}.json"
+    path.write_bytes(document)
+    budget = DebugBudget()
+    with pytest.raises(ValueError, match="cannot use Train"):
+        submit_validated_workflow(direct_sdk, path, out_id="bound", budget=budget)
+    assert not studio_http.requests and not budget.accepted
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "42", "name": "check", "status": "Pending"}})
+    )
+    submit_validated_workflow(direct_sdk, path, out_id="debug", budget=budget)
+    assert budget.accepted == 1 and len(studio_http.requests) == 1
+    assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+        {"out_id": "debug"},
+        {"execution_mode": "test"},
+    ]
+
+
 def test_receipt_integrity_and_debug_are_checked_before_create(
     studio_http, direct_sdk, validated_dsl, monkeypatch
 ):

@@ -21,7 +21,14 @@ TrainBlockStatus = Literal[
 class TrainBlock(ContractModel):
     status: TrainBlockStatus
     reason: str = Field(pattern=r"\S")
-    evidence: str = Field(pattern=r"\S")
+    evidence: str = Field(
+        pattern=r"\S",
+        description=(
+            "For required_check copy only the exact approved goal, constraint, "
+            "task description or completion requirement. No added quotes, "
+            "prefixes or commentary. Put the explanation in reason."
+        ),
+    )
 
 
 class DelegatedTask(ContractModel):

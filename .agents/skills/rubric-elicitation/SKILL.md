@@ -69,6 +69,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 冻结前做轻量接口小样：复用本批真实预测和输入，按已知回调契约组织少量批次，比较 `studio_reward` 与 `score_case` 的分数、顺序和有限值。按契约构造的批次如实标记，不称为真实 reader 集成验证。
 图像任务统一处理图片路径、data URL 和 `PIL.Image.Image`，保留多图对应关系；Pillow 可用时用同一原图验证这些输入形式，依赖写入 requirements。
 已有可直接使用的训练 reader 时可复用它；缺少训练运行环境不阻塞奖励校准、冻结和计划。完整训练栈、独立沙箱和 reader 平台校验都不是冻结前置条件。
+计划要求提交前检查真实 GRPO reader，且已获准单独试跑时，按 debug-workflow 用 `validate_workflow_dsl(test_mode=True)`、会话级 `PYROMIND_TASK_CONTEXTS["workflow_debug"]` 和本轮 DebugBudget 执行独立校验。不要占用 Train 的 project_task_out_id 或 Watch。DSL 校验成功只说明结构有效。
 真实 reader 的集成检查放在训练准备或首轮试跑，发现具体接口错误后定向修复。不要用 SDK 是否安装 train、trl 或 processor 判断平台训练能力。可用 ModelValidateGRPODataloaderNode 检查数据、奖励和 rollout，核对两条不同标签样本多次生成时每个 completion 的对应关系。预览未暴露实际回调时，在获准的试跑中验证，禁止猜测广播顺序。
 
 在 `public_data/rubric_work/` 保存草稿、case 索引、版本和反馈。生成复用键包含输入、任务描述、模型版本和生成配置，评分复用再加输出和评分包摘要。凭据、模型地址和签名 URL 由运行环境提供。

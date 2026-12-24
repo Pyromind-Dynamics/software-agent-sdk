@@ -131,6 +131,21 @@ def test_unsubmitted_train_block_carries_validated_evidence(project, snapshot, e
         )
         return update_plan_task(None, project, snapshot, update)
 
+    requirement = "Verify completion mapping before submitting GRPO."
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"constraints": (requirement,)})}
+    )
+    required = {**action, "status": "required_check", "evidence": requirement}
+    assert record(required)[1]["next_action"] == required
+    with pytest.raises(ValueError, match="approved text alone"):
+        record({**required, "evidence": f'Plan: "{requirement}" Preview missing.'})
+    assert (
+        "exact approved"
+        in PlanTaskUpdate.model_json_schema()["$defs"]["TrainBlock"]["properties"][
+            "evidence"
+        ]["description"]
+    )
+
     text, receipt = record(action)
     assert receipt["next_action"] == action
     rows = read_plan_tasks(text, project)

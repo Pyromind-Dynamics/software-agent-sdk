@@ -1255,6 +1255,18 @@ def submit_workflow(
                 )
         _check_dataset_sample(workflow, dataset_sample_dir)
     if execution is not None and execution.requires_checkpoint_watch:
+        if not has_checkpoint_trainer(workflow) and any(
+            node.get("data", {}).get("nodeType") == "ModelValidateGRPODataloaderNode"
+            for node in workflow.get("nodes", [])
+        ):
+            raise ValueError(
+                "GRPO reader validation cannot use Train's callback. For an "
+                "authorized standalone check, validate_workflow_dsl(test_mode=True) "
+                "then submit_validated_workflow with PYROMIND_TASK_CONTEXTS"
+                "['workflow_debug'] and DebugBudget.load(Path(os.environ"
+                "['PYROMIND_DEBUG_STATE_PATH'])). Verify actual mappings before "
+                "training. Keep the Train attempt and Watch unchanged."
+            )
         if execution.checkpoint_directory is None:
             raise ValueError(
                 "Register the Eval checkpoint watch before starting training"
