@@ -632,6 +632,7 @@ class _ActiveConversation:
     inflight: int = 0
     plan_projection_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     init_checked_seq: int = 0
+    iteration_registration: tuple[str, asyncio.Event] | None = None
     sdk_dirty_seq: int = 0
     sdk_synced_seq: int = -1
     sdk_plan: tuple[str, int] | None = None
@@ -5278,6 +5279,8 @@ class ConversationRuntime:
                         origin_run_id=origin_run_id,
                     )
                 )
+                if active and origin_run_id:
+                    active.iteration_registration = (origin_run_id, asyncio.Event())
                 task_contexts["baseline_score"] = address
                 environment["PYROMIND_TASK_CONTEXTS"] = json.dumps(task_contexts)
                 environment["PYROMIND_ITERATION_BASELINE"] = json.dumps(
@@ -5286,6 +5289,7 @@ class ConversationRuntime:
                         "predictions_path": baseline.output_dir.rstrip("/")
                         + "/predictions.jsonl",
                         "predictions_sha256": baseline.predictions_sha256,
+                        "baseline_run_id": baseline.run_id,
                         "validation": {
                             "path": baseline.request.dataset_path,
                             "sha256": baseline.request.dataset_sha256,
@@ -16649,6 +16653,43 @@ class ConversationRuntime:
                 ):
                     logger.info("Init receipt check deferred to normal recovery")
                 snapshot = await asyncio.to_thread(store.load_snapshot)
+        # Studio can acknowledge creation just before the signed registration
+        # reaches the local ledger. Never treat the terminal text as a receipt.
+        registration = active.iteration_registration if active else None
+        if (
+            active
+            and registration
+            and registration[0] == run_id == snapshot.active_run_id
+            and not any(t.run_id == run_id for t in snapshot.external_tasks)
+        ):
+            latest = next(
+                (
+                    item
+                    for item in reversed(snapshot.timeline)
+                    if isinstance(item, TimelineOperation) and item.run_id == run_id
+                ),
+                None,
+            )
+            if (
+                latest
+                and latest.name == "terminal"
+                and latest.status == "completed"
+                and isinstance(latest.details, dict)
+                and latest.details.get("execution_mode") == "platform"
+                and any(
+                    part.type == "text"
+                    and "Workflow submission: platform_create completed" in part.text
+                    for part in latest.output
+                )
+            ):
+                try:
+                    await asyncio.wait_for(registration[1].wait(), timeout=2)
+                except TimeoutError:
+                    pass
+                finally:
+                    if active.iteration_registration is registration:
+                        active.iteration_registration = None
+                snapshot = await asyncio.to_thread(store.load_snapshot)
         inherited = _pending_preparation_evaluations(snapshot, context, run_id)
         project_tasks = _project_platform_task_ids(snapshot)
         return tuple(
@@ -18511,6 +18552,13 @@ class ConversationRuntime:
         ):
             active_sdk = self._active.get(event.conversation_id)
             if active_sdk is not None:
+                registration = active_sdk.iteration_registration
+                if (
+                    event.type == "external_task.submitted"
+                    and registration
+                    and registration[0] == event.payload.get("run_id")
+                ):
+                    registration[1].set()
                 active_sdk.sdk_dirty_seq = max(
                     active_sdk.sdk_dirty_seq + 1, event.seq or 0
                 )

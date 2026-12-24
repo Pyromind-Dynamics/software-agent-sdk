@@ -512,6 +512,7 @@ def test_stage_approved_iteration_score_from_mounted_init(tmp_path, monkeypatch)
     storage = "/" + str(source.relative_to(tmp_path))
     binding = {
         "approval_id": "approved",
+        "baseline_run_id": "original",
         "predictions_path": storage,
         "predictions_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "frozen_reward": {"directory": "/reward", "manifest_sha256": "a" * 64},
@@ -532,6 +533,20 @@ def test_stage_approved_iteration_score_from_mounted_init(tmp_path, monkeypatch)
     monkeypatch.setenv("PYROMIND_ITERATION_BASELINE", json.dumps(binding))
     with pytest.raises(PermissionError):
         evaluation.stage_iteration_score(approval_id="stale")
+    manifest = source.with_name("run_manifest.json")
+    original = {"run_id": "original", "dataset_sha256": "b" * 64}
+    manifest.write_text(json.dumps(original))
+    with pytest.raises(ValueError, match="generation evidence"):
+        evaluation.stage_iteration_score(approval_id="approved")
+    generation = dict(
+        workers=2,
+        max_tokens=300,
+        temperature=0.5,
+        timeout_seconds=90,
+        max_retries=1,
+        limit=0,
+    )
+    manifest.write_text(json.dumps({**original, "generation": generation}))
     receipt = evaluation.stage_iteration_score(approval_id="approved")
     workflow = Path(receipt["workflow_path"])
     assert not workflow.is_absolute() and workflow.is_file()
@@ -543,6 +558,7 @@ def test_stage_approved_iteration_score_from_mounted_init(tmp_path, monkeypatch)
         (workflow.parent / "evaluation-definition.json").read_bytes()
     )
     assert workflows.matches_iteration_baseline(definition)
+    assert definition["source_manifest"]["evaluations"][0]["generation"] == generation
     assert (
         definition["source_manifest"]["datasets"]["validation"] == binding["validation"]
     )

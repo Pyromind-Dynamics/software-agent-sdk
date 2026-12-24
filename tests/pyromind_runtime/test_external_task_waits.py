@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -8,6 +9,7 @@ from pyromind_runtime.application.conversation_runtime import ConversationRuntim
 from pyromind_runtime.domain.commands import CancelCommand, UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.harness import SessionSpec
 
@@ -251,3 +253,59 @@ async def test_adapter_turn_settlement_uses_runtime_facts_and_session_context(tm
     assert calls == [("waiting", "recovered", context, "project-start:project")]
     with pytest.raises(ValueError, match="run_id"):
         await adapter._runner_request(session, "execution.can_settle_turn", {})
+
+
+async def test_iteration_submit_waits_for_local_registration_not_terminal_id(
+    waiting_runtime,
+):
+    runtime, _, context = waiting_runtime
+    store = await runtime._ensure_active("waiting", context)
+    active = runtime._active["waiting"]
+    waiting = asyncio.Event()
+
+    class Registration(asyncio.Event):
+        async def wait(self):
+            waiting.set()
+            return await super().wait()
+
+    active.iteration_registration = ("origin", Registration())
+    for kind in ("status.changed", "operation.started", "operation.completed"):
+        store.append(
+            ProductEvent(
+                conversation_id="waiting",
+                run_id="origin",
+                type=kind,
+                payload={"status": "running"}
+                if kind == "status.changed"
+                else {
+                    "operation_id": "submit",
+                    "name": "terminal",
+                    "arguments": {"command": "submit"},
+                    "details": {"execution_mode": "platform"},
+                    "output": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Workflow submission: platform_create completed in 1s\n"
+                                '{"task_id":"untrusted"}'
+                            ),
+                        }
+                    ],
+                },
+            )
+        )
+    pending = asyncio.create_task(
+        runtime.pending_external_tasks("waiting", "origin", context)
+    )
+    await asyncio.wait_for(waiting.wait(), timeout=1)
+    runtime.register_external_task(
+        "waiting",
+        {
+            "task_id": "from-ledger",
+            "run_id": "origin",
+            "kind": "data_preparation",
+            "status": "running",
+        },
+    )
+    assert await asyncio.wait_for(pending, timeout=1) == ("from-ledger",)
+    assert active.iteration_registration is None

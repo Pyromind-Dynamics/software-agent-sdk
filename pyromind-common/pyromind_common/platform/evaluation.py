@@ -28,6 +28,7 @@ from pyromind_common.platform.evaluation_core import (
     EvaluationConfig,
     EvaluationOptions,
     EvaluationProductsOptions,
+    GenerationOptions,
     InferenceOptions,
     PredictionEvaluationOptions,
     ValidationSelection,
@@ -246,6 +247,16 @@ def stage_iteration_score(*, approval_id: str) -> dict[str, str]:
             "predictions_sha256"
         ):
             raise ValueError("Init predictions changed after approval")
+    original = json.loads(source.with_name("run_manifest.json").read_bytes())
+    generation = original.get("generation")
+    if (
+        original.get("run_id") != binding.get("baseline_run_id")
+        or original.get("dataset_sha256") != binding["validation"]["sha256"]
+        or not isinstance(generation, dict)
+        or not GenerationOptions.model_fields.keys() <= generation.keys()
+    ):
+        raise ValueError("Init manifest lacks matching generation evidence")
+    GenerationOptions.model_validate(generation, strict=True)
     run = uuid4()
     staging = StagingDirectory.mounted(root / "public_data/init/scores" / str(run))
     manifest = {
@@ -257,6 +268,7 @@ def stage_iteration_score(*, approval_id: str) -> dict[str, str]:
                 "step": 0,
                 "dataset_role": "validation",
                 "record_format": "inference_prediction",
+                "generation": generation,
                 "path": binding["predictions_path"],
                 "sha256": binding["predictions_sha256"],
             }
