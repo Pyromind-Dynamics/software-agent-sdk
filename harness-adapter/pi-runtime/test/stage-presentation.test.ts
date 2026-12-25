@@ -38,7 +38,8 @@ test("presentation child exposes only scope-free display tools and stops after a
       : { context: { stage_type: "train" }, catalog: {}, current_template: null };
   };
 
-  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+  const evidence = { context: { stage_type: "train" } };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence }, peer),
     { accepted: true });
   assert.deepEqual(calls, ["inspect_dashboard", "register_dashboard"]);
   assert.equal(requests.length, 2);
@@ -47,6 +48,7 @@ test("presentation child exposes only scope-free display tools and stops after a
 for (const scenario of [
   { name: "repairs rejected HTML before acceptance", limit: 2, accepted: true },
   { name: "stops after three failed registrations", limit: 3, accepted: false },
+  { name: "counts the host's rejected draft against the limit", limit: 2, accepted: false, remaining: 2 },
 ]) {
   test(`presentation child ${scenario.name}`, async t => {
     let inspected = false;
@@ -61,14 +63,43 @@ for (const scenario of [
         : { error: "invalid_html", field: "html", expected: "Use only the injected SDK." };
     };
 
-    assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+    const evidence = { context: { stage_type: "eval" }, registration_attempts_remaining: scenario.remaining ?? 3 };
+    assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence }, peer),
       scenario.accepted ? { accepted: true } : { accepted: false, errorCode: "invalid_html" });
     assert.equal(registrations, scenario.limit);
     assert.equal(requests.length, scenario.limit + 1);
+    const registration = requests[0].tools.find((tool: any) => tool.function.name === "register_dashboard").function;
+    assert.deepEqual(Object.keys(registration.parameters.properties), ["html"]);
     assert.ok(requests[2].messages.some((message: { role: string, content: string }) =>
       message.role === "tool" && message.content.includes("Use only the injected SDK.")));
   });
 }
+
+test("the first rejection gives repairs a fresh deadline that later rejections cannot renew", async t => {
+  const draft = new AbortController();
+  const repair = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  let phases = 0;
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    if (ms !== 300_000) return timeout(ms);
+    phases++;
+    return phases === 1 ? draft.signal : repair.signal;
+  });
+  const { config, peer, requests } = await fixture(t, (_body, response) =>
+    tools(response, requests.length === 1 ? "inspect_dashboard" : "register_dashboard"));
+  let registrations = 0;
+  peer.request = async name => {
+    if (name === "inspect_dashboard") return { catalog: {} };
+    registrations++;
+    if (registrations === 1) draft.abort();
+    else repair.abort();
+    return { error: "invalid_html" };
+  };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {} }, peer),
+    { accepted: false, errorCode: "presentation_deadline" });
+  assert.equal(registrations, 2);
+  assert.equal(phases, 2);
+});
 
 test("presentation child requires inspection and cannot register a different execution", async t => {
   const calls: string[] = [];

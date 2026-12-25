@@ -1270,7 +1270,8 @@ class PiAdapter:
         )
         timeout = 55 if mode == "stage_analysis" else 600
         if mode == "stage_presentation":
-            timeout = 200
+            # Leave the runner time to return its own deadline error.
+            timeout = 620
         if role == "checkpoint_summary":
             # Allow the comparison model's deadline plus runner cleanup.
             timeout = (

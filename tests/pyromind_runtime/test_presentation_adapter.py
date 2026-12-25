@@ -23,6 +23,11 @@ from pyromind_runtime.ports.harness import (
         ("eval", {"accepted": False, "errorCode": "invalid_html"}, "invalid_html"),
         (
             "eval",
+            {"accepted": False, "errorCode": "presentation_deadline"},
+            "presentation_deadline",
+        ),
+        (
+            "eval",
             {"accepted": False, "errorCode": "Bearer private-value"},
             "presentation_incomplete",
         ),
@@ -165,7 +170,7 @@ async def test_presentation_runs_in_an_ungrouped_private_process(
 
     config = runner.start.await_args.args[0]
     assert config["mode"] == "stage_presentation"
-    assert config["stage_deadline_ms"] == 200_000
+    assert config["stage_deadline_ms"] == 620_000
     assert config["stage_observation_grouped"] is False
     assert config["observation_job_id"] is None
     runner.close.assert_awaited_once()
