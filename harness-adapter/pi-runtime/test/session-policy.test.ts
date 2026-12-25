@@ -129,6 +129,11 @@ test("EchoMind scopes notifications, retries and direct tool calls to the grante
   assert(!active.includes("run_checkpoint_eval"));
   notify("preparation_evidence");
   assert(active.includes("set_preparation_plan") && !active.includes("training_analysis"));
+  for (const stage of ["init", "eval"]) {
+    notify("evaluation", stage);
+    assert(active.includes("set_iteration_plan") && active.includes("review_iteration_reward"));
+    assert(!active.includes("set_preparation_plan"));
+  }
   notify("evaluation_failure");
   assert(active.includes("run_checkpoint_eval") && !active.includes("set_iteration_plan"));
   notify("report_handoff", "train", "pyromind.recovery");

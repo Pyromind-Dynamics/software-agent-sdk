@@ -10,6 +10,10 @@ import { eventually, fixture, frame, text } from "./fixtures/no-spin.js";
 test("researcher sees verified results, owns analysis and hands off only the proposal", { timeout: 20_000 }, async t => {
   t.mock.method(process, "exit", () => undefined);
   const analysis = "Recall is low on rare classes. Rebalance the SFT examples.";
+  const research = {
+    hypotheses: [{ claim: "Balancing improves recall.", status: "untested" }],
+    open_questions: ["Does precision hold?"],
+  };
   const submissions: JsonObject[] = [];
   let verified = 0;
   const f = await fixture(t, (_, response) => {
@@ -22,7 +26,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
       frame(response, {}, "tool_calls");
       response.end("data: [DONE]\n\n");
     };
-    const draft = { scope: "training", training_method: "sft", analysis, evidence_id: "score-2" };
+    const draft = { scope: "training", training_method: "sft", analysis, evidence_id: "score-2", ...research };
     switch (f.requests.length) {
       case 1: return call("platform_agent", { task: "SFT", draft });
       case 2: return call("platform_agent", { task: "Evaluate 40 diagnostic images" });
@@ -39,6 +43,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
       case 13: return call("set_preparation_plan", { entry_task_id: "invalid" });
       case 14: return call("sdk_query", {});
       case 15: return call("set_preparation_plan", {
+        plan: { goal: "Balanced SFT" },
         entry_task_id: "first", training_method: "rule_rl", baseline_run_id: "wrong", route_evidence: "invented",
       });
       case 16: return text(response, "Please review the draft.");
@@ -51,7 +56,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
       ? { status: "verified", revision: verified, baseline_run_id: "baseline-" + verified, evidence_id: "score-" + verified,
           purpose: verified === 1 ? "evaluation_only" : "training_plan",
           predictions: "/workspace/out/predictions.jsonl", mean_overall_score: 0.63,
-          ...(params.include_draft ? { previous_draft: { plan: "PRIVATE_DRAFT" } } : {}) }
+          ...(params.include_plan ? { previous_plan: { plan: "PRIVATE_PLAN" } } : {}) }
       : { status: "missing_evidence", revision: 0 };
     assert.equal(method, "tool.execute");
     if (params.tool_name === "validate_workflow_dsl") {
@@ -86,7 +91,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
     tool_allowlist: ["read", "write", "edit", "terminal", "subagent", "platform_agent", ...delegated],
     tools: delegated.map(name => ({ name, description: name, input_schema: {
       type: "object", properties: { entry_task_id: { type: "string" }, training_method: { type: "string" }, baseline_run_id: { type: "string" },
-        route_evidence: { type: "string" } },
+        route_evidence: { type: "string" }, plan: { type: "object" } },
     } })),
   });
   await runtime.handle("prompt", {
@@ -101,7 +106,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
   assert.match(platform.description, /evaluation/);
   assert.match(platform.parameters.properties.draft.properties.analysis.description, /limitations/);
   for (const i of [1, 2, 5, 6, 9, 10, 12, 16]) {
-    assert.doesNotMatch(messages(i), /PRIVATE_INSTRUCTIONS|PRIVATE_RECEIPT|PRIVATE_DRAFT|PRIVATE_INVALID_ENTRY|PRIVATE_RECOVERY|platform-private/);
+    assert.doesNotMatch(messages(i), /PRIVATE_INSTRUCTIONS|PRIVATE_RECEIPT|PRIVATE_PLAN|PRIVATE_INVALID_ENTRY|PRIVATE_RECOVERY|platform-private/);
     assert.deepEqual(tools(i).sort(), ["edit", "platform_agent", "read", "terminal", "write"]);
     assert.ok(!tools(i).includes("set_preparation_plan") && !tools(i).includes("validate_workflow_dsl"));
   }
@@ -122,7 +127,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
   assert.match(messages(9), /score-2/);
   assert.match(messages(10), /analyze the latest/);
   assert.doesNotMatch(messages(11), /PRIVATE_CONVERSATION/);
-  assert.match(messages(11), /PRIVATE_DRAFT/);
+  assert.match(messages(11), /PRIVATE_PLAN/);
   assert.ok(messages(11).includes(analysis));
   assert.match(messages(12), /needs_review/);
   assert.match(messages(12), /data leakage/);
@@ -138,6 +143,7 @@ test("researcher sees verified results, owns analysis and hands off only the pro
   assert.equal(submissions.length, 1);
   assert.equal(submissions[0].preparation_revision, 2);
   assert.deepEqual(submissions[0].arguments, {
+    plan: { goal: "Balanced SFT", ...research },
     entry_task_id: "first", training_method: "sft", baseline_run_id: "baseline-2", route_evidence: analysis,
   });
   assert.ok(f.events.some(e => e.kind === "tool.completed" && JSON.stringify(e.payload).includes("PRIVATE_RECEIPT")));

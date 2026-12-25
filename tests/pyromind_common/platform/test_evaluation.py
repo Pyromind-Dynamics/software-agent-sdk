@@ -452,8 +452,9 @@ def test_managed_iteration_only_rescores_approved_init(tmp_path, monkeypatch):
     assert not workflows._iteration_score_submission(nodes, "signed")
 
 
+@pytest.mark.parametrize("scored", [True, False])
 def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, scored
 ):
     from unittest.mock import Mock
 
@@ -472,6 +473,8 @@ def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
         f"--evaluation-config {path}/evaluation_config.json --output-dir {path} "
         f"--frozen-reward {path}/frozen_reward.json"
     )
+    if not scored:
+        command = command.split(" --frozen-reward")[0]
     graph = dict(
         id="graph",
         name="init",
@@ -503,6 +506,13 @@ def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
         evaluation_config=config,
         inference=dict(model_path="/model"),
     )
+    if not scored:
+        definition.pop("frozen_reward")
+        config.update(
+            mode="baseline_predictions",
+            task_prompt="read",
+            baseline_dataset_sha256="b" * 64,
+        )
     for filename, body in {
         "evaluation-definition": definition,
         "frozen_reward": frozen,
@@ -511,15 +521,19 @@ def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
     }.items():
         (local / f"{filename}.json").write_text(json.dumps(body))
     (local / "evaluate_inference.py").touch()
+    approved_graphs = [workflows.workflow_sha256(graph)]
     binding = dict(
         frozen_reward=frozen,
         new_init=dict(
             conversation_id="owner",
             out_id="signed",
             previous_runs=[],
-            validated_graphs=[workflows.workflow_sha256(graph)],
+            validated_graphs=approved_graphs if scored else [],
+            prediction_graphs=[] if scored else approved_graphs,
         ),
     )
+    if not scored:
+        binding.pop("frozen_reward")
     monkeypatch.setattr(workflows, "WORKSPACE_ROOT", str(tmp_path))
     monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
     monkeypatch.setenv("PYROMIND_ITERATION_BASELINE", json.dumps(binding))
@@ -531,10 +545,18 @@ def test_fresh_iteration_init_requires_approved_graph_and_claims_run_once(
         workflows.submit_workflow(client, graph, out_id="workflow_run")
     with pytest.raises(PermissionError):
         workflows.submit_workflow(client, {**graph, "id": "another"}, out_id="signed")
-    (local / "frozen_reward.json").write_text("{}")
-    with pytest.raises(ValueError, match="approved Reward"):
-        workflows.submit_workflow(client, graph, out_id="signed")
-    (local / "frozen_reward.json").write_text(json.dumps(frozen))
+    if scored:
+        (local / "frozen_reward.json").write_text("{}")
+        with pytest.raises(ValueError, match="approved Reward"):
+            workflows.submit_workflow(client, graph, out_id="signed")
+        (local / "frozen_reward.json").write_text(json.dumps(frozen))
+    else:
+        (local / "frozen_reward.json").unlink()
+        config["mode"] = "agent_rubric"
+        (local / "evaluation-definition.json").write_text(json.dumps(definition))
+        with pytest.raises(ValueError, match="complete validation"):
+            workflows.submit_workflow(client, graph, out_id="signed")
+        config["mode"] = "baseline_predictions"
     for generation in ({}, {"limit": 128}):
         config["generation"] = generation
         (local / "evaluation-definition.json").write_text(json.dumps(definition))

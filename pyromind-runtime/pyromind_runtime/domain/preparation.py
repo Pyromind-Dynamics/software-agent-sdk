@@ -420,9 +420,10 @@ class PreparationState(ContractModel):
 
     def iteration_bundle(self, request: SetIterationPlan) -> RewardBundle | None:
         draft = self.iteration_draft
-        if (
-            request.training_method or self.training_method
-        ) != "rubric_rl" or not draft:
+        method = request.training_method or self.training_method
+        if not draft or not (
+            method == "rubric_rl" or (method == "sft" and request.reward_approval_id)
+        ):
             return None
         if (
             self.approved_reward
@@ -475,69 +476,8 @@ class PreparationView(PreparationState):
         return cls(**data, policy=policy)
 
 
-class PreparationDraft(ContractModel):
-    """Editable source without authorization or baseline evidence."""
-
-    draft_id: str
-    cluster: str | None
-    baseline_id: str | None
-    source: Literal["plan", "experiment"]
-    document: JsonObject
-    entry_task_id: str | None = None
-
-
-class PreparationPlanInput(ContractModel):
-    """Author a preparation draft or submit it to the existing review gate."""
-
-    action: Literal["stage", "read", "submit"] = "submit"
-    draft_id: str | None = Field(
-        default=None,
-        min_length=1,
-        description="Latest working copy token. Each edit returns its replacement.",
-    )
-    plan: JsonObject | None = Field(
-        default=None,
-        description="Advanced full workflow graph. Supply entry_task_id.",
-    )
-    experiment: JsonObject | None = Field(
-        default=None,
-        description=(
-            "Compact experiment with goal, resources and tasks keyed by ID. "
-            "Each task has a catalog kind. Inputs map names to resources or "
-            "task.output. Outputs map names to artifact kinds. "
-            "Use evaluations for model × dataset comparisons."
-        ),
-    )
-    patch: JsonObject | None = Field(
-        default=None,
-        description=(
-            "With draft_id, merge source fields by ID. Example: "
-            '{"resources":{"data":{"storage_path":"/workspace/train.jsonl"}}}. '
-            "Use null to remove a key, arrays to replace a list."
-        ),
-    )
-    entry_task_id: str | None = None
-    training_method: TrainingMethod | None = None
-    baseline_run_id: str | None = None
-    route_evidence: str | None = None
-    reward_approval_id: str | None = None
-
-
 class PlanCorrectionRequired(ValueError):
     """A rejected draft with actionable field errors and no saved revision."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        draft_id: str | None = None,
-        issues: list[dict[str, str]] | None = None,
-    ):
-        self.draft_id = draft_id
-        self.issues = issues or []
-        if draft_id:
-            message = f"draft_id={draft_id}. Retry with draft_id and patch. {message}"
-        super().__init__(message)
 
 
 class SetPreparationPlan(ContractModel):
@@ -566,7 +506,7 @@ class SetPreparationPlan(ContractModel):
         default=None,
         description=(
             "Defaults to this conversation's approved Reward for rubric_rl. "
-            "For initial SFT, supply the approval ID explicitly to evaluate "
+            "For SFT, supply the approval ID explicitly to evaluate "
             "checkpoints with the same frozen Reward as the rescored baseline."
         ),
     )
@@ -733,7 +673,8 @@ class SetIterationPlan(SetPreparationPlan):
     new_init: IterationScoreReceipt | None = Field(
         default=None,
         description=(
-            "Completed full Studio validation with the approved Reward. "
+            "Fresh full Studio validation. For a frozen Reward supply its "
+            "approval ID. Otherwise use baseline_predictions for SFT or rule_rl. "
             "Supply iteration-init.json instead of baseline_score."
         ),
     )
@@ -742,12 +683,14 @@ class SetIterationPlan(SetPreparationPlan):
     def validate_new_init(self):
         if self.new_init and (
             self.baseline_score
-            or self.training_method != "rubric_rl"
-            or not self.reward_approval_id
+            or not self.training_method
+            or (self.training_method == "rubric_rl" and not self.reward_approval_id)
+            or (self.training_method == "rule_rl" and self.reward_approval_id)
             or self.baseline_run_id not in (None, self.new_init.run_id)
         ):
             raise ValueError(
-                "new_init requires rubric_rl and reward_approval_id, "
+                "new_init requires a training method and matching approval "
+                "(required for rubric_rl, optional for SFT), "
                 "without baseline_score or a different baseline_run_id"
             )
         return self

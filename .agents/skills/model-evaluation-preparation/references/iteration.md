@@ -1,8 +1,6 @@
 ## 复评后的下一轮
 
-每轮 Eval 后，根据选定模型的逐项表现、可用监督或奖励、剩余预算和目标重新选择路线。
-SFT 冷启动后，模型已能产生有意义的候选且剩余质量差异可评分时，可转入 GRPO；
-仍缺基础能力时继续 SFT，达到目标或停止条件时结束。用户要求先 SFT 再 RL 时，保留完整目标。若奖励依赖 SFT 选模结果，首轮可执行任务只列 SFT 和同一 Eval 阶段的选模，后续 RL 写入 plan.next_steps，待选模和奖励审核完成后在同一项目提交下一轮。不要把尚缺输入的 RL 任务放入首轮，也不要在 Train 阶段放选模任务。
+按主 Agent 依据新证据修订的方案编制下一轮。只提交已有执行依据的工作，依赖选模或审批结果的后续设想可写入 plan.next_steps。需要更新基线时参阅 [实验阶段基模复评](../../inference-evaluation/references/iteration-baseline.md)。
 
 进入 RL 时读取 [rubric-elicitation](../../rubric-elicitation/SKILL.md)。复用适用的已确认奖励，
 或使用本轮选定模型的真实预测完成定义、逐例复核和冻结。记录来源模型、checkpoint、

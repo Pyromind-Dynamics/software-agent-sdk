@@ -130,7 +130,9 @@ def init_inference(
     return InitInference(run_id=run_id, output_dir=output, input_path=source)
 
 
-def iteration_inference(graph: dict, conversation_id: str) -> InitInference | None:
+def iteration_inference(
+    graph: dict, conversation_id: str, *, frozen: bool = True
+) -> InitInference | None:
     """Only the built-in, two-node validation graph may create an iteration Init."""
     nodes = graph.get("nodes")
     edges = graph.get("edges")
@@ -163,7 +165,7 @@ def iteration_inference(graph: dict, conversation_id: str) -> InitInference | No
     ):
         return None
     try:
-        return init_inference(nodes, conversation_id, frozen=True)
+        return init_inference(nodes, conversation_id, frozen=frozen)
     except ValueError:
         return None
 

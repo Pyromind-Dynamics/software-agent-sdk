@@ -207,7 +207,6 @@ from pyromind_runtime.domain.preparation import (
     PREPARATION_TOOLS,
     REWARD_REVIEW_TOOLS,
     PlanCorrectionRequired,
-    PreparationPlanInput,
 )
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.reward_bundle import (
@@ -513,6 +512,9 @@ class _PiSession:
         default_factory=dict
     )
     eval_monitor: asyncio.Task | None = None
+    rejected_plan: tuple[str, int, str, JsonObject] | None = field(
+        default=None, repr=False
+    )
     validation_retry_at: float = 0
     validation_failures: int = 0
     placeholder_proof: tuple[RemoteSandboxWorkspace, str, JsonObject] | None = None
@@ -3656,52 +3658,40 @@ class PiAdapter:
         if self._preparation_call is not None:
             descriptions = {
                 "set_preparation_plan": (
-                    "Submit experiment (compact) or plan with entry_task_id "
-                    "(full graph) for UI review. Experiment can combine custom "
-                    "tasks, optional training {dataset,fields,description,selection} "
-                    "and evaluations {id:{models,datasets,report}}. Use @baseline "
-                    "and @validation for verified Init resources. Submit validates "
-                    "by default. Use action=stage to keep partial work, read to "
-                    "recover the latest draft_id (include it to read the source). "
-                    "Retry with draft_id and patch. Supply current training_method, "
-                    "baseline_run_id, route_evidence and required approval on "
-                    "submit. Execution requires UI confirmation."
+                    "Save a requested project plan for review. Execution requires "
+                    "separate confirmation in the UI. Skip for data inspection, "
+                    "feasibility advice or examples alone. Training plans require "
+                    "a completed "
+                    "Studio Init in this conversation. Supply its baseline_run_id, "
+                    "training_method and observed route_evidence. "
+                    "Nest goal, resources, stages, tasks, edges and constraints "
+                    "under plan. "
+                    "Keep entry_task_id at the top level. "
+                    "Check row count, media layout and actual Init system message. "
+                    "For baseline_predictions, bind the same system prompt in "
+                    "SFT inputs before saving (system_prompt_field or messages). "
+                    "Bind training_validation to the baseline_dataset_path "
+                    "returned by sdk_query(context). "
+                    "Select kinds from the Skill's workflow catalog. "
+                    "Tasks use stage_id; edges connect stage IDs. entry_task_id "
+                    "selects the first task with concrete resource inputs. "
+                    "Runtime manages review versions."
                 ),
                 "set_iteration_plan": (
-                    "Save the next plan in the same Project for user confirmation "
-                    "after current work settles. Supply new task IDs and concrete "
-                    "inputs. Prior plans, task receipts and artifacts are preserved. "
-                    "For revised scope or data within this round, set "
-                    "revise_current_round=true and replace all remaining work. "
-                    "For a reviewed Reward fix before training submission, reuse "
-                    "the original Init predictions and baseline_score receipt. "
-                    "Keep the same Project, use revise_current_round=true and "
-                    "fresh task IDs for remaining training and selection only. "
-                    "A waiting, unsubmitted Train can be replaced after verification. "
-                    "For Watch-only validation keep training_validation in inputs; "
-                    "First check sdk_query(context).iteration and its next_action. "
-                    "For verify_training_data_revision, replace the SFT train file "
-                    "with a verified resource and keep validation fixed. "
-                    "Do not rewrite a plan to retry an existing Studio task. "
-                    "Use Dataset outputs of kind dataset with training_split=train "
-                    "or val and link by task_id and output_name. Omit split_unit. "
-                    "training_data.splits must match actual reader paths. "
-                    "For group isolation use scalar business IDs in group_fields, "
-                    "never image lists. "
-                    "Use existing verified results as inputs where appropriate. "
-                    "End the turn after presenting the saved plan; Runtime starts "
-                    "its tasks only after the user confirms it in the UI."
+                    "Propose a complete revision or next experiment in the same "
+                    "Project for UI confirmation. Check sdk_query(context).iteration. "
+                    "Use new task IDs and verified inputs. Set revise_current_round "
+                    "for a replacement, not a retry. For a changed baseline provide "
+                    "baseline_score for rescoring or new_init for full validation. "
+                    "Use the approved reward_approval_id for frozen scoring. "
+                    "History is retained. Stop after presenting the saved proposal."
                 ),
             }
             specs += [
                 {
                     "name": name,
                     "description": descriptions[name],
-                    "input_schema": (
-                        PreparationPlanInput
-                        if name == "set_preparation_plan"
-                        else model
-                    ).model_json_schema(),
+                    "input_schema": model.model_json_schema(),
                 }
                 for name, model in PREPARATION_TOOLS.items()
                 if session.config.get("tool_allowlist") is not None
@@ -6504,7 +6494,7 @@ class PiAdapter:
             return await self._preparation_call(
                 session.session_id,
                 "platform_agent",
-                {"include_draft": params.get("include_draft") is True},
+                {"include_plan": params.get("include_plan") is True},
                 session.context,
             )
         if method == "preparation.version":
@@ -6656,6 +6646,38 @@ class PiAdapter:
                         "plan submission requires its model context revision"
                     )
                 plan_started = time.monotonic()
+                command = params.get("origin_command_id")
+                # Autonomous evidence callbacks can lack a user command. Bind
+                # their drafts to this server-side run only.
+                if command is None:
+                    active = session.files.load_inflight() or {}
+                    run = active.get("run_id")
+                    command = f"run:{run}" if isinstance(run, str) and run else None
+                elif isinstance(command, str) and command:
+                    command = f"command:{command}"
+                can_repair = (
+                    tool_name == "set_preparation_plan"
+                    and isinstance(command, str)
+                    and bool(command)
+                    and self._read_cohort(session) == "focused"
+                )
+                draft = session.rejected_plan
+                session.rejected_plan = None
+                if "repair_id" in arguments:
+                    key = arguments.pop("repair_id")
+                    changes = arguments.get("plan")
+                    if (
+                        not can_repair
+                        or not draft
+                        or draft[:3] != (command, revision, key)
+                        or not isinstance(changes, dict)
+                    ):
+                        raise ValueError(
+                            "Draft expired or mismatched. Send the full plan."
+                        )
+                    # Only plan sections carry forward. Never inherit permission,
+                    # entry, approvals, training method or the baseline binding.
+                    arguments["plan"] = {**draft[3], **changes}
                 try:
                     result = await self._preparation_call(
                         session.session_id,
@@ -6664,18 +6686,21 @@ class PiAdapter:
                         replace(session.context, preparation_revision=revision),
                     )
                 except PlanCorrectionRequired as exc:
-                    if not exc.draft_id:
+                    plan = arguments.get("plan")
+                    if (
+                        not can_repair
+                        or not isinstance(command, str)
+                        or not isinstance(plan, dict)
+                    ):
                         raise
-                    response = _plan_tool_result(
-                        {
-                            "status": "invalid",
-                            "draft_id": exc.draft_id,
-                            "error": str(exc),
-                            "issues": [dict(item) for item in exc.issues],
-                        }
-                    )
-                    response["is_error"] = True
-                    return response
+                    key = uuid4().hex[:16]
+                    session.rejected_plan = (command, revision, key, plan)
+                    raise ValueError(
+                        f"repair_id={key}. Resend top-level fields including "
+                        "entry_task_id. Include only "
+                        "changed plan sections (whole lists), or plan={} if unchanged. "
+                        + str(exc)
+                    ) from exc
                 response = _plan_tool_result(result)
                 if tool_name in {"set_preparation_plan", "set_iteration_plan"}:
                     response["telemetry"] = {

@@ -2,22 +2,22 @@
 
 ## 准备阶段
 
-Manager 使用 model-evaluation-preparation Skill 判断信息是否足够。
-read、terminal 负责数据与知识探查，ask_user 补充无法查证的信息或用户决策。
-Checklist 只在 Skill 中引导判断，不保存逐项答案、证据目录或完成进度。
-唯一的准备工具 set_preparation_plan(plan, entry_task_id) 接收完整可审阅计划；
-任务输入引用 plan.resources，edges 连接 stage.id，入口角色由节点目录推导。
+主 Agent 调研数据、分析基模预测和指标，并与用户讨论技术方案。它通过 `platform_agent`
+委派平台操作。准备训练计划时，委派中的 `draft` 传递目标范围、方法、分析和证据 ID。
+平台 Agent 将这些决策落实为工作流。主 Agent 无需填写工作流结构。
 
-workflow-nodes.json 声明可用节点、任务类型和角色，Runtime 仅校验计划结构、
-引用与角色权限；信息是否充分由 LLM 判断。Init、Dataset、Train、Eval 保持独立配置。
-提交成功设为 ready，发出原 preparation.changed 并展示计划，不启动任务。
-新消息或用户答复撤销 ready；Adapter 在模型请求前取得 Runtime 修订号，
-提交时通过受信上下文传递，拒绝过期模型请求，LLM 无需维护版本。
+平台 Agent 用 `set_preparation_plan` 一次提交完整的 `plan` 和顶层 `entry_task_id`。
+节点类型来自 `workflow-nodes.json`，任务输入引用资源或上游任务的输出，边连接阶段 ID。
+Runtime 校验修订号、依赖、基模证据和审批要求。训练方案需要包含有效的 Train 和 Eval 任务，
+独立的数据交付可以只包含数据任务。`plan_validate` 仅做静态检查。
 
-前端只展示计划预览与创建按钮，按 phase 和 review_pending 判断就绪状态。
-SQL 只保存计划、入口任务、审阅状态和版本；快照额外提供节点目录。
-历史会话已清空，不再接收旧 Checklist 字段，也不保留 facts/missing 展示适配。
-本次同步更新前后端契约，不修改数据库表或运行中的平台任务。
+校验失败不保存新版本。启用 focused 模式后，部分错误会附带一次性的 `repair_id`，
+仅在原会话、原命令或回调及同一修订号内有效。重试可只传修改过的计划部分，
+列表整体替换，顶层参数需要重新提供。其余情况重新提交完整计划。
+
+提交成功后进入 `ready` 并发出 `preparation.changed`。只有用户在前端确认后才创建项目。
+再次委派编制计划时，平台 Agent 可读取上次保存的计划。Runtime 不再读写旧版
+`working_draft` 列，保留历史迁移供现有数据库升级。
 
 ### 2026-11-30 · 准备阶段误读执行技能
 

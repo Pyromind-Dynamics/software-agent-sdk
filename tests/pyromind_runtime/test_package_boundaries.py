@@ -252,6 +252,17 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
     execution = profile.development_product_instructions
     assert execution
+    shared, preparation = profile.instructions.rsplit("# Working with the user", 1)
+    common, experiment = execution.rsplit("# Working independently", 1)
+    assert common == shared
+    assert "actual predictions" in common and "rescore compatible predictions" in common
+    assert "abandoning your" in common and "budget and approval requirements" in common
+    assert (
+        "Train and Eval" in preparation
+        and "discuss consequential choices" in preparation
+    )
+    assert "separate confirmation in the UI" in preparation
+    assert "authorized iterations" in experiment and "required review" in experiment
     for prompt in (profile.instructions, execution):
         assert prompt.count("[[echomind:reply]]") == 1
         assert "Keep human decisions with the user" in prompt
@@ -996,13 +1007,27 @@ def test_early_resource_scope_only_enabled_by_manager_profile():
 def test_preparation_authoring_does_not_extend_execution_or_approval_contracts():
     from pyromind_runtime.domain.preparation import (
         PREPARATION_TOOLS,
-        PreparationPlanInput,
         PreparationState,
+        SetPreparationPlan,
     )
 
     editing = {"action", "draft_id", "patch", "experiment"}
-    assert editing <= PreparationPlanInput.model_fields.keys()
-    assert "start_execution" not in PreparationPlanInput.model_fields
+    assert PREPARATION_TOOLS["set_preparation_plan"] is SetPreparationPlan
+    schema = SetPreparationPlan.model_json_schema()
+    assert set(schema["required"]) == {"plan", "entry_task_id"}
+    assert schema["properties"]["plan"]["$ref"] == "#/$defs/ExperimentContext"
+    definitions = schema["$defs"]
+    assert {"goal", "tasks", "stages"} <= set(
+        definitions["ExperimentContext"]["required"]
+    )
+    assert {"id", "kind", "stage_id"} <= set(definitions["ExperimentTask"]["required"])
+    assert {"splits", "train_fields"} <= set(
+        definitions["TrainingDataSpec"]["required"]
+    )
+    assert {"resource_id", "task_id", "output_name"} <= set(
+        definitions["PlanInput"]["properties"]
+    )
+    assert "start_execution" not in SetPreparationPlan.model_fields
     assert not editing.intersection(PreparationState.model_fields)
     assert not editing.intersection(
         PREPARATION_TOOLS["set_iteration_plan"].model_fields

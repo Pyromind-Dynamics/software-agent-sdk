@@ -1092,10 +1092,14 @@ def matches_iteration_baseline(definition: dict[str, Any]) -> bool:
 def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
     binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
     route = binding.get("new_init")
-    if not route or route["out_id"] != out_id or not binding.get("frozen_reward"):
+    if not route or route["out_id"] != out_id:
         return None
-    init = iteration_inference(workflow, route["conversation_id"])
-    if not init or workflow_sha256(workflow) not in route["validated_graphs"]:
+    digest = workflow_sha256(workflow)
+    frozen = digest in route["validated_graphs"] and bool(binding.get("frozen_reward"))
+    if not frozen and digest not in route.get("prediction_graphs", ()):
+        return None
+    init = iteration_inference(workflow, route["conversation_id"], frozen=frozen)
+    if not init:
         return None
     root = Path(WORKSPACE_ROOT).resolve(strict=True)
     run = root / to_storage_api_path(init.output_dir).lstrip("/")
@@ -1110,10 +1114,16 @@ def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
     config = definition["evaluation_config"]
     if (
         definition["run_id"] != init.run_id
-        or definition.get("frozen_reward") != binding["frozen_reward"]
-        or load("frozen_reward.json") != binding["frozen_reward"]
         or definition.get("test_source")
-        or config.get("mode") != "agent_rubric"
+        or definition.get("business_scoring")
+        or config.get("mode") != ("agent_rubric" if frozen else "baseline_predictions")
+        or (
+            frozen
+            and (
+                definition.get("frozen_reward") != binding["frozen_reward"]
+                or load("frozen_reward.json") != binding["frozen_reward"]
+            )
+        )
         or config.get("generation", {}).get("limit") != 0
         or load("evaluation_config.json") != config
         or load("dataset_config.json") != definition["dataset_config"]
@@ -1122,8 +1132,12 @@ def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
         or init.run_id in route["previous_runs"]
     ):
         raise ValueError(
-            "Use a fresh, complete validation Init with the approved Reward"
+            "Use a fresh, complete validation Init with any required approved Reward"
         )
+    if not frozen:
+        init.receipt(definition, task_id="")
+        if not config.get("baseline_dataset_sha256"):
+            raise ValueError("Init requires the complete validation dataset digest")
     return run / "iteration-init.json"
 
 
@@ -1282,9 +1296,13 @@ def submit_workflow(
         if init_receipt is None:
             raise PermissionError(
                 "Submit model evaluations through run_checkpoint_eval. For a new "
-                "RL Init validate a full frozen Reward workflow and use "
+                "Init validate a full validation workflow and use "
                 "PYROMIND_ITERATION_BASELINE.new_init.out_id."
             )
+    elif managed_eval and out_id == addresses.get("iteration_init"):
+        raise PermissionError(
+            "The iteration Init address requires a validated full inference graph"
+        )
     elif (
         managed_eval
         and os.environ.get("PYROMIND_ITERATION_BASELINE")

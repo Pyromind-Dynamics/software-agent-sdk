@@ -503,7 +503,6 @@ class Preparations:
         *,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
         require_checkpoint_eval: bool = False,
-        draft_id: str | None = None,
     ) -> PreparationState:
         current = self.store.get(owner)
         if current.project_id:
@@ -520,7 +519,7 @@ class Preparations:
             training_verifier=training_verifier,
             require_checkpoint_eval=require_checkpoint_eval,
         )
-        return self.store.save(owner, updated, expected_revision, draft_id=draft_id)
+        return self.store.save(owner, updated, expected_revision)
 
     def set_iteration_plan(
         self,
@@ -545,7 +544,8 @@ class Preparations:
             if (
                 not verified_init
                 or verified_score
-                or not verified_init.scoring
+                or bool(verified_init.scoring) != bool(request.reward_approval_id)
+                or verified_init.purpose != "training_plan"
                 or verified_init.status != "completed"
                 or verified_init.run_id != request.new_init.run_id
                 or verified_init.task_id != request.new_init.task_id
@@ -582,10 +582,21 @@ class Preparations:
                 update={
                     "baseline": baseline,
                     "approved_reward": bundle,
-                    "training_method": "rubric_rl",
+                    "training_method": request.training_method
+                    or current.training_method,
                 }
             )
-        elif request.baseline_score or verified_score or verified_init:
+        elif verified_init:
+            if request.reward_approval_id or request.training_method == "rubric_rl":
+                raise ValueError("Missing approved Reward for iteration Init")
+            current = current.model_copy(
+                update={
+                    "baseline": verified_init,
+                    "approved_reward": None,
+                    "reward_approval_id": None,
+                }
+            )
+        elif request.baseline_score or verified_score:
             raise ValueError("Unexpected baseline_score without a new iteration Reward")
         if deferred_training(history[-1].plan, request.plan):
             for task in request.plan.tasks:
@@ -668,9 +679,9 @@ class Preparations:
         validate_evaluation_task_bindings(plan.tasks)
         managed_eval = require_checkpoint_eval and not policy.allowed_roles
         if request.reward_approval_id is not None and training_method != "rubric_rl":
-            if training_method != "sft" or current.project_id or not managed_eval:
+            if training_method != "sft" or not managed_eval:
                 raise ValueError(
-                    "reward_approval_id requires rubric_rl or initial SFT with "
+                    "reward_approval_id requires rubric_rl or SFT with "
                     "managed checkpoint Eval"
                 )
         frozen_reward = training_method == "rubric_rl" or (
@@ -820,6 +831,24 @@ class Preparations:
                 if current.baseline
                 else None,
             )
+        if (
+            not current.project_id
+            and request.training_method
+            and "train" in policy.baseline_required_for
+            and not policy.allowed_roles
+        ):
+            # Validate the requested deliverable after expansion. An audit or
+            # a disabled placeholder cannot stand in for an executable task.
+            active = {
+                s.id: s.kind for s in plan.stages if s.enabled and not s.placeholder
+            }
+            covered = {active.get(t.stage_id) for t in plan.tasks}
+            if not {"train", "eval"} <= covered:
+                raise ValueError(
+                    "A training proposal requires active Train and Eval tasks. "
+                    "Include any data preparation as a dependency. Resolve missing "
+                    "design decisions before submitting."
+                )
         approval_id = request.reward_approval_id
         if (
             training_method == "rubric_rl"

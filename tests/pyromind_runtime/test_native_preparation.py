@@ -89,34 +89,90 @@ def stream(tool=None, arguments=None, call="call", *, commentary=None):
     )
 
 
-@pytest.mark.parametrize("compact", [False, True], ids=["full", "compact-repair"])
+@pytest.mark.parametrize("rollout", ["shadow", "100"], ids=["default", "focused"])
 async def test_researcher_to_planner_uses_current_evidence_without_autostart(
-    preparation_setup, ready_request, tmp_path, monkeypatch, compact
+    preparation_setup, tmp_path, monkeypatch, rollout
 ):
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", rollout)
     store, owner, _ = preparation_setup
     profile = ECHOMIND_PRODUCT_PROFILE
     scope = "research-dialogue"
     owner = owner.model_copy(
         update={"profile_id": profile.profile_id, "conversation_id": scope}
     )
-    draft = ready_request.model_dump(mode="json")
-    draft["plan"]["stages"][0]["kind"] = "init"
-    draft["plan"]["tasks"][0]["kind"] = "analysis"
-    expected_calls = 6 if compact else 5
-    if compact:
-        draft = {
-            "experiment": {
-                "goal": "Inspect evidence",
-                "resources": {"data": "/workspace/eval.jsonl"},
-                "tasks": {
-                    "first": {
-                        "stage": "init",
-                        "kind": "analysis",
-                        "inputs": {"dataset": "typo"},
-                    }
+    expected_calls = 6
+    plan = {
+        "goal": "Improve rare-class recall",
+        "resources": [
+            {"id": "data", "name": "Raw", "storage_path": "/workspace/raw.jsonl"},
+            {"id": "base", "name": "Base", "storage_path": "/workspace/models/base"},
+            {"id": "val", "name": "Init", "storage_path": "/workspace/samples.jsonl"},
+        ],
+        "stages": [
+            {"id": kind, "name": kind, "kind": kind}
+            for kind in ("dataset", "train", "eval")
+        ],
+        "tasks": [
+            {
+                "id": "first",
+                "name": "Clean",
+                "kind": "clean_label",
+                "stage_id": "dataset",
+                "inputs": [{"name": "dataset", "resource_id": "data"}],
+                "outputs": [
+                    {"name": "samples", "kind": "dataset", "training_split": "train"}
+                ],
+            },
+            {
+                "id": "train",
+                "name": "Fit",
+                "kind": "train_run",
+                "stage_id": "train",
+                "inputs": [
+                    {"name": "base_model", "resource_id": "base"},
+                    {"name": "training_validation", "resource_id": "val"},
+                    {
+                        "name": "train",
+                        "task_id": "first",
+                        "output_name": "samples",
+                        "training_split": "train",
+                    },
+                ],
+                "training_data": {
+                    "splits": {"train": "/workspace/clean/train.jsonl"},
+                    "train_fields": {"messages_field": "messages"},
                 },
-            }
-        }
+                "outputs": [{"name": "final_model", "kind": "model"}],
+            },
+            {
+                "id": "select",
+                "name": "Select",
+                "stage_id": "eval",
+                "kind": "model_eval",
+                "inputs": [
+                    {
+                        "name": "checkpoint_source",
+                        "task_id": "train",
+                        "output_name": "final_model",
+                        "evaluation_role": "model",
+                    },
+                    {
+                        "name": "eval_dataset",
+                        "resource_id": "val",
+                        "evaluation_role": "dataset",
+                    },
+                ],
+                "outputs": [
+                    {"name": "selected_model", "kind": "model"},
+                    {"name": "selection_report", "kind": "report"},
+                ],
+            },
+        ],
+        "edges": [
+            {"source": "dataset", "target": "train"},
+            {"source": "train", "target": "eval"},
+        ],
+    }
     context = RequestContext(
         user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
     )
@@ -155,27 +211,41 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
                 commentary=analysis,
             )
         if len(captured) == 4:
+            if rollout == "100":
+                # Missing entry is repairable without redrafting the plan.
+                proposal = {"plan": plan}
+            else:
+                # A delegated training plan cannot silently become data-only.
+                partial = {
+                    **plan,
+                    "stages": plan["stages"][:1],
+                    "tasks": plan["tasks"][:1],
+                    "edges": [],
+                }
+                proposal = {"plan": partial, "entry_task_id": "first"}
             return stream(
                 "set_preparation_plan",
                 {
-                    **draft,
+                    **proposal,
                     "training_method": "rule_rl",
                     "route_evidence": "untrusted",
                     "baseline_run_id": "untrusted",
                 },
                 "save",
             )
-        if compact and len(captured) == 5:
-            rejection = json.loads(captured[-1]["messages"][-1]["content"])
-            assert rejection["status"] == "invalid"
-            assert "typo" in rejection["error"]
+        if len(captured) == 5:
+            failure = captured[-1]["messages"][-1]["content"]
+            if rollout == "100":
+                assert "entry_task_id" in failure and "repair_id=" in failure
+                repair_id = failure.split("repair_id=", 1)[1].split(".", 1)[0]
+                return stream(
+                    "set_preparation_plan",
+                    {"repair_id": repair_id, "plan": {}, "entry_task_id": "first"},
+                    "fix",
+                )
+            assert "Train and Eval" in failure and "repair_id=" not in failure
             return stream(
-                "set_preparation_plan",
-                {
-                    "draft_id": rejection["draft_id"],
-                    "patch": {"tasks": {"first": {"inputs": {"dataset": "data"}}}},
-                },
-                "fix",
+                "set_preparation_plan", {"plan": plan, "entry_task_id": "first"}, "fix"
             )
         return stream()
 
@@ -281,26 +351,39 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
             platform_names = {t["function"]["name"] for t in captured[3]["tools"]}
             assert "tool_search" in platform_names
             assert "get_available_gpu" not in platform_names
-            assert "set_preparation_plan" in {
-                item["function"]["name"] for item in captured[3]["tools"]
-            }
+            assert "set_preparation_plan" in platform_names
+            schema = next(
+                item["function"]["parameters"]
+                for item in captured[3]["tools"]
+                if item["function"]["name"] == "set_preparation_plan"
+            )
+            assert "entry_task_id" in schema["properties"]
+            assert ("repair_id" in schema["properties"]) == (rollout == "100")
+            # Focused mode reports missing entries with other graph diagnostics.
+            assert set(schema["required"]) == (
+                {"plan"} if rollout == "100" else {"plan", "entry_task_id"}
+            )
+            assert {"action", "experiment", "draft_id", "patch"}.isdisjoint(
+                schema["properties"]
+            )
             assert "approval_required" in json.dumps(captured[-1]["messages"])
-            if compact:
-                assert store.get_draft(owner).document["tasks"]["first"]["inputs"] == {
-                    "dataset": "data"
-                }
             visible = execution_snapshot(await runtime.get_snapshot(scope, context))
             assert [
                 item.preparation_reply
                 for item in visible.timeline
                 if item.kind == "message" and item.role == "assistant"
             ] == [progress, analysis, "Plan submitted for review."]
-            assert store.get(owner).route_evidence == analysis
-            reviewed = store.get(owner).plan
-            assert reviewed and reviewed.hypotheses[0].claim == "Imbalanced labels"
-            assert reviewed.open_questions == ("Is recall stable?",)
-            assert store.get(owner).training_method == "sft"
-            assert store.get(owner).phase == "ready"
+            saved = store.get(owner)
+            assert saved.route_evidence == analysis
+            assert saved.plan and saved.plan.hypotheses[0].claim == "Imbalanced labels"
+            assert saved.plan.open_questions == ("Is recall stable?",)
+            assert saved.training_method == "sft"
+            assert saved.phase == "ready"
+            assert [s.kind for s in saved.plan.stages] == ["dataset", "train", "eval"]
+            assert saved.plan.tasks[1].training_data.splits == {
+                "train": "/workspace/clean/train.jsonl"
+            }
+            assert saved.training_data_checks == {}
             assert store.project(owner) is None
     finally:
         await runtime.close()
@@ -432,10 +515,6 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
                 if tool["function"]["name"] == "set_preparation_plan"
             )
             assert set(properties) == {
-                "action",
-                "experiment",
-                "draft_id",
-                "patch",
                 "plan",
                 "entry_task_id",
                 "training_method",

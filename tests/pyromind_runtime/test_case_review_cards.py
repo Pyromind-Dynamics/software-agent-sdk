@@ -181,7 +181,13 @@ def test_four_independent_visual_judgments(scored_batch):
 @pytest.mark.parametrize("judge_kind", ["code", "llm"])
 @pytest.mark.parametrize(
     ("active_project", "iteration"),
-    [(True, False), (False, False), (False, True), (False, "new_init")],
+    [
+        (True, False),
+        (False, False),
+        (False, True),
+        (False, "new_init"),
+        (False, "predictions"),
+    ],
 )
 async def test_only_reviewed_candidate_can_be_frozen(
     preparation_setup,
@@ -365,6 +371,25 @@ async def test_only_reviewed_candidate_can_be_frozen(
             )
             assert metadata == {"approved": False, "task_prompt": "read"}
             assert store.get(owner) == before
+            if iteration == "predictions":
+                data = ready_request.model_dump(mode="json")
+                data["plan"]["tasks"][0]["id"] = "next"
+                data.update(entry_task_id="next", training_method="sft")
+                await _check_new_init(
+                    runtime,
+                    runtime._store(scope),
+                    owner,
+                    original,
+                    before,
+                    context,
+                    None,
+                    data,
+                    storage,
+                    platform,
+                    store,
+                    policy,
+                )
+                return
         prefix = "public_data/rubric_work"
         directory = root / scope / prefix / "candidate"
         directory.mkdir(parents=True)
@@ -1065,6 +1090,8 @@ async def _check_new_init(
         f"--evaluation-config {path}/evaluation_config.json "
         f"--output-dir {path} --frozen-reward {path}/frozen_reward.json"
     )
+    if not approved:
+        command = command.split(" --frozen-reward")[0]
     graph: dict[str, Any] = dict(
         id="graph",
         name="init",
@@ -1098,6 +1125,19 @@ async def _check_new_init(
         },
     )
     snapshot = product.load_snapshot().model_copy(update={"timeline": (event,)})
+    if not approved:
+        from unittest.mock import patch
+
+        from pyromind_common.platform.workflows import workflow_sha256
+
+        with patch.object(type(product), "load_snapshot", return_value=snapshot):
+            env = await runtime.platform_sdk_context(owner.conversation_id, context)
+        binding = json.loads(env["PYROMIND_ITERATION_BASELINE"])
+        assert "frozen_reward" not in binding and "out_id" not in binding
+        assert binding["new_init"]["prediction_graphs"] == [workflow_sha256(graph)]
+        addresses = json.loads(env["PYROMIND_TASK_CONTEXTS"])
+        assert "baseline_score" not in addresses
+        assert addresses["iteration_init"] == binding["new_init"]["out_id"]
     runtime._accepted_workflow_reader = AsyncMock(return_value=graph)
     platform.query.return_value = {"status": "running", "name": "init"}
     data.update(
@@ -1115,10 +1155,18 @@ async def _check_new_init(
     with pytest.raises(ValueError, match="Wait for successful"):
         await verify()
     platform.query.return_value = {"status": "succeeded", "name": "init"}
-    frozen = approved.approval_result()["frozen_reward"]
+    frozen = approved.approval_result()["frozen_reward"] if approved else None
     config = dict(mode="agent_rubric", generation=dict(max_tokens=16, limit=0))
     raw = b'{"id":"b"}\n{"id":"c"}'
     digest = hashlib.sha256(raw).hexdigest()
+    if not approved:
+        config.update(
+            mode="baseline_predictions",
+            task_prompt="read",
+            baseline_dataset_sha256=digest,
+        )
+        with pytest.raises(ValueError, match="matching approval"):
+            SetIterationPlan.model_validate({**data, "training_method": "rubric_rl"})
     definition = dict(
         run_id=run,
         inference=dict(model_path="/model"),
@@ -1135,11 +1183,14 @@ async def _check_new_init(
         evaluation_config=config,
         generation=config["generation"],
         dataset_sha256=digest,
-        reward_manifest_sha256=approved.manifest_digest,
+        reward_manifest_sha256=approved.manifest_digest if approved else None,
     )
+    if not approved:
+        manifest.pop("dataset_role")
+        manifest.pop("reward_manifest_sha256")
+        definition.pop("frozen_reward")
     outputs = {
         "/val.jsonl": raw,
-        approved.snapshot.storage_ref + "/task_prompt.md": b"read",
         out + "/evaluation-definition.json": json.dumps(definition).encode(),
         out + "/run_manifest.json": json.dumps(manifest).encode(),
         out + "/frozen_reward.json": json.dumps(frozen).encode(),
@@ -1151,6 +1202,10 @@ async def _check_new_init(
             dict(id="b", prediction="B", overall_score=1, passed=True)
         ).encode(),
     }
+    if approved:
+        outputs[approved.snapshot.storage_ref + "/task_prompt.md"] = b"read"
+    else:
+        del outputs[out + "/metrics.json"], outputs[out + "/frozen_reward.json"]
     storage.read.side_effect = outputs.__getitem__
     with pytest.raises(ValueError, match="full validation"):
         await verify()
@@ -1158,6 +1213,14 @@ async def _check_new_init(
     outputs[out + "/predictions.jsonl"] += (
         b'\n{"id":"c","prediction":"A","overall_score":0,"passed":false}'
     )
+    if not approved:
+        outputs[out + "/predictions.jsonl"] = (
+            b'{"id":"b","prediction":"B"}\n{"id":"c","prediction":"A"}'
+        )
+        outputs["/val.jsonl"] += b" "
+        with pytest.raises(ValueError, match="validation inputs"):
+            await verify()
+        outputs["/val.jsonl"] = raw
     verified = await verify()
     assert verified.total_samples == 2 and load_baseline_ids(verified, storage) == (
         "b",
@@ -1175,6 +1238,10 @@ async def _check_new_init(
     assert saved.phase == "ready" and store.project(owner) == original
     store.activate(owner, saved.revision, "confirm-iteration", cluster=original.cluster)
     assert store.project(owner).baseline == verified and saved.iteration_reward is None
+    if not approved:
+        assert verified.scoring is None and store.project(owner).reward_bundle is None
+        assert saved.training_method == "sft" and verified.request.task_prompt == "read"
+        return
     ref = dict(
         metrics_path=out + "/metrics.json",
         metrics_sha256=verified.scoring.metrics_sha256,

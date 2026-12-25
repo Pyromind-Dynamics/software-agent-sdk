@@ -522,8 +522,8 @@ export async function createPiSession(
       instructions: typeof params.platform_instructions === "string" ? params.platform_instructions : "",
       skills: discoverableSkills(config).map(skill => skill.path + "/SKILL.md"),
       revision: () => preparationRevision, onToolEvent: sessionOptions.onPlatformEvent,
-      evidence: async (signal, includeDraft = false) => {
-        const current = await peer.request("preparation.evidence", { include_draft: includeDraft }, signal);
+      evidence: async (signal, includePlan = false) => {
+        const current = await peer.request("preparation.evidence", { include_plan: includePlan }, signal);
         if (!isRecord(current) || !Number.isInteger(current.revision)) throw new Error("Invalid baseline evidence");
         return current;
       },

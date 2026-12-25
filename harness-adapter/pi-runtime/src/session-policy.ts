@@ -21,6 +21,8 @@ const workflowTools = [
 const evaluationTools = [
   ...workflowTools, "get_project_reward", "run_checkpoint_eval", "training_analysis",
 ];
+const iterationTools = [...evaluationTools, "set_iteration_plan", "review_iteration_reward"];
+const modelEvaluationTools = [...iterationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"];
 const preparationTools = [
   ...workflowTools, "platform_agent", "set_preparation_plan", "review_reward_cases", "get_project_reward",
 ];
@@ -37,9 +39,9 @@ const scopes = {
   evaluation_failure: evaluationTools,
   preparation: preparationTools,
   dataset: [...workflowTools, "set_iteration_plan", "get_project_reward", "df_submit_pipeline", "df_check_progress", "df_stop_task"],
-  train: [...evaluationTools, "set_iteration_plan", "review_iteration_reward"],
-  init: [...evaluationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"],
-  eval: [...evaluationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"],
+  train: iterationTools,
+  init: modelEvaluationTools,
+  eval: modelEvaluationTools,
 };
 
 function notificationScope(details: unknown): keyof typeof scopes | undefined {

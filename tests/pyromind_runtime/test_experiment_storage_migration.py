@@ -131,7 +131,7 @@ def test_fresh_database_has_only_current_storage(migration_database):
     assert_compact_schema(engine)
 
 
-def test_draft_upgrade_preserves_review_and_starts_without_working_copy(
+def test_retired_working_copy_never_replaces_reviewed_plan(
     migration_database, ready_request
 ):
     engine, config = migration_database
@@ -152,7 +152,20 @@ def test_draft_upgrade_preserves_review_and_starts_without_working_copy(
     command.upgrade(config, "head")
     store = SQLPreparationStore(engine)
     assert store.get(owner) == state
-    assert store.get_draft(owner) is None
+    migrated = sa.Table("experiment_preparations", sa.MetaData(), autoload_with=engine)
+    migrated.c.working_draft.type = sa.JSON()
+    with engine.begin() as conn:
+        assert conn.scalar(sa.select(migrated.c.working_draft)) is None
+        conn.execute(
+            migrated.update()
+            .where(migrated.c.owner_key == owner_key(owner))
+            .values(
+                working_draft={"source": "experiment", "document": {"goal": "obsolete"}}
+            )
+        )
+    assert store.get(owner) == state
+    assert store.save(owner, state, state.revision).plan == ready_request.plan
+    assert not hasattr(store, "get_draft") and not hasattr(store, "stage_draft")
 
 
 def test_retirement_preserves_projects_preparation_and_supports_retry(

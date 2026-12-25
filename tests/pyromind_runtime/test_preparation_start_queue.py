@@ -502,331 +502,52 @@ async def test_project_entry_keeps_execution_guidance_with_the_operator(
     assert "workflowPLAN.json" in queued["delegated_instructions"]
 
 
-async def test_rejected_draft_resumes_across_messages_and_only_one_edit_wins(
-    queued_preparation,
-):
-    from pyromind_runtime.domain.experiment_plans import PlanConflictError
-    from pyromind_runtime.domain.preparation import PlanCorrectionRequired
-    from pyromind_runtime.infrastructure.sql_preparation import SQLPreparationStore
-
-    runtime, db, owner, actor, request = queued_preparation
-    cid = owner.conversation_id
-    before = db.get(owner)
-    args = request.model_dump(mode="json", exclude_none=True)
-    body = args.pop("plan")
-    body["tasks"][0]["kind"] = "wrong"
-    body["resources"].append({"id": "extra", "name": "raw"})
-
-    async def call(data, context=actor):
-        return await runtime.preparation_call(
-            cid, "set_preparation_plan", data, context
-        )
-
-    with pytest.raises(PlanCorrectionRequired) as error:
-        await call({**args, "plan": body})
-    token = error.value.draft_id
-    assert token and db.get(owner) == before
-    saved_draft = SQLPreparationStore(db.engine).get_draft(owner)
-    assert saved_draft is not None and saved_draft.draft_id == token
-    assert (await call({"action": "read"}))["draft_id"] == token
-    assert (await call({"action": "read", "draft_id": token}))["plan"] == body
-    for other in (
-        replace(actor, user_id="other"),
-        replace(actor, profile_id="other"),
-        replace(actor, x_cluster="other"),
-    ):
-        with pytest.raises(PermissionError):
-            await call({"action": "read", "draft_id": token}, other)
-    revision = db.invalidate(owner, "another-user-message")
-    latest = replace(actor, preparation_revision=revision)
-    change = {
-        "draft_id": token,
-        "patch": {
-            "tasks": {
-                "first": {
-                    "kind": "score",
-                    "inputs": {"dataset": {"resource_id": "data"}},
-                }
-            },
-            "resources": {"extra": None, "data": {"name": "verified"}},
-        },
-    }
-    with pytest.raises(PlanConflictError):
-        await call(change)
-    check = await runtime.preparation_call(
-        cid, "plan_validate", {**args, **change}, latest
-    )
-    assert not check["issues"]
-    assert db.get_draft(owner).draft_id == token
-    staged = await call({"action": "stage", **change}, latest)
-    assert staged["status"] == "staged" and staged["draft_id"] != token
-    assert db.get(owner).plan is None
-    with pytest.raises(PlanConflictError):
-        await call(change, latest)
-    with pytest.raises(PlanConflictError):
-        db.save(owner, db.get(owner), revision, draft_id=token)
-    saved = await call({**args, "draft_id": staged["draft_id"]}, latest)
-    assert saved["approval_required"] is True
-    final = db.get(owner)
-    assert final.phase == "ready" and final.project_id is None
-    assert final.plan.tasks == request.plan.tasks
-    assert len(final.plan.resources) == 1
-    assert final.plan.resources[0].name == "verified"
-    db.activate(owner, saved["revision"], "confirmed", cluster=actor.x_cluster)
-    assert db.get_draft(owner) is None
-
-
-async def test_working_draft_does_not_inherit_approvals_or_accept_secrets(
-    queued_preparation,
-):
-    runtime, db, owner, actor, request = queued_preparation
-
-    async def call(**data):
-        return await runtime.preparation_call(
-            owner.conversation_id, "set_preparation_plan", data, actor
-        )
-
-    raw = request.model_dump(mode="json")
-    staged = await call(
-        **{**raw, "reward_approval_id": "not-an-approval"}, action="stage"
-    )
-    draft = db.get_draft(owner)
-    assert "not-an-approval" not in draft.model_dump_json()
+@pytest.mark.parametrize(
+    "retired",
+    [
+        {"action": "stage"},
+        {"action": "read"},
+        {"experiment": {"goal": "Train"}},
+        {"draft_id": "old", "patch": {"goal": "Changed"}},
+    ],
+)
+async def test_plan_tool_rejects_retired_edit_protocol(queued_preparation, retired):
+    runtime, preparation, owner, context, request = queued_preparation
+    before = preparation.get(owner)
     with pytest.raises(ValueError):
-        await call(
-            action="stage", draft_id=staged["draft_id"], patch={"cookie": "unsafe"}
-        )
-    with pytest.raises(ValueError):
-        await call(action="stage", plan=raw["plan"], start_execution=True)
-    assert db.get_draft(owner) == draft
-    other = owner.model_copy(update={"conversation_id": "another"})
-    db.initialize(other)
-    assert db.get_draft(other) is None
-    before = db.get(owner)
-    db.save(owner, before.model_copy(update={"baseline": None}), before.revision)
-    with pytest.raises(ValueError, match="expired"):
         await runtime.preparation_call(
             owner.conversation_id,
             "set_preparation_plan",
-            {"draft_id": draft.draft_id},
-            replace(actor, preparation_revision=before.revision + 1),
+            {**request.model_dump(mode="json"), **retired},
+            context,
         )
+    assert preparation.get(owner) == before
+    assert preparation.project(owner) is None
 
 
-@pytest.mark.parametrize("source", ["plan", "experiment"])
-async def test_partial_source_can_be_built_incrementally(queued_preparation, source):
-    runtime, db, owner, actor, request = queued_preparation
-
-    async def call(**kwargs):
-        return await runtime.preparation_call(
-            owner.conversation_id, "set_preparation_plan", kwargs, actor
-        )
-
-    before = db.get(owner)
-    staged = await call(action="stage", **{source: {"goal": "Inspect inputs"}})
-    partial = await call(
-        action="stage",
-        draft_id=staged["draft_id"],
-        patch={
-            "resources": {
-                "data": {
-                    "name": "Existing data",
-                    "storage_path": "/workspace/eval.jsonl",
-                }
-            }
-        },
+async def test_planner_reloads_only_saved_plan_with_evidence(queued_preparation):
+    runtime, preparation, owner, context, request = queued_preparation
+    scope = owner.conversation_id
+    result = await runtime.preparation_call(
+        scope, "set_preparation_plan", request.model_dump(mode="json"), context
     )
-    assert db.get(owner) == before
-    compact = source == "experiment"
-    graph = {
-        "tasks": {
-            "first": {
-                "name": "Score",
-                "kind": "score",
-                "inputs": {"dataset": "data" if compact else {"resource_id": "data"}},
-            }
-        },
-    }
-    if not compact:
-        graph["stages"] = {"stage": {"kind": "measure", "name": "Measure"}}
-        graph["tasks"]["first"]["stage_id"] = "stage"
-    result = await call(
-        draft_id=partial["draft_id"],
-        patch=graph,
-        **({} if compact else {"entry_task_id": "first"}),
+    latest = replace(context, preparation_revision=result["revision"])
+    evidence = await runtime.preparation_call(scope, "platform_agent", {}, latest)
+    assert "previous_plan" not in evidence
+    planning = await runtime.preparation_call(
+        scope, "platform_agent", {"include_plan": True}, latest
     )
-    assert result["approval_required"] is True
-    state = db.get(owner)
-    assert state.project_id is None
-    assert state.plan.resources[0].storage_path == "/workspace/eval.jsonl"
-    assert state.plan.tasks[0].inputs[0].resource_id == "data"
-
-
-async def test_compact_experiment_compiles_and_repairs_without_training_nodes(
-    queued_preparation,
-):
-    from pyromind_runtime.domain.preparation import PlanCorrectionRequired
-
-    runtime, db, owner, context, request = queued_preparation
-    cid = owner.conversation_id
-    source = {
-        "goal": "Check existing data",
-        "resources": {"data": "/workspace/eval.jsonl"},
-        "tasks": {"first": {"kind": "score", "inputs": {"dataset": "missing"}}},
-    }
-    before = db.get(owner)
-    call = runtime.preparation_call
-    check = await call(cid, "plan_validate", {"experiment": source}, context)
-    assert check["issues"][0]["code"] == "compile"
-    assert not db.get_draft(owner)
-    with pytest.raises(PlanCorrectionRequired, match="missing") as error:
-        await call(cid, "set_preparation_plan", {"experiment": source}, context)
-    draft_id = error.value.draft_id
-    receipt = await call(cid, "platform_agent", {"include_draft": True}, context)
-    assert receipt["previous_draft"] == {
-        "draft_id": draft_id,
-        "entry_task_id": None,
-        "source": "experiment",
-    }
-    assert db.get(owner) == before
-    patch = {
-        "draft_id": draft_id,
-        "patch": {"tasks": {"first": {"inputs": {"dataset": "data"}}}},
-    }
-    result = await call(cid, "set_preparation_plan", patch, context)
-    assert result["approval_required"] and result["draft_id"] != draft_id
-    final = db.get(owner)
-    assert final.entry_task.request_id == "first"
-    assert [stage.kind for stage in final.plan.stages] == ["measure"]
-    assert [t.kind for t in final.plan.tasks] == ["score"]
-    assert final.project_id is None
-    latest = replace(context, preparation_revision=final.revision)
-    with pytest.raises(PlanCorrectionRequired):
-        await call(
-            cid,
-            "set_preparation_plan",
-            {
-                "draft_id": result["draft_id"],
-                "patch": {"resources": {"data": None}},
-            },
-            latest,
-        )
-    assert db.get(owner) == final
-
-
-@pytest.mark.parametrize("read_validation", [False, True])
-async def test_compiler_builds_train_selection_comparison_with_existing_policy(
-    queued_preparation,
-    read_validation,
-):
-    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
-    from pyromind_runtime.application.experiment_compiler import compile_experiment
-    from pyromind_runtime.application.preparation import Preparations
-    from pyromind_runtime.domain.preparation import SetPreparationPlan
-
-    _, db, owner, _, request = queued_preparation
-    current = db.get(owner)
-    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
-    assert policy is not None
-    experiment = {
-        "goal": "Compare frozen and tuned models on unseen groups",
-        "resources": {
-            name: f"/workspace/{name}.jsonl"
-            for name in ("training", "heldout", "raw", "control")
-        },
-        "training": {
-            "dataset": "training",
-            "fields": {
-                "image_field": "image",
-                "user_prompt_field": "prompt",
-                "assistant_response_field": "gt",
-            },
-            "description": "LoRA rank 8; one epoch",
-            "selection": "Balanced accuracy",
-        },
-        "evaluations": {
-            "compare": {
-                "models": {"base": "@baseline", "lora": "select.selected_model"},
-                "datasets": {"clean": "heldout", "raw": "raw", "control": "control"},
-                "inputs": {"selection": "select.selection_report"},
-                "report": "Compare matched examples and failures",
-            }
-        },
-    }
-    expected_files = {"train": "/workspace/training.jsonl"}
-    if read_validation:
-        experiment["training"]["dataset"] = {"train": "training", "val": "@validation"}
-        expected_files["val"] = "/workspace/eval.jsonl"
-    doc, entry = compile_experiment(experiment, policy, current.baseline)
-    assert entry == "train"
-    payload = request.model_dump(mode="json")
-    payload.update(plan=doc, entry_task_id=entry)
-    assembled = SetPreparationPlan.model_validate(payload)
-    seen = []
-
-    def verify(data):
-        seen.append(data.splits)
-        return {}
-
-    result = Preparations(db).set_plan(
-        owner,
-        assembled,
-        policy,
-        current.revision,
-        training_verifier=verify,
-        require_checkpoint_eval=True,
+    assert planning["previous_plan"]["plan"] == preparation.get(owner).plan.model_dump(
+        mode="json"
     )
-    assert seen == [expected_files]
-    assert result.phase == "ready" and result.project_id is None
-    assert result.plan is not None
-    tasks = {t.id: t for t in result.plan.tasks}
-    assert len(tasks) == 9
-    assert len(tasks["compare"].inputs) == 6
-    assert {(e.source, e.target) for e in result.plan.edges} == {("train", "eval")}
-    assert {i.resource_id for i in tasks["train"].inputs} == {
-        "training",
-        "@validation",
-        "@baseline",
-    }
-    assert {i.resource_id for i in tasks["select"].inputs} == {"@validation", None}
-    assert (
-        next(r.storage_path for r in result.plan.resources if r.id == "@validation")
-        == "/workspace/eval.jsonl"
-    )
-    assert tasks["compare_lora_clean"].inputs[0].task_id == "select"
-
-
-def test_generic_compilation_resolves_custom_dag_and_rejects_ambiguous_graphs():
-    from pyromind_runtime.application.experiment_compiler import compile_experiment
-    from pyromind_runtime.domain.preparation import PreparationPolicy
-
-    policy = PreparationPolicy.model_validate(
-        {
-            "workflow_nodes": [
-                {"id": "collect", "name": "Collect", "tasks": [{"id": "export"}]},
-                {"id": "inspect", "name": "Inspect", "tasks": [{"id": "review"}]},
-            ]
-        }
-    )
-    source = {
-        "goal": "Inspect two sources",
-        "resources": {"data": "/workspace/inputs.jsonl"},
-        "tasks": {
-            "summary": {"kind": "review", "inputs": {"a": "first.items"}},
-            "first": {
-                "kind": "export",
-                "inputs": {"batch": "data"},
-                "outputs": {"items": "dataset"},
-            },
-        },
-    }
-    graph, entry = compile_experiment(source, policy, None)
-    assert entry == "first"
-    assert graph["edges"] == [{"source": "collect", "target": "inspect"}]
-    source["tasks"]["second"] = source["tasks"]["first"].copy()
-    with pytest.raises(ValueError, match="entry_task_id"):
-        compile_experiment(source, policy, None)
-    assert compile_experiment(source, policy, None, "second")[1] == "second"
-    source["tasks"]["first"]["inputs"] = {"source": "first.items"}
-    with pytest.raises(ValueError, match="cycle|acyclic"):
-        compile_experiment(source, policy, None, "second")
+    assert planning["previous_plan"]["entry_task_id"] == request.entry_task_id
+    for other in (
+        replace(latest, user_id="other"),
+        replace(latest, profile_id="other"),
+        replace(latest, x_cluster="other"),
+    ):
+        with pytest.raises(PermissionError):
+            await runtime.preparation_call(
+                scope, "platform_agent", {"include_plan": True}, other
+            )
+    assert result["approval_required"] and preparation.project(owner) is None

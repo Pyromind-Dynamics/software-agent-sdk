@@ -98,6 +98,68 @@ async def deferred_plan_case(preparation_setup, ready_request, tmp_path, monkeyp
         await runtime.close()
 
 
+async def test_completed_training_gets_one_evidence_review_without_placeholders(
+    deferred_plan_case,
+    monkeypatch,
+):
+    case = deferred_plan_case
+    plan = case.project.plan
+    stage = plan.stages[0]
+    training = plan.model_copy(
+        update={
+            "stages": (
+                stage.model_copy(update={"kind": "train"}),
+                stage.model_copy(update={"id": "evaluate", "kind": "eval"}),
+            ),
+            "tasks": (
+                plan.tasks[0],
+                plan.tasks[1].model_copy(update={"stage_id": "evaluate"}),
+            ),
+        }
+    )
+    project = case.project.model_copy(
+        update={"plan": training, "route_evidence": "Original hypothesis"}
+    )
+    snapshot = case.store.load_snapshot()
+    assert ready_plan_continuation(snapshot, project) is None
+    for changes in (
+        {"automatic_turns_suspended": True},
+        {"experiment_executions": tuple(case.runs[:1])},
+        {
+            "experiment_executions": (
+                case.runs[0],
+                case.runs[1].model_copy(update={"report_state": "registering"}),
+            )
+        },
+    ):
+        assert (
+            ready_plan_continuation(
+                snapshot.model_copy(update=changes), project, review_training=True
+            )
+            is None
+        )
+
+    async def current(*args, **kwargs):
+        return project
+
+    monkeypatch.setattr(case.runtime, "get_project", current)
+    monkeypatch.setattr(
+        type(case.store),
+        "permits_tool",
+        lambda self, name: name in {"platform_agent", "set_iteration_plan"},
+    )
+    for _ in range(2):
+        await case.runtime._queue_deferred_plan_continuation(case.active, case.store)
+    assert len(case.store.load_snapshot().experiment_queue) == 1
+    await case.runtime._dispatch_queued_tasks(case.active, case.store)
+    assert len(case.adapter.external_task_notifications) == 1
+    notice = case.adapter.external_task_notifications[0][1].hidden_text
+    assert "comparable baseline" in notice and "revise the approach" in notice
+    assert "stop" in notice and "report-prepare_reader" in notice
+    assert "set_iteration_plan" not in notice and "Original hypothesis" in notice
+    assert case.preparations.get(case.owner).phase == "active"
+
+
 def test_final_report_can_trigger_planning_after_an_earlier_stage_notice(
     deferred_plan_case,
 ):

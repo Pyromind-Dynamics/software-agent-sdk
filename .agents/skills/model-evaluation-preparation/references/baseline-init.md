@@ -131,14 +131,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
 受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
-用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
-
-- 核心能力尚不稳定且可构造正确示范：选 SFT。按任务准备监督目标；需要推理示范时补齐有依据的 CoT，再训练、按同口径复评。后续可能使用 RL 写成复评后的决策条件。
-- 基模已能生成有意义的候选且选择 RL 时，先读取 [rubric-elicitation](../../rubric-elicitation/SKILL.md)，包括可用代码评分的任务。已有完整、已确认的确定性奖励可复用为规则 RL；仅有 GT 或仍需设计匹配、阈值、权重、聚合时，先用真实预测定义、校准并冻结 rubric。评分实现按条目选 code、LLM 或混合。
-- 关键证据缺失时指出哪项会改变路线，用最小补测或具体选择题解决。达到目标可结束。
-
-用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
-
-测评执行者交回原始预测、指标和失败证据，由主 Agent 分析后确定路线。计划编制者仅按主 Agent 的技术方案调用 set_preparation_plan，提交 baseline_run_id、training_method 和 route_evidence，保留其分析和训练方法。规则 RL 复用已确认的完整确定性奖励。本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
-先 SFT 再 RL 时，首次计划只包含 SFT 和当轮选点，明确传 `training_method="sft"`。后续 RL 写入 plan.next_steps，待选点和奖励审批完成后另起迭代。不要把后续 RL 作为当前训练方式。用已核实的标准答案选 SFT checkpoint 时，在本轮计划里明确标签来源、匹配规则、指标和选优方向，登记完整参数的 GT Watch。不得让当前选点依赖选点后才审核的 Reward。若用户明确要求 SFT 也使用冻结奖励，先完成奖励审核和基线重评。
+把原始预测、指标、失败样本、数据范围和局限交回主 Agent，供它判断是否训练、选择方案和与用户讨论。只评测时交付结果即可。
+按主 Agent 委派的本轮设计提交计划，保留 baseline_run_id、training_method 和 route_evidence。训练目标需覆盖 Train 和 Eval，数据加工可作为上游依赖，缺少设计依据时向主 Agent 说明具体问题。独立数据交付无需训练方法。
+需要新定义或修改奖励时使用 [rubric-elicitation](../../rubric-elicitation/SKILL.md)。规则 RL 复用已确认的确定性奖励，新定义的代码、LLM 或混合奖励冻结后以 rubric_rl 提交。SFT 选模明确指标和方向，采用冻结 Reward 时也要核对批准版本和基线重评结果。
 已有完整基模预测时，提交 rubric_rl 训练计划前核对基线重评分已完成，且 `reward_manifest_sha256` 与批准版本一致。缺少匹配分数时按[冻结和计划](../../rubric-elicitation/SKILL.md#冻结和计划)复用原预测重评分，等回执核验通过再提交计划。

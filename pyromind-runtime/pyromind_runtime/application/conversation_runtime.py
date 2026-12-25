@@ -23,8 +23,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
-from pydantic import ValidationError
-
 from pyromind_common.platform.checkpoint_graph import (
     EVAL_SUBMISSION_SAVED,
     TRAIN_SUBMISSION_DIRECTORY,
@@ -40,8 +38,6 @@ from pyromind_common.platform.evaluation_jobs import (
     sample_ids_digest,
 )
 from pyromind_common.platform.recipe import dataset_submission_filename
-from pyromind_common.platform.workflow_paths import iteration_inference
-from pyromind_common.platform.workflow_replay import workflow_sha256
 from pyromind_runtime.application.checkpoint_ready import contains_saved_checkpoints
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_attempt_matches,
@@ -225,6 +221,7 @@ from pyromind_runtime.application.preparation_baseline import (
     baseline_watch_samples,
     import_init_receipt,
     import_sdk_baseline,
+    iteration_baseline_binding,
     load_baseline_ids,
     matches_validated_init,
     read_init_receipt,
@@ -235,12 +232,6 @@ from pyromind_runtime.application.preparation_baseline import (
     validated_init_graphs,
     verify_baseline_score,
     verify_iteration_init,
-)
-from pyromind_runtime.application.preparation_drafts import (
-    compile_issues,
-    draft_info,
-    edit_draft,
-    materialize_draft,
 )
 from pyromind_runtime.application.project_assets import project_assets
 from pyromind_runtime.application.project_memory import (
@@ -418,8 +409,6 @@ from pyromind_runtime.domain.preparation import (
     IterationReward,
     PlanCorrectionRequired,
     PreparationBaseline,
-    PreparationDraft,
-    PreparationPlanInput,
     PreparationPolicy,
     PreparationState,
     PreparationView,
@@ -1290,19 +1279,12 @@ class ConversationRuntime:
             ):
                 raise PermissionError("Baseline unavailable for this preparation")
             evidence = baseline_evidence(state)
-            draft = None
-            if arguments.get("include_draft") is True:
-                owner = self._preparation_owner(conversation_id, context)
-                assert self._preparations is not None
-                draft = await self._plan_io(self._preparations.store.get_draft, owner)
-            if draft and draft.cluster == context.x_cluster:
-                evidence["previous_draft"] = draft_info(draft)
-            elif (
-                arguments.get("include_draft") is True
+            if (
+                arguments.get("include_plan") is True
                 and state.plan
                 and state.entry_task
             ):
-                evidence["previous_draft"] = {
+                evidence["previous_plan"] = {
                     "plan": state.plan.model_dump(mode="json"),
                     "entry_task_id": state.entry_task.request_id,
                     "training_method": state.training_method,
@@ -1313,84 +1295,30 @@ class ConversationRuntime:
             if pending:
                 evidence.update(status="pending", pending_task_ids=list(pending))
             return evidence
-        preview = tool_name == "plan_validate"
-        if not preview and (
-            tool_name not in PREPARATION_TOOLS or not store.permits_tool(tool_name)
-        ):
-            raise PermissionError("tool is not enabled for this conversation")
-        owner = self._preparation_owner(conversation_id, context)
-        assert self._preparations is not None
         current = None
-        if preview or tool_name == "set_preparation_plan":
+        if tool_name == "plan_validate":
+            owner = self._preparation_owner(conversation_id, context)
+            assert self._preparations is not None
             current = await self._plan_io(self._preparations.store.get, owner)
-        if preview:
-            assert current is not None
             tool_name = (
                 "set_iteration_plan" if current.project_id else "set_preparation_plan"
             )
-            if not store.permits_tool(tool_name):
-                raise PermissionError("tool is not enabled for this conversation")
-        policy = store.preparation_policy()
-        assert policy is not None
-        if not preview and context.preparation_revision is None:
-            raise ValueError("plan submission requires its model context revision")
-        if current is not None and current.revision != context.preparation_revision:
-            if not preview:
-                raise PlanConflictError(
-                    "Review context changed; reload the preparation"
-                )
-            return {
-                "revision": current.revision,
-                "issues": [
-                    {
-                        "field": "revision",
-                        "code": "stale_revision",
-                        "correction": "Reload the current plan and recheck.",
-                    }
-                ],
-            }
-
-        draft: PreparationDraft | None = None
-        if tool_name == "set_preparation_plan" and (
-            not preview or {"plan", "experiment", "draft_id"} & arguments.keys()
-        ):
-            assert current is not None
-            request = PreparationPlanInput.model_validate(arguments)
-            draft = await self._plan_io(
-                edit_draft,
-                self._preparations.store,
-                owner,
-                current,
-                context.x_cluster,
-                request,
-                preview=preview,
-            )
-            if request.action == "read":
-                if draft is None:
-                    return {"status": "no_draft"}
+        if tool_name not in PREPARATION_TOOLS or not store.permits_tool(tool_name):
+            raise PermissionError("tool is not enabled for this conversation")
+        if current is not None:
+            policy = store.preparation_policy()
+            assert policy is not None
+            if current.revision != context.preparation_revision:
                 return {
-                    **draft_info(draft),
-                    **({draft.source: draft.document} if request.draft_id else {}),
+                    "revision": current.revision,
+                    "issues": [
+                        {
+                            "field": "revision",
+                            "code": "stale_revision",
+                            "correction": "Reload the current plan and recheck.",
+                        }
+                    ],
                 }
-            assert draft is not None
-            if request.action == "stage" and not preview:
-                return {"status": "staged", **draft_info(draft)}
-            try:
-                arguments = materialize_draft(request, draft, policy, current.baseline)
-            except ValueError as exc:
-                errors = compile_issues(exc)
-                if preview:
-                    return {
-                        "revision": current.revision,
-                        "issues": [dict(item) for item in errors[:12]],
-                        "issue_count": len(errors),
-                        "truncated": len(errors) > 12,
-                    }
-                raise PlanCorrectionRequired(
-                    errors[0]["correction"], draft_id=draft.draft_id, issues=errors[:12]
-                ) from exc
-        if preview:
-            assert current is not None
             issues = plan_issues(
                 arguments, policy, current, PREPARATION_TOOLS[tool_name]
             )
@@ -1401,39 +1329,30 @@ class ConversationRuntime:
                 "truncated": len(issues) > 12,
             }
         try:
-            result = await self._preparation_call(
-                conversation_id,
-                tool_name,
-                arguments,
-                context,
-                draft_id=draft.draft_id if draft else None,
+            return await self._preparation_call(
+                conversation_id, tool_name, arguments, context
             )
-            if draft and result.get("approval_required") is True:
-                result["draft_id"] = draft.draft_id
-            return result
-        except PlanConflictError:
-            raise
         except ValueError as exc:
-            latest = await self._plan_io(self._preparations.store.get, owner)
-            if latest.revision != context.preparation_revision:
+            # Preserve live revision / evidence failures and the original error.
+            # Failed plans can report more than one correction in the same turn.
+            if self._preparations is None or isinstance(exc, PlanConflictError):
+                raise
+            policy = store.preparation_policy()
+            if policy is None or policy.allowed_roles:
+                raise
+            owner = self._preparation_owner(conversation_id, context)
+            current = await self._plan_io(self._preparations.store.get, owner)
+            if current.revision != context.preparation_revision:
                 raise
             issues = plan_issues(
-                arguments, policy, latest, PREPARATION_TOOLS[tool_name]
+                arguments, policy, current, PREPARATION_TOOLS[tool_name]
             )
-            if draft:
-                # Static hints must not mask the verifier's actual failure.
-                if isinstance(exc, ValidationError):
-                    message = "Check the indicated plan fields."
-                else:
-                    message = str(exc)
-                if issues and issues[0]["code"] == "reward_required":
-                    message += " " + issues[0]["correction"]
-                raise PlanCorrectionRequired(
-                    message,
-                    draft_id=draft.draft_id,
-                    issues=issues[:12],
-                ) from exc
-            if policy.allowed_roles or len(issues) < 2:
+            if len(issues) < 2 and not (
+                tool_name == "set_preparation_plan"
+                and issues
+                and issues[0]["code"]
+                in {"eval_cycle", "unknown_task", "missing", "reward_required"}
+            ):
                 raise
             raise PlanCorrectionRequired(
                 "Correct the plan fields: "
@@ -2713,11 +2632,16 @@ class ConversationRuntime:
         cluster = self._project_cluster(context)
         if (
             not receipt
-            or not bundle
+            or (
+                not bundle
+                and (
+                    request.reward_approval_id or request.training_method == "rubric_rl"
+                )
+            )
             or not current.baseline
             or current.baseline.cluster != cluster
             or project.cluster != cluster
-            or bundle.cluster != cluster
+            or (bundle and bundle.cluster != cluster)
             or current.plan_sequence != project.plan_sequence
             or any(
                 old and (old.run_id == receipt.run_id or old.task_id == receipt.task_id)
@@ -2728,10 +2652,10 @@ class ConversationRuntime:
             )
         ):
             raise ValueError(
-                "Use a fresh iteration Init with this Project's approved Reward"
+                "Use a fresh iteration Init with any required approved Reward"
             )
         if (
-            not self.versions
+            (bundle and not self.versions)
             or not self._evaluation_storage_factory
             or not self._accepted_workflow_reader
             or not self._external_task_query
@@ -2756,9 +2680,11 @@ class ConversationRuntime:
             raise ValueError(
                 "Wait for successful Studio iteration Init before changing plans"
             )
-        await asyncio.to_thread(
-            self.versions.snapshots.verify, bundle.snapshot, context
-        )
+        if bundle:
+            assert self.versions
+            await asyncio.to_thread(
+                self.versions.snapshots.verify, bundle.snapshot, context
+            )
         baseline = await asyncio.to_thread(
             verify_iteration_init,
             owner.conversation_id,
@@ -2766,12 +2692,16 @@ class ConversationRuntime:
             graphs[str(accepted["id"])],
             bundle,
             self._evaluation_storage_factory(context),
+            cluster=cluster,
         )
-        await asyncio.to_thread(
-            self._register_project_reward,
-            project.model_copy(update={"reward_bundle": bundle, "baseline": baseline}),
-            context,
-        )
+        if bundle:
+            await asyncio.to_thread(
+                self._register_project_reward,
+                project.model_copy(
+                    update={"reward_bundle": bundle, "baseline": baseline}
+                ),
+                context,
+            )
         return baseline
 
     async def _iteration_reward_score(
@@ -3310,8 +3240,6 @@ class ConversationRuntime:
         tool_name: str,
         arguments: JsonObject,
         context: RequestContext,
-        *,
-        draft_id: str | None = None,
     ) -> JsonObject:
         owner = self._preparation_owner(conversation_id, context)
         if not self._store(conversation_id).permits_tool(tool_name):
@@ -3428,7 +3356,6 @@ class ConversationRuntime:
             plan,
             policy,
             revision,
-            draft_id=draft_id,
             training_verifier=verifier,
             require_checkpoint_eval=self._uses_checkpoint_eval(
                 self._store(conversation_id)
@@ -5511,60 +5438,40 @@ class ConversationRuntime:
         if (
             project
             and project.baseline
+            and project.baseline.cluster == cluster
             and self._preparations
-            and any(store.permits_tool(tool) for tool in ITERATION_REVIEW_TOOLS)
         ):
-            owner = self._preparation_owner(conversation_id, context)
-            state = await self._plan_io(self._preparations.store.get, owner)
-            draft = state.iteration_draft
-            bundle = draft.approved_bundle() if draft else None
-            if (
-                bundle
-                and bundle.cluster == cluster
-                and state.plan_sequence == project.plan_sequence
-            ):
-                baseline = project.baseline
-                address = store.issue_task_out_id(
-                    TaskCorrelation(
-                        conversation_id=conversation_id,
-                        task_kind="evaluation",
-                        cluster=cluster,
-                        origin_run_id=origin_run_id,
+            can_review = any(
+                store.permits_tool(tool) for tool in ITERATION_REVIEW_TOOLS
+            )
+            can_plan = store.permits_tool("set_iteration_plan")
+            if can_review or can_plan:
+                owner = self._preparation_owner(conversation_id, context)
+                state = await self._plan_io(self._preparations.store.get, owner)
+                binding = iteration_baseline_binding(
+                    project,
+                    state,
+                    snapshot,
+                    can_review=can_review,
+                    can_plan=can_plan,
+                    issue_address=lambda: store.issue_task_out_id(
+                        TaskCorrelation(
+                            conversation_id=conversation_id,
+                            task_kind="evaluation",
+                            cluster=cluster,
+                            origin_run_id=origin_run_id,
+                        )
+                    ),
+                )
+                if binding:
+                    key = (
+                        "baseline_score"
+                        if binding.get("frozen_reward")
+                        else "iteration_init"
                     )
-                )
-                task_contexts["baseline_score"] = address
-                environment["PYROMIND_TASK_CONTEXTS"] = json.dumps(task_contexts)
-                environment["PYROMIND_ITERATION_BASELINE"] = json.dumps(
-                    {
-                        **bundle.approval_result(),
-                        "predictions_path": baseline.output_dir.rstrip("/")
-                        + "/predictions.jsonl",
-                        "predictions_sha256": baseline.predictions_sha256,
-                        "baseline_run_id": baseline.run_id,
-                        "validation": {
-                            "path": baseline.request.dataset_path,
-                            "sha256": baseline.request.dataset_sha256,
-                        },
-                        "out_id": address,
-                        "new_init": {
-                            "out_id": address,
-                            "conversation_id": conversation_id,
-                            "previous_runs": [
-                                baseline.run_id,
-                                *(
-                                    h.baseline.run_id
-                                    for h in state.plan_history
-                                    if h.baseline
-                                ),
-                            ],
-                            "validated_graphs": [
-                                workflow_sha256(graph)
-                                for graph in validated_init_graphs(snapshot).values()
-                                if iteration_inference(graph, conversation_id)
-                            ][-16:],
-                        },
-                    }
-                )
+                    task_contexts[key] = binding["new_init"]["out_id"]
+                    environment["PYROMIND_TASK_CONTEXTS"] = json.dumps(task_contexts)
+                    environment["PYROMIND_ITERATION_BASELINE"] = json.dumps(binding)
         # A standalone reader check can precede Train on an approved RL turn.
         # Its signed registration, like Init rescoring, can lag terminal exit.
         if (
@@ -10306,7 +10213,12 @@ class ConversationRuntime:
         project = await self.get_project(store.plan_owner().conversation_id, context)
         if project is None:
             return None
-        continuation = ready_plan_continuation(store.load_snapshot(), project)
+        continuation = ready_plan_continuation(
+            store.load_snapshot(),
+            project,
+            review_training=store.permits_tool("set_iteration_plan")
+            and store.permits_tool("platform_agent"),
+        )
         if continuation is None:
             return None
         state = await self._plan_io(

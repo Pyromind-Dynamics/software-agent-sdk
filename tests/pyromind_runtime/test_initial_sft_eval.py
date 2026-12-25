@@ -4,6 +4,13 @@ from pyromind_common.platform.training_data import TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import checkpoint_watch_task
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.experiment_plans import PlanInput
+from pyromind_runtime.domain.preparation import (
+    CaseReviewReceipt,
+    IterationReward,
+    IterationScoreReceipt,
+    SetIterationPlan,
+)
+from pyromind_runtime.domain.reward_bundle import RewardReview
 
 from .test_frozen_checkpoint_plan import _request, frozen_plan as frozen_plan
 from .test_preparation import preparation_setup as preparation_setup
@@ -104,3 +111,82 @@ def test_initial_sft_rejects_unverified_binding(frozen_plan, sft_request, proble
             require_checkpoint_eval=problem != "unmanaged",
         )
     assert store.get(owner).plan is None
+
+
+def test_changed_eval_reward_can_rescore_without_switching_sft_to_rl(
+    frozen_plan, sft_request
+):
+    store, owner, policy = frozen_plan
+    service = Preparations(store)
+    saved = service.set_plan(
+        owner,
+        sft_request,
+        policy,
+        1,
+        training_verifier=lambda _: {},
+        require_checkpoint_eval=True,
+    )
+    project = store.activate(owner, saved.revision, "first", cluster="test")
+    replacement = project.reward_bundle.model_copy(
+        update={
+            "approval_id": "review-2",
+            "manifest_digest": "e" * 64,
+        }
+    )
+    store.save_iteration_review(
+        owner,
+        store.get(owner),
+        IterationReward(
+            case_review=CaseReviewReceipt(
+                request_id="cases",
+                baseline_run_id="init",
+                batch_digest="d" * 64,
+                case_ids=("first",),
+            ),
+            reward_review=RewardReview(request_id="new-score", bundle=replacement),
+            approved=True,
+        ),
+    )
+    train = sft_request.plan.tasks[0]
+    next_train = train.model_copy(
+        update={
+            "id": "new-train",
+            "training_data": train.training_data.model_copy(
+                update={"split_unit": "record"}
+            ),
+        }
+    )
+    plan = _request().plan.model_copy(update={"tasks": (next_train,)})
+    receipt = IterationScoreReceipt(
+        run_id="rescore", task_id="121", output_dir="/second"
+    )
+    request = SetIterationPlan(
+        plan=plan,
+        entry_task_id=next_train.id,
+        training_method="sft",
+        reward_approval_id=replacement.approval_id,
+        baseline_score=receipt,
+    )
+    with pytest.raises(ValueError, match="Missing verified baseline scores"):
+        service.set_iteration_plan(owner, request, policy, saved.revision)
+    verified = project.baseline.scoring.model_copy(
+        update={
+            **receipt.model_dump(),
+            "reward_manifest_sha256": replacement.manifest_digest,
+        }
+    )
+    draft = service.set_iteration_plan(
+        owner,
+        request,
+        policy,
+        saved.revision,
+        verified_score=verified,
+        require_checkpoint_eval=True,
+        training_verifier=lambda _: {},
+    )
+    assert draft.training_method == "sft" and draft.reward_for_plan() == replacement
+    assert draft.baseline is not None
+    assert draft.baseline.run_id == project.baseline.run_id
+    assert draft.baseline.scoring == verified
+    assert draft.plan_history[-1].reward_bundle == project.reward_bundle
+    assert draft.phase == "ready" and store.project(owner) == project

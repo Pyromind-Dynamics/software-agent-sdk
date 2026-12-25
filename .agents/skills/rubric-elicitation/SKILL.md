@@ -127,7 +127,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 训练起点绑定本轮选定 checkpoint，起点与 RL 候选使用同版 Reward 和同一评测集比较。
 用户批准后，Train 和 Eval 共用这个冻结版本。Prepare 已有完整基模预测时，先核对基线重评分是否已完成且 `reward_manifest_sha256` 与本次批准版本一致。符合条件就直接复用并提交计划。否则在提交训练计划前按下文用批准的快照重评原始 Init 预测，不重复基模推理。
 
-用户明确要求对新模型或完整验证集重新推理生成 RL Init 时，改用 inference-evaluation 的「已激活项目更换 RL 基线」。
+需要重新推理时使用 [实验阶段基模复评](../inference-evaluation/references/iteration-baseline.md)，核对授权范围。
 
 已激活项目重评原 Init 时，直接在 platform 终端执行以下代码，approval_id 用本轮复核工具返回的值。SDK 核验批准版本与原预测摘要，在当前会话目录写出 CPU 评分工作流。无需手写清单、查 SDK 源码或重新暂存。返回的 workflow_path 和 name 交给 validate_workflow_dsl，保留 run_id、output_dir 和 replay_declaration_path 供下文提交和回调使用。已提交或状态不明时先查原回执。训练 checkpoint 仍由托管 Watch 逐个评测。
 
@@ -170,7 +170,7 @@ print(task.task_id, task.status)
 
 复用 SFT 训练集时，先核对已登记的读入字段。分列样本的 training_data.train_fields 必须保留 assistant_response_field，指向实际答案列，同时保留原有提示词、图像和系统指令映射。消息格式样本沿用 messages_field。不要把答案列并入模型输入。
 
-后续轮次用审核通过回执中的 `frozen_reward` 重评，保留原 Init 回执。成功后用 `set_iteration_plan` 提交 `training_method="rubric_rl"`、`reward_approval_id`（本轮审核返回的 approval_id）和 `baseline_score`（本次重评分的 run_id、字符串 task_id、output_dir）。沿用当前已绑定的奖励时省略 baseline_score。计划切换前 `get_project_reward` 仍表示当前生效版本。
+后续轮次用审核通过回执中的 `frozen_reward` 重评，保留原 Init 回执。成功后用 `set_iteration_plan` 提交本轮的 training_method（冻结奖励 RL 用 rubric_rl，冻结评分 SFT 用 sft）、`reward_approval_id`（本轮审核返回的 approval_id）和 `baseline_score`（本次重评分的 run_id、字符串 task_id、output_dir）。沿用当前已绑定的奖励时省略 baseline_score。计划切换前 `get_project_reward` 仍表示当前生效版本。
 同轮训练提交前修复 Reward 入口时，先核对当前生效版本和 `PYROMIND_ITERATION_BASELINE` 中已批准待切换的版本，区分审批与入口绑定错误。已有同版重评分成功回执时直接复用，不重跑 Init、不重复复核。原训练处于 `needs_input` 且尚未提交时，用 `revise_current_round=true` 提交剩余训练和选模计划，复用已验收的数据与原验证集。确认后按新训练任务绑定 Watch，保留历史 Watch。
 
 首次准备时将 `score: {run_id, task_id, output_dir}` 加入原 prepare-init.json，产物目录为 `staging.storage`。等待回调后核对版本和逐项分差，将对训练的影响记录到路线依据。规则实现有误时修订候选，用原预测验证。

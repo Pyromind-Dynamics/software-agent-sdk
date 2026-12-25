@@ -5,7 +5,7 @@ import json
 import math
 import re
 import statistics
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID
@@ -15,6 +15,7 @@ from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
 from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
+from pyromind_common.platform.workflow_replay import workflow_sha256
 from pyromind_runtime.application.model_evaluation_plan import sdk_evaluation_node
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.content import JsonObject, TextContent
@@ -26,6 +27,7 @@ from pyromind_runtime.domain.preparation import (
     IterationScoreReceipt,
     PreparationBaseline,
     PreparationState,
+    ProjectView,
 )
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
@@ -624,15 +626,82 @@ def load_baseline_ids(
     return tuple(json.loads(line)["id"] for line in raw.splitlines() if line.strip())
 
 
+def iteration_baseline_binding(
+    project: ProjectView,
+    state: PreparationState,
+    snapshot: ConversationSnapshot,
+    *,
+    can_review: bool,
+    can_plan: bool,
+    issue_address: Callable[[], str],
+) -> dict[str, Any] | None:
+    """Issue a scoped callback only for approved scoring or validated inference."""
+    baseline = project.baseline
+    if (
+        not baseline
+        or state.phase != "active"
+        or state.plan_sequence != project.plan_sequence
+        or state.baseline != baseline
+    ):
+        return None
+    draft = state.iteration_draft
+    bundle = draft.approved_bundle() if draft and can_review else None
+    if bundle and bundle.cluster != project.cluster:
+        return None
+    previous = {
+        baseline.run_id,
+        *(h.baseline.run_id for h in state.plan_history if h.baseline),
+    }
+    predictions, scored = [], []
+    for graph in validated_init_graphs(snapshot).values():
+        for enabled, frozen, hashes in (
+            (can_plan, False, predictions),
+            (bundle is not None, True, scored),
+        ):
+            if not enabled:
+                continue
+            init = iteration_inference(graph, project.conversation_id, frozen=frozen)
+            if init and init.run_id not in previous:
+                hashes.append(workflow_sha256(graph))
+                break
+    if not bundle and not predictions:
+        return None
+    address = issue_address()
+    binding: dict[str, Any] = {
+        "new_init": {
+            "out_id": address,
+            "conversation_id": project.conversation_id,
+            "previous_runs": sorted(previous),
+            "validated_graphs": scored,
+            "prediction_graphs": predictions,
+        },
+    }
+    if bundle:
+        binding.update(
+            **bundle.approval_result(),
+            predictions_path=baseline.output_dir.rstrip("/") + "/predictions.jsonl",
+            predictions_sha256=baseline.predictions_sha256,
+            baseline_run_id=baseline.run_id,
+            validation={
+                "path": baseline.request.dataset_path,
+                "sha256": baseline.request.dataset_sha256,
+            },
+            out_id=address,
+        )
+    return binding
+
+
 def verify_iteration_init(
     conversation_id: str,
     receipt: IterationScoreReceipt,
     graph: JsonObject,
-    reward: RewardBundle,
+    reward: RewardBundle | None,
     storage: EvaluationStorage,
+    *,
+    cluster: str,
 ) -> PreparationBaseline:
-    """Bind direct validation scores to the exact accepted graph, dataset and Reward."""
-    init = iteration_inference(graph, conversation_id)
+    """Bind full validation predictions and optional scores to an accepted graph."""
+    init = iteration_inference(graph, conversation_id, frozen=reward is not None)
     node = sdk_evaluation_node(graph)
     output = to_storage_api_path(receipt.output_dir)
     if (
@@ -644,7 +713,6 @@ def verify_iteration_init(
     ):
         raise ValueError("Iteration Init receipt differs from the Studio graph")
     definition = _init_definition(storage, output)
-    frozen = reward.approval_result()["frozen_reward"]
     manifest = json.loads(storage.read(output + "/run_manifest.json"))
     config = definition["evaluation_config"]
     dataset = to_storage_api_path(init.input_path)
@@ -653,10 +721,9 @@ def verify_iteration_init(
     generation = config["generation"]
     if (
         definition.get("run_id") != init.run_id
-        or definition.get("frozen_reward") != frozen
         or definition.get("test_source")
-        or json.loads(storage.read(output + "/frozen_reward.json")) != frozen
-        or config.get("mode") != "agent_rubric"
+        or definition.get("business_scoring")
+        or config.get("mode") != ("agent_rubric" if reward else "baseline_predictions")
         or generation.get("limit") != 0
         or to_storage_api_path(definition["input_path"]) != dataset
         or _model_reference(definition["inference"]["model_path"])
@@ -664,22 +731,36 @@ def verify_iteration_init(
         or manifest.get("evaluation_config") != config
         or manifest.get("generation") != generation
         or manifest.get("dataset_config") != definition["dataset_config"]
-        or manifest.get("dataset_role") != "validation"
-        or manifest.get("reward_manifest_sha256") != reward.manifest_digest
+        or manifest.get("dataset_role", "validation" if not reward else None)
+        != "validation"
+        or manifest.get("reward_manifest_sha256")
+        != (reward.manifest_digest if reward else None)
         or manifest.get("dataset_sha256") != dataset_digest
     ):
         raise ValueError(
             "Iteration Init differs from the frozen validation inputs or Reward"
         )
-    prompt = storage.read(
-        reward.snapshot.storage_ref.rstrip("/") + "/task_prompt.md"
-    ).decode()
+    if reward:
+        frozen = reward.approval_result()["frozen_reward"]
+        if (
+            reward.cluster != cluster
+            or definition.get("frozen_reward") != frozen
+            or json.loads(storage.read(output + "/frozen_reward.json")) != frozen
+        ):
+            raise ValueError("Iteration Init differs from the approved Reward")
+        prompt = storage.read(
+            reward.snapshot.storage_ref.rstrip("/") + "/task_prompt.md"
+        ).decode()
+    else:
+        prompt = init.receipt(definition, receipt.task_id)["task_prompt"]
+        if config.get("baseline_dataset_sha256") != dataset_digest:
+            raise ValueError("Init validation dataset changed since staging")
     baseline = verify_baseline(
         PreparationBaseline(
             run_id=init.run_id,
             task_id=receipt.task_id,
             output_dir=output,
-            cluster=reward.cluster,
+            cluster=cluster,
             purpose="training_plan",
             request=BaselineInputs(
                 source_path=dataset,
@@ -695,20 +776,37 @@ def verify_iteration_init(
         storage,
     )
     key = baseline.request.dataset_mapping.get("id_field", "id")
-    ids = [str(json.loads(line)[key]) for line in raw.splitlines() if line.strip()]
+    # The inference runner numbers records without a mapped ID from one.
+    ids = []
+    for line in raw.splitlines():
+        if line.strip():
+            value = json.loads(line).get(key)
+            if value is None and reward:
+                raise ValueError("Frozen validation requires explicit sample IDs")
+            ids.append(str(value) if value is not None else f"case-{len(ids) + 1:06d}")
     predictions = storage.read(output + "/predictions.jsonl")
     rows = [json.loads(line) for line in predictions.splitlines() if line.strip()]
-    metrics_bytes = storage.read(output + "/metrics.json")
-    metrics = json.loads(metrics_bytes)
-    scores = [row.get("overall_score") for row in rows]
     if (
         baseline.failed_samples
         or len(ids) != len(baseline.sample_ids)
         or set(ids) != set(baseline.sample_ids)
         or hashlib.sha256(predictions).hexdigest() != baseline.predictions_sha256
-        or any(
-            type(value) not in (int, float) or not 0 <= value <= 1 for value in scores
-        )
+    ):
+        raise ValueError("Expected full validation predictions for iteration Init")
+    baseline = baseline.model_copy(
+        update={
+            "sample_ids": (),
+            "sample_count": len(ids),
+            "sample_ids_sha256": sample_ids_digest(rows),
+        }
+    )
+    if not reward:
+        return baseline
+    metrics_bytes = storage.read(output + "/metrics.json")
+    metrics = json.loads(metrics_bytes)
+    scores = [row.get("overall_score") for row in rows]
+    if (
+        any(type(value) not in (int, float) or not 0 <= value <= 1 for value in scores)
         or any(type(row.get("passed")) is not bool for row in rows)
         or metrics.get("total") != len(ids)
         or metrics.get("evaluated_cases") != len(ids)
@@ -728,15 +826,7 @@ def verify_iteration_init(
         reward_manifest_sha256=reward.manifest_digest,
         metrics_sha256=hashlib.sha256(metrics_bytes).hexdigest(),
     )
-    # Keep large validation splits in Storage rather than in every plan revision.
-    return baseline.model_copy(
-        update={
-            "scoring": score,
-            "sample_ids": (),
-            "sample_count": len(ids),
-            "sample_ids_sha256": sample_ids_digest(rows),
-        }
-    )
+    return baseline.model_copy(update={"scoring": score})
 
 
 def recover_review_init(

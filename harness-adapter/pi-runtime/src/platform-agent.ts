@@ -38,7 +38,7 @@ type Options = Awaited<ReturnType<typeof createPiModelRuntime>> & {
   preparation: boolean;
   compaction: ExtensionFactory;
   revision: () => number | undefined;
-  evidence: (signal?: AbortSignal, includeDraft?: boolean) => Promise<JsonObject>;
+  evidence: (signal?: AbortSignal, includePlan?: boolean) => Promise<JsonObject>;
   onToolEvent?: (parent: string, event: ToolEvent) => void;
   wait?: (signal?: AbortSignal) => Promise<{ queued: boolean; taskIds: string[] } | undefined>;
   interrupted: () => boolean;
@@ -85,14 +85,16 @@ export function platformAgent(options: Options) {
     "Keep SDK instructions, logs and secrets private. " +
     "Prior work is evidence only. Reconcile uncertain submissions before retrying. " +
     "Reuse only matching work: compare purpose, model, input digest, prompts and generation settings. " +
-    "Changed inputs require a distinct run and receipt. Never claim an earlier run fulfilled a new request.",
+    "Changed inputs require a distinct run and receipt. Never claim an earlier run fulfilled a new request. " +
+    "Preserve the delegated goal. A training proposal includes Train and Eval, with any necessary data work " +
+    "as a dependency. Return missing evidence or design conflicts to the researcher before submitting.",
     preparation
       ? "Preparation only. Never train, activate a project or approve Reward. For training baselines use " +
         "purpose training_plan. Preserve predictions and reports. Only draft on explicit delegation. " +
-        "Check the proposed design against the evidence, leakage risks and evaluation criteria. " +
-        "Return material contradictions to the researcher. Translate their decisions faithfully for UI review."
+        "Translate the researcher's design faithfully for UI review."
       : "Work within the approved project, current task, resources and review boundaries. " +
-        "Track execution and update its ledger. Return strategy changes to the researcher. Never approve a plan or Reward.",
+        "Track execution and update its ledger. Support renewed data analysis, baseline evaluation and " +
+        "revised plans. Return comparable evidence and deviations to the researcher. Never approve a plan or Reward.",
     options.instructions,
     "Available manuals: " + options.skills.join(", "),
   ].join("\n");
@@ -109,10 +111,8 @@ export function platformAgent(options: Options) {
         const plan = tool.name === "set_preparation_plan" || tool.name === "set_iteration_plan";
         if (options.catalog?.hidden(tool.name)) throw new Error("Load the tool with tool_search first.");
         const args: Record<string, unknown> = plan && binding ? { ...input, ...binding } : input;
-        if (plan && binding && input.action !== "read" && Object.keys(research).length) {
-          const key = input.draft_id ? "patch" : input.experiment ? "experiment" : "plan";
-          const document = input[key] ?? {};
-          if (isRecord(document)) args[key] = { ...document, ...research };
+        if (plan && binding && isRecord(input.plan)) {
+          args.plan = { ...input.plan, ...research };
         }
         const response = await tool.execute(parent + ":" + callId, args, signal, update);
         const details = response.details;
@@ -184,7 +184,9 @@ export function platformAgent(options: Options) {
         description: "Conversation files containing design notes, inputs or code.",
       })),
       draft: Type.Optional(Type.Object({
-        scope: Type.Union([Type.Literal("training"), Type.Literal("data_only")]),
+        scope: Type.Union([Type.Literal("training"), Type.Literal("data_only")], {
+          description: "Use training for the full experiment including upstream data work. Use data_only for a standalone data deliverable.",
+        }),
         training_method: Type.Optional(Type.Union([
           Type.Literal("sft"), Type.Literal("rule_rl"), Type.Literal("rubric_rl"),
         ], { description: "Your selected training method. Omit for data_only." })),
@@ -211,7 +213,7 @@ export function platformAgent(options: Options) {
       try {
         const draft = isRecord(input.draft) ? input.draft : undefined;
         const revision = options.revision();
-        const { previous_draft, ...evidence } = preparation ? await options.evidence(signal, !!draft) : {};
+        const { previous_plan, ...evidence } = preparation ? await options.evidence(signal, !!draft) : {};
         if (draft && evidence.status === "pending") return result(evidence);
         if (draft?.scope === "training") {
           if (preparation && (evidence.status !== "verified" || evidence.purpose === "evaluation_only" ||
@@ -248,7 +250,7 @@ export function platformAgent(options: Options) {
         signal?.addEventListener("abort", abort, { once: true });
         try {
           await child.prompt(JSON.stringify({
-            ...input, tool_discovery: catalog?.hint() || undefined, execution_context: scope.instructions, prior_evidence: evidence, previous_draft,
+            ...input, tool_discovery: catalog?.hint() || undefined, execution_context: scope.instructions, prior_evidence: evidence, previous_plan,
           }));
         } finally {
           signal?.removeEventListener("abort", abort);

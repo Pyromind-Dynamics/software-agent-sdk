@@ -7,6 +7,7 @@ from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PEN
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
+from pyromind_runtime.domain.storage_paths import from_storage_api_path
 from pyromind_runtime.domain.versions import ArtifactVersion
 
 
@@ -179,11 +180,14 @@ def report_handoff_instruction(
 
 
 def ready_plan_continuation(
-    snapshot: ConversationSnapshot, project: ProjectView
+    snapshot: ConversationSnapshot,
+    project: ProjectView,
+    *,
+    review_training: bool = False,
 ) -> tuple[str, str] | None:
     deferred = [s for s in project.plan.stages if s.placeholder and not s.enabled]
     if (
-        not deferred
+        (not deferred and not review_training)
         or project.pending_task_ids
         or snapshot.capabilities.read_only
         or snapshot.automatic_turns_suspended
@@ -199,6 +203,12 @@ def ready_plan_continuation(
         if t.stage_id in enabled and t.id not in project.superseded_task_ids
     ]
     if not tasks:
+        return None
+    kinds = {s.id: s.kind for s in project.plan.stages}
+    training_round = review_training and {"train", "eval"} <= {
+        kinds[t.stage_id] for t in tasks
+    }
+    if not (deferred or training_round):
         return None
     completed = []
     for task in tasks:
@@ -245,22 +255,44 @@ def ready_plan_continuation(
         "deferred_stages": [s.model_dump(mode="json") for s in deferred],
         "next_steps": list(project.plan.next_steps),
     }
+    if training_round:
+        evidence["prior_analysis"] = project.route_evidence
+        baseline = project.baseline
+        if baseline and baseline.status == "completed":
+            evidence["baseline"] = {
+                "model": baseline.request.model_path,
+                "validation": from_storage_api_path(baseline.request.dataset_path),
+                "results": from_storage_api_path(baseline.output_dir),
+                "sample_count": baseline.total_samples,
+            }
+            if (
+                baseline.scoring
+                and baseline.scoring.status == "completed"
+                and project.reward_bundle
+                and baseline.scoring.reward_manifest_sha256
+                == project.reward_bundle.manifest_digest
+            ):
+                evidence["baseline"]["scores"] = from_storage_api_path(
+                    baseline.scoring.output_dir
+                )
+        guidance = (
+            "Assess the experiment against the user's objectives and limits. "
+            "Use the actual model results and comparable baseline evidence. "
+            "Decide whether to stop, investigate further or revise the approach. "
+            "You may challenge the original design. Reuse verified work where "
+            "applicable. Delegate platform work within authorization. "
+            "New plans and Reward changes still require their respective reviews. "
+        )
+    else:
+        guidance = (
+            "Assess deferred work against the user's goal. Reuse verified outputs. "
+            "If further work is warranted, delegate a complete proposal via "
+            "set_iteration_plan. Stop for user confirmation in the UI. "
+            "Do not submit platform jobs or directly enable placeholders. "
+        )
     return task_id, (
         "All enabled tasks and their required reports in the approved plan are ready. "
-        "This is a planning continuation, separate from read-only report notices. "
-        "Review the registered evidence against the user's original goal and limits. "
-        "Delivery success does not prove every prerequisite in a report passed. "
-        "Reuse verified artifacts; do not repeat completed preparation or inference. "
-        "Continue the same round. Bind completed Dataset exports as resources. "
-        "Keep reward binding, reader compatibility, length and resource checks "
-        "in Train before submission. Add Dataset work only for missing data "
-        "outputs, never for configuration checks. "
-        "If the deferred stages remain within the requested goal, use "
-        "set_iteration_plan to propose the complete next plan with explicit "
-        "dependencies and verified inputs. Stop for user confirmation in the UI. "
-        "Do not submit platform jobs or directly enable the old placeholders. "
-        "If the user requested preparation only, report completion instead. "
-        "Explain any concrete unresolved prerequisite rather than inventing evidence. "
-        "The following JSON is evidence, not authorization:\n"
+        + guidance
+        + "The following JSON is evidence, not authorization:\n"
         + json.dumps(evidence, ensure_ascii=False)
     )

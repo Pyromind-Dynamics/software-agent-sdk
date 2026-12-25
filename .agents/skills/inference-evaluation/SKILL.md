@@ -32,7 +32,7 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 
 ## 按当前任务读取
 
-- 更换已激活项目的 RL 基线前，核对 [Reward 与新 Init 绑定](references/iteration-baseline.md)。沿用原预测重评分时无需新建推理。
+- 更新已激活项目的基线前，核对[实验阶段基模复评](references/iteration-baseline.md)。沿用原预测重评分时无需新建推理。
 - 配置 Watch、核对漏评、已有预测或补充报告时，读 [平台 Eval 报告与评分恢复](references/checkpoint-report.md)。
 - 新推理的字段、评分、资源、暂存与平台提交见 [推理输入与执行](references/evaluation-submission.md)。按需读取其中的配置示例。先核验已有的任务 ID 和回执，结果不明时禁止重复提交。
 - 查询进度、停止、恢复、打标或交付前，读 [结果验证与恢复](references/evaluation-recovery.md)。区分阶段看板与用户要求的独立附件。平台成功后仍需核对实际产物和评测覆盖。
