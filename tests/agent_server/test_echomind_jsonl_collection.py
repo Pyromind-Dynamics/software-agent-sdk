@@ -54,6 +54,16 @@ def jsonl(*rows):
     return "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode()
 
 
+def test_full_tracer_batch_can_be_snapshotted_and_restored(collection_storage):
+    storage, files = collection_storage
+    files[to_storage_api_path(SOURCE)] = jsonl(
+        *({"id": str(i), "prompt": "inspect", "gt": "pass"} for i in range(1920))
+    )
+    source = prepare(storage, limit=1920)
+    assert len(files[to_storage_api_path(source.train_uri)].splitlines()) == 1920
+    assert prepare(storage, limit=1920) == source
+
+
 def test_selection_freezes_media_and_ground_truth_and_survives_source_changes(
     collection_storage,
 ):

@@ -209,7 +209,7 @@ def build_script_compilation(
     request_context: RequestContext,
     *,
     versions: Versions | None,
-    follow_serving_model: bool = False,
+    follow_serving_model: bool | None = None,
     recipe: ConsolidationRecipe | None = None,
     read_replay_file: Callable[[str], bytes] | None = None,
     check_replay: Callable[[DatasetRecipeReceipt], bytes] | None = None,
@@ -218,6 +218,8 @@ def build_script_compilation(
     if supplied.evidence_sha256 != context.evidence_sha256:
         raise ValueError("配方与所选研发任务不匹配，请核对证据摘要。")
     evidence = context.evidence
+    if follow_serving_model is None and evidence.eval.native_evaluation is not None:
+        follow_serving_model = True
     store = FileProductStore(conversations_root / evidence.conversation_id)
     references = consolidation_references(
         store,

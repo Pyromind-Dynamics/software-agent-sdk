@@ -426,6 +426,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
             "project_id": proposal.project_id,
             "release_id": proposal.release_id,
             "proposal_digest": proposal.digest,
+            "batch_size": proposal.setup.tracer.training_batch_size,
         }
 
     pi_adapter.set_runtime_resource_proposer(propose_runtime_resources)

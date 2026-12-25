@@ -19,6 +19,7 @@ from pydantic import (
 
 from pyromind_agent_server.echomind_acquisition import AcquisitionSource
 from pyromind_agent_server.echomind_sandbox_storage import SandboxEvaluationStorage
+from pyromind_runtime.domain.echomind_resources import MAX_TRACER_BATCH_SIZE
 from pyromind_runtime.domain.storage_paths import (
     normalize_workspace_path,
     to_storage_api_path,
@@ -38,7 +39,7 @@ class _Selection(BaseModel):
 
     source_path: str
     offset: int = Field(ge=0, le=2**53 - 1, strict=True)
-    limit: int = Field(ge=1, le=1000, strict=True)
+    limit: int = Field(ge=1, le=MAX_TRACER_BATCH_SIZE, strict=True)
 
 
 class _SnapshotFile(BaseModel):

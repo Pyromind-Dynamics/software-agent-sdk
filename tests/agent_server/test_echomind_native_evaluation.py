@@ -89,6 +89,7 @@ from ..pyromind_runtime.test_native_evaluation_evidence import (
     inference_graph as inference_graph,
     native_evidence as native_evidence,
 )
+from .test_echomind_runtime_contract_upgrade import _ready_test_slot
 
 
 _REWARD = b'{"judge_kind":"code"}'
@@ -804,6 +805,22 @@ def _check_cutover_recovery(
 
     manager = ReleaseManager(projects, project)
     assert manager.catalog().active_version == 1
+    initial = slots.save(_ready_test_slot(project_id, fixed.release_id))
+    assert initial.serving_inference
+    draft = manager.create(1, None)
+    proposed = compile_working_graph(draft.project, publication_mode="production")
+    for node in draft.project.graph.nodes:
+        if node.type in {"train", "evaluator"}:
+            assert (
+                node.inputs["base_model"].binding.value
+                == initial.serving_inference.model_uri
+            )
+    for node in proposed.nodes:
+        if node.type in {"train", "evaluator"}:
+            assert node.inputs["base_model"].binding.name == SERVING_MODEL_INPUT
+    assert publications.load_active(project_id) == fixed
+    assert slots.load(project_id) == initial
+    manager.discard(draft.draft_id)
     stage_cutover_release(projects, revised, fixed.release_id)
     assert publications.load_active(project_id) == fixed
     assert (

@@ -125,8 +125,8 @@ class ConsolidationProposal(BaseModel):
     fixed_validation_path: str | None = Field(
         default=None, exclude_if=lambda v: v is None
     )
-    follow_serving_model: bool = Field(
-        default=False, strict=True, exclude_if=lambda value: not value
+    follow_serving_model: bool | None = Field(
+        default=None, strict=True, exclude_if=lambda value: value is None
     )
     evidence_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     dataset_runtime: JsonObject | None = Field(
@@ -718,8 +718,8 @@ def compile_consolidation(
         }
         if node.type in {"train", "evaluator"}:
             node_config.pop(FOLLOW_SERVING_MODEL_CONFIG, None)
-            if proposal.follow_serving_model:
-                node_config[FOLLOW_SERVING_MODEL_CONFIG] = True
+            if proposal.follow_serving_model is not None:
+                node_config[FOLLOW_SERVING_MODEL_CONFIG] = proposal.follow_serving_model
         if node.type == "train" and direct is not None:
             node_config.update(
                 {

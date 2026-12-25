@@ -369,6 +369,39 @@ def tracer_jsonl_protocol(
 
 
 @pytest.mark.parametrize(("source_default", "direct"), [(None, False)])
+async def test_tracer_collection_accepts_one_full_large_batch(
+    tracer_jsonl_protocol, monkeypatch
+):
+    case = tracer_jsonl_protocol
+    pid = case.project.project.project_id
+    endpoint = f"/api/echomind/projects/{pid}/tracer-collections"
+    slots = RuntimeSlotStore(case.root)
+    slot = slots.load(pid)
+    assert slot.tracer
+    config = slot.tracer.buffer_config.model_copy(
+        update={"batch_size": 1920, "trajectory_buffer_size": 5760}
+    )
+    tracer = slot.tracer.model_copy(update={"buffer_config": config})
+    slots.save(slot.model_copy(update={"tracer": tracer}))
+    selection = {
+        "request_id": str(uuid4()),
+        "source_path": "/workspace/data/samples.jsonl",
+        "offset": 0,
+        "limit": 1920,
+    }
+    monkeypatch.setattr(tracer_collections, "_start_tracer_collection", AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=case.app), base_url="http://product.test"
+    ) as client:
+        oversized = await client.post(endpoint, json={**selection, "limit": 3840})
+        assert oversized.status_code == 422
+        response = await client.post(endpoint, json=selection)
+    assert response.status_code == 202, response.text
+    assert response.json()["requested_rounds"] == 1
+    assert response.json()["requested_samples"] == 1920
+
+
+@pytest.mark.parametrize(("source_default", "direct"), [(None, False)])
 async def test_scheduled_publication_allows_only_existing_tracer_reservations(
     tracer_jsonl_protocol, monkeypatch
 ):

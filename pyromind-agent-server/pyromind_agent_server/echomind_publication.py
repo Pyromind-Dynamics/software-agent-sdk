@@ -1233,6 +1233,9 @@ class RuntimeContractUpgradeDraft(BaseModel):
     resource_release_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    quick_sample_limit: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     content_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     adopted_debug_run: DebugExecutionCandidate | None = Field(
         default=None, exclude_if=lambda value: value is None
@@ -1259,7 +1262,12 @@ class RuntimeContractUpgradeDraft(BaseModel):
         )
 
     def compute_content_sha256(self) -> str:
-        excluded = {"content_sha256", "validation_candidates", "resource_release_id"}
+        excluded = {
+            "content_sha256",
+            "validation_candidates",
+            "resource_release_id",
+            "quick_sample_limit",
+        }
         if self.validation_project_id is None:
             excluded.add("validation_project_id")
         if self.adopted_debug_run is None:

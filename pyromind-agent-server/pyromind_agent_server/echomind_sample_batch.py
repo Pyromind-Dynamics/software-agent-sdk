@@ -6,9 +6,14 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from pyromind_agent_server.echomind_graph_runs import GraphRun
+from pyromind_agent_server.echomind_projects import ProjectNode
 from pyromind_agent_server.echomind_publication import PublishedGraph
 from pyromind_agent_server.echomind_storage import project_directory, read_model
 from pyromind_common.platform.sample_batch import SampleBatchStorage
+from pyromind_runtime.domain.echomind_resources import (
+    MAX_TRACER_BATCH_SIZE,
+    recommended_tracer_size,
+)
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
 from pyromind_runtime.domain.training_strategy import (
     TrainingPlan,
@@ -18,6 +23,7 @@ from pyromind_runtime.domain.training_strategy import (
 
 
 BATCH_SAMPLE_REQUEST_PREFIX = "batch-sample:"
+MAX_BATCH_SAMPLE_COUNT = 1000
 
 
 class BatchSampleProgress(BaseModel):
@@ -25,7 +31,7 @@ class BatchSampleProgress(BaseModel):
 
     source_path: str = Field(min_length=1, max_length=4000)
     offset: int = Field(ge=0, le=2**53 - 1, strict=True)
-    limit: int = Field(ge=1, le=1000, strict=True)
+    limit: int = Field(ge=1, le=MAX_TRACER_BATCH_SIZE, strict=True)
 
     @field_validator("source_path")
     @classmethod
@@ -38,26 +44,61 @@ class BatchSampleSelection(BatchSampleProgress):
     training_strategy: TrainingStrategy = "published"
 
 
+class TrainingPlanPreview(TrainingPlan):
+    recommended_sample_count: int | None = Field(default=None, gt=0)
+
+
+def training_recipe(nodes: list[ProjectNode]) -> TrainingRecipe:
+    trainers = [node for node in nodes if node.type == "train"]
+    if len(trainers) != 1:
+        raise ValueError("快速验收需要一个 Train 环节，请选择完整复现。")
+    config = trainers[0].config
+    runtime = config.get("train_runtime", config)
+    workflow = runtime.get("workflow") if isinstance(runtime, dict) else None
+    if not isinstance(workflow, dict):
+        raise ValueError("快速验收需要标准训练工作流，请选择完整复现。")
+    try:
+        return TrainingRecipe.from_workflow(workflow)
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("无法解析训练工作流，请选择完整复现。") from exc
+
+
+def _one_step_samples(recipe: TrainingRecipe) -> int:
+    return min(
+        recipe.samples_per_step,
+        recipe.sample_limit or MAX_BATCH_SAMPLE_COUNT,
+        MAX_BATCH_SAMPLE_COUNT,
+    )
+
+
+def quick_sample_limit(nodes: list[ProjectNode]) -> int | None:
+    try:
+        return _one_step_samples(training_recipe(nodes))
+    except ValueError:
+        return None
+
+
 def preview_training_plan(
     release: PublishedGraph, sample_count: int, training_strategy: TrainingStrategy
-) -> TrainingPlan:
+) -> TrainingPlanPreview:
     filtered = any(node.type == "dataset" for node in release.nodes)
-    trainers = [node for node in release.nodes if node.type == "train"]
     try:
-        if len(trainers) != 1:
-            raise ValueError("快速验收需要一个 Train 环节，请选择完整复现。")
-        config = trainers[0].config
-        workflow = config.get("train_runtime", config).get("workflow")
-        if not isinstance(workflow, dict):
-            raise ValueError("快速验收需要标准训练工作流，请选择完整复现。")
-        recipe = TrainingRecipe.from_workflow(workflow)
-        return recipe.plan(sample_count, training_strategy, filtered=filtered)
+        recipe = training_recipe(release.nodes)
+        plan = recipe.plan(sample_count, training_strategy, filtered=filtered)
+        recommended = (
+            _one_step_samples(recipe)
+            if training_strategy == "quick"
+            else recommended_tracer_size(recipe)
+        )
+        return TrainingPlanPreview(
+            **plan.model_dump(), recommended_sample_count=recommended
+        )
     except (KeyError, TypeError, ValueError) as exc:
         if training_strategy == "quick":
             if isinstance(exc, ValueError):
                 raise
             raise ValueError("无法解析训练工作流，请选择完整复现。") from exc
-        return TrainingPlan(
+        return TrainingPlanPreview(
             training_strategy="published",
             sample_count=sample_count,
             algorithm="Train",
@@ -73,10 +114,12 @@ def prepare_quick_debug_inputs(
     *,
     inputs: dict[str, object],
     request_id: str,
-    limit: int,
+    limit: int | None,
     conversation_id: str,
     storage: object,
 ) -> dict[str, object]:
+    if limit is None:
+        limit = _one_step_samples(training_recipe(release.nodes))
     preview_training_plan(release, limit, "quick")
     train = next(node for node in release.nodes if node.type == "train")
     datasets = [node for node in release.nodes if node.type == "dataset"]
