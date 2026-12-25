@@ -8,7 +8,10 @@ from pyromind_agent_server.echomind_consolidation import (
     consolidation_context,
 )
 from pyromind_agent_server.echomind_projects import ProjectStore
-from pyromind_agent_server.echomind_publication import compile_working_graph
+from pyromind_agent_server.echomind_publication import ProjectPublicationService
+from pyromind_agent_server.echomind_resource_proposals import (
+    runtime_resource_base_model,
+)
 from pyromind_common.platform.workflow_replay import prepare_replay_binding
 from pyromind_runtime.domain.preparation import ProjectView
 
@@ -116,16 +119,31 @@ def test_labeled_input_compiles_and_keeps_selected_eval(
         "/workspace/reward/manifest.json": _REWARD,
         "/workspace/data/fixed.jsonl": _VALIDATION,
     }
-    result = scripts.build_script_compilation(
-        project,
-        ctx,
-        case.root,
-        case.context,
-        versions=None,
-        read_replay_file=files.__getitem__,
-    )
+
+    def generate(**kwargs):
+        return scripts.build_script_compilation(
+            project,
+            ctx,
+            case.root,
+            case.context,
+            versions=None,
+            read_replay_file=files.__getitem__,
+            **kwargs,
+        )
+
+    fixed = generate(follow_serving_model=False)
+    assert fixed.proposal
+    assert fixed.proposal.model_dump()["follow_serving_model"] is False
+    fixed_draft = fixed.review(project, ctx).draft
+    assert fixed_draft
+    for node in fixed_draft.nodes:
+        assert node.config["follow_serving_model"] is False
+        assert node.inputs["base_model"].binding.value == "/workspace/models/base"
+
+    result = generate()
     assert not result.blockers and not result.issue
     assert result.proposal and result.proposal.dataset_runtime is None
+    assert result.proposal.follow_serving_model
     assert [stage.stage for stage in result.stages] == ["train", "eval"]
     assert "dataset" not in result.assets
     review = scripts.save_script_compilation(store, project, ctx, result, case.root)
@@ -139,10 +157,18 @@ def test_labeled_input_compiles_and_keeps_selected_eval(
         expected_proposal_sha256=review.proposal_sha256,
         approved_project=view,
     )
-    compiled = compile_working_graph(adopted, publication_mode="production")
+    compiled = ProjectPublicationService(tmp_path).resource_setup_release(adopted)
+    assert runtime_resource_base_model(compiled) == ctx.base_model
     by_type = {node.type: node for node in compiled.nodes}
     assert by_type.keys() == {"train", "evaluator"}
     training, evaluation = by_type["train"], by_type["evaluator"]
+    for node in (training, evaluation):
+        assert node.inputs["base_model"].binding.kind == "runtime_slot"
+        assert node.inputs["base_model"].binding.name == "serving_model"
+    runtime = training.config["train_runtime"]
+    assert (
+        runtime["workflow_bindings"]["nodes[5].data.config.model_path"] == "base_model"
+    )
     assert training.inputs["train_dataset"].binding.name == "source_batch"
     assert "validation_dataset" not in training.inputs
     assert (

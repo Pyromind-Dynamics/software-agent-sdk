@@ -2,6 +2,7 @@ from copy import deepcopy
 
 import pytest
 
+from pyromind_runtime.domain.echomind_resources import recommend_tracer_batch
 from pyromind_runtime.domain.training_strategy import TrainingRecipe
 
 
@@ -83,6 +84,35 @@ def test_sft_uses_one_epoch_including_partial_batch(acceptance_workflow):
     assert recipe.training["save_steps"] == 2
     assert "max_steps" not in recipe.training
     assert workflow["nodes"][3]["data"]["config"]["max_steps"] == 960
+
+
+@pytest.mark.parametrize(
+    ("save_steps", "sample_limit", "expected"),
+    [(121, 0, 328), (120, 100, 100), (6000, 0, 10_000)],
+)
+def test_sealed_batch_estimate_respects_first_save_and_sample_limits(
+    acceptance_workflow, save_steps, sample_limit, expected
+):
+    workflow = acceptance_workflow
+    workflow["nodes"][0]["data"]["nodeType"] = "ModelTrainSFTNode"
+    workflow["nodes"][2]["data"]["config"]["save_steps"] = save_steps
+    workflow["nodes"][3]["data"] = {
+        "nodeType": "DatasetExtraConfigBuilderNode",
+        "config": {"train_max_samples": sample_limit},
+    }
+    workflow["edges"][-1].update(
+        target="dataset_config", targetHandle="dataset_extra_config"
+    )
+    recommendation = recommend_tracer_batch(
+        TrainingRecipe.from_workflow(workflow), filtered=True
+    )
+    assert recommendation.batch_size == expected
+    if save_steps == 121:
+        assert "预计训练 123 步" in recommendation.reason
+        assert "无法恰好对齐保存间隔" in recommendation.reason
+    else:
+        assert "不能保证产出 checkpoint" in recommendation.reason
+    assert "Dataset" in recommendation.reason
 
 
 def test_acceptance_validates_counts_and_does_not_extend_training(acceptance_workflow):

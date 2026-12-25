@@ -171,9 +171,11 @@ from pyromind_agent_server.echomind_runtime_slots import (
     RuntimeSlotStore,
 )
 from pyromind_agent_server.echomind_sample_batch import (
+    MAX_BATCH_SAMPLE_COUNT,
     BatchSampleProgress,
     prepare_quick_debug_inputs,
     preview_training_plan,
+    quick_sample_limit,
     read_run_sample_batch,
 )
 from pyromind_agent_server.echomind_sandbox_storage import (
@@ -294,7 +296,7 @@ class ReviseConsolidation(RequestConsolidation):
 
 
 class CompileConsolidation(RequestConsolidation):
-    follow_serving_model: bool = Field(default=False, strict=True)
+    follow_serving_model: bool | None = Field(default=None, strict=True)
     recipe_path: str | None = Field(
         default=None,
         max_length=240,
@@ -362,7 +364,9 @@ class StartEchoMindDebugGraphRunRequest(StartEchoMindGraphRunRequest):
     expected_contract_sha256: str
     validation_project_id: str | None = None
     training_strategy: TrainingStrategy = "published"
-    sample_limit: int | None = Field(default=None, ge=1, le=1000, strict=True)
+    sample_limit: int | None = Field(
+        default=None, ge=1, le=MAX_BATCH_SAMPLE_COUNT, strict=True
+    )
 
     @model_validator(mode="after")
     def validate_sample_limit(self) -> StartEchoMindDebugGraphRunRequest:
@@ -701,6 +705,7 @@ async def draft_echomind_runtime_contract(
                 store=store, project=project
             ),
             "resource_release_id": _resource_release_id(service, project, draft),
+            "quick_sample_limit": quick_sample_limit(draft.nodes),
         }
     )
 
@@ -968,7 +973,7 @@ async def compile_echomind_script_plan(
 
 
 class GenerateConsolidation(RequestConsolidation):
-    follow_serving_model: bool = Field(default=False, strict=True)
+    follow_serving_model: bool | None = Field(default=None, strict=True)
     retry_command_id: str | None = Field(default=None, max_length=180)
 
 
@@ -1084,7 +1089,7 @@ async def generate_echomind_consolidation(
     prior = await asyncio.to_thread(load_script_compilation, store, context)
     follow_serving_model = body.follow_serving_model
     if (
-        "follow_serving_model" not in body.model_fields_set
+        follow_serving_model is None
         and prior is not None
         and prior.proposal is None
         and prior.follow_serving_model is not None
@@ -1523,7 +1528,8 @@ async def adopt_echomind_debug_execution(
         )
         return draft.model_copy(
             update={
-                "resource_release_id": _resource_release_id(service, project, draft)
+                "resource_release_id": _resource_release_id(service, project, draft),
+                "quick_sample_limit": quick_sample_limit(draft.nodes),
             }
         )
     except (
@@ -2907,7 +2913,7 @@ async def start_echomind_debug_graph_run(
                     snapshot,
                     inputs=inputs,
                     request_id=body.request_id,
-                    limit=body.sample_limit or 20,
+                    limit=body.sample_limit,
                     conversation_id=cid,
                     storage=storage,
                 )

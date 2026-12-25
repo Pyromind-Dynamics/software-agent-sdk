@@ -30,7 +30,13 @@ from pyromind_runtime.domain.echomind_resources import (
 from pyromind_runtime.domain.snapshot import TimelineOperation
 from pyromind_runtime.domain.versions import fingerprint
 
-from .test_echomind_runtime_contract_upgrade import _golden_shape_project
+from ..pyromind_runtime.test_training_strategy import (
+    acceptance_workflow as acceptance_workflow,
+)
+from .test_echomind_runtime_contract_upgrade import (
+    _golden_shape_project,
+    _ready_test_slot,
+)
 
 
 @pytest.fixture
@@ -93,10 +99,47 @@ def test_resource_proposal_defaults_to_the_approved_base_model(
     inference = proposal.setup.serving_inference_create
     assert inference is not None and inference.model_path == expected
     assert arguments.model_path is None
+    assert proposal.setup.tracer.training_batch_size == 20
     assert (
         read_runtime_resource_proposal(root, proposal.project_id, release.release_id)
         == proposal
     )
+
+
+@pytest.mark.parametrize(
+    ("requested", "existing", "expected"),
+    [(None, False, 1920), (480, False, 480), (None, True, 20), (1920, True, 20)],
+)
+def test_tracer_seal_size_uses_the_published_sft_for_new_resources(
+    resource_proposal_setup, acceptance_workflow, requested, existing, expected
+):
+    root, project, release = resource_proposal_setup
+    nodes = acceptance_workflow["nodes"]
+    nodes[0]["data"]["nodeType"] = "ModelTrainSFTNode"
+    nodes[2]["data"]["config"].update(grad_accum=16, save_steps=240, num_epochs=2)
+    acceptance_workflow["edges"].pop()
+    release.nodes[0].config["train_runtime"] = {"workflow": acceptance_workflow}
+    if existing:
+        RuntimeSlotStore(root).save(
+            _ready_test_slot(release.project_id, release.release_id)
+        )
+    inspected = inspect_runtime_resources(root, project, release)
+    recommendation = inspected["tracer_batch_recommendation"]
+    assert recommendation["batch_size"] == 1920
+    assert "预计训练 240 步，评测 1 个 checkpoint" in recommendation["reason"]
+    proposal = prepare_runtime_resources(
+        root,
+        project,
+        release,
+        RuntimeResourceProposalArguments(
+            model_name="serving",
+            inference_id="test-serving-inference",
+            tracer_id="test-tracer" if existing else None,
+            batch_size=requested,
+        ),
+    )
+    assert proposal.setup.tracer.training_batch_size == expected
+    assert proposal.setup.tracer.trajectory_buffer_size == expected * 3
 
 
 @pytest.mark.parametrize(

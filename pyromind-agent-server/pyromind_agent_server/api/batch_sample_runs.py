@@ -33,8 +33,10 @@ from pyromind_agent_server.echomind_runtime_scheduler import RuntimeSchedulerErr
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
 from pyromind_agent_server.echomind_sample_batch import (
     BATCH_SAMPLE_REQUEST_PREFIX,
+    MAX_BATCH_SAMPLE_COUNT,
     BatchSampleRequest,
     BatchSampleSelection,
+    TrainingPlanPreview,
     batch_sample_request_path,
     materialize_sample_batch,
     preview_training_plan,
@@ -45,8 +47,9 @@ from pyromind_agent_server.echomind_storage import (
     write_model,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.echomind_resources import MAX_TRACER_BATCH_SIZE
 from pyromind_runtime.domain.storage_paths import normalize_workspace_path
-from pyromind_runtime.domain.training_strategy import TrainingPlan, TrainingStrategy
+from pyromind_runtime.domain.training_strategy import TrainingStrategy
 from pyromind_runtime.ports.storage import EvaluationStorageUnavailableError
 
 
@@ -100,8 +103,16 @@ def _start_sample_run(
         slot = RuntimeSlotStore(projects_root).load_optional(pid)
         source_name, inputs = platform_run_inputs(release, slot)
         direct = direct_train_node(release, source_path=selection.source_path)
-        if selection.training_strategy == "quick":
-            preview_training_plan(release, selection.limit, "quick")
+        if (
+            selection.training_strategy == "quick"
+            or selection.limit > MAX_BATCH_SAMPLE_COUNT
+        ):
+            preview = preview_training_plan(
+                release, selection.limit, selection.training_strategy
+            )
+            maximum = max(MAX_BATCH_SAMPLE_COUNT, preview.recommended_sample_count or 0)
+            if selection.limit > maximum:
+                raise HTTPException(422, f"本次最多采集 {maximum} 条。")
         if reservation is None:
             reservation = BatchSampleRequest(
                 selection=selection,
@@ -155,9 +166,9 @@ def _start_sample_run(
 def preview_batch_sample_run(
     project_id: str,
     request: Request,
-    sample_count: int = Query(ge=1, le=1000),
+    sample_count: int = Query(ge=1, le=MAX_TRACER_BATCH_SIZE),
     training_strategy: TrainingStrategy = "quick",
-) -> TrainingPlan:
+) -> TrainingPlanPreview:
     _, project, store = _load_project(request, project_id, require_cluster=True)
     try:
         release = PublicationStore(store.root).load_active(project.project.project_id)

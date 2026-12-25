@@ -406,10 +406,11 @@ def sample_endpoint(project_client, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("direct", "bound"), [(True, True), (True, False), (False, False)]
+    ("direct", "bound", "sample_limit"),
+    [(True, True, 4), (True, False, None), (False, False, 4)],
 )
 async def test_debug_samples_only_training_source(
-    sample_endpoint, acceptance_workflow, monkeypatch, direct, bound
+    sample_endpoint, acceptance_workflow, monkeypatch, direct, bound, sample_limit
 ):
     client, _, _, project, runs, prepare, release = sample_endpoint
     record = project.project.model_copy(
@@ -474,6 +475,8 @@ async def test_debug_samples_only_training_source(
     for invalid in ({"sample_limit": 1001}, {"training_strategy": "published"}):
         assert (await client.post(url, json={**body, **invalid})).status_code == 422
     prepare.assert_not_called()
+    if sample_limit is None:
+        body.pop("sample_limit")
     response = await client.post(url, json=body)
     assert response.status_code == 202, response.text
     assert response.json()["training_strategy"] == "quick"
@@ -485,7 +488,7 @@ async def test_debug_samples_only_training_source(
         )
     request = prepare.call_args.kwargs
     assert request["source_path"] == source
-    assert request["limit"] == 4
+    assert request["limit"] == (sample_limit or 2)
     assert request.get("train_fields") == config.get("direct_train_fields")
     assert response.json()["inputs"]["original_dataset"].startswith(
         f"/workspace/.pyromind-agent/{record.conversation_id}/project-batches/"
@@ -511,6 +514,7 @@ async def test_quick_sample_previews_before_collection_and_binds_strategy(
     assert response.status_code == 200
     assert response.json() == {
         "sample_count": 20,
+        "recommended_sample_count": 2,
         "steps": 10,
         "save_steps": 10,
         "checkpoints": 1,
@@ -525,6 +529,36 @@ async def test_quick_sample_previews_before_collection_and_binds_strategy(
     body["training_strategy"] = "published"
     assert (await client.post(url, json=body)).status_code == 409
     prepare.assert_called_once()
+
+
+async def test_sft_sample_defaults_follow_one_step_or_one_save(
+    sample_endpoint, acceptance_workflow
+):
+    client, url, body, _, _, prepare, release = sample_endpoint
+    acceptance_workflow["nodes"][0]["data"]["nodeType"] = "ModelTrainSFTNode"
+    acceptance_workflow["nodes"][2]["data"]["config"].update(
+        grad_accum=16, num_epochs=2, save_steps=240
+    )
+    acceptance_workflow["edges"].pop()
+    release.nodes.append(
+        Mock(type="train", config={"workflow": acceptance_workflow}, inputs={})
+    )
+    for strategy, count, steps in [("quick", 16, 1), ("published", 1920, 240)]:
+        params = {"sample_count": count, "training_strategy": strategy}
+        response = await client.get(f"{url}/preview", params=params)
+        plan = response.raise_for_status().json()
+        assert plan["recommended_sample_count"] == count
+        assert plan["steps"] == plan["save_steps"] == steps
+        assert plan["checkpoints"] == 1
+    for strategy, size in [("quick", 1920), ("published", 1921)]:
+        rejected = await client.post(
+            url, json={**body, "training_strategy": strategy, "limit": size}
+        )
+        assert rejected.status_code == 422
+    prepare.assert_not_called()
+    response = await client.post(url, json={**body, "limit": 1920})
+    assert response.status_code == 202, response.text
+    assert prepare.call_args.kwargs["limit"] == 1920
 
 
 async def test_direct_sample_binds_prepared_file_and_rejects_holdout(sample_endpoint):

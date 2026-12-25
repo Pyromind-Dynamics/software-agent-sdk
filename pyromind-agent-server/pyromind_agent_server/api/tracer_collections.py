@@ -28,6 +28,7 @@ from pyromind_agent_server.echomind_publication import PublicationStore
 from pyromind_agent_server.echomind_release_versions import ReleaseVersions
 from pyromind_agent_server.echomind_runtime_slots import RuntimeSlotStore
 from pyromind_agent_server.echomind_sample_batch import (
+    MAX_BATCH_SAMPLE_COUNT,
     BatchSampleSelection,
     preview_training_plan,
 )
@@ -98,6 +99,9 @@ def _reserve(
         ):
             raise HTTPException(409, "请先发布 Project 并准备平台 Tracer。")
         size = tracer.buffer_config.batch_size
+        maximum = max(MAX_BATCH_SAMPLE_COUNT, size)
+        if selection.limit > maximum:
+            raise HTTPException(422, f"本次最多采集 {maximum} 条。")
         if selection.limit % size:
             raise HTTPException(
                 422, f"采集条数需要是 Tracer 封批阈值 {size} 的整数倍。"

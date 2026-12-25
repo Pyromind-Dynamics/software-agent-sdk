@@ -43,6 +43,10 @@ from pyromind_agent_server.echomind_storage import (
 from pyromind_runtime.domain.base import utc_now
 from pyromind_runtime.domain.echomind_deployments import DeploymentConflictError
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
+from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
+    normalize_workspace_path,
+)
 from pyromind_runtime.infrastructure.file_batch_schedule_store import (
     FileBatchScheduleStore,
 )
@@ -57,6 +61,37 @@ def _follows_model(graph: PublishedGraph) -> bool:
         and node.inputs["base_model"].binding.kind == "runtime_slot"
         for node in graph.nodes
     )
+
+
+def _current_draft_source(
+    active: PublishedGraph, slot: RuntimeSlot | None
+) -> PublishedGraph:
+    if (
+        slot is None
+        or slot.status != "ready"
+        or slot.active_release_id != active.release_id
+        or slot.serving_inference is None
+        or not slot.serving_inference.model_uri
+    ):
+        return active
+    try:
+        model = normalize_workspace_path(slot.serving_inference.model_uri)
+    except StoragePathError:
+        return active
+    if not any(
+        node.type == "train"
+        and node.config.get(FOLLOW_SERVING_MODEL_CONFIG) is not False
+        and (base := node.inputs.get("base_model")) is not None
+        and base.binding.kind == "literal"
+        and base.binding.value != model
+        for node in active.nodes
+    ):
+        return active
+    try:
+        return deployment_training_release(active, published_by=active.published_by)
+    except DeploymentConflictError:
+        # Fixed workflows without a verifiable model binding remain editable.
+        return active
 
 
 def _working_node(node: ProjectNode, slot: RuntimeSlot | None) -> ProjectNode:
@@ -177,12 +212,17 @@ class ReleaseManager:
                 if existing.source_version != source:
                     raise ReleaseConflict("已有其他版本的发布草稿，请先完成或放弃。")
                 return existing
-            release = (
-                active
-                if source == base_version
-                else self._restore_source(source, active)
-            )
             slot = self.slots.load_optional(self.project_id)
+            if source == base_version:
+                release = _current_draft_source(active, slot)
+                summary = (
+                    "训练与评测基模跟随线上 Inference"
+                    if release.release_id != active.release_id
+                    else ""
+                )
+            else:
+                release = self._restore_source(source, active)
+                summary = f"从 V{source} 恢复"
             project = _with_lifecycle(live, lifecycle="development")
             working = project.graph.model_copy(
                 update={
@@ -199,7 +239,7 @@ class ReleaseManager:
                         working.model_dump(mode="json")
                     ),
                     project=ProjectInfo(project=project.project, graph=working),
-                    summary=f"从 V{source} 恢复" if source != base_version else "",
+                    summary=summary,
                 )
             )
 

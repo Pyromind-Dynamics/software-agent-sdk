@@ -13,6 +13,7 @@ from pyromind_agent_server.echomind_runtime_slots import (
     ServingInferenceCreateConfig,
     TracerCreateConfig,
 )
+from pyromind_agent_server.echomind_sample_batch import training_recipe
 from pyromind_agent_server.echomind_storage import (
     canonical_sha256,
     canonical_uuid,
@@ -22,9 +23,12 @@ from pyromind_agent_server.echomind_storage import (
 )
 from pyromind_runtime.application.sdk_workflow_archive import _validator_details
 from pyromind_runtime.domain.echomind_resources import (
+    DEFAULT_TRACER_BATCH_SIZE,
     RuntimeModelPreparationArguments,
     RuntimeModelPreparationPlan,
     RuntimeResourceProposalArguments,
+    TracerBatchRecommendation,
+    recommend_tracer_batch,
 )
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.snapshot import TimelineOperation
@@ -99,6 +103,38 @@ def freeze_model_preparation_plan(
     )
 
 
+def _tracer_batch_recommendation(release: PublishedGraph) -> TracerBatchRecommendation:
+    try:
+        recipe = training_recipe(release.nodes)
+    except ValueError:
+        recipe = None
+    return recommend_tracer_batch(
+        recipe, filtered=any(node.type == "dataset" for node in release.nodes)
+    )
+
+
+def _tracer_buffer(
+    root: Path, release: PublishedGraph, arguments: RuntimeResourceProposalArguments
+) -> tuple[int, int]:
+    slot = RuntimeSlotStore(root).load_optional(release.project_id)
+    tracer = slot.tracer if slot else None
+    if (
+        tracer
+        and tracer.resource_id
+        and arguments.tracer_id in (None, tracer.resource_id)
+    ):
+        config = tracer.buffer_config
+        return config.batch_size, config.trajectory_buffer_size
+    size = arguments.batch_size
+    if size is None:
+        size = (
+            DEFAULT_TRACER_BATCH_SIZE
+            if arguments.tracer_id
+            else _tracer_batch_recommendation(release).batch_size
+        )
+    return size, size * 3
+
+
 def inspect_runtime_resources(
     root: Path, project: ProjectInfo, release: PublishedGraph
 ) -> dict:
@@ -114,6 +150,9 @@ def inspect_runtime_resources(
         "project_id": project_id,
         "release_id": release.release_id,
         "approved_base_model_path": base,
+        "tracer_batch_recommendation": _tracer_batch_recommendation(
+            release
+        ).model_dump(),
         "proposal": proposal.model_dump(
             mode="json", exclude={"setup": {"model_preparation": {"workflow"}}}
         )
@@ -179,6 +218,7 @@ def prepare_runtime_resources(
             )
         inference = None
     project_id = canonical_uuid(project.project.project_id, kind="project")
+    batch_size, buffer_size = _tracer_buffer(root, release, arguments)
     setup = RuntimeSlotSetupRequest(
         serving_inference_id=arguments.inference_id,
         serving_inference_create=inference,
@@ -187,8 +227,8 @@ def prepare_runtime_resources(
         tracer=TracerCreateConfig(
             origin_model=arguments.model_name,
             training_model=arguments.model_name,
-            training_batch_size=arguments.batch_size,
-            trajectory_buffer_size=arguments.batch_size * 3,
+            training_batch_size=batch_size,
+            trajectory_buffer_size=buffer_size,
             time_per_round_seconds=60,
             training_rounds=1,
             training_save_path=f"/workspace/.pyromind-agent/runtime/{project_id}/models",

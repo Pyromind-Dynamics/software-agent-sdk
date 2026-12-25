@@ -870,9 +870,7 @@ async def test_pi_manager_can_propose_runtime_resources_for_review(tmp_path, ins
     assert calls == [
         (
             "conversation-1",
-            {"action": "inspect", "batch_size": 20}
-            if inspect
-            else {"action": "propose", **arguments},
+            {"action": "inspect"} if inspect else {"action": "propose", **arguments},
             context.request_context,
         )
     ]
