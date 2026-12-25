@@ -6,7 +6,8 @@ import { PiAgentRuntime, notificationSettled } from "../src/agent-runtime.js";
 import type { JsonObject } from "../src/protocol.js";
 import { eventually, fixture, frame, text } from "./fixtures/no-spin.js";
 
-async function verifyPreparationReview(t: TestContext, source: "prompt" | "notify") {
+async function verifyPreparationReview(t: TestContext, source: "prompt" | "notify", iteration = false) {
+  const tool = iteration ? "set_iteration_plan" : "set_preparation_plan";
   t.mock.method(process, "exit", () => undefined);
   let submissions = 0;
   const f = await fixture(t, (_body, response) => {
@@ -15,7 +16,7 @@ async function verifyPreparationReview(t: TestContext, source: "prompt" | "notif
     response.writeHead(200, { "content-type": "text/event-stream" });
     frame(response, { role: "assistant", tool_calls: [{
       index: 0, id: `plan-${submissions}`, type: "function",
-      function: { name: "set_preparation_plan", arguments: '{"entry_task_id":"first"}' },
+      function: { name: tool, arguments: '{"entry_task_id":"first"}' },
     }] });
     frame(response, {}, "tool_calls");
     response.end("data: [DONE]\n\n");
@@ -23,7 +24,7 @@ async function verifyPreparationReview(t: TestContext, source: "prompt" | "notif
   t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
     if (method === "preparation.version") return submissions;
     assert.equal(method, "tool.execute");
-    assert.equal(params.tool_name, "set_preparation_plan");
+    assert.equal(params.tool_name, tool);
     const details = { phase: "ready", revision: ++submissions, approval_required: true };
     return { is_error: false, details, content: [{ type: "text", text: JSON.stringify(details) }] };
   });
@@ -34,8 +35,8 @@ async function verifyPreparationReview(t: TestContext, source: "prompt" | "notif
     await rm(f.root, { recursive: true, force: true });
   });
   await runtime.handle("start", {
-    ...f.config, preparation_dialogue: true, tool_allowlist: ["set_preparation_plan"],
-    tools: [{ name: "set_preparation_plan", description: "Submit a plan", input_schema: {
+    ...f.config, preparation_dialogue: !iteration, project_dialogue: iteration, tool_allowlist: [tool],
+    tools: [{ name: tool, description: "Submit a plan", input_schema: {
       type: "object", properties: { entry_task_id: { type: "string" } },
     } }],
   });
@@ -63,6 +64,9 @@ for (const source of ["prompt", "notify"] as const) {
   test(`preparation ${source} summarizes the draft and waits for UI confirmation`,
     { timeout: 15_000 }, t => verifyPreparationReview(t, source));
 }
+
+test("iteration waits for confirmation after a single draft summary",
+  { timeout: 15_000 }, t => verifyPreparationReview(t, "prompt", true));
 
 async function setup(t: TestContext, submit = false) {
   t.mock.method(process, "exit", () => undefined);

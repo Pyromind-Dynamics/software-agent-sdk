@@ -28,6 +28,7 @@ from pyromind_runtime.application.plan_execution import (
     resumable_plan_execution,
     with_platform_states,
 )
+from pyromind_runtime.application.plan_task_update import PlanTaskUpdate
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
@@ -86,6 +87,7 @@ async def stopped_project(preparation_setup, ready_request, tmp_path, monkeypatc
             workspace_root=str(tmp_path / "conversations" / owner.conversation_id),
             preparation_policy=policy,
             delegated_roles=(),
+            tool_allowlist=("record_plan_task",),
         ),
         context,
     )
@@ -157,6 +159,51 @@ async def _start_user_turn(case, command, *, context=None):
     )
 
 
+@pytest.mark.parametrize("approved", [True, False])
+async def test_reader_registration_only_armed_for_current_rl_train(
+    stopped_project, monkeypatch, approved
+):
+    case = stopped_project
+    scope = case.project.conversation_id
+    stage = case.project.plan.stages[0].model_copy(update={"kind": "train"})
+    task = case.task.model_copy(update={"kind": "train_run"})
+    project = case.project.model_copy(
+        update={
+            "reward_bundle": SimpleNamespace(manifest_digest="a" * 64)
+            if approved
+            else None,
+            "plan": case.project.plan.model_copy(
+                update={"stages": (stage,), "tasks": (task,)}
+            ),
+        }
+    )
+    monkeypatch.setattr(case.runtime, "get_project", AsyncMock(return_value=project))
+    target = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=task.id,
+        attempt=2,
+    )
+    monkeypatch.setattr(
+        case.runtime, "_project_turn_reference", AsyncMock(return_value=target)
+    )
+    case.store.append(
+        ProductEvent(
+            conversation_id=scope,
+            run_id="reader",
+            type="status.changed",
+            payload={"status": "running"},
+        )
+    )
+    env = await case.runtime.platform_sdk_context(scope, case.context)
+    assert json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]["is_current_turn"]
+    registration = case.active.iteration_registration
+    if approved:
+        assert registration and registration[0] == "reader"
+    else:
+        assert registration is None
+
+
 @pytest.mark.parametrize("business_status", ["pending", "in_progress"])
 async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
     stopped_project, business_status
@@ -168,7 +215,12 @@ async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
             update={"state": "needs_input", "waiting_reason": "Old submission error"}
         ),
     )
-    row = {**case.row, "attempt": 3, "business_status": business_status}
+    row = {
+        **case.row,
+        "attempt": 3,
+        "business_status": business_status,
+        "platform_task_id": "pending_submission",
+    }
     (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
 
     environment = await case.runtime.platform_sdk_context(
@@ -187,8 +239,12 @@ async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
     assert not case.adapter.external_task_notifications
 
 
+@pytest.mark.parametrize(
+    ("studio_status", "projection_lag"),
+    [("failed", False), ("succeeded", False), ("succeeded", True)],
+)
 async def test_failed_dataset_callback_uses_the_recorded_retry_address(
-    stopped_project, monkeypatch
+    stopped_project, monkeypatch, studio_status, projection_lag
 ):
     case = stopped_project
     scope = case.project.conversation_id
@@ -200,7 +256,7 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
         project_id=project.project_id,
         plan_sequence=project.plan_sequence,
         task_id=dataset.id,
-        attempt=1,
+        attempt=case.execution.plan_attempt,
     )
     signed = case.store.issue_task_correlation(
         TaskCorrelation(
@@ -215,11 +271,15 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
         {
             "task_id": "122",
             "kind": "data_preparation",
-            "status": "failed",
+            "status": studio_status,
             "correlation": signed.model_dump(mode="json"),
         },
     )
-    origin = "callback:122:failed:repair"
+    bound = case.execution.with_platform_binding("122", ("122",))
+    if projection_lag:
+        bound = bound.model_copy(update={"state": "waiting_platform"})
+    case.runtime._record_execution(case.store, bound)
+    origin = f"callback:122:{studio_status}:repair"
     case.store.append(
         ProductEvent(
             conversation_id=scope,
@@ -229,17 +289,46 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
             payload={"status": "running"},
         )
     )
-    row = {**case.row, "platform_task_id": "pending_submission"}
-    (projected,) = plan_executions(project, [row])
-    assert projected.plan_attempt == 2 and not projected.platform_task_id
-    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    failed = PlanTaskUpdate(
+        plan_sequence=project.plan_sequence,
+        task_id=dataset.id,
+        attempt=first.attempt,
+        business_status="failed",
+        decision="Incomplete training export",
+        evidence_paths=("/workspace/run122/verification.json",),
+    )
+    ledger = case.store.conversation_dir / PLAN_PATH
+    text, _ = await case.runtime.prepare_plan_task_update(
+        scope, None, failed, case.context
+    )
+    ledger.write_text(text)
+    retry = failed.model_copy(
+        update={
+            "attempt": first.attempt + 1,
+            "business_status": "in_progress",
+            "decision": "Process the complete source",
+            "evidence_paths": (),
+        }
+    )
+    text, result = await case.runtime.prepare_plan_task_update(
+        scope, text, retry, case.context
+    )
+    assert "platform_task_id" not in result
+    assert not result["verified_outputs"] and not result["evidence_paths"]
+    ledger.write_text(text)
     env = await case.runtime.platform_sdk_context(scope, case.context)
     (entry,) = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
-    assert entry["attempt"] == 2 and entry["is_current_turn"]
+    assert entry["attempt"] == retry.attempt and entry["is_current_turn"]
+    assert not entry["platform_task_ids"]
+    snapshot = case.store.load_snapshot()
+    previous, current = snapshot.experiment_executions
+    assert previous.state == "failed" and previous.platform_task_id == "122"
+    assert snapshot.external_tasks[0].status == studio_status
+    assert current.state == "preparing" and not current.platform_task_id
     correlation = case.store.resolve_task_correlation(
         entry["out_ids"]["data_preparation"]
     )
-    assert correlation.execution == first.model_copy(update={"attempt": 2})
+    assert correlation.execution == first.model_copy(update={"attempt": retry.attempt})
     assert correlation.origin_run_id == origin
     assert case.store.verify_task_correlation(correlation)
 
@@ -2240,3 +2329,157 @@ async def test_train_rejects_invented_prerequisites_when_writing_ledger(
         (run,) = plan_executions(case.project, [{**case.row, "next_action": observed}])
         assert run.state == "needs_input"
         assert run.waiting_reason == reason
+        assert run.train_block and run.train_block.model_dump() == observed
+
+
+@pytest.mark.parametrize("mode", ["error", "wrong_directory", "changed", "stale"])
+async def test_watch_recovers_only_one_current_signed_attempt(
+    stopped_project, monkeypatch, mode
+):
+    case = stopped_project
+    runtime = case.runtime
+    run = _blocked_training_attempt(case)
+    project = case.project
+    snapshot = case.store.load_snapshot()
+    status = runtime._iteration_status(snapshot, project)
+    assert not status["can_revise"] and status["blocking_tasks"] == [run.task_id]
+    ref = ProjectTaskReference(
+        project_id=project.project_id,
+        task_id=run.task_id,
+        attempt=run.plan_attempt or 1,
+        plan_sequence=project.plan_sequence,
+    )
+    signature = TaskCorrelation(
+        conversation_id=project.conversation_id,
+        cluster=project.cluster,
+        task_kind="workflow_run",
+        execution=ref,
+        origin_run_id="original",
+    )
+    address = case.store.issue_task_out_id(signature)
+    query = AsyncMock()
+    query.unique_training_receipt.return_value = (
+        "stale" if mode == "stale" else address,
+        "3602",
+    )
+
+    async def detail(*args):
+        if mode == "changed":
+            case.store.issue_task_out_id(
+                signature.model_copy(update={"origin_run_id": "other"})
+            )
+        return {"task_id": "3602", "status": "Error"}
+
+    query.query.side_effect = detail
+    runtime._external_task_query = query
+    runtime._accepted_workflow_reader = AsyncMock(return_value={})
+    monkeypatch.setattr(
+        "pyromind_runtime.application.conversation_runtime.checkpoint_producer",
+        lambda _: SimpleNamespace(
+            directory="/other" if mode == "wrong_directory" else "/ck"
+        ),
+    )
+    deliver = AsyncMock()
+    monkeypatch.setattr(runtime, "deliver_external_task_status", deliver)
+
+    async def recover():
+        return await runtime.checkpoint_training_task(
+            project.conversation_id,
+            case.context,
+            {
+                "training_node": run.task_id,
+                "training_run": run.run_id,
+                "directory": "/ck",
+                "config": {},
+            },
+        )
+
+    result = await recover()
+    if mode == "error":
+        assert result == ("3602", "failed")
+        assert deliver.await_args is not None
+        assert deliver.await_args.kwargs["correlation"].execution == ref
+        assert deliver.await_args.kwargs["trusted_platform"]
+    else:
+        assert result is None
+        deliver.assert_not_awaited()
+    assert await recover() is None
+    query.unique_training_receipt.assert_awaited_once()
+
+
+@pytest.mark.parametrize("case_kind", ["conflict", "other", "evaluated", "submitted"])
+async def test_verified_recheck_preserves_input_watch(stopped_project, case_kind):
+    case = stopped_project
+    run = _blocked_training_attempt(case)
+    runtime = case.runtime
+    project = case.project
+    source = "/workspace/models/step-396"
+    task = project.plan.tasks[0].model_copy(
+        update={"inputs": (PlanInput(name="base_model", resource_id="source"),)}
+    )
+    plan = project.plan.model_copy(
+        update={
+            "tasks": (task,),
+            "resources": (
+                PlanResource(id="source", name="model", storage_path=source),
+            ),
+        }
+    )
+    project = project.model_copy(
+        update={
+            "plan": plan,
+            "reward_bundle": SimpleNamespace(manifest_digest="a" * 64),
+        }
+    )
+    runtime.get_project.return_value = project
+    assert runtime._watch_targets_input(project, task, source)
+    assert not runtime._watch_targets_input(project, task, source + "0")
+    ref = ProjectTaskReference(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id=run.task_id,
+        attempt=2,
+    )
+    case.store.issue_task_out_id(
+        TaskCorrelation(
+            conversation_id=project.conversation_id,
+            cluster=project.cluster,
+            task_kind="workflow_run",
+            execution=ref,
+            origin_run_id="previous",
+        )
+    )
+    runtime._external_task_query = AsyncMock()
+    runtime._external_task_query.has_tasks_for_out_ids.return_value = (
+        case_kind == "submitted"
+    )
+    ledger = Mock()
+    runtime.checkpoint_evaluations = ledger
+    ledger.watches.return_value = [
+        {
+            "project": project.project_id,
+            "training_node": task.id,
+            "training_run": run.run_id,
+            "config": {"managed": True},
+            "directory": source if case_kind != "other" else "/workspace/outputs",
+        }
+    ]
+    ledger.attempts.return_value = (
+        [{"training_run": run.run_id}] if case_kind == "evaluated" else []
+    )
+    command = UserMessageCommand(
+        command_id="check-watch",
+        immediate=True,
+        train_recheck_run_id=run.run_id,
+        content=(TextContent(text="复查并继续训练"),),
+    )
+    if case_kind == "submitted":
+        with pytest.raises(ProductRuntimeError, match="未启动新的训练"):
+            await runtime.submit_command(project.conversation_id, command, case.context)
+    else:
+        [entry] = await _start_user_turn(case, command)
+        assert entry["attempt"] == (3 if case_kind == "conflict" else 2)
+        assert entry["is_current_turn"] == (case_kind == "conflict")
+    ledger.watch.assert_not_called()
+    assert run in case.store.load_snapshot().experiment_executions
+    assert not case.active.watch_rechecks

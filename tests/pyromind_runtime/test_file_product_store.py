@@ -683,3 +683,32 @@ def test_operation_times_survive_progress_and_legacy_snapshot_reads(
     wrong = saved.timeline[0].model_copy(update={"item_id": "another-tool"})
     mismatched = saved.model_copy(update={"timeline": (wrong,)})
     assert store.with_operation_times(mismatched) == mismatched
+
+
+def test_legacy_run_clock_recovers_model_time_without_rewriting_history(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path)
+
+    def emit(kind: ProductEventType, **payload: str):
+        return store.append(
+            ProductEvent(
+                conversation_id="conversation-1",
+                run_id="run",
+                type=kind,
+                payload={**payload},
+            )
+        )[0]
+
+    start = emit("status.changed", status="running")
+    emit("operation.started", name="terminal", operation_id="op")
+    emit("operation.completed", name="terminal", operation_id="op")
+    end = emit("status.changed", status="idle")
+    current = store.load_snapshot()
+    assert current.run_timings["run"].started_at == start.occurred_at
+    assert current.run_timings["run"].completed_at == end.occurred_at
+    legacy = current.model_copy(update={"run_timings": {}})
+    original = store.snapshot_path.read_bytes()
+    assert store.with_run_timings(legacy) == current
+    assert not legacy.run_timings
+    assert store.snapshot_path.read_bytes() == original

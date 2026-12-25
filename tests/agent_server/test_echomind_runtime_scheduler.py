@@ -77,6 +77,7 @@ from pyromind_runtime.domain.echomind_deployments import (
     DeploymentRequest,
     DeploymentTarget,
 )
+from pyromind_runtime.domain.training_strategy import TrainingPlan
 from pyromind_runtime.infrastructure.file_batch_schedule_store import (
     FileBatchScheduleStore,
 )
@@ -329,8 +330,9 @@ def test_debug_run_recovers_original_project_without_publishing(tmp_path):
     assert persisted_project == project
 
 
+@pytest.mark.parametrize("strategy", ["published", "quick"])
 def test_debug_repair_persists_handoff_and_reuses_verified_ancestors(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, strategy
 ):
     root = tmp_path / "projects"
     project, original_snapshot = _published_project(
@@ -354,10 +356,23 @@ def test_debug_repair_persists_handoff_and_reuses_verified_ancestors(
         request_id="original-debug",
         inputs=inputs,
         execution_mode="debug",
+        training_strategy=strategy,
     )
     assert not scheduler.graph_run_store.list_pending_repair_handoffs(project_id)
     paused = scheduler.recover(project=project, run_id=original.run_id)
     assert paused.status == "paused"
+    if strategy == "quick":
+        plan = TrainingPlan(
+            training_strategy="quick",
+            algorithm="SFT",
+            sample_count=20,
+            steps=3,
+            save_steps=3,
+            checkpoints=1,
+        )
+        paused = scheduler.graph_run_store.save(
+            paused.model_copy(update={"training_plans": {"train": plan}})
+        )
     [handoff] = scheduler.graph_run_store.list_pending_repair_handoffs(project_id)
     assert handoff.node_id == "evaluator"
     assert handoff.provider_task_id == "evaluator-task-1"
@@ -413,6 +428,8 @@ def test_debug_repair_persists_handoff_and_reuses_verified_ancestors(
     )
     assert repaired.release_id == revised.release_id
     assert repaired.repair_of_run_id == original.run_id
+    assert repaired.training_strategy == strategy
+    assert repaired.training_plans == paused.training_plans
     assert repaired.status == "waiting_external"
     assert backend.submit_count == 2
     for old_stage in original_stages:
@@ -743,7 +760,7 @@ def test_cancel_waits_for_provider_and_updates_task_records(tmp_path, monkeypatc
     def stop(*, task_id, spec, request_context):
         calls.append(task_id)
         if len(calls) == 1:
-            raise TimeoutError("stop response timed out")
+            raise TimeoutError("stop timed out: https://example.invalid/?sig=private")
 
     monkeypatch.setattr(backend, "cancel_task", stop)
     scheduler = RuntimeGraphScheduler(
@@ -763,7 +780,8 @@ def test_cancel_waits_for_provider_and_updates_task_records(tmp_path, monkeypatc
     paused = scheduler.cancel(project=project, run_id=started.run_id)
     assert paused.status == "paused"
     assert paused.failure is not None
-    assert "stop response timed out" in paused.failure.message
+    assert "train: TimeoutError" in paused.failure.message
+    assert "sig=private" not in paused.model_dump_json()
     assert scheduler.cancel(project=project, run_id=started.run_id).status == "canceled"
     assert calls == ["train-task-1", "train-task-1"]
     stage = _stage_for_node(scheduler, project, started.run_id, "train")
@@ -775,6 +793,85 @@ def test_cancel_waits_for_provider_and_updates_task_records(tmp_path, monkeypatc
         )
         == stage.task_runs
     )
+
+
+def test_cancel_retries_only_unconfirmed_eval_after_stopping_train(tmp_path):
+    root = tmp_path / "projects"
+    project, published = _published_project(
+        root, with_runtime_slot=True, follow_serving_model=True, evaluator_first=True
+    )
+    probe = ContractProbeRuntimeExecutor()
+    backend = _SchedulerTrainBackend()
+    evaluator = Mock()
+    evaluator.prepare.return_value = StagePreparationResult(
+        status="waiting_external",
+        message="Watching checkpoints.",
+        external_task=ExternalTaskIntent(provider="pyromind.platform.evaluation"),
+    )
+    evaluator.submit.return_value = StageSubmissionResult(
+        status="submitted", message="Watching.", provider_run_id="watch-1"
+    )
+    upstream = []
+
+    def cancel_eval(context, task_run):
+        upstream.append(context.upstream_tasks["candidate_model"].task_run)
+        if len(upstream) == 1:
+            return StageCancellationResult(
+                status="failed",
+                message="Stop unconfirmed.",
+                artifacts=probe.prepare(context).artifacts,
+            )
+        return StageCancellationResult(status="canceled", message="Stopped.")
+
+    evaluator.cancel.side_effect = cancel_eval
+    scheduler = RuntimeGraphScheduler(
+        projects_root=root,
+        executors={
+            "dataset_runtime": probe,
+            "train_runtime": TrainRuntimeExecutor(
+                projects_root=str(root), backend=backend
+            ),
+            "evaluator_runtime": evaluator,
+        },
+    )
+    run = scheduler.start(
+        project=project,
+        published=published,
+        request_id="cancel",
+        inputs=_run_inputs("b"),
+    )
+    with patch.object(backend, "cancel_task") as stop:
+        paused = scheduler.cancel(project=project, run_id=run.run_id)
+        assert paused.status == "paused"
+        assert paused.failure
+        assert "evaluator: RuntimeSchedulerError" in paused.failure.message
+        assert paused.failure.details == {
+            "node_id": "evaluator",
+            "cancellation_pending": True,
+        }
+        train = _stage_for_node(scheduler, project, run.run_id, "train")
+        assert train.status == train.task_runs[0].status == "canceled"
+        pending = _stage_for_node(scheduler, project, run.run_id, "evaluator")
+        assert paused.current_stage_ids == [pending.run_id]
+        assert pending.output_refs
+        resumed = scheduler.resume(
+            project=project, published=published, run_id=run.run_id
+        )
+        assert resumed == paused
+        with pytest.raises(RuntimeSchedulerError, match="Cancellation pending"):
+            scheduler.retry(project=project, published=published, run_id=run.run_id)
+        evaluator.poll.assert_not_called()
+
+        canceled = scheduler.cancel(project=project, run_id=run.run_id)
+        assert canceled.status == "canceled"
+        assert canceled.failure is None
+        stop.assert_called_once()
+    assert [task.status for task in upstream] == ["submitted", "canceled"]
+    assert upstream[0].provider_run_id == upstream[1].provider_run_id == "train-task-1"
+    done = _stage_for_node(scheduler, project, run.run_id, "evaluator")
+    assert done.status == done.task_runs[0].status == "canceled"
+    assert done.output_refs == pending.output_refs
+    assert done.artifacts == pending.artifacts
 
 
 def test_retry_rejects_replacement_of_succeeded_stage_input(tmp_path, monkeypatch):
@@ -1341,6 +1438,7 @@ def _published_project(
     evaluator_runtime: bool = False,
     development: bool = False,
     follow_serving_model: bool = False,
+    evaluator_first: bool = False,
 ) -> tuple[ProjectInfo, PublishedGraph]:
     if follow_serving_model:
         dataset_runtime = train_runtime = evaluator_runtime = True
@@ -1550,6 +1648,8 @@ def _published_project(
                 }
             }
         )
+    if evaluator_first:
+        nodes[1], nodes[2] = nodes[2], nodes[1]
     edges = [
         ProjectEdge(source="dataset", target="train"),
         ProjectEdge(source="train", target="evaluator"),
@@ -1886,7 +1986,10 @@ def test_new_rounds_follow_verified_deployment_and_rollback(tmp_path):
     assert third.training_base.deployment_id == "rollback-1"
 
 
-def test_retry_preserves_training_base_from_round_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider_status", ["failed", "canceled"])
+def test_retry_preserves_training_base_from_round_start(
+    tmp_path, monkeypatch, provider_status
+):
     root = tmp_path / "projects"
     project, published = _published_project(
         root, with_runtime_slot=True, follow_serving_model=True
@@ -1895,7 +1998,9 @@ def test_retry_preserves_training_base_from_round_start(tmp_path, monkeypatch):
     monkeypatch.setattr(
         backend,
         "query_task",
-        lambda **_: TrainTaskState(status="failed", message="Train failed."),
+        lambda **_: TrainTaskState(
+            status=provider_status, message=f"Train {provider_status}."
+        ),
     )
     probe = ContractProbeRuntimeExecutor()
     scheduler = RuntimeGraphScheduler(
@@ -1912,7 +2017,9 @@ def test_retry_preserves_training_base_from_round_start(tmp_path, monkeypatch):
     run = scheduler.start(
         project=project, published=published, request_id="retry", inputs=inputs
     )
-    assert scheduler.recover(project=project, run_id=run.run_id).status == "paused"
+    paused = scheduler.recover(project=project, run_id=run.run_id)
+    assert paused.status == "paused"
+    assert paused.failure and "cancellation_pending" not in paused.failure.details
 
     with pytest.raises(
         RuntimeSchedulerError, match="cannot change the round's training base"

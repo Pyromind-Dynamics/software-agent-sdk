@@ -465,6 +465,11 @@ def dashboard_catalog(
                     "field. Select by role (primary_report, analysis_report or report) "
                     "and source_role/logical_key shown by inspect, never array index "
                     "or a fixed version ID. Business fields are Project-specific. "
+                    "Published outputs can have different source roles. Optional "
+                    "data.projections contains derived views of the same execution "
+                    "with source_role, derived_from and preservation=derived. Use "
+                    "a matching projection only if that role lacks an original. "
+                    "Label its source and never count both as separate results. "
                     "documents_unavailable explains missing bindings or reads; do not "
                     "treat a registration receipt as the original report."
                 ),

@@ -149,12 +149,29 @@ def record_stage_step(
         )
 
 
+_tool_timings: ContextVar[dict[str, int] | None] = ContextVar(
+    "tool_timings", default=None
+)
+
+
+@contextmanager
+def tool_timings() -> Iterator[dict[str, int]]:
+    """Collect stage durations on the current call, including asyncio.to_thread."""
+    timings: dict[str, int] = {}
+    token = _tool_timings.set(timings)
+    try:
+        yield timings
+    finally:
+        _tool_timings.reset(token)
+
+
 @contextmanager
 def stage_step(
     name: str, *, start: StageTimestamp | None = None, parent: str | None = None
 ) -> Iterator[JsonObject]:
     output: JsonObject = {"outcome": "completed"}
-    if active_stage_report() is None:
+    timings = _tool_timings.get()
+    if active_stage_report() is None and timings is None:
         yield output
         return
     started = start or StageTimestamp.now()
@@ -167,7 +184,13 @@ def stage_step(
         output.update(outcome="error", error_code=type(exc).__name__)
         raise
     finally:
-        record_stage_step(name, started, StageTimestamp.now(), output, parent=parent)
+        ended = StageTimestamp.now()
+        if timings is not None:
+            elapsed = round(
+                (ended.monotonic_seconds - started.monotonic_seconds) * 1000
+            )
+            timings[name] = timings.get(name, 0) + max(0, elapsed)
+        record_stage_step(name, started, ended, output, parent=parent)
 
 
 @asynccontextmanager

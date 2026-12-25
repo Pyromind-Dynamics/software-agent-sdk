@@ -1,0 +1,449 @@
+"""Read-only projections for EchoMind. No platform credentials or write clients."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import re
+from datetime import UTC, datetime
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from pyromind_common.platform.evaluation_jobs import CheckpointEvalInspection
+from pyromind_runtime.application.checkpoint_summary import (
+    verified_checkpoint_execution,
+)
+
+
+PARENTS = {
+    "studio_task_status": ("sdk_query",),
+    "eval_inspect": ("run_checkpoint_eval",),
+    "plan_validate": ("set_preparation_plan", "set_iteration_plan"),
+    "artifact_read": ("product_versions",),
+}
+BUDGET = 4096
+
+
+def cohort(conversation: str) -> str:
+    setting = os.getenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "shadow").strip()
+    if setting == "shadow":
+        return setting
+    if not re.fullmatch(r"[0-9]{1,3}", setting) or int(setting) > 100:
+        return "legacy"
+    bucket = int(hashlib.sha256(conversation.encode()).hexdigest()[:8], 16) % 100
+    return "focused" if bucket < int(setting) else "legacy"
+
+
+class TaskReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    plan_task_id: str | None = Field(default=None, min_length=1, max_length=256)
+    studio_task_id: str | None = Field(
+        default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$"
+    )
+
+    @model_validator(mode="after")
+    def one(self):
+        if (self.plan_task_id is None) == (self.studio_task_id is None):
+            raise ValueError("Provide exactly one task reference")
+        return self
+
+
+class ArtifactPage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    artifact_id: str = Field(min_length=1, max_length=256)
+    cursor: int = Field(default=0, ge=0, description="Zero-based character offset.")
+    limit: int = Field(default=512, ge=1, le=BUDGET)
+
+
+def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Change only the session's fresh schemas. Keep original handlers for replay."""
+    by_name = {spec["name"]: spec for spec in specs}
+    preparing = (
+        "set_preparation_plan" in by_name and "set_iteration_plan" not in by_name
+    )
+    if preparing:
+        # Keep the runtime capability for the eventual project, but do not
+        # advertise watches, retries or checkpoint reads before activation.
+        by_name.pop("run_checkpoint_eval", None)
+        specs = list(by_name.values())
+        plan = by_name["set_preparation_plan"]
+        plan["description"] = (
+            "Required: entry_task_id (enabled first task from plan.tasks), plan. "
+            "For SFT then RL set training_method=sft. Plan SFT and its single "
+            "Eval now with an available metric. Put later RL in plan.next_steps. "
+            "Do not require a future Reward for current selection. "
+            "The execution stage registers the Watch after activation. "
+            + plan["description"]
+        )
+    additions = []
+
+    def add(name: str, description: str, schema: dict) -> None:
+        additions.append(dict(name=name, description=description, input_schema=schema))
+
+    if query := by_name.get("sdk_query"):
+        fields = query["input_schema"]["properties"]
+        fields["operation"]["enum"].remove("get_task")
+        fields["task_id"]["description"] = (
+            "Bound execution Studio ID for inspect_workflow_task only."
+        )
+        fields["names"]["description"] = (
+            "Workflow node names for get_node_info only. Never project names."
+        )
+        fields["out_id"]["description"] = (
+            "Original signed receipt for list_tasks_by_out_id or list_jobs only. "
+            "Only to recover an uncertain submission. Never use project_id, "
+            "training_run, task ID or Eval ID."
+        )
+        query["description"] = (
+            "context and checkpoint_status take only operation. Choose one: "
+            "context for bindings, splits, blockers and recent recorded_checkpoints; "
+            "checkpoint_status for all Eval steps, attempts, task/run IDs and known "
+            "failure types, with verified scores when available. "
+            "For Eval task IDs use checkpoint_status alone. "
+            "For Train task IDs use studio_task_status and "
+            "checkpoint_status for combined status, then answer without further "
+            "reads when covered. inspect_workflow_task diagnoses a bound workflow "
+            "failure. For active RL use iteration_baseline for the exact "
+            "task_prompt before review or approved Reward metadata. Never resubmit on "
+            "missing evidence."
+        )
+        if preparing:
+            fields["operation"]["enum"] = [
+                op
+                for op in fields["operation"]["enum"]
+                if op
+                in {"context", "get_node_info", "list_tasks_by_out_id", "list_jobs"}
+            ]
+            fields.pop("task_id", None)
+            query["description"] = (
+                "Use context alone for the verified Init baseline and dataset. "
+                "Use get_node_info with names for model choices. Only reconcile "
+                "uncertain submissions by signed out_id. After Studio acceptance "
+                "end the turn and wait for the callback."
+            )
+        add(
+            "studio_task_status",
+            "Only for a completed baseline_task_id returned by context. "
+            "Do not poll a newly submitted Init."
+            if preparing
+            else "For a Studio task use this directly, without context or out_id. "
+            "Check one plan_task_id or studio_task_id (including baseline_task_id). "
+            "Skip if context already shows no bound task. Never poll or infer "
+            "permission to resubmit. Never pass Eval IDs.",
+            TaskReference.model_json_schema(),
+        )
+    if evaluation := by_name.get("run_checkpoint_eval"):
+        fields = evaluation["input_schema"]["properties"]
+        fields["operation"]["enum"].remove("inspect")
+        for key in ("run_id", "attempt_id"):
+            fields[key]["description"] = fields[key]["description"].replace(
+                "inspect or retry", "retry"
+            )
+        schema = CheckpointEvalInspection.model_json_schema()
+        del schema["properties"]["operation"]
+        schema.pop("required")
+        add(
+            "eval_inspect",
+            "Read Eval evidence and verified metrics by run_id or attempt_id from "
+            "checkpoint_status. Skip if the summary already answers the question. "
+            "No submit, retry or refresh. Retry requires separate "
+            "authorization.",
+            schema,
+        )
+    if "product_versions" in by_name:
+        add(
+            "artifact_read",
+            "Read a frozen text artifact by artifact_id. Preview defaults to 512 "
+            "characters. Continue from next_cursor only when needed.",
+            ArtifactPage.model_json_schema(),
+        )
+    for name in PARENTS["plan_validate"]:
+        if name in by_name:
+            schema = by_name[name]["input_schema"]
+            # Let malformed plans reach the same validation code as a save.
+            add(
+                "plan_validate",
+                f"Static preflight only. Pass the same arguments as {name}, "
+                "including plan and entry_task_id. Does not save, verify live files "
+                "or start work.",
+                {**schema, "required": []},
+            )
+            break
+    if preparing:
+        # Validate the required entry in Runtime alongside graph diagnostics.
+        # The separate preview tool never consumes drafts.
+        schema = by_name["set_preparation_plan"]["input_schema"]
+        properties = schema["properties"]
+        schema["properties"] = {
+            "entry_task_id": {
+                **properties["entry_task_id"],
+                "description": "Required. Enabled task with bound inputs.",
+            },
+            **{k: v for k, v in properties.items() if k != "entry_task_id"},
+            "repair_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Only after a rejected draft. Resend top-level fields and "
+                    "replace only changed plan sections. Lists replace in full. "
+                    "Use plan={} for an entry-only fix."
+                ),
+            },
+        }
+        schema["required"] = ["plan"]
+    return specs + additions
+
+
+# Never project arbitrary script keys, raw predictions or paths into tool results.
+_SCORE_FIELDS = (
+    "num_samples",
+    "sample_coverage",
+    "mean_overall_score",
+    "pass_rate",
+    "accuracy",
+    "exact_match",
+    "f1",
+    "macro_f1",
+    "micro_f1",
+    "box_f1_iou50",
+    "precision",
+    "recall",
+    "micro_precision",
+    "micro_recall",
+    "iou_threshold",
+    "tp",
+    "fp",
+    "fn",
+)
+
+
+def score_summary(row: dict) -> dict:
+    """Expose scores only for a completed checkpoint with matching evidence."""
+    if row.get("kind") != "checkpoint" or row.get("status") != "completed":
+        return {}
+    receipt = row.get("receipt") or {}
+    aggregate = receipt.get("aggregate_metrics")
+    if (
+        receipt.get("scoring_verified") is not True
+        or receipt.get("result_validation_failed")
+        or not isinstance(aggregate, dict)
+        or not isinstance(row.get("config"), dict)
+        or not all(
+            row.get(key) is not None
+            for key in ("training_run", "node", "step", "checkpoint")
+        )
+        or not verified_checkpoint_execution(row)
+    ):
+        return {}
+    values = aggregate.get("metrics", aggregate)
+    if not isinstance(values, dict):
+        return {}
+    metrics = {}
+    for key in _SCORE_FIELDS:
+        source = aggregate if key == "num_samples" and key in aggregate else values
+        value = source.get(key)
+        if (type(value) is int and abs(value) < 2**53) or (
+            type(value) is float and math.isfinite(value)
+        ):
+            metrics[key] = value
+    return {"verified_metrics": metrics} if metrics else {}
+
+
+def failure_summary(row: dict) -> dict[str, str]:
+    """Share a bounded classification, never platform logs or paths."""
+    if row.get("status") != "failed":
+        return {}
+    error = (row.get("receipt") or {}).get("error")
+    if not isinstance(error, str):
+        return {}
+    if "FileNotFoundError: Required file not found:" in error:
+        return {"failure_kind": "required_file_missing"}
+    if re.search(r"\binvalid_line\b", error):
+        return {"failure_kind": "invalid_line"}
+    if "Reference ID mismatch:" in error:
+        return {"failure_kind": "reference_id_mismatch"}
+    if "expected str, bytes or os.PathLike object, not dict" in error:
+        return {"failure_kind": "path_received_dict"}
+    return {}
+
+
+def render(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def result(
+    source: str,
+    status: str,
+    data: dict,
+    action: str,
+    *,
+    code: str | None = None,
+    field: str = "",
+    retryable: bool = False,
+) -> dict:
+    payload: dict[str, Any] = dict(
+        status=status,
+        source=source,
+        observed_at=datetime.now(UTC).isoformat(),
+        data=data,
+        next_action=action,
+    )
+    if code:
+        payload.update(code=code, field=field, retryable=retryable)
+    text = render(payload)
+    if len(text) > BUDGET:
+        return result(
+            source,
+            "unknown",
+            {},
+            "Narrow the request and check the original receipt.",
+            code="result_too_large",
+            field=field,
+        )
+    return {
+        "content": [{"type": "text", "text": text}],
+        "details": payload,
+        "is_error": bool(code),
+    }
+
+
+def artifact(page: ArtifactPage, text: str) -> dict:
+    start = page.cursor
+    if start > len(text):
+        return result(
+            "frozen_artifact",
+            "invalid",
+            {},
+            "Use next_cursor from the previous page.",
+            code="invalid_cursor",
+            field="cursor",
+        )
+    end = min(start + page.limit, len(text))
+    while True:
+        more = end < len(text)
+        data = dict(
+            artifact_id=page.artifact_id,
+            cursor=start,
+            truncated=more,
+            next_cursor=end if more else None,
+            text=text[start:end],
+        )
+        response = result(
+            "frozen_artifact",
+            "ready",
+            data,
+            "Continue from next_cursor if needed." if more else "End of artifact.",
+        )
+        if not response["is_error"] or end - start <= 1:
+            return response
+        end = start + (end - start) // 2
+
+
+def pending_binding(scope: dict, plan_task_id: str) -> dict | None:
+    """A plan attempt without a Studio binding says nothing about submission."""
+    rows = [
+        row
+        for row in scope.get("executions") or ()
+        if isinstance(row, dict) and row.get("task_id") == plan_task_id
+    ]
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    attempt = row.get("attempt")
+    if (
+        row.get("platform_task_ids") != []
+        or row.get("state") not in ("queued", "preparing", "needs_input")
+        or type(attempt) is not int
+        or attempt < 1
+    ):
+        return None
+    return result(
+        "plan",
+        "no_binding",
+        {"plan_task_id": plan_task_id, "attempt": attempt, "state": row["state"]},
+        "No Studio ID is bound locally. Submission is unknown. Do not poll or "
+        "resubmit. Use the signed receipt check for this attempt.",
+    )
+
+
+def candidates(scope: dict, plan_task_id: str) -> list[str]:
+    return list(
+        dict.fromkeys(
+            ref
+            for row in scope.get("executions") or []
+            if isinstance(row, dict)
+            and row.get("task_id") == plan_task_id
+            and isinstance(row.get("platform_task_ids"), list)
+            for ref in row["platform_task_ids"]
+            if isinstance(ref, str)
+            and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}", ref)
+        )
+    )
+
+
+def task_status(response: dict, task_id: str, binding: str) -> dict:
+    if response["is_error"]:
+        stage = response["details"]["failure_stage"]
+        return result(
+            "studio",
+            "unknown",
+            {},
+            "For a managed Eval task use sdk_query(operation='checkpoint_status') "
+            "and match its task_id. For training use the bound task ID from context. "
+            "Never resubmit on query failure."
+            if stage == "unbound_task"
+            else "Check the bound task in sdk_query context or wait for its receipt. "
+            "Never resubmit on query failure.",
+            code=stage,
+            field=binding,
+            retryable=stage in {"platform", "transport", "ledger_unavailable"},
+        )
+    task = json.loads(response["content"][0]["text"])
+    if task.get("task_id") != task_id or not task.get("status"):
+        return result(
+            "studio",
+            "unknown",
+            {},
+            "Verify the original receipt. Never resubmit.",
+            code="unconfirmed_status",
+            field=binding,
+        )
+    data = {
+        key: task.get(key)
+        for key in ("task_id", "status", "started_at", "finished_at", "completed_at")
+    }
+    data.update(
+        binding=binding,
+        updated_at=task.get("updated_at")
+        or task.get("completed_at")
+        or task.get("finished_at")
+        or task.get("started_at"),
+    )
+    return result(
+        "studio",
+        task["status"],
+        data,
+        "Follow the scheduler callback. Do not resubmit.",
+    )
+
+
+def compare_task(scope: dict, response: dict, task_id: str) -> bool:
+    """Project an old get_task receipt against the new resolution rules."""
+    plans = {
+        row["task_id"]
+        for row in scope.get("executions") or []
+        if task_id in (row.get("platform_task_ids") or [])
+    }
+    if plans:
+        if len(plans) != 1 or candidates(scope, next(iter(plans))) != [task_id]:
+            return False
+    elif scope.get("baseline_task_id") != task_id:
+        return False
+    expected = json.loads(response["content"][0]["text"])
+    actual = task_status(
+        response, task_id, "plan_task_id" if plans else "studio_task_id"
+    )
+    return not actual["is_error"] and actual["details"]["status"] == expected["status"]

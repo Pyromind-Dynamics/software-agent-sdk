@@ -105,6 +105,32 @@ def test_two_batches_continue_after_report_archive_and_survive_restart(batch_set
     assert runtime.calls.count(("start", "10")) == 1
 
 
+def test_pending_publication_drains_existing_receipt_before_next_batch(batch_setup):
+    project, service, runtime, config = batch_setup
+    service.configure(project, "owner", config)
+    service.tick(project, "owner", force=True)
+    pending = {project}
+    scheduler = BatchSchedules(
+        service.store,
+        service.runtime_factory,
+        publication_pending=pending.__contains__,
+    )
+    runtime.runs["2"] = BatchRunState(
+        run_id="run-2", status="succeeded", report_archived=True
+    )
+    drained = scheduler.tick(project, "owner", force=True)
+    assert drained.receipts[0].status == "released"
+    blocked = scheduler.tick(project, "owner", force=True)
+    assert blocked.status == "blocked" and blocked.receipts == drained.receipts
+    assert runtime.calls == [("claim", "2"), ("start", "2"), ("release", "2")]
+
+    runtime.release_id = "release-2"
+    pending.clear()
+    resumed = scheduler.tick(project, "owner", force=True)
+    assert resumed.receipts[1].release_id == "release-2"
+    assert runtime.calls[-2:] == [("claim", "10"), ("start", "10")]
+
+
 def test_background_scan_skips_early_polls_and_rechecks_under_lock(batch_setup):
     project, service, runtime, config = batch_setup
     service.configure(project, "owner", config)
@@ -191,6 +217,61 @@ def test_failed_batch_is_retained_and_stops_next_batch(batch_setup, status):
     assert state.status == "blocked" and state.receipts[0].status == "failed"
     assert not any(call[0] == "release" for call in runtime.calls)
     assert ("start", "10") not in runtime.calls
+
+    updated = config.model_copy(update={"source_manifest_uri": "/workspace/new.jsonl"})
+    with pytest.raises(ValueError, match="Finish the current batch"):
+        service.configure(project, "owner", updated)
+    runtime.release_id = "release-2"
+    assert service.configure(project, "owner", updated).config == updated
+    resumed = service.tick(project, "owner", force=True)
+    assert resumed.receipts[0] == state.receipts[0]
+    assert resumed.receipts[1].release_id == "release-2"
+    assert runtime.calls == [
+        ("claim", "2"),
+        ("start", "2"),
+        ("claim", "10"),
+        ("start", "10"),
+    ]
+
+
+def test_retained_report_can_finish_after_next_release_claims_new_batch(batch_setup):
+    project, service, runtime, config = batch_setup
+    service.configure(project, "owner", config)
+    service.tick(project, "owner", force=True)
+    runtime.runs["2"] = BatchRunState(run_id="run-2", status="succeeded")
+    runtime.release_id = "release-2"
+    resumed = service.tick(project, "owner", force=True)
+    assert resumed.receipts[0].status == "releasing"
+    assert resumed.receipts[1].status == "running"
+    assert runtime.calls[-2:] == [("claim", "10"), ("start", "10")]
+
+    runtime.runs["2"] = runtime.runs["2"].model_copy(update={"report_archived": True})
+    runtime.release_error = True
+    assert service.tick(project, "owner", force=True).status == "running"
+    runtime.release_error = False
+    with patch.object(runtime, "release", wraps=runtime.release) as release:
+        drained = service.tick(project, "owner", force=True)
+    release.assert_called_once_with(resumed.receipts[0])
+    assert drained.receipts[0].release_id == "release-1"
+    assert drained.receipts[0].status == "released"
+    assert drained.receipts[1] == resumed.receipts[1]
+
+
+@pytest.mark.parametrize("condition", ["unclaimed", "missing", "wrong_run", "running"])
+def test_unconfirmed_previous_receipt_keeps_collection_blocked(batch_setup, condition):
+    project, service, runtime, config = batch_setup
+    service.configure(project, "owner", config)
+    runtime.claim_disconnect = condition == "unclaimed"
+    before = service.tick(project, "owner", force=True)
+    if condition == "missing":
+        runtime.runs.clear()
+    elif condition == "wrong_run":
+        runtime.runs["2"] = BatchRunState(run_id="other", status="canceled")
+    runtime.release_id = "release-2"
+    calls = list(runtime.calls)
+    after = service.tick(project, "owner", force=True)
+    assert after.status == "blocked" and after.receipts == before.receipts
+    assert runtime.calls == calls
 
 
 def test_preflight_is_fail_closed_and_owner_isolation_precedes_side_effects(

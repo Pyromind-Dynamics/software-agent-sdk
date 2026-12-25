@@ -10,6 +10,7 @@ from pyromind_agent_server.echomind_run_lineage import _release
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore, StageRun
 from pyromind_agent_server.echomind_storage import canonical_uuid
 from pyromind_runtime.application.project_observations import TRAINING_METRICS
+from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.dashboards import (
     DashboardContext,
@@ -95,6 +96,16 @@ def graph_dashboard_context(
     if task is None and len(tasks) == 1:
         task = tasks[0]
     candidate = _stage_candidate(root, run, all_stages, stage, query.candidate_id)
+    report_ready = stage is not None and stage.status == "succeeded"
+    if node.type == "evaluator":
+        report_ready = (
+            candidate is not None
+            and candidate.checkpoint_status in {None, "completed"}
+            and candidate.report_status not in {"invalid", "unavailable"}
+            and bool(
+                candidate.metrics_uri if candidate.provider else candidate.report_uri
+            )
+        )
     capabilities = ["getContext", "getTask", "getReport", "notify"]
     if node.type == "train" and task:
         capabilities.append("getMetrics")
@@ -116,11 +127,7 @@ def graph_dashboard_context(
         stage_type="eval" if node.type == "evaluator" else node.type,
         config_version=release.content_sha256,
         execution_status=stage.status if stage else "pending",
-        report_ready=bool(candidate)
-        if node.type == "evaluator"
-        else stage.status == "succeeded"
-        if stage
-        else False,
+        report_ready=report_ready,
         task_id=task.provider_run_id if task else None,
         release_id=release.release_id,
         candidate_id=candidate.candidate_id if candidate else None,
@@ -147,12 +154,26 @@ def graph_dashboard_report(
         assert record is not None
     elif selected.status != "succeeded":
         raise FileNotFoundError("This attempt has no completed report")
+    projections: list[JsonObject] = []
     documents, unavailable = graph_report_documents(
-        root, run, selected, context, candidate=record
+        root,
+        run,
+        selected,
+        context,
+        candidate=record,
+        training_runs=frozenset(
+            f"graph:{run.run_id}:{task.task_run_id}"
+            for stage in stages
+            if stage.node_type == "train"
+            for task in stage.task_runs
+        ),
+        projections=projections,
     )
     if record is not None:
         data = record.model_dump(mode="json")
         data["documents"] = documents
+        if projections:
+            data["projections"] = projections
         if unavailable:
             data["documents_unavailable"] = unavailable
         return DashboardReport(kind="evaluation", data=data)

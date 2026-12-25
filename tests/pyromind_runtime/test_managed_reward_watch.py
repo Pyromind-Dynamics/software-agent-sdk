@@ -653,3 +653,28 @@ async def test_watch_defaults_bound_to_current_training_attempt(
     assert not await defaults(project.conversation_id, context, run + "0")
     monkeypatch.setattr(type(store), "permits_tool", lambda *_: False)
     assert not await defaults(project.conversation_id, context, run)
+
+
+async def test_short_watch_explains_explicit_gt_without_registering(
+    managed_project, eval_session, monkeypatch
+):
+    runtime, context, project, _ = managed_project
+    adapter, session, ledger, _ = eval_session
+    project = project.model_copy(
+        update={
+            "reward_bundle": None,
+            "baseline": Mock(cluster=project.cluster, status="completed"),
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    monkeypatch.setattr(runtime, "_evaluation_storage_factory", Mock())
+    with pytest.raises(ValueError, match="explicit watch.*training_run"):
+        await adapter._checkpoint_eval(
+            session,
+            {
+                "operation": "watch",
+                "training_node": project.plan.tasks[1].id,
+                "directory": "/workspace/fresh",
+            },
+        )
+    assert not ledger.watches(context.user_id, project.cluster)

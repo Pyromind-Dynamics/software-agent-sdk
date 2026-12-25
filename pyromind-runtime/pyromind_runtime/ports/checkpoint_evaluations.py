@@ -33,6 +33,10 @@ class CheckpointEvaluationStore(Protocol):
         self, owner: str, conversation: str, project: str, route: str
     ) -> list[dict]: ...
 
+    def checkpoint_overview(
+        self, owner: str, conversation: str, project: str, route: str
+    ) -> tuple[int, list[dict]]: ...
+
     def has_active_attempts(
         self, owner: str, conversation: str, route: str
     ) -> bool: ...

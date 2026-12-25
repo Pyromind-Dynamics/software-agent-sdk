@@ -96,6 +96,7 @@ export interface PiSessionOptions {
   onPlatformEvent?: Parameters<typeof preparationTools>[0]["onToolEvent"];
   automaticTurnsSuspended?: () => boolean;
   completionReviewAllowed?: () => Promise<boolean>;
+  externalTaskWait?: (signal?: AbortSignal) => Promise<{ queued: boolean; taskIds: string[] } | undefined>;
   onSubagentWake?: (text: string) => void;
   currentUserCommandId?: () => string | undefined;
   /** Test seam: the terminal socket used by a sandbox session. */
@@ -234,6 +235,7 @@ export async function createPiSession(
   const visible = research ? config.toolAllowlist?.filter(name => researchTools.has(name)) : config.toolAllowlist;
   const deferred = new Set(research ? ["review_reward_cases", "get_storage_url"] : []);
   let researchTerminal: AgentTool | undefined;
+  const echomind = params.preparation_dialogue === true || params.project_dialogue === true;
   const enableDelegation = config.toolAllowlist?.includes("subagent") ?? true;
   const nativeDelivery = enableDelegation && !!config.delegatedRoles?.length;
   if (nativeDelivery) subagentLiveness();
@@ -274,6 +276,25 @@ export async function createPiSession(
     },
   });
   const { modelRuntime, model } = await createPiModelRuntime(config);
+  // Pi shares the compaction signal across the history and split-turn summaries.
+  // Scope the hint to those requests without capping output or changing the cut.
+  const autoSummaries = new WeakSet<AbortSignal>();
+  if (echomind) {
+    const stream = modelRuntime.streamSimple.bind(modelRuntime);
+    modelRuntime.streamSimple = (requestModel, context, options) => {
+      const system = context.messages[0];
+      if (options?.signal && autoSummaries.has(options.signal) &&
+          system?.role === "system" && typeof system.content === "string") {
+        const content = system.content + "\n\nKeep the EchoMind handoff compact. Aim for 800 tokens, " +
+          "using more when necessary. Preserve the user goal, constraints, approvals, exact task and " +
+          "attempt IDs, dataset and reward bindings, verified results, pending callbacks, blockers " +
+          "and next action. Collapse repeated lookups and superseded errors. Refer to artifacts " +
+          "by exact path instead of copying code, raw logs or long data. Never include secrets.";
+        return stream(requestModel, { ...context, messages: [{ ...system, content }, ...context.messages.slice(1)] }, options);
+      }
+      return stream(requestModel, context, options);
+    };
+  }
   recordFinalProviderPayload(modelRuntime, recorder);
   const terminalEnvironment = params.terminal_environment ?? {};
   if (!isRecord(terminalEnvironment) || Object.values(terminalEnvironment).some((v) => typeof v !== "string")) throw new Error("invalid terminal environment");
@@ -408,12 +429,32 @@ export async function createPiSession(
       ? terminal.wrap(guarded, peer, role?.name, true)
       : coordinator.wrap(guarded, peer, role?.name);
   };
-  const tools = observedTools.filter(tool => !research || visible?.includes(tool.name)).map((tool) => {
+  const tools = observedTools.filter(tool => !research || visible?.includes(tool.name)).map((tool): AgentTool => {
     const selected = research && tool.name === "terminal" ? researchTerminal : tool;
     if (!selected) throw new Error("Missing research terminal");
     const guarded = guard(
       withOutputReads(selected, config.workspaceRoot, mainAccess), allowedSkillRoots, mainTerminal,
     );
+    const wait = sessionOptions.externalTaskWait;
+    if (wait && tool.name === "studio_task_status") {
+      return { ...guarded, async execute(id, args, signal, update) {
+        const pending = await wait(signal);
+        if (!pending) return guarded.execute(id, args, signal, update);
+        // This is a turn boundary, not a platform status. Do not expose other
+        // pending IDs or infer a plan binding from the current run.
+        const ref = isRecord(args) && typeof args.studio_task_id === "string" &&
+          args.plan_task_id == null ? args.studio_task_id : undefined;
+        const receipt = {
+          status: pending.queued ? "callback_queued" : "waiting_for_callback",
+          source: "runtime", observed_at: new Date().toISOString(),
+          data: { scope: "turn", queried: false,
+            ...(ref && pending.taskIds.includes(ref) ? { task_id: ref } : {}) },
+          next_action: "End this turn. The scheduler will deliver the callback. Do not poll or resubmit.",
+        };
+        return { content: [{ type: "text", text: JSON.stringify(receipt) }],
+          details: receipt, terminate: true };
+      } };
+    }
     return params.await_external_tasks === true && tool.name === "terminal"
       ? { ...guarded, executionMode: "sequential" as const }
       : guarded;
@@ -513,7 +554,8 @@ export async function createPiSession(
       (pi) => langfusePlugin(pi, recorder),
       (pi) => {
         idleSummary?.install(pi);
-        pi.on("session_before_compact", ({ preparation }) => {
+        pi.on("session_before_compact", ({ preparation, reason, signal, customInstructions }) => {
+          if (echomind && reason === "threshold" && !customInstructions) autoSummaries.add(signal);
           // Pi also uses the threshold reserve as its summary output budget.
           preparation.settings.reserveTokens = Math.min(
             preparation.settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens,
@@ -530,11 +572,11 @@ export async function createPiSession(
         });
       }] : []),
       createToolResultExtension(recorder),
-      createNoProgressGuardExtension(recorder),
+      createNoProgressGuardExtension(recorder, echomind),
       outputPreview(
         config.workspaceRoot, secrets, config.tools.filter(tool => !tool.interactive).map(tool => tool.name),
       ),
-      ...((params.preparation_dialogue === true || params.project_dialogue === true)
+      ...(echomind
         ? [createCompletionReviewExtension(async (messages, signal) => {
           const answer = await modelRuntime.streamSimple(model, {
             systemPrompt: "Review whether the assistant can end the current work. " +
@@ -576,7 +618,8 @@ export async function createPiSession(
         sessionOptions.completionReviewAllowed)] : []),
       { name: "no-spin", factory: createNoSpinExtension(sessionOptions.onRepetitionDetected) },
       ...(visible?.includes("tool_search") ? [createToolSearchExtension()] : []),
-      capabilityCeiling(visible, deferred),
+      capabilityCeiling(visible, echomind, recorder,
+        params.tool_catalog === "focused" || params.tool_catalog === "shadow" ? params.tool_catalog : "legacy", deferred),
       (pi) => {
         if (params.chat_turn_history !== true) return;
         pi.on("context", async (event) => {

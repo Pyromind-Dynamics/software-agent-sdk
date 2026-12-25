@@ -110,7 +110,10 @@ details{margin-top:10px}pre{white-space:pre-wrap;font-size:11px;overflow-wrap:an
       card.append(el('h3', doc.source_role || doc.logical_key || '主报告'), fields(doc.data));
       card.append(el('p', `来源：${doc.logical_key} · 版本：${doc.source_version_id}`));
       if (doc.sha256) card.append(el('p', doc.sha256));
-      const debug = el('details'); debug.append(el('summary', '原始 JSON（调试）'), el('pre', JSON.stringify(doc.data, null, 2)));
+      const debug = el('details'); debug.append(el('summary', '原始 JSON（调试）'));
+      debug.addEventListener('toggle', () => {
+        if (debug.open && !debug.querySelector('pre')) debug.append(el('pre', JSON.stringify(doc.data, null, 2)));
+      });
       card.append(debug); return card;
     });
     for (const missing of report.data.documents_unavailable || []) cards.push(el('p', `正文不可用：${missing.code}`));
@@ -158,7 +161,7 @@ details{margin-top:10px}pre{white-space:pre-wrap;font-size:11px;overflow-wrap:an
   }
   function errorAt(error, id) {
     failures++;
-    denied = error.status === 401 || error.status === 403;
+    denied ||= error.status === 401 || error.status === 403;
     $(id).textContent = `读取失败：${error.message || String(error)}`;
     if (denied) $('poll-note').textContent = `访问被拒绝（${error.status}），已停止刷新；请重新打开看板。`;
   }
@@ -179,10 +182,13 @@ details{margin-top:10px}pre{white-space:pre-wrap;font-size:11px;overflow-wrap:an
       if (signature !== nextSignature) { series.clear(); cursor = undefined; gap = false; signature = nextSignature; }
       $('status').textContent = `执行状态：${task.execution_status}${task.delivery_status ? ' · 报告交付：' + task.delivery_status : ''}`;
       renderMetrics();
-      await readMetrics(token).catch(error => { if (current(token)) errorAt(error, 'metric-note'); });
-      if (!current(token) || denied) return;
-      if (task.report_ready && task.capabilities.includes('getReport')) await readReport(token).catch(error => { if (current(token)) errorAt(error, 'report-note'); });
+      const reads = [readMetrics(token).catch(error => { if (current(token)) errorAt(error, 'metric-note'); })];
+      if (task.report_ready && task.capabilities.includes('getReport')) {
+        reads.push(readReport(token).catch(error => { if (current(token)) errorAt(error, 'report-note'); }));
+      }
       else $('report-note').textContent = '等待主报告正文登记';
+      await Promise.all(reads);
+      if (!current(token) || denied) return;
       if (failures === beforeFailures) failures = 0;
     } catch (error) { if (current(token)) errorAt(error, 'status'); }
     finally {

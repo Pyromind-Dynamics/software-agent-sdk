@@ -711,7 +711,11 @@ def validate_train_fields(fields: dict[str, str]) -> None:
         and "messages_field" not in fields
         and "assistant_response_field" not in fields
     ):
-        raise ValueError("Flat reader requires an answer field")
+        raise ValueError(
+            "Flat reader requires an answer field. Set "
+            "training_data.train_fields.assistant_response_field to the existing "
+            "answer column, or use messages_field for message records."
+        )
 
 
 def validate_source_fields(fields: dict[str, str]) -> None:
@@ -812,6 +816,24 @@ def check_train_column_types(
     elif isinstance(value, list):
         for item in value:
             check_train_column_types(item, (*path, "[]"), types)
+
+
+def check_prepared_coverage(
+    source: Path, source_fields: dict[str, str] | None, prepared_count: int
+) -> None:
+    source = selected_source_manifest(source, source_fields or {})
+    if source.is_dir():
+        source = source / "train.jsonl"
+    if source.suffix.lower() != ".jsonl" or not source.is_file():
+        return
+    with regular_file(source).open("rb") as stream:
+        source_count = sum(1 for line in stream if line.strip())
+    if source_count > prepared_count:
+        raise ValueError(
+            f"Prepared manifest dropped source records (source={source_count}, "
+            f"prepared={prepared_count}). Train-only preparation must cover the "
+            "entire input. Sample the input separately and remove prepare limits."
+        )
 
 
 def verify(
@@ -1003,6 +1025,8 @@ def verify(
     if fixed_records is not None and len(assigned.get("val", [])) != len(fixed_records):
         raise ValueError("Fixed train-time validation has changed: row count differs")
     required = set(expected.values()) - {""}
+    if train_only and prepared_manifest is not None:
+        check_prepared_coverage(source, source_fields, len(required))
     validation_rows = assigned.get("val", [])
     if train_only:
         validation_path = output / "val_messages.jsonl"

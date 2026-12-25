@@ -14,6 +14,7 @@ from pyromind_runtime.application.model_evaluation_plan import checkpoint_watch_
 from pyromind_runtime.application.native_evaluation_delivery import (
     completed_model_evaluations,
 )
+from pyromind_runtime.application.plan_execution import plan_evidence_instruction
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
@@ -212,6 +213,54 @@ async def test_submission_checks_dataset_before_any_platform_job(
         await runtime.validate_native_evaluation_submission(
             project.conversation_id, context, request
         )
+
+
+async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
+    evaluation_project,
+):
+    runtime, context, project, store = evaluation_project
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval", "sdk_query", "terminal"),
+        )
+    )
+    scope = project.conversation_id
+    train = runtime._plan_attempt(store.load_snapshot(), project, "train")
+    assert train
+    runtime._record_execution(store, train.model_copy(update={"state": "preparing"}))
+
+    async def read():
+        data = await runtime.platform_sdk_read_scope(
+            scope,
+            replace(context, x_cluster=project.cluster),
+            "sdk_query",
+            "context",
+            None,
+        )
+        assert "out_ids" not in str(data)
+        return {
+            r["task_id"]: r["project_task_out_id_args"]
+            for r in data["executions"]
+            if "project_task_out_id_args" in r
+        }
+
+    assert await read() == {
+        "train": {
+            "project_id": project.project_id,
+            "task_id": "train",
+            "attempt": 1,
+            "task_kind": "workflow_run",
+        }
+    }
+    assert "task_kind='workflow_run'" in plan_evidence_instruction(project)
+    runtime._record_execution(
+        store,
+        train.model_copy(
+            update={"state": "waiting_platform", "platform_task_id": "123"}
+        ),
+    )
+    assert await read() == {}
 
 
 @pytest.mark.parametrize("case", ["valid", "no_eval", "test", "unmanaged", "no_ledger"])
@@ -625,3 +674,198 @@ async def test_recording_accepted_training_does_not_stay_preparing(evaluation_pr
         runtime._plan_attempt(store.load_snapshot(), project, "train").state
         == "waiting_platform"
     )
+
+
+@pytest.mark.parametrize("producer", ["train", "train_rl"])
+async def test_shared_eval_stage_binds_submission_and_receipt_to_current_producer(
+    evaluation_project, monkeypatch, producer
+):
+    runtime, context, project, store = evaluation_project
+    data, train, select, control = project.plan.tasks
+    select = select.model_copy(
+        update={
+            "kind": "analysis",
+            "inputs": (
+                select.inputs[0].model_copy(update={"name": "candidate_checkpoints"}),
+                select.inputs[1],
+            ),
+        }
+    )
+    rl = train.model_copy(update={"id": "train_rl"})
+    select_rl = select.model_copy(
+        update={
+            "id": "select_rl",
+            "inputs": (
+                select.inputs[0].model_copy(update={"task_id": rl.id}),
+                select.inputs[1],
+            ),
+        }
+    )
+    tasks = (data, train, select, rl, select_rl, control)
+    project = project.model_copy(
+        update={"plan": project.plan.model_copy(update={"tasks": tasks})}
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    if producer == rl.id:
+        run = runtime._ensure_plan_attempt(store, project, rl.id)
+        runtime._record_execution(
+            store,
+            run.model_copy(
+                update={
+                    "state": "succeeded",
+                    "report_state": "ready",
+                    "execution_outputs": {"checkpoints": "/workspace/train_rl"},
+                }
+            ),
+        )
+    snapshot = store.load_snapshot()
+    run = runtime._plan_attempt(snapshot, project, producer)
+    target, wrong = (select, select_rl) if producer == train.id else (select_rl, select)
+    checkpoint = f"/workspace/{producer}/checkpoint-8"
+    request = CheckpointEvalRequest(
+        node_id="eval",
+        training_run=run.run_id,
+        step=8,
+        checkpoint=checkpoint,
+        model_path=checkpoint + "/merged",
+        recipe="exact",
+        rubric="Exact",
+        sample_data="/workspace/val.jsonl",
+        gpu_product="NVIDIA-H20",
+    )
+    submit = runtime.validate_native_evaluation_submission
+    await submit(project.conversation_id, context, request)
+    for change in (
+        {"node_id": wrong.id},
+        {"training_run": "old-attempt"},
+        {"sample_data": "/workspace/test.jsonl"},
+    ):
+        with pytest.raises(ValueError):
+            await submit(
+                project.conversation_id, context, request.model_copy(update=change)
+            )
+
+    identity = {
+        "run_id": 42,
+        "training_run": run.run_id,
+        "stage": request.node_id,
+        "step": request.step,
+        "checkpoint": checkpoint,
+        "model_path": request.model_path,
+    }
+    row = {
+        "id": "saved",
+        "kind": "checkpoint",
+        "node": request.node_id,
+        "checkpoint": checkpoint,
+        "step": request.step,
+        "training_run": run.run_id,
+        "config": request.model_dump(),
+        "status": "completed",
+        "receipt": {
+            "phase": "report_ready",
+            "run_id": 42,
+            "verified_sample_ids_sha256": "ids",
+            "verified_execution": identity,
+            "report_path": "/report.html",
+            "metrics_path": "/metrics.json",
+            "predictions_path": "/predictions.jsonl",
+        },
+    }
+    assert completed_model_evaluations(
+        project, store.preparation_policy(), snapshot, [row]
+    ) == {target.id: row}
+
+
+async def test_compact_plan_update_preserves_approved_definition_and_other_tasks(
+    evaluation_project,
+    monkeypatch,
+):
+    runtime, context, project, store = evaluation_project
+    context = replace(context, profile_id="echomind")
+    monkeypatch.setattr(runtime, "_authorized_store", AsyncMock(return_value=store))
+    header = dict(
+        project_id=project.project_id,
+        conversation_id=project.conversation_id,
+        plan_sequence=project.plan_sequence,
+    )
+    original = {
+        "plan": project.plan.model_dump(mode="json"),
+        "runtime": {
+            **header,
+            "tasks": {
+                "train": {"attempt": 1, "business_status": "completed"},
+                "select": {
+                    "attempt": 1,
+                    "business_status": "pending",
+                    "verified_outputs": {"a": "/workspace/a"},
+                },
+            },
+        },
+    }
+    patch: dict = dict(
+        project_id=project.project_id,
+        plan_sequence=project.plan_sequence,
+        task_id="select",
+        attempt=1,
+        changes={
+            "business_status": "in_progress",
+            "verified_outputs": {"b": "/workspace/b"},
+        },
+    )
+    initial = await runtime.patch_workflow_plan(
+        project.conversation_id, context, "", patch
+    )
+    await runtime.validate_workflow_plan(project.conversation_id, context, initial)
+    await runtime.validate_plan_content(project.conversation_id, initial, context)
+    assert json.loads(initial) == {
+        "runtime": {**header, "tasks": {"select": {**patch["changes"], "attempt": 1}}}
+    }
+    text = await runtime.patch_workflow_plan(
+        project.conversation_id, context, json.dumps(original), patch
+    )
+    await runtime.validate_workflow_plan(project.conversation_id, context, text)
+    await runtime.validate_plan_content(project.conversation_id, text, context)
+    merged = json.loads(text)
+    assert merged["plan"] == original["plan"]
+    tasks = merged["runtime"]["tasks"]
+    assert tasks["train"] == original["runtime"]["tasks"]["train"]
+    assert tasks["select"]["verified_outputs"] == {
+        "a": "/workspace/a",
+        "b": "/workspace/b",
+    }
+    assert tasks["select"]["business_status"] == "in_progress"
+    for change in (
+        {"attempt": 2},
+        {"attempt": True},
+        {"task_id": "other"},
+        {"changes": {"goal": "unapproved"}},
+        {"plan_sequence": project.plan_sequence + 1},
+        {"project_id": "foreign"},
+    ):
+        with pytest.raises(ValueError):
+            await runtime.patch_workflow_plan(
+                project.conversation_id, context, text, {**patch, **change}
+            )
+    tasks["select"]["platform_task_id"] = "pending_submission"
+    updated = await runtime.patch_workflow_plan(
+        project.conversation_id,
+        context,
+        json.dumps(merged),
+        {**patch, "changes": {"actual_platform_task_id": "first"}},
+    )
+    with pytest.raises(ValueError, match="Conflicting"):
+        await runtime.patch_workflow_plan(
+            project.conversation_id,
+            context,
+            updated,
+            {**patch, "changes": {"platform_task_id": "other"}},
+        )
+    tasks["select"]["platform_task_id"] = "old"
+    with pytest.raises(ValueError, match="conflicting"):
+        await runtime.patch_workflow_plan(
+            project.conversation_id,
+            context,
+            json.dumps(merged),
+            {**patch, "changes": {"platform_task_id": "other"}},
+        )

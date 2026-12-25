@@ -10,8 +10,8 @@ from filelock import FileLock, Timeout
 from pyromind_agent_server.api.echomind_projects import (
     _load_project,
     _runtime_scheduler,
+    _sample_batch_storage,
 )
-from pyromind_agent_server.api.router import get_product_runtime
 from pyromind_agent_server.dependencies import check_session_api_key
 from pyromind_agent_server.echomind_acquisition_runtime import (
     AcquisitionPaused,
@@ -115,9 +115,7 @@ def _start_sample_run(
             f"/workspace/.pyromind-agent/{UUID(cid).hex}/project-batches/"
             f"batch-sample-runs/{selection.request_id}"
         )
-        storage = get_product_runtime(request).recorded_workflow_storage(cid, context)
-        if storage is None:
-            raise HTTPException(409, "当前 Project 的 Storage 工作区尚未就绪。")
+        storage = _sample_batch_storage(request, context, project, projects_root)
         prepared = materialize_sample_batch(
             storage=storage,
             source_path=selection.source_path,

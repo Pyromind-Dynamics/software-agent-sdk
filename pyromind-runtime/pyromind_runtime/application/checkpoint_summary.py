@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from pathlib import PurePosixPath
 
 from pyromind_common.platform.evaluation_jobs import (
@@ -9,7 +10,9 @@ from pyromind_common.platform.evaluation_jobs import (
     digest,
     executable_evaluation_script,
     rank_checkpoint_reports,
+    run_output_path,
     sample_envelope,
+    sample_ids_digest,
 )
 from pyromind_common.platform.frozen_checkpoint import (
     frozen_checkpoint_script,
@@ -22,6 +25,7 @@ from pyromind_runtime.application.project_observations import (
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
 )
 
 
@@ -146,10 +150,10 @@ def comparison_evidence(
                 "report_path": receipt.get("report_path"),
                 "platform_url": receipt.get("platform_url"),
                 "script_sha256": receipt.get("script_sha256"),
+                "dataset_sha256": receipt.get("dataset_sha256"),
                 **(
                     {
                         "reward_manifest_sha256": receipt.get("reward_manifest_sha256"),
-                        "dataset_sha256": receipt.get("dataset_sha256"),
                     }
                     if watch["config"].get("frozen_reward")
                     else {}
@@ -332,34 +336,144 @@ def checkpoint_attempt_matches(watch: dict, row: dict) -> bool:
     )
 
 
+def _score_saved_init(
+    storage: EvaluationStorage, reference: dict, completed: list[dict]
+) -> dict | None:
+    """Replay only an explicit, reproducible exact-match rule, never a preview."""
+    metrics = completed[0].get("metrics")
+    rule = metrics.get("exact_match_rule") if isinstance(metrics, dict) else None
+    if (
+        not isinstance(rule, dict)
+        or set(rule) != {"reference_field", "metric", "case_sensitive"}
+        or not reference.get("predictions_sha256")
+        or not reference.get("dataset_sha256")
+    ):
+        return None
+    field, metric = rule["reference_field"], rule["metric"]
+    sensitive = rule["case_sensitive"]
+    if type(sensitive) is not bool or not all(
+        isinstance(key, str) and key.strip() for key in (field, metric)
+    ):
+        return None
+
+    def predictions(raw: bytes) -> list[dict]:
+        rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        if (
+            not rows
+            or len(rows) != reference["num_samples"]
+            or any(
+                not isinstance(row, dict)
+                or row.get("error")
+                or not isinstance(row.get("prediction"), str)
+                for row in rows
+            )
+            or sample_ids_digest(rows) != reference["sample_ids_sha256"]
+        ):
+            raise ValueError("Incomplete prediction evidence")
+        return rows
+
+    def normalize(value: object) -> str:
+        text = str(value).strip()
+        return text if sensitive else text.casefold()
+
+    answers: dict[str, str] = {}
+
+    def score(rows: list[dict]) -> float:
+        return sum(
+            normalize(row["prediction"]) == answers[row["id"]] for row in rows
+        ) / len(rows)
+
+    directory = PurePosixPath(reference["metrics_path"]).parent
+    path = str(directory / "predictions.jsonl")
+    try:
+        report = json.loads(storage.read(str(directory / "report.json")))
+        if (
+            not isinstance(report, dict)
+            or report.get("status") != "succeeded"
+            or report.get("scoring_status") != "unscored"
+            or report.get("predictions_sha256") != reference["predictions_sha256"]
+        ):
+            return None
+        raw = storage.read(path)
+        if hashlib.sha256(raw).hexdigest() != reference["predictions_sha256"]:
+            return None
+        saved = predictions(raw)
+        for row in saved:
+            sample = row.get("sample")
+            if (
+                not isinstance(sample, dict)
+                or str(sample[reference["id_field"]]) != row["id"]
+            ):
+                return None
+            answer = sample.get(field)
+            if type(answer) not in (str, int, float, bool) or not normalize(answer):
+                return None
+            answers[row["id"]] = normalize(answer)
+        for row in completed:
+            values = row["metrics"]
+            if (
+                not isinstance(values, dict)
+                or values.get("exact_match_rule") != rule
+                or type(values.get(metric)) not in (int, float)
+                or not 0 <= values[metric] <= 1
+                or not isinstance(row.get("verified_execution"), dict)
+                or not isinstance(row.get("predictions_path"), str)
+            ):
+                return None
+            source = run_output_path(
+                row["verified_execution"]["run_id"], row["predictions_path"]
+            )
+            if not math.isclose(
+                score(predictions(storage.read(source))), values[metric], abs_tol=5e-7
+            ):
+                return None
+    except (
+        EvaluationStorageMissingError,
+        EvaluationStorageUnavailableError,
+        KeyError,
+        ValueError,
+    ):
+        return None
+    result = {**reference, "predictions_path": path, "exact_match_rule": rule}
+    result.pop("metrics_path")
+    result["metrics"] = [
+        {"label": "evaluated_samples", "value": len(saved), "unit": "number"},
+        {"label": metric, "value": score(saved), "unit": "ratio"},
+    ]
+    return result
+
+
 def load_checkpoint_baseline(
     storage: EvaluationStorage, reference: dict, reports: list[dict]
 ) -> dict | None:
     completed = [row for row in reports if row["status"] == "completed"]
     expected = reference.get("sample_ids_sha256")
+    dataset = reference.get("dataset_sha256")
+    reward = reference.get("reward_manifest_sha256")
     if (
         not completed
         or not expected
-        or any(row.get("verified_sample_ids_sha256") != expected for row in completed)
+        or (reward and not dataset)
+        or any(
+            row.get("verified_sample_ids_sha256") != expected
+            or (dataset and row.get("dataset_sha256") != dataset)
+            or (reward and row.get("reward_manifest_sha256") != reward)
+            for row in completed
+        )
     ):
         return None
     try:
         raw_metrics = storage.read(reference["metrics_path"])
         data = json.loads(raw_metrics)
-    except (EvaluationStorageMissingError, ValueError):
+    except EvaluationStorageMissingError:
+        return None if reward else _score_saved_init(storage, reference, completed)
+    except ValueError:
         return None
     if not isinstance(data, dict):
         return None
-    if reward := reference.get("reward_manifest_sha256"):
+    if reward:
         if reference.get("metrics_sha256"):
             if hashlib.sha256(raw_metrics).hexdigest() != reference["metrics_sha256"]:
-                return None
-            # A scored Init evaluated every sample in one Studio run.
-            if any(
-                row.get("dataset_sha256") != reference["dataset_sha256"]
-                or row.get("reward_manifest_sha256") != reward
-                for row in completed
-            ):
                 return None
         else:
             steps = data.get("steps")
@@ -370,11 +484,6 @@ def load_checkpoint_baseline(
                 or len(steps) != 1
                 or not isinstance(steps[0], dict)
                 or steps[0].get("role") != "baseline"
-                or any(
-                    row.get("dataset_sha256") != reference["dataset_sha256"]
-                    or row.get("reward_manifest_sha256") != reward
-                    for row in completed
-                )
             ):
                 return None
             data = steps[0].get("metrics")
@@ -390,7 +499,9 @@ def load_checkpoint_baseline(
         return None
     metrics = baseline_evaluation_metrics(data)
     values = [item.model_dump(mode="json") for item in metrics]
-    if reward:
+    if reward or (
+        type(data.get("pass_rate")) in (int, float) and 0 <= data["pass_rate"] <= 1
+    ):
         values.append(
             {"label": "pass_rate", "value": data["pass_rate"], "unit": "ratio"}
         )

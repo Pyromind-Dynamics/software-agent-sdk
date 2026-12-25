@@ -63,6 +63,7 @@ export class PiAgentRuntime {
   private readonly outcome = new PiOutcomeNormalizer();
   private readonly finishedRuns = new Set<string>();
   private activeRunId: string | undefined;
+  private trainingDispatch?: string;
   private latestUserCommandId: string | undefined;
   private readonly cancelledRuns = new Set<string>();
   private readonly pendingCommandIds: string[] = [];
@@ -155,6 +156,9 @@ export class PiAgentRuntime {
             this.peer, tool, this.userInput, () => !this.stageRunning(), undefined, tool.name,
           ),
         } : {}),
+        ...(params.await_external_tasks === true && {
+          externalTaskWait: (signal?: AbortSignal) => this.externalTaskWait(signal),
+        }),
         onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
         onPlatformEvent: event => {
           for (const translated of this.normalizer?.translate(event) ?? []) this.peer.emit(translated);
@@ -175,6 +179,23 @@ export class PiAgentRuntime {
     const projectDialogue = params.project_dialogue === true;
     if (params.await_external_tasks === true) this.installExternalTaskWaitBoundary(session);
     if (projectDialogue) {
+      const finishTurn = session.agent.finishTurn;
+      session.agent.finishTurn = async (turn, signal) => {
+        const decision = await finishTurn?.(turn, signal) ?? undefined;
+        const runId = this.activeRunId;
+        if (decision?.action === "end" || !runId || runId !== this.trainingDispatch ||
+            signal?.aborted || this.externalTaskWaitBypassed || this.latestUserCommandId ||
+            !turn.toolResults.length || !turn.toolResults.every(result =>
+              result.toolName === "record_plan_task" && !result.isError &&
+              isObject(result.details) && result.details.await_training_callback === true)) return decision;
+        // Only a scheduler turn can yield here. A normal user submission still
+        // needs its final reply, and a concurrent user message takes precedence.
+        if (await this.canSettleTurn(runId) && this.activeRunId === runId &&
+            !this.externalTaskWaitBypassed && !session.agent.peekQueuedMessages().length) {
+          return { action: "end" };
+        }
+        return decision;
+      };
       const beforeToolCall = session.agent.beforeToolCall;
       session.agent.beforeToolCall = async (call, signal) => {
         const decision = await beforeToolCall?.(call, signal);
@@ -240,6 +261,19 @@ export class PiAgentRuntime {
           const commandId = this.immediateCommands.get(event.message);
           if (commandId) translated.payload.message_id = `immediate:${commandId}`;
         }
+        // Keep main-context occupancy separate from cumulative agent and child costs.
+        if ((translated.kind === "message.completed" && event.type === "message_end" &&
+             event.message.role === "assistant") ||
+            (translated.kind === "context_compaction.updated" && translated.payload.status === "completed")) {
+          // The session can still point to the preceding assistant during message_end.
+          const total = event.type === "message_end" && event.message.role === "assistant"
+            ? event.message.usage.totalTokens : 0;
+          const usage = session.getContextUsage();
+          if (usage) translated.payload.context_usage = {
+            context_window: usage.contextWindow,
+            tokens: translated.kind === "context_compaction.updated" ? null : total > 0 ? total : usage.tokens,
+          };
+        }
         if (translated.kind !== "usage.updated") this.peer.emit(translated);
       }
     });
@@ -293,6 +327,9 @@ export class PiAgentRuntime {
     session.agent.beforeToolCall = async (call, signal) => {
       const decision = await beforeToolCall?.(call, signal);
       if (decision?.block || signal?.aborted) return decision;
+      // A native block is always an error. This read checks the same boundary
+      // at execution and can return a waiting receipt without polling Studio.
+      if (call.toolCall.name === "studio_task_status") return decision;
       if (!await this.waitingForExternalTask(signal)) return decision;
       return {
         ...decision,
@@ -315,16 +352,32 @@ export class PiAgentRuntime {
   }
 
   private async waitingForExternalTask(signal?: AbortSignal): Promise<boolean> {
+    return (await this.externalTaskWait(signal)) !== undefined;
+  }
+
+  private queuedTaskWait(runId: string) {
+    const queued = this.pendingNotifications.filter(({ message }) =>
+      message.details.run_id === runId && message.details.blocks_origin_turn !== false);
+    if (queued.length) return {
+      queued: true,
+      taskIds: queued.map(({ message }) => message.details.task_id).filter((id): id is string => typeof id === "string"),
+    };
+  }
+
+  private async externalTaskWait(signal?: AbortSignal) {
     const runId = this.activeRunId;
-    if (!runId || this.externalTaskWaitBypassed) return false;
-    if (this.pendingNotifications.some(({ message }) =>
-      message.details.run_id === runId && message.details.blocks_origin_turn !== false)) return true;
+    if (!runId || this.externalTaskWaitBypassed) return;
+    const queued = this.queuedTaskWait(runId);
+    if (queued) return queued;
     const result = await this.peer.request("external_task.waiting", { run_id: runId }, signal);
     if (!isObject(result) || !Array.isArray(result.task_ids) ||
         !result.task_ids.every(id => typeof id === "string" && id.length > 0)) {
       throw new Error("invalid external task waiting response");
     }
-    return this.activeRunId === runId && result.task_ids.length > 0;
+    if (this.activeRunId !== runId || this.externalTaskWaitBypassed) return;
+    // A terminal notification can arrive while the host reads the snapshot.
+    return this.queuedTaskWait(runId) ??
+      (result.task_ids.length ? { queued: false, taskIds: result.task_ids as string[] } : undefined);
   }
 
   private createAskUserTool(
@@ -663,6 +716,9 @@ export class PiAgentRuntime {
     this.normalizer = new PiEventNormalizer(this.sessionId!, executionRunId, this.pendingCommandIds, this.storageUrls,
       typeof message.details.task_id === "string" ? message.details.task_id : undefined, message.details.public_project_reply === true);
     this.activeRunId = executionRunId;
+    this.trainingDispatch = message.details.stage_kind === "train" &&
+      (message.details.kind === "project_start" || message.details.kind === "project_continue")
+      ? executionRunId : undefined;
     this.latestUserCommandId = undefined;
     this.externalTaskWaitBypassed = false;
     this.outcome.reset();
@@ -692,7 +748,10 @@ export class PiAgentRuntime {
     }
     try {
       const session = this.requireSession();
-      if (message.customType === "pyromind.recovery" &&
+      // An Init callback may already have activated the plan while its
+      // evidence notice waited in Pi's queue. Recheck the durable handoff.
+      if ((message.customType === "pyromind.recovery" ||
+          (message.details.kind === "preparation_evidence" && typeof message.details.task_id === "string")) &&
           await this.canSettleTurn(runId, typeof message.details.task_id === "string" ? message.details.task_id : undefined)) {
         outcome = { status: "completed" };
         this.finishRun(runId, outcome);

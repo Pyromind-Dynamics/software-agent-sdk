@@ -245,7 +245,7 @@ class CheckpointEvaluations:
         with closing(self.connect()) as db:
             rows = db.execute(
                 "SELECT id,training_run,kind,step,attempt,worker,node,checkpoint,"
-                "config,receipt,status FROM eval_attempt "
+                "config,receipt,status,updated_at FROM eval_attempt "
                 "WHERE owner=? AND conversation=? AND project=? AND route=? "
                 "ORDER BY rowid",
                 (owner, conversation, project, route),
@@ -258,6 +258,23 @@ class CheckpointEvaluations:
                 }
                 for row in rows
             ]
+
+    def checkpoint_overview(
+        self, owner: str, conversation: str, project: str, route: str
+    ) -> tuple[int, list[dict]]:
+        """Return recent receipts without loading worker configurations or logs."""
+        with closing(self.connect()) as db:
+            rows = db.execute(
+                "SELECT id,training_run,kind,step,attempt,receipt,status,updated_at,"
+                " count(*) OVER () AS total FROM eval_attempt "
+                "WHERE owner=? AND conversation=? AND project=? AND route=? "
+                "AND kind='checkpoint' ORDER BY updated_at DESC, rowid DESC LIMIT 16",
+                (owner, conversation, project, route),
+            ).fetchall()
+        return (rows[0]["total"] if rows else 0), [
+            {**dict(row), "receipt": json.loads(row["receipt"])}
+            for row in reversed(rows)
+        ]
 
     def has_active_attempts(self, owner: str, conversation: str, route: str) -> bool:
         with closing(self.connect()) as db:

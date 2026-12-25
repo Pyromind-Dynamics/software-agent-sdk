@@ -1,5 +1,6 @@
 import base64
 import importlib
+import io
 import json
 from functools import partial
 from pathlib import Path
@@ -216,3 +217,28 @@ def test_legacy_builder_keeps_wandb_sdk_in_mixed_graph(
     assert type(source) is legacy
     assert config["WANDB_API_KEY"] == "public-fixture"
     assert "wandb_builder_type" not in config
+
+
+@pytest.mark.parametrize(("status", "operation"), [(401, "report"), (403, "probe")])
+def test_denied_worb_access_returns_actionable_error_without_run_url(
+    status, operation, worker, mixed_workflow, monkeypatch, capsys, tmp_path
+):
+    requests = []
+
+    def denied(request):
+        requests.append(request.url.path)
+        return httpx.Response(status, text="private body")
+
+    monkeypatch.setattr(
+        httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(denied))
+    )
+    monkeypatch.chdir(tmp_path)
+    payload = json.dumps({"operation": operation, "task_id": "42"})
+    monkeypatch.setattr(worker.sys, "stdin", io.StringIO(payload))
+    assert worker.main() == 2
+    response = json.loads(capsys.readouterr().out)
+    assert requests == ["/owner/private/runs/test-run"]
+    assert response["error_code"] == "training_credentials_unavailable"
+    assert f"HTTP {status}" in response["error_message"]
+    assert "verified Eval" in response["error_message"]
+    assert "private" not in str(response) and "test-run" not in str(response)

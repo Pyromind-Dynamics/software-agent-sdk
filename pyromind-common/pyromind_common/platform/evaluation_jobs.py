@@ -42,6 +42,7 @@ from pyromind_common.platform.evaluation_dataset_loader import (
     echomind_generation_matches,
     echomind_load_samples,
     echomind_openai_endpoint,
+    echomind_parse_numbered_xyxy,
     echomind_read_runner_config,
     echomind_split_generation,
     evaluation_sample_source,
@@ -57,6 +58,7 @@ from pyromind_common.platform.evaluation_html import (
     validate_report_fragment,
 )
 from pyromind_common.platform.frozen_checkpoint import (
+    MAX_ATIF_PREVIEW_FILES,
     frozen_checkpoint_script,
     previous_descriptor_worker,
     previous_diagnostic_worker,
@@ -91,6 +93,7 @@ class ClusterPreflightRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     expected_cluster: str | None = None
     wait_for_available: bool = True
+    purpose: Literal["evaluation", "workflow"] = "evaluation"
 
 
 class CheckpointEvalRetry(BaseModel):
@@ -172,7 +175,9 @@ def _available_gpu_products(client: PyroMindAPIClient) -> list[str]:
     ]
 
 
-def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
+def check_evaluation_routes(
+    client: PyroMindAPIClient, *, include_jobs: bool = True
+) -> dict:
     """Probe the selected account and route without creating platform resources."""
 
     result: dict[str, Any] = {
@@ -180,6 +185,13 @@ def check_evaluation_routes(client: PyroMindAPIClient) -> dict:
         "cluster": client.evaluations.cluster,
         "portal": client.evaluations.base_url,
     }
+
+    if not include_jobs:
+        try:
+            result["gpu"] = _available_gpu_products(client)
+        except (TokenError, PyroMindAPIError) as error:
+            result["gpu"] = evaluation_sdk_failure(error, "gpu")
+        return result
 
     # The GPU and Eval Jobs SDK clients own distinct HTTP sessions.
     with ThreadPoolExecutor(max_workers=1) as pool:
@@ -592,8 +604,9 @@ def _init_generation(
         config = json.loads(storage.read(path))
         if (
             not isinstance(config, dict)
-            or config.get("mode") != "baseline_predictions"
-            or config.get("baseline_dataset_sha256") != dataset_sha256
+            or config.get("mode") not in ("baseline_predictions", "agent_rubric")
+            or config.get("baseline_dataset_sha256")
+            != (dataset_sha256 if config["mode"] == "baseline_predictions" else None)
             or not config.get("generation")
         ):
             return None
@@ -617,6 +630,7 @@ def source_sample_identity(
     sample_data: str,
     *,
     frozen_reward: dict[str, str] | None = None,
+    init_baseline: dict | None = None,
 ) -> dict:
     try:
         rows, raw = _mounted_evaluation_dataset(storage, sample_data)
@@ -626,27 +640,41 @@ def source_sample_identity(
                 "Frozen Eval could not parse the bound dataset"
             ) from error
         raise
-    return _sample_identity(rows, raw, frozen_reward)
+    return _sample_identity(rows, raw, frozen_reward, init_baseline)
 
 
 def _sample_identity(
-    rows: list[dict], raw: bytes, frozen_reward: dict[str, str] | None
+    rows: list[dict],
+    raw: bytes,
+    frozen_reward: dict[str, str] | None,
+    init_baseline: dict | None = None,
 ) -> dict:
     ids = sample_ids_digest(rows)
+    dataset_sha = hashlib.sha256(raw).hexdigest()
     binding = {}
     if frozen_reward is not None:
         if not rows or not ids:
             raise InvalidEvaluationScript(
                 "Frozen Eval requires a readable mounted dataset with unique IDs"
             )
-        binding = {
-            "dataset_sha256": hashlib.sha256(raw).hexdigest(),
-            "reward_manifest_sha256": frozen_reward["manifest_sha256"],
-        }
+        binding = {"reward_manifest_sha256": frozen_reward["manifest_sha256"]}
+    elif (
+        init_baseline
+        and init_baseline.get("dataset_sha256") == dataset_sha
+        and init_baseline.get("num_samples") == len(rows)
+        and init_baseline.get("sample_ids_sha256") != ids
+        and isinstance(field := init_baseline.get("id_field"), str)
+        and all(row.get(field) is not None for row in rows)
+    ):
+        # Init stringifies the mapped sample ID. A native ID may identify a
+        # shared input (e.g. an image), not the individual question.
+        mapped = sample_ids_digest([{"id": str(row[field])} for row in rows])
+        if mapped and mapped == init_baseline.get("sample_ids_sha256"):
+            ids = mapped
     if not rows:
         return {}
     return {
-        "dataset_sha256": hashlib.sha256(raw).hexdigest(),
+        "dataset_sha256": dataset_sha,
         "expected_sample_count": len(rows),
         "expected_sample_ids_sha256": ids,
         **binding,
@@ -663,11 +691,11 @@ def source_sample_examples(storage: EvaluationStorage, sample_data: str) -> list
 
 
 def source_sample_evidence(
-    storage: EvaluationStorage, sample_data: str
+    storage: EvaluationStorage, sample_data: str, *, init_baseline: dict | None = None
 ) -> tuple[dict, list[str]]:
     """Bind scoring examples and expected sample IDs to the same file read."""
     rows, raw = _mounted_evaluation_dataset(storage, sample_data)
-    return _sample_identity(rows, raw, None), _sample_examples(rows)
+    return _sample_identity(rows, raw, None, init_baseline), _sample_examples(rows)
 
 
 def _sample_examples(rows: list[dict]) -> list[str]:
@@ -807,7 +835,14 @@ def validate_inference_metrics(metrics: dict | None, request: CheckpointEvalRequ
             and (
                 node is metrics
                 or node is metrics.get("metrics")
-                or "prediction_source" in node
+                or (
+                    "prediction_source" in node
+                    and not (
+                        node is metrics.get("baseline")
+                        and node["prediction_source"]
+                        == "registered_baseline_predictions"
+                    )
+                )
             )
             and node.get("model_path") is not None
             and node["model_path"] != request.model_path
@@ -936,6 +971,62 @@ def rank_checkpoint_reports(
     }
 
 
+def _storage_atif_preview(
+    storage: EvaluationStorage, run_id: int, manifest: dict, predictions: list[dict]
+) -> list[dict]:
+    """Read a bounded preview from the verified run, never another run or dataset."""
+    paths = manifest.get("result_atif_paths")
+    if not isinstance(paths, list) or not 0 < len(paths) <= len(predictions):
+        return []
+    answers = {
+        row.get("id", row.get("sample_id")): row.get("prediction")
+        for row in predictions
+    }
+    records = []
+    seen = set()
+    try:
+        for index, ref in enumerate(paths[:8]):
+            if (
+                not isinstance(ref, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_./-]{0,507}\.json", ref)
+                or any(part.startswith(".") or not part for part in ref.split("/"))
+            ):
+                return []
+            path = run_output_path(run_id, ref)
+            payload = storage.read(path)
+            if len(payload) > 2 * 1024 * 1024:
+                return []
+            atif = json.loads(payload)
+            if not isinstance(atif, dict) or not isinstance(atif.get("steps"), list):
+                return []
+            key = atif.get("trajectory_id")
+            if (
+                not isinstance(key, str)
+                or key in seen
+                or not isinstance(answers.get(key), str)
+            ):
+                return []
+            replies = [
+                step.get("content")
+                for step in atif["steps"]
+                if isinstance(step, dict) and step.get("role") == "assistant"
+            ]
+            if replies != [answers[key]] or not isinstance(atif.get("extra", {}), dict):
+                return []
+            seen.add(key)
+            records.append(
+                {
+                    "index": index,
+                    "name": PurePosixPath(path).name,
+                    "path": "/workspace" + path,
+                    "atif": atif,
+                }
+            )
+    except (EvaluationStorageMissingError, ValueError):
+        return []
+    return records
+
+
 def restore_default_atif_manifest(
     storage: EvaluationStorage, run_id: int, run: dict
 ) -> bool:
@@ -959,7 +1050,7 @@ def restore_default_atif_manifest(
         )
     except (EvaluationStorageMissingError, AttributeError, ValueError):
         return False
-    if not isinstance(paths, list) or not 1 <= len(paths) <= 50:
+    if not isinstance(paths, list) or not 1 <= len(paths) <= MAX_ATIF_PREVIEW_FILES:
         return False
     for path in paths:
         if not isinstance(path, str):
@@ -1100,6 +1191,39 @@ def validated_submission_script(
     return content
 
 
+def _check_sample_descriptor_paths(module: ast.Module) -> None:
+    """Catch direct file access on the runner's mapping before Studio submission."""
+    configs = {
+        target.id
+        for node in ast.walk(module)
+        if isinstance(node, ast.Assign)
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "echomind_read_runner_config"
+        for target in node.targets
+        if isinstance(target, ast.Name)
+    }
+    for call in ast.walk(module):
+        if not isinstance(call, ast.Call) or not call.args:
+            continue
+        if not isinstance(call.func, ast.Name) or call.func.id not in {"Path", "open"}:
+            continue
+        value = call.args[0]
+        if (
+            isinstance(value, ast.Subscript)
+            and isinstance(value.value, ast.Name)
+            and value.value.id in configs
+            and isinstance(value.slice, ast.Constant)
+            and value.slice.value == "sample_data"
+        ):
+            raise InvalidEvaluationScript(
+                f"Line {call.lineno}: sample_data from echomind_read_runner_config "
+                "is a descriptor, not a path. Pass it to echomind_load_samples. "
+                "Use evaluation_sample_source(descriptor) for a file path only "
+                "when it returns a nonempty string."
+            )
+
+
 def embed_evaluation_sample_loader(
     content: str, module: ast.Module, *, require_checkpoint_options: bool = False
 ) -> str:
@@ -1114,15 +1238,28 @@ def embed_evaluation_sample_loader(
         for node in nodes
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    for function in (
+    required = (
         echomind_load_samples,
         echomind_read_runner_config,
         echomind_openai_endpoint,
-    ):
-        name = function.__name__
-        if name in definitions or name not in calls:
-            raise InvalidEvaluationScript(f"Call the host-provided {name} directly")
+    )
+    names = [function.__name__ for function in required]
+    missing = [name for name in names if name not in calls]
+    redefined = [name for name in names if name in definitions]
+    if missing or redefined:
+        issues = []
+        if missing:
+            issues.append(
+                "Call the host-provided helpers directly: " + ", ".join(missing)
+            )
+        if redefined:
+            issues.append("Remove local helper definitions: " + ", ".join(redefined))
+        raise InvalidEvaluationScript(
+            ". ".join(issues)
+            + ". Submit the complete scorer, not a wrapper around another script."
+        )
 
+    _check_sample_descriptor_paths(module)
     if require_checkpoint_options and (
         echomind_checkpoint_options.__name__ not in calls
         or echomind_split_generation.__name__ in calls
@@ -1165,6 +1302,12 @@ def embed_evaluation_sample_loader(
         helpers = _EVAL_CHECKPOINT_HELPERS
     elif echomind_generation_matches.__name__ in calls:
         helpers = _EVAL_COMPARISON_HELPERS
+    if echomind_parse_numbered_xyxy.__name__ in calls:
+        if echomind_parse_numbered_xyxy.__name__ in definitions:
+            raise InvalidEvaluationScript(
+                "Remove the local definition of echomind_parse_numbered_xyxy"
+            )
+        helpers = (*helpers, echomind_parse_numbered_xyxy)
     loader = "\n".join(getsource(function) for function in helpers)
     lines.insert(header_end, "\n" + loader + "\n")
     return "".join(lines)
@@ -1174,6 +1317,9 @@ def authored_scoring_script(content: str) -> str:
     """Remove the injected runner helper block before sending a script for repair."""
     nodes = ast.parse(content, filename="score.py").body
     for functions in (
+        (*_EVAL_CHECKPOINT_HELPERS, echomind_parse_numbered_xyxy),
+        (*_EVAL_COMPARISON_HELPERS, echomind_parse_numbered_xyxy),
+        (*_EVAL_HOST_HELPERS, echomind_parse_numbered_xyxy),
         _EVAL_CHECKPOINT_HELPERS,
         _EVAL_COMPARISON_HELPERS,
         _EVAL_HOST_HELPERS,
@@ -1624,6 +1770,7 @@ class CheckpointEvaluation:
                                 self.storage,
                                 self.request.sample_data,
                                 frozen_reward=self.request.frozen_reward,
+                                init_baseline=init_baseline,
                             )
                             if require_sample_loader or self.request.frozen_reward
                             else {}
@@ -1844,6 +1991,73 @@ class CheckpointEvaluation:
                 client, status_changed, validate_html, copy_assets, defer_report
             )
 
+    def _report_atifs(
+        self,
+        client: PyroMindAPIClient,
+        run: dict,
+        result: dict,
+        manifest: dict,
+        rows: list[dict],
+    ) -> list[dict]:
+        """Return report examples or record why publication must wait."""
+        try:
+            records = client.evaluations.read_atifs(result["run_id"]).get("atifs", [])
+        except (TokenError, PyroMindAPIError) as error:
+            if isinstance(error, PyroMindAPIError) and (
+                error.status_code == 404
+                or (error.status_code == 400 and run.get("error_message"))
+            ):
+                try:
+                    restored = restore_default_atif_manifest(
+                        self.storage, result["run_id"], run
+                    )
+                except EvaluationStorageUnavailableError:
+                    restored = False
+                if restored:
+                    result.update(
+                        phase="waiting_report",
+                        reason="Recovered ATIF manifest at the registered path",
+                        recovered_atif_manifest=True,
+                    )
+                    return []
+            detail = evaluation_sdk_failure(error, "read_atifs")
+            http_status = detail.get("http_status")
+            business_code = str(detail.get("error_code"))
+            invalid_preview = http_status in {413, 422} or (
+                http_status == 400 and business_code in {"413", "422"}
+            )
+            records = []
+            if invalid_preview and result.get("scoring_verified") and rows:
+                records = _storage_atif_preview(
+                    self.storage, result["run_id"], manifest, rows
+                )
+            if records:
+                result["atif_source"] = "verified_run_storage"
+            else:
+                reason = "Platform ATIF read failed"
+                if http_status == 404:
+                    reason = "ATIF not available"
+                    detail.pop("error", None)
+                elif http_status == 400 and run.get("error_message"):
+                    reason = "The run finished without a readable ATIF"
+                    detail.pop("error", None)
+                elif invalid_preview:
+                    reason = "Invalid or oversized ATIF preview"
+                    detail.pop("error", None)
+                result.update(phase="waiting_report", reason=reason, **detail)
+                return []
+        metrics_source = (
+            f"/workspace/evaluations/output/runs/{result['run_id']}/metrics.json"
+        )
+        records = [record for record in records if record.get("path") != metrics_source]
+        if not records or not all(
+            isinstance(r.get("atif"), dict) and isinstance(r["atif"].get("steps"), list)
+            for r in records
+        ):
+            result.update(phase="waiting_report", reason="ATIF not available")
+            return []
+        return records
+
     def _inspect(
         self,
         client: PyroMindAPIClient,
@@ -1893,7 +2107,12 @@ class CheckpointEvaluation:
             }
             write_receipt(self.receipt, result)
             return result
-        if state.get("reason") == "Platform Eval Run lookup failed":
+        # An earlier ATIF read can also leave a 401 in the persisted receipt.
+        # Only a rejection from this inspection should invalidate its key.
+        if (
+            state.get("reason") == "Platform Eval Run lookup failed"
+            or state.get("http_status") == 401
+        ):
             for field in (
                 "reason",
                 "stage",
@@ -1909,6 +2128,10 @@ class CheckpointEvaluation:
             "live": run.get("live"),
         }
         result.pop("scoring_verified", None)
+        result.pop("atif_source", None)
+        # Keep the previous publication proof in state for a PATCH retry.
+        if (state.get("platform_html_update_error") or {}).get("http_status") == 401:
+            result.pop("platform_html_update_error", None)
         for field in ("workflow_id", "task_id"):
             if run.get(field):
                 result[field] = run[field]
@@ -1930,70 +2153,6 @@ class CheckpointEvaluation:
             if status_changed:
                 status_changed(result.copy())
 
-        try:
-            records = client.evaluations.read_atifs(state["run_id"]).get("atifs", [])
-        except (TokenError, PyroMindAPIError) as error:
-            if isinstance(error, PyroMindAPIError) and (
-                error.status_code == 404
-                or (error.status_code == 400 and run.get("error_message"))
-            ):
-                try:
-                    restored = restore_default_atif_manifest(
-                        self.storage, state["run_id"], run
-                    )
-                except EvaluationStorageUnavailableError:
-                    restored = False
-                if restored:
-                    result.update(
-                        phase="waiting_report",
-                        reason="Recovered ATIF manifest at the registered path",
-                        recovered_atif_manifest=True,
-                    )
-                    write_receipt(self.receipt, result)
-                    return result
-            detail = evaluation_sdk_failure(error, "read_atifs")
-            http_status = detail.get("http_status")
-            reason = "Platform ATIF read failed"
-            if http_status == 404:
-                reason = "ATIF not available"
-                detail.pop("error", None)
-            elif http_status == 400 and run.get("error_message"):
-                reason = "The run finished without a readable ATIF"
-                detail.pop("error", None)
-            elif http_status in {413, 422}:
-                reason = (
-                    "Platform ATIF output exceeds limits or has an invalid manifest"
-                )
-                detail.pop("error", None)
-            result.update(phase="waiting_report", reason=reason, **detail)
-            write_receipt(self.receipt, result)
-            return result
-        metrics_source = (
-            f"/workspace/evaluations/output/runs/{state['run_id']}/metrics.json"
-        )
-        records = [record for record in records if record.get("path") != metrics_source]
-        if not records or not all(
-            isinstance(r.get("atif"), dict) and isinstance(r["atif"].get("steps"), list)
-            for r in records
-        ):
-            result.update(phase="waiting_report", reason="ATIF not available")
-            write_receipt(self.receipt, result)
-            return result
-
-        # The placeholder and scoring script are internal. Deliver the finished
-        # report through the Storage port under a visible, run-scoped prefix.
-        output = f"/evaluations/reports/run-{state['run_id']}"
-        html_path = output + "/report.html"
-        layout = report_layout(self.request.layout, records)
-        metrics = []
-        for record in records:
-            metrics.append(
-                {
-                    "index": record.get("index"),
-                    "name": record.get("name"),
-                    "eval": (record["atif"].get("extra") or {}).get("eval") or {},
-                }
-            )
         try:
             manifest = read_run_output_manifest(self.storage, state["run_id"])
             expected = state.get("expected_sample_count") or declared_sample_count(
@@ -2085,6 +2244,25 @@ class CheckpointEvaluation:
                     )
                     write_receipt(self.receipt, result)
                     return result
+            records = self._report_atifs(client, run, result, manifest, rows)
+            if not records:
+                write_receipt(self.receipt, result)
+                return result
+
+            # The placeholder and scoring script are internal. Deliver the finished
+            # report through the Storage port under a visible, run-scoped prefix.
+            output = f"/evaluations/reports/run-{state['run_id']}"
+            html_path = output + "/report.html"
+            layout = report_layout(self.request.layout, records)
+            metrics = []
+            for record in records:
+                metrics.append(
+                    {
+                        "index": record.get("index"),
+                        "name": record.get("name"),
+                        "eval": (record["atif"].get("extra") or {}).get("eval") or {},
+                    }
+                )
             storage_assets, missing_assets = stage_report_assets(
                 client,
                 self.storage,

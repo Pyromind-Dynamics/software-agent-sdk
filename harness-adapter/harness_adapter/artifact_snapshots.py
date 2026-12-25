@@ -14,6 +14,7 @@ import httpx
 
 from pyromind_common.tools.pyromind_dataset.definition import (
     StorageReadError,
+    StorageTransfer,
     _default_storage_base_url,
     _extract_api_data,
     download_file_from_pyromind,
@@ -62,13 +63,19 @@ class PlatformArtifactSnapshots:
             if value
         }
 
-    def _download(self, reference: str, context: RequestContext) -> bytes:
+    def _download(
+        self,
+        reference: str,
+        context: RequestContext,
+        transfer: StorageTransfer | None = None,
+    ) -> bytes:
         return download_file_from_pyromind(
             storage_path=to_storage_api_path(reference),
             storage_base_url=_default_storage_base_url(),
             headers=self._headers(context),
             timeout=60,
             max_bytes=32 * 1024 * 1024,
+            transfer=transfer,
         )
 
     def save(
@@ -80,6 +87,18 @@ class PlatformArtifactSnapshots:
             return SnapshotResult(
                 storage_ref=storage_path(source.storage_ref), reference_only=True
             )
+        with httpx.Client() as portal, httpx.Client() as objects:
+            return self._save_snapshot(
+                source, target, context, StorageTransfer(portal, objects)
+            )
+
+    def _save_snapshot(
+        self,
+        source: SnapshotSource,
+        target: str,
+        context: RequestContext,
+        transfer: StorageTransfer,
+    ) -> SnapshotResult:
         receipt = self.staging.path(target + "/manifest.json", context)
         if receipt.exists():
             result = SnapshotResult.model_validate_json(receipt.read_text())
@@ -96,7 +115,9 @@ class PlatformArtifactSnapshots:
             temporary.parent.mkdir(parents=True)
             try:
                 with _snapshot_step("source_download"):
-                    temporary.write_bytes(self._download(source.storage_ref, context))
+                    temporary.write_bytes(
+                        self._download(source.storage_ref, context, transfer)
+                    )
                 with _snapshot_step("local_snapshot"):
                     result = self.staging.save(
                         SnapshotSource(storage_ref=temporary_ref), target, context
@@ -118,6 +139,7 @@ class PlatformArtifactSnapshots:
                 storage_base_url=_default_storage_base_url(),
                 headers=self._headers(context),
                 timeout=60,
+                transfer=transfer,
             )
 
         with _snapshot_step("upload"):
@@ -129,9 +151,21 @@ class PlatformArtifactSnapshots:
                 for path in content:
                     upload(path)
             upload(root / "files.json")
-            upload(receipt)
-        with _snapshot_step("verification"):
-            self.verify(result, context)
+        if len(content) == 1:
+            # All object names come from verified local staging. The remote
+            # index and the content must both match before the version is ready.
+            name = content[0].relative_to(root / "content").as_posix()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                receipt_write = pool.submit(upload, receipt)
+                with _snapshot_step("verification"):
+                    self.verify(result, context, transfer=transfer, single=(pool, name))
+                with _snapshot_step("receipt_wait"):
+                    receipt_write.result()
+        else:
+            with _snapshot_step("receipt"):
+                upload(receipt)
+            with _snapshot_step("verification"):
+                self.verify(result, context, transfer=transfer)
         return result
 
     @staticmethod
@@ -141,9 +175,13 @@ class PlatformArtifactSnapshots:
         return str(PurePosixPath(result.manifest_ref).parent)
 
     def _manifest(
-        self, root: str, result: SnapshotResult, context: RequestContext
+        self,
+        root: str,
+        result: SnapshotResult,
+        context: RequestContext,
+        transfer: StorageTransfer | None = None,
     ) -> dict[str, str]:
-        files = json.loads(self._download(root + "/files.json", context))
+        files = json.loads(self._download(root + "/files.json", context, transfer))
         if (
             not isinstance(files, dict)
             or not files
@@ -157,12 +195,16 @@ class PlatformArtifactSnapshots:
         return files
 
     def _verify_files(
-        self, root: str, files: dict[str, str], context: RequestContext
+        self,
+        root: str,
+        files: dict[str, str],
+        context: RequestContext,
+        transfer: StorageTransfer | None = None,
     ) -> None:
         def verify_file(name: str) -> None:
             digest = files[name]
             actual = hashlib.sha256(
-                self._download(root + "/content/" + name, context)
+                self._download(root + "/content/" + name, context, transfer)
             ).hexdigest()
             if actual != digest:
                 raise ValueError("snapshot missing or content digest changed")
@@ -174,9 +216,26 @@ class PlatformArtifactSnapshots:
             for name in files:
                 verify_file(name)
 
-    def verify(self, result: SnapshotResult, context: RequestContext) -> None:
+    def verify(
+        self,
+        result: SnapshotResult,
+        context: RequestContext,
+        *,
+        transfer: StorageTransfer | None = None,
+        single: tuple[ThreadPoolExecutor, str] | None = None,
+    ) -> None:
         root = self._snapshot_root(result)
-        self._verify_files(root, self._manifest(root, result, context), context)
+        if single is not None:
+            pool, name = single
+            pending = pool.submit(
+                self._download, root + "/content/" + name, context, transfer
+            )
+            files = self._manifest(root, result, context, transfer)
+            if files != {name: hashlib.sha256(pending.result()).hexdigest()}:
+                raise ValueError("snapshot missing or content digest changed")
+            return
+        files = self._manifest(root, result, context, transfer)
+        self._verify_files(root, files, context, transfer)
 
     def verify_reference(self, storage_ref: str, context: RequestContext) -> None:
         path = PurePosixPath(to_storage_api_path(storage_ref))

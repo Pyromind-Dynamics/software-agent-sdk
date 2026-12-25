@@ -347,6 +347,19 @@ def test_dataset_studio_saves_its_accepted_project_receipt(
     assert len(studio_http.requests) == 1
 
 
+def test_project_task_out_id_corrects_train_kind_without_falling_back(monkeypatch):
+    args: dict = dict(project_id="project", task_id="train", attempt=1)
+    entry = {**args, "out_ids": {"workflow_run": "private-signed-address"}}
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    with pytest.raises(ValueError, match="task_kind='workflow_run'") as failure:
+        project_task_out_id(**args, task_kind="train_run")
+    assert "private-signed-address" not in str(failure.value)
+    assert (
+        project_task_out_id(**args, task_kind="workflow_run")
+        == "private-signed-address"
+    )
+
+
 def test_project_task_out_id_explains_offline_context(monkeypatch):
     monkeypatch.delenv("PYROMIND_PROJECT_EXECUTIONS", raising=False)
     with pytest.raises(ValueError, match="mode=platform.*sdk_local"):
@@ -693,6 +706,8 @@ def _inference_graph(output="/workspace/datasets/eval/run with spaces"):
         "missing_prompt",
         "blank_prompt",
         "other_context",
+        "run_as_address",
+        "no_init_address",
         "nested",
         "scoped_runs",
         "custom_staging_root",
@@ -797,14 +812,25 @@ def test_sdk_saves_only_the_accepted_prepare_init(
         assert not studio_http.requests
         assert not receipt.exists()
         return
+    if scenario == "no_init_address":
+        monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", "{}")
+        with pytest.raises(ValueError, match="cannot receive callbacks"):
+            submit_workflow(direct_sdk, graph, out_id=run)
+        assert not studio_http.requests and not receipt.exists()
+        return
+    address = "other" if scenario == "other_context" else "signed-init"
     task = submit_workflow(
         direct_sdk,
         graph,
-        out_id="other" if scenario == "other_context" else "signed-init",
+        out_id=run if scenario == "run_as_address" else address,
         init_purpose="evaluation_only" if scored else "training_plan",
         init_task_prompt=prompt if scored else None,
     )
     assert task.task_id == "2659" and len(studio_http.requests) == 1
+    if scenario == "run_as_address":
+        assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+            {"out_id": "signed-init"}
+        ]
     if scenario == "prior_score" or scenario.startswith("restart_"):
         assert json.loads(receipt.read_bytes()) == previous
         if scenario == "restart_conflict":
@@ -2535,6 +2561,52 @@ def test_sdk_local_dsl_rejection_never_submits_the_receipt(
     assert rejected.value.report.stage == "dsl_validation"
     assert rejected.value.report.errors[0].dsl_line == 1
     assert not studio_http.requests
+
+
+@pytest.mark.parametrize("directory", [None, "/workspace/train"])
+def test_grpo_reader_probe_never_claims_train(
+    studio_http, direct_sdk, monkeypatch, tmp_path, directory
+):
+    entry = {
+        "project_id": "p",
+        "task_id": "train",
+        "attempt": 1,
+        "out_ids": {"workflow_run": "train", "workflow_debug": "bound"},
+        "requires_checkpoint_watch": True,
+        "checkpoint_directory": directory,
+    }
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    monkeypatch.setenv("PYROMIND_TASK_CONTEXTS", '{"workflow_debug":"debug"}')
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    workflow = {
+        "name": "check",
+        "id": "probe",
+        "nodes": [
+            {
+                "id": "v",
+                "data": {"nodeType": "ModelValidateGRPODataloaderNode", "config": {}},
+            }
+        ],
+        "edges": [],
+    }
+    with pytest.raises(ValueError, match="workflow_debug"):
+        submit_workflow(direct_sdk, workflow, out_id="train")
+    document = json.dumps(prepare_debug_workflow(workflow)).encode()
+    path = tmp_path / f"{hashlib.sha256(document).hexdigest()}.json"
+    path.write_bytes(document)
+    budget = DebugBudget()
+    with pytest.raises(ValueError, match="cannot use Train"):
+        submit_validated_workflow(direct_sdk, path, out_id="bound", budget=budget)
+    assert not studio_http.requests and not budget.accepted
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "42", "name": "check", "status": "Pending"}})
+    )
+    submit_validated_workflow(direct_sdk, path, out_id="debug", budget=budget)
+    assert budget.accepted == 1 and len(studio_http.requests) == 1
+    assert studio_http.requests[0][1]["workflow"]["execution_argos"] == [
+        {"out_id": "debug"},
+        {"execution_mode": "test"},
+    ]
 
 
 def test_receipt_integrity_and_debug_are_checked_before_create(

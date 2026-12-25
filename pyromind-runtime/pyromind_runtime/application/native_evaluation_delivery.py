@@ -17,6 +17,7 @@ from pyromind_runtime.application.model_artifact_bindings import (
 )
 from pyromind_runtime.application.model_evaluation_plan import (
     checkpoint_eval_tasks,
+    checkpoint_evaluation_task,
     checkpoint_selection_validation,
     checkpoint_training_validation,
     checkpoint_validation_source,
@@ -313,6 +314,37 @@ def current_evaluation_runs(
     return runs
 
 
+def checkpoint_submission_task(
+    project: ProjectView,
+    bindings: dict[str, str],
+    runs: dict[str, ExperimentExecutionView],
+    node: str,
+    training_run: str | None,
+    sample_data: str | None,
+) -> ExperimentTask | None:
+    """Watch records use a stage ID, which can be shared by SFT and RL."""
+    # Preserve exact and unique IDs. The caller always checks the attempt
+    # and the resolved model and dataset against the selected task.
+    task = evaluation_task(project, set(bindings), node)
+    if task is not None or any(item.id == node for item in project.plan.tasks):
+        return task
+    sources = {
+        source
+        for source in bindings.values()
+        if source in runs and runs[source].run_id == training_run
+    }
+    if len(sources) != 1:
+        return None
+    return checkpoint_evaluation_task(
+        project,
+        bindings,
+        node,
+        next(iter(sources)),
+        node_id=node,
+        sample_data=sample_data,
+    )
+
+
 def evaluation_task(
     project: ProjectView, required: set[str], node: str
 ) -> ExperimentTask | None:
@@ -462,7 +494,22 @@ def completed_model_evaluations(
                 continue
         required = checkpoint_tasks if checkpoint else model_tasks
         standalone = model_tasks - checkpoint_tasks.keys()
-        task = evaluation_task(project, model_tasks, row["node"])
+        task = (
+            tasks.get(row["node"])
+            if checkpoint
+            else evaluation_task(project, model_tasks, row["node"])
+        )
+        if checkpoint and task is None:
+            task = checkpoint_submission_task(
+                project,
+                checkpoint_tasks,
+                runs,
+                row["node"],
+                config.get("training_run"),
+                config.get("sample_data"),
+            )
+            if task is None:
+                continue
         if (
             task is not None
             and task.id in model_tasks
@@ -519,8 +566,9 @@ def completed_model_evaluations(
                 continue
             latest[task.id] = row
             continue
-        task = tasks.get(row["node"])
-        if task is None or (checkpoint and task.id not in required):
+        if not checkpoint:
+            task = tasks.get(row["node"])
+        if task is None:
             candidates = [
                 task
                 for task in tasks.values()

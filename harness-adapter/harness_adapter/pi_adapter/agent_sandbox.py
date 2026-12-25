@@ -86,6 +86,10 @@ class AgentSandboxUnavailable(SandboxEndpointError):
     code = "agent_sandbox_unavailable"
 
 
+class _WorkspaceFull(AgentSandboxUnavailable):
+    """A confirmed capacity error, before tool execution."""
+
+
 class _StartFailed(AgentSandboxUnavailable):
     def __init__(self, sandbox: AgentSandbox) -> None:
         self.sandbox = sandbox
@@ -108,7 +112,8 @@ def _failure_reason(error: Exception) -> str:
         fields = " ".join(f"{k}={v}" for k, v in error.diagnostic.items())
         return f"{reason} {fields}"
     if isinstance(error, AgentSetupCommandError):
-        return f"{reason} exit_code={error.exit_code}"
+        storage = f" storage_error={error.storage_error}" if error.storage_error else ""
+        return f"{reason} exit_code={error.exit_code}{storage}"
     return reason
 
 
@@ -127,8 +132,20 @@ def _preparation_failure(
         detail,
         origin.tb_frame.f_code.co_name if origin else None,
     )
-    return AgentSandboxUnavailable(
-        f"sandbox_id={sandbox_id} Agent sandbox preparation failed ({detail})"
+    hint = ""
+    if (
+        stage == "workspace"
+        and isinstance(error, AgentSetupCommandError)
+        and error.storage_error
+    ):
+        hint = (
+            " Workspace setup blocked by storage capacity or quota. "
+            "The requested tool did not start. Stop sandbox calls until storage "
+            "is available. Preserve existing files and report the storage error."
+        )
+    failure = _WorkspaceFull if hint else AgentSandboxUnavailable
+    return failure(
+        f"sandbox_id={sandbox_id} Agent sandbox preparation failed ({detail}){hint}"
     )
 
 
@@ -337,6 +354,7 @@ class AgentSandboxExecutionManager:
         self._roots = resource_roots
         self._client_factory = client_factory
         self._bindings: dict[str, _Binding] = {}
+        self._capacity_failures: dict[str, tuple[str, str, str, float, str]] = {}
         self._prewarms: dict[str, asyncio.Task[None]] = {}
         self._idle_seconds = max(
             0, int(os.getenv("PYROMIND_AGENT_SANDBOX_IDLE_PAUSE_SECONDS", "600"))
@@ -669,6 +687,20 @@ class AgentSandboxExecutionManager:
         key = context.conversation_id
         record = _record(context, files)
         fingerprint = _credential_fingerprint(context)
+        # Sibling tools share the same failed setup under the session lock.
+        # Recheck immediately for an explicit refresh or a new turn/attachment.
+        failure = self._capacity_failures.get(key)
+        active = files.load_inflight() or {}
+        run_id = active.get("run_id")
+        if failure:
+            if (
+                not refresh
+                and replace_id is None
+                and failure[:3] == (run_id, record.get("attachment_id"), fingerprint)
+                and monotonic() < failure[3]
+            ):
+                raise _WorkspaceFull(failure[4])
+            self._capacity_failures.pop(key, None)
         pending = files.load_pending_sandbox_staging()
         cached = self._bindings.get(key)
         if (
@@ -715,9 +747,24 @@ class AgentSandboxExecutionManager:
                     record.pop("pending_create")
                     files.save_sandbox(record)
                 raise
-        workspace = await self._connect_workspace(
-            key, client, current, activity, pending
-        )
+        try:
+            workspace = await self._connect_workspace(
+                key, client, current, activity, pending
+            )
+        except _WorkspaceFull as exc:
+            if isinstance(run_id, str) and run_id:
+                now = monotonic()
+                self._capacity_failures = {
+                    k: v for k, v in self._capacity_failures.items() if v[3] > now
+                }
+                self._capacity_failures[key] = (
+                    run_id,
+                    attachment_id,
+                    fingerprint,
+                    now + 45,
+                    str(exc),
+                )
+            raise
         ready = _record(context, files)
         if ready.get("pending_create", ready).get("sandbox_id") != current.id:
             raise AgentSandboxUnavailable("Sandbox changed during preparation")

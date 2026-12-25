@@ -242,6 +242,7 @@ async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
     )
     assert result["is_error"] and result["details"]["valid"] is False
     assert result["details"]["available_resources"][0]["max_gpu_count"] == 4
+    assert {"dsl_structure", "resources"} <= result["details"]["timings_ms"].keys()
     assert len(calls) == 2 and calls[-1].endswith("/resources/validate")
     assert "single_node_options" not in validation_tool_spec()["description"]
     assert "same machine" in validation_tool_spec()["description"]

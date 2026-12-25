@@ -36,6 +36,7 @@ from pyromind_common.platform.evaluation_jobs import (
     report_media_paths,
     restore_default_atif_manifest,
     sample_ids_digest,
+    source_sample_evidence,
     source_sample_examples,
     source_sample_identity,
     stage_report_assets,
@@ -305,11 +306,85 @@ def test_sample_identity_digest_is_sorted_utf8_json_not_an_ordered_digest():
     assert sample_ids_digest([rows[0], rows[0]]) is None
 
 
+def test_checkpoint_uses_the_init_id_mapping_only_on_the_same_dataset(environment):
+    request, storage, create, client = environment
+    raw = storage["/data/valid.jsonl"] = (
+        b'{"id":"shared","question":1}\n{"id":"shared","question":2}\n'
+    )
+    expected = sample_ids_digest([{"id": "1"}, {"id": "2"}])
+    baseline = {
+        "dataset_sha256": hashlib.sha256(raw).hexdigest(),
+        "id_field": "question",
+        "sample_ids_sha256": expected,
+        "num_samples": 2,
+    }
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+        "options = echomind_checkpoint_options(config, len(rows))"
+    )
+    state = create(request).submit(
+        client, source, require_sample_loader=True, init_baseline=baseline
+    )
+    assert state["expected_sample_ids_sha256"] == expected
+    evidence, _ = source_sample_evidence(
+        storage, request.sample_data, init_baseline=baseline
+    )
+    assert evidence["expected_sample_ids_sha256"] == expected
+    storage["/data/valid.jsonl"] = raw + b"\n"
+    changed, _ = source_sample_evidence(
+        storage, request.sample_data, init_baseline=baseline
+    )
+    assert changed["expected_sample_ids_sha256"] is None
+
+
+@pytest.mark.parametrize("access", ["Path", "open"])
+def test_runner_descriptor_is_not_a_file_path(environment, access):
+    request, _, create, client = environment
+    work = create(request)
+    script = (
+        "from pathlib import Path\n"
+        "cfg = echomind_read_runner_config('config.json')\n"
+        "echomind_load_samples(cfg['sample_data'])\n"
+        "echomind_openai_endpoint(cfg)\n"
+    )
+    with pytest.raises(InvalidEvaluationScript, match="evaluation_sample_source"):
+        work.submit(
+            client, script + f"{access}(cfg['sample_data'])", require_sample_loader=True
+        )
+    client.evaluations.create_job.assert_not_called()
+    assert executable_evaluation_script(
+        script
+        + "path = evaluation_sample_source(cfg['sample_data'])\nif path: Path(path)",
+        require_sample_loader=True,
+    )
+
+
 def test_missing_dataset_loader_is_rejected_before_creating_platform_job(environment):
     request, _, create, client = environment
     work = create(request)
-    with pytest.raises(InvalidEvaluationScript, match="echomind_load_samples"):
+    with pytest.raises(InvalidEvaluationScript) as error:
         work.submit(client, "print('no dataset reader')", require_sample_loader=True)
+    for name in (
+        "echomind_load_samples",
+        "echomind_read_runner_config",
+        "echomind_openai_endpoint",
+    ):
+        assert name in str(error.value)
+    with pytest.raises(InvalidEvaluationScript) as mixed:
+        work.submit(
+            client,
+            "def echomind_load_samples(data): return data\n"
+            "echomind_load_samples([])\nechomind_openai_endpoint({})",
+            require_sample_loader=True,
+        )
+    assert (
+        "Call the host-provided helpers directly: echomind_read_runner_config"
+        in str(mixed.value)
+    )
+    assert "Remove local helper definitions: echomind_load_samples" in str(mixed.value)
+    assert "echomind_openai_endpoint" not in str(mixed.value)
     with pytest.raises(InvalidEvaluationScript, match="echomind_read_runner_config"):
         work.submit(client, "echomind_load_samples([])", require_sample_loader=True)
     client.evaluations.create_job.assert_not_called()
@@ -885,6 +960,25 @@ def test_terminal_run_needs_readable_atif(environment):
     )
 
 
+@pytest.mark.parametrize("count", [50, 51])
+def test_restore_atif_manifest_respects_preview_limit(environment, count):
+    _, storage, _, _ = environment
+    output = "/evaluations/output/runs/8"
+    default = output + "/trajectory.atif.json"
+    run = {
+        "result_atif_source": "job_input",
+        "result_atif_path": f"/workspace{default}",
+    }
+    paths = [f"/workspace{output}/atif/{i}/atif.json" for i in range(count)]
+    manifest = json.dumps({"atif_files": paths}).encode()
+    storage[output + "/atif_manifest.json"] = manifest
+    assert restore_default_atif_manifest(storage, 8, run) is (count == 50)
+    if count == 50:
+        assert storage[default] == manifest
+    else:
+        assert default not in storage
+
+
 def test_succeeded_run_recovers_its_default_manifest_after_platform_fallback(
     environment,
 ):
@@ -1186,6 +1280,27 @@ def test_sdk_baseline_imports_all_predictions_beyond_preview(
     assert baseline and baseline.sample_ids == ("first", "second")
     assert baseline.request.dataset_path == "/data/baseline.jsonl"
     assert b"answer 2" in storage[f"{report}/predictions.jsonl"]
+
+
+def test_atif_retry_drops_stale_401_while_waiting_for_data(environment):
+    request, _, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.side_effect = [
+        TokenError("token exchange rejected (HTTP 401)"),
+        {"atifs": []},
+    ]
+    assert work.inspect(client)["http_status"] == 401
+    waiting = work.inspect(client)
+    assert waiting["phase"] == "waiting_report"
+    assert waiting["reason"] == "ATIF not available"
+    assert "http_status" not in waiting
+    assert work.read() == waiting
+    client.evaluations.create_run.assert_called_once()
 
 
 @pytest.mark.parametrize("http_status", [400, 404])
@@ -2249,6 +2364,109 @@ def test_checkpoint_comparison_uses_baseline_only_for_matching_samples(
     assert load_checkpoint_baseline(storage, reference, reports) is None
 
 
+def test_scored_init_keeps_pass_rate_and_rejects_changed_data_with_same_ids():
+    path = "/init/metrics.json"
+    storage = Storage({path: b'{"total":2,"pass_rate":0.5,"mean_overall_score":0.6}'})
+    reference = {
+        "metrics_path": path,
+        "num_samples": 2,
+        "dataset_sha256": "original",
+        "sample_ids_sha256": "ids",
+    }
+    report = {
+        "status": "completed",
+        "verified_sample_ids_sha256": "ids",
+        "dataset_sha256": "original",
+    }
+    result = load_checkpoint_baseline(storage, reference, [report])
+    assert result and {m["label"]: m["value"] for m in result["metrics"]} == {
+        "evaluated_samples": 2,
+        "pass_rate": 0.5,
+        "mean_overall_score": 0.6,
+    }
+    report["dataset_sha256"] = "changed"
+    assert load_checkpoint_baseline(storage, reference, [report]) is None
+
+
+@pytest.mark.parametrize("case_sensitive,expected", [(True, 0.5), (False, 1.0)])
+def test_unscored_init_is_scored_offline_only_with_matching_evidence(
+    case_sensitive, expected
+):
+    raw = (
+        b'{"id":"a","prediction":" yes ","sample":{"key":"a","truth":"YES"}}\n'
+        b'{"id":"b","prediction":"NO","sample":{"key":"b","truth":"NO"}}\n'
+    )
+    checksum = hashlib.sha256(raw).hexdigest()
+    ids = sample_ids_digest([{"id": "a"}, {"id": "b"}])
+    reference = {
+        "metrics_path": "/init/metrics.json",
+        "predictions_sha256": checksum,
+        "sample_ids_sha256": ids,
+        "dataset_sha256": "fixed",
+        "num_samples": 2,
+        "id_field": "key",
+    }
+    path = "/evaluations/output/runs/42/predictions.jsonl"
+    storage = Storage(
+        {
+            "/init/report.json": json.dumps(
+                {
+                    "status": "succeeded",
+                    "scoring_status": "unscored",
+                    "predictions_sha256": checksum,
+                }
+            ).encode(),
+            "/init/predictions.jsonl": raw,
+            path: b'{"id":"b","prediction":"NO"}\n{"id":"a","prediction":"YES"}\n',
+        }
+    )
+    rule = {
+        "metric": "accuracy",
+        "reference_field": "truth",
+        "case_sensitive": case_sensitive,
+    }
+    report = {
+        "status": "completed",
+        "verified_execution": {"run_id": 42},
+        "predictions_path": "/workspace" + path,
+        "verified_sample_ids_sha256": ids,
+        "dataset_sha256": "fixed",
+        "metrics": {"accuracy": 1.0, "exact_match_rule": rule},
+    }
+    before = storage.copy()
+    result = load_checkpoint_baseline(storage, reference, [report])
+    assert result and result["predictions_sha256"] == checksum
+    assert {m["label"]: m["value"] for m in result["metrics"]} == {
+        "evaluated_samples": 2,
+        "accuracy": expected,
+    }
+    assert storage == before
+    other_rule = {**rule, "case_sensitive": not case_sensitive}
+    other = {**report, "metrics": {"accuracy": 1.0, "exact_match_rule": other_rule}}
+    assert load_checkpoint_baseline(storage, reference, [report, other]) is None
+    for change in (
+        {"dataset_sha256": "another"},
+        {"verified_sample_ids_sha256": None},
+        {"verified_execution": {"run_id": 43}},
+        {"metrics": {"accuracy": 1.0}},
+        {"metrics": {"accuracy": 0.5, "exact_match_rule": rule}},
+        {
+            "metrics": {
+                "accuracy": 1.0,
+                "exact_match_rule": {**rule, "reference_field": "missing"},
+            }
+        },
+    ):
+        assert (
+            load_checkpoint_baseline(storage, reference, [{**report, **change}]) is None
+        )
+    storage[path] = b'{"id":"a","prediction":"YES"}\n' * 2
+    assert load_checkpoint_baseline(storage, reference, [report]) is None
+    storage[path] = before[path]
+    storage["/init/predictions.jsonl"] = raw + b"\n"
+    assert load_checkpoint_baseline(storage, reference, [report]) is None
+
+
 @pytest.mark.parametrize(
     ("declared_type", "base_type", "loader"),
     [
@@ -2470,6 +2688,44 @@ def frozen_eval(environment, tmp_path):
     worker: dict[str, Any] = {"__name__": "test_worker"}
     exec(script, worker)
     return work, worker, state, binding
+
+
+@pytest.mark.parametrize("count", [50, 51])
+def test_frozen_eval_caps_both_atif_previews_without_sampling_scores(
+    frozen_eval, tmp_path, count
+):
+    _, worker, _, binding = frozen_eval
+    dataset = tmp_path / "valid.jsonl"
+    dataset.write_text(
+        "".join(
+            json.dumps({"id": str(i), "user_prompt": "Check", "gt": "one"}) + "\n"
+            for i in range(count)
+        )
+    )
+    root = tmp_path / "run"
+    config = {
+        "output_path": str(root),
+        "atif_output_path": str(root / "trajectory.atif.json"),
+        "runner_result_path": str(root / ".runner" / "result.json"),
+        "sample_data": {"dataset": {"path": str(dataset)}},
+        "openai_endpoint": "http://eval.invalid/v1",
+    }
+    worker["api"] = lambda base, route, controls, payload=None: (
+        {"data": [{"id": "model"}]}
+        if route == "/models"
+        else {"choices": [{"message": {"content": "one"}}]}
+    )
+    worker["run"](config, binding, tmp_path)
+    manifest = json.loads((root / "trajectory.atif.json").read_text())
+    result = json.loads((root / ".runner" / "result.json").read_text())
+    preview = result["result_atif_paths"]
+    assert len(preview) == len(set(preview)) == 50
+    assert manifest["atif_files"] == [str(root / ref) for ref in preview]
+    assert all((root / ref).is_file() for ref in preview)
+    assert len(list(root.glob("atif/*/atif.json"))) == count
+    assert len((root / "predictions.jsonl").read_text().splitlines()) == count
+    metrics = json.loads((root / "metrics.json").read_text())
+    assert result["num_samples"] == metrics["num_samples"] == count
 
 
 @pytest.mark.parametrize("tamper", [None, "dataset_sha256", "mean_overall_score"])
@@ -3061,6 +3317,10 @@ def test_checkpoint_never_guesses_init_generation(environment):
     storage[path] = json.dumps(config).encode()
     assert _init_generation(storage, baseline, "b" * 64) is None
     assert _init_generation(storage, baseline, sha) == config["generation"]
+    storage[path] = json.dumps(
+        {"mode": "agent_rubric", "generation": config["generation"]}
+    ).encode()
+    assert _init_generation(storage, baseline, sha) == config["generation"]
     for replacement in (
         {"baseline_dataset_sha256": "b" * 64},
         {"mode": "other"},
@@ -3386,3 +3646,196 @@ def test_completed_report_upgrade_cannot_replace_scoring(tmp_path):
     assert store.terminal_receipt(key) == old
     store.record(key, new)
     assert store.terminal_receipt(key) == new
+
+
+def test_numbered_xyxy_runner_and_repair_round_trip():
+    from pyromind_common.platform.evaluation_jobs import authored_scoring_script
+
+    source = """def main(config_path, text):
+    config = echomind_read_runner_config(config_path)
+    samples = echomind_load_samples(config["sample_data"])
+    endpoint = echomind_openai_endpoint(config)
+    return echomind_parse_numbered_xyxy(text, ("open", "pin-hole"), "无缺陷模板")
+"""
+    script = executable_evaluation_script(source, require_sample_loader=True)
+    assert authored_scoring_script(script) == source
+    assert (
+        executable_evaluation_script(
+            script, require_sample_loader=True, replace_embedded_loader=True
+        )
+        == script
+    )
+    for helper in ("echomind_checkpoint_options", "echomind_generation_matches"):
+        combined = source.replace(
+            "    return echomind_parse",
+            f"    {helper}(config, len(samples))\n    return echomind_parse",
+        )
+        executable = executable_evaluation_script(
+            combined,
+            require_sample_loader=True,
+            require_checkpoint_options=helper == "echomind_checkpoint_options",
+        )
+        assert authored_scoring_script(executable) == combined
+        assert executable.count("def echomind_parse_numbered_xyxy(") == 1
+        assert executable.count(f"def {helper}(") == 1
+    namespace = {}
+    exec(script, namespace)
+    parse = namespace["echomind_parse_numbered_xyxy"]
+    args = (("open", "pin-hole"), "无缺陷模板")
+    gold = (
+        "0. open xyxy=[186.00, 401.00, 227.00, 428.00]\r\n"
+        "1. pin-hole xyxy=[567.00, 320.00, 598.00, 347.00]\r\n"
+    )
+    prediction = "1. open xyxy=[186,401,227,428]\n2. pin-hole xyxy=[567,320,598,347]"
+    assert (
+        parse(gold, *args)
+        == parse(prediction, *args)
+        == (
+            [("open", 186, 401, 227, 428), ("pin-hole", 567, 320, 598, 347)],
+            False,
+            [],
+        )
+    )
+    assert parse("无缺陷模板\n", *args) == ([], True, [])
+    assert (
+        parse(gold, *args, first_index=1)[2][0]["reason"] == "incorrect_sequence_number"
+    )
+    for wrong, reason in (
+        (gold.replace("186.00", "186.01"), "invalid_line"),
+        (gold.replace("open", "unknown"), "invalid_line"),
+        (gold.replace("1. pin", "2. pin"), "incorrect_sequence_number"),
+        (gold.replace("227.00", "100.00"), "non_positive_box"),
+        ("", "empty_answer"),
+    ):
+        assert parse(wrong, *args)[2][0]["reason"] == reason
+    with pytest.raises(InvalidEvaluationScript, match="local definition"):
+        executable_evaluation_script(
+            source + "def echomind_parse_numbered_xyxy(*args): pass\n",
+            require_sample_loader=True,
+        )
+    unrelated = source.replace("echomind_parse_numbered_xyxy", "tuple")
+    assert "echomind_parse_numbered_xyxy" not in executable_evaluation_script(
+        unrelated, require_sample_loader=True
+    )
+
+
+@pytest.mark.parametrize("code", ["413", "422"])
+def test_scored_run_unblocks_queue_before_atif_preview(environment, code):
+    request, storage, create, client = environment
+    root = "/evaluations/output/runs/8/"
+    work = create(request)
+    samples = [{"id": str(i), "prediction": "answer"} for i in range(51)]
+    body = "".join(json.dumps(row) + "\n" for row in samples).encode()
+    storage["/data/valid.jsonl"] = body
+    storage[root + "predictions.jsonl"] = body
+    storage[root + "metrics.json"] = json.dumps(
+        {
+            "model_path": request.model_path,
+            "accuracy": 0.5,
+            "baseline": {
+                "model_path": "/workspace/base",
+                "prediction_source": "registered_baseline_predictions",
+            },
+        }
+    ).encode()
+    paths = [f"atif_{i}.json" for i in range(len(samples))]
+    storage[root + ".runner/result.json"] = json.dumps(
+        {
+            "num_samples": len(samples),
+            "predictions_path": "predictions.jsonl",
+            "result_atif_paths": paths,
+        }
+    ).encode()
+    storage[root + ".runner/config.json"] = json.dumps(
+        {
+            "run_id": 8,
+            "extra_params": {
+                "model_path": request.model_path,
+                "checkpoint_step": request.step,
+            },
+        }
+    ).encode()
+    for i in range(8):
+        storage[root + paths[i]] = json.dumps(
+            {
+                "trajectory_id": str(i),
+                "steps": [{"role": "assistant", "content": "answer"}],
+            }
+        ).encode()
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.side_effect = PyroMindAPIError(
+        "invalid", status_code=400, error_code=code
+    )
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)"
+    )
+    work.submit(client, source, require_sample_loader=True)
+    first = work.inspect(client, defer_report=True)
+    assert first["phase"] == "waiting_report" and first["scoring_verified"]
+    client.evaluations.read_atifs.assert_not_called()
+    result = work.inspect(client, defer_report=True)
+    assert result["phase"] == "report_ready"
+    assert result["atif_source"] == "verified_run_storage"
+    assert len(result["atif_paths"]) == 8
+    assert result["aggregate_metrics"]["num_samples"] == 51
+    assert result["verified_sample_ids_sha256"]
+    client.evaluations.create_run.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "ref",
+    [
+        "../9/atif.json",
+        "/workspace/another.json",
+        ".runner/config.json",
+        "a/%2e%2e/secret.json",
+        "atif.json",
+    ],
+)
+def test_preview_does_not_trust_other_paths_or_predictions(ref):
+    from pyromind_common.platform.evaluation_jobs import _storage_atif_preview
+
+    storage = Mock()
+    storage.read.return_value = (
+        b'{"trajectory_id":"one","steps":[{"role":"assistant","content":"wrong"}]}'
+    )
+    assert not _storage_atif_preview(
+        storage,
+        8,
+        {"result_atif_paths": [ref]},
+        [{"id": "one", "prediction": "answer"}],
+    )
+    if ref != "atif.json":
+        storage.read.assert_not_called()
+
+
+def test_baseline_exception_does_not_relax_checkpoint_identity(environment):
+    from pyromind_common.platform.evaluation_jobs import validate_inference_metrics
+
+    request, *_ = environment
+    for bad in (
+        {
+            "model_path": "/workspace/other",
+            "prediction_source": "registered_baseline_predictions",
+        },
+        {
+            "metrics": {
+                "model_path": "/workspace/other",
+                "prediction_source": "registered_baseline_predictions",
+            }
+        },
+        {
+            "baseline": {
+                "checkpoint_path": "/workspace/other",
+                "prediction_source": "registered_baseline_predictions",
+            }
+        },
+        {"baseline": {"prediction_source": "reused"}},
+    ):
+        with pytest.raises(ValueError):
+            validate_inference_metrics(bad, request)

@@ -533,7 +533,7 @@ def test_native_failed_lora_merge_retries_before_any_eval_submission(
     assert job.extra_params["model_path"] == merged
 
 
-def _publish_checkpoint_graph(case):
+def _publish_checkpoint_graph(case, *, debug=False):
     store = ProjectStore(case.root)
     project = store.load(case.context.project_id, owner_user_id="42")
     nodes = [case.train, case.context.node]
@@ -547,11 +547,13 @@ def _publish_checkpoint_graph(case):
         ),
         runtime_requirements=RuntimeRequirements(),
         promotion_policy=PromotionPolicy(metric="accuracy"),
-        publication_mode="production",
+        publication_mode="debug" if debug else "production",
         nodes=nodes,
         edges=edges,
         published_by="42",
     )
+    if debug:
+        return project, PublicationStore(case.root).save(release)
     project = store.save(
         project.model_copy(
             update={
@@ -572,10 +574,12 @@ def _publish_checkpoint_graph(case):
     return project, release
 
 
+@pytest.mark.parametrize("debug", [False, True])
 def test_quick_training_persists_actual_steps_for_recovered_eval(
     checkpoint_evaluator,
     acceptance_workflow,
     monkeypatch,
+    debug,
 ):
     case = checkpoint_evaluator
     config = case.train.config["train_runtime"]
@@ -588,7 +592,7 @@ def test_quick_training_persists_actual_steps_for_recovered_eval(
         schema_ref="echomind://schemas/messages-dataset/v1",
         binding=ProjectNodeInputBinding(kind="run_input", name="source_batch"),
     )
-    project, release = _publish_checkpoint_graph(case)
+    project, release = _publish_checkpoint_graph(case, debug=debug)
     storage = Mock()
     storage.read.return_value = b'{"confirmed":true}\n\n' * 5
     monkeypatch.setattr(
@@ -614,6 +618,7 @@ def test_quick_training_persists_actual_steps_for_recovered_eval(
         published=release,
         request_id="quick",
         training_strategy="quick",
+        execution_mode="debug" if debug else "published",
         inputs={"source_batch": "/workspace/data/filtered.jsonl"},
     )
     assert run.status == "waiting_external", run.failure
@@ -646,6 +651,9 @@ def test_quick_training_persists_actual_steps_for_recovered_eval(
     assert run.training_plans == {"train": plan}
     assert run.promotion_result["reason"] == "quick_acceptance"
     assert run.outcome == "baseline_retained"
+    if debug:
+        with pytest.raises(FileNotFoundError):
+            PublicationStore(case.root).load_active(project.project.project_id)
     case.client.evaluations.create_run.assert_called_once()
     submit.assert_called_once()
     storage.read.assert_called_once_with("/data/filtered.jsonl")

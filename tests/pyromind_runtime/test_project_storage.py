@@ -449,6 +449,50 @@ def storage_factory(storage_setup, tmp_path, monkeypatch):
     return kwargs, factory, platform, conversation
 
 
+def test_bound_storage_samples_only_the_project_batch(storage_setup, storage_factory):
+    mount, _, binding, _ = storage_setup
+    kwargs, _, _, cid = storage_factory
+    service = build_project_storage_bindings(**kwargs)
+    service.bind(binding.project_id, binding.owner_user_id, binding.config)
+    prefix = f"/.pyromind-agent/{cid}/project-batches"
+    storage = build_bound_evaluation_storage(**kwargs, write_prefixes=(prefix,))
+    assert isinstance(storage, SandboxEvaluationStorage)
+    data = mount / ".pyromind-agent" / cid / "public_data"
+    data.mkdir(parents=True)
+    (data / "a.png").write_bytes(b"image")
+    source = data / "train.jsonl"
+    row = {"images": ["a.png"], "user_prompt": "find", "gt": "ok"}
+    source.write_text((json.dumps(row) + "\n") * 2)
+    target = f"/workspace{prefix}/debug/{uuid4()}"
+    path = f"/workspace/.pyromind-agent/{cid}/public_data/train.jsonl"
+
+    def sample(src, dst):
+        return storage.materialize_sample_batch(
+            source_path=src,
+            output_root=dst,
+            offset=0,
+            limit=1,
+            train_fields={"image_field": "images", "assistant_response_field": "gt"},
+        )
+
+    with pytest.raises(EvaluationStorageUnavailableError):
+        sample(path, target.replace(cid, "other"))
+    with pytest.raises(ValueError, match="Storage 范围"):
+        sample(path.replace(cid, "other"), target)
+    (data / "foreign.jsonl").write_text(
+        json.dumps({**row, "images": ["/workspace/.pyromind-agent/other/a.png"]})
+    )
+    with pytest.raises(ValueError, match="Storage 范围"):
+        sample(path.replace("train.jsonl", "foreign.jsonl"), target)
+    prepared = sample(path, target)
+    assert prepared == f"{target}/data/train.jsonl"
+    assert json.loads(storage.read(prepared)) == {
+        **row,
+        "images": [path.replace("train.jsonl", "a.png")],
+    }
+    assert len(source.read_text().splitlines()) == 2
+
+
 def test_bound_factory_checks_scope_and_closes_owner_sdk_clients(
     storage_setup, storage_factory, monkeypatch
 ):

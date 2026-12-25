@@ -160,6 +160,25 @@ def freeze_reward_files(
         compile(script, filename="reward.py", mode="exec")
     except SyntaxError as exc:
         raise ValueError("reward.py has invalid Python syntax") from exc
+    # A local sibling still exists during preview but will not travel to Studio.
+    for node in ast.walk(script):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "with_name"
+            and isinstance(node.func.value, ast.Call)
+            and ast.unparse(node.func.value)
+            in {"Path(__file__)", "pathlib.Path(__file__)"}
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value not in {*files, "manifest.json", "studio_entry.py"}
+        ):
+            raise ValueError(
+                "reward.py references a sibling file outside the frozen bundle. "
+                "Use the case labels or reviewed rubric.json. "
+                "Verify the standalone candidate before review."
+            )
     entries = {node.name for node in script.body if isinstance(node, ast.FunctionDef)}
     if not set(REWARD_ENTRIES) <= entries:
         raise ValueError(

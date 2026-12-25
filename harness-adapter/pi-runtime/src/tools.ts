@@ -17,6 +17,7 @@ import type { JsonlRpcPeer } from "./rpc-peer.js";
 import {
   createSandboxFileOperations,
   isWorkflowPlan,
+  resolvePlanWrite,
   FallbackSandboxFileClient,
   SANDBOX_FILE_PROBE_TIMEOUT_MS,
   SandboxEndpointSession,
@@ -134,7 +135,10 @@ export async function createTools(
   process.env.TEMP = runtimeTmp;
   const read = createCodingReadTool(workspaceRoot);
   const writeWorkspaceFile = async (path: string, content: string): Promise<void> => {
-    if (isWorkflowPlan(path)) await peer.request("workflow.plan_write.validate", { content });
+    if (isWorkflowPlan(path)) {
+      content = await resolvePlanWrite(content, () => readFile(path), (original, patch) =>
+        peer.request("workflow.plan_write.validate", { content: original, ...(patch && { task_update: patch }) }));
+    }
     await writeFile(path, content, "utf8");
   };
   const write = createCodingWriteTool(workspaceRoot, {
@@ -342,7 +346,7 @@ function createSandboxLaneTools(
   const fileTool = (create: (fileOperations: ReturnType<typeof createSandboxFileOperations>) => AgentTool): AgentTool => {
     const operations = (signal?: AbortSignal) => createSandboxFileOperations(
       fileClient, options.readMirror, signal,
-      (content) => peer.request("workflow.plan_write.validate", { content }, signal),
+      (content, patch) => peer.request("workflow.plan_write.validate", { content, ...(patch && { task_update: patch }) }, signal),
     );
     return {
       ...create(operations()),
@@ -395,6 +399,10 @@ function createSandboxLaneTools(
       " When checking a model processor or multimodal token lengths, use the separate " +
       "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
       "PYROMIND_SDK_PYTHON is for platform operations and data pipelines. " +
+      "For image splits use pyromind_common.platform.dataset_scan.audit_image_splits in sdk_local to decode, hash and compare ordered inputs together. " +
+      "Never instantiate PyroMindAPIClient in sdk_local. Use sdk_query for status. " +
+      "For single JSONL image audits prefer mode=sdk_local and python -m pyromind_common.platform.dataset_scan FILE --media-field FIELD --media-root ROOT. " +
+      "Use --limit 16 to explore; omit it to check every row. Resume with identical arguments. " +
       "For dataset scans, image validation, hashing, or staging many files, omit timeout (300s by default) " +
       "or allow a longer budget. Save incremental progress and final results under public_data/ " +
       "and print numeric progress (e.g. checked 100 errors 0). Read each source once. " +
@@ -511,6 +519,7 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
       }
       const details: JsonObject = {
         ...(isRecord(response.details) ? response.details : {}),
+        ...(isRecord(response.telemetry) ? response.telemetry : {}),
         resultCategory: response.is_error ? "failure" : "success",
       };
       return {
@@ -520,8 +529,8 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
   };
   return { name: config.name, label: config.name, description: config.description,
     parameters: config.inputSchema as TSchema, executeChild,
-    ...((config.name === "set_preparation_plan" || config.name === "set_iteration_plan") && {
-      prepareArguments: (args: unknown) => decodeObjectArgument(args, "plan"),
+    ...((config.name === "set_preparation_plan" || config.name === "set_iteration_plan" || config.name === "plan_validate") && {
+      prepareArguments: preparePlanArguments,
     }),
     async execute(id, args, signal, onUpdate) {
       if (config.name !== "get_available_gpu") return executeChild(id, args, signal);
@@ -561,6 +570,34 @@ export function businessTool(peer: JsonlRpcPeer, config: BusinessToolConfig, rol
       return measured();
     },
   };
+}
+
+function preparePlanArguments(args: unknown): unknown {
+  const decoded = decodeObjectArgument(args, "plan");
+  if (!isRecord(decoded) || ("plan" in decoded && !isRecord(decoded.plan))) return decoded;
+  // Recover only misplaced ExperimentContext fields. Keep ambiguous arguments
+  // intact for schema validation and never infer an entry point or permission.
+  const outer = { ...decoded };
+  const plan = isRecord(decoded.plan) ? { ...decoded.plan } : {};
+  for (const key of [
+    "goal", "constraints", "resources", "stages", "stage_executions", "tasks",
+    "edges", "conclusions", "next_steps", "blockers", "status",
+  ]) {
+    if (!(key in outer)) continue;
+    if (key in plan) return decoded;
+    plan[key] = outer[key];
+    delete outer[key];
+  }
+  if (!Array.isArray(plan.tasks)) return decoded;
+  // Legacy tools serialized this implicit default. Keep every non-default
+  // value for strict validation, particularly older media isolation rules.
+  const tasks = plan.tasks.map((task: unknown) => {
+    if (!isRecord(task) || !isRecord(task.training_data) || task.training_data.split_unit !== "record") return task;
+    const data = { ...task.training_data };
+    delete data.split_unit;
+    return { ...task, training_data: data };
+  });
+  return { ...outer, plan: { ...plan, tasks } };
 }
 
 function shouldRetryGpuProbe(gpu: unknown): boolean {

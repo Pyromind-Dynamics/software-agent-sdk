@@ -1011,9 +1011,9 @@ export default function (
       debug("tool result usage traced", open.name, usage.input, usage.output);
     }
 
-    const platform = ["sdk_query","sdk_describe","get_available_gpu","validate_workflow_dsl"].includes(event.toolName)
+    const platform = ["sdk_query","sdk_describe","get_available_gpu","validate_workflow_dsl","product_versions","run_checkpoint_eval","set_iteration_plan"].includes(event.toolName)
       ? event.result.details as { timings_ms?: Record<string, number>; joined?: boolean; index_hit?: boolean;
-          reward_check_hit?: boolean; gpu_probes?: number; operation?: string } | undefined : undefined;
+          reward_check_hit?: boolean; gpu_probes?: number; operation?: string; failure_stage?: string } | undefined : undefined;
     const terminal = event.toolName === "terminal" ? event.result.details as TerminalToolDetails | undefined : undefined;
     open.obs.update({
       output: outText || undefined,
@@ -1027,6 +1027,7 @@ export default function (
           timings_ms: platform.timings_ms,
           joined: platform.joined,
           index_hit: platform.index_hit,
+          failure_stage: platform.failure_stage,
           reward_check_hit: platform.reward_check_hit,
           gpu_probes: platform.gpu_probes,
         } : {}),

@@ -52,6 +52,8 @@ def baseline_evidence(state: PreparationState) -> JsonObject:
         "task_id": baseline.task_id,
         "model": baseline.request.model_path,
         "dataset": from_storage_api_path(baseline.request.dataset_path),
+        "baseline_dataset_path": from_storage_api_path(baseline.request.dataset_path),
+        "baseline_dataset_sha256": baseline.request.dataset_sha256,
         "dataset_sha256": baseline.request.dataset_sha256,
         "samples": baseline.total_samples,
         "failed_samples": baseline.failed_samples,

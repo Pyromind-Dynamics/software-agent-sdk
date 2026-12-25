@@ -210,6 +210,16 @@ class PendingPermission(ContractModel):
     )
 
 
+class ContextUsage(ContractModel):
+    tokens: int | None = Field(default=None, ge=0, strict=True)
+    context_window: int = Field(gt=0, strict=True)
+
+
+class RunTiming(ContractModel):
+    started_at: AwareDatetime
+    completed_at: AwareDatetime | None = None
+
+
 class UsageState(ContractModel):
     input_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(default=0, ge=0)
@@ -314,6 +324,12 @@ class ConversationSnapshot(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
     status: ConversationStatus = "idle"
+    context_usage: ContextUsage | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    run_timings: dict[str, RunTiming] = Field(
+        default_factory=dict, exclude_if=lambda v: not v
+    )
     active_run_id: str | None = None
     capabilities: HarnessCapabilities
     timeline: tuple[TimelineItem, ...] = ()

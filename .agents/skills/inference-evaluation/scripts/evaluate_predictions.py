@@ -300,6 +300,11 @@ def evaluate_batch(
                         raise ValueError("duplicate sample ID")
                     identities[case["id"]] = _config_digest(case["reference"])
                 except Exception as exc:
+                    if frozen_reward is not None and isinstance(exc, FileNotFoundError):
+                        raise ValueError(
+                            "Frozen Reward cannot read a required file while parsing "
+                            f"source line {line_no}. Verify the frozen bundle."
+                        ) from exc
                     issues.append(
                         f"line {line_no}: invalid source record: "
                         f"{type(exc).__name__}: {exc}"
@@ -332,6 +337,8 @@ def evaluate_batch(
             if frozen_reward is not None:
                 raise
             issues.append(f"source_unavailable:{type(exc).__name__}:{exc}")
+        if frozen_reward is not None and not results:
+            raise ValueError("Frozen Reward produced no usable scores")
         dataset_role = entry.get("dataset_role", "validation")
         if dataset_role != "validation":
             issues.append("not_validation_selection_evidence")

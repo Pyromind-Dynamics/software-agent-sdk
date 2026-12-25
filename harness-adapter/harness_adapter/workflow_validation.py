@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -61,6 +62,8 @@ RESOURCE_TOOL_DESCRIPTION = (
     + """
 
 After structure validation passes, check current single-machine resources.
+For CPU or an already selected GPU, use this tool directly. Do not call
+get_available_gpu first. Use returned GPU options as hints, never as approval.
 Resource shortage returns valid=false, is_error=true and available_resources.
 Report GPU types and one selected machine's GPU/CPU/memory resources per type.
 gpu_type=null with max_gpu_count=0 denotes a CPU/memory-only resource option.
@@ -88,6 +91,7 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
         defer_resource_check: bool = False,
     ) -> None:
         super().__init__(endpoint_url, headers, secret_headers, timeout, env=env)
+        self.timings_ms: dict[str, int] = {}
         self._defer_resource_check = defer_resource_check
         self._resource_endpoint_url = resource_endpoint_url or (
             self._endpoint_url.removesuffix("/dsl/validate") + "/resources/validate"
@@ -119,12 +123,15 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
                 text=str(exc),
                 is_error=True,
             )
+        started = time.monotonic()
+        self.timings_ms.clear()
         structure = super().__call__(
             ValidateWorkflowDslAction(
                 dsl=dsl, name=action.name, test_mode=action.test_mode
             ),
             conversation,
         )
+        self.timings_ms["dsl_structure"] = round((time.monotonic() - started) * 1000)
         if structure.is_error or structure.valid is not True:
             return structure
         payload = structure.raw_response or {}
@@ -160,7 +167,9 @@ class ResourceValidatedWorkflowDslExecutor(StructureValidationExecutor):
                 warnings=structure.warnings,
                 validated_workflow=workflow,
             )
+        started = time.monotonic()
         resources = self.validate_resources(workflow, headers=headers)
+        self.timings_ms["resources"] = round((time.monotonic() - started) * 1000)
         if resources.validated_workflow is not None:
             workflow = resources.validated_workflow
         warnings = [*structure.warnings, *resources.warnings]

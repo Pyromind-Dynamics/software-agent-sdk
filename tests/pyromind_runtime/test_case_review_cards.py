@@ -327,6 +327,11 @@ async def test_only_reviewed_candidate_can_be_frozen(
                 "PYROMIND_ITERATION_BASELINE"
                 not in await runtime.platform_sdk_context(scope, context)
             )
+            metadata = await runtime.platform_sdk_read_scope(
+                scope, context, "sdk_query", "iteration_baseline", None
+            )
+            assert metadata == {"approved": False, "task_prompt": "read"}
+            assert store.get(owner) == before
         prefix = "public_data/rubric_work"
         directory = root / scope / prefix / "candidate"
         directory.mkdir(parents=True)
@@ -589,6 +594,7 @@ async def test_only_reviewed_candidate_can_be_frozen(
             assert env["PYROMIND_EVAL_SUBAGENT_ONLY"] == "1"
             binding = json.loads(env["PYROMIND_ITERATION_BASELINE"])
             assert binding["predictions_sha256"] == digest
+            assert binding["validation"] == {"path": "/test.jsonl", "sha256": "a" * 64}
             assert (
                 binding["frozen_reward"] == approved.approval_result()["frozen_reward"]
             )
@@ -646,6 +652,76 @@ async def test_only_reviewed_candidate_can_be_frozen(
                     "correlation": correlation.model_dump(mode="json"),
                 },
             )
+
+            async def read_status():
+                return await runtime.platform_sdk_read_scope(
+                    scope, context, "sdk_query", "get_task", None
+                )
+
+            with monkeypatch.context() as guard:
+                initial = product.load_snapshot()
+                guard.setattr(runtime, "_capture_plan_progress", AsyncMock())
+                guard.setattr(type(product), "load_snapshot", lambda self: initial)
+                assert "evaluation_callback" not in await read_status()
+                initial = initial.model_copy(
+                    update={"active_run_id": "callback:123:succeeded:notice"}
+                )
+                assert (await read_status())["evaluation_callback"] == {
+                    "task_id": "123",
+                    "status": "succeeded",
+                }
+
+                async def inspect():
+                    return await runtime.platform_sdk_read_scope(
+                        scope, context, "sdk_query", "inspect_workflow_task", None
+                    )
+
+                assert "workflow_callback" not in await inspect()
+                score_snapshot = initial
+                task = initial.external_tasks[-1]
+                assert task.task_id == "123"
+                for kind in ("workflow_run", "workflow_debug"):
+                    signed = product.resolve_task_correlation(
+                        product.issue_task_out_id(
+                            correlation.model_copy(
+                                update={
+                                    "task_kind": kind,
+                                    "origin_run_id": "probe",
+                                    "signature": None,
+                                }
+                            )
+                        )
+                    )
+                    probe = task.model_copy(
+                        update={
+                            "kind": kind,
+                            "run_id": "probe",
+                            "correlation": signed,
+                            "x_cluster": signed.cluster,
+                        }
+                    )
+                    initial = score_snapshot.model_copy(
+                        update={"external_tasks": (probe,)}
+                    )
+                    expected = {"task_id": "123", "status": "succeeded"}
+                    assert (await inspect())["workflow_callback"] == expected
+                    assert (await read_status())["workflow_callback"] == expected
+                    for changes in (
+                        {"run_id": "other"},
+                        {"x_cluster": "other"},
+                        {"kind": "data_preparation"},
+                    ):
+                        initial = score_snapshot.model_copy(
+                            update={
+                                "external_tasks": (probe.model_copy(update=changes),)
+                            }
+                        )
+                        assert "workflow_callback" not in await inspect()
+                initial = score_snapshot
+                guard.setattr(
+                    type(product), "verify_task_correlation", lambda *_: False
+                )
+                assert "evaluation_callback" not in await read_status()
             manifest = approved.snapshot.storage_ref + "/manifest.json"
             rows = out + "/steps/0/predictions.jsonl"
             outputs = {

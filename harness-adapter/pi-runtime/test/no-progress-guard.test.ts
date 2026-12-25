@@ -13,17 +13,18 @@ import { createNoProgressGuardExtension } from "../src/no-progress-guard.js";
 type CallHandler = (event: ToolCallEvent) => ToolCallEventResult | undefined;
 type ResultHandler = (event: ToolResultEvent) => ToolResultEventResult | undefined;
 
-function guardHandlers(): { call: CallHandler; result: ResultHandler } {
+function guardHandlers(echomind = false) {
   const handlers: Record<string, unknown> = {};
   const pi = {
     on(event: string, handler: unknown) {
       handlers[event] = handler;
     },
   } as unknown as ExtensionAPI;
-  const extension = createNoProgressGuardExtension();
+  const extension = createNoProgressGuardExtension(undefined, echomind);
   const factory = typeof extension === "function" ? extension : extension.factory;
   factory(pi);
   return {
+    start: handlers.agent_start as () => void,
     call: handlers.tool_call as CallHandler,
     result: handlers.tool_result as ResultHandler,
   };
@@ -338,3 +339,58 @@ for (const toolName of ["write", "edit"]) {
     });
   }
 }
+
+test("EchoMind plan failures guide corrections, block unchanged failures and reset on a new run", () => {
+  const guard = guardHandlers(true);
+  const tool = "set_preparation_plan";
+  const input = { plan: { goal: "run" } };
+  const error = (id: string, args = input) => resultEvent(id, "fixed validation required", args, tool, true);
+  assert.equal(guard.result(error("1", { plan: { goal: "old" } })), undefined);
+  assert.match(textOf(guard.result(error("2"))), /fixed Init/);
+  assert.equal(guard.call(callEvent("3", input, tool)), undefined);
+  guard.result(error("3"));
+  assert.equal(guard.call(callEvent("4", input, tool))?.block, true);
+  assert.equal(guard.call(callEvent("5", { ...input, entry_task_id: "train" }, tool)), undefined);
+  guard.start();
+  assert.equal(guard.call(callEvent("6", input, tool)), undefined);
+  for (let i = 0; i < 4; i++) {
+    assert.equal(guard.result({ ...error(String(i)), details: { retryable: true } }), undefined);
+    assert.equal(guard.call(callEvent(String(i), input, tool)), undefined);
+  }
+});
+
+test("EchoMind task lookup advice is operation-specific and permits refreshed results", () => {
+  const guard = guardHandlers(true);
+  const fail = (operation: string) => guard.result(resultEvent("x", "lookup failed", { operation }, "sdk_query", true));
+  assert.equal(fail("get_task"), undefined);
+  assert.equal(fail("context"), undefined);
+  assert.match(textOf(fail("get_task")), /no new information/);
+  assert.match(textOf(fail("get_task")), /bound Studio task IDs/);
+  // The existing guard stops a fourth identical failure. A corrected ID and
+  // later status updates for that ID must still reach Studio.
+  assert.equal(guard.call(callEvent("blocked", { operation: "get_task" }, "sdk_query"))?.block, true);
+  const corrected = { operation: "get_task", task_id: "123" };
+  for (const status of ["queued", "running", "succeeded"]) {
+    assert.equal(guard.call(callEvent(status, corrected, "sdk_query")), undefined);
+    assert.equal(guard.result(resultEvent(status, status, corrected, "sdk_query")), undefined);
+  }
+});
+
+test("read timestamps do not reset repeat counts, but receipt changes do", () => {
+  const h = guardHandlers(true);
+  const input = { plan_task_id: "train" };
+  const name = "studio_task_status";
+  function emit(id: string, status: string) {
+    const details = { status, observed_at: id, data: { task_id: "7" } };
+    return h.result({ ...resultEvent(id, JSON.stringify(details), input, name), details });
+  }
+  emit("1", "running");
+  assert.match(textOf(emit("2", "running")), /no new information/);
+  emit("3", "failed");
+  assert.equal(h.call(callEvent("4", input, name)), undefined);
+  emit("4", "failed");
+  emit("5", "failed");
+  assert.equal(h.call(callEvent("6", input, name))?.block, true);
+  h.start();
+  assert.equal(h.call(callEvent("7", input, name)), undefined);
+});

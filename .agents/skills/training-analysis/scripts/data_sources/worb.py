@@ -21,6 +21,16 @@ from .base import RunData
 from .wandb import WandbDataSource
 
 
+def _check_run_access(response: httpx.Response) -> None:
+    if response.status_code in (401, 403):
+        raise PermissionError(
+            f"W&B denied access to training metrics (HTTP {response.status_code}). "
+            "Skip probe/analyze/report until task access changes. "
+            "Reuse available artifacts and verified Eval scores for checkpoint "
+            "comparison. Report missing curves explicitly."
+        )
+
+
 class WorbDataSource(WandbDataSource):
     def connect(self, creds: dict[str, str]) -> None:
         key = creds.get("WANDB_API_KEY", "")
@@ -32,6 +42,7 @@ class WorbDataSource(WandbDataSource):
         return httpx.Client(
             base_url=PYROMIND_WANDB_BASE_URL,
             auth=self._auth,
+            event_hooks={"response": [_check_run_access]},
             follow_redirects=False,
             timeout=float(os.environ.get("WANDB_API_TIMEOUT", "60")),
         )

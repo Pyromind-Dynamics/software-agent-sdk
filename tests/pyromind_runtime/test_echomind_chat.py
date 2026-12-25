@@ -254,15 +254,24 @@ async def test_bound_report_delivery_stays_in_main_agent(
         assert not any(
             isinstance(i, TimelineMessage) for i in manager.load_snapshot().timeline
         )
+        ready = run.model_copy(
+            update={
+                "report_state": "ready",
+                "artifacts": ({"artifact_id": artifact.id},),
+            }
+        )
         runtime._record_execution(
             manager,
-            run.model_copy(
+            ready.model_copy(
                 update={
-                    "report_state": "ready",
-                    "artifacts": ({"artifact_id": artifact.id},),
+                    "state": "waiting_analysis",
+                    "blockers": ("checkpoint_selection_pending",),
                 }
             ),
         )
+        await runtime._queue_report_handoffs(manager, (artifact, html))
+        assert not manager.load_snapshot().experiment_queue
+        runtime._record_execution(manager, ready)
         analysis = versions.save(
             project,
             "analysis",

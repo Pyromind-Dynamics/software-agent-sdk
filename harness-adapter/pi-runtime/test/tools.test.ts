@@ -32,10 +32,29 @@ test(`business tool ${name} carries trusted context separately from model argume
   const args = {entry_task_id: "first", plan: {}};
   assert.ok(tool.prepareArguments);
   assert.equal(tool.prepareArguments(args), args);
+  const tasks = ["record", "media", "other"].map(split_unit => ({ training_data: {split_unit, train_fields: {q: "prompt"}} }));
+  const expected = [{training_data: {train_fields: {q: "prompt"}}}, ...tasks.slice(1)];
+  for (const plan of [{tasks}, JSON.stringify({tasks})]) {
+    assert.deepEqual(tool.prepareArguments({...args, plan}), {...args, plan: {tasks: expected}});
+  }
+  assert.equal(tasks[0]?.training_data.split_unit, "record");
   for (const plan of ["[]", "null", "incomplete {"]) {
     const invalid = { ...args, plan };
     assert.equal(tool.prepareArguments(invalid), invalid);
   }
+  const fields = { goal: "finetune", tasks: [{ id: "first" }], stages: [], resources: [] };
+  const options = { entry_task_id: "first", start_execution: false };
+  for (const input of [
+    { ...options, ...fields },
+    { ...options, goal: fields.goal, plan: { tasks: fields.tasks, stages: [], resources: [] } },
+  ]) {
+    const original = structuredClone(input);
+    assert.deepEqual(tool.prepareArguments(input), { ...options, plan: fields });
+    assert.deepEqual(input, original);
+  }
+  const conflict = { ...options, goal: "other", plan: fields };
+  assert.equal(tool.prepareArguments(conflict), conflict);
+  assert.deepEqual(tool.prepareArguments({ ...fields, unknown: true }), { plan: fields, unknown: true });
   const prepared = tool.prepareArguments({ ...args, plan: JSON.stringify(args.plan) });
   await tool.execute("call", prepared, undefined);
   assert.deepEqual(request, {

@@ -11,7 +11,7 @@ from pyromind_runtime.domain.reward_bundle import RewardCandidate
 from pyromind_runtime.domain.user_input import UserInputRequest
 
 
-def _review(rubric):
+def _review(rubric, prelude=""):
     return prepare_reward_snapshot(
         RewardCandidate(
             candidate_directory="candidate", judge_kind="code", requirements="Python"
@@ -19,7 +19,8 @@ def _review(rubric):
         {
             "task_prompt.md": "定位并分类图中全部缺陷",
             "rubric.json": json.dumps(rubric),
-            "reward.py": (
+            "reward.py": prelude
+            + (
                 "def parse_record(row): return row\n"
                 "def score_case(case, response): return 1.0\n"
                 "def studio_reward(completions, **kwargs): return []"
@@ -142,3 +143,14 @@ def test_ordinary_ask_user_cannot_attach_a_rubric_preview():
         UserInputRequest.model_validate(
             {**ordinary, "presentation": confirmation.presentation}
         )
+
+
+def test_review_rejects_unfrozen_reward_dependency():
+    rubric = {"items": [{"criterion": "matches"}], "aggregation": "mean"}
+    script = (
+        "from pathlib import Path\n"
+        'def refs(): return Path(__file__).with_name("{}").read_text()\n'
+    )
+    with pytest.raises(ValueError, match="outside the frozen bundle"):
+        _review(rubric, script.format("references.json"))
+    _review(rubric, script.format("rubric.json"))

@@ -171,8 +171,17 @@ class _CommandStream:
 
 
 class AgentSetupCommandError(RuntimeError):
-    def __init__(self, exit_code: int, *, transfer: bool = False) -> None:
+    def __init__(
+        self, exit_code: int, *, transfer: bool = False, stderr: str = ""
+    ) -> None:
         self.exit_code = exit_code
+        # Only expose known OS errors. Remote stderr may contain private paths
+        # or command arguments and must not reach the agent or logs.
+        self.storage_error = None
+        if "No space left on device" in stderr or "[Errno 28]" in stderr:
+            self.storage_error = "ENOSPC"
+        elif "Disk quota exceeded" in stderr or "[Errno 122]" in stderr:
+            self.storage_error = "EDQUOT"
         operation = "file transfer" if transfer else "command"
         super().__init__(f"Agent sandbox {operation} failed (exit {exit_code})")
 
@@ -498,7 +507,7 @@ class AgentWorkspace(RemoteSandboxWorkspace):
                 f"sandbox_id={self.sandbox_id} Agent sandbox execution timed out"
             )
         if result.exit_code:
-            raise AgentSetupCommandError(result.exit_code)
+            raise AgentSetupCommandError(result.exit_code, stderr=result.stderr)
         return result.stdout
 
     def _transfer(
@@ -510,11 +519,13 @@ class AgentWorkspace(RemoteSandboxWorkspace):
         argv = ["python3", "-I", "-c", _TRANSFER, self.storage_path, str(remote)]
         if source is not None:
             argv.append(str(size))
-        code, data, _ = asyncio.run(
+        code, data, stderr = asyncio.run(
             self._exec(argv, self.storage_path, 300, stdin=source)
         )
         if code:
-            raise AgentSetupCommandError(code, transfer=True)
+            raise AgentSetupCommandError(
+                code, transfer=True, stderr=stderr.decode(errors="replace")
+            )
         return data
 
     def _upload_file(self, source: Path, destination: str) -> None:

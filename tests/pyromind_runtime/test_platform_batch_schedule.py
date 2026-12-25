@@ -238,7 +238,7 @@ def test_platform_batch_materializes_confirmed_gt_and_fixed_holdout(platform_bat
     assert calls.count(("POST", "/admin/batches/0/release")) == 1
 
 
-def test_continuous_scheduler_skips_only_matching_quick_batches(platform_batch):
+def test_continuous_scheduler_skips_reserved_and_claimed_batches(platform_batch):
     runtime, _, receipt, *_ = platform_batch
     store = AcquisitionSimulationStore(runtime.runs.projects_root)
     simulation = store.create(
@@ -276,8 +276,71 @@ def test_continuous_scheduler_skips_only_matching_quick_batches(platform_batch):
         )
     )
     assert runtime.list_ready() == []
+    ordinary = store.save(sealed.model_copy(update={"training_strategy": "published"}))
+    assert runtime.list_ready()[0].index == receipt.batch_index
+    claimed = batch.model_copy(update={"claimed": True})
+    store.save(ordinary.model_copy(update={"batches": {"batch-00000000": claimed}}))
+    assert runtime.list_ready() == []
     store.save(sealed.model_copy(update={"tracer_resource_id": "other-tracer"}))
     assert runtime.list_ready()[0].index == receipt.batch_index
+
+
+def test_scheduler_checks_project_version_before_talking_to_tracer(platform_batch):
+    runtime, config, _, _, calls = platform_batch
+    project = runtime.project.project.model_copy(
+        update={"active_release_id": str(uuid4())}
+    )
+    runtime.project = runtime.project.model_copy(update={"project": project})
+    with pytest.raises(BatchScheduleBlocked):
+        runtime.preflight(config)
+    assert not calls
+
+
+def test_old_batch_cannot_be_reclaimed_or_attached_to_new_release(platform_batch):
+    runtime, _, receipt, _, calls = platform_batch
+    run = runtime.runs.create(
+        project_id=runtime.project.project.project_id,
+        release_id=str(uuid4()),
+        release_digest=runtime.published.content_sha256,
+        request_id="previous-batch",
+        trigger="tracer_batch",
+        inputs={
+            "tracer_batch": {
+                "batch_id": "batch-00000000",
+                "resource_id": receipt.tracer_resource_id,
+                "batch_index": receipt.batch_index,
+            }
+        },
+        source_tracer_resource_id=receipt.tracer_resource_id,
+        source_batch_id="batch-00000000",
+    )
+    previous = receipt.model_copy(
+        update={
+            "batch_id": run.source_batch_id,
+            "release_id": run.release_id,
+            "run_id": run.run_id,
+            "claimed": True,
+        }
+    )
+    with pytest.raises(BatchScheduleBlocked):
+        runtime.find_run(previous)
+    runtime.runs.save(
+        run.model_copy(
+            update={
+                "status": "canceled",
+                "outcome": "canceled",
+                "finished_at": datetime.now(UTC),
+            }
+        )
+    )
+    observed = runtime.find_run(previous)
+    assert observed is not None and observed.status == "canceled"
+    assert runtime.list_ready() == []
+    with pytest.raises(BatchScheduleBlocked):
+        runtime.find_run(previous.model_copy(update={"release_id": str(uuid4())}))
+    with pytest.raises(BatchScheduleBlocked):
+        runtime.find_run(receipt)
+    assert calls == [("GET", "/admin/batches")]
 
 
 def test_direct_train_batch_binds_only_new_labeled_file(platform_batch):

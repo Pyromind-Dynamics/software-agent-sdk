@@ -220,7 +220,7 @@ def _access_key_cache_key(
     env: str | None,
     auth_token: str,
     origin_headers: dict[str, str],
-    _timeout: int,
+    _timeout: int = 30,
 ) -> tuple[str, str]:
     if route := cluster_header(origin_headers):
         env, _ = platform_cluster_target(route)
@@ -250,6 +250,20 @@ def _cached_api_key(
             timeout=timeout,
         )
     )
+
+
+def invalidate_cached_api_key(
+    env: str | None,
+    auth_token: str,
+    origin_headers: dict[str, str],
+    rejected_key: str,
+) -> None:
+    """A delayed 401 must not evict a different key fetched by another worker."""
+    identity = _access_key_cache_key(env, auth_token, origin_headers)
+    with _access_key_cache_condition:
+        current = _access_key_cache.get(identity)
+        if current is not None and current.get_secret_value().strip() == rejected_key:
+            del _access_key_cache[identity]
 
 
 def get_cached_api_key(

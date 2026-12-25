@@ -134,6 +134,7 @@ async def execute_validation_tool(
         prepared = time.monotonic()
         timings["reward_check"] = round((prepared - started) * 1000)
         result = executor(action_to_validate, cast(Any, conversation))
+        timings.update(executor.timings_ms)
         timings["validation"] = round((time.monotonic() - prepared) * 1000)
         return result
 

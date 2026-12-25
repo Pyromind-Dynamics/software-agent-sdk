@@ -183,6 +183,7 @@ print(json.dumps({"dsl_path": str(staged.workflow_path.relative_to(root)), "name
 Pillow。脚本使用 DataFlow 或其他第三方库时，沿用默认运行环境。
 
 从正式工作流批准的原始输入抽取 1–5 条小样，保持原始字段和输入结构，并使用正式工作流的 prepare、处理和导出脚本。
+只在生成独立小样输入文件时限制条数。仅导出训练集时，准备清单须覆盖原始 JSONL 的所有非空行。
 已有训练导出只作为核验材料，不能替代原始小样输入。复制 JSONL 到新目录时，将相对媒体路径
 在小样输入清单中转换为原始媒体的绝对 `/workspace/` 路径。以平铺 Vision 图片列为例，
 先运行 `training_image_paths.py <小样输入> --image-field images --source-root <原始清单所在目录> --output <转换后小样清单>`，
@@ -355,6 +356,10 @@ debug-workflow。不要为搬运或组装 Pipeline 的 Storage 输入另起独�
    Dataset 负责导出验证文件时传 `train_uses_validation=True`。从本批划分时省略 `fixed_validation_path`，
    从指定验证源导出时传该路径，保留原划分。
    收到终态回调后，核对原始输入、实际输出和划分，按当前 Project 任务及尝试登记配方和实际用到的脚本。
+   Studio 成功后先核对输出目录中的 `verification.json` 和 `train_messages.jsonl`，按批准的输入、过滤和划分核实覆盖量。
+   若确认漏数，暂停下游任务，不登记 `verified_outputs`。用 `record_plan_task` 为当前尝试登记 `business_status=failed`，
+   在 `decision` 和 `evidence_paths` 中记录原因和证据。在授权和预算范围内修复配方并重测小样，
+   为同一任务登记 `attempt+1` 和 `business_status=in_progress`，登记成功后再用新的 `out_id` 提交。
    将 Train 的动态训练输入绑定到该配方交付的训练文件，沿用计划确定的读取字段。
    仅当计划指定 Dataset 交付验证文件时，才将 Train 的验证输入绑定到该导出。
    已有分步研发任务沿用已登记证据完成。若后续 Train 修复改变了输入文件、读取字段或划分，

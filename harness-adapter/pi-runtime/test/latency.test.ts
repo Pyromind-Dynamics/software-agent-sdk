@@ -30,6 +30,24 @@ test("inspect_inputs keeps order, checks every distinct path and bounds parallel
   assert.equal(calls,6);
 });
 
+test("inspect_inputs caps requested lines before validating and deduplicating", async () => {
+  const reads = [];
+  const read = { async execute(id, file) {
+    reads.push(file);
+    return { content: [{type: "text", text: "data"}] };
+  } };
+  const tool = inspectInputs(read, new ToolCoordinator());
+  const input = { files: [220, 200].map(limit => ({ path: "guide", offset: 180, limit })) };
+  const args = tool.prepareArguments(input);
+  const result = await tool.execute("batch", args);
+  assert.equal(input.files[0].limit, 220);
+  assert.deepEqual(reads, [{ path: "guide", offset: 180, limit: 200 }]);
+  assert.equal(JSON.parse(result.content[0].text)[0].limit, 200);
+  for (const limit of [-1, 0, 220.5, "220"]) {
+    await assert.rejects(tool.execute("bad", tool.prepareArguments({ files: [{path: "guide", limit}] })));
+  }
+});
+
 test("incremental compaction preserves tail and rejects changed branches or summary history", () => {
   const messages = [{role:"user", content:"first"}, {role:"assistant", content:"done"}];
   const tail = {role:"user",content:"don't forget"};

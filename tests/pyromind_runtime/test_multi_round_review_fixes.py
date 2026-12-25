@@ -398,7 +398,9 @@ async def test_project_observations_supports_historical_plan_sequence(
             )
         }
     )
-    monkeypatch.setattr(runtime, "get_snapshot", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(
+        runtime, "_observation_snapshot", AsyncMock(return_value=snapshot)
+    )
     historical = await runtime.get_project_observations(
         "c1", "p1", context, plan_sequence=1
     )
@@ -527,3 +529,83 @@ def test_historical_round_does_not_list_other_round_reports():
         node = project_observations(snapshot, "p", plan_sequence=sequence).nodes[0]
         assert node.report_version_ids == (f"v{sequence}",)
         assert node.historical_report_version_ids == ()
+
+
+@pytest.mark.parametrize("name,role", [("train_messages", None), ("examples", "train")])
+def test_training_uses_unique_formal_dataset_split(name, role):
+    dataset = ExperimentTask(
+        id="ds",
+        stage_id="d",
+        kind="clean_label",
+        name="Export",
+        outputs=(PlanOutput(name=name, kind="dataset", training_split=role),),
+    )
+    source = PlanInput(name="source_batch", task_id="ds", output_name=name)
+    reader = TrainingDataSpec(
+        splits={"train": "/planned/train.jsonl"},
+        train_fields={"user_prompt_field": "q", "assistant_response_field": "a"},
+    )
+    train = ExperimentTask(
+        id="tr",
+        stage_id="t",
+        kind="train_run",
+        name="Fit",
+        inputs=(source,),
+        training_data=reader,
+    )
+    plan = ExperimentContext(
+        goal="SFT",
+        tasks=(dataset, train),
+        stages=(
+            ExperimentStage(id="d", kind="dataset", name="Data"),
+            ExperimentStage(id="t", kind="train", name="Train"),
+        ),
+    )
+    project = ProjectView(
+        project_id="p",
+        conversation_id="c",
+        plan_sequence=5,
+        plan=plan,
+        creation_command_id="create",
+    )
+    run = ExperimentExecutionView(
+        run_id="p:ds:1",
+        project_id="p",
+        plan_sequence=5,
+        task_id="ds",
+        stage_id="d",
+        task_name="Export",
+        role_id="main",
+        state="succeeded",
+        report_state="not_started",
+        execution_outputs={name: "/formal/train.jsonl"},
+    )
+    sources = {}
+    assert resolved_training_data(
+        project, train, (run,), sources=sources
+    ) == reader.model_copy(update={"splits": {"train": "/formal/train.jsonl"}})
+    assert sources["train"]["task_id"] == "ds"
+    assert sources["train"]["output_name"] == name
+    assert dataset_oversampling_policy(plan, "ds") is False
+    assert (
+        resolved_training_data(
+            project, train, (run.model_copy(update={"plan_sequence": 4}),)
+        )
+        == reader
+    )
+    with pytest.raises(ValueError, match="Ambiguous"):
+        resolved_training_data(
+            project, train, (run, run.model_copy(update={"run_id": "other"}))
+        )
+    with pytest.raises(ValueError, match="Review the split"):
+        resolved_training_data(
+            project,
+            train.model_copy(
+                update={"inputs": (source.model_copy(update={"name": "val_dataset"}),)}
+            ),
+            (run,),
+        )
+    raw = train.model_copy(
+        update={"inputs": (PlanInput(name="source_batch", resource_id="raw"),)}
+    )
+    assert resolved_training_data(project, raw, (run,)) == reader

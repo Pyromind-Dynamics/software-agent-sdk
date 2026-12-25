@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import HTTPException, Request
 
+from pyromind_agent_server import echomind_dashboard_documents
 from pyromind_agent_server.api import echomind_observations as api
 from pyromind_agent_server.echomind_dashboard_context import (
     graph_dashboard_context,
@@ -262,6 +263,7 @@ def checkpoint_round(train_round):
     GraphRunStore(root).save(run)
     stages = ProjectRunStore(root)
     attempts = []
+    training_run = f"graph:{run.run_id}:{template.task_runs[0].task_run_id}"
     for attempt, step, status in ((1, 5, "failed"), (2, 20, "succeeded")):
         stage = template.model_copy(
             update={
@@ -276,22 +278,55 @@ def checkpoint_round(train_round):
                 "task_runs": [],
             }
         )
+        execution = {
+            "training_run": training_run,
+            "stage": stage.node_id,
+            "step": step,
+            "run_id": 100 + step,
+            "model_path": f"/workspace/merged-{step}",
+            "checkpoint": f"/workspace/checkpoint-{step}",
+        }
+        failed = (
+            [
+                {
+                    "step": 15,
+                    "status": "failed",
+                    "checkpoint_uri": "/workspace/checkpoint-15",
+                }
+            ]
+            if status == "failed"
+            else []
+        )
         artifact, _ = stages.write_artifact(
             stage,
             StageArtifactPayload(
                 kind="evaluation.report",
                 content={
+                    "provider": "pyromind.platform.evaluation",
+                    "training_run": training_run,
                     "checkpoint_reports": [
                         {
                             "step": step,
                             "attempt": attempt,
                             "status": "completed",
-                            "checkpoint_uri": f"/workspace/checkpoint-{step}",
-                            "model_uri": f"/workspace/merged-{step}",
+                            "checkpoint_uri": execution["checkpoint"],
+                            "model_uri": execution["model_path"],
                             "report_uri": f"/workspace/eval-{step}/report.html",
                             "metrics_uri": f"/workspace/eval-{step}/metrics.json",
-                        }
-                    ]
+                            "platform_receipt": {
+                                "phase": "report_ready",
+                                "scoring_verified": True,
+                                "run_id": execution["run_id"],
+                                "verified_execution": execution,
+                                "metrics_path": f"/eval-{step}/metrics.json",
+                                "aggregate_metrics": {
+                                    "identity": execution,
+                                    "rmse": 1 / step,
+                                },
+                            },
+                        },
+                        *failed,
+                    ],
                 },
             ),
         )
@@ -301,7 +336,10 @@ def checkpoint_round(train_round):
                     ArtifactRef(
                         artifact_type="evaluation.report",
                         uri=artifact.uri,
-                        metadata={"artifact_id": artifact.artifact_id},
+                        metadata={
+                            "artifact_id": artifact.artifact_id,
+                            "port": "eval_report",
+                        },
                     )
                 ]
             }
@@ -309,6 +347,60 @@ def checkpoint_round(train_round):
         stages.save(stage)
         attempts.append(stage)
     return root, run, attempts
+
+
+def test_checkpoint_projection_preserves_original_and_uses_bound_attempt(
+    checkpoint_round, monkeypatch
+):
+    root, run, (old, _) = checkpoint_round
+    scope = graph_dashboard_context(
+        root,
+        "conversation",
+        run.project_id,
+        "test",
+        DashboardQuery(
+            project_node_id="eval", graph_run_id=run.run_id, stage_run_id=old.run_id
+        ),
+    )
+    storage = Mock()
+    storage.read.return_value = b'{"rmse":0.2,"extra":[4,5]}'
+    monkeypatch.setattr(
+        echomind_dashboard_documents,
+        "build_evaluation_storage",
+        Mock(return_value=storage),
+    )
+    context = RequestContext(user_id="owner", cookie="session=test")
+    data = graph_dashboard_report(root, scope, context).model_dump(mode="json")["data"]
+    storage.read.assert_called_once_with("/workspace/eval-5/metrics.json")
+    (original,) = data["documents"]
+    assert original["source_role"] == "eval_report"
+    assert original["data"] == {"rmse": 0.2, "extra": [4, 5]}
+    (view,) = data["projections"]
+    assert view["preservation"] == "derived" and view["derived_from"] == "eval_report"
+    assert view["source_role"] == "selection_report"
+    assert view["report_version_id"] == original["report_version_id"]
+    assert "selected_step" not in view["data"]
+    row, failed = view["data"]["reports"]
+    assert failed == {"step": 15, "status": "failed"}
+    assert row["step"] == 5 and row["status"] == "completed"
+    assert row["metrics"]["rmse"] == 0.2 and row["metrics"]["identity"]["run_id"] == 105
+    assert (
+        "projections"
+        not in graph_dashboard_report(root, scope, replace(context, cookie=None)).data
+    )
+    storage.read.return_value = b'{"identity":{"run_id":120}}'
+    assert "projections" not in graph_dashboard_report(root, scope, context).data
+    storage.read.side_effect = (
+        echomind_dashboard_documents.EvaluationStorageMissingError("metrics.json")
+    )
+    missing = graph_dashboard_report(root, scope, context).model_dump(mode="json")[
+        "data"
+    ]
+    assert not missing["documents"]
+    assert missing["documents_unavailable"][0]["code"] == "report_source_missing"
+    assert missing["projections"] == [view]
+    storage.read.side_effect = PermissionError("denied")
+    assert "projections" not in graph_dashboard_report(root, scope, context).data
 
 
 def test_dashboard_checkpoint_report_is_bound_to_selected_attempt(checkpoint_round):
@@ -321,7 +413,18 @@ def test_dashboard_checkpoint_report_is_bound_to_selected_attempt(checkpoint_rou
         scope.candidate_id and scope.report_ready and scope.execution_status == "failed"
     )
     store = GraphModelReportStore(root)
-    old_candidate = store.candidates_for_run(run, [old])[0]
+    old_candidate, failed = store.candidates_for_run(run, [old])
+    failed_scope = graph_dashboard_context(
+        root,
+        "conversation",
+        run.project_id,
+        "test",
+        query.model_copy(update={"candidate_id": failed.candidate_id}),
+    )
+    assert (
+        failed_scope.candidate_id == failed.candidate_id
+        and not failed_scope.report_ready
+    )
     store.save_report(old_candidate.model_copy(update={"report_status": "ready"}))
     scope = graph_dashboard_context(root, "conversation", run.project_id, "test", query)
     assert (

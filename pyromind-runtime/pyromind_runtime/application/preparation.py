@@ -5,6 +5,8 @@ import json
 from collections.abc import Callable
 from graphlib import CycleError, TopologicalSorter
 
+from pydantic import ValidationError
+
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.training_data import VERIFIER, TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
@@ -114,6 +116,171 @@ def group_eval_tasks(plan: ExperimentContext) -> ExperimentContext:
             "through task inputs without introducing a stage cycle"
         ) from exc
     return grouped_plan
+
+
+_REWARD_REQUIRED = (
+    "rubric_rl requires a user-approved Reward bundle. For SFT followed by RL, "
+    "set training_method=sft for this round and defer RL to plan.next_steps. "
+    "For RL now, complete Reward review before submitting."
+)
+
+
+def plan_issues(
+    arguments: JsonObject,
+    policy: PreparationPolicy,
+    current: PreparationState,
+    model: type[SetPreparationPlan],
+) -> list[dict[str, str]]:
+    """Static diagnostics only. No dataset reads, receipt imports or persistence."""
+    issues: list[dict[str, str]] = []
+
+    def issue(field: str, code: str, hint: str) -> None:
+        issues.append({"field": field, "code": code, "correction": hint})
+
+    try:
+        request = model.model_validate(arguments)
+    except ValidationError as exc:
+        for error in exc.errors(include_input=False, include_context=False):
+            field = "".join(
+                f"[{key}]" if isinstance(key, int) else "." + key
+                for key in error["loc"]
+            ).lstrip(".")
+            issue(
+                field or "plan",
+                error["type"],
+                "Use an enabled task ID from plan.tasks."
+                if field == "entry_task_id"
+                else "Check the field type, required values and plan references.",
+            )
+        # An invalid outer field must not hide independent catalog errors.
+        try:
+            plan = ExperimentContext.model_validate(arguments.get("plan"))
+        except ValidationError:
+            return issues
+        entry = arguments.get("entry_task_id")
+        method = arguments.get("training_method") or current.training_method
+    else:
+        plan = request.plan
+        entry = request.entry_task_id
+        method = request.training_method or current.training_method
+
+    if (
+        model is SetPreparationPlan
+        and method == "rubric_rl"
+        and not current.approved_reward
+    ):
+        issue("training_method", "reward_required", _REWARD_REQUIRED)
+    if not plan.goal.strip():
+        issue("plan.goal", "missing", "Describe the plan goal.")
+    if not plan.stages:
+        issue("plan.stages", "missing", "Supply the workflow stages.")
+    if not plan.tasks:
+        issue("plan.tasks", "missing", "Supply the tasks for enabled stages.")
+    try:
+        group_eval_tasks(plan)
+    except ValueError as exc:
+        issue("plan.edges", "eval_cycle", str(exc))
+    nodes = {n.id: n for n in policy.workflow_nodes}
+    stages = {s.id: s for s in plan.stages}
+    for i, stage in enumerate(plan.stages):
+        node = nodes.get(stage.kind or "")
+        if not node:
+            issue(
+                f"plan.stages[{i}].kind",
+                "unknown_stage",
+                "Choose a workflow stage from the catalog.",
+            )
+        elif stage.enabled and not (node.roles if policy.allowed_roles else node.tasks):
+            issue(
+                f"plan.stages[{i}].enabled",
+                "unavailable",
+                "Disable this unsupported stage.",
+            )
+    if entry and not any(task.id == entry for task in plan.tasks):
+        issue(
+            "entry_task_id", "unknown_entry", "Use an existing task ID from this plan."
+        )
+    resources = {resource.id for resource in plan.resources if resource.reference}
+    if not entry:
+        candidates = [
+            task.id
+            for task in plan.tasks
+            if stages[task.stage_id].enabled
+            and not stages[task.stage_id].placeholder
+            and task.inputs
+            and all(item.resource_id in resources for item in task.inputs)
+        ]
+        if candidates:
+            for problem in issues:
+                if problem["field"] == "entry_task_id":
+                    problem["correction"] = (
+                        "Set top-level entry_task_id. Tasks with bound inputs: "
+                        + ", ".join(candidates[:5])
+                    )
+    require_data = (
+        method == "sft"
+        or any(t.training_data for t in plan.tasks)
+        or (
+            method == "rubric_rl"
+            and model is SetIterationPlan
+            and arguments.get("revise_current_round") is True
+        )
+    )
+    for i, task in enumerate(plan.tasks):
+        prefix = f"plan.tasks[{i}]"
+        stage = stages[task.stage_id]
+        node = nodes.get(stage.kind or "")
+        if node and task.kind not in {kind.id for kind in node.tasks}:
+            allowed = ", ".join(kind.id for kind in node.tasks)
+            hint = f"Allowed for {stage.kind}: {allowed}."
+            if stage.kind == "train":
+                hint += (
+                    " Put checkpoint selection in the single Eval stage. "
+                    "If RL requires the SFT winner and reward review, "
+                    "keep RL in next_steps until ready."
+                )
+            issue(prefix + ".kind", "unknown_task", hint)
+        if task.id == entry:
+            if not stage.enabled or stage.placeholder:
+                issue(
+                    "entry_task_id",
+                    "disabled_entry",
+                    "Select an enabled, concrete stage.",
+                )
+            if not task.inputs or any(
+                item.resource_id not in resources for item in task.inputs
+            ):
+                issue(
+                    prefix + ".inputs",
+                    "unbound_resource",
+                    "Bind entry inputs to concrete plan.resources with storage_path "
+                    "or model_registry_id.",
+                )
+        if (
+            stage.kind == "train"
+            and node
+            and any(kind.id == task.kind for kind in node.tasks)
+            and stage.enabled
+            and not stage.placeholder
+            and require_data
+        ):
+            if not task.training_data:
+                issue(
+                    prefix + ".training_data",
+                    "missing",
+                    "Provide files, splits and reader fields.",
+                )
+            elif method == "rubric_rl":
+                try:
+                    validate_frozen_validation(plan, task)
+                except ValueError:
+                    issue(
+                        prefix + ".training_data.splits.val",
+                        "validation_mismatch",
+                        "Bind Train and checkpoint selection to the same reviewed "
+                        "validation source.",
+                    )
+    return issues
 
 
 def validate_workflow_catalog(
@@ -574,6 +741,9 @@ class Preparations:
                 )
             if stage_kinds.get(planned.stage_id) == "dataset":
                 dataset_oversampling_policy(plan, planned.id)
+        # A missing approval cannot be fixed by reading any training data.
+        if training_method == "rubric_rl" and current.approved_reward is None:
+            raise ValueError(_REWARD_REQUIRED)
         training_checks: dict[str, JsonObject] = {}
         checked: dict[str, JsonObject] = {}
         # Iterations must assign fresh task IDs. Match the exact validated

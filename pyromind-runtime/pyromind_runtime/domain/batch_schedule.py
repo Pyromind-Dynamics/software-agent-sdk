@@ -45,6 +45,7 @@ class BatchReceipt(ContractModel):
         "claim_uncertain",
         "running",
         "failed",
+        "archived",
         "releasing",
         "released",
     ] = "pending"
