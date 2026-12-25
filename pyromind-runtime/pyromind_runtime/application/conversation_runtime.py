@@ -23,6 +23,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
+from pydantic import ValidationError
+
 from pyromind_common.platform.checkpoint_graph import (
     EVAL_SUBMISSION_SAVED,
     TRAIN_SUBMISSION_DIRECTORY,
@@ -234,6 +236,12 @@ from pyromind_runtime.application.preparation_baseline import (
     verify_baseline_score,
     verify_iteration_init,
 )
+from pyromind_runtime.application.preparation_drafts import (
+    compile_issues,
+    draft_info,
+    edit_draft,
+    materialize_draft,
+)
 from pyromind_runtime.application.project_assets import project_assets
 from pyromind_runtime.application.project_memory import render_project_memory
 from pyromind_runtime.application.project_observations import (
@@ -407,6 +415,8 @@ from pyromind_runtime.domain.preparation import (
     IterationReward,
     PlanCorrectionRequired,
     PreparationBaseline,
+    PreparationDraft,
+    PreparationPlanInput,
     PreparationPolicy,
     PreparationState,
     PreparationView,
@@ -574,16 +584,6 @@ _BASELINE_FAILURE_INSTRUCTION = (
     "Respect the latest user request, including any stop request. Only retry "
     "after verifying a fix within the authorized scope and resource limits. "
     "Check for an active replacement first. Otherwise report the blocker."
-)
-_BASELINE_REVIEW_INSTRUCTION = (
-    "Verified baseline results for your analysis. Inspect the predictions and "
-    "report, identify failure patterns and limitations, and explain how they "
-    "change or support your recommendation. Revisit the initial hypothesis "
-    "before preparing a training plan. Respect the latest user scope and stop "
-    "requests. Use baseline_dataset_path directly and keep the frozen file "
-    "byte-identical. Match the Init system message in the SFT reader. "
-    "If preparing a plan, save it for UI confirmation and stop after a brief "
-    "summary. Only the user can start the saved plan.\n"
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -1287,7 +1287,14 @@ class ConversationRuntime:
             ):
                 raise PermissionError("Baseline unavailable for this preparation")
             evidence = baseline_evidence(state)
-            if (
+            draft = None
+            if arguments.get("include_draft") is True:
+                owner = self._preparation_owner(conversation_id, context)
+                assert self._preparations is not None
+                draft = await self._plan_io(self._preparations.store.get_draft, owner)
+            if draft and draft.cluster == context.x_cluster:
+                evidence["previous_draft"] = draft_info(draft)
+            elif (
                 arguments.get("include_draft") is True
                 and state.plan
                 and state.entry_task
@@ -1303,30 +1310,84 @@ class ConversationRuntime:
             if pending:
                 evidence.update(status="pending", pending_task_ids=list(pending))
             return evidence
+        preview = tool_name == "plan_validate"
+        if not preview and (
+            tool_name not in PREPARATION_TOOLS or not store.permits_tool(tool_name)
+        ):
+            raise PermissionError("tool is not enabled for this conversation")
+        owner = self._preparation_owner(conversation_id, context)
+        assert self._preparations is not None
         current = None
-        if tool_name == "plan_validate":
-            owner = self._preparation_owner(conversation_id, context)
-            assert self._preparations is not None
+        if preview or tool_name == "set_preparation_plan":
             current = await self._plan_io(self._preparations.store.get, owner)
+        if preview:
+            assert current is not None
             tool_name = (
                 "set_iteration_plan" if current.project_id else "set_preparation_plan"
             )
-        if tool_name not in PREPARATION_TOOLS or not store.permits_tool(tool_name):
-            raise PermissionError("tool is not enabled for this conversation")
-        if current is not None:
-            policy = store.preparation_policy()
-            assert policy is not None
-            if current.revision != context.preparation_revision:
+            if not store.permits_tool(tool_name):
+                raise PermissionError("tool is not enabled for this conversation")
+        policy = store.preparation_policy()
+        assert policy is not None
+        if not preview and context.preparation_revision is None:
+            raise ValueError("plan submission requires its model context revision")
+        if current is not None and current.revision != context.preparation_revision:
+            if not preview:
+                raise PlanConflictError(
+                    "Review context changed; reload the preparation"
+                )
+            return {
+                "revision": current.revision,
+                "issues": [
+                    {
+                        "field": "revision",
+                        "code": "stale_revision",
+                        "correction": "Reload the current plan and recheck.",
+                    }
+                ],
+            }
+
+        draft: PreparationDraft | None = None
+        if tool_name == "set_preparation_plan" and (
+            not preview or {"plan", "experiment", "draft_id"} & arguments.keys()
+        ):
+            assert current is not None
+            request = PreparationPlanInput.model_validate(arguments)
+            draft = await self._plan_io(
+                edit_draft,
+                self._preparations.store,
+                owner,
+                current,
+                context.x_cluster,
+                request,
+                preview=preview,
+            )
+            if request.action == "read":
+                if draft is None:
+                    return {"status": "no_draft"}
                 return {
-                    "revision": current.revision,
-                    "issues": [
-                        {
-                            "field": "revision",
-                            "code": "stale_revision",
-                            "correction": "Reload the current plan and recheck.",
-                        }
-                    ],
+                    **draft_info(draft),
+                    **({draft.source: draft.document} if request.draft_id else {}),
                 }
+            assert draft is not None
+            if request.action == "stage" and not preview:
+                return {"status": "staged", **draft_info(draft)}
+            try:
+                arguments = materialize_draft(request, draft, policy, current.baseline)
+            except ValueError as exc:
+                errors = compile_issues(exc)
+                if preview:
+                    return {
+                        "revision": current.revision,
+                        "issues": [dict(item) for item in errors[:12]],
+                        "issue_count": len(errors),
+                        "truncated": len(errors) > 12,
+                    }
+                raise PlanCorrectionRequired(
+                    errors[0]["correction"], draft_id=draft.draft_id, issues=errors[:12]
+                ) from exc
+        if preview:
+            assert current is not None
             issues = plan_issues(
                 arguments, policy, current, PREPARATION_TOOLS[tool_name]
             )
@@ -1337,30 +1398,39 @@ class ConversationRuntime:
                 "truncated": len(issues) > 12,
             }
         try:
-            return await self._preparation_call(
-                conversation_id, tool_name, arguments, context
+            result = await self._preparation_call(
+                conversation_id,
+                tool_name,
+                arguments,
+                context,
+                draft_id=draft.draft_id if draft else None,
             )
+            if draft and result.get("approval_required") is True:
+                result["draft_id"] = draft.draft_id
+            return result
+        except PlanConflictError:
+            raise
         except ValueError as exc:
-            # Preserve live revision / evidence failures and the original error.
-            # Failed plans can report more than one correction in the same turn.
-            if self._preparations is None or isinstance(exc, PlanConflictError):
-                raise
-            policy = store.preparation_policy()
-            if policy is None or policy.allowed_roles:
-                raise
-            owner = self._preparation_owner(conversation_id, context)
-            current = await self._plan_io(self._preparations.store.get, owner)
-            if current.revision != context.preparation_revision:
+            latest = await self._plan_io(self._preparations.store.get, owner)
+            if latest.revision != context.preparation_revision:
                 raise
             issues = plan_issues(
-                arguments, policy, current, PREPARATION_TOOLS[tool_name]
+                arguments, policy, latest, PREPARATION_TOOLS[tool_name]
             )
-            if len(issues) < 2 and not (
-                tool_name == "set_preparation_plan"
-                and issues
-                and issues[0]["code"]
-                in {"eval_cycle", "unknown_task", "missing", "reward_required"}
-            ):
+            if draft:
+                # Static hints must not mask the verifier's actual failure.
+                if isinstance(exc, ValidationError):
+                    message = "Check the indicated plan fields."
+                else:
+                    message = str(exc)
+                if issues and issues[0]["code"] == "reward_required":
+                    message += " " + issues[0]["correction"]
+                raise PlanCorrectionRequired(
+                    message,
+                    draft_id=draft.draft_id,
+                    issues=issues[:12],
+                ) from exc
+            if policy.allowed_roles or len(issues) < 2:
                 raise
             raise PlanCorrectionRequired(
                 "Correct the plan fields: "
@@ -2570,7 +2640,7 @@ class ConversationRuntime:
         self, store: FileProductStore, state: PreparationState
     ) -> None:
         baseline = state.baseline
-        job = state.planning_evidence()
+        job = state.analysis_evidence()
         if not job or not baseline:
             return
         scope = store.load_snapshot()
@@ -2582,8 +2652,7 @@ class ConversationRuntime:
             scope.conversation_id,
             task_id,
             "preparation_evidence",
-            _BASELINE_REVIEW_INSTRUCTION
-            + json.dumps(baseline_evidence(state), ensure_ascii=False),
+            json.dumps(baseline_evidence(state), ensure_ascii=False),
             origin_turn_id=latest_origin(scope),
         )
         self._schedule_notification_retry(scope.conversation_id)
@@ -3232,6 +3301,8 @@ class ConversationRuntime:
         tool_name: str,
         arguments: JsonObject,
         context: RequestContext,
+        *,
+        draft_id: str | None = None,
     ) -> JsonObject:
         owner = self._preparation_owner(conversation_id, context)
         if not self._store(conversation_id).permits_tool(tool_name):
@@ -3252,7 +3323,7 @@ class ConversationRuntime:
         baseline = None
         # The researcher's recommendation must refer to the evidence it actually saw.
         # Never import a new result and immediately turn an older proposal into a plan.
-        research = "prepare_experiment" in (
+        research = "platform_agent" in (
             self._store(conversation_id).access_policy()["tool_allowlist"] or ()
         )
         if research and (
@@ -3268,7 +3339,16 @@ class ConversationRuntime:
                     "Review context changed; inspect the latest baseline"
                 )
             if not current.baseline or current.baseline.status != "completed":
+                if not plan.baseline_run_id:
+                    raise ValueError(
+                        "Training requires a completed preparation baseline"
+                    )
                 return baseline_evidence(current)
+            if current.baseline.purpose == "evaluation_only":
+                raise ValueError(
+                    "Diagnostic predictions cannot anchor training. Evaluate the "
+                    "selected model on the fixed validation set for training_plan."
+                )
             if current.baseline.cluster != context.x_cluster:
                 raise PermissionError("Baseline belongs to another cluster")
             if (
@@ -3339,6 +3419,7 @@ class ConversationRuntime:
             plan,
             policy,
             revision,
+            draft_id=draft_id,
             training_verifier=verifier,
             require_checkpoint_eval=self._uses_checkpoint_eval(
                 self._store(conversation_id)
@@ -3350,16 +3431,13 @@ class ConversationRuntime:
             "phase": updated.phase,
             "revision": updated.revision,
             "approval_required": True,
-            "message": (
-                "Plan saved for review. Summarize it and wait for confirmation "
-                "in the UI before execution."
-            ),
+            "message": "Plan saved for review. Execution requires UI confirmation.",
         }
 
     def _discard_stale_preparation_evidence(
         self, store: FileProductStore, state: PreparationState
     ) -> None:
-        evidence = state.planning_evidence()
+        evidence = state.analysis_evidence()
         current_task = f"preparation-evidence:{evidence.run_id}" if evidence else None
         snapshot = store.load_snapshot()
         for item in snapshot.experiment_queue or ():
@@ -3581,6 +3659,12 @@ class ConversationRuntime:
             f"{plan_evidence_instruction(project)}"
             "Reuse existing submissions on recovery.\n"
             + json.dumps(data, ensure_ascii=False),
+            research_brief={
+                "goal": project.plan.goal,
+                "constraints": project.plan.constraints,
+                "entry_task": data["entry_task"],
+                "analysis": project.route_evidence,
+            },
             origin_turn_id=origin_turn_id,
             stage_kind=next(
                 (
@@ -3800,12 +3884,23 @@ class ConversationRuntime:
         *,
         origin_turn_id: str | None = None,
         stage_kind: str | None = None,
+        research_brief: dict | None = None,
     ) -> ProductEvent:
         payload: JsonObject = {
             "task_id": task_id,
             "kind": kind,
             "instruction": instruction,
         }
+        if research_brief is not None and "platform_agent" in (
+            store.access_policy()["tool_allowlist"] or ()
+        ):
+            payload["delegated_instructions"] = instruction
+            payload["instruction"] = (
+                "The project is active. Delegate execution of this task to "
+                "platform_agent within the approved scope. Analyze its results "
+                "and reconsider the strategy if needed.\n"
+                + json.dumps(research_brief, ensure_ascii=False)
+            )
         if stage_kind:
             payload["stage_kind"] = stage_kind
         if origin_turn_id is not None:
@@ -4454,13 +4549,11 @@ class ConversationRuntime:
                 baseline = state.baseline
                 if baseline and baseline.cluster != active.context.x_cluster:
                     return
-                job = state.planning_evidence()
+                job = state.analysis_evidence()
                 if not job or task_id != f"preparation-evidence:{job.run_id}":
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
-                instruction = _BASELINE_REVIEW_INSTRUCTION + json.dumps(
-                    baseline_evidence(state), ensure_ascii=False
-                )
+                instruction = json.dumps(baseline_evidence(state), ensure_ascii=False)
                 pending = _pending_preparation_evaluations(snapshot, active.context)
                 if pending:
                     # The baseline's own callback may already have handed off a
@@ -4501,7 +4594,7 @@ class ConversationRuntime:
                     snapshot.conversation_id, active.context
                 )
                 if view.review_pending and view.plan is not None and view.entry_task:
-                    if "prepare_experiment" in (
+                    if "platform_agent" in (
                         store.access_policy()["tool_allowlist"] or ()
                     ):
                         plan = {
@@ -4649,6 +4742,11 @@ class ConversationRuntime:
                     kind=str(kind),
                     status="failed" if kind == "evaluation_failure" else "succeeded",
                     hidden_text=instruction,
+                    delegated_instructions=(
+                        str(item["delegated_instructions"])
+                        if item.get("delegated_instructions")
+                        else None
+                    ),
                     resume_interrupted=True,
                 ),
                 active.context,
@@ -9977,6 +10075,10 @@ class ConversationRuntime:
                     {"task": task.model_dump(mode="json"), "inputs": inputs},
                     ensure_ascii=False,
                 ),
+                research_brief={
+                    "task": task.model_dump(mode="json"),
+                    "attempt": attempt,
+                },
                 origin_turn_id=self._project_start_origin(project, snapshot),
             )
             self._schedule_notification_retry(scope)
@@ -10110,6 +10212,7 @@ class ConversationRuntime:
             f"{plan_evidence_instruction(project)}"
             "Pause if additional authorization is required.\n"
             + json.dumps(payload, ensure_ascii=False),
+            research_brief={"task": task.model_dump(mode="json")},
             origin_turn_id=self._project_start_origin(project, snapshot),
         )
 

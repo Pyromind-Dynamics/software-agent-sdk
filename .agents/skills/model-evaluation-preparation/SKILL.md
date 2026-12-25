@@ -8,7 +8,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 仅检查数据、标注质量、训练可行性或索要 SFT 样例时，直接核查并交付结论或示例，不启动 Init 或创建计划。
 查看原图使用主模型自身的视觉能力。仅跟随当前 `available_skills` 中的技能链接。
 
-独立预检回合用 `plan_validate`，提供完整 `plan` 和 `entry_task_id`。只说明静态检查结果与尚需核对的文件或回执，不保存或启动项目。正常保存直接使用计划工具，按返回的字段路径一次修正所有已知问题。
+独立预检用 `plan_validate`，参数同当前计划工具，仅静态检查，不保存。正常提交可直接调用计划工具。准备阶段的简写和草稿修订见[可审阅计划](#可审阅计划)。
 
 ## 已有标注的 SFT 首次准备
 
@@ -228,7 +228,20 @@ SFT 提交前发现绑定的训练文件与目标不符时，用 record_plan_tas
 
 ## 可审阅计划
 
-计划编制者依据主 Agent 确定的技术方案调用 set_preparation_plan(plan, entry_task_id)。只规划用户需要的后续业务阶段。
+依据主 Agent 的方案调用 `set_preparation_plan`。默认提交校验，成功仅供界面确认。未完成可用 `action="stage"` 保存。用 `action="read"` 找回最新 `draft_id`，带上该 ID 再读可取源文档。修改传最新 ID 和 `patch`，无需重发全图。按资源、阶段、任务 ID 或输入输出名合并，null 删除，数组整体替换。每次提交仍需本轮依据和授权。
+
+`experiment` 只描述实际需要的工作。资源用 ID 映射到路径或模型注册 ID。自定义 `tasks` 用 ID 映射到 `{kind, description, inputs, outputs}`，输入值为资源 ID 或 `任务ID.输出名`，输出值为产物类型。Runtime 从目录和引用推导阶段、依赖与入口，歧义时指定任务的 `stage` 或顶层 `entry_task_id`。
+
+以下为可选简写示例，字段按实际读取器填写。已有训练文件可用 `training`，默认绑定核验过的 `@baseline` 和 `@validation`。`dataset` 传训练资源 ID。读取器也读验证集时传 `{"train":"fit","val":"@validation"}`。需要指定选模标准时提供 `selection`。独立或组合评测可用 `evaluations`，每组展开模型与数据集的组合，`report` 可选。
+
+```json
+{"experiment":{"goal":"对比留出集表现","resources":{"fit":"/workspace/train.jsonl","test":"/workspace/test.jsonl"},"training":{"dataset":"fit","fields":{"user_prompt_field":"prompt","assistant_response_field":"response","image_field":"images"},"selection":"按固定验证集主指标选优"},"evaluations":{"compare":{"models":{"base":"@baseline","candidate":"select.selected_model"},"datasets":{"test":"test"},"report":"比较分组指标与失败样本"}}}}
+```
+
+例如修正训练文件只需 `{"draft_id":"…","patch":{"resources":{"fit":"/workspace/verified.jsonl"}}}`。复杂图可直接用 `plan` 和 `entry_task_id`。实验阶段的 `set_iteration_plan` 沿用完整图。
+
+### 完整图和输入约束
+
 保存计划前比对 Init、SFT 读取器和 checkpoint 的实际输入，核实记录数、媒体数量与顺序。用已核验回调的 baseline_dataset_path 绑定 Init 验证集，缺失时再用 sdk_query(context)。
 预测型 Init（baseline_predictions）在未映射系统字段时会把 task_prompt 注入 system 消息。SFT 使用分列数据时，先核对 system_prompt_field。若缺失，另存训练清单，逐行补入同一系统指令并核对其余字段、顺序和总数不变。计划中训练资源和 splits.train 均指向核验后的新文件，train_fields 增加 system_prompt_field。保留原文件与固定验证清单，已有等效系统消息时不重复添加。
 goal、resources、stages、tasks、edges 和 constraints 放在 plan 对象内，entry_task_id 与 plan 同级。

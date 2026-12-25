@@ -29,7 +29,16 @@ def _visible_activity(activity: OperationActivity) -> OperationActivity:
 
 def _preparation_callback(task_id: str | None) -> bool:
     return bool(
-        task_id and task_id.startswith(("preparation-evidence:", "preparation-review:"))
+        task_id
+        and task_id.startswith(
+            (
+                "preparation-evidence:",
+                "preparation-review:",
+                "preparation-init:",
+                "preparation-init-failed:",
+                "preparation-eval-failed:",
+            )
+        )
     )
 
 
@@ -91,11 +100,9 @@ def execution_snapshot(
                 _WITHDRAWN_CHECKPOINT_NOTICE_PREFIX
             ):
                 continue
-            callback = (
-                _preparation_callback(item.task_id) and item.status == "completed"
-            )
+            preparation = not item.task_id or _preparation_callback(item.task_id)
             reply = item.project_reply or (
-                item.preparation_reply if not item.task_id or callback else None
+                item.preparation_reply if preparation else None
             )
             if (
                 not reply
@@ -115,7 +122,9 @@ def execution_snapshot(
             item = item.model_copy(
                 update={
                     "content": (TextContent(text=reply),),
-                    "preparation_reply": item.preparation_reply if callback else None,
+                    "preparation_reply": reply
+                    if preparation and not item.project_reply
+                    else None,
                 }
             )
         timeline.append(item)
@@ -167,10 +176,7 @@ def execution_event(event: ProductEvent) -> ProductEvent:
                         }
                     }
                 )
-        callback = event.type == "message.completed" and _preparation_callback(
-            event.task_id
-        )
-        if not event.task_id or callback:
+        if not event.task_id or _preparation_callback(event.task_id):
             key = (
                 "preparation_reply_delta"
                 if event.type == "message.delta"
@@ -181,13 +187,12 @@ def execution_event(event: ProductEvent) -> ProductEvent:
                 visible: JsonObject = {
                     "message_id": payload["message_id"],
                     "role": "assistant",
+                    key: reply,
                 }
                 if event.type == "message.delta":
                     visible["text"] = reply
                 else:
                     visible["content"] = [{"type": "text", "text": reply}]
-                    if callback:
-                        visible["preparation_reply"] = reply
                 return event.model_copy(update={"payload": visible})
         # The view still advances through every event for SSE cursor continuity.
         return event.model_copy(update={"payload": {}})

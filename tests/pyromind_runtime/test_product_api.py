@@ -1417,6 +1417,26 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                 ProductEvent(
                     conversation_id=conversation_id,
                     task_id=callback_id,
+                    type="message.delta",
+                    payload={
+                        "message_id": "callback",
+                        "text": private,
+                        "preparation_reply_delta": "Calibration stopped",
+                    },
+                )
+            )
+            path = f"{profile.route_prefix}/{conversation_id}/snapshot"
+            progress = await client.get(path)
+            assert private not in progress.text
+            callback = progress.json()["timeline"][-1]
+            assert callback["preparation_reply"] == "Calibration stopped"
+            assert callback["content"] == [
+                {"type": "text", "text": "Calibration stopped"}
+            ]
+            store.append(
+                ProductEvent(
+                    conversation_id=conversation_id,
+                    task_id=callback_id,
                     type="message.completed",
                     payload={
                         "role": "assistant",
@@ -1440,7 +1460,6 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                     },
                 )
             )
-            path = f"{profile.route_prefix}/{conversation_id}/snapshot"
             partial = await client.get(path)
             assert partial.status_code == 200
             assert private not in partial.text
@@ -1498,6 +1517,7 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                 [{"type": "text", "text": callback_answer}],
                 [{"type": "text", "text": project_answer}],
             ]
+            assert messages[0]["preparation_reply"] == public_answer
             assert messages[1]["task_id"] == callback_id
             assert messages[1]["preparation_reply"] == callback_answer
             compact = await client.get(path, params={"compact_tools": True})
@@ -1532,6 +1552,12 @@ async def test_execution_profile_hides_internal_text_from_snapshot_and_stream(
                     assert private not in frame
                     frames.append(frame)
                 assert any(public_answer in frame for frame in frames)
+                assert any(
+                    "event: message.delta" in frame
+                    and "preparation_reply_delta" in frame
+                    and "Calibration stopped" in frame
+                    for frame in frames
+                )
                 assert any(
                     "event: message.delta" in frame and first_chunk in frame
                     for frame in frames

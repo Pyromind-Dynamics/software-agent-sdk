@@ -503,6 +503,7 @@ class Preparations:
         *,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
         require_checkpoint_eval: bool = False,
+        draft_id: str | None = None,
     ) -> PreparationState:
         current = self.store.get(owner)
         if current.project_id:
@@ -519,7 +520,7 @@ class Preparations:
             training_verifier=training_verifier,
             require_checkpoint_eval=require_checkpoint_eval,
         )
-        return self.store.save(owner, updated, expected_revision)
+        return self.store.save(owner, updated, expected_revision, draft_id=draft_id)
 
     def set_iteration_plan(
         self,

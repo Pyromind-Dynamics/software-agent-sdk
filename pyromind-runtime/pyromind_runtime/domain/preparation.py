@@ -332,6 +332,18 @@ class PreparationState(ContractModel):
             return self.reward_review.bundle
         return None
 
+    def analysis_evidence(self) -> BaselineJob | None:
+        """A finished diagnostic warrants analysis without authorizing a plan."""
+        if (
+            not self.plan
+            and not self.project_id
+            and self.baseline
+            and self.baseline.status == "completed"
+            and self.baseline.purpose == "evaluation_only"
+        ):
+            return self.baseline
+        return self.planning_evidence()
+
     def planning_evidence(self) -> BaselineJob | None:
         baseline = self.baseline
         if (
@@ -463,8 +475,69 @@ class PreparationView(PreparationState):
         return cls(**data, policy=policy)
 
 
+class PreparationDraft(ContractModel):
+    """Editable source without authorization or baseline evidence."""
+
+    draft_id: str
+    cluster: str | None
+    baseline_id: str | None
+    source: Literal["plan", "experiment"]
+    document: JsonObject
+    entry_task_id: str | None = None
+
+
+class PreparationPlanInput(ContractModel):
+    """Author a preparation draft or submit it to the existing review gate."""
+
+    action: Literal["stage", "read", "submit"] = "submit"
+    draft_id: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Latest working copy token. Each edit returns its replacement.",
+    )
+    plan: JsonObject | None = Field(
+        default=None,
+        description="Advanced full workflow graph. Supply entry_task_id.",
+    )
+    experiment: JsonObject | None = Field(
+        default=None,
+        description=(
+            "Compact experiment with goal, resources and tasks keyed by ID. "
+            "Each task has a catalog kind. Inputs map names to resources or "
+            "task.output. Outputs map names to artifact kinds. "
+            "Use evaluations for model × dataset comparisons."
+        ),
+    )
+    patch: JsonObject | None = Field(
+        default=None,
+        description=(
+            "With draft_id, merge source fields by ID. Example: "
+            '{"resources":{"data":{"storage_path":"/workspace/train.jsonl"}}}. '
+            "Use null to remove a key, arrays to replace a list."
+        ),
+    )
+    entry_task_id: str | None = None
+    training_method: TrainingMethod | None = None
+    baseline_run_id: str | None = None
+    route_evidence: str | None = None
+    reward_approval_id: str | None = None
+
+
 class PlanCorrectionRequired(ValueError):
     """A rejected draft with actionable field errors and no saved revision."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        draft_id: str | None = None,
+        issues: list[dict[str, str]] | None = None,
+    ):
+        self.draft_id = draft_id
+        self.issues = issues or []
+        if draft_id:
+            message = f"draft_id={draft_id}. Retry with draft_id and patch. {message}"
+        super().__init__(message)
 
 
 class SetPreparationPlan(ContractModel):

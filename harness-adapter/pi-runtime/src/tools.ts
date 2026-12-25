@@ -359,7 +359,7 @@ function createSandboxLaneTools(
   options.onResearchTerminalReady?.(createTerminalTool(sandboxCwd, {
     operations: access.operations, exposeSessionEnvironment: false,
     spawnHook: ({ command }) => {
-      if (writesProjectPlan(command)) throw new Error("Use prepare_experiment to propose a plan.");
+      if (writesProjectPlan(command)) throw new Error("Delegate the plan to platform_agent.");
       return { command, cwd: sandboxCwd, env: { PYTHONDONTWRITEBYTECODE: "1" } };
     },
   }));

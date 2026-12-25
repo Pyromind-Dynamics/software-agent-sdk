@@ -587,6 +587,9 @@ class SnapshotProjector:
         if category not in {"tool", "subagent", "observation"}:
             category = "tool"
         operation = TimelineOperation(
+            parent_operation_id=self._optional_string(
+                event.payload, "parent_operation_id"
+            ),
             activity=OperationActivity.model_validate(event.payload["activity"])
             if event.payload.get("activity") is not None
             else None,

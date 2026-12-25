@@ -138,6 +138,9 @@ class ExternalTaskNotification(ContractModel):
     )
     visible_text: str | None = None
     hidden_text: str
+    delegated_instructions: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     trigger_turn: bool = True
     blocks_origin_turn: bool = Field(default=True, exclude_if=lambda value: value)
     reset_attempt_budget: bool = False

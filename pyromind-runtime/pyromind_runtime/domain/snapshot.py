@@ -101,6 +101,9 @@ class TimelineMessage(TimelineEntry):
 
 
 class TimelineOperation(TimelineEntry):
+    parent_operation_id: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     activity: OperationActivity | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

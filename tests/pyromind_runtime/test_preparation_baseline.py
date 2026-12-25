@@ -274,14 +274,15 @@ def _single_main_policy(policy):
 @pytest.mark.parametrize("same_turn", [False, True])
 @pytest.mark.parametrize("custom_name", [False, True])
 @pytest.mark.parametrize(
-    ("method", "init_outcome", "suspended"),
+    ("method", "init_outcome", "suspended", "purpose"),
     [
-        ("sft", "Succeeded", False),
-        ("rule_rl", "Succeeded", False),
-        ("rubric_rl", "Succeeded", False),
-        ("sft", "Failed", False),
-        ("sft", "Terminated", False),
-        ("sft", "Failed", True),
+        ("sft", "Succeeded", False, "training_plan"),
+        ("rule_rl", "Succeeded", False, "training_plan"),
+        ("rule_rl", "Succeeded", False, "evaluation_only"),
+        ("rubric_rl", "Succeeded", False, "training_plan"),
+        ("sft", "Failed", False, "training_plan"),
+        ("sft", "Terminated", False, "training_plan"),
+        ("sft", "Failed", True, "training_plan"),
     ],
 )
 async def test_project_inherits_verified_sdk_init_without_resubmitting(
@@ -291,6 +292,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     method,
     init_outcome,
     suspended,
+    purpose,
     custom_name,
     same_turn,
     tmp_path,
@@ -478,9 +480,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         receipt = dict(
             task_id="task-123", run_id=run_id, source_path=args["source_path"]
         )
-        receipt["purpose"] = (
-            "evaluation_only" if method == "rule_rl" else "training_plan"
-        )
+        receipt["purpose"] = purpose
         receipt_path = f"/agent-runs/{scope}/prepare-init.json"
         out = f"/agent-runs/{scope}/baseline/{run_id}"
         model_reference = "vendor/base" if method == "sft" else "/model"
@@ -713,16 +713,17 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             ]
             for notification in notifications:
                 assert digest in notification.hidden_text
-                assert "Inspect the predictions" in notification.hidden_text
-                assert "predictions.jsonl" in notification.hidden_text
-                assert "before preparing a training plan" in notification.hidden_text
-                assert "pending user approval" not in notification.hidden_text
-                assert (
-                    "save it for UI confirmation and stop" in notification.hidden_text
-                )
+                facts = json.loads(notification.hidden_text)
+                assert facts["evidence_id"] == notification.task_id.split(":", 1)[1]
+                assert facts["status"] == "verified"
+                assert facts["purpose"] == receipt["purpose"]
+                assert facts["predictions"].endswith("/predictions.jsonl")
+                assert facts["report"].endswith("/report.json")
+                assert "instruction" not in facts
+                assert "save it for UI confirmation" not in notification.hidden_text
             assert not active.adapter.sent
 
-        await verify_continuation([] if method == "rule_rl" else [run_id])
+        await verify_continuation([run_id])
         result = {"revision": view.revision}
         plan = ready_request.model_dump(mode="json")
         plan.update(
@@ -730,6 +731,17 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             baseline_run_id=run_id,
             route_evidence="A lacked the target geometry",
         )
+        if purpose == "evaluation_only":
+            with pytest.raises(ValueError, match="Diagnostic predictions"):
+                await call(
+                    "set_preparation_plan",
+                    plan,
+                    replace(ctx, preparation_revision=view.revision),
+                )
+            assert store.project(owner) is None
+            assert store.get(owner).plan is None
+            assert studio.submissions == []
+            return
         if method == "sft":
             with monkeypatch.context() as patch:
                 mounted = Mock(spec=["file_sha256"])

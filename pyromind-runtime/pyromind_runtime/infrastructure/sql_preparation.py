@@ -17,6 +17,7 @@ from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import (
     IterationReward,
     IterationRewardReview,
+    PreparationDraft,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -42,6 +43,7 @@ preparations = sa.Table(
     sa.Column("document", sa.JSON, nullable=False),
     sa.Column("project_id", sa.String(64)),
     sa.Column("last_message_id", sa.String(128)),
+    sa.Column("working_draft", sa.JSON(none_as_null=True)),
 )
 
 
@@ -158,10 +160,49 @@ class SQLPreparationStore:
         with self.engine.connect() as conn:
             return PreparationState.model_validate(self._row(conn, owner)["document"])
 
+    def get_draft(self, owner: PlanOwner) -> PreparationDraft | None:
+        with self.engine.connect() as conn:
+            row = self._row(conn, owner)
+            if row["project_id"] or not row["working_draft"]:
+                return None
+            return PreparationDraft.model_validate(row["working_draft"])
+
+    def stage_draft(
+        self,
+        owner: PlanOwner,
+        draft: PreparationDraft,
+        expected_revision: int,
+        previous_id: str | None,
+    ) -> None:
+        payload = draft.model_dump(mode="json")
+        validate_persisted_payload(payload, path="draft")
+        if len(json.dumps(payload, ensure_ascii=True)) > PLAN_DOCUMENT_MAX_BYTES:
+            raise ValueError(f"draft exceeds {PLAN_DOCUMENT_MAX_MIB} MiB")
+        with write_transaction(self.engine) as conn:
+            row = self._row(conn, owner)
+            if row["project_id"] or row["revision"] != expected_revision:
+                raise PlanConflictError(
+                    "Review context changed; reload the preparation"
+                )
+            if (row["working_draft"] or {}).get("draft_id") != previous_id:
+                raise PlanConflictError("Draft changed; read the latest draft_id")
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == owner_key(owner))
+                .values(working_draft=payload)
+            )
+
     def save(
-        self, owner: PlanOwner, view: PreparationState, expected_revision: int
+        self,
+        owner: PlanOwner,
+        view: PreparationState,
+        expected_revision: int,
+        *,
+        draft_id: str | None = None,
     ) -> PreparationState:
-        return self._save(owner, view, expected_revision, iteration=False)
+        return self._save(
+            owner, view, expected_revision, iteration=False, draft_id=draft_id
+        )
 
     def save_reward_review(
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
@@ -243,6 +284,7 @@ class SQLPreparationStore:
                 .values(
                     revision=draft.revision,
                     document=_checked_document(draft),
+                    working_draft=None,
                     project_id=None,
                     last_message_id=None,
                 )
@@ -256,11 +298,27 @@ class SQLPreparationStore:
         expected_revision: int,
         *,
         iteration: bool,
+        draft_id: str | None = None,
     ) -> PreparationState:
         with write_transaction(self.engine) as conn:
             row = self._row(conn, owner)
             if row["revision"] != expected_revision:
                 raise PlanConflictError("preparation changed; reread and merge")
+            working = row["working_draft"]
+            if draft_id and (working or {}).get("draft_id") != draft_id:
+                raise PlanConflictError("Draft changed during verification; reload it")
+            baseline_id = view.baseline.run_id if view.baseline else None
+            if (
+                not draft_id
+                and working
+                and (
+                    view.project_id
+                    or working["baseline_id"] != baseline_id
+                    or view.plan
+                    != PreparationState.model_validate(row["document"]).plan
+                )
+            ):
+                working = None
             if iteration:
                 saved = PreparationState.model_validate(row["document"])
                 if saved.iteration_reward != view.iteration_reward:
@@ -280,7 +338,11 @@ class SQLPreparationStore:
             conn.execute(
                 preparations.update()
                 .where(preparations.c.owner_key == owner_key(owner))
-                .values(revision=expected_revision + 1, document=payload)
+                .values(
+                    revision=expected_revision + 1,
+                    document=payload,
+                    working_draft=working,
+                )
             )
         return PreparationState.model_validate(payload)
 
@@ -517,6 +579,7 @@ class SQLPreparationStore:
                 .values(
                     revision=remaining.revision,
                     document=payload,
+                    working_draft=None,
                     project_id=remaining.project_id,
                 )
             )
@@ -640,7 +703,11 @@ class SQLPreparationStore:
             conn.execute(
                 preparations.update()
                 .where(preparations.c.owner_key == owner_key(owner))
-                .values(project_id=identity, document=activated.model_dump(mode="json"))
+                .values(
+                    project_id=identity,
+                    document=activated.model_dump(mode="json"),
+                    working_draft=None,
+                )
             )
             return ProjectView(
                 plan_history=view.plan_history,

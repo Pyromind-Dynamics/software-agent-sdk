@@ -70,9 +70,9 @@ export function createRetrievalTools(access: ExecutionAccess, mirror?: SandboxRe
   };
   return (["grep", "find", "ls"] as const).map((kind): AgentTool => ({
     name: kind, label: kind,
-    description: `${descriptions[kind]} Use an authorized Storage, knowledge/, .agents/skills/, or conversation path. Narrow the path when results are truncated.`,
+    description: `${descriptions[kind]} Use an authorized Storage, resource or conversation path. Narrow the path when results are truncated.`,
     parameters: { type: "object", properties: {
-      path: { type: "string", description: "Path to search. Defaults to public_data/." },
+      path: { type: "string", description: "Path to search. Defaults to public_data/. Resources include knowledge/ and enabled .agents/skills/." },
       ...(kind === "grep" ? {
         pattern: { type: "string", description: "Python regular expression, or exact text when literal is true." },
         literal: { type: "boolean", description: "Treat pattern as plain text. Defaults to false." },

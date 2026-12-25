@@ -131,6 +131,30 @@ def test_fresh_database_has_only_current_storage(migration_database):
     assert_compact_schema(engine)
 
 
+def test_draft_upgrade_preserves_review_and_starts_without_working_copy(
+    migration_database, ready_request
+):
+    engine, config = migration_database
+    command.upgrade(config, "0010_project_name")
+    owner = PlanOwner(user_id="42", profile_id="prepared", conversation_id="chat")
+    state = PreparationState(revision=7, phase="ready", plan=ready_request.plan)
+    old = sa.Table("experiment_preparations", sa.MetaData(), autoload_with=engine)
+    assert "working_draft" not in old.c
+    old.c.document.type = sa.JSON()
+    with engine.begin() as conn:
+        conn.execute(
+            old.insert().values(
+                owner_key=owner_key(owner),
+                revision=7,
+                document=state.model_dump(mode="json"),
+            )
+        )
+    command.upgrade(config, "head")
+    store = SQLPreparationStore(engine)
+    assert store.get(owner) == state
+    assert store.get_draft(owner) is None
+
+
 def test_retirement_preserves_projects_preparation_and_supports_retry(
     migration_database, ready_request
 ):

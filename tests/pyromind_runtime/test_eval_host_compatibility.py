@@ -154,6 +154,7 @@ async def test_main_host_creates_through_api_and_executes_tools_directly(
                 ),
             )
             native = {
+                "platform_agent",
                 "inspect_inputs",
                 "read",
                 "find",

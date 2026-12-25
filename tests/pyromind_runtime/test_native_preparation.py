@@ -11,6 +11,7 @@ from aiohttp.test_utils import TestServer
 
 from harness_adapter.pi_adapter import PiAdapter
 from harness_adapter.pi_adapter.business_tools import execute_validation_tool
+from pyromind_agent_server.api.execution_view import execution_snapshot
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
@@ -41,7 +42,7 @@ from .test_preparation import (
 from .test_workflow_execution import FakeSubmission
 
 
-def stream(tool=None, arguments=None, call="call"):
+def stream(tool=None, arguments=None, call="call", *, commentary=None):
     delta = (
         {
             "tool_calls": [
@@ -68,6 +69,19 @@ def stream(tool=None, arguments=None, call="call"):
             ]
         },
     ]
+    if commentary:
+        chunks.insert(
+            0,
+            {
+                "choices": [
+                    {
+                        "index": 0,
+                        "delta": {"content": commentary},
+                        "finish_reason": None,
+                    }
+                ]
+            },
+        )
     return web.Response(
         text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
         + "data: [DONE]\n\n",
@@ -75,19 +89,39 @@ def stream(tool=None, arguments=None, call="call"):
     )
 
 
+@pytest.mark.parametrize("compact", [False, True], ids=["full", "compact-repair"])
 async def test_researcher_to_planner_uses_current_evidence_without_autostart(
-    preparation_setup, ready_request, tmp_path, monkeypatch
+    preparation_setup, ready_request, tmp_path, monkeypatch, compact
 ):
     store, owner, _ = preparation_setup
-    scope = owner.conversation_id
     profile = ECHOMIND_PRODUCT_PROFILE
+    scope = "research-dialogue"
+    owner = owner.model_copy(
+        update={"profile_id": profile.profile_id, "conversation_id": scope}
+    )
     draft = ready_request.model_dump(mode="json")
     draft["plan"]["stages"][0]["kind"] = "init"
     draft["plan"]["tasks"][0]["kind"] = "analysis"
+    expected_calls = 6 if compact else 5
+    if compact:
+        draft = {
+            "experiment": {
+                "goal": "Inspect evidence",
+                "resources": {"data": "/workspace/eval.jsonl"},
+                "tasks": {
+                    "first": {
+                        "stage": "init",
+                        "kind": "analysis",
+                        "inputs": {"dataset": "typo"},
+                    }
+                },
+            }
+        }
     context = RequestContext(
         user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
     )
     analysis = "Rare-class recall is low, so rebalance the SFT examples."
+    progress = "I will check the evaluation split."
     captured = []
 
     async def respond(request):
@@ -95,21 +129,28 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
         if len(captured) == 1:
             return stream(
                 "platform_agent",
-                {"operation": "baseline", "task": "Check the baseline"},
+                {"task": "Check the baseline"},
                 "check",
+                commentary=progress,
             )
         if len(captured) == 2:
+            return stream()
+        if len(captured) == 3:
             return stream(
-                "prepare_experiment",
+                "platform_agent",
                 {
-                    "proposal": "Evaluate balanced SFT",
-                    "training_method": "sft",
-                    "analysis": analysis,
-                    "evidence_id": "verified-run",
+                    "task": "Evaluate balanced SFT",
+                    "draft": {
+                        "scope": "training",
+                        "training_method": "sft",
+                        "analysis": analysis,
+                        "evidence_id": "verified-run",
+                    },
                 },
                 "propose",
+                commentary=analysis,
             )
-        if len(captured) == 3:
+        if len(captured) == 4:
             return stream(
                 "set_preparation_plan",
                 {
@@ -119,6 +160,18 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
                     "baseline_run_id": "untrusted",
                 },
                 "save",
+            )
+        if compact and len(captured) == 5:
+            rejection = json.loads(captured[-1]["messages"][-1]["content"])
+            assert rejection["status"] == "invalid"
+            assert "typo" in rejection["error"]
+            return stream(
+                "set_preparation_plan",
+                {
+                    "draft_id": rejection["draft_id"],
+                    "patch": {"tasks": {"first": {"inputs": {"dataset": "data"}}}},
+                },
+                "fix",
             )
         return stream()
 
@@ -187,14 +240,22 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
             )
             async with asyncio.timeout(15):
                 while (
-                    len(captured) < 4
+                    len(captured) < expected_calls
                     or (await runtime.get_snapshot(scope, context)).status == "running"
                 ):
                     await asyncio.sleep(0.02)
-            assert len(captured) == 4
-            for index in (0, 1, 3):
+            assert len(captured) == expected_calls
+            for request in captured:
+                assert request["messages"][0]["content"].startswith(
+                    "You are EchoMind, a senior algorithm engineer."
+                )
+            for index in (0, 2, expected_calls - 1):
                 names = {item["function"]["name"] for item in captured[index]["tools"]}
-                assert {"platform_agent", "prepare_experiment", "tool_search"} <= names
+                assert "platform_agent" in names
+                assert (
+                    not {"prepare_experiment", "tool_search", "get_available_gpu"}
+                    & names
+                )
                 assert not names.intersection(
                     {
                         "set_preparation_plan",
@@ -208,15 +269,25 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
                     "<available_skills>"
                     not in captured[index]["messages"][0]["content"]
                 )
-            assert "0.63" in json.dumps(captured[1]["messages"])
+            assert "0.63" in json.dumps(captured[2]["messages"])
             assert "/workspace/init/result/predictions.jsonl" in json.dumps(
-                captured[1]["messages"]
+                captured[2]["messages"]
             )
-            assert analysis in json.dumps(captured[2]["messages"])
+            assert analysis in json.dumps(captured[3]["messages"])
             assert "set_preparation_plan" in {
-                item["function"]["name"] for item in captured[2]["tools"]
+                item["function"]["name"] for item in captured[3]["tools"]
             }
-            assert "approval_required" in json.dumps(captured[3]["messages"])
+            assert "approval_required" in json.dumps(captured[-1]["messages"])
+            if compact:
+                assert store.get_draft(owner).document["tasks"]["first"]["inputs"] == {
+                    "dataset": "data"
+                }
+            visible = execution_snapshot(await runtime.get_snapshot(scope, context))
+            assert [
+                item.preparation_reply
+                for item in visible.timeline
+                if item.kind == "message" and item.role == "assistant"
+            ] == [progress, analysis, "Plan submitted for review."]
             assert store.get(owner).route_evidence == analysis
             assert store.get(owner).training_method == "sft"
             assert store.get(owner).phase == "ready"
@@ -351,6 +422,10 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
                 if tool["function"]["name"] == "set_preparation_plan"
             )
             assert set(properties) == {
+                "action",
+                "experiment",
+                "draft_id",
+                "patch",
                 "plan",
                 "entry_task_id",
                 "training_method",

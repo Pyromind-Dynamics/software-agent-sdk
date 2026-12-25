@@ -60,6 +60,16 @@ test("skill capability ceiling enforces reads through aliases, absolute paths an
     path: "/target-workspace/.pyromind-agent/conv-1/.agents/skills/selected/SKILL.md",
   });
   assert.equal(calls, 2);
+  const research = restrictSkillReads(
+    { ...tool, parameters: { type: "object", properties: { path: { description: ".agents/skills/" } } } as AgentTool["parameters"] },
+    root, [skills], [], skills, { hideSkillCatalog: true, allowedSkillNames: ["selected"] },
+  );
+  assert.doesNotMatch(JSON.stringify(research.parameters), /skills/);
+  for (const path of [".agents/skills", ".agents/skills/selected/SKILL.md", join(allowed, "SKILL.md")]) {
+    await assert.rejects(() => research.execute("hidden", { path }), error =>
+      error instanceof Error && error.message.includes("platform_agent") && !error.message.includes("selected"));
+  }
+  assert.equal(calls, 2);
 });
 
 test("sandbox reads leave remote and workspace paths to the execution plane", async () => {
@@ -171,18 +181,21 @@ test("focused reads replace only the granted operation in the current turn", () 
 test("verified preparation evidence returns to the researcher with delegated planning", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let active: string[] = [];
-  const visible = ["read", "platform_agent", "prepare_experiment", "tool_search", "get_storage_url"];
+  const allowed = ["read", "platform_agent", "get_storage_url", "sdk_query"];
+  const scope = { visible: new Set(["read", "platform_agent"]), active: new Set<string>() };
   const pi = {
     on: (name: string, handler: any) => handlers.set(name, handler),
-    getAllTools: () => [...visible, "set_preparation_plan"].map(name => ({ name })),
+    getAllTools: () => [...allowed, "set_preparation_plan"].map(name => ({ name })),
     setActiveTools: (names: string[]) => { active = names; },
   } as unknown as ExtensionAPI;
-  capabilityCeiling(visible, true, undefined, "legacy", new Set(["get_storage_url"]))(pi);
+  capabilityCeiling(allowed, true, undefined, "legacy", scope)(pi);
   handlers.get("before_agent_start")!({
     messageType: "custom",
     message: { customType: "pyromind.external_task", details: { kind: "preparation_evidence" } },
   });
-  assert.deepEqual(active, ["read", "platform_agent", "prepare_experiment", "tool_search"]);
+  assert.deepEqual(active, ["read", "platform_agent"]);
+  assert.deepEqual(scope.active, new Set(allowed));
+  assert(handlers.get("tool_call")!({ toolName: "sdk_query" }).block);
   assert(handlers.get("tool_call")!({ toolName: "set_preparation_plan" }).block);
 });
 
@@ -203,17 +216,20 @@ test("preflight aliases do not grant missing parent operations", () => {
 test("research preparation keeps delegation on callbacks and isolates plan preflight", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let active: string[] = [];
-  const names = ["read", "platform_agent", "prepare_experiment", "plan_validate", "tool_search", "get_storage_url"];
+  const names = ["read", "platform_agent", "set_preparation_plan", "plan_validate", "get_storage_url"];
+  const scope = { visible: new Set(["read", "platform_agent"]), active: new Set<string>() };
   const pi = {
     on: (name: string, handler: any) => handlers.set(name, handler),
     getAllTools: () => names.map(name => ({ name })),
     setActiveTools: (names: string[]) => { active = names; },
   } as unknown as ExtensionAPI;
-  capabilityCeiling(names, true, undefined, "focused", new Set(["get_storage_url"]))(pi);
+  capabilityCeiling(names, true, undefined, "focused", scope)(pi);
   const start = handlers.get("before_agent_start")!;
   start({ messageType: "custom", message: { customType: "pyromind.external_task", details: { kind: "preparation_evidence" } } });
-  assert.deepEqual(active, ["read", "platform_agent", "prepare_experiment", "tool_search"]);
+  assert.deepEqual(active, ["read", "platform_agent"]);
+  assert(scope.active.has("set_preparation_plan"));
   start({ messageType: "user", prompt: "只预检当前计划" });
-  assert.deepEqual(active, ["read", "plan_validate"]);
-  assert.equal(handlers.get("tool_call")!({ toolName: "prepare_experiment", input: {} }).block, true);
+  assert.deepEqual(active, ["read", "platform_agent"]);
+  assert(scope.active.has("plan_validate") && !scope.active.has("set_preparation_plan"));
+  assert.equal(handlers.get("tool_call")!({ toolName: "set_preparation_plan", input: {} }).block, true);
 });

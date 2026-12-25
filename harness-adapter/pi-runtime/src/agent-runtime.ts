@@ -160,8 +160,11 @@ export class PiAgentRuntime {
           externalTaskWait: (signal?: AbortSignal) => this.externalTaskWait(signal),
         }),
         onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
-        onPlatformEvent: event => {
-          for (const translated of this.normalizer?.translate(event) ?? []) this.peer.emit(translated);
+        onPlatformEvent: (parent, event) => {
+          for (const translated of this.normalizer?.translate(event) ?? []) {
+            translated.payload.parent_operation_id = parent;
+            this.peer.emit(translated);
+          }
         },
         automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
         completionReviewAllowed: async () => !awaitingPlanConfirmation && !this.stageRunning() &&
@@ -186,7 +189,7 @@ export class PiAgentRuntime {
         if (decision?.action === "end" || !runId || runId !== this.trainingDispatch ||
             signal?.aborted || this.externalTaskWaitBypassed || this.latestUserCommandId ||
             !turn.toolResults.length || !turn.toolResults.every(result =>
-              result.toolName === "record_plan_task" && !result.isError &&
+              (result.toolName === "record_plan_task" || result.toolName === "platform_agent") && !result.isError &&
               isObject(result.details) && result.details.await_training_callback === true)) return decision;
         // Only a scheduler turn can yield here. A normal user submission still
         // needs its final reply, and a concurrent user message takes precedence.
@@ -212,7 +215,7 @@ export class PiAgentRuntime {
       // Let the assistant summarize the draft. A completion review cannot confirm it.
       if (event.type === "agent_start") awaitingPlanConfirmation = false;
       if (event.type === "tool_execution_end" && !event.isError &&
-          (event.toolName === "prepare_experiment" || event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan")) {
+          (event.toolName === "platform_agent" || event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan")) {
         const details = isObject(event.result) ? event.result.details : undefined;
         awaitingPlanConfirmation = isObject(details) && details.approval_required === true;
       }

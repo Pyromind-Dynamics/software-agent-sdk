@@ -167,33 +167,11 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             add(
                 "plan_validate",
                 f"Static preflight only. Pass the same arguments as {name}, "
-                "including plan and entry_task_id. Does not save, verify live files "
-                "or start work.",
+                "without saving, verifying live files, "
+                "or starting work.",
                 {**schema, "required": []},
             )
             break
-    if preparing:
-        # Validate the required entry in Runtime alongside graph diagnostics.
-        # The separate preview tool never consumes drafts.
-        schema = by_name["set_preparation_plan"]["input_schema"]
-        properties = schema["properties"]
-        schema["properties"] = {
-            "entry_task_id": {
-                **properties["entry_task_id"],
-                "description": "Required. Enabled task with bound inputs.",
-            },
-            **{k: v for k, v in properties.items() if k != "entry_task_id"},
-            "repair_id": {
-                "type": "string",
-                "minLength": 1,
-                "description": (
-                    "Only after a rejected draft. Resend top-level fields and "
-                    "replace only changed plan sections. Lists replace in full. "
-                    "Use plan={} for an entry-only fix."
-                ),
-            },
-        }
-        schema["required"] = ["plan"]
     return specs + additions
 
 

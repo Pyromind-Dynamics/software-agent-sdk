@@ -306,6 +306,8 @@ def test_echomind_research_prompt_preserves_user_priority_and_profile_scope(mode
         assert "As Codex" not in prompt
         assert "Explore promising" in prompt
         assert "hypotheses" in prompt
+        assert "platform_agent" in prompt
+        assert "GPUs" in prompt
         assert "functions.exec" not in prompt
         if model == "gpt-6.2-sol":
             assert "The user's instructions take precedence over guidelines" in prompt
@@ -319,6 +321,9 @@ def test_echomind_loads_domain_guidance_on_demand(model):
 
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
     assert "Use read to inspect images directly" in profile.instructions
+    assert "Present the proposal in the conversation" in profile.instructions
+    assert "how to judge improvement" in profile.instructions
+    assert "explicit delegation" in profile.instructions
     for prompt, skills in (
         (profile.instructions, profile.skill_allowlist),
         (profile.development_product_instructions, profile.development_skill_allowlist),
@@ -728,11 +733,11 @@ def test_preparation_policy_is_trusted_profile_configuration():
         ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
     )
     assert "set_preparation_plan" in tools
-    research_tools = {"platform_agent", "prepare_experiment", "tool_search"}
-    assert research_tools <= tools
-    assert research_tools.isdisjoint(DEFAULT_PRODUCT_PROFILE.tool_allowlist or ())
-    assert research_tools.isdisjoint(
-        ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
+    execution_tools = set(ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ())
+    assert "platform_agent" in tools & execution_tools
+    assert {"prepare_experiment", "tool_search"}.isdisjoint(tools | execution_tools)
+    assert {"platform_agent", "prepare_experiment", "tool_search"}.isdisjoint(
+        DEFAULT_PRODUCT_PROFILE.tool_allowlist or ()
     )
     assert "set_iteration_plan" not in tools
     assert "record_plan_task" not in tools
@@ -748,6 +753,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "graph_repair_proposal",
     }.intersection(tools)
     assert set(ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()) == {
+        "platform_agent",
         "sdk_describe",
         "sdk_query",
         "get_available_gpu",
@@ -985,6 +991,25 @@ def test_early_resource_scope_only_enabled_by_manager_profile():
     assert ECHOMIND_PRODUCT_PROFILE.tool_allowlist is not None
     assert "set_preparation_plan" in ECHOMIND_PRODUCT_PROFILE.tool_allowlist
     assert "set_preparation_plan" not in CHAT_TOOLS
+
+
+def test_preparation_authoring_does_not_extend_execution_or_approval_contracts():
+    from pyromind_runtime.domain.preparation import (
+        PREPARATION_TOOLS,
+        PreparationPlanInput,
+        PreparationState,
+    )
+
+    editing = {"action", "draft_id", "patch", "experiment"}
+    assert editing <= PreparationPlanInput.model_fields.keys()
+    assert "start_execution" not in PreparationPlanInput.model_fields
+    assert not editing.intersection(PreparationState.model_fields)
+    assert not editing.intersection(
+        PREPARATION_TOOLS["set_iteration_plan"].model_fields
+    )
+    assert not editing.intersection(
+        PREPARATION_TOOLS["set_preparation_plan"].model_fields
+    )
 
 
 def test_project_activation_is_a_command_not_a_plan_tool_capability():

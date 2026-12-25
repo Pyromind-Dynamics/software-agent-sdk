@@ -6,6 +6,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_plans import ExperimentContext, PlanOwner
 from pyromind_runtime.domain.preparation import (
     IterationReward,
+    PreparationDraft,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -30,8 +31,23 @@ class PreparationStore(Protocol):
 
     def get(self, owner: PlanOwner) -> PreparationState: ...
 
+    def get_draft(self, owner: PlanOwner) -> PreparationDraft | None: ...
+
+    def stage_draft(
+        self,
+        owner: PlanOwner,
+        draft: PreparationDraft,
+        expected_revision: int,
+        previous_id: str | None,
+    ) -> None: ...
+
     def save(
-        self, owner: PlanOwner, view: PreparationState, expected_revision: int
+        self,
+        owner: PlanOwner,
+        view: PreparationState,
+        expected_revision: int,
+        *,
+        draft_id: str | None = None,
     ) -> PreparationState: ...
 
     def save_reward_review(

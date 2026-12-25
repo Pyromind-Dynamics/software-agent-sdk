@@ -21,7 +21,7 @@ const evaluationTools = [
   ...workflowTools, "get_project_reward", "run_checkpoint_eval", "training_analysis",
 ];
 const preparationTools = [
-  ...workflowTools, "platform_agent", "prepare_experiment", "tool_search", "set_preparation_plan", "review_reward_cases", "get_project_reward",
+  ...workflowTools, "platform_agent", "set_preparation_plan", "review_reward_cases", "get_project_reward",
 ];
 
 const repairTools = [
@@ -66,9 +66,17 @@ function notificationScope(details: unknown): keyof typeof scopes | undefined {
   }
 }
 
+export interface DelegationScope {
+  visible: ReadonlySet<string>;
+  instructions?: string;
+  active: ReadonlySet<string>;
+  validate?: (name: string, input: Record<string, unknown>) => string | undefined;
+}
+
 export function capabilityCeiling(
   allowed: string[] | undefined, echomind = false, recorder?: ObservationRecorder,
-  catalog: "legacy" | "shadow" | "focused" = "legacy", deferred = new Set<string>(),
+  catalog: "legacy" | "shadow" | "focused" = "legacy",
+  delegation?: DelegationScope,
 ) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
@@ -97,8 +105,13 @@ export function capabilityCeiling(
           else active.delete(child);
         }
       }
-      const available = pi.getAllTools().map(tool => tool.name).filter(name => ceiling.has(name));
-      const enabled = available.filter(name => active.has(name) && !deferred.has(name));
+      if (delegation) {
+        if (scope !== "report_handoff" && ceiling.has("platform_agent")) active.add("platform_agent");
+        delegation.active = active;
+      }
+      const available = pi.getAllTools().map(tool => tool.name).filter(name =>
+        ceiling.has(name) && (!delegation || delegation.visible.has(name)));
+      const enabled = available.filter(name => active.has(name));
       pi.setActiveTools(enabled);
       return { available: available.length, enabled: enabled.length };
     };
@@ -107,79 +120,98 @@ export function capabilityCeiling(
       const external = echomind && event.messageType === "custom" &&
         (event.message.customType === "pyromind.external_task" || event.message.customType === "pyromind.recovery");
       const preview = (echomind || catalog === "focused") && ceiling.has("plan_validate") &&
-        (ceiling.has("set_preparation_plan") || ceiling.has("prepare_experiment") || ceiling.has("set_iteration_plan")) &&
+        (ceiling.has("set_preparation_plan") || ceiling.has("platform_agent") || ceiling.has("set_iteration_plan")) &&
         event.messageType === "user" &&
         /(?:^|[。！？；\n])\s*(?:请|帮我|请帮我)?(?:仅|只|单独)?(?:预检|校验|验证)(?:一下|这份|当前|训练|准备|迭代|实验|项目|的|该|这个)*计划|^\s*(?:plan_validate\b|(?:only )?(?:validate|preflight) (?:the )?plan\b)/i.test(event.prompt ?? "") &&
         !/(?:然后|再|并|通过后).{0,8}(?:保存|启动|提交|执行)|(?:and|then) (?:save|start|submit)/i.test(event.prompt);
       const details = external ? event.message.details : undefined;
+      if (delegation) delegation.instructions = isRecord(details) && typeof details.delegated_instructions === "string"
+        ? details.delegated_instructions : undefined;
       const counts = activate(preview ? "plan_preflight" : notificationScope(details),
         isRecord(details) ? details.kind : undefined);
       if (echomind) recorder?.toolScope(scope ?? "conversation", counts, catalog);
     });
-    pi.on("tool_call", event => {
-      if (event.toolName === "sdk_query" && active.has("studio_task_status") &&
-          event.input.operation === "get_task") return { block: true, reason: "Use studio_task_status with one bound task reference." };
-      if (event.toolName === "run_checkpoint_eval" && active.has("eval_inspect") &&
-          event.input.operation === "inspect") return { block: true, reason: "Use eval_inspect with one attempt_id or run_id." };
+    const validate = (name: string, input: Record<string, unknown>) => {
+      if (name === "sdk_query" && active.has("studio_task_status") &&
+          input.operation === "get_task") return "Use studio_task_status with one bound task reference.";
+      if (name === "run_checkpoint_eval" && active.has("eval_inspect") &&
+          input.operation === "inspect") return "Use eval_inspect with one attempt_id or run_id.";
       // product_versions also has write operations. Only frozen evidence reads
       // belong in the handoff and proposal turns.
       if ((scope === "plan_preflight" || scope === "report_handoff" || scope === "echomind_resource_repair" ||
-          scope === "echomind_debug_repair") && event.toolName === "product_versions" &&
-          (!("action" in event.input) || event.input.action !== "read")) {
-        return { block: true, reason: "Only product_versions(action=read) is available for frozen evidence." };
+          scope === "echomind_debug_repair") && name === "product_versions" &&
+          (!("action" in input) || input.action !== "read")) {
+        return "Only product_versions(action=read) is available for frozen evidence.";
       }
-      if (!active.has(event.toolName)) return {
-        block: true,
-        reason: ceiling.has(event.toolName)
-          ? "Tool outside this stage. Use the supplied evidence and leave follow-up work to the scheduler."
-          : "Tool is not enabled for this conversation",
-      };
+      if (!active.has(name)) return ceiling.has(name)
+        ? "Tool outside this stage. Use the supplied evidence and leave follow-up work to the scheduler."
+        : "Tool is not enabled for this conversation";
+    };
+    if (delegation) delegation.validate = validate;
+    pi.on("tool_call", event => {
+      const reason = delegation && !delegation.visible.has(event.toolName)
+        ? "Use platform_agent for platform operations."
+        : validate(event.toolName, event.input);
+      if (reason) return { block: true, reason };
     });
   };
 }
 
 export function restrictSkillReads(
   tool: AgentTool, workspace: string, resourceRoots: string[], allowedRoots: string[] | undefined,
-  skillsDirectory?: string, options: { canonicalizeWorkspacePaths?: boolean; allowedSkillNames?: string[] } = {},
+  skillsDirectory?: string, options: { canonicalizeWorkspacePaths?: boolean; allowedSkillNames?: string[]; hideSkillCatalog?: boolean } = {},
 ): AgentTool {
   if (!allowedRoots || !["read", "grep", "find", "ls"].includes(tool.name)) return tool;
-  return { ...tool, execute: async (id, args: any, signal, update) => {
-    if (typeof args.path === "string") {
-      const path = args.path.replaceAll("\\", "/");
-      const remoteSkillsMarker = "/.agents/skills";
-      const remoteSkillsAt = isAbsolute(path) && skillsDirectory
-        ? path.lastIndexOf(`${remoteSkillsMarker}/`)
-        : -1;
-      const remoteSkillSuffix = isAbsolute(path) && skillsDirectory
-        ? path === remoteSkillsMarker
-          ? ""
-          : remoteSkillsAt >= 0
-            ? path.slice(remoteSkillsAt + remoteSkillsMarker.length + 1)
-            : undefined
-        : undefined;
-      const candidate = remoteSkillSuffix !== undefined && skillsDirectory
-        ? resolve(skillsDirectory, remoteSkillSuffix)
-        : path.startsWith(".agents/skills/") && skillsDirectory
-          ? resolve(skillsDirectory, path.slice(".agents/skills/".length))
-          : path === ".agents/skills" && skillsDirectory ? skillsDirectory
-          : isAbsolute(path) ? path : resolve(workspace, path);
-      const canonicalizeWorkspacePaths = options.canonicalizeWorkspacePaths ?? true;
-      if (!canonicalizeWorkspacePaths && !resourceRoots.some(root => inside(candidate, root))) {
-        return tool.execute(id, args, signal, update);
+  const research = options.hideSkillCatalog;
+  const parameters = research ? structuredClone(tool.parameters) : tool.parameters;
+  if (research && "properties" in parameters && isRecord(parameters.properties) && isRecord(parameters.properties.path)) {
+    parameters.properties.path.description = "A user input, knowledge/ or conversation path under public_data/." +
+      (tool.name === "read" ? "" : " Defaults to public_data/.");
+  }
+  return { ...tool, parameters,
+    execute: async (id, args: any, signal, update) => {
+      if (typeof args.path === "string") {
+        const path = args.path.replaceAll("\\", "/");
+        const remoteSkillsMarker = "/.agents/skills";
+        const remoteSkillsAt = isAbsolute(path) && skillsDirectory
+          ? path.lastIndexOf(`${remoteSkillsMarker}/`)
+          : -1;
+        const remoteSkillSuffix = isAbsolute(path) && skillsDirectory
+          ? path === remoteSkillsMarker
+            ? ""
+            : remoteSkillsAt >= 0
+              ? path.slice(remoteSkillsAt + remoteSkillsMarker.length + 1)
+              : undefined
+          : undefined;
+        const candidate = remoteSkillSuffix !== undefined && skillsDirectory
+          ? resolve(skillsDirectory, remoteSkillSuffix)
+          : path.startsWith(".agents/skills/") && skillsDirectory
+            ? resolve(skillsDirectory, path.slice(".agents/skills/".length))
+            : path === ".agents/skills" && skillsDirectory ? skillsDirectory
+            : isAbsolute(path) ? path : resolve(workspace, path);
+        if (research && (resourceRoots.some(root => inside(candidate, root)) ||
+            /(^|\/)\.agents\/skills(?:\/|$)/.test(path))) {
+          throw new Error("Delegate platform documentation and execution to platform_agent.");
+        }
+        const canonicalizeWorkspacePaths = options.canonicalizeWorkspacePaths ?? true;
+        if (!canonicalizeWorkspacePaths && !resourceRoots.some(root => inside(candidate, root))) {
+          return tool.execute(id, args, signal, update);
+        }
+        let canonical: string;
+        try {
+          canonical = realpathSync(candidate);
+        } catch {
+          // Remote paths do not exist on the control host. The execution plane
+          // owns their existence and scope checks.
+          return tool.execute(id, args, signal, update);
+        }
+        if (resourceRoots.some(root => inside(canonical, root)) && !allowedRoots.some(root => inside(canonical, root))) {
+          if (research) throw new Error("Skill is not available in this role.");
+          const available = options.allowedSkillNames ?? allowedRoots.map(root => basename(root));
+          throw new Error(`Skill is not enabled for this conversation. Available skills: ${available.join(", ") || "none"}.`);
+        }
       }
-      let canonical: string;
-      try {
-        canonical = realpathSync(candidate);
-      } catch {
-        // Remote paths do not exist on the control host. The execution plane
-        // owns their existence and scope checks.
-        return tool.execute(id, args, signal, update);
-      }
-      if (resourceRoots.some(root => inside(canonical, root)) && !allowedRoots.some(root => inside(canonical, root))) {
-        const available = options.allowedSkillNames ?? allowedRoots.map(root => basename(root));
-        throw new Error(`Skill is not enabled for this conversation. Available skills: ${available.join(", ") || "none"}.`);
-      }
-    }
-    return tool.execute(id, args, signal, update);
-  } };
+      return tool.execute(id, args, signal, update);
+    },
+  };
 }

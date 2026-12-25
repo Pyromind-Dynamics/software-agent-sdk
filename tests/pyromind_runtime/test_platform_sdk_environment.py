@@ -3081,7 +3081,13 @@ def test_prepare_catalog_defers_checkpoint_tools_until_execution(
         "list_jobs",
     }
     grants.remove("set_preparation_plan")
+    grants.append("set_iteration_plan")
     execute = catalog()
+    assert "set_preparation_plan" not in execute
+    for name in ("set_iteration_plan", "plan_validate"):
+        assert not {"draft_id", "experiment", "patch", "action"}.intersection(
+            execute[name]["input_schema"]["properties"]
+        )
     assert {"run_checkpoint_eval", "eval_inspect"} <= execute.keys()
     assert (
         "checkpoint_status"
@@ -3089,27 +3095,30 @@ def test_prepare_catalog_defers_checkpoint_tools_until_execution(
     )
 
 
-@pytest.mark.parametrize(
-    "change", ["command", "revision", "key", "success", "callback", "other_run"]
-)
-async def test_plan_repair_is_single_use_and_never_inherits_approvals(
-    read_session, monkeypatch, change
+@pytest.mark.parametrize("rollout", ["shadow", "100", "0"])
+async def test_plan_edits_use_runtime_drafts_without_inheriting_approvals(
+    read_session, monkeypatch, rollout
 ):
     from pyromind_runtime.domain.preparation import PlanCorrectionRequired
 
     adapter, session, _, _ = read_session
-    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", rollout)
     session.config["tool_allowlist"].append("set_preparation_plan")
     save = AsyncMock(
-        side_effect=[PlanCorrectionRequired("bad stage"), {"phase": "review"}]
+        side_effect=[
+            PlanCorrectionRequired("bad stage", draft_id="token"),
+            {"phase": "ready", "approval_required": True},
+        ]
     )
     adapter.set_preparation_handler(save, AsyncMock())
+    tool = next(
+        t for t in adapter._tool_specs(session) if t["name"] == "set_preparation_plan"
+    )
+    fields = tool["input_schema"]["properties"]
+    assert {"draft_id", "patch", "experiment", "plan"} <= set(fields)
+    assert not {"repair_id", "start_execution"} & set(fields)
 
-    origin = None if change in {"callback", "other_run"} else "cmd"
-    if origin is None:
-        session.files.save_inflight({"run_id": "r1"})
-
-    async def call(arguments, command=origin, version=1):
+    async def call(arguments, command, version):
         return await adapter._runner_request(
             session,
             "tool.execute",
@@ -3121,36 +3130,16 @@ async def test_plan_repair_is_single_use_and_never_inherits_approvals(
             },
         )
 
-    with pytest.raises(ValueError, match="repair_id=") as error:
-        await call(
-            {
-                "plan": {"goal": "keep", "stages": [1]},
-                "start_execution": True,
-                "reward_approval_id": "old",
-                "entry_task_id": "old",
-            }
-        )
-    key = str(error.value).split("=", 1)[1].split(".")[0]
-    patch = {"repair_id": key, "plan": {"stages": [2]}, "entry_task_id": "new"}
-    if change == "other_run":
-        session.files.save_inflight({"run_id": "r2"})
-    if change in {"success", "callback"}:
-        await call(patch)
-        assert save.await_args is not None
-        assert save.await_args.args[2] == {
-            "plan": {"goal": "keep", "stages": [2]},
-            "entry_task_id": "new",
-        }
-    else:
-        with pytest.raises(ValueError, match="expired"):
-            await call(
-                {**patch, "repair_id": "other" if change == "key" else key},
-                "other" if change == "command" else origin,
-                2 if change == "revision" else 1,
-            )
-        assert save.await_count == 1
-    with pytest.raises(ValueError, match="expired"):
-        await call(patch)
+    first = await call(
+        {"plan": {"goal": "keep"}, "reward_approval_id": "old"}, "cmd", 1
+    )
+    assert first["is_error"] and first["details"]["draft_id"] == "token"
+    patch = {"draft_id": "token", "patch": {"stages": {"fit": {"kind": "train"}}}}
+    result = await call(patch, "new-command", 2)
+    assert result["details"]["approval_required"] is True
+    assert save.await_args is not None
+    assert save.await_args.args[2] == patch
+    assert save.await_args.args[3].preparation_revision == 2
 
 
 @pytest.mark.parametrize("state", ["queued", "preparing", "needs_input"])

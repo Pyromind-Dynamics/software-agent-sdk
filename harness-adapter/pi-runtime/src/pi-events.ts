@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Usage, UserMessage } from "@earendil-works/pi-ai";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
@@ -26,7 +26,11 @@ export class PiEventNormalizer {
   private readonly publishedArguments = new Map<string, string>();
 
   translate(event: AgentSessionEvent, publicUpdates = false, preparation = false, projectDialogue = false): RunnerEvent[] {
-    const directReply = preparation && !!this.turnId && !this.taskId;
+    // A model turn can contain both a public explanation and a tool call.
+    // Child activity is delivered separately as tool events.
+    const preparationReply = preparation && (this.taskId
+      ? /^preparation-(?:evidence|review|init|init-failed|eval-failed):/.test(this.taskId)
+      : !!this.turnId);
     const projectReply = projectDialogue || this.projectCallback;
     switch (event.type) {
       case "agent_start": return [this.make("agent.started", {})];
@@ -60,10 +64,10 @@ export class PiEventNormalizer {
         }
         if (update.type !== "text_delta" || !this.messageId || this.messageRole !== "assistant") return [];
         const text = update.delta;
-        const visible = publicUpdates || directReply || projectReply ? this.publicReplyDelta(text) : "";
+        const visible = publicUpdates || preparationReply || projectReply ? this.publicReplyDelta(text, preparationReply) : "";
         const payload: JsonObject = { message_id: this.messageId, text };
         if (visible) {
-          if (directReply) payload.preparation_reply_delta = visible;
+          if (preparationReply) payload.preparation_reply_delta = visible;
           else if (projectReply) {
             payload.project_reply_delta = visible;
             this.streamedProjectReply = true;
@@ -71,11 +75,7 @@ export class PiEventNormalizer {
         }
         return [this.make("message.delta", payload)];
       }
-      case "message_end": {
-        // A preparation callback can finish the user's request without a new user turn.
-        const callbackReply = preparation && !!this.taskId && /^(?:preparation-evidence|preparation-review):/.test(this.taskId);
-        return this.endMessage(event.message, directReply, projectReply, callbackReply);
-      }
+      case "message_end": return this.endMessage(event.message, preparationReply, projectReply);
       case "tool_execution_start":
         this.toolArguments.set(event.toolCallId, { args: sanitizeJson(event.args), turnId: this.turnId });
         return [this.make("tool.started", {
@@ -111,17 +111,23 @@ export class PiEventNormalizer {
     }
   }
 
-  private publicReplyDelta(text: string): string {
+  private publicReplyDelta(text: string, allowPlain: boolean): string {
     const header = PUBLIC_REPLY_HEADER;
     if (this.publicHeader === null) return "";
     if (this.publicHeader !== header) {
       const prefix = (this.publicHeader + text).trimStart();
       if (!prefix.startsWith(header)) {
-        this.publicHeader = header.startsWith(prefix) ? prefix : null;
-        return "";
-      }
+        if (header.startsWith(prefix)) {
+          this.publicHeader = prefix;
+          return "";
+        }
+        if (!allowPlain) {
+          this.publicHeader = null;
+          return "";
+        }
+        text = prefix;
+      } else text = prefix.slice(header.length);
       this.publicHeader = header;
-      text = prefix.slice(header.length);
     }
     const chunk = this.pendingTag + text;
     let length = publicTextLength(chunk);
@@ -149,30 +155,31 @@ export class PiEventNormalizer {
     return [this.make("message.started", { message_id: this.messageId, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content: messageContent(message) })];
   }
 
-  private endMessage(message: AgentMessage, directReply: boolean, projectDialogue: boolean, callbackReply: boolean): RunnerEvent[] {
+  private endMessage(message: AgentMessage, preparationReply: boolean, projectDialogue: boolean): RunnerEvent[] {
     if (message.role !== "user" && message.role !== "assistant") return [];
     const id = this.messageRole === message.role && this.messageId ? this.messageId : randomUUID();
     this.messageId = undefined;
     this.messageRole = undefined;
     const content = messageContent(message, message.role === "assistant"
       ? (text) => text.replace(MARKDOWN_LINK_PATTERN, (_link, label: string, url: string) =>
-          `${label}${this.storageUrls.get(signedUrlIdentity(url) ?? "") ?? url})`)
+          `${label}${this.storageUrls.get(signedUrlIdentity(url) ?? url) ?? url})`)
       : undefined);
-    // A final answer contains no tool calls. Intermediate tool commentary stays internal.
     let reply: string | undefined;
-    if ((directReply || projectDialogue || callbackReply) && message.role === "assistant" && message.stopReason === "stop"
-      && !message.content.some(block => block.type === "toolCall")) {
+    if ((preparationReply || projectDialogue) && message.role === "assistant") {
       const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n").trimStart();
       const marked = text.startsWith(PUBLIC_REPLY_HEADER);
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
-      // Code spans can be identified safely once the complete reply is available.
-      const prose = marked ? maskFencedCode(body + "\n").replace(INLINE_CODE_SPAN, " ") : body;
-      if ((marked || (!callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
+      if (preparationReply) {
+        reply = preparationText(body) || undefined;
+      } else if (message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall")) {
+        const prose = marked ? maskFencedCode(body + "\n").replace(INLINE_CODE_SPAN, " ") : body;
+        if ((marked || !this.projectCallback) && !REASONING_TAG.test(prose)) reply = body.trim();
+      }
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,
-      ...((directReply || callbackReply) && reply !== undefined ? { preparation_reply: reply } : {}),
-      ...(projectDialogue && message.role === "assistant" && (reply || this.streamedProjectReply)
+      ...(preparationReply && reply !== undefined ? { preparation_reply: reply } : {}),
+      ...(!preparationReply && projectDialogue && message.role === "assistant" && (reply || this.streamedProjectReply)
         ? { project_reply: reply || null } : {}),
     })];
     this.commandId = undefined;
@@ -186,6 +193,25 @@ export class PiEventNormalizer {
     return { protocolVersion: PROTOCOL_VERSION, type: "pi.event", eventId: randomUUID(), sessionId: this.sessionId,
       runId: this.runId, turnId: turnId ?? undefined, taskId: this.taskId, occurredAt: new Date().toISOString(), kind, payload };
   }
+}
+
+// Some providers wrap private reasoning in ordinary text. Keep the surrounding
+// Markdown, including literal tag examples in code, when a tool follows it.
+function preparationText(body: string): string {
+  if (!REASONING_TAG.test(body)) return body.trim();
+  const prose = maskFencedCode(body + "\n").replace(INLINE_CODE_SPAN, span => " ".repeat(span.length));
+  const tags = /<(\/?)(?:think|thinking|analysis|reasoning)(?=[\s/>])[^>]*(?:>|$)/gi;
+  let visible = "", start = 0, depth = 0;
+  for (const tag of prose.matchAll(tags)) {
+    if (!tag[1]) {
+      if (depth === 0) visible += body.slice(start, tag.index);
+      depth++;
+    } else {
+      if (depth > 0) depth--;
+      if (depth === 0) start = tag.index + tag[0].length;
+    }
+  }
+  return (visible + (depth ? "" : body.slice(start))).trim();
 }
 
 // Only trust closed fences on complete lines. Preserve offsets into the streamed Markdown.
@@ -223,13 +249,20 @@ function visibleToolName(name: string): string { return name === "bash" ? "termi
 const URL_PATTERN = /https?:\/\/[^\s<>"'`\\)\]]+/g;
 const MARKDOWN_LINK_PATTERN = /(\[[^\]\n]*\]\()(https?:\/\/[^\s<>"'`\\)\]]+)\)/g;
 
+// Give the researcher an opaque reference. Only a successful storage tool
+// can populate the conversation-local registry used at delivery.
+export function storageLinkReferences(text: string): string {
+  return text.replace(URL_PATTERN, value => signedUrlIdentity(value) ?? value);
+}
+
 function signedUrlIdentity(value: string): string | undefined {
   try {
     const url = new URL(value);
     if (!url.searchParams.has("X-Amz-Signature")) return undefined;
     url.searchParams.delete("X-Amz-Signature");
     url.searchParams.sort();
-    return url.href;
+    const key = createHash("sha256").update(url.href).digest("hex").slice(0, 32);
+    return url.origin + url.pathname + "#artifact-" + key;
   } catch {
     return undefined;
   }

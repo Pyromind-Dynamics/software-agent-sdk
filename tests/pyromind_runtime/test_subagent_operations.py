@@ -95,3 +95,43 @@ async def test_initial_child_queue_state_is_retained_on_snapshot_reload(tmp_path
     assert operation.kind == "operation"
     assert operation.details == details
     await runtime.close()
+
+
+async def test_delegated_tool_keeps_parent_in_replayed_timeline(tmp_path):
+    runtime = ConversationRuntime(tmp_path, FakeAdapter())
+    context = RequestContext(user_id="42")
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id="scope", user_id="42", workspace_root=str(tmp_path)
+            ),
+            context,
+        )
+        store = runtime._store("scope")
+        for call, parent in (("outer", None), ("inner", "outer")):
+            (event,) = translate_runner_event(
+                {
+                    "eventId": call,
+                    "sessionId": "scope",
+                    "runId": "run",
+                    "kind": "tool.started",
+                    "payload": {
+                        "tool_name": "delegate" if not parent else "probe",
+                        "tool_call_id": call,
+                        "parent_operation_id": parent,
+                    },
+                }
+            )
+            assert event.type == "operation.started"
+            store.append(
+                ProductEvent(
+                    conversation_id="scope", type=event.type, payload=event.payload
+                )
+            )
+        outer, inner = store.load_snapshot().timeline[-2:]
+        assert outer.kind == "operation"
+        assert inner.kind == "operation"
+        assert "parent_operation_id" not in outer.model_dump()
+        assert inner.parent_operation_id == outer.item_id
+    finally:
+        await runtime.close()

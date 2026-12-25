@@ -48,6 +48,7 @@ def baseline_evidence(state: PreparationState) -> JsonObject:
     evidence: JsonObject = {
         "status": "verified",
         "revision": state.revision,
+        "purpose": baseline.purpose,
         "baseline_run_id": baseline.run_id,
         "task_id": baseline.task_id,
         "model": baseline.request.model_path,

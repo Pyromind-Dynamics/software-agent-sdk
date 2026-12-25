@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { AgentSessionEvent } from "@earendil-works/pi-coding-agent";
-import { PiEventNormalizer, sanitizeJson } from "../src/pi-events.js";
+import { PiEventNormalizer, sanitizeJson, storageLinkReferences } from "../src/pi-events.js";
 
 test("event payloads redact credentials and normalize unsupported details", () => {
   assert.deepEqual(sanitizeJson({ cookie: "secret", nested: { api_key: "key" } }), { cookie: "[REDACTED]", nested: { api_key: "[REDACTED]" } });
@@ -97,11 +97,18 @@ test("signed URL restoration is scoped to successful tool results and the same r
   const completed = (normalizer: PiEventNormalizer, text: string, role = "assistant") => normalizer.translate({
     type: "message_end", message: { role, content: text, usage: { input: 0, output: 0, cacheRead: 0, cost: { total: 0 } } },
   } as unknown as AgentSessionEvent)[0]!.payload.content;
+  const reference = storageLinkReferences(url);
+  assert.doesNotMatch(reference, /X-Amz|versionId/);
+  assert.notEqual(reference, storageLinkReferences(url.replace("versionId=1", "versionId=2")));
   const shortened = url.slice(0, -1);
   const link = (value: string) => `[report](${value})`;
   observe(first, true);
   assert.deepEqual(completed(first, link(shortened)), [{ type: "text", text: link(shortened) }]);
+  assert.deepEqual(completed(first, link(reference)), [{ type: "text", text: link(reference) }]);
   observe(first, false);
+  assert.deepEqual(completed(first, link(reference)), [{ type: "text", text: link(url) }]);
+  const other = new PiEventNormalizer("s2", "r2");
+  assert.deepEqual(completed(other, link(reference)), [{ type: "text", text: link(reference) }]);
   assert.deepEqual(completed(first, shortened), [{ type: "text", text: shortened }]);
   const resumed = new PiEventNormalizer("s1", "r2", [], registry);
   assert.deepEqual(completed(resumed, link(shortened)), [{ type: "text", text: link(url) }]);
@@ -161,7 +168,7 @@ test("only the opted-in public reply and publish-tool argument stream", () => {
   assert.deepEqual(tool("publish_echomind_update", "A🚀<think>private"), []);
 });
 
-test("only a direct preparation turn exposes the Main answer", () => {
+test("direct preparation replies stay separate from stage tasks", () => {
   for (const [preparation, taskId, expected] of [
     [true, undefined, "15"], [false, undefined, undefined], [true, "stage-task", undefined],
   ] as const) {
@@ -177,20 +184,38 @@ test("only a direct preparation turn exposes the Main answer", () => {
   }
 });
 
-test("preparation callbacks publish only a marked, completed assistant reply", () => {
-  for (const task of ["preparation-evidence:baseline", "preparation-review:plan"]) {
-    const normalizer = new PiEventNormalizer("s", "callback", [], new Map(), task);
+test("preparation streams every Main explanation including those alongside tool calls", () => {
+  for (const task of [undefined, "preparation-evidence:baseline", "preparation-review:plan",
+    "preparation-init-failed:job", "preparation-eval-failed:job"]) {
+    const normalizer = new PiEventNormalizer("s", "run", ["user"], new Map(), task);
+    if (!task) normalizer.translate({ type: "message_start", message: { role: "user", content: "评测", timestamp: 1 } } as AgentSessionEvent);
+    const start = () => normalizer.translate({ type: "message_start", message: { role: "assistant", content: [] } } as AgentSessionEvent);
+    const stream = (delta: string) => normalizer.translate({
+      type: "message_update", assistantMessageEvent: { type: "text_delta", delta },
+    } as AgentSessionEvent, false, true)[0]?.payload.preparation_reply_delta;
     const finish = (text: string, stopReason = "stop", extra: unknown[] = []) =>
       normalizer.translate({ type: "message_end", message: {
         role: "assistant", stopReason, content: [{ type: "text", text }, ...extra],
         usage: { input: 1, output: 1, cacheRead: 0, cost: { total: 0 } },
       } } as unknown as AgentSessionEvent, false, true)[0]!;
+    start();
+    assert.equal(stream("有两类漏检"), "有两类漏检");
+    assert.equal(stream("，我会检查标注。<th"), "，我会检查标注。");
+    assert.equal(stream("ink>internal"), undefined);
+    const progress = finish("有两类漏检，我会检查标注。<think>internal</think>", "toolUse",
+      [{ type: "thinking", thinking: "secret" }, { type: "toolCall", name: "read" }]);
+    assert.equal(progress.payload.preparation_reply, "有两类漏检，我会检查标注。");
+    start();
+    assert.equal(stream("[[echo"), undefined);
+    assert.equal(stream("mind:reply]]评分"), "评分");
     const reply = finish("[[echomind:reply]]评分因证书错误中断");
     assert.equal(reply.taskId, task);
     assert.equal(reply.payload.preparation_reply, "评分因证书错误中断");
-    assert.equal(finish("internal").payload.preparation_reply, undefined);
+    assert.equal(finish("A<analysis>hidden</analysis>B").payload.preparation_reply, "AB");
+    assert.equal(finish("是否训练 `<think>` 标签？").payload.preparation_reply, "是否训练 `<think>` 标签？");
+    assert.equal(finish("hidden</think>public").payload.preparation_reply, "public");
     assert.equal(finish("[[echomind:reply]]<think>internal").payload.preparation_reply, undefined);
-    assert.equal(finish("[[echomind:reply]]draft", "toolUse", [{ type: "toolCall" }]).payload.preparation_reply, undefined);
+    assert.equal(finish("[[echomind:reply]]draft", "toolUse", [{ type: "toolCall" }]).payload.preparation_reply, "draft");
   }
 });
 
