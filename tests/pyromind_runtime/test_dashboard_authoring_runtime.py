@@ -9,7 +9,11 @@ from pyromind_agent_server.api import echomind_observations as api
 from pyromind_agent_server.dependencies import check_session_api_key
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.dashboards import DashboardQuery
-from pyromind_runtime.ports.harness import ProjectPresentationAgent, SessionHandle
+from pyromind_runtime.ports.harness import (
+    ProjectPresentationAgent,
+    ProjectPresentationError,
+    SessionHandle,
+)
 
 from .test_dashboards import dashboard_runtime as dashboard_runtime
 
@@ -87,8 +91,10 @@ async def test_authoring_http_returns_small_status_and_preserves_user_direction(
     runtime.adapters["pi"] = Mock(spec=ProjectPresentationAgent)
     gate = asyncio.Event()
 
-    async def execute(*args):
+    async def execute(conversation_id, evidence, context, tool):
         await gate.wait()
+        await tool("register_dashboard", {"html": "<p>sensitive-data</p>"})
+        raise ProjectPresentationError("presentation_deadline")
 
     runtime._dashboard_authoring._execute = execute
     monkeypatch.setattr(api, "get_product_runtime", lambda request: runtime)
@@ -132,5 +138,14 @@ async def test_authoring_http_returns_small_status_and_preserves_user_direction(
             assert len(jobs) == 1 and jobs[0].direction == payload["direction"]
             blank = await client.post(path, json={**payload, "direction": "   "})
             assert blank.status_code == 422
+            gate.set()
+            await asyncio.gather(*runtime._dashboard_authoring._tasks.values())
+            failed = await client.get(f"{path}/{body['job_id']}")
+            result = failed.json()
+            assert result["status"] == "failed"
+            assert result["error_code"] == "presentation_deadline"
+            assert result["presentation_issues"][0].startswith("invalid_html:")
+            assert "sensitive-data" not in failed.text
+            assert "direction" not in result
     finally:
         await runtime._dashboard_authoring.stop()

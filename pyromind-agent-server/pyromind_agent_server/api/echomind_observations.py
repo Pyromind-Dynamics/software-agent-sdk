@@ -438,6 +438,7 @@ class DashboardAuthoringJobView(BaseModel):
     status: DashboardAuthoringStatus
     template_id: str | None
     error_code: str | None
+    presentation_issues: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
 
     @classmethod
     def from_job(cls, job: DashboardAuthoringJob) -> "DashboardAuthoringJobView":
@@ -446,6 +447,7 @@ class DashboardAuthoringJobView(BaseModel):
             status=job.status,
             template_id=job.template_id,
             error_code=job.error_code,
+            presentation_issues=job.presentation_issues,
         )
 
 

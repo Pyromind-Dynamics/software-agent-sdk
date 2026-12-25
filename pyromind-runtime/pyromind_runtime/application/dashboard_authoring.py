@@ -22,6 +22,7 @@ from pyromind_runtime.domain.dashboard_authoring import (
     dashboard_authoring_scope,
 )
 from pyromind_runtime.domain.dashboards import (
+    DashboardContext,
     DashboardQuery,
     DashboardRegistration,
     DashboardRegistrationResult,
@@ -29,6 +30,7 @@ from pyromind_runtime.domain.dashboards import (
     DashboardView,
 )
 from pyromind_runtime.domain.versions import fingerprint
+from pyromind_runtime.ports.harness import ProjectPresentationError
 
 
 type DashboardAuthoringTool = Callable[[str, JsonObject], Awaitable[JsonObject]]
@@ -93,6 +95,56 @@ def _contract(view: DashboardView) -> str:
 
 def _failure(code: str) -> JsonObject:
     return {"accepted": False, "error_code": code, "error": code}
+
+
+def _failure_code(error: Exception) -> str:
+    if isinstance(error, TimeoutError):
+        return "runner_deadline"
+    if isinstance(error, ProjectPresentationError) and error.code in {
+        "presentation_deadline",
+        "runner_deadline",
+        "model_error",
+        "model_aborted",
+        "model_output_limit",
+        "presentation_incomplete",
+        "presentation_stage_unsupported",
+        "presentation_reference_unavailable",
+        "invalid_presentation",
+        "presentation_revision_required",
+        "invalid_html",
+        "registration_attempts_exhausted",
+        "presentation_not_inspected",
+        "presentation_rejected",
+        "invalid_arguments",
+    }:
+        return error.code
+    return "generation_failed"
+
+
+def _check_registration(
+    scope: DashboardContext, query: DashboardQuery, arguments: JsonObject
+) -> tuple[DashboardRegistration | None, tuple[str, ...]]:
+    if scope.stage_type != "train" and arguments.get("metrics"):
+        return None, (
+            "metrics_train_only: Omit metrics and read the stage data from "
+            "pyromind.getReport().",
+        )
+    try:
+        payload = DashboardPresentationDraft.model_validate(arguments)
+        request = DashboardRegistration(**query.model_dump(), **payload.model_dump())
+        validated_template(scope, request)
+        return request, dashboard_presentation_issues(scope, payload.html)
+    except ValidationError:
+        return None, (
+            "invalid_presentation: Submit only html (up to 256 KiB), optional "
+            "sdk_version (rsi-html-v1) and optional Train metric descriptors.",
+        )
+    except ValueError:
+        return None, (
+            "invalid_html: Provide self-contained html, head, body and script "
+            "using the injected pyromind SDK. Remove external links, forms and "
+            "embeds. Use unique metric keys.",
+        )
 
 
 def _accepted(result: DashboardRegistrationResult) -> JsonObject:
@@ -373,13 +425,13 @@ class DashboardAuthoringService:
                     self.store.get, job.conversation_id, job.job_id
                 )
                 await self._save(latest, status="superseded", error_code=str(error))
-            except Exception:
+            except Exception as error:
                 latest = await asyncio.to_thread(
                     self.store.get, job.conversation_id, job.job_id
                 )
-                if latest.status != "succeeded":
+                if latest.status in {"queued", "running"}:
                     await self._save(
-                        latest, status="failed", error_code="generation_failed"
+                        latest, status="failed", error_code=_failure_code(error)
                     )
 
     async def _author(
@@ -402,6 +454,11 @@ class DashboardAuthoringService:
             "registration_attempts_remaining": 3 - job.attempts,
             "candidate": job.candidate,
         }
+        if job.presentation_issues:
+            evidence["registration_feedback"] = {
+                "accepted": False,
+                "presentation_issues": list(job.presentation_issues),
+            }
         registered: DashboardRegistrationResult | None = None
 
         async def dispatch(action: str, arguments: JsonObject) -> JsonObject:
@@ -418,49 +475,44 @@ class DashboardAuthoringService:
                 if job.attempts >= 3:
                     return _failure("registration_attempts_exhausted")
                 current = await self._guard(job, context)
-                job = await self._save(job, attempts=job.attempts + 1)
-                try:
-                    payload = DashboardPresentationDraft.model_validate(arguments)
-                    request = DashboardRegistration(
-                        **job.query.model_dump(), **payload.model_dump()
+                request, issues = _check_registration(
+                    current.context, job.query, arguments
+                )
+                job = await self._save(
+                    job,
+                    attempts=job.attempts + 1,
+                    presentation_issues=issues or job.presentation_issues,
+                )
+                if request is None or issues:
+                    feedback = _failure(
+                        "invalid_presentation"
+                        if request is None
+                        else "presentation_revision_required"
                     )
-                    validated_template(current.context, request)
-                    issues = dashboard_presentation_issues(
-                        current.context, payload.html
+                    feedback["presentation_issues"] = list(issues)
+                    evidence["registration_feedback"] = feedback
+                    evidence["registration_attempts_remaining"] = 3 - job.attempts
+                    return feedback
+                await self._guard(job, context)
+                registered = await self._register(job.conversation_id, request, context)
+                final_scope = (
+                    current.context.model_copy(
+                        update={"metrics": registered.template.metrics}
                     )
-                except (ValueError, ValidationError):
-                    feedback = _failure("invalid_presentation")
-                else:
-                    if issues:
-                        feedback = {
-                            **_failure("presentation_revision_required"),
-                            "presentation_issues": list(issues),
-                        }
-                    else:
-                        await self._guard(job, context)
-                        registered = await self._register(
-                            job.conversation_id, request, context
-                        )
-                        final_scope = (
-                            current.context.model_copy(
-                                update={"metrics": registered.template.metrics}
-                            )
-                            if registered.template.metrics
-                            else current.context
-                        )
-                        final_view = current.model_copy(update={"context": final_scope})
-                        job = await self._save(
-                            job,
-                            status="succeeded",
-                            template_id=registered.template.id,
-                            error_code=None,
-                            data_contract_fingerprint=_contract(final_view),
-                            report_schema_fingerprint=_report_schema(report),
-                        )
-                        return _accepted(registered)
-                evidence["registration_feedback"] = feedback
-                evidence["registration_attempts_remaining"] = 3 - job.attempts
-                return feedback
+                    if registered.template.metrics
+                    else current.context
+                )
+                final_view = current.model_copy(update={"context": final_scope})
+                job = await self._save(
+                    job,
+                    status="succeeded",
+                    template_id=registered.template.id,
+                    error_code=None,
+                    presentation_issues=(),
+                    data_contract_fingerprint=_contract(final_view),
+                    report_schema_fingerprint=_report_schema(report),
+                )
+                return _accepted(registered)
 
         async def tool(action: str, arguments: JsonObject) -> JsonObject:
             nonlocal job
@@ -485,5 +537,7 @@ class DashboardAuthoringService:
         await self._save(
             job,
             status="failed",
-            error_code="presentation_not_registered",
+            error_code="registration_attempts_exhausted"
+            if job.attempts >= 3
+            else "presentation_not_registered",
         )

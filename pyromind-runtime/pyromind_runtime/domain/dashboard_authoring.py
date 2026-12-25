@@ -73,6 +73,7 @@ class DashboardAuthoringJob(ContractModel):
     attempts: int = Field(default=0, ge=0, le=3)
     template_id: str | None = None
     error_code: str | None = Field(default=None, max_length=128)
+    presentation_issues: tuple[str, ...] = Field(default=(), exclude_if=lambda v: not v)
     created_at: AwareDatetime = Field(default_factory=utc_now)
     updated_at: AwareDatetime = Field(default_factory=utc_now)
 
