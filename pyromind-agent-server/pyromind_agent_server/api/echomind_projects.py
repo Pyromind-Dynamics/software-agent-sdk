@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import cache
 from hashlib import sha256
@@ -70,6 +71,10 @@ from pyromind_agent_server.echomind_failure_evidence import (
     read_graph_failure_diagnostics,
     redact_graph_failure_text,
 )
+from pyromind_agent_server.echomind_flywheel_dashboard import (
+    FlywheelDashboard,
+    flywheel_dashboard,
+)
 from pyromind_agent_server.echomind_graph_runs import (
     ActiveGraphRunExistsError,
     GraphRun,
@@ -121,6 +126,14 @@ from pyromind_agent_server.echomind_publication import (
     list_runtime_validation_candidates,
     load_runtime_validation_project,
 )
+from pyromind_agent_server.echomind_release_management import ReleaseManager
+from pyromind_agent_server.echomind_release_versions import (
+    DraftProjectStore,
+    ReleaseConflict,
+    ReleaseDraft,
+    ReleaseHistory,
+    ReleaseVersions,
+)
 from pyromind_agent_server.echomind_repair_proposals import GraphRepairProposals
 from pyromind_agent_server.echomind_resource_preflight import (
     ResourceCheck,
@@ -159,6 +172,7 @@ from pyromind_agent_server.echomind_runtime_slots import (
 )
 from pyromind_agent_server.echomind_sample_batch import (
     BatchSampleProgress,
+    prepare_quick_debug_inputs,
     preview_training_plan,
     read_run_sample_batch,
 )
@@ -197,6 +211,7 @@ from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.auth import (
     parse_auth_token_from_cookie_header,
 )
+from pyromind_common.platform.sample_batch import SampleBatchStorage
 from pyromind_common.sdk.utils.cipher import Cipher
 from pyromind_common.tools.utils.platform_env import (
     platform_cluster_route,
@@ -318,7 +333,20 @@ class DebugExecutionAdoptionRequest(BaseModel):
     expected_preview_sha256: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
 
 
+class CreateReleaseDraft(BaseModel):
+    base_version: int = Field(ge=1)
+    source_version: int | None = Field(default=None, ge=1)
+
+
+class UpdateReleaseDraft(BaseModel):
+    draft_id: UUID
+    step: int | None = Field(default=None, ge=1, le=4)
+    summary: str | None = Field(default=None, max_length=500)
+
+
 class PublishEchoMindProjectRequest(BaseModel):
+    summary: str | None = Field(default=None, max_length=500)
+    expected_base_version: int | None = Field(default=None, ge=1)
     publication_mode: PublicationMode = "debug"
     expected_draft_sha256: str | None = None
     expected_contract_sha256: str | None = None
@@ -333,6 +361,14 @@ class StartEchoMindGraphRunRequest(BaseModel):
 class StartEchoMindDebugGraphRunRequest(StartEchoMindGraphRunRequest):
     expected_contract_sha256: str
     validation_project_id: str | None = None
+    training_strategy: TrainingStrategy = "published"
+    sample_limit: int | None = Field(default=None, ge=1, le=1000, strict=True)
+
+    @model_validator(mode="after")
+    def validate_sample_limit(self) -> StartEchoMindDebugGraphRunRequest:
+        if self.training_strategy != "quick" and self.sample_limit is not None:
+            raise ValueError("只有快速调试支持抽样。")
+        return self
 
 
 class StartGraphRepairDebugRequest(BaseModel):
@@ -506,6 +542,52 @@ def _load_project(
     return context, project, store
 
 
+def _working_project(
+    request: Request, project_id: str, *, require_cluster: bool = False
+) -> tuple[RequestContext, ProjectInfo, ProjectStore]:
+    context, project, store = _load_project(
+        request, project_id, require_cluster=require_cluster
+    )
+    draft_id = (
+        request.headers.get("X-EchoMind-Draft")
+        if request.scope.get("headers")
+        else None
+    )
+    if draft_id is None:
+        return context, project, store
+    try:
+        scoped = DraftProjectStore(store, project.project.project_id, draft_id)
+        return context, scoped.load(project_id, owner_user_id=context.user_id), scoped
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(409, "发布草稿已变更，请重新打开。") from exc
+
+
+def _sample_batch_storage(
+    request: Request,
+    context: RequestContext,
+    project: ProjectInfo,
+    projects_root: Path,
+) -> SampleBatchStorage:
+    cid = project.project.conversation_id
+    bound = build_bound_evaluation_storage(
+        projects_root=projects_root,
+        project_id=project.project.project_id,
+        context=context,
+        credential_store=build_runtime_credential_store(
+            projects_root, request.app.state.config
+        ),
+        write_prefixes=(f"/.pyromind-agent/{UUID(cid).hex}/project-batches",),
+    )
+    storage = (
+        bound
+        if bound is not None
+        else get_product_runtime(request).recorded_workflow_storage(cid, context)
+    )
+    if not isinstance(storage, SampleBatchStorage):
+        raise HTTPException(409, "当前 Project 的 Storage 工作区尚未就绪。")
+    return storage
+
+
 def _runtime_scheduler(
     request: Request,
     *,
@@ -584,6 +666,17 @@ async def get_echomind_project(project_id: str, request: Request) -> ProjectInfo
 
 
 @router.get(
+    "/projects/{project_id}/flywheel-dashboard",
+    response_model=FlywheelDashboard,
+)
+async def get_echomind_flywheel_dashboard(
+    project_id: str, request: Request
+) -> FlywheelDashboard:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    return await asyncio.to_thread(flywheel_dashboard, store, project.project)
+
+
+@router.get(
     "/projects/{project_id}/runtime-contract/draft",
     response_model=RuntimeContractUpgradeDraft,
     responses={404: {"description": "Project not found"}},
@@ -593,9 +686,9 @@ async def draft_echomind_runtime_contract(
     request: Request,
     validation_project_id: str | None = None,
 ) -> RuntimeContractUpgradeDraft:
-    _, project, store = _load_project(request, project_id)
+    _, project, store = _working_project(request, project_id)
     try:
-        service = ProjectPublicationService(store.root)
+        service = ProjectPublicationService(store.root, project_store=store)
         draft = service.runtime_contract_draft(project, validation_project_id)
     except RuntimeImplementationAdoptionError as exc:
         raise HTTPException(
@@ -768,7 +861,7 @@ async def get_echomind_consolidation(
     script_only: bool = False,
     read_only: bool = False,
 ) -> ConsolidationReview:
-    context, project, store = _load_project(request, project_id)
+    context, project, store = _working_project(request, project_id)
     task_ids = {
         stage: task_id
         for stage, task_id in (
@@ -812,7 +905,9 @@ async def get_echomind_consolidation(
 async def compile_echomind_script_plan(
     project_id: str, body: CompileConsolidation, request: Request
 ) -> ConsolidationReview:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     consolidation = await _load_consolidation_context(
         request, project, body.task_ids.model_dump(exclude_none=True)
     )
@@ -976,7 +1071,7 @@ async def _read_repair_recipes(
 async def generate_echomind_consolidation(
     project_id: str, body: GenerateConsolidation, request: Request
 ) -> GeneratedConsolidation:
-    ctx, project, store = _load_project(request, project_id, require_cluster=True)
+    ctx, project, store = _working_project(request, project_id, require_cluster=True)
     context = await _load_consolidation_context(
         request, project, body.task_ids.model_dump(exclude_none=True)
     )
@@ -1170,7 +1265,9 @@ async def generate_echomind_consolidation(
 async def request_echomind_consolidation(
     project_id: str, body: ReviseConsolidation, request: Request
 ) -> ConsolidationRequestReceipt:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     conversation_id = project.project.conversation_id
     await asyncio.to_thread(
         _require_profile, request, conversation_id, ECHOMIND_PRODUCT_PROFILE
@@ -1272,7 +1369,9 @@ async def request_echomind_consolidation(
 async def apply_echomind_consolidation(
     project_id: str, body: ApplyConsolidation, request: Request
 ) -> ProjectInfo:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     task_ids = body.task_ids.model_dump(exclude_none=True)
     consolidation = await _load_consolidation_context(request, project, task_ids)
     try:
@@ -1372,9 +1471,12 @@ def _consolidation_prompt(
 async def list_echomind_debug_execution_candidates(
     project_id: str, request: Request
 ) -> list[DebugExecutionCandidate]:
-    _, project, store = _load_project(request, project_id)
+    _, project, store = _working_project(request, project_id)
     return await asyncio.to_thread(
-        ProjectPublicationService(store.root).list_debug_execution_candidates, project
+        ProjectPublicationService(
+            store.root, project_store=store
+        ).list_debug_execution_candidates,
+        project,
     )
 
 
@@ -1385,10 +1487,12 @@ async def list_echomind_debug_execution_candidates(
 async def preview_echomind_debug_execution_adoption(
     project_id: str, source_project_id: str, run_id: str, request: Request
 ) -> DebugExecutionAdoptionPreview:
-    _, project, store = _load_project(request, project_id)
+    _, project, store = _working_project(request, project_id)
     try:
         return await asyncio.to_thread(
-            ProjectPublicationService(store.root).preview_debug_execution_adoption,
+            ProjectPublicationService(
+                store.root, project_store=store
+            ).preview_debug_execution_adoption,
             project=project,
             source_project_id=source_project_id,
             run_id=run_id,
@@ -1404,9 +1508,11 @@ async def preview_echomind_debug_execution_adoption(
 async def adopt_echomind_debug_execution(
     project_id: str, body: DebugExecutionAdoptionRequest, request: Request
 ) -> RuntimeContractUpgradeDraft:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     try:
-        service = ProjectPublicationService(store.root)
+        service = ProjectPublicationService(store.root, project_store=store)
         draft = await asyncio.to_thread(
             service.adopt_debug_execution,
             project=project,
@@ -1439,7 +1545,7 @@ async def apply_echomind_runtime_contract(
     body: RuntimeContractApplyRequest,
     request: Request,
 ) -> RuntimeContractApplication:
-    _, project, store = _load_project(request, project_id, require_cluster=True)
+    _, project, store = _working_project(request, project_id, require_cluster=True)
     try:
         validation = (
             load_runtime_validation_project(
@@ -1487,7 +1593,7 @@ async def adopt_echomind_runtime_implementation(
     body: RuntimeImplementationAdoptionRequest,
     request: Request,
 ) -> RuntimeImplementationAdoption:
-    _, project, store = _load_project(request, project_id, require_cluster=True)
+    _, project, store = _working_project(request, project_id, require_cluster=True)
     try:
         return adopt_runtime_implementation(
             store=store,
@@ -1501,6 +1607,98 @@ async def adopt_echomind_runtime_implementation(
         ) from exc
 
 
+async def _version_operation[T](action: Callable[[], T]) -> T:
+    try:
+        return await asyncio.to_thread(action)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "发布记录不存在。") from exc
+    except (ProjectLeaseTimeout, ReleaseConflict) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, "请检查版本和发布说明。") from exc
+
+
+@router.get("/projects/{project_id}/publication/versions")
+async def publication_versions(
+    project_id: str, request: Request, include_runs: bool = True
+) -> ReleaseHistory:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    manager = ReleaseManager(store, project)
+    return await _version_operation(lambda: manager.catalog(include_runs=include_runs))
+
+
+@router.get("/projects/{project_id}/publication/versions/{version}")
+async def publication_version(
+    project_id: str, version: int, request: Request
+) -> PublishedGraph:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    manager = ReleaseManager(store, project)
+    return await _version_operation(lambda: manager.detail(version))
+
+
+@router.post("/projects/{project_id}/publication/draft")
+async def create_release_draft(
+    project_id: str, body: CreateReleaseDraft, request: Request
+) -> ReleaseDraft:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    manager = ReleaseManager(store, project)
+    return await _version_operation(
+        lambda: manager.create(body.base_version, body.source_version)
+    )
+
+
+@router.patch("/projects/{project_id}/publication/draft")
+async def update_release_draft(
+    project_id: str, body: UpdateReleaseDraft, request: Request
+) -> ReleaseDraft:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    manager = ReleaseManager(store, project)
+    return await _version_operation(
+        lambda: manager.update(str(body.draft_id), body.step, body.summary)
+    )
+
+
+@router.delete("/projects/{project_id}/publication/draft")
+async def discard_release_draft(
+    project_id: str, draft_id: UUID, request: Request
+) -> dict[str, bool]:
+    _, project, store = _load_project(request, project_id, require_cluster=True)
+    manager = ReleaseManager(store, project)
+    await _version_operation(lambda: manager.discard(str(draft_id)))
+    return {"discarded": True}
+
+
+@router.post(
+    "/projects/{project_id}/publication/schedule",
+    response_model=ReleaseDraft,
+)
+async def schedule_echomind_publication(
+    project_id: str, body: PublishEchoMindProjectRequest, request: Request
+) -> ReleaseDraft:
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
+    if (
+        not isinstance(store, DraftProjectStore)
+        or body.publication_mode != "production"
+    ):
+        raise HTTPException(409, "请先打开发布草稿。")
+    manager = ReleaseManager(store.live, project)
+    result = await _version_operation(
+        lambda: manager.submit(
+            store,
+            published_by=context.user_id,
+            expected_base_version=body.expected_base_version,
+            expected_contract_sha256=body.expected_contract_sha256,
+            validation_project_id=body.validation_project_id,
+            summary=body.summary,
+            schedule=True,
+        )
+    )
+    assert isinstance(result, ReleaseDraft)
+    return result
+
+
 @router.post(
     "/projects/{project_id}/publish",
     response_model=PublishedGraph,
@@ -1511,14 +1709,31 @@ async def publish_echomind_project(
     request: Request,
     body: PublishEchoMindProjectRequest | None = None,
 ) -> PublishedGraph:
-    context, project, store = _load_project(
+    context, project, store = _working_project(
         request,
         project_id,
         require_cluster=True,
     )
     try:
+        if isinstance(store, DraftProjectStore):
+            if body is None or body.publication_mode != "production":
+                raise ReleaseConflict("草稿必须使用正式发布。")
+            result = await asyncio.to_thread(
+                ReleaseManager(store.live, project).submit,
+                store,
+                expected_base_version=body.expected_base_version,
+                expected_contract_sha256=body.expected_contract_sha256,
+                validation_project_id=body.validation_project_id,
+                published_by=context.user_id,
+                summary=body.summary,
+            )
+            assert isinstance(result, PublishedGraph)
+            return result
+        if body and body.expected_base_version is not None:
+            raise ReleaseConflict("请先打开对应的版本草稿。")
         return await asyncio.to_thread(
             ProjectPublicationService(store.root, project_store=store).publish,
+            summary=(body.summary or "") if body else "",
             project=project,
             published_by=context.user_id,
             publication_mode=(body.publication_mode if body is not None else "debug"),
@@ -1540,9 +1755,8 @@ async def publish_echomind_project(
     except (
         ActiveGraphRunExistsError,
         ProjectLeaseTimeout,
-        ProjectLifecycleError,
         PublicationImmutableError,
-        RuntimeImplementationAdoptionError,
+        ValueError,
     ) as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -2342,44 +2556,75 @@ async def create_echomind_collection_simulation(
         project_id,
         require_cluster=True,
     )
-    if model_deployment_in_progress(store.root, project_id):
-        raise HTTPException(
-            409, "Wait for candidate deployment to finish before collecting."
+    try:
+        simulation = await asyncio.to_thread(
+            _reserve_simulation, store.root, project_id, body
         )
-    release_id = None
-    if body.training_strategy == "quick":
-        try:
-            release = PublicationStore(store.root).load_active(project_id)
-            release_id = release.release_id
-            preview_training_plan(
-                release, (body.limit + body.rounds - 1) // body.rounds, "quick"
+    except ProjectLeaseTimeout as exc:
+        raise HTTPException(409, "Project 正忙，请稍后再试。") from exc
+    try:
+        await _launch_collection_simulation(
+            context=context,
+            project=project,
+            projects_root=store.root,
+            simulation=simulation,
+            request=request,
+        )
+    except HTTPException:
+        if simulation.status == "pending":
+            await asyncio.to_thread(_pause_unstarted, store.root, simulation)
+        raise
+    return simulation
+
+
+def _pause_unstarted(root: Path, simulation: AcquisitionSimulation) -> None:
+    store = AcquisitionSimulationStore(root)
+    with ProjectLease(root, simulation.project_id).acquire():
+        latest = store.load(
+            project_id=simulation.project_id, simulation_id=simulation.simulation_id
+        )
+        if latest.status == "pending":
+            store.save(latest.model_copy(update={"status": "paused"}))
+
+
+def _reserve_simulation(
+    root: Path, project_id: str, body: CreateEchoMindCollectionSimulationRequest
+) -> AcquisitionSimulation:
+    with ProjectLease(root, project_id).acquire():
+        simulations = AcquisitionSimulationStore(root)
+        if ReleaseVersions(root, project_id).publication_pending() and not (
+            simulations.find_by_request_id(project_id, body.request_id)
+        ):
+            raise HTTPException(409, "已有版本等待生效，请稍后发起采集。")
+        if model_deployment_in_progress(root, project_id):
+            raise HTTPException(
+                409, "Wait for candidate deployment to finish before collecting."
             )
+        try:
+            release = PublicationStore(root).load_active(project_id)
+            if body.training_strategy == "quick":
+                preview_training_plan(
+                    release, (body.limit + body.rounds - 1) // body.rounds, "quick"
+                )
         except FileNotFoundError as exc:
             raise HTTPException(409, "请先发布 Project。") from exc
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
-    simulation = AcquisitionSimulationStore(store.root).create(
-        project_id=project_id,
-        request_id=body.request_id,
-        release_id=release_id,
-        source=body.source,
-        requested_samples=body.limit,
-        requested_rounds=body.rounds,
-        splits=body.splits,
-        auto_start_graph_run=body.auto_start_graph_run,
-        training_strategy=body.training_strategy,
-        model=body.model,
-    )
-    if simulation.training_strategy != body.training_strategy:
-        raise HTTPException(409, "本次请求已经用于另一种训练策略。")
-    await _launch_collection_simulation(
-        context=context,
-        project=project,
-        projects_root=store.root,
-        simulation=simulation,
-        request=request,
-    )
-    return simulation
+        simulation = simulations.create(
+            project_id=project_id,
+            request_id=body.request_id,
+            release_id=release.release_id,
+            source=body.source,
+            requested_samples=body.limit,
+            requested_rounds=body.rounds,
+            splits=body.splits,
+            auto_start_graph_run=body.auto_start_graph_run,
+            training_strategy=body.training_strategy,
+            model=body.model,
+        )
+        if simulation.training_strategy != body.training_strategy:
+            raise HTTPException(409, "本次请求已经用于另一种训练策略。")
+        return simulation
 
 
 @router.get(
@@ -2635,7 +2880,9 @@ async def start_echomind_debug_graph_run(
     body: StartEchoMindDebugGraphRunRequest,
     request: Request,
 ) -> GraphRun:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     try:
         if project.project.lifecycle != "development":
             raise ProjectLifecycleError(
@@ -2648,18 +2895,41 @@ async def start_echomind_debug_graph_run(
             expected_contract_sha256=body.expected_contract_sha256,
             validation_project_id=body.validation_project_id,
         )
+        inputs = body.inputs
+        if body.training_strategy == "quick":
+            cid = project.project.conversation_id
+            try:
+                storage = await asyncio.to_thread(
+                    _sample_batch_storage, request, context, project, store.root
+                )
+                inputs = await asyncio.to_thread(
+                    prepare_quick_debug_inputs,
+                    snapshot,
+                    inputs=inputs,
+                    request_id=body.request_id,
+                    limit=body.sample_limit or 20,
+                    conversation_id=cid,
+                    storage=storage,
+                )
+            except PermissionError as exc:
+                raise HTTPException(403, "无权访问本次调试的工作区。") from exc
+            except EvaluationStorageUnavailableError as exc:
+                raise HTTPException(503, "调试工作区暂不可用。") from exc
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
         await _refresh_runtime_access_for_request(request, store.root, project, context)
+        scheduler = _runtime_scheduler(
+            request, projects_root=store.root, context=context
+        )
+        scheduler.project_store = store
         return await asyncio.to_thread(
-            _runtime_scheduler(
-                request,
-                projects_root=store.root,
-                context=context,
-            ).start,
+            scheduler.start,
             project=project,
             published=snapshot,
             request_id=body.request_id,
-            inputs=body.inputs,
+            inputs=inputs,
             execution_mode="debug",
+            training_strategy=body.training_strategy,
         )
     except PublicationValidationError as exc:
         raise HTTPException(
@@ -2691,7 +2961,9 @@ async def start_echomind_debug_graph_run(
 async def get_graph_repair_proposal(
     project_id: str, run_id: str, request: Request
 ) -> GraphRepairProposalView | None:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     run = _repair_source_run(store, project_id, run_id)
     proposal = await _read_graph_repair_proposal(
         request, project, run, context, store.root
@@ -2718,7 +2990,9 @@ async def get_graph_repair_proposal(
 async def start_graph_repair_debug(
     project_id: str, run_id: str, body: StartGraphRepairDebugRequest, request: Request
 ) -> GraphRun:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     run = _repair_source_run(store, project_id, run_id)
     request_id = f"repair:{run_id}:{body.expected_proposal_sha256}"
     graph_runs = GraphRunStore(store.root)
@@ -2744,10 +3018,12 @@ async def start_graph_repair_debug(
             reviewed_by=context.user_id,
         )
         await _refresh_runtime_access_for_request(request, store.root, project, context)
+        scheduler = _runtime_scheduler(
+            request, projects_root=store.root, context=context
+        )
+        scheduler.project_store = store
         return await asyncio.to_thread(
-            _runtime_scheduler(
-                request, projects_root=store.root, context=context
-            ).start_repair,
+            scheduler.start_repair,
             project=project,
             published=snapshot,
             repair_of_run_id=run_id,
@@ -2951,7 +3227,9 @@ async def request_echomind_debug_repair(
     request: Request,
     body: RequestGraphRepairRequest | None = None,
 ) -> ProductEvent:
-    context, project, store = _load_project(request, project_id, require_cluster=True)
+    context, project, store = _working_project(
+        request, project_id, require_cluster=True
+    )
     conversation_id = project.project.conversation_id
     await asyncio.to_thread(
         _require_profile, request, conversation_id, ECHOMIND_PRODUCT_PROFILE
@@ -3417,7 +3695,8 @@ async def _launch_collection_simulation(
             detail="Project runtime resources are not ready.",
         ) from exc
     if (
-        simulation.source.input_format == "labeled_jsonl"
+        simulation.release_id is not None
+        or simulation.source.input_format == "labeled_jsonl"
         or simulation.training_strategy == "quick"
     ) and simulation.release_id != published.release_id:
         raise HTTPException(409, "采集绑定的发布版本已变更，请重新发起采集。")

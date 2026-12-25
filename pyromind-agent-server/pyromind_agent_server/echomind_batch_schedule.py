@@ -21,6 +21,10 @@ from pyromind_agent_server.echomind_acquisition_runtime import (
     direct_train_node,
     platform_run_inputs,
 )
+from pyromind_agent_server.echomind_batch_completion import (
+    batch_run_finished,
+    matches_scheduled_batch,
+)
 from pyromind_agent_server.echomind_cutover import model_deployment_in_progress
 from pyromind_agent_server.echomind_direct_training import check_fixed_holdout
 from pyromind_agent_server.echomind_graph_runs import GraphRun, GraphRunStore
@@ -41,6 +45,7 @@ from pyromind_runtime.ports.batch_schedule import BatchScheduleBlocked
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
 )
 
 
@@ -115,6 +120,7 @@ class PlatformBatchScheduleRuntime:
             )
         if (
             self.project.project.lifecycle != "frozen"
+            or self.project.project.active_release_id != self.release_id
             or self.published.publication_mode != "production"
             or self.slot.status != "ready"
             or self.slot.active_release_id != self.release_id
@@ -165,15 +171,39 @@ class PlatformBatchScheduleRuntime:
         reserved: set[int] = set()
         simulations = AcquisitionSimulationStore(self.runs.projects_root)
         for simulation in simulations.list(self.project.project.project_id):
-            if (
-                simulation.training_strategy != "quick"
-                or simulation.tracer_resource_id != self.tracer_resource_id
-            ):
+            if simulation.tracer_resource_id != self.tracer_resource_id:
                 continue
-            if simulation.collecting_batch is not None:
+            quick = simulation.training_strategy == "quick"
+            if quick and simulation.collecting_batch is not None:
                 reserved.add(simulation.collecting_batch.index)
-            reserved.update(batch.index for batch in simulation.batches.values())
-        return [item for item in ready if item.index not in reserved]
+            reserved.update(
+                batch.index
+                for batch in simulation.batches.values()
+                if quick or batch.claimed
+            )
+        consumed = {
+            self._batch_id(run)
+            for run in self.runs.list(self.project.project.project_id)
+        }
+        return [
+            item
+            for item in ready
+            if item.index not in reserved and item.batch_id not in consumed
+        ]
+
+    def _batch_id(self, run: GraphRun) -> str | None:
+        if run.execution_mode != "published":
+            return None
+        if run.source_tracer_resource_id == self.tracer_resource_id:
+            return run.source_batch_id
+        source = run.inputs.get("tracer_batch")
+        if (
+            isinstance(source, dict)
+            and source.get("resource_id") == self.tracer_resource_id
+            and type(source.get("batch_index")) is int
+        ):
+            return f"batch-{source['batch_index']:08d}"
+        return None
 
     def claim(self, receipt: BatchReceipt) -> None:
         response = self._request("POST", f"/admin/batches/{receipt.batch_index}/claim")
@@ -259,21 +289,26 @@ class PlatformBatchScheduleRuntime:
         }
 
     def find_run(self, receipt: BatchReceipt) -> BatchRunState | None:
-        matches = []
-        for run in self.runs.list(self.project.project.project_id):
-            if run.execution_mode != "published":
-                continue
-            source = run.inputs.get("tracer_batch")
-            if (
-                run.source_tracer_resource_id == receipt.tracer_resource_id
-                and run.source_batch_id == receipt.batch_id
-            ) or (
-                isinstance(source, dict)
-                and source.get("resource_id") == receipt.tracer_resource_id
-                and type(source.get("batch_index")) is int
-                and source.get("batch_index") == receipt.batch_index
+        if receipt.tracer_resource_id != self.tracer_resource_id:
+            raise BatchScheduleBlocked("Batch belongs to another Tracer.")
+        project_id = self.project.project.project_id
+        if receipt.release_id != self.release_id:
+            if not receipt.claimed or not receipt.run_id:
+                raise BatchScheduleBlocked("无法确认旧版本批次归属。")
+            run = self.runs.load(project_id=project_id, run_id=receipt.run_id)
+            if not matches_scheduled_batch(receipt, run) or not batch_run_finished(
+                self.runs.projects_root, run
             ):
-                matches.append(run)
+                raise BatchScheduleBlocked("无法确认旧版本批次的执行记录及终态。")
+            return self._run_state(run)
+        batch_ids = {receipt.batch_id, f"batch-{receipt.batch_index:08d}"}
+        matches = [
+            run
+            for run in self.runs.list(project_id)
+            if self._batch_id(run) in batch_ids
+        ]
+        if any(run.release_id != receipt.release_id for run in matches):
+            raise BatchScheduleBlocked("该采集批次已有其他版本的执行记录。")
         active = [
             run
             for run in matches
@@ -299,6 +334,8 @@ class PlatformBatchScheduleRuntime:
             source_tracer_resource_id=receipt.tracer_resource_id,
             source_batch_id=receipt.batch_id,
         )
+        if run.release_id != receipt.release_id:
+            raise BatchScheduleBlocked("该采集批次已有其他版本的执行记录。")
         return self._run_state(run)
 
     def release_archived(
@@ -336,6 +373,20 @@ class PlatformBatchScheduleRuntime:
         return True
 
     def release(self, receipt: BatchReceipt) -> None:
+        if receipt.release_id != self.release_id:
+
+            def verify_report() -> None:
+                run = self.find_run(receipt)
+                if not run or not run.report_archived:
+                    raise BatchScheduleBlocked("旧版本批次的报告尚未归档。")
+
+            try:
+                released = self.release_archived(receipt, verify_report)
+            except httpx.HTTPError as exc:
+                raise BatchScheduleBlocked("旧版本批次尚未确认释放。") from exc
+            if not released:
+                raise BatchScheduleBlocked("旧批次仍在当前采集位置，暂时保留。")
+            return
         inventory = self._request("GET", "/admin/batches")
         batches = inventory.get("batches")
         current = inventory.get("current_batch_index")
@@ -364,18 +415,19 @@ class PlatformBatchScheduleRuntime:
 
     def _run_state(self, run: GraphRun) -> BatchRunState:
         state: Literal["running", "succeeded", "failed", "canceled"] = "running"
+        archived = False
         if run.status == "succeeded":
             state = "succeeded"
+            try:
+                archived = self.report_archived(run.run_id)
+            except (EvaluationStorageMissingError, EvaluationStorageUnavailableError):
+                if run.release_id == self.release_id:
+                    raise
         elif run.status == "failed":
             state = "failed"
         elif run.status == "canceled":
             state = "canceled"
-        return BatchRunState(
-            run_id=run.run_id,
-            status=state,
-            report_archived=run.status == "succeeded"
-            and self.report_archived(run.run_id),
-        )
+        return BatchRunState(run_id=run.run_id, status=state, report_archived=archived)
 
     def _samples(
         self, config: BatchScheduleConfig

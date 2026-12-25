@@ -195,6 +195,17 @@ class RunBinding(ContractModel):
     platform_node_id: str | None = None
     training_type: str | None = None
 
+    @property
+    def is_terminal(self) -> bool:
+        return self.business_status in {
+            "succeeded",
+            "completed",
+            "failed",
+            "canceled",
+            "stopped",
+            "terminated",
+        }
+
 
 class ObservationOverview(ContractModel):
     schema_version: Literal[1] = 1

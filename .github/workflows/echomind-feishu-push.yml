@@ -3,7 +3,7 @@ name: EchoMind push notification
 
 on:
     push:
-        branches: [feat/echomind_v0]
+        branches: [feat/echomind_v0, feat/echomind_v2]
 
 permissions: {}
 

@@ -136,6 +136,123 @@ def _read_source(
     return body, "verified" if expected_digest is not None else "reference_only"
 
 
+def _checkpoint_row(
+    row: JsonObject, node_id: str, training_run: str
+) -> JsonObject | None:
+    step, status = row.get("step"), row.get("status")
+    if type(step) is not int or step < 0 or not isinstance(status, str):
+        return None
+    if status in {"failed", "canceled", "waiting", "running"}:
+        return {"step": step, "status": status}
+    receipt = row.get("platform_receipt")
+    if status != "completed" or not isinstance(receipt, dict):
+        return None
+    run_id = receipt.get("run_id")
+    metrics = receipt.get("aggregate_metrics")
+    metrics_uri = safe_storage_uri(row.get("metrics_uri"))
+    expected: JsonObject = {
+        "training_run": training_run,
+        "stage": node_id,
+        "step": step,
+        "checkpoint": row.get("checkpoint_uri"),
+        "model_path": row.get("model_uri"),
+        "run_id": run_id,
+    }
+    if (
+        receipt.get("phase") != "report_ready"
+        or receipt.get("scoring_verified") is not True
+        or receipt.get("result_validation_failed")
+        or receipt.get("canceled")
+        or type(run_id) is not int
+        or run_id <= 0
+        or not expected["checkpoint"]
+        or not expected["model_path"]
+        or receipt.get("verified_execution") != expected
+        or not isinstance(metrics, dict)
+        or metrics.get("identity") != expected
+        or not metrics_uri
+        or receipt.get("metrics_path") != metrics_uri.removeprefix("/workspace")
+    ):
+        return None
+    return {
+        "step": step,
+        "status": status,
+        "run_id": run_id,
+        "checkpoint": row["checkpoint_uri"],
+        "model_path": row["model_uri"],
+        "metrics": metrics,
+    }
+
+
+def _checkpoint_projection(
+    document: ProjectArtifactDocument,
+    run: GraphRun,
+    stage: StageRun,
+    training_runs: frozenset[str],
+    candidate: ModelEvaluationRecord,
+    source_role: str,
+    original: JsonObject | None,
+) -> JsonObject | None:
+    content = document.content
+    rows = content.get("checkpoint_reports")
+    training = content.get("training_run")
+    if (
+        candidate.provider != "pyromind.platform.evaluation"
+        or content.get("provider") != candidate.provider
+        or not isinstance(rows, list)
+        or not isinstance(training, str)
+        or training not in training_runs
+        or candidate.checkpoint_status != "completed"
+        or candidate.checkpoint_step is None
+        or source_role == "selection_report"
+    ):
+        return None
+    reports: dict[int, JsonObject] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            return None
+        report = _checkpoint_row(row, stage.node_id, training)
+        if report is None or row["step"] in reports:
+            return None
+        reports[row["step"]] = report
+    current = reports.get(candidate.checkpoint_step)
+    metrics = current.get("metrics") if current else None
+    if not isinstance(metrics, dict) or (
+        original is not None
+        and "identity" in original
+        and original["identity"] != metrics["identity"]
+    ):
+        return None
+    data: JsonObject = {"training_run": training, "reports": [*reports.values()]}
+    step = content.get("selected_step")
+    selected = reports.get(step) if type(step) is int else None
+    if (
+        run.status == stage.status == "succeeded"
+        and content.get("phase") == "report_ready"
+        and selected is not None
+        and selected["status"] == "completed"
+        and selected["checkpoint"] == content.get("selected_checkpoint")
+        and selected["model_path"] == content.get("selected_model")
+    ):
+        for field in ("selected_step", "selected_checkpoint", "selected_model"):
+            data[field] = content[field]
+    encoded = json.dumps(data, ensure_ascii=False, allow_nan=False).encode()
+    if len(encoded) > _MAX_DOCUMENT_BYTES:
+        return None
+    return {
+        "role": "primary_report",
+        "source_role": "selection_report",
+        "logical_key": f"{stage.node_id}/selection_report",
+        "preservation": "derived",
+        "derived_from": source_role,
+        "source_sha256": "sha256:" + document.artifact.content_sha256,
+        "report_version_id": document.artifact.artifact_id,
+        "candidate_id": candidate.candidate_id,
+        "candidate_step": candidate.checkpoint_step,
+        "data": data,
+    }
+
+
 def graph_report_documents(
     root: Path,
     run: GraphRun,
@@ -143,6 +260,8 @@ def graph_report_documents(
     context: RequestContext,
     *,
     candidate: ModelEvaluationRecord | None = None,
+    training_runs: frozenset[str] = frozenset(),
+    projections: list[JsonObject] | None = None,
 ) -> tuple[list[JsonObject], list[JsonObject]]:
     if (
         stage.project_id != run.project_id
@@ -174,6 +293,7 @@ def graph_report_documents(
             "source_role": source_role,
             "logical_key": f"{stage.node_id}/{source_role}",
         }
+        bound_document = None
         try:
             document = _registered_document(store, stage, ref)
             source = (
@@ -189,6 +309,7 @@ def graph_report_documents(
                     and bound_source != source
                 ):
                     raise ValueError("Report source differs from its output binding")
+                bound_document = document
                 raw, preservation = _read_source(root, run, stage, ref, source, context)
                 body = json.loads(raw)
             elif "uri" not in document.content and candidate is None:
@@ -201,8 +322,12 @@ def graph_report_documents(
             json.dumps(body, allow_nan=False)
         except PermissionError:
             unavailable.append({**metadata, "code": "credentials_required"})
+            continue
         except EvaluationStorageMissingError:
             unavailable.append({**metadata, "code": "report_source_missing"})
+            # Only an absent object can fall back to the verified stage receipt.
+            # Auth, transport and integrity errors must not use this path.
+            body = None
         except EvaluationStorageUnavailableError:
             unavailable.append(
                 {
@@ -210,6 +335,7 @@ def graph_report_documents(
                     "code": "report_storage_unavailable",
                 }
             )
+            continue
         except (OSError, ValueError):
             unavailable.append(
                 {
@@ -217,6 +343,7 @@ def graph_report_documents(
                     "code": "unreadable_invalid_or_oversized_document",
                 }
             )
+            continue
         else:
             documents.append(
                 {
@@ -227,6 +354,21 @@ def graph_report_documents(
                     "preservation": preservation,
                 }
             )
+        if bound_document and candidate and projections is not None and not projections:
+            try:
+                projection = _checkpoint_projection(
+                    bound_document,
+                    run,
+                    stage,
+                    training_runs,
+                    candidate,
+                    source_role,
+                    body,
+                )
+            except ValueError:
+                continue
+            if projection:
+                projections.append(projection)
     unavailable.extend(
         {
             "report_version_id": ref.metadata.get("artifact_id"),

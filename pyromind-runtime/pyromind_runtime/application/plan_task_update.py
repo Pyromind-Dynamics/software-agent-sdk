@@ -10,6 +10,7 @@ from pydantic import Field
 from pyromind_runtime.application.plan_execution import (
     accepts_pending_retry,
     dataset_output_within,
+    dataset_studio_succeeded,
     load_plan_for_write,
     platform_output_directories,
     platform_results_ready,
@@ -108,11 +109,54 @@ def initial_plan_text(project: ProjectView) -> str:
     return text
 
 
+def _rejected_dataset_task_id(
+    project: ProjectView,
+    snapshot: ConversationSnapshot,
+    latest: ExperimentExecutionView,
+    record: dict,
+) -> str | None:
+    job_id = latest.platform_task_id
+    if (
+        not job_id
+        or record.get("business_status") != "failed"
+        or record.get("attempt", record.get("plan_attempt", 1))
+        != (latest.plan_attempt or 1)
+        or record.get("platform_task_id") != job_id
+        or record.get("verified_outputs")
+        or latest.task_id in project.pending_task_ids
+        or latest.task_id in project.superseded_task_ids
+        or not dataset_studio_succeeded(latest, snapshot)
+    ):
+        return None
+    consumers = {
+        consumer.id
+        for consumer in project.plan.tasks
+        if any(item.task_id == latest.task_id for item in consumer.inputs)
+    }
+    if any(
+        run.project_id == project.project_id
+        and run.plan_sequence == project.plan_sequence
+        and run.task_id in consumers
+        and (
+            run.platform_task_id
+            or run.platform_task_ids
+            or run.execution_outputs
+            or run.delivery_outputs
+            or run.state == "succeeded"
+        )
+        for run in snapshot.experiment_executions or ()
+    ):
+        raise ValueError("Cannot replace Dataset inputs already used downstream")
+    return job_id
+
+
 def _task_attempt(
     project: ProjectView,
     snapshot: ConversationSnapshot,
     update: PlanTaskUpdate,
     record: dict,
+    *,
+    studio_dataset: bool,
 ) -> ExperimentExecutionView | None:
     latest = max(
         (
@@ -136,12 +180,25 @@ def _task_attempt(
     if update.attempt == (latest.plan_attempt or 1):
         return latest
     statuses = {job.task_id: job.status for job in snapshot.external_tasks}
+    rejected = (
+        _rejected_dataset_task_id(project, snapshot, latest, record)
+        if studio_dataset
+        else None
+    )
     if update.business_status not in {"pending", "in_progress"} or not (
         accepts_pending_retry(
-            latest, latest.model_copy(update={"plan_attempt": update.attempt}), statuses
+            latest,
+            latest.model_copy(update={"plan_attempt": update.attempt}),
+            statuses,
+            rejected_dataset_task_id=rejected,
         )
     ):
-        raise ValueError("Stale or unauthorized attempt. Check the latest execution.")
+        raise ValueError(
+            f"Cannot start attempt {update.attempt}. Latest attempt "
+            f"{latest.plan_attempt or 1} is {latest.state}. Check "
+            'sdk_query(operation="context") and reconcile its receipts before '
+            "retrying. Do not resubmit."
+        )
     return None
 
 
@@ -203,7 +260,13 @@ def update_plan_task(
     record = rows.get(task.id, {})
     if not isinstance(record, dict):
         raise ValueError("Expected a task record")
-    run = _task_attempt(project, snapshot, update, record)
+    run = _task_attempt(
+        project,
+        snapshot,
+        update,
+        record,
+        studio_dataset=stage.kind == "dataset" and project.needs_dataset_studio(task),
+    )
     _check_evidence(task, stage.kind, run, snapshot, update)
     if record.get("attempt", record.get("plan_attempt", 1)) != update.attempt:
         record = {}

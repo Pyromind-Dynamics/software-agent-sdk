@@ -33,6 +33,7 @@ from pyromind_agent_server.echomind_projects import (
     ProjectStore,
 )
 from pyromind_agent_server.echomind_publication import PublicationStore, PublishedGraph
+from pyromind_agent_server.echomind_release_management import ReleaseManager
 from pyromind_agent_server.echomind_runtime_contracts import (
     ArtifactReplayRuntimeExecutor,
     ContractProbeRuntimeExecutor,
@@ -365,6 +366,43 @@ def tracer_jsonl_protocol(
         data=data,
     )
     http.close()
+
+
+@pytest.mark.parametrize(("source_default", "direct"), [(None, False)])
+async def test_scheduled_publication_allows_only_existing_tracer_reservations(
+    tracer_jsonl_protocol, monkeypatch
+):
+    case = tracer_jsonl_protocol
+    pid = case.project.project.project_id
+    endpoint = f"/api/echomind/projects/{pid}/tracer-collections"
+    selection = {
+        "request_id": str(uuid4()),
+        "source_path": "/workspace/data/samples.jsonl",
+        "offset": 0,
+        "limit": 5,
+    }
+    manager = ReleaseManager(ProjectStore(case.root), case.project)
+    draft = manager.create(1, None)
+    monkeypatch.setattr(tracer_collections, "_start_tracer_collection", AsyncMock())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=case.app), base_url="http://product.test"
+    ) as client:
+        first = (await client.post(endpoint, json=selection)).raise_for_status()
+        manager.versions.save_draft(
+            draft.model_copy(
+                update={
+                    "scheduled_at": datetime.now(UTC),
+                    "scheduled_release_id": str(uuid4()),
+                }
+            )
+        )
+        retry = (await client.post(endpoint, json=selection)).raise_for_status()
+        assert retry.json()["simulation_id"] == first.json()["simulation_id"]
+        blocked = await client.post(
+            endpoint, json={**selection, "request_id": str(uuid4())}
+        )
+    assert blocked.status_code == 409 and "等待生效" in blocked.json()["detail"]
+    assert len(AcquisitionSimulationStore(case.root).list(pid)) == 1
 
 
 @pytest.mark.parametrize(("source_default", "direct"), [(None, False)])

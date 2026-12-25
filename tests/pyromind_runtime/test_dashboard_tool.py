@@ -156,6 +156,7 @@ async def test_agent_registers_waiting_dashboard_without_report_or_version_servi
             return planned
 
         monkeypatch.setattr(runtime, "get_snapshot", load_snapshot)
+        monkeypatch.setattr(runtime, "_observation_snapshot", load_snapshot)
         dashboard_host.version_call = runtime.version_call
         tool_context = ToolExecutionContext(
             conversation_id="dashboard-conversation",

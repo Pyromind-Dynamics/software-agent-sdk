@@ -135,7 +135,14 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
         "destination.write_bytes(source.read_bytes())\n"
     )
     prepare_script = copy_script
-    if adapted:
+    if sample_count > 5:
+        prepare_script = (
+            "import sys\nfrom pathlib import Path\n"
+            "source, destination = map(Path, sys.argv[1:])\n"
+            "with source.open() as src, destination.open('w') as dst:\n"
+            "    for _, line in zip(range(5), src): dst.write(line)\n"
+        )
+    elif adapted:
         prepare_script = (
             "import json, sys\nfrom pathlib import Path\n"
             "import pyarrow.parquet as pq\n"
@@ -316,6 +323,9 @@ def test_local_replay_executes_frozen_recipe_and_only_marks_success(
             assert (staging.local / "train_messages.jsonl").is_file()
         assert not marker.exists()
         assert not (staging.local / VERIFIED_DATASET_SAMPLE).exists()
+        if sample_count > 5:
+            assert "before prepare" in str(exc.value)
+            assert not (staging.local / "manifest.jsonl").exists()
         if error.endswith("rows"):
             assert not (staging.local / "processed.jsonl").exists()
         return

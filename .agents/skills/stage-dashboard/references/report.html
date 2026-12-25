@@ -46,6 +46,8 @@ function selectReports(envelope) {
   const sourceRole = ''; // Set to the inspected source_role only when selecting a specific report.
   const docs = (envelope.data?.documents ?? []).filter(doc => object(doc.data) &&
     ['primary_report', 'report', 'analysis_report'].includes(doc.role) && (!sourceRole || doc.source_role === sourceRole));
+  if (!docs.length) return (envelope.data?.projections ?? []).filter(doc =>
+    doc.preservation === 'derived' && (!sourceRole || doc.source_role === sourceRole) && object(doc.data));
   const primary = docs.filter(doc => doc.role === 'primary_report');
   return primary.length ? primary : docs;
 }
@@ -159,13 +161,21 @@ function showCandidates(doc, candidates, article) {
   }
   selector.addEventListener('change', () => choose(selector.value)); choose(viewed.key);
 }
+let debugData;
+const debugPanel = $('debug').closest('details');
+function updateDebug(data) {
+  debugData = data;
+  $('debug').textContent = debugPanel.open ? JSON.stringify(data, null, 2) : '';
+}
+debugPanel.addEventListener('toggle', () => updateDebug(debugData));
 function showReport(envelope) {
   $('metrics').replaceChildren(); $('reports').replaceChildren();
   const docs = selectReports(envelope), rows = [];
   for (const doc of docs) {
     const mapped = mapReport(doc), source = doc.source_role || doc.role;
     rows.push(...mapped.metrics.map(metric => ({...metric, source})));
-    const article = el('article'); article.append(el('h3', `${source} · 报告级正文`), valueView(mapped.fields));
+    const origin = doc.preservation === 'derived' ? `由 ${doc.derived_from} 整理` : '报告级正文';
+    const article = el('article'); article.append(el('h3', `${source} · ${origin}`), valueView(mapped.fields));
     if (mapped.candidates.length) showCandidates(doc, mapped.candidates, article);
     const metadata = el('details'); metadata.append(el('summary', '来源与核验信息'));
     metadata.append(valueView(Object.fromEntries(Object.entries(doc).filter(([key]) => key !== 'data'))));
@@ -185,7 +195,7 @@ function showReport(envelope) {
   for (const issue of envelope.data?.documents_unavailable ?? []) {
     $('reports').append(el('p', `报告来源不可用：${issue.code}（${issue.role || issue.report_version_id || '当前报告'}）`, 'notice'));
   }
-  $('debug').textContent = JSON.stringify(envelope, null, 2);
+  updateDebug(envelope);
 }
 const terminal = new Set(['succeeded', 'completed', 'failed', 'canceled', 'cancelled', 'stopped', 'aborted', 'timed_out']);
 let timer, busy = false, disposed = false, hostVisible = true, authStopped = false, tailReads = 0;
@@ -202,7 +212,7 @@ async function refresh(manual = false) {
     bindExecution(context, task);
     const ended = terminal.has(task.execution_status);
     tailReads = ended ? tailReads + 1 : 0;
-    $('status').textContent = `执行：${task.execution_status} · 报告：${task.delivery_status ?? (task.report_ready ? '已就绪' : '待交付')}`;
+    $('status').textContent = `执行：${task.execution_status} · 报告：${task.delivery_status ?? (task.report_ready ? '已登记' : '待交付')}`;
     if (task.report_ready) {
       const envelope = await pyromind.getReport();
       if (disposed || !visible()) return;
@@ -210,7 +220,7 @@ async function refresh(manual = false) {
     } else {
       $('metrics').textContent = '等待报告中的真实指标。';
       $('reports').textContent = '报告尚未就绪，任务状态与报告交付分别更新。';
-      $('debug').textContent = JSON.stringify(task, null, 2);
+      updateDebug(task);
     }
     $('updated').textContent = `上次读取：${new Date().toLocaleTimeString()}`;
   } catch (error) {

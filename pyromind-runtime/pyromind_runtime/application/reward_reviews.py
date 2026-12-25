@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
 
-from pydantic import ConfigDict, Field
+from pydantic import ConfigDict, Field, ValidationError
 
 from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_runtime.domain.base import ContractModel
@@ -26,6 +26,7 @@ from pyromind_runtime.domain.reward_bundle import (
     Rubric,
     freeze_reward_files,
 )
+from pyromind_runtime.domain.storage_paths import from_storage_api_path
 from pyromind_runtime.domain.user_input import (
     InputHtmlArtifact,
     PreparedUserInput,
@@ -165,6 +166,53 @@ class ScoredBatch(ContractModel):
     cases: tuple[ScoredCase, ...] = Field(min_length=1, max_length=12)
 
 
+def _batch_errors(exc: ValidationError) -> list[str]:
+    errors = exc.errors(include_input=False, include_url=False)
+    invalid_cases = any(
+        e["loc"][:1] == ("cases",) and len(e["loc"]) > 1 for e in errors
+    )
+    messages = []
+    for error in errors:
+        loc = error["loc"]
+        if invalid_cases and loc == ("cases",) and error["type"] == "too_short":
+            continue
+        if error["type"] == "extra_forbidden" and len(loc) == 3 and loc[0] == "cases":
+            messages.append(f"Remove cases[*].{loc[2]}. Keep extra details in HTML.")
+        else:
+            messages.append(f"{'.'.join(map(str, loc))}: {error['msg']}.")
+    return list(dict.fromkeys(messages))
+
+
+def _validated_batch(raw: str, baseline: PreparationBaseline) -> ScoredBatch:
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("Scored batch must be a JSON object")
+    issues = []
+    if data.get("baseline_run_id") != baseline.run_id:
+        issues.append(f"Expected baseline_run_id={baseline.run_id}.")
+    if data.get("predictions_sha256") != baseline.predictions_sha256:
+        issues.append(
+            "predictions_sha256 mismatch. Compute SHA-256 over the full file "
+            "before sampling (64 lowercase hex characters)."
+        )
+    if issues:
+        path = from_storage_api_path(f"{baseline.output_dir}/predictions.jsonl")
+        issues.insert(0, "Scored batch must reference this baseline.")
+        issues.append(
+            f"Rebuild the review from {path}. Do not relabel checkpoint "
+            "predictions. Match task_prompt.md to Init."
+        )
+
+    try:
+        batch = ScoredBatch.model_validate(data)
+    except ValidationError as exc:
+        issues.extend(_batch_errors(exc))
+    else:
+        if not issues:
+            return batch
+    raise ValueError(" ".join(issues))
+
+
 def case_review_card(
     raw: str,
     digest: str,
@@ -173,17 +221,7 @@ def case_review_card(
 ) -> PreparedUserInput:
     if hashlib.sha256(raw.encode()).hexdigest() != digest:
         raise ValueError("Scored batch changed")
-    batch = ScoredBatch.model_validate_json(raw)
-    if (
-        batch.predictions_sha256 != baseline.predictions_sha256
-        or batch.baseline_run_id != baseline.run_id
-    ):
-        raise ValueError(
-            "Scored batch must reference this baseline. Rebuild the review from "
-            f"{baseline.output_dir}/predictions.jsonl with baseline_run_id="
-            f"{baseline.run_id}, predictions_sha256={baseline.predictions_sha256}. "
-            "Do not relabel checkpoint predictions. Match task_prompt.md to Init."
-        )
+    batch = _validated_batch(raw, baseline)
     questions = []
     previous = {q.id: q for q in prior.questions} if prior else {}
     for case in batch.cases:

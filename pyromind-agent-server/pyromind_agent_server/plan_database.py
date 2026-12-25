@@ -26,6 +26,7 @@ def _legacy_configuration(env: Mapping[str, str]) -> bool:
 
 def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | None:
     env = os.environ if environment is None else environment
+    expected_name = env.get("DATABASE_EXPECTED_NAME")
     legacy = _legacy_configuration(env)
     if legacy:
         env = {
@@ -74,6 +75,15 @@ def resolve_database_url(environment: Mapping[str, str] | None = None) -> URL | 
         raise ValueError("MariaDB requires a PyMySQL database URL")
     if not url.database or not url.database.strip():
         raise ValueError("MariaDB URL must include a database name")
+    # Check before either the server or the migration CLI can open a connection.
+    if expected_name is not None:
+        if url.database != expected_name:
+            raise ValueError("MariaDB URL does not match DATABASE_EXPECTED_NAME")
+        # PyMySQL connection options can override the URL path or switch schemas.
+        if {"database", "db", "init_command"}.intersection(url.query):
+            raise ValueError(
+                "DATABASE_EXPECTED_NAME forbids database overrides in URL options"
+            )
     return url
 
 

@@ -1,6 +1,8 @@
 import shutil
+import subprocess
 from pathlib import Path
 
+from pyromind_agent_server.docker import build as docker_build
 from pyromind_agent_server.docker.build import BuildOptions, _make_build_context
 
 
@@ -35,3 +37,18 @@ def test_product_build_targets_are_explicit_and_do_not_replace_legacy_targets():
     assert BuildOptions().target == "product"
     for name in ("product", "pyromind-binary", "binary-minimal"):
         assert BuildOptions(target=name).target == name
+
+
+def test_base_image_receives_required_build_inputs(monkeypatch):
+    def inspect_context(args, *, cwd):
+        context = Path(cwd)
+        assert (context / "requirements-terminal.txt").is_file()
+        assert (context / "knowledge/dataset_processing_workflow.py").is_file()
+        assert (context / "harness-adapter/pi-runtime/package-lock.json").is_file()
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(docker_build, "_run", inspect_context)
+    monkeypatch.setattr(docker_build, "_active_buildx_driver", lambda: "docker")
+    docker_build.build(
+        BuildOptions(target="base-image", sdk_project_root=ROOT, push=False)
+    )

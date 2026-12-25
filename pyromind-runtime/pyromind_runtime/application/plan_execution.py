@@ -1911,11 +1911,36 @@ def completed_callback_task(
     return matches[0] if len(matches) == 1 else None
 
 
+def dataset_studio_succeeded(
+    run: ExperimentExecutionView, snapshot: ConversationSnapshot
+) -> bool:
+    return any(
+        job.task_id == run.platform_task_id
+        and job.kind == "data_preparation"
+        and job.status == "succeeded"
+        for job in snapshot.external_tasks
+    )
+
+
+def rejected_dataset_output(
+    run: ExperimentExecutionView, platform_task_id: str
+) -> bool:
+    return (
+        run.state == "failed"
+        and (run.stage_snapshot is None or run.stage_snapshot.get("kind") == "dataset")
+        and _platform_task_ids(run) == {platform_task_id}
+        and not run.execution_outputs
+        and not run.delivery_outputs
+        and run.report_state != "ready"
+    )
+
+
 def accepts_pending_retry(
     previous: ExperimentExecutionView,
     candidate: ExperimentExecutionView,
     statuses: dict[str, str],
     *,
+    rejected_dataset_task_id: str | None = None,
     replace_completed_dataset: bool = False,
     replace_incomplete_checkpoint_training: bool = False,
 ) -> bool:
@@ -1929,6 +1954,12 @@ def accepts_pending_retry(
         )
     failed = {"failed", "stopped", "terminated", "cancelled"}
     outcomes = {statuses.get(job) for job in jobs}
+    if (
+        rejected_dataset_task_id
+        and outcomes == {"succeeded"}
+        and rejected_dataset_output(previous, rejected_dataset_task_id)
+    ):
+        return True
     if (
         replace_completed_dataset
         and (previous.stage_snapshot or {}).get("kind") == "dataset"

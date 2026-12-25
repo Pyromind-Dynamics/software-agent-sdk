@@ -28,6 +28,7 @@ from pyromind_runtime.application.plan_execution import (
     resumable_plan_execution,
     with_platform_states,
 )
+from pyromind_runtime.application.plan_task_update import PlanTaskUpdate
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
@@ -86,6 +87,7 @@ async def stopped_project(preparation_setup, ready_request, tmp_path, monkeypatc
             workspace_root=str(tmp_path / "conversations" / owner.conversation_id),
             preparation_policy=policy,
             delegated_roles=(),
+            tool_allowlist=("record_plan_task",),
         ),
         context,
     )
@@ -213,7 +215,12 @@ async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
             update={"state": "needs_input", "waiting_reason": "Old submission error"}
         ),
     )
-    row = {**case.row, "attempt": 3, "business_status": business_status}
+    row = {
+        **case.row,
+        "attempt": 3,
+        "business_status": business_status,
+        "platform_task_id": "pending_submission",
+    }
     (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
 
     environment = await case.runtime.platform_sdk_context(
@@ -232,8 +239,12 @@ async def test_sdk_context_reads_the_retry_attempt_from_the_live_ledger(
     assert not case.adapter.external_task_notifications
 
 
+@pytest.mark.parametrize(
+    ("studio_status", "projection_lag"),
+    [("failed", False), ("succeeded", False), ("succeeded", True)],
+)
 async def test_failed_dataset_callback_uses_the_recorded_retry_address(
-    stopped_project, monkeypatch
+    stopped_project, monkeypatch, studio_status, projection_lag
 ):
     case = stopped_project
     scope = case.project.conversation_id
@@ -245,7 +256,7 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
         project_id=project.project_id,
         plan_sequence=project.plan_sequence,
         task_id=dataset.id,
-        attempt=1,
+        attempt=case.execution.plan_attempt,
     )
     signed = case.store.issue_task_correlation(
         TaskCorrelation(
@@ -260,11 +271,15 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
         {
             "task_id": "122",
             "kind": "data_preparation",
-            "status": "failed",
+            "status": studio_status,
             "correlation": signed.model_dump(mode="json"),
         },
     )
-    origin = "callback:122:failed:repair"
+    bound = case.execution.with_platform_binding("122", ("122",))
+    if projection_lag:
+        bound = bound.model_copy(update={"state": "waiting_platform"})
+    case.runtime._record_execution(case.store, bound)
+    origin = f"callback:122:{studio_status}:repair"
     case.store.append(
         ProductEvent(
             conversation_id=scope,
@@ -274,17 +289,46 @@ async def test_failed_dataset_callback_uses_the_recorded_retry_address(
             payload={"status": "running"},
         )
     )
-    row = {**case.row, "platform_task_id": "pending_submission"}
-    (projected,) = plan_executions(project, [row])
-    assert projected.plan_attempt == 2 and not projected.platform_task_id
-    (case.store.conversation_dir / PLAN_PATH).write_text(json.dumps({"tasks": [row]}))
+    failed = PlanTaskUpdate(
+        plan_sequence=project.plan_sequence,
+        task_id=dataset.id,
+        attempt=first.attempt,
+        business_status="failed",
+        decision="Incomplete training export",
+        evidence_paths=("/workspace/run122/verification.json",),
+    )
+    ledger = case.store.conversation_dir / PLAN_PATH
+    text, _ = await case.runtime.prepare_plan_task_update(
+        scope, None, failed, case.context
+    )
+    ledger.write_text(text)
+    retry = failed.model_copy(
+        update={
+            "attempt": first.attempt + 1,
+            "business_status": "in_progress",
+            "decision": "Process the complete source",
+            "evidence_paths": (),
+        }
+    )
+    text, result = await case.runtime.prepare_plan_task_update(
+        scope, text, retry, case.context
+    )
+    assert "platform_task_id" not in result
+    assert not result["verified_outputs"] and not result["evidence_paths"]
+    ledger.write_text(text)
     env = await case.runtime.platform_sdk_context(scope, case.context)
     (entry,) = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
-    assert entry["attempt"] == 2 and entry["is_current_turn"]
+    assert entry["attempt"] == retry.attempt and entry["is_current_turn"]
+    assert not entry["platform_task_ids"]
+    snapshot = case.store.load_snapshot()
+    previous, current = snapshot.experiment_executions
+    assert previous.state == "failed" and previous.platform_task_id == "122"
+    assert snapshot.external_tasks[0].status == studio_status
+    assert current.state == "preparing" and not current.platform_task_id
     correlation = case.store.resolve_task_correlation(
         entry["out_ids"]["data_preparation"]
     )
-    assert correlation.execution == first.model_copy(update={"attempt": 2})
+    assert correlation.execution == first.model_copy(update={"attempt": retry.attempt})
     assert correlation.origin_run_id == origin
     assert case.store.verify_task_correlation(correlation)
 

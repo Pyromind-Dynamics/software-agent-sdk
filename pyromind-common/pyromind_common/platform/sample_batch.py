@@ -19,9 +19,13 @@ from pathlib import Path
 mount, source, target, offset, limit, fields = sys.argv[1:]
 fields = json.loads(fields)
 offset, limit = map(int, (offset, limit))
+scope = Path(target.lstrip("/")).parts[:2]
 
 def scoped(root, relative, *, exists):
     path = root / relative.lstrip("/")
+    parts = path.relative_to(root).parts
+    if parts[:1] == (".pyromind-agent",) and parts[:2] != scope:
+        raise ValueError("outside")
     resolved = path.resolve(strict=exists)
     if resolved != path or root not in resolved.parents:
         raise ValueError("outside")

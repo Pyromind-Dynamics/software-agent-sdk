@@ -1,3 +1,5 @@
+import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -26,6 +28,7 @@ from pyromind_runtime.domain.dashboards import (
 from pyromind_runtime.domain.observations import (
     MetricConfig,
     MetricPoint,
+    RunBinding,
     SourcePage,
     TrainingProgress,
 )
@@ -117,7 +120,169 @@ def dashboard_runtime(tmp_path, monkeypatch):
         return snapshot
 
     monkeypatch.setattr(runtime, "get_snapshot", load_snapshot)
+    monkeypatch.setattr(runtime, "_observation_snapshot", load_snapshot)
     return runtime, context, source, snapshot
+
+
+async def test_concurrent_metric_reads_share_only_same_authorized_page(
+    dashboard_runtime,
+):
+    _, context, source, _ = dashboard_runtime
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def read(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return source.read.return_value
+
+    source.read.side_effect = read
+    observer = TrainObserver(source, ObservationCursor(b"test"))
+
+    async def page(caller, limit=20):
+        return await observer.series(
+            project_id="p",
+            binding=RunBinding(
+                project_node_id="train",
+                run_id="run",
+                task_id="100",
+                business_status="running",
+            ),
+            config_version="v1",
+            metrics=(MetricConfig(key="accuracy", title="Accuracy", unit="ratio"),),
+            context=caller,
+            cursor=None,
+            limit=limit,
+        )
+
+    first = asyncio.create_task(page(context))
+    await asyncio.wait_for(entered.wait(), timeout=1)
+    second = asyncio.create_task(page(context))
+    await asyncio.sleep(0)
+    other = RequestContext(
+        user_id="owner", profile_id="echomind", x_cluster="test", cookie="other"
+    )
+    assert (await page(other)).observation_status == "unavailable"
+    assert (await page(context, 10)).observation_status == "unavailable"
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    release.set()
+    assert (await second).points == source.read.return_value.points
+    source.read.assert_awaited_once()
+    assert (await page(context)).observation_status == "available"
+    assert source.read.await_count == 2
+
+
+@pytest.mark.parametrize("status", ["succeeded", "canceled", "failed"])
+async def test_terminal_metrics_reuse_only_matching_first_page(
+    dashboard_runtime, monkeypatch, status
+):
+    _, context, source, _ = dashboard_runtime
+    observer = TrainObserver(source, ObservationCursor(b"test"))
+    binding = RunBinding(
+        project_node_id="train", run_id="run", task_id="100", business_status=status
+    )
+    now = 0
+    monkeypatch.setattr(
+        "pyromind_runtime.application.train_observer.monotonic", lambda: now
+    )
+
+    async def page(caller=context, conversation_id="c", run=binding, cursor=None):
+        return await observer.series(
+            conversation_id=conversation_id,
+            project_id="p",
+            binding=run,
+            config_version="v1",
+            metrics=(MetricConfig(key="accuracy", title="Accuracy", unit="ratio"),),
+            context=caller,
+            cursor=cursor,
+            limit=20,
+        )
+
+    original = source.read.return_value
+    source.read.return_value = original.model_copy(update={"points": ()})
+    assert not (await page()).points
+    source.read.return_value = original
+    first = await page()
+    assert first.points and (await page()) == first
+    assert source.read.await_count == 2
+    await page(replace(context, cookie="new"))
+    await page(replace(context, x_cluster="other"))
+    await page(conversation_id="other")
+    await page(run=binding.model_copy(update={"run_id": "other"}))
+    assert source.read.await_count == 6
+
+    late = original.points[0].model_copy(update={"value": 0.9})
+    source.read.return_value = original.model_copy(update={"points": (late,)})
+    assert (await page(cursor=first.next_cursor)).points == (late,)
+    assert (await page()).points == (late,)
+    assert source.read.await_count == 8
+    now += 60
+    await page()
+    assert source.read.await_count == 9
+
+
+async def test_observation_read_keeps_owner_check_without_chat_recovery(
+    tmp_path, dashboard_runtime, monkeypatch
+):
+    _, context, _, snapshot = dashboard_runtime
+    runtime = ConversationRuntime(tmp_path, Mock())
+    read = AsyncMock(return_value=snapshot)
+    monkeypatch.setattr(runtime, "_load_saved_snapshot", read)
+    recovery = Mock()
+    monkeypatch.setattr(runtime, "_schedule_read_recovery", recovery)
+    with pytest.raises(PermissionError):
+        await runtime._observation_snapshot("c", RequestContext(user_id="other"))
+    read.assert_not_called()
+    projected = await runtime._observation_snapshot("c", context)
+    assert projected.project == snapshot.project
+    read.assert_awaited_once()
+    recovery.assert_not_called()
+
+
+async def test_published_dashboard_reads_only_its_authorized_project(
+    dashboard_runtime, monkeypatch
+):
+    runtime, context, _, snapshot = dashboard_runtime
+    project = Mock(return_value=snapshot.project)
+    monkeypatch.setattr(
+        runtime,
+        "_preparations",
+        SimpleNamespace(store=SimpleNamespace(project=project)),
+    )
+    monkeypatch.setattr(FileProductStore, "preparation_policy", lambda _: object())
+    chat = AsyncMock()
+    monkeypatch.setattr(runtime, "_observation_snapshot", chat)
+    scope = DashboardContext(
+        project_id="p",
+        conversation_id="c",
+        project_node_id="train",
+        stage_type="train",
+        execution_status="running",
+        phase="flywheel",
+        graph_run_id="round",
+        release_id="release",
+        config_version="one",
+    )
+    query = DashboardQuery(project_node_id="train", graph_run_id="round")
+    state = await runtime.get_project_dashboard_state(
+        "c", "p", query, context, bound_scope=scope
+    )
+    assert state == scope
+    with pytest.raises(PermissionError):
+        await runtime.get_project_dashboard_state(
+            "c", "p", query, RequestContext(user_id="other"), bound_scope=scope
+        )
+    project.assert_called_once()
+    with pytest.raises(PermissionError):
+        await runtime.get_project_dashboard_state(
+            "c",
+            "p",
+            query.model_copy(update={"graph_run_id": "other"}),
+            context,
+            bound_scope=scope,
+        )
+    chat.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -394,9 +559,9 @@ async def test_selected_unreported_attempt_never_reads_other_attempt_report(
         assert conversation_id == "c" and caller == context
         return planned
 
-    monkeypatch.setattr(runtime, "get_snapshot", load_snapshot)
+    monkeypatch.setattr(runtime, "_observation_snapshot", load_snapshot)
     report_reader = AsyncMock()
-    monkeypatch.setattr(runtime, "get_project_observation_report", report_reader)
+    monkeypatch.setattr(runtime, "_observation_report", report_reader)
     query = DashboardQuery(project_node_id="train", run_id=old.run_id)
     view = await runtime.get_project_dashboard("c", "p", query, context)
     assert view.context.delivery_status == "failed"

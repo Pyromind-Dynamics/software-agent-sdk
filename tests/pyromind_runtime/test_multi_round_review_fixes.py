@@ -398,7 +398,9 @@ async def test_project_observations_supports_historical_plan_sequence(
             )
         }
     )
-    monkeypatch.setattr(runtime, "get_snapshot", AsyncMock(return_value=snapshot))
+    monkeypatch.setattr(
+        runtime, "_observation_snapshot", AsyncMock(return_value=snapshot)
+    )
     historical = await runtime.get_project_observations(
         "c1", "p1", context, plan_sequence=1
     )

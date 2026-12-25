@@ -168,6 +168,24 @@ test("focused reads replace only the granted operation in the current turn", () 
   assert.equal(call({ toolName: "run_checkpoint_eval", input: { operation: "retry" } }), undefined);
 });
 
+test("verified preparation evidence returns to the researcher with delegated planning", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  let active: string[] = [];
+  const visible = ["read", "platform_agent", "prepare_experiment", "tool_search", "get_storage_url"];
+  const pi = {
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getAllTools: () => [...visible, "set_preparation_plan"].map(name => ({ name })),
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI;
+  capabilityCeiling(visible, true, undefined, "legacy", new Set(["get_storage_url"]))(pi);
+  handlers.get("before_agent_start")!({
+    messageType: "custom",
+    message: { customType: "pyromind.external_task", details: { kind: "preparation_evidence" } },
+  });
+  assert.deepEqual(active, ["read", "platform_agent", "prepare_experiment", "tool_search"]);
+  assert(handlers.get("tool_call")!({ toolName: "set_preparation_plan" }).block);
+});
+
 test("preflight aliases do not grant missing parent operations", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let active: string[] = [];
