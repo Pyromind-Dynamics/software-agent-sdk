@@ -686,9 +686,13 @@ PREPARATION_TOOLS = {
 class ReviewRewardCases(ContractModel):
     """Show each scored prediction with its HTML evidence and collect per-case feedback.
 
-    Send batch_path and batch_sha256 for calibration. Include candidate_directory
-    only when the complete freeze candidate is ready. If the card cannot open,
-    repair the evidence and retry this tool before asking for a verdict.
+    The batch JSON contains baseline_run_id from the verified Init run,
+    predictions_sha256 computed over the full predictions.jsonl bytes before
+    sampling, and 1–12 cases. Each case contains only case_id, html_artifact,
+    overall_score and criteria. Keep extra details in the HTML. Send batch_path
+    and the SHA-256 of the final batch file as batch_sha256. Include
+    candidate_directory only for a complete candidate.
+    If the card cannot open, repair the evidence and retry before asking for a verdict.
     """
 
     requirements: str = Field(default="Python", min_length=1, max_length=2000)

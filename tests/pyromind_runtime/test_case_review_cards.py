@@ -45,7 +45,8 @@ from .test_preparation import (
 )
 
 
-def test_four_independent_visual_judgments():
+@pytest.fixture
+def scored_batch():
     ids = ["a", "b", "c", "d"]
     baseline = PreparationBaseline(
         predictions_sha256="1" * 64,
@@ -85,6 +86,38 @@ def test_four_independent_visual_judgments():
             for i in ids
         ],
     )
+    return baseline, data
+
+
+def test_review_reports_invalid_cases_and_prediction_digest_together(scored_batch):
+    baseline, data = scored_batch
+    data["predictions_sha256"] = "1" * 66
+    for case in data["cases"]:
+        case["prediction_summary"] = {"source_id": "private sample"}
+    raw = json.dumps(data)
+    with pytest.raises(ValueError) as error:
+        case_review_card(raw, hashlib.sha256(raw.encode()).hexdigest(), baseline)
+    message = str(error.value)
+    assert message.count("prediction_summary") == 1
+    assert "private sample" not in message
+    assert "predictions_sha256" in message
+    assert "/workspace/out/predictions.jsonl" in message
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("baseline_run_id", "other"), ("predictions_sha256", "2" * 64)],
+)
+def test_review_rejects_other_baselines(scored_batch, field, value):
+    baseline, data = scored_batch
+    raw = json.dumps({**data, field: value})
+    with pytest.raises(ValueError, match=field):
+        case_review_card(raw, hashlib.sha256(raw.encode()).hexdigest(), baseline)
+
+
+def test_four_independent_visual_judgments(scored_batch):
+    baseline, data = scored_batch
+    ids = baseline.sample_ids
     raw = json.dumps(data)
     digest = hashlib.sha256(raw.encode()).hexdigest()
     card = case_review_card(raw, digest, baseline).request

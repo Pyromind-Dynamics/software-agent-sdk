@@ -13,6 +13,8 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 
 ## 定义和校准
 
+配置 `agent_rubric` 的 GT 解析、`reference_path` 或确定性 evaluator 时，用 `read` 读取 `.agents/skills/inference-evaluation/references/rubric-authoring.md`。Reward 复核批次按下文的逐例协议生成。
+
 - 先写清模型实际看到的输入、应独立返回的内容和评分端持有的参考信息。若用户的任务与数据含义冲突或需要改写输出形式，在 Init 前用 ask_user 展示差异并确认。不要把业务目标改成更容易打分的代理任务。
 - 等本轮真实预测返回后再定稿。对照原始标注、典型预测和边界错误，解释每个维度衡量的能力、允许的差异、漏答与重复如何处理，并检查得分能否区分不同质量的输出。用少量对照例验证排序是否符合预期，对照例不得冒充真实预测。分数全相同需说明原因。能唯一判定对错的任务可以只用一项，避免同一个错误被重复扣分。
 - 从业务目标推导维度和容差。目标检测可对目标做一对一匹配，比较类别、区域重叠、漏检和误检，根据标注精度和真实偏差提出容差，不能要求坐标字符串完全相同。其他任务按自身目标设计。
@@ -43,11 +45,45 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 
 按评分表顺序列出分项，`reason` 写「本项实得/上限，具体证据与得分原因」，说清扣分点或满分依据。注明分值口径，让用户能按权重和门槛核对 `overall_score`。`levels` 是用户可以更正的判定等级，`machine_level` 是机器在其中推荐的等级，和实际得分分别展示。确认判分正确表示同意这次打分，零分也可以判得正确。
 
-冻结本轮评分批次 `public_data/rubric_work/round_1.json`，传 `batch_path` 和文件字节 `batch_sha256`。下例仅演示协议，实际批次应包含本轮全部适用维度和真实证据。
+每个 case 只提交以下四个字段。`case_id` 取原预测行的 `id`，`criteria` 覆盖本轮全部适用维度。`prediction_summary` 等辅助统计放在 HTML 或单独的分析文件里。
 
 ```json
-{"baseline_run_id":"<本次运行>","predictions_sha256":"<真实摘要>","cases":[{"case_id":"<真实样本ID>","overall_score":0.8,"html_artifact":{"path":"public_data/rubric_work/case_1.html","sha256":"<文件摘要>"},"criteria":[{"id":"coverage","label":"信息完整性","levels":["完整","部分覆盖","未覆盖"],"machine_level":"部分覆盖","reason":"0.8/1，列出五项要求中的四项，遗漏截止日期。"}]}]}
+{"case_id":"<真实样本ID>","overall_score":0.8,"html_artifact":{"path":"public_data/rubric_work/case_1.html","sha256":"<文件摘要>"},"criteria":[{"id":"coverage","label":"信息完整性","levels":["完整","部分覆盖","未覆盖"],"machine_level":"部分覆盖","reason":"0.8/1，列出五项要求中的四项，遗漏截止日期。"}]}
 ```
+
+首次 Prepare 在 platform 终端用 `"$PYROMIND_SDK_PYTHON"` 读取已核验的 Init 回执。用 `receipt["output_dir"]` 下的完整 `predictions.jsonl` 计算摘要，保留原始换行和错误行，禁止手抄摘要。用该文件中 1–12 条真实预测生成 `cases`。已激活项目使用原 Init 的运行 ID 和预测文件。
+
+```python
+import hashlib
+import json
+import os
+from pathlib import Path
+from pyromind_common.platform.paths import from_storage_api_path
+
+cid = os.environ["PYROMIND_PREPARATION_CONVERSATION_ID"]
+receipt = json.loads((Path("/workspace/agent-runs") / cid / "prepare-init.json").read_bytes())
+run = Path(from_storage_api_path(receipt["output_dir"]))
+with (run / "predictions.jsonl").open("rb") as stream:
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+report = json.loads((run / "report.json").read_bytes())
+if (
+    report.get("run_id", receipt["run_id"]) != receipt["run_id"]
+    or report.get("predictions_sha256", digest) != digest
+):
+    raise ValueError("请核对 Init 原始预测文件和报告")
+fields = ("case_id", "html_artifact", "overall_score", "criteria")
+batch = {
+    "baseline_run_id": receipt["run_id"],
+    "predictions_sha256": digest,
+    "cases": [{key: case[key] for key in fields} for case in cases],
+}
+batch_path = Path("public_data/rubric_work/round_1.json")
+raw = json.dumps(batch, ensure_ascii=False).encode("utf-8")
+batch_path.write_bytes(raw)
+print({"batch_path": str(batch_path), "batch_sha256": hashlib.sha256(raw).hexdigest()})
+```
+
+HTML 修改后先更新 `html_artifact.sha256`，再生成新批次和 `batch_sha256`。
 
 如果聚合或硬约束可纠正，把该判定也列入 criteria。Runtime 会为已提交的复核 HTML 保存快照。有可运行的候选时，从第一轮起就在对应审核工具传相对于 public_data/rubric_work 的 candidate_directory、judge_kind 和 requirements，冻结分数取自该批次的 overall_score。一次提交本轮全部样本（最多12条），用户逐例核对机器评分。根据真实 corrections 区分修规则、修 Judge 或补证据；重评沿用同批预测，新版本文件保留前后差异。无 GT 时用获授权且能接收真实图片的视觉 Judge；缺少视觉能力应报告阻塞。首次校准只需批次和摘要；冻结材料未齐时先展示样本。复核卡打开失败时，修复证据读取并重发同批卡片；逐例结论来自用户看到证据后的选择。普通 ask_user 用于全局口径澄清。
 
@@ -84,7 +120,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 - 逐例复核的 `calibration_review.json` 可省略，平台会用已核验批次的机器等级和分数生成校准摘要。如提供，使用数组 `[{"case_id":"…","score":0.8,"summary":"机器判分依据","predictions_sha256":"…"}]`，逐条对应本批预测。用户反馈和冻结批准仅来自真实复核操作。
 - LLM 或混合判分需要 `calibration.json`，保存经确认的判分示例，特别是用户纠正过的边界例和理由。模型与密钥通过环境配置，按固定 schema 验证响应，失败应明确报错。
 
-候选随逐例复核卡一起提交。首次提交和收到整体修改意见后都应使用 `review_reward_cases` 提交平台复核卡。独立 HTML 或下载链接可以补充说明，不能替代可直接查看样例和改分的复核卡。只有收到用户明确要求暂不提交复核时才保留草案。有纠正或待补证据时，读取本轮反馈并修订。先展示规则及汇总。用户可以直接用自然语言修改整体标准，收到整体反馈后修订候选并用原预测重评，不能把反馈当作批准。逐例认可后还需用户明确确认冻结。任务输入或输出语义变化时必须重新生成预测。
+候选随逐例复核卡一起提交。首次提交和收到整体修改意见后都应使用当前阶段的复核工具提交平台复核卡。独立 HTML 或下载链接可以补充说明，不能替代可直接查看样例和改分的复核卡。只有收到用户明确要求暂不提交复核时才保留草案。有纠正或待补证据时，读取本轮反馈并修订。先展示规则及汇总。用户可以直接用自然语言修改整体标准，收到整体反馈后修订候选并用原预测重评，不能把反馈当作批准。逐例认可后还需用户明确确认冻结。任务输入或输出语义变化时必须重新生成预测。
 
 同一任务中已有适用且仍生效的冻结 Reward 可直接复用。用户选择重新设计 Rubric 后，旧版本仅供参考，须复核新版本。
 从 SFT 转入 RL 时，奖励就绪后接续同一 Project 的下一轮 Dataset → Train → Eval 规划，
