@@ -9,7 +9,8 @@ import { redact } from "./observability/recorder.js";
 const MAX_REJECTED_SUBMISSIONS = 5;
 const MAX_REPEATED_REJECTIONS = 3;
 const MAX_REGISTRATIONS = 3;
-const MODEL_DEADLINE_MS = 180_000;
+const PRESENTATION_PHASE_MS = 300_000;
+const PRESENTATION_TOTAL_MS = 2 * PRESENTATION_PHASE_MS;
 
 const presentationFields = {
   html: Type.String({ minLength: 1, maxLength: 262144 }),
@@ -96,7 +97,7 @@ export async function deliverStage(request: JsonObject, peer: JsonlRpcPeer, obse
         })),
         findings: Type.Optional(Type.Array(Type.String(), { description: "Concrete observations as strings." })),
       }, { additionalProperties: true }), outputs: Type.Optional(Type.Record(Type.String(), Type.String())),
-        presentation: Type.Optional(Type.Unknown({ description: "Optional independently validated HTML draft as {html: string, sdk_version?: 'rsi-html-v1', metrics?: [{key,title,unit?,axis?,axis_key?}]}. A missing or invalid draft does not invalidate the business report." })),
+        presentation: Type.Optional(Type.Unknown({ description: "Optional independently validated HTML draft as {html: string, sdk_version?: 'rsi-html-v1', metrics?: [{key,title,unit?,axis?,axis_key?}]}. Only Train drafts may include metrics. A missing or invalid draft does not invalidate the business report." })),
       }) },
   ].map(tool => ({ ...tool, execute: async (_id: string, args: unknown) => {
     if (!isRecord(args)) throw new Error("Invalid report tool arguments");
@@ -161,27 +162,36 @@ function presentationErrorCode(value: unknown): string {
 }
 
 export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPeer): Promise<PresentationResult> {
+  const evidence = isRecord(request.evidence) ? request.evidence : {};
+  const stage = isRecord(evidence.context) ? evidence.context.stage_type : undefined;
+  const fields = typeof stage === "string" && stage !== "train" ? { html: presentationFields.html } : presentationFields;
+  const remaining = evidence.registration_attempts_remaining;
+  let registrationsLeft = typeof remaining === "number" && Number.isSafeInteger(remaining)
+    ? Math.min(remaining, MAX_REGISTRATIONS) : MAX_REGISTRATIONS;
+  if (registrationsLeft <= 0) return { accepted: false, errorCode: "registration_attempts_exhausted" };
   const configuration = await stageModel(request);
   const { instruction } = configuration;
   const requestedDeadline = request.stage_deadline_ms;
   const deadlineMs = typeof requestedDeadline === "number" &&
     Number.isSafeInteger(requestedDeadline) && requestedDeadline > 0
-    ? Math.min(requestedDeadline, MODEL_DEADLINE_MS) : MODEL_DEADLINE_MS;
-  const deadline = AbortSignal.timeout(deadlineMs);
+    ? Math.min(requestedDeadline, PRESENTATION_TOTAL_MS) : PRESENTATION_TOTAL_MS;
+  const overall = AbortSignal.timeout(deadlineMs);
+  const phaseDeadline = () => AbortSignal.any([overall, AbortSignal.timeout(PRESENTATION_PHASE_MS)]);
+  let deadline = phaseDeadline();
+  let repairing = false;
   let terminal: PresentationResult | undefined;
-  let registrations = 0;
   let inspected = false;
   let lastError: string | undefined;
   const tools: AgentTool[] = [
     { name: "inspect_dashboard", label: "Inspect stage presentation", description: "Read the current host-bound stage, SDK catalog, template, real report samples, reference HTML and requested display changes. The host fixes the project and execution selection.",
       parameters: Type.Object({}, { additionalProperties: false }) },
     { name: "register_dashboard", label: "Register stage presentation", description: "Register self-contained stage HTML for the host-bound selection. Repair validation errors locally. At most three attempts are allowed; the first accepted registration is final.",
-      parameters: Type.Object(presentationFields, { additionalProperties: false }) },
+      parameters: Type.Object(fields, { additionalProperties: false }) },
   ].map(tool => ({ ...tool, execute: async (_id: string, args: unknown) => {
     if (!isRecord(args)) throw new Error("Invalid presentation tool arguments");
     let result: JsonObject;
     if (tool.name === "register_dashboard") {
-      registrations++;
+      registrationsLeft--;
       result = inspected ? await peer.request(tool.name, args as JsonObject) as JsonObject
         : { error: "presentation_not_inspected", expected: "Call inspect_dashboard first." };
     } else {
@@ -197,13 +207,22 @@ export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPee
         terminal = { accepted: true };
       } else {
         lastError = presentationErrorCode(isRecord(result) ? result.error : undefined);
-        if (registrations >= MAX_REGISTRATIONS) terminal = { accepted: false, errorCode: lastError };
+        if (registrationsLeft === 0) {
+          terminal = { accepted: false, errorCode: lastError };
+        } else if (inspected && !repairing) {
+          repairing = true;
+          deadline = phaseDeadline();
+        }
       }
     }
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {} };
   }}));
   const stop = await runStageAgent(request, configuration, {
-    tools, deadline, terminal: () => terminal !== undefined, systemPrompt: instruction, maxTokens: 32768,
+    tools,
+    get deadline() { return deadline; },
+    terminal: () => terminal !== undefined || deadline.aborted,
+    systemPrompt: instruction,
+    maxTokens: 32768,
     reminder: "Presentation registration is unfinished. Inspect the bound dashboard if needed, then call register_dashboard with the finished HTML. " +
       "Use the current evidence and validation feedback; do not restart business work. The registration budget remains three attempts in total.",
   });

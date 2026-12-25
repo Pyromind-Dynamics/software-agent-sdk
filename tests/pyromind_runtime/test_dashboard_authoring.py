@@ -23,6 +23,7 @@ from pyromind_runtime.domain.dashboards import (
 from pyromind_runtime.infrastructure.file_dashboard_authoring_store import (
     FileDashboardAuthoringStore,
 )
+from pyromind_runtime.ports.harness import ProjectPresentationError
 
 
 HTML = (
@@ -186,6 +187,7 @@ async def test_presentation_feedback_repairs_before_publishing(authoring):
     result = await _settled(authoring, job)
     assert result.status == "succeeded"
     assert result.attempts == 2
+    assert not result.presentation_issues
     assert seen[0]["error_code"] == "presentation_revision_required"
     assert seen[0]["error"] == "presentation_revision_required"
     assert len(seen[0]["presentation_issues"]) == 3
@@ -213,9 +215,63 @@ async def test_invalid_presentation_keeps_old_template_with_three_attempts(
     result = await _settled(authoring, job)
     assert result.status == "failed"
     assert result.attempts == 3
+    assert result.error_code == "registration_attempts_exhausted"
+    assert result.presentation_issues
     assert authoring.view.template == old
     authoring.register.assert_not_awaited()
     await authoring.service.stop()
+
+
+@pytest.mark.parametrize(
+    ("error", "code"),
+    [
+        (ProjectPresentationError("model_error"), "model_error"),
+        (ProjectPresentationError("model_output_limit"), "model_output_limit"),
+        (TimeoutError("private"), "runner_deadline"),
+        (ProjectPresentationError("private"), "generation_failed"),
+        (RuntimeError("private"), "generation_failed"),
+    ],
+)
+async def test_authoring_only_persists_known_failure_codes(authoring, error, code):
+    authoring.execute.side_effect = error
+    job = await authoring.service.request(
+        "c", authoring.query, context=authoring.context
+    )
+    result = await _settled(authoring, job)
+    assert result.status == "failed"
+    assert result.error_code == code
+    assert "private" not in result.model_dump_json()
+
+
+async def test_eval_timeout_keeps_only_latest_safe_registration_feedback(authoring):
+    scope = authoring.view.context.model_copy(
+        update={"project_node_id": "eval", "stage_type": "eval"}
+    )
+    authoring.view = DashboardView(context=scope, catalog=dashboard_catalog(scope))
+    rejected = []
+
+    async def execute(conversation_id, evidence, context, tool):
+        await tool("register_dashboard", {"html": BAD_HTML})
+        rejected.append(
+            await tool(
+                "register_dashboard",
+                {"html": HTML, "metrics": [{"key": "private", "title": "score"}]},
+            )
+        )
+        raise ProjectPresentationError("presentation_deadline")
+
+    authoring.execute.side_effect = execute
+    job = await authoring.service.request(
+        "c", DashboardQuery(project_node_id="eval"), context=authoring.context
+    )
+    result = await _settled(authoring, job)
+    assert result.error_code == "presentation_deadline"
+    assert result.attempts == 2
+    (issue,) = result.presentation_issues
+    assert issue.startswith("metrics_train_only:") and "getReport()" in issue
+    assert rejected[0]["presentation_issues"] == [issue]
+    assert "private" not in result.model_dump_json()
+    authoring.register.assert_not_awaited()
 
 
 @pytest.mark.parametrize("change", ["config_version", "run_id", "phase", "template"])
@@ -319,6 +375,7 @@ async def test_stop_resumes_queued_work_with_fresh_credentials_and_process_claim
     started = asyncio.Event()
 
     async def blocked(conversation_id, evidence, context, tool):
+        await tool("register_dashboard", {"html": BAD_HTML})
         started.set()
         await asyncio.Event().wait()
 
@@ -331,10 +388,15 @@ async def test_stop_resumes_queued_work_with_fresh_credentials_and_process_claim
     queued = authoring.store.get("c", job.job_id)
     assert queued.status == "queued"
     assert queued.error_code == "interrupted"
+    assert queued.presentation_issues
     fresh = RequestContext(user_id="owner", authorization="fresh-credentials")
 
     async def resumed(conversation_id, evidence, context, tool):
         assert context is fresh
+        assert evidence["registration_attempts_remaining"] == 2
+        assert evidence["registration_feedback"]["presentation_issues"] == list(
+            queued.presentation_issues
+        )
         await tool("register_dashboard", {"html": HTML})
 
     authoring.execute.side_effect = resumed
