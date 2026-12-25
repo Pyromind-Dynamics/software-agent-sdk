@@ -581,7 +581,7 @@ function preparePlanArguments(args: unknown): unknown {
   const plan = isRecord(decoded.plan) ? { ...decoded.plan } : {};
   for (const key of [
     "goal", "constraints", "resources", "stages", "stage_executions", "tasks",
-    "edges", "conclusions", "next_steps", "blockers", "status",
+    "edges", "conclusions", "hypotheses", "open_questions", "next_steps", "blockers", "status",
   ]) {
     if (!(key in outer)) continue;
     if (key in plan) return decoded;

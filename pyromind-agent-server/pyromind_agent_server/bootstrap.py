@@ -8,6 +8,7 @@ import secrets
 import sys
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
@@ -339,6 +340,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         runtime.preparation_revision,
         runtime.preparation_review,
         project_memory=runtime.project_memory,
+        execution_memory=partial(runtime.project_memory, view="execution"),
     )
 
     async def propose_runtime_resources(

@@ -4,6 +4,7 @@ from pyromind_runtime.application import SnapshotProjector
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.snapshot import (
+    CONTEXT_HISTORY_LIMIT,
     ConversationSnapshot,
     ExternalTaskState,
     TimelineOperation,
@@ -510,3 +511,39 @@ def test_context_occupancy_is_not_cumulative_usage():
         and snapshot.context_usage.context_window == 128000
     )
     assert snapshot.usage.input_tokens == 800000
+    assert [(s.seq, s.tokens, s.compacted) for s in snapshot.context_history] == [
+        (1, 52000, False),
+        (3, None, True),
+    ]
+    for seq, status in enumerate(["started", "skipped", "failed"], 4):
+        snapshot = projector.reduce(
+            snapshot,
+            _event(
+                seq,
+                "context_compaction.updated",
+                {
+                    "status": status,
+                    "context_usage": {"tokens": 3, "context_window": 123},
+                },
+            ),
+        )
+    assert len(snapshot.context_history) == 2
+    assert snapshot.context_usage and snapshot.context_usage.tokens is None
+    # A busy session keeps only the latest window, including its compaction.
+    last_seq = 6 + CONTEXT_HISTORY_LIMIT - 1
+    for seq in range(7, last_seq + 1):
+        snapshot = projector.reduce(
+            snapshot,
+            _event(
+                seq,
+                "message.completed",
+                {
+                    "role": "assistant",
+                    "message_id": "reply",
+                    "context_usage": {"tokens": seq, "context_window": 128000},
+                },
+            ),
+        )
+    assert len(snapshot.context_history) == CONTEXT_HISTORY_LIMIT
+    assert snapshot.context_history[0].seq == 3
+    assert snapshot.context_history[-1].tokens == last_seq

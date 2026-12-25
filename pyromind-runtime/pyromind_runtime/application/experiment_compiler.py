@@ -16,6 +16,7 @@ from pyromind_runtime.domain.experiment_plans import (
     PlanInput,
     PlanOutput,
     PlanResource,
+    ResearchHypothesis,
     WorkflowPlan,
 )
 from pyromind_runtime.domain.preparation import PreparationBaseline, PreparationPolicy
@@ -44,6 +45,8 @@ class Comparison(ContractModel):
 class Experiment(ContractModel):
     goal: str = Field(min_length=1)
     constraints: tuple[str, ...] = ()
+    hypotheses: tuple[ResearchHypothesis, ...] = ()
+    open_questions: tuple[str, ...] = ()
     next_steps: tuple[str, ...] = ()
     resources: dict[str, str | JsonObject] = Field(default_factory=dict)
     stages: dict[str, str] = Field(default_factory=dict)
@@ -303,6 +306,8 @@ def compile_experiment(
         goal=graph.goal,
         constraints=spec.constraints,
         next_steps=spec.next_steps,
+        hypotheses=spec.hypotheses,
+        open_questions=spec.open_questions,
         resources=graph.resources,
         stages=graph.stages,
         tasks=graph.tasks,

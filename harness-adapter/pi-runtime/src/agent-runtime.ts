@@ -320,8 +320,10 @@ export class PiAgentRuntime {
     session.agent.finishTurn = async (turn, signal) => {
       const decision = await finishTurn?.(turn, signal) ?? undefined;
       if (decision?.action === "end" || signal?.aborted) return decision;
-      if (!await this.waitingForExternalTask(signal)) return decision;
-      if (!this.cancelling && !this.executionSuspended && !signal?.aborted) {
+      const pending = await this.externalTaskWait(signal);
+      if (!pending) return decision;
+      if (!pending.queued && !this.cancelling && !this.executionSuspended && !signal?.aborted &&
+          !session.agent.peekQueuedMessages().length) {
         void this.idleSummary?.prepare(session).catch(() => this.recorder?.gap("idle_summary_failed"));
       }
       return { action: "end" };

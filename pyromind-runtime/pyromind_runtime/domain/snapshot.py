@@ -218,6 +218,14 @@ class ContextUsage(ContractModel):
     context_window: int = Field(gt=0, strict=True)
 
 
+CONTEXT_HISTORY_LIMIT = 512
+
+
+class ContextSample(ContextUsage):
+    seq: int = Field(gt=0)
+    compacted: bool = False
+
+
 class RunTiming(ContractModel):
     started_at: AwareDatetime
     completed_at: AwareDatetime | None = None
@@ -329,6 +337,9 @@ class ConversationSnapshot(ContractModel):
     status: ConversationStatus = "idle"
     context_usage: ContextUsage | None = Field(
         default=None, exclude_if=lambda v: v is None
+    )
+    context_history: tuple[ContextSample, ...] = Field(
+        default=(), max_length=CONTEXT_HISTORY_LIMIT, exclude_if=lambda v: not v
     )
     run_timings: dict[str, RunTiming] = Field(
         default_factory=dict, exclude_if=lambda v: not v

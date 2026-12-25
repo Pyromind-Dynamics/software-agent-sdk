@@ -7,6 +7,7 @@ import hmac
 import json
 import os
 import threading
+from collections import deque
 from collections.abc import Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
@@ -17,6 +18,7 @@ from pydantic import Field, TypeAdapter, ValidationError, model_serializer
 
 from pyromind_runtime.application.snapshot_projector import (
     SnapshotProjector,
+    context_sample,
     run_timing,
 )
 from pyromind_runtime.domain.base import ContractModel
@@ -32,7 +34,12 @@ from pyromind_runtime.domain.experiment_plans import PlanOwner
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.session_policy import SessionPolicy
-from pyromind_runtime.domain.snapshot import ConversationSnapshot, RunTiming
+from pyromind_runtime.domain.snapshot import (
+    CONTEXT_HISTORY_LIMIT,
+    ContextSample,
+    ConversationSnapshot,
+    RunTiming,
+)
 from pyromind_runtime.domain.task_correlation import (
     ProjectTaskReference,
     SignedTaskReference,
@@ -42,6 +49,29 @@ from pyromind_runtime.domain.task_correlation import (
 )
 from pyromind_runtime.domain.user_input import UserInputResolution
 from pyromind_runtime.domain.workflow_execution import WorkflowExecutionRequest
+
+
+@lru_cache(maxsize=32)
+def _legacy_context_history(
+    path: Path, inode: int, conversation_id: str, through_seq: int
+) -> tuple[ContextSample, ...]:
+    # Pre-series snapshots stored the latest measurement only. Cache just the
+    # numeric projection of an immutable prefix and never rewrite on a read.
+    points: deque[ContextSample] = deque(maxlen=CONTEXT_HISTORY_LIMIT)
+    with path.open("rb") as stream:
+        if os.fstat(stream.fileno()).st_ino != inode:
+            return ()
+        for seq, line in enumerate(stream, 1):
+            if seq > through_seq:
+                break
+            if b'"context_usage"' not in line or not line.endswith(b"\n"):
+                continue
+            event = ProductEvent.model_validate_json(line)
+            if event.conversation_id != conversation_id or event.seq != seq:
+                return ()
+            if sample := context_sample(event):
+                points.append(sample)
+    return tuple(points)
 
 
 @lru_cache(maxsize=32)
@@ -1355,6 +1385,18 @@ class FileProductStore:
         ):
             # Older snapshots omitted message times. The original events retain them.
             return None
+        if snapshot.context_usage and not snapshot.context_history:
+            try:
+                history = _legacy_context_history(
+                    self.events_path,
+                    self.events_path.stat().st_ino,
+                    snapshot.conversation_id,
+                    snapshot.through_seq,
+                )
+            except (OSError, ValueError):
+                history = ()
+            if history:
+                snapshot = snapshot.model_copy(update={"context_history": history})
         if snapshot.created_at is None and snapshot.through_seq:
             # Pre-existing snapshots can recover the start without replaying the log.
             try:

@@ -1249,95 +1249,40 @@ def shared_plan_tasks(text: bytes, project: ProjectView) -> list:
     return _plan_task_rows(document, project)
 
 
-def plan_evidence_instruction(project: ProjectView) -> str:
-    dataset_instruction = (
-        "For a task marked requires_dataset_studio, run the same pipeline on a "
-        "small sample with run_pipeline_locally before validating the formal DSL. "
-        "Use the data_preparation out_id to associate its Studio task. Submit "
-        "the prepared workflow when its actual inputs are ready. "
-        "Local conversion alone is preliminary evidence. A downstream blocked_by "
-        "does not block this Dataset submission. Wait for the submitted Studio "
-        "task to succeed before recording the Dataset as completed. "
-        if any(project.needs_dataset_studio(task) for task in project.plan.tasks)
-        else ""
-    )
-    local_checks = [
-        task.id
-        for task in project.plan.tasks
-        if task.requires_dataset_studio and not project.needs_dataset_studio(task)
+def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) -> str:
+    """Only constraints relevant to this dispatch. Runtime owns the ledger."""
+    tasks = [t for t in project.plan.tasks if task_id is None or t.id == task_id]
+    notes = [
+        f"Plan {project.plan_sequence} in {PLAN_PATH}. Check current receipts first. "
+        "Never retry an uncertain submission. Record verified local outputs "
+        "or blockers via record_plan_task (legacy: update only this ledger row). "
+        "Runtime binds submissions and reports."
     ]
-    if local_checks:
-        dataset_instruction += (
-            f"Train preflight tasks {local_checks} require local config evidence "
-            "and registered reports only, overriding their legacy Studio flag. "
-            "For dataset_preflight, use the non-report names in the execution's "
-            "outputs. Mark completed after verifying the required config to trigger "
-            "report delivery. Pending does not request a report for these tasks. "
-            "If a required check cannot be verified, mark blocked and ask for "
-            "the missing evidence or approval to change the requirement. "
-            "A listed GPU type does not establish allocated capacity. Reuse verified "
-            "exports; submit Studio only for actual dataset production. "
+    if any(project.needs_dataset_studio(t) for t in tasks):
+        notes.append(
+            "Test the same pipeline with run_pipeline_locally. Use the "
+            "data_preparation out_id. Submit the prepared workflow when inputs "
+            "are ready despite downstream blocked_by. Verify Studio success."
         )
-    if any(t.kind == "train_run" for t in project.plan.tasks):
-        dataset_instruction += (
-            "Train: use project_task_out_id(**execution['project_task_out_id_args']) "
-            "from sdk_query(context) for the current attempt in platform mode. "
-            "The keywords are project_id, task_id, attempt, task_kind='workflow_run'. "
-            "train_run is a plan kind. plan_task_id belongs to studio_task_status. "
-            "Managed LoRA needs ModelConfigBuilderNode.model_path set directly "
-            "to the approved, verified /workspace/ model directory. Registry IDs "
-            "and download node outputs cannot be merged. Verify weights and "
-            "identity before use. Keep the approved plan header unchanged. "
+    local = [
+        t.id
+        for t in tasks
+        if t.requires_dataset_studio and not project.needs_dataset_studio(t)
+    ]
+    if local:
+        notes.append(
+            f"Local preflight {local}: verify config outputs, then mark completed. "
+            "Pending does not request a report. No Studio submission."
         )
-    if any(t.training_data for t in project.plan.tasks):
-        dataset_instruction += (
-            "Use only resolved_training_splits for Train reader paths. "
-            "When val is absent, omit val_data_path. training_validation is the "
-            "Watch input and may contain no answers. On a fresh canvas write "
-            "the DSL first; read an old workflow.py only if known to exist. "
+    if any(t.kind == "train_run" for t in tasks):
+        notes.append(
+            "Use sdk_query(context) project_task_out_id_args with "
+            "task_kind='workflow_run'. Verify the approved model path and "
+            "resolved_training_splits. Omit absent val. Check bound Reward if present."
         )
-    if project.reward_bundle is not None:
-        dataset_instruction += (
-            "Use get_project_reward after activation to verify this plan's binding. "
-            "Pre-confirmation results describe the previous plan. "
-        )
-    return (
-        f"Use record_plan_task for {PLAN_PATH} with "
-        f"plan_sequence={project.plan_sequence}, task_id, attempt and business_status. "
-        "It merges one task and derives platform IDs from registered submissions. "
-        "Only for a legacy session without this tool, edit runtime.tasks by task ID "
-        "in the conversation ledger, preserving the plan header and other records. "
-        "In that legacy case prefer a compact task_update with project_id, "
-        "plan_sequence, task_id, attempt and changes for an existing task. "
-        "Use verified_outputs for local or Dataset files by declared output name. "
-        "For Studio, use files inside this successful attempt's output directory. "
-        "List raw evidence in evidence_paths. Use absolute /workspace/ file paths. "
-        "Leave platform models, evaluations and reports to Runtime. "
-        f"{dataset_instruction}"
-        "For every stage, use one of the following business_status values. "
-        f"{', '.join(_BUSINESS_STATES)}. "
-        "Use pending before execution or when waiting for prerequisites. "
-        "Use in_progress once work starts or a platform task is submitted "
-        "(record platform_task_id). Use blocked when progress requires intervention "
-        "(record why in next_action). Use completed after verifying execution outputs "
-        "and failed after a confirmed failure. "
-        f"{_TRAIN_BLOCK_GUIDANCE} "
-        "For analysis tasks with a declared report, keep pending when adding "
-        "evidence_paths. "
-        "The Runtime confirms analysis completion after report registration. "
-        "Record completed execution and its verified outputs, and record a new "
-        "attempt before submitting a corrected workflow in the same turn. "
-        "Scheduler fields such as blocked_by describe "
-        "recorded dependencies; use the actual workflow inputs to decide readiness. "
-        "Do not wait for a scheduling status change to submit a prepared workflow. "
-        "Keep the terminal platform submission and plan updates in separate calls. "
-        "If a task ID is missing, reconcile the submission before retrying. "
-        "If the terminal refused a mixed command before execution, separate the two "
-        "operations and continue the authorized task in this turn. "
-        "The corresponding report Subagent generates and analyzes every stage report. "
-        "Report registration does not block tasks whose execution inputs are ready. "
-        "Wait for the registered receipt before claiming report delivery. "
-    )
+    if any(t.kind == "analysis" and t.report_output for t in tasks):
+        notes.append("Supply evidence_paths as pending until report registration.")
+    return " ".join(notes) + " "
 
 
 def merge_plan_task_update(

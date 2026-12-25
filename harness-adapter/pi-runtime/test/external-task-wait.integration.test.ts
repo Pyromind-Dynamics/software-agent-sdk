@@ -305,3 +305,26 @@ for (const mode of ["pending", "queued", "during-read", "other", "live"] as cons
     }
   });
 }
+
+test("a real scheduler wait starts one incremental summary and a new turn cancels it", { timeout: 20000 }, async t => {
+  let background: ServerResponse | undefined;
+  const f = await setup(t, (count, response) => {
+    if (count === 1) commands(response, "submit-sdk");
+    else if (count === 2) background = response;
+    else text(response, count === 3 ? "Result noted." : '{"continue":false,"next_action":""}');
+  }, true, "project");
+  for (let i = 0; i < 4; i++) {
+    f.session.sessionManager.appendMessage({ role: "user", content: "closed requirement " + i, timestamp: Date.now() });
+  }
+  t.mock.method(f.session, "getContextUsage", () => ({ tokens: 85000, contextWindow: 128000, percent: 66 }));
+  await f.run("main");
+  await eventually(() => !!background);
+  assert.match(JSON.stringify(f.requests[1]), /closed requirement 0/);
+  assert.doesNotMatch(JSON.stringify(f.requests[1]), /SDK task receipt persisted/);
+  assert.deepEqual(f.state.executed, ["submit-sdk"]);
+  f.state.pending = false;
+  await f.runtime.handle("notify", { run_id: "callback", content: "Finished", details: { task_id: "task-1", run_id: "main" } });
+  await eventually(() => background!.destroyed && f.events.filter(e => e.kind === "run.finished").length === 2);
+  assert.deepEqual(f.state.executed, ["submit-sdk"]);
+  assert.match(JSON.stringify(f.requests[2]), /Finished/);
+});

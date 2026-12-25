@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { copyFile, lstat, mkdir, open, realpath, writeFile } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -65,13 +65,22 @@ async function readPage(file: string, offset: number, limit: number, signal?: Ab
 // paths continue through the existing sandbox or local workspace policy.
 export function withOutputReads(tool: AgentTool, workspace: string, access: ExecutionAccess): AgentTool {
   if (tool.name !== "read" && tool.name !== "grep") return tool;
+  const checked = new Map<string, string>();
   return { ...tool, async execute(id, args, signal, update) {
     const path = isRecord(args) && typeof args.path === "string" ? args.path : "";
     if (!OUTPUT.test(path)) return tool.execute(id, args, signal, update);
     try {
       const root = await outputDirectory(workspace);
       const file = join(root, basename(path));
-      if (!(await lstat(file)).isFile()) throw new Error("Invalid output");
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile()) throw new Error("Invalid output");
+      const version = info.ino + ":" + info.ctimeNs;
+      if (basename(file).startsWith("business-tool-") && checked.get(path) !== version) {
+        const digest = createHash("sha256");
+        for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
+        if (basename(file) !== "business-tool-" + digest.digest("hex") + ".txt") throw new Error("Changed snapshot");
+        checked.set(path, version);
+      }
       if (tool.name === "read") {
         const { offset = 1, limit = MAX_LINES } = args as { offset?: number; limit?: number };
         const text = await readPage(file, offset, limit, signal);
@@ -107,16 +116,43 @@ function receipt(text: string) {
   } catch { return ""; }
 }
 
+function outputPath(text: string) {
+  return DIRECTORY + "/business-tool-" + createHash("sha256").update(text).digest("hex") + ".txt";
+}
+
 async function saveText(root: string, text: string) {
-  const hash = createHash("sha256").update(text).digest("hex");
-  const name = "business-tool-" + hash + ".txt";
-  const path = join(root, name);
+  const ref = outputPath(text);
+  const path = join(root, basename(ref));
   try {
     await writeFile(path, text, { flag: "wx", mode: 0o600 });
   } catch (error) {
     if (!isRecord(error) || error.code !== "EEXIST" || !(await lstat(path)).isFile()) throw error;
   }
-  return DIRECTORY + "/" + name;
+  return ref;
+}
+
+// Only reuse a verified snapshot while its file identity and change time match.
+export class ToolSnapshots {
+  private readonly verified = new Map<string, string>();
+
+  constructor(private readonly workspace: string) {}
+
+  async save(text: string): Promise<string> {
+    const root = await outputDirectory(this.workspace);
+    const path = outputPath(text);
+    const file = join(root, basename(path));
+    const cached = this.verified.get(path);
+    if (!cached) await saveText(root, text);
+    const info = await lstat(file, { bigint: true });
+    const version = info.ino + ":" + info.ctimeNs;
+    if (cached !== version) {
+      if (!info.isFile() || Number(info.size) !== Buffer.byteLength(text) || await readFile(file, "utf8") !== text) {
+        throw new Error("Tool snapshot does not match the returned text");
+      }
+      this.verified.set(path, version);
+    }
+    return path;
+  }
 }
 
 // Pi already streams large terminal results to a private temp file. Do not

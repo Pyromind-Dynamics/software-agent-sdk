@@ -712,3 +712,42 @@ def test_legacy_run_clock_recovers_model_time_without_rewriting_history(
     assert store.with_run_timings(legacy) == current
     assert not legacy.run_timings
     assert store.snapshot_path.read_bytes() == original
+
+
+def test_old_snapshot_recovers_context_measurements_without_mutating_history(tmp_path):
+    store = _store(tmp_path)
+    for seq, tokens in enumerate([87320, None, 24863], 1):
+        store.append(
+            ProductEvent(
+                event_id=f"event-{seq}",
+                conversation_id="conversation-1",
+                type="context_compaction.updated"
+                if tokens is None
+                else "message.completed",
+                payload={
+                    "message_id": str(seq),
+                    "role": "assistant",
+                    "status": "completed",
+                    "context_usage": {"context_window": 128000, "tokens": tokens},
+                },
+            )
+        )
+    current = store.load_snapshot()
+    assert [s.tokens for s in current.context_history] == [87320, None, 24863]
+    legacy = json.loads(store.snapshot_path.read_text())
+    del legacy["context_history"]
+    store.snapshot_path.write_text(json.dumps(legacy))
+    assert store.load_snapshot() == current
+    assert json.loads(store.snapshot_path.read_text()) == legacy
+    _, extended = store.append(
+        ProductEvent(
+            event_id="new",
+            conversation_id="conversation-1",
+            type="message.completed",
+            payload={
+                "message_id": "4",
+                "context_usage": {"context_window": 128000, "tokens": 33000},
+            },
+        )
+    )
+    assert [s.tokens for s in extended.context_history] == [87320, None, 24863, 33000]

@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { sensitive } from "./context-folding.js";
+import type { ContextMetrics } from "./context-system.js";
+import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import {
-  DEFAULT_COMPACTION_SETTINGS, generateSummaryWithUsage,
+  DEFAULT_COMPACTION_SETTINGS, estimateTokens, generateSummaryWithUsage,
   type AgentSession, type ExtensionAPI, type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -37,13 +39,23 @@ export function useSummary(event: SessionBeforeCompactEvent, candidate: SummaryC
 export class IdleSummary {
   private candidate?: SummaryCandidate;
   private active?: AbortController;
-  private lastBoundary?: string;
-  constructor(private readonly budget: number, private readonly apiKey: string) {}
+  constructor(
+    private readonly budget: number,
+    private readonly apiKey: string,
+    private readonly metrics: ContextMetrics,
+    private readonly stream: StreamFn,
+    private readonly secrets: string[],
+  ) {}
 
   install(pi: ExtensionAPI) {
+    pi.on("before_agent_start", () => this.cancel());
     pi.on("session_before_compact", (event) => {
       this.cancel();
-      if (this.candidate) useSummary(event, this.candidate);
+      const pending = this.candidate;
+      if (!pending) return;
+      this.candidate = undefined;
+      if (useSummary(event, pending)) this.metrics.summaries.reused++;
+      else this.metrics.summaries.rejected++;
     });
     pi.on("session_compact", () => { this.candidate = undefined; });
     pi.on("session_shutdown", () => this.cancel());
@@ -53,30 +65,51 @@ export class IdleSummary {
 
   async prepare(session: AgentSession) {
     const model = session.model;
-    if (this.active || this.candidate || !model ||
-        (session.getContextUsage()?.tokens ?? 0) < this.budget * 0.7) return;
+    if (this.active || !model || (session.getContextUsage()?.tokens ?? 0) < this.budget * 0.8) return;
     const entries = session.sessionManager.buildSessionProjection().entries;
-    // Keep the newest user turn and all its tool responses in the foreground.
-    const cut = entries.findLastIndex(e => e.messages.some(m => m.role === "user"));
-    if (cut < 1) return;
-    const boundary = entries[cut].sourceEntry.id;
-    if (boundary === this.lastBoundary) return;
     const previous = entries.find(e => e.sourceEntry.type === "compaction" && e.messages.length)?.sourceEntry;
     const history = previous?.type === "compaction" ? previous.summary : undefined;
+    // Keep at least one active turn outside the candidate. External callbacks can
+    // start a turn even when the user has not sent a second message.
+    const cut = entries.findLastIndex(e => e.messages.some(m => m.role === "user" ||
+      (m.role === "custom" && (m.customType === "pyromind.external_task" || m.customType === "pyromind.recovery"))));
+    if (cut < 1) return;
+    const boundary = entries[cut].sourceEntry.id;
     const messages: Preparation["messagesToSummarize"] = entries.slice(0, cut)
-      .filter(e => e.sourceEntry.type !== "compaction").flatMap(e => e.messages);
+      .filter(e => e.sourceEntry.type !== "compaction").flatMap(e => e.messages.filter(m => m.role !== "system"));
     if (messages.length < 4) return;
+    // The raw transcript can be larger than the projected request. Never try
+    // to feed a full oversized trace back into the background summarizer.
+    const size = messages.reduce((n, m) => n + estimateTokens(m), 0);
+    if (size + (history?.length ?? 0) > this.budget) return;
     const digest = prefixDigest(messages, history);
+    const pending = this.candidate;
+    if (pending && entries.some(e => e.sourceEntry.id === pending.boundary) &&
+        pending.count <= messages.length && prefixDigest(messages.slice(0, pending.count), history) === pending.digest) return;
+    if (pending) this.metrics.summaries.rejected++;
+    this.candidate = undefined;
     const controller = new AbortController();
     this.active = controller;
-    this.lastBoundary = boundary;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
+    const stats = this.metrics.summaries;
     try {
       const result = await generateSummaryWithUsage(messages, model, DEFAULT_COMPACTION_SETTINGS.reserveTokens,
-        this.apiKey, undefined, AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]),
-        undefined, history, undefined, session.agent.streamFunction);
-      if (!controller.signal.aborted && result.text.trim()) {
-        this.candidate = { count: messages.length, digest, boundary, summary: result.text };
+        this.apiKey, undefined, signal,
+        "EchoMind handoff. Preserve goals, constraints, approvals, hypothesis status, exact task and attempt IDs, " +
+        "metrics, evidence references including snapshot paths, blockers and open questions. " +
+        "Never infer permission or failure of a research hypothesis from platform behavior. Omit secrets and raw logs.",
+        history, undefined, this.stream);
+      this.metrics.count("idle", result.usage);
+      signal.throwIfAborted();
+      if (!result.text.trim() || sensitive(result.text, this.secrets)) {
+        stats.rejected++;
+        return;
       }
+      this.candidate = { count: messages.length, digest, boundary, summary: result.text };
+      stats.prepared++;
+    } catch (error) {
+      if (controller.signal.aborted) stats.cancelled++;
+      else { stats.failed++; throw error; }
     } finally {
       this.active = undefined;
     }

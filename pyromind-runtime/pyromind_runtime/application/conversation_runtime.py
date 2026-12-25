@@ -243,7 +243,10 @@ from pyromind_runtime.application.preparation_drafts import (
     materialize_draft,
 )
 from pyromind_runtime.application.project_assets import project_assets
-from pyromind_runtime.application.project_memory import render_project_memory
+from pyromind_runtime.application.project_memory import (
+    ContextView,
+    render_project_memory,
+)
 from pyromind_runtime.application.project_observations import (
     attribution_task_source,
     baseline_evaluation_metrics,
@@ -1943,7 +1946,11 @@ class ConversationRuntime:
         return state.revision
 
     async def project_memory(
-        self, conversation_id: str, context: RequestContext
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        *,
+        view: ContextView = "decision",
     ) -> str:
         """Use existing records, including the approved plan while a draft waits."""
         if context.profile_id != MANAGER_PROFILE:
@@ -1970,7 +1977,9 @@ class ConversationRuntime:
                 for task in project.plan.tasks
                 if task.id not in project.superseded_task_ids
             }
-        return render_project_memory(plan, snapshot, chat, runs)
+        return await asyncio.to_thread(
+            render_project_memory, plan, snapshot, chat, runs, view
+        )
 
     async def _activate_development_policy(
         self,
@@ -3614,18 +3623,32 @@ class ConversationRuntime:
         entry = preparation.entry_task
         if not preparation.policy.allowed_roles:
             entry = entry.model_copy(update={"role_id": "main"})
+        task = next((t for t in project.plan.tasks if t.id == entry.request_id), None)
         data: JsonObject = {
-            "plan": project.plan.model_dump(mode="json"),
+            "project_id": project.project_id,
+            "plan_sequence": project.plan_sequence,
+            "goal": project.plan.goal,
+            "constraints": list(project.plan.constraints),
             "entry_task": entry.model_dump(mode="json"),
         }
-        if project.baseline:
-            data["completed_preparation_baseline"] = project.baseline.model_dump(
-                mode="json"
-            )
-            data["route_evidence"] = project.route_evidence
+        if task:
+            resources = {item.resource_id for item in task.inputs}
+            data["task"] = task.model_dump(mode="json")
+            data["resources"] = [
+                r.model_dump(mode="json")
+                for r in project.plan.resources
+                if r.id in resources
+            ]
+        if base := project.baseline:
+            data["completed_preparation_baseline"] = {
+                "run_id": base.run_id,
+                "task_id": base.task_id,
+                "status": base.status,
+                "output_dir": base.output_dir,
+            }
         if project.reward_bundle:
             data["reward_studio_entry"] = project.reward_bundle.studio_entry
-            data["reward_bundle"] = project.reward_bundle.model_dump(mode="json")
+            data["reward_approval_id"] = project.reward_bundle.approval_id
         if not preparation.policy.allowed_roles:
             self._record_execution(
                 store,
@@ -3656,8 +3679,7 @@ class ConversationRuntime:
             "project_start",
             "The Project is active. "
             f"{action} within the current scope. "
-            f"{plan_evidence_instruction(project)}"
-            "Reuse existing submissions on recovery.\n"
+            f"{plan_evidence_instruction(project, entry.request_id)}\n"
             + json.dumps(data, ensure_ascii=False),
             research_brief={
                 "goal": project.plan.goal,
@@ -10066,11 +10088,8 @@ class ConversationRuntime:
                 command,
                 "project_continue",
                 "Execute the approved task with its verified inputs. "
-                "Check existing receipts before submitting. "
-                "Record outputs and evidence for the report agent. "
-                f"Execute attempt {attempt}. "
-                "Continue independently of report delivery. "
-                f"{plan_evidence_instruction(project)}\n"
+                f"Execute attempt {attempt} independently of report delivery. "
+                f"{plan_evidence_instruction(project, task.id)}\n"
                 + json.dumps(
                     {"task": task.model_dump(mode="json"), "inputs": inputs},
                     ensure_ascii=False,
@@ -10207,9 +10226,7 @@ class ConversationRuntime:
             next_id,
             "project_continue",
             "Continue the already confirmed Project with this task only. "
-            "Use its inputs and accepted scope. Check existing platform receipts "
-            "before submitting. "
-            f"{plan_evidence_instruction(project)}"
+            f"{plan_evidence_instruction(project, task.id)}"
             "Pause if additional authorization is required.\n"
             + json.dumps(payload, ensure_ascii=False),
             research_brief={"task": task.model_dump(mode="json")},
@@ -10575,26 +10592,11 @@ class ConversationRuntime:
             )
         elif status in {"failed", "stopped", "terminated"} and not blocks_origin_turn:
             facts["retry_instruction"] = (
-                "The scheduler can dispatch a pending next attempt of this failed "
-                "task. Use record_plan_task when available to increment attempt "
-                "with business_status=in_progress. It clears prior platform IDs and "
-                "outputs for the new attempt. Record the repair in next_action. "
-                "Keep the failed attempt's history and use a new out_id. "
-                "For a failed combined Dataset platform workflow, use any local "
-                "export only to verify the repair. Prepare a replacement Dataset "
-                "attempt and wait for platform success before starting dependent work. "
-                "Validate and submit the corrected attempt in this turn without "
-                "another user approval. Record the attempt before the next "
-                "terminal call so its task association reflects the ledger. "
-                "Do not wait for a scheduled turn or treat stale association "
-                "metadata as a submission permission decision. "
-                "If the fix requires rerunning a previously successful upstream task, "
-                "keep its task receipt and record why the output cannot be reused. "
-                "Describe the corrected inputs and get any new scope or resource "
-                "approval required by the plan. Use the supported business_status "
-                "values pending, in_progress, blocked, completed, or failed, and "
-                "record the attempt number in attempt. Report the action actually "
-                "queued, submitted, or still needed from the user."
+                "Honor cancellation. Verify the failed attempt and its inputs. "
+                "For an authorized repair, record the next attempt as in_progress "
+                "before resubmission with a new out_id. Reuse successful upstream "
+                "work. Dataset repairs still require Studio success. Pause if scope "
+                "or resources need approval."
             )
         elif (
             auto_run

@@ -662,6 +662,9 @@ class PiAdapter:
         self._project_memory: Callable[[str, RequestContext], Awaitable[str]] | None = (
             None
         )
+        self._execution_memory: (
+            Callable[[str, RequestContext], Awaitable[str]] | None
+        ) = None
         self._preparation_review: (
             Callable[
                 [str, str, JsonObject, str, RequestContext],
@@ -907,11 +910,13 @@ class PiAdapter:
         | None = None,
         *,
         project_memory: Callable[[str, RequestContext], Awaitable[str]] | None = None,
+        execution_memory: Callable[[str, RequestContext], Awaitable[str]] | None = None,
     ) -> None:
         self._preparation_call = callback
         self._preparation_revision = revision
         self._preparation_review = review
         self._project_memory = project_memory
+        self._execution_memory = execution_memory
 
     @contextmanager
     def stage_report_work(
@@ -3599,7 +3604,8 @@ class PiAdapter:
                     "name": "get_project_assets",
                     "description": (
                         "Read the active Project goal, approved input bindings, "
-                        "verified baseline, frozen Reward and recent workflow results."
+                        "verified baseline, frozen Reward and recent workflow results. "
+                        "Refresh decision context to reconsider a hypothesis or plan."
                     ),
                     "input_schema": {
                         "type": "object",
@@ -6482,6 +6488,11 @@ class PiAdapter:
         if method == "project.memory":
             if self._project_memory is None or not self._memory_enabled(session):
                 raise PermissionError("Project memory requires an EchoMind manager")
+            view = params.get("view", "decision")
+            if view not in ("decision", "execution"):
+                raise ValueError("Unknown project context view")
+            if view == "execution" and self._execution_memory is not None:
+                return await self._execution_memory(session.session_id, session.context)
             return await self._project_memory(session.session_id, session.context)
         if method == "preparation.evidence":
             if (

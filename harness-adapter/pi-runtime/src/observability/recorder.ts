@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { isRecord } from "../protocol.js";
 import { TraceFlags, type SpanContext } from "@opentelemetry/api";
 import type { LangfuseGeneration, LangfuseSpan, LangfuseTool } from "@langfuse/tracing";
 import { startObservation } from "@langfuse/tracing";
@@ -40,6 +41,33 @@ export function redact(value: unknown, secrets: readonly string[] = []): unknown
     ]),
   );
   return value;
+}
+
+// Count Unicode characters in the compact provider payload, not estimated tokens.
+export function inputBreakdown(messages: unknown, tools: unknown) {
+  const size = (value: unknown) => {
+    if (value === undefined) return 0;
+    const text = JSON.stringify(value);
+    return text.length - (text.match(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g)?.length ?? 0);
+  };
+  const result = { system: 0, user: 0, assistant: 0, tool_calls: 0, tool_results: 0,
+    tool_definitions: size(tools), other: 0, total: size(messages) + size(tools) };
+  if (!Array.isArray(messages)) return;
+  for (const message of messages) {
+    if (!isRecord(message)) continue;
+    const length = size(message);
+    if (message.role === "tool") result.tool_results += length;
+    if (message.role === "system" || message.role === "developer") result.system += length;
+    if (message.role === "user") result.user += length;
+    if (message.role === "assistant") {
+      const calls = size(message.tool_calls);
+      result.tool_calls += calls;
+      result.assistant += length - calls;
+    }
+  }
+  result.other = result.total - result.system - result.user - result.assistant -
+    result.tool_calls - result.tool_results - result.tool_definitions;
+  return result;
 }
 
 export type HookOutcome = "no_operation" | "blocked" | "modified";
@@ -89,6 +117,8 @@ export class ObservationRecorder {
   private readonly gapReasons = new Set<string>();
   private finished = false;
   private requestCount = 0;
+  private projection?: Record<string, unknown>;
+  contextReport?: () => Record<string, unknown>;
   private readonly hookOutcomes: Record<string, number> = {};
   private readonly fileOperations: Array<{
     operation: string;
@@ -122,6 +152,7 @@ export class ObservationRecorder {
     this.gapReasons.clear();
     this.finished = false;
     this.requestCount = 0;
+    this.projection = undefined;
     for (const key of Object.keys(this.hookOutcomes)) delete this.hookOutcomes[key];
     this.fileOperations.length = 0;
     this.reads.clear();
@@ -195,6 +226,10 @@ export class ObservationRecorder {
     }
   }
 
+  contextProjection(stats: Record<string, unknown>): void {
+    this.projection = stats;
+  }
+
   request(payload: unknown): void {
     const observation = this.generation;
     if (!observation) return;
@@ -218,6 +253,8 @@ export class ObservationRecorder {
         redaction_changed: raw !== serialized,
         evidence_url: this.evidenceUrl(hash),
         request_parameters: parameters,
+        context_projection: this.projection,
+        input_characters: isRecord(payload) ? inputBreakdown(payload.messages, payload.tools) : undefined,
         tool_definitions_count: Array.isArray(tools) ? tools.length : 0,
         tool_definitions_source: "complete provider payload in request_evidence",
         skill_context: skillContext,
@@ -368,6 +405,7 @@ export class ObservationRecorder {
       run_kind: observationRunKind(),
       ...(outcome.stop_reason ? { stop_reason: outcome.stop_reason } : {}),
       model_requests: this.requestCount,
+      ...(this.contextReport && { context_system: this.contextReport() }),
       hook_outcomes: { ...this.hookOutcomes },
       unassociated_hook_checks: [...this.hookChecks].map(([tool_call_id, checks]) => ({ tool_call_id, checks })),
       file_operations: [...this.fileOperations],

@@ -1,4 +1,8 @@
 import { platformAgent, researchTools } from "./platform-agent.js";
+import { ContextFolding } from "./context-folding.js";
+import { projectContext } from "./project-context.js";
+import { ContextMetrics, contextSettings, ExecutionCatalog } from "./context-system.js";
+import { withEvidenceAnalysis } from "./evidence-analysis.js";
 import { IdleSummary } from "./idle-summary.js";
 import { inspectInputs } from "./inspect-inputs.js";
 import { createDelegatedAskUserTool } from "./user-input.js";
@@ -231,11 +235,12 @@ export async function createPiSession(
     throw new Error("PYROMIND_PI_COMPACTION_THRESHOLD_TOKENS must be a positive safe integer");
   }
   const research = config.toolAllowlist?.includes("platform_agent");
-  const visible = research ? config.toolAllowlist?.filter(name => researchTools.has(name)) : config.toolAllowlist;
+  const visible = research ? config.toolAllowlist?.filter(name => researchTools.has(name)) : config.toolAllowlist?.slice();
   const scope = { visible: new Set(visible), active: new Set(config.toolAllowlist) };
   let platform: ReturnType<typeof platformAgent> | undefined;
   let researchTerminal: AgentTool | undefined;
   const echomind = params.preparation_dialogue === true || params.project_dialogue === true;
+  const policy = contextSettings(echomind, params.await_external_tasks === true);
   const enableDelegation = config.toolAllowlist?.includes("subagent") ?? true;
   const nativeDelivery = enableDelegation && !!config.delegatedRoles?.length;
   if (nativeDelivery) subagentLiveness();
@@ -284,6 +289,15 @@ export async function createPiSession(
     retry: modelRetrySettings(),
     defaultThinkingLevel: config.thinkingLevel,
   });
+  const budget = Math.max(1, Math.min(contextBudget, model.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens));
+  const metrics = new ContextMetrics(budget);
+  if (echomind) recorder.contextReport = () => metrics.snapshot();
+  // Search only indexes granted execution tools. It never becomes a business RPC.
+  const search = policy.progressive && !research && visible?.includes("get_project_assets") &&
+    !visible.includes("tool_search") ? new ExecutionCatalog(metrics) : undefined;
+  if (search) visible?.push("tool_search");
+  // Keep isolated inputs and background summaries out of the main generation trace.
+  const isolatedStream = modelRuntime.streamSimple.bind(modelRuntime);
   // Pi shares the compaction signal across the history and split-turn summaries.
   // Scope the hint to those requests without capping output or changing the cut.
   const autoSummaries = new WeakSet<AbortSignal>();
@@ -305,7 +319,9 @@ export async function createPiSession(
         const content = system.content + "\n\nKeep the EchoMind handoff compact. Aim for 800 tokens, " +
           "using more when necessary. Preserve the user goal, constraints, approvals, exact task and " +
           "attempt IDs, dataset and reward bindings, verified results, pending callbacks, blockers " +
-          "and next action. Collapse repeated lookups and superseded errors. Refer to artifacts " +
+          "and next action. Separate user constraints, researcher decisions, untested or refuted " +
+          "hypotheses, evidence references and open questions. Platform defaults and failures are " +
+          "not research findings. Collapse repeated lookups and superseded errors. Refer to artifacts " +
           "by exact path instead of copying code, raw logs or long data. Never include secrets.";
         return stream(requestModel, { ...context, messages: [{ ...system, content }, ...context.messages.slice(1)] }, options);
       }
@@ -478,7 +494,10 @@ export async function createPiSession(
   });
   const guardedRead = tools.find(tool => tool.name === "read");
   if (guardedRead && config.toolAllowlist?.includes("read") && config.toolAllowlist.includes("inspect_inputs")) {
-    tools.push(inspectInputs(guardedRead, coordinator));
+    const inspect = inspectInputs(guardedRead, coordinator);
+    tools.push(policy.analysis && enableDelegation
+      ? withEvidenceAnalysis(inspect, config.workspaceRoot, secrets, model, isolatedStream, metrics)
+      : inspect);
   }
   if (research) {
     const platformTools = observedTools.filter(tool => config.toolAllowlist?.includes(tool.name)
@@ -490,6 +509,8 @@ export async function createPiSession(
     }
     platform = platformAgent({
       model, modelRuntime, tools: platformTools, secrets, scope,
+      catalog: policy.progressive ? new ExecutionCatalog(metrics) : undefined,
+      folding: echomind && platformRead ? new ContextFolding(config.workspaceRoot, secrets) : undefined,
       // The profile's opening line defines the shared identity. Everything else is role-specific.
       identity: config.systemPrompt.split("\n", 1)[0]!,
       workspace: config.workspaceRoot, settings: settingsManager,
@@ -563,8 +584,8 @@ export async function createPiSession(
     },
   }) : undefined;
   const subagentExtension = subagents ? (await import("pi-subagents")).default : undefined;
-  const idleSummary = params.await_external_tasks === true && process.env.PYROMIND_PI_IDLE_SUMMARY === "1"
-    ? new IdleSummary(Math.min(contextBudget, model.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens), config.apiKey)
+  const idleSummary = policy.idle
+    ? new IdleSummary(budget, config.apiKey, metrics, isolatedStream, secrets)
     : undefined;
   const agentDir = join(config.workspaceRoot, "pi", "agent");
   const resourceLoader = new DefaultResourceLoader({
@@ -634,10 +655,10 @@ export async function createPiSession(
         }, () => sessionOptions.automaticTurnsSuspended?.() ?? false,
         sessionOptions.completionReviewAllowed)] : []),
       { name: "no-spin", factory: createNoSpinExtension(sessionOptions.onRepetitionDetected) },
-      ...(visible?.includes("tool_search") ? [createToolSearchExtension()] : []),
-      capabilityCeiling(config.toolAllowlist, echomind, recorder,
+      ...(!search && visible?.includes("tool_search") ? [createToolSearchExtension()] : []),
+      capabilityCeiling(search ? visible : config.toolAllowlist, echomind, recorder,
         params.tool_catalog === "focused" || params.tool_catalog === "shadow" ? params.tool_catalog : "legacy",
-        research ? scope : undefined),
+        research ? scope : undefined, search),
       (pi) => { pi.on("session_shutdown", () => platform?.dispose()); },
       (pi) => {
         if (params.chat_turn_history !== true) return;
@@ -680,39 +701,13 @@ export async function createPiSession(
           preparationRevision = revision;
         });
       },
-      (pi) => {
-        if (params.project_memory !== true) return;
-        let memory: string | undefined;
-        let revision: number | undefined;
-        pi.on("session_compact", () => {
-          restoreMemory = true;
-          memory = undefined;
-        });
-        pi.on("agent_start", () => { memory = undefined; });
-        pi.on("context", async (event) => {
-          if (!restoreMemory) return;
-          if (memory === undefined || revision !== preparationRevision) {
-            try {
-              const latest = await peer.request("project.memory", {});
-              if (typeof latest !== "string") throw new Error("Invalid project memory");
-              memory = latest;
-              revision = preparationRevision;
-            } catch (error) {
-              recorder.gap("project_memory_unavailable", error);
-              return;
-            }
-          }
-          if (!memory) return;
-          // Request only: never archive a stale copy or split a tool call from its result.
-          const messages = [...event.messages];
-          const afterSummary = messages.findLastIndex(message => message.role === "compactionSummary") + 1;
-          messages.splice(afterSummary, 0, {
-            role: "custom", customType: "pyromind.project_memory", content: memory,
-            display: false, timestamp: 0,
-          });
-          return { messages };
-        });
-      },
+      ...(echomind || params.project_memory === true ? [projectContext({
+        memory: params.project_memory === true, metrics,
+        restored: () => restoreMemory,
+        revision: () => preparationRevision,
+        folding: echomind && visible?.includes("read") ? new ContextFolding(config.workspaceRoot, secrets) : undefined,
+        peer, recorder,
+      })] : []),
       (pi) => {
         if (config.terminalBackend !== "sandbox") return;
         pi.on("before_agent_start", (event) => {
@@ -786,7 +781,7 @@ export async function createPiSession(
     noTools: "builtin",
     // Register the native diagnostic role for Runtime calls. The capability
     // ceiling separately controls which tools are exposed to the main model.
-    tools: config.toolAllowlist,
+    tools: search ? visible : config.toolAllowlist,
     customTools: tools.map(toolDefinition),
     resourceLoader,
     sessionManager,

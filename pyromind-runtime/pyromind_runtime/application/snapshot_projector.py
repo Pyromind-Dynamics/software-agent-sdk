@@ -15,6 +15,8 @@ from pyromind_runtime.domain.experiment_execution import (
 )
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.snapshot import (
+    CONTEXT_HISTORY_LIMIT,
+    ContextSample,
     ContextUsage,
     ConversationSnapshot,
     ConversationStatus,
@@ -270,6 +272,31 @@ def run_timing(previous: RunTiming | None, event: ProductEvent) -> RunTiming | N
     return None
 
 
+def context_sample(event: ProductEvent) -> ContextSample | None:
+    """Keep occupancy separate from aggregate billing and nested calls."""
+    compacted = event.type == "context_compaction.updated"
+    if compacted:
+        if event.payload.get("status") != "completed":
+            return None
+    elif event.type != "message.completed" or event.payload.get(
+        "role", "assistant"
+    ) not in ("assistant", "agent"):
+        return None
+    measurement = event.payload.get("context_usage")
+    if not isinstance(measurement, dict):
+        return None
+    try:
+        usage = ContextUsage.model_validate(measurement)
+    except ValueError:
+        return None
+    return ContextSample(
+        seq=event.seq,
+        compacted=compacted,
+        context_window=usage.context_window,
+        tokens=None if compacted else usage.tokens,
+    )
+
+
 class SnapshotProjector:
     def reduce(
         self,
@@ -283,15 +310,17 @@ class SnapshotProjector:
                 f"expected seq {snapshot.through_seq + 1}, found {event.seq}"
             )
 
-        if event.type in {"message.completed", "context_compaction.updated"}:
-            measurement = event.payload.get("context_usage")
-            if isinstance(measurement, dict):
-                try:
-                    usage = ContextUsage.model_validate(measurement)
-                except ValueError:
-                    pass
-                else:
-                    snapshot = snapshot.model_copy(update={"context_usage": usage})
+        if sample := context_sample(event):
+            snapshot = snapshot.model_copy(
+                update={
+                    "context_usage": ContextUsage(
+                        tokens=sample.tokens, context_window=sample.context_window
+                    ),
+                    "context_history": (*snapshot.context_history, sample)[
+                        -CONTEXT_HISTORY_LIMIT:
+                    ],
+                }
+            )
         handler = getattr(self, f"_on_{event.type.replace('.', '_')}", None)
         updated = handler(snapshot, event) if handler is not None else snapshot
         return updated.model_copy(

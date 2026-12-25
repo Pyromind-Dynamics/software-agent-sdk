@@ -1,3 +1,5 @@
+import type { ContextFolding } from "./context-folding.js";
+import type { ExecutionCatalog } from "./context-system.js";
 import { closeSync, constants, openSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -27,6 +29,8 @@ type Options = Awaited<ReturnType<typeof createPiModelRuntime>> & {
   settings: SettingsManager;
   tools: AgentTool[];
   scope: DelegationScope;
+  catalog?: ExecutionCatalog;
+  folding?: ContextFolding;
   identity: string;
   instructions: string;
   skills: string[];
@@ -69,6 +73,7 @@ export function platformAgent(options: Options) {
   let session: AgentSession | undefined;
   let parent = "";
   let saved: JsonObject | undefined;
+  let research: Record<string, unknown> = {};
   let binding: Record<string, unknown> | undefined;
   let pending: JsonObject | undefined;
   const instructions = [
@@ -102,7 +107,13 @@ export function platformAgent(options: Options) {
         const reason = scope.validate?.(tool.name, input);
         if (reason) throw new Error(reason);
         const plan = tool.name === "set_preparation_plan" || tool.name === "set_iteration_plan";
-        const args = plan && binding ? { ...input, ...binding } : input;
+        if (options.catalog?.hidden(tool.name)) throw new Error("Load the tool with tool_search first.");
+        const args: Record<string, unknown> = plan && binding ? { ...input, ...binding } : input;
+        if (plan && binding && input.action !== "read" && Object.keys(research).length) {
+          const key = input.draft_id ? "patch" : input.experiment ? "experiment" : "plan";
+          const document = input[key] ?? {};
+          if (isRecord(document)) args[key] = { ...document, ...research };
+        }
         const response = await tool.execute(parent + ":" + callId, args, signal, update);
         const details = response.details;
         if (isRecord(details) && details.resultCategory !== "failure") {
@@ -119,6 +130,13 @@ export function platformAgent(options: Options) {
       cwd: workspace, agentDir, settingsManager: options.settings, systemPrompt: instructions,
       noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
       extensionFactories: [
+        (pi) => {
+          options.catalog?.install(pi);
+          if (options.folding) {
+            const folding = options.folding;
+            pi.on("context", async event => ({ messages: (await folding.project(event.messages)).messages }));
+          }
+        },
         options.compaction, createToolResultExtension(), createNoProgressGuardExtension(undefined, true), createNoSpinExtension(),
         outputPreview(workspace, options.secrets, tools.filter(t => !researchTools.has(t.name)).map(t => t.name)),
       ],
@@ -127,7 +145,8 @@ export function platformAgent(options: Options) {
     const { session: child } = await createAgentSession({
       cwd: workspace, agentDir, model, modelRuntime, settingsManager: options.settings,
       sessionManager: openPlatformSession(workspace, options.secrets), resourceLoader: loader,
-      customTools: tools, noTools: "builtin", tools: tools.map(t => t.name),
+      customTools: tools, noTools: "builtin",
+      tools: [...tools.map(t => t.name), ...(options.catalog ? ["tool_search"] : [])],
     });
     const before = child.agent.beforeToolCall;
     child.agent.beforeToolCall = async (call, signal) => {
@@ -169,6 +188,12 @@ export function platformAgent(options: Options) {
         training_method: Type.Optional(Type.Union([
           Type.Literal("sft"), Type.Literal("rule_rl"), Type.Literal("rubric_rl"),
         ], { description: "Your selected training method. Omit for data_only." })),
+        hypotheses: Type.Optional(Type.Array(Type.Object({
+          claim: Type.String({ minLength: 1, maxLength: 400 }),
+          status: Type.Union([Type.Literal("untested"), Type.Literal("supported"), Type.Literal("refuted")]),
+          evidence: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 240 }), { maxItems: 6 })),
+        }), { maxItems: 12, description: "Research claims. Cite report, run or sample references for each tested claim." })),
+        open_questions: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 400 }), { maxItems: 12 })),
         ...(preparation ? { evidence_id: Type.Optional(Type.String()) } : {}),
         analysis: Type.Optional(Type.String({
           description: "Findings, limitations and how they support or change the proposed training strategy.",
@@ -182,6 +207,7 @@ export function platformAgent(options: Options) {
       if (parent) throw new Error("Another delegation is active");
       parent = id;
       saved = pending = binding = undefined;
+      research = {};
       try {
         const draft = isRecord(input.draft) ? input.draft : undefined;
         const revision = options.revision();
@@ -197,6 +223,9 @@ export function platformAgent(options: Options) {
           }
         }
         if (draft) {
+          for (const key of ["hypotheses", "open_questions"]) {
+            if (draft[key] !== undefined) research[key] = draft[key];
+          }
           const training = draft.scope === "training";
           binding = {
             training_method: training ? draft.training_method : undefined,
@@ -206,12 +235,20 @@ export function platformAgent(options: Options) {
         }
         const child = session ??= await open();
         signal?.throwIfAborted();
-        child.setActiveToolsByName(options.tools.map(t => t.name).filter(name => scope.active.has(name)));
+        const allowed = options.tools.map(t => t.name).filter(name => scope.active.has(name));
+        const catalog = options.catalog;
+        // Restricted scopes retain their original direct-read tools.
+        if (catalog && scope.discovery) {
+          child.setActiveToolsByName(catalog.reset([...allowed, "tool_search"]));
+        } else {
+          catalog?.reset([]);
+          child.setActiveToolsByName(allowed);
+        }
         const abort = () => { void child.abort(); };
         signal?.addEventListener("abort", abort, { once: true });
         try {
           await child.prompt(JSON.stringify({
-            ...input, execution_context: scope.instructions, prior_evidence: evidence, previous_draft,
+            ...input, tool_discovery: catalog?.hint() || undefined, execution_context: scope.instructions, prior_evidence: evidence, previous_draft,
           }));
         } finally {
           signal?.removeEventListener("abort", abort);

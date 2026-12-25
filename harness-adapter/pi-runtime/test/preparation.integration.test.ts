@@ -107,7 +107,8 @@ test("researcher sees verified results, owns analysis and hands off only the pro
   }
   assert.match(messages(2), /missing_evidence/);
   for (const i of [3, 4, 7, 8, 11, 13, 14, 15]) {
-    assert.deepEqual(tools(i).sort(), ["edit", "read", "terminal", "write", ...delegated].sort());
+    assert.deepEqual(tools(i).sort(), ["edit", "read", "terminal", "write", "tool_search",
+      "validate_workflow_dsl", "set_preparation_plan", "sdk_query"].sort());
   }
   assert.match(messages(3), /PRIVATE_INSTRUCTIONS/);
   assert.match(messages(3), /platform-private/);
@@ -148,12 +149,15 @@ test("platform resumes its own Pi history across runners while current project p
   t.mock.method(process, "exit", () => undefined);
   const f = await fixture(t, (body, response) => {
     if (!body.tools) return text(response, '{"continue":false,"next_action":""}');
-    const delegated = body.tools.some((tool: any) => tool.function.name === "get_available_gpu");
-    if (body.messages.at(-1).role === "tool") {
+    const delegated = body.tools.some((tool: any) => tool.function.name === "tool_search");
+    const loaded = body.tools.some((tool: any) => tool.function.name === "get_available_gpu");
+    if (body.messages.at(-1).role === "tool" && (!delegated || loaded &&
+        body.messages.at(-1).content.includes("PRIVATE_CAPACITY"))) {
       return text(response, delegated ? "Capacity checked for task-42." : "Report ready.");
     }
-    const name = delegated ? "get_available_gpu" : "platform_agent";
-    const args = delegated ? {} : { task: "Check capacity for the current task" };
+    const name = !delegated ? "platform_agent" : loaded ? "get_available_gpu" : "tool_search";
+    const args = !delegated ? { task: "Check capacity for the current task" }
+      : loaded ? {} : { query: "get_available_gpu" };
     response.writeHead(200, { "content-type": "text/event-stream" });
     frame(response, { role: "assistant", tool_calls: [{
       index: 0, id: "call-" + f.requests.length, type: "function",
@@ -199,8 +203,8 @@ test("platform resumes its own Pi history across runners while current project p
       await run(first);
       const requests = f.requests.slice(start).filter(r => r.tools?.length);
       const tools = (request: any) => request.tools.map((t: any) => t.function.name);
-      assert.equal(requests.length, 4);
-      for (const r of [requests[0], requests[3]]) {
+      assert.equal(requests.length, 5);
+      for (const r of [requests[0], requests[4]]) {
         assert.deepEqual(tools(r).sort(), ["platform_agent", "read", "terminal"]);
         assert.doesNotMatch(JSON.stringify(r), /PRIVATE_|\.agents\/skills/);
       }
@@ -208,7 +212,11 @@ test("platform resumes its own Pi history across runners while current project p
       assert.match(JSON.stringify(platform.messages.at(-1)), new RegExp("PRIVATE_JOB_" + first));
       assert.ok(tools(platform).includes("record_plan_task") && tools(platform).includes("submit_workflow"));
       assert.equal(tools(platform).includes("df_submit_pipeline"), stage === "dataset");
-      assert.ok(!tools(platform).includes("platform_agent") && tools(platform).includes("set_iteration_plan"));
+      assert.ok(tools(platform).includes("tool_search"));
+      assert.ok(!tools(platform).includes("platform_agent") && !tools(platform).includes("set_iteration_plan"));
+      assert.ok(!tools(platform).includes("get_available_gpu"));
+      assert.ok(tools(requests[2]).includes("get_available_gpu"));
+      assert.ok(!tools(requests[2]).includes("set_iteration_plan"));
       if (first === 7) {
         assert.match(JSON.stringify(platform), /PRIVATE_SUMMARY/);
         assert.match(JSON.stringify(platform), /PRIVATE_CAPACITY_6/);

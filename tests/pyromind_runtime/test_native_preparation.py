@@ -145,6 +145,10 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
                         "training_method": "sft",
                         "analysis": analysis,
                         "evidence_id": "verified-run",
+                        "hypotheses": [
+                            {"claim": "Imbalanced labels", "status": "untested"}
+                        ],
+                        "open_questions": ["Is recall stable?"],
                     },
                 },
                 "propose",
@@ -274,6 +278,9 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
                 captured[2]["messages"]
             )
             assert analysis in json.dumps(captured[3]["messages"])
+            platform_names = {t["function"]["name"] for t in captured[3]["tools"]}
+            assert "tool_search" in platform_names
+            assert "get_available_gpu" not in platform_names
             assert "set_preparation_plan" in {
                 item["function"]["name"] for item in captured[3]["tools"]
             }
@@ -289,6 +296,9 @@ async def test_researcher_to_planner_uses_current_evidence_without_autostart(
                 if item.kind == "message" and item.role == "assistant"
             ] == [progress, analysis, "Plan submitted for review."]
             assert store.get(owner).route_evidence == analysis
+            reviewed = store.get(owner).plan
+            assert reviewed and reviewed.hypotheses[0].claim == "Imbalanced labels"
+            assert reviewed.open_questions == ("Is recall stable?",)
             assert store.get(owner).training_method == "sft"
             assert store.get(owner).phase == "ready"
             assert store.project(owner) is None

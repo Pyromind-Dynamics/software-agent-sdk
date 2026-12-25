@@ -363,6 +363,24 @@ class ExperimentPlanView(ContractModel):
     history: tuple[PlanRevisionSummary, ...] = ()
 
 
+class ResearchHypothesis(ContractModel):
+    """Researcher's interpretation only. A newer plan can supersede this claim."""
+
+    claim: str = Field(min_length=1, max_length=400)
+    status: Literal["untested", "supported", "refuted"] = "untested"
+    evidence: tuple[Annotated[str, Field(min_length=1, max_length=240)], ...] = Field(
+        default=(),
+        max_length=6,
+        description="Run, report, artifact or sample references",
+    )
+
+    @model_validator(mode="after")
+    def require_evidence(self):
+        if self.status != "untested" and not any(ref.strip() for ref in self.evidence):
+            raise ValueError("A supported or refuted hypothesis needs evidence")
+        return self
+
+
 class ExperimentContext(ContractModel):
     """Optional advice, not an executable plan or an authorization boundary."""
 
@@ -380,6 +398,12 @@ class ExperimentContext(ContractModel):
     )
     tasks: tuple[ExperimentTask, ...] = ()
     edges: tuple[PlanEdge, ...] = ()
+    hypotheses: tuple[ResearchHypothesis, ...] = Field(
+        default=(), max_length=12, exclude_if=lambda value: not value
+    )
+    open_questions: tuple[Annotated[str, Field(min_length=1, max_length=400)], ...] = (
+        Field(default=(), max_length=12, exclude_if=lambda value: not value)
+    )
     conclusions: tuple[str, ...] = ()
     next_steps: tuple[str, ...] = ()
     blockers: tuple[str, ...] = ()

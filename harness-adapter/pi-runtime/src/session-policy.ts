@@ -2,6 +2,7 @@ import { realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExecutionCatalog } from "./context-system.js";
 import type { ObservationRecorder } from "./observability/recorder.js";
 import { isRecord } from "./protocol.js";
 import { inside } from "./workspace-policy.js";
@@ -69,6 +70,7 @@ function notificationScope(details: unknown): keyof typeof scopes | undefined {
 export interface DelegationScope {
   visible: ReadonlySet<string>;
   instructions?: string;
+  discovery?: boolean;
   active: ReadonlySet<string>;
   validate?: (name: string, input: Record<string, unknown>) => string | undefined;
 }
@@ -77,18 +79,20 @@ export function capabilityCeiling(
   allowed: string[] | undefined, echomind = false, recorder?: ObservationRecorder,
   catalog: "legacy" | "shadow" | "focused" = "legacy",
   delegation?: DelegationScope,
+  search?: ExecutionCatalog,
 ) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
     const ceiling = new Set(allowed);
+    search?.install(pi);
     let active = ceiling;
     let scope: keyof typeof scopes | undefined;
     const activate = (next?: keyof typeof scopes, trigger?: unknown) => {
       scope = next;
       active = scope ? new Set(scopes[scope].filter(name => ceiling.has(name))) : new Set(ceiling);
+      const frozen = scope === "report_handoff" || scope === "echomind_resource_repair" ||
+        scope === "echomind_debug_repair" || scope === "plan_preflight";
       if (echomind || catalog === "focused") {
-        const frozen = scope === "report_handoff" || scope === "echomind_resource_repair" ||
-          scope === "echomind_debug_repair" || scope === "plan_preflight";
         if (scope !== "plan_preflight") active.delete("plan_validate");
         if (frozen && active.has("product_versions") && ceiling.has("artifact_read")) {
           active.delete("product_versions");
@@ -108,10 +112,18 @@ export function capabilityCeiling(
       if (delegation) {
         if (scope !== "report_handoff" && ceiling.has("platform_agent")) active.add("platform_agent");
         delegation.active = active;
+        delegation.discovery = !frozen;
       }
       const available = pi.getAllTools().map(tool => tool.name).filter(name =>
         ceiling.has(name) && (!delegation || delegation.visible.has(name)));
-      const enabled = available.filter(name => active.has(name));
+      if (search && ceiling.has("tool_search") && active.has("get_project_assets") && !frozen) {
+        active.add("tool_search");
+      }
+      const eligible = available.filter(name => active.has(name));
+      const enabled = search && active.has("tool_search")
+        ? search.reset(eligible)
+        : eligible;
+      if (search && !active.has("tool_search")) search.reset([]);
       pi.setActiveTools(enabled);
       return { available: available.length, enabled: enabled.length };
     };
@@ -130,8 +142,14 @@ export function capabilityCeiling(
       const counts = activate(preview ? "plan_preflight" : notificationScope(details),
         isRecord(details) ? details.kind : undefined);
       if (echomind) recorder?.toolScope(scope ?? "conversation", counts, catalog);
+      const hint = search?.hint();
+      if (hint) return { systemPrompt: event.systemPrompt + "\n" + hint };
     });
     const validate = (name: string, input: Record<string, unknown>) => {
+      if (name === "inspect_inputs" && input.analysis !== undefined &&
+          (scope === "plan_preflight" || scope === "report_handoff" || scope === "echomind_resource_repair" ||
+            scope === "echomind_debug_repair")) return "Only direct evidence reads in this scope.";
+      if (search?.hidden(name)) return "Load the tool with tool_search first.";
       if (name === "sdk_query" && active.has("studio_task_status") &&
           input.operation === "get_task") return "Use studio_task_status with one bound task reference.";
       if (name === "run_checkpoint_eval" && active.has("eval_inspect") &&
