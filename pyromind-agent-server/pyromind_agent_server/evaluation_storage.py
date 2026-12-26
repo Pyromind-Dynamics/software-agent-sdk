@@ -56,6 +56,9 @@ class PyromindEvaluationStorage(EvaluationStorage):
     the cause logged and kept out of the exception message.
     """
 
+    # Each operation has independent HTTP state and its own staging directory.
+    parallel_evaluation_io = True
+
     def __init__(
         self,
         *,

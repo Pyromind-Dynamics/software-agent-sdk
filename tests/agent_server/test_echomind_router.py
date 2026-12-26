@@ -132,6 +132,7 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "terminal",
         "ask_user",
         "subagent",
+        "platform_agent",
         "set_preparation_plan",
         "validate_workflow_dsl",
         "get_storage_url",

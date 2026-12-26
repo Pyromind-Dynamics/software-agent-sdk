@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import runpy
 from pathlib import Path
 from typing import Literal
@@ -10,7 +11,12 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
-from pyromind_common.platform.paths import platform_skills_root, to_storage_api_path
+from pyromind_common.platform.paths import (
+    WORKSPACE_ROOT,
+    from_storage_api_path,
+    platform_skills_root,
+    to_storage_api_path,
+)
 
 
 VERIFIER = Path(__file__).with_name("_training_verifier.py")
@@ -19,6 +25,145 @@ if not VERIFIER.is_file():
         platform_skills_root()
         / "data-processing/scripts/preparation/verify_training_splits.py"
     )
+
+
+def inspect_training_model(
+    model_path: str, *, mount: str = WORKSPACE_ROOT
+) -> dict[str, object]:
+    """Inspect an approved local HF base without loading weights or model code.
+
+    Template locations are hints. Only the offline processor check at submission
+    determines whether the model can render the training conversations.
+    """
+    root = Path(mount).resolve(strict=True)
+    path = (root / to_storage_api_path(model_path).lstrip("/")).resolve()
+    if not path.is_relative_to(root) or path == root or not path.is_dir():
+        raise ValueError("Expected a mounted model directory")
+
+    def size(name: str) -> int:
+        file = (path / name).resolve()
+        if not file.is_relative_to(root):
+            raise ValueError("Model asset outside the training mount")
+        return file.stat().st_size if file.is_file() else 0
+
+    def metadata(name: str) -> dict:
+        if not 0 < size(name) <= 16 * 1024 * 1024:
+            raise ValueError(f"Missing, empty or oversized model metadata: {name}")
+        data = json.loads((path / name).read_bytes())
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected a JSON object in {name}")
+        return data
+
+    config = metadata("config.json")
+    model_type = config.get("model_type")
+    if not isinstance(model_type, str) or not model_type.strip():
+        raise ValueError("Missing model_type in config.json")
+    for base in ("model.safetensors", "pytorch_model.bin"):
+        if size(base):
+            names = [base]
+            break
+        index = base + ".index.json"
+        if size(index):
+            shards = metadata(index).get("weight_map")
+            if (
+                not isinstance(shards, dict)
+                or not shards
+                or any(
+                    not isinstance(name, str)
+                    or Path(name).name != name
+                    or not name.endswith(Path(base).suffix)
+                    for name in shards.values()
+                )
+            ):
+                raise ValueError(f"Invalid weight_map in {index}")
+            names = sorted(set(shards.values()))
+            break
+    else:
+        raise ValueError("No supported base weights or shard index")
+    weights = {name: size(name) for name in names}
+    if not all(weights.values()):
+        raise ValueError("Missing or empty model weight shard")
+
+    templates = [
+        name for name in ("chat_template.jinja", "chat_template.json") if size(name)
+    ]
+    if not templates and size("tokenizer_config.json"):
+        if metadata("tokenizer_config.json").get("chat_template"):
+            templates.append("tokenizer_config.json")
+    return {
+        "model_path": from_storage_api_path(model_path),
+        "model_type": model_type,
+        "architectures": config.get("architectures", []),
+        "weight_files": len(weights),
+        "weight_bytes": sum(weights.values()),
+        "template_sources": templates,
+    }
+
+
+def estimate_sft_schedule(
+    *,
+    train_rows: int,
+    batch_size: int,
+    grad_accum: int,
+    data_parallel: int,
+    num_epochs: int | float,
+    max_steps: int | None = None,
+    save_steps: int | None = None,
+    target_checkpoints: int | None = None,
+) -> dict[str, int]:
+    """Estimate unpacked SFT updates with partial batches retained each epoch.
+
+    Use the final reader row count and data-parallel replica count, not the
+    number of images or the total number of devices in a sharded model.
+    The trainer and its actual save manifest remain authoritative.
+    """
+    for name, value in (
+        ("train_rows", train_rows),
+        ("batch_size", batch_size),
+        ("grad_accum", grad_accum),
+        ("data_parallel", data_parallel),
+    ):
+        if type(value) is not int or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if (
+        type(num_epochs) not in (int, float)
+        or not math.isfinite(num_epochs)
+        or num_epochs <= 0
+    ):
+        raise ValueError("num_epochs must be finite and positive")
+    if max_steps is not None and type(max_steps) is not int:
+        raise ValueError("max_steps must be an integer")
+    if save_steps is not None and (type(save_steps) is not int or save_steps < 1):
+        raise ValueError("save_steps must be a positive integer")
+    if target_checkpoints is not None and (
+        type(target_checkpoints) is not int or target_checkpoints < 1
+    ):
+        raise ValueError("target_checkpoints must be a positive integer")
+
+    batch = batch_size * grad_accum * data_parallel
+    per_epoch = (train_rows + batch - 1) // batch
+    total = (
+        max_steps
+        if max_steps is not None and max_steps > 0
+        else math.ceil(per_epoch * num_epochs)
+    )
+    result = {
+        "effective_batch_size": batch,
+        "updates_per_epoch": per_epoch,
+        "total_updates": total,
+    }
+    # A chosen evaluation budget is advisory. Preserve an explicit cadence.
+    if save_steps is None and target_checkpoints is not None:
+        save_steps = (total + target_checkpoints - 1) // target_checkpoints
+    if save_steps is not None:
+        periodic, remainder = divmod(total, save_steps)
+        result.update(
+            save_steps=save_steps,
+            periodic_saves=periodic,
+            updates_after_last_interval=remainder,
+            checkpoints_if_final_saved=periodic + int(remainder > 0),
+        )
+    return result
 
 
 def normalized_collator(value: str | None) -> str | None:

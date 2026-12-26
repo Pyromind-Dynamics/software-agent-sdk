@@ -573,9 +573,11 @@ def _check_grpo_training_prompts(
 
 
 def _check_sft_training_data(
-    workflow: dict[str, Any], training_data: TrainingDataSpec | None = None
+    workflow: dict[str, Any],
+    training_data: TrainingDataSpec | None = None,
+    digests: dict[str, str] | None = None,
 ) -> None:
-    _check_training_data(workflow, training_data, grpo=False, digests={})
+    _check_training_data(workflow, training_data, grpo=False, digests=digests or {})
 
 
 def _check_training_data(
@@ -1410,7 +1412,9 @@ def submit_workflow(
                     digests=execution.training_digests if execution else {},
                 )
             else:
-                _check_sft_training_data(workflow, spec)
+                _check_sft_training_data(
+                    workflow, spec, execution.training_digests if execution else None
+                )
     with _submission_phase("inference_storage_validation"):
         _check_inference_storage(client, workflow)
         prepare_receipt = None

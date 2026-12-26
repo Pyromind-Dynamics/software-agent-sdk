@@ -7,6 +7,10 @@ from pydantic import Field
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.execution_policy import CheckpointView
+from pyromind_runtime.domain.storage_paths import (
+    StoragePathError,
+    normalize_workspace_path,
+)
 
 
 TrainBlockStatus = Literal[
@@ -171,6 +175,36 @@ class ExperimentExecutionView(ContractModel):
             and (self.stage_snapshot or {}).get("kind") == "train"
             and self.execution_outputs
         )
+
+    @property
+    def registered_checkpoint_model(self) -> tuple[int, str] | None:
+        """Expose only the model delivered with a verified checkpoint comparison."""
+        comparison = (self.metrics or {}).get("checkpoint_comparison")
+        if (
+            self.role_id != "main"
+            or (self.stage_snapshot or {}).get("kind") != "eval"
+            or self.state != "succeeded"
+            or not self.registered_report_ids
+            or not self.report_evidence_key
+            or not isinstance(comparison, dict)
+        ):
+            return None
+        step = comparison.get("selected_step")
+        model = comparison.get("selected_model")
+        if (
+            type(step) is not int
+            or step <= 0
+            or not isinstance(model, str)
+            or model not in self.delivery_outputs.values()
+            or not model.isprintable()
+        ):
+            return None
+        try:
+            if normalize_workspace_path(model) != model:
+                return None
+        except StoragePathError:
+            return None
+        return step, model
 
     @property
     def registered_report_ids(self) -> tuple[str, ...]:

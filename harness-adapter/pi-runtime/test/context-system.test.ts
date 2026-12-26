@@ -51,7 +51,9 @@ test("search never widens the current stage and loaded definitions expire on the
   start({ messageType: "custom", message: { customType: "pyromind.external_task",
     details: { kind: "report_handoff" } } });
   assert(!active.includes("tool_search"));
-  assert(active.includes("get_storage_url"));
+  assert(!active.includes("get_storage_url"));
+  assert.equal(call({ toolName: "get_storage_url", input: { paths: ["#echomind-report=v1"] } }).block, true);
+  assert(active.includes("read"));
   assert.equal(call({ toolName: "tool_search", input: {} }).block, true);
 });
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from statistics import median
 
 
 @dataclass(frozen=True)
@@ -12,6 +13,7 @@ class ScriptGate:
     step: int | None = None
     script: str | None = None
     dataset: str | None = None
+    preflight: dict | None = None
     reason: str | None = None
 
 
@@ -86,11 +88,35 @@ def checkpoint_gate(
         expected = proof.get("expected_sample_ids_sha256")
         if expected and expected != proof.get("verified_sample_ids_sha256"):
             continue
+        if "scoring_proof" in proof:
+            evidence = proof["scoring_proof"]
+            execution = proof.get("verified_execution")
+            if (
+                not isinstance(evidence, dict)
+                or not isinstance(execution, dict)
+                or evidence.get("execution") != execution
+                or execution.get("run_id") != proof["run_id"]
+                or execution.get("step") != row["step"]
+                or execution.get("training_run") != row["training_run"]
+                or execution.get("stage") != row["node"]
+                or execution.get("checkpoint") != row["checkpoint"]
+                or execution.get("model_path") != row["config"].get("model_path")
+                or evidence.get("script_sha256") != checksum
+                or evidence.get("dataset_sha256") != proof.get("dataset_sha256")
+                or evidence.get("num_samples") != proof.get("expected_sample_count")
+                or evidence.get("sample_ids_sha256") != expected
+                or not evidence.get("metrics_sha256")
+            ):
+                continue
         # An explicitly authorized repair of a failed step must be allowed
         # to replace that step's script, but is not reusable until verified.
         if repair and current["attempt"] > 1:
             return ScriptGate()
-        return ScriptGate(script=checksum, dataset=proof.get("dataset_sha256"))
+        return ScriptGate(
+            script=checksum,
+            dataset=proof.get("dataset_sha256"),
+            preflight=proof.get("preflight"),
+        )
     if leader["status"] == "failed":
         # Allow an explicit repair from a legacy group with multiple failures.
         leader = next(
@@ -110,3 +136,47 @@ def checkpoint_gate(
         if leader["status"] == "failed"
         else "awaiting_checkpoint_script_verification",
     )
+
+
+def checkpoint_poll_interval(progress: list[dict], phase: str, now: float) -> float:
+    """Shorten fallback polling only near a likely handoff, within this watch."""
+    durations: dict[tuple, list[float]] = {}
+    waiting = set()
+    active = []
+    for event in progress:
+        scope = (event["training_run"], event["stage"])
+        age = now - event["started_at"]
+        if (
+            event["phase"] == "pilot"
+            and event["status"] == "waiting"
+            and 0 <= age <= 120
+        ):
+            waiting.add((*scope, event["pilot_step"]))
+        if event["phase"] != phase:
+            continue
+        if event["status"] == "completed" and event["ended_at"]:
+            duration = event["ended_at"] - event["started_at"]
+            if duration > 0:
+                durations.setdefault(scope, []).append(duration)
+        elif (
+            event["status"] == "running"
+            and age >= 0
+            and (phase != "merge" or event.get("reason") == "model_merge")
+        ):
+            active.append((scope, event["step"], age))
+
+    for scope, step, age in active:
+        if phase == "execution" and (*scope, step) in waiting:
+            return 7.5
+        # First LoRA merge has no history. The initial 60–120s window only
+        # controls polling, never declares a model or a Run ready.
+        history = durations.get(scope)
+        if history:
+            estimate = median(history[-3:])
+        elif phase == "merge":
+            estimate = 90
+        else:
+            continue
+        if abs(estimate - age) <= 30:
+            return 7.5
+    return 15.0

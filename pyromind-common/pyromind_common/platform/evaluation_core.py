@@ -27,7 +27,7 @@ from pydantic import (
 )
 
 from pyromind_common.platform.paths import to_agent_storage_path, to_storage_api_path
-from pyromind_common.platform.token_budget import check_token_budget
+from pyromind_common.platform.token_budget import InitImageBatch, check_token_budget
 from pyromind_common.platform.workflow_replay import render_workflow_template
 
 
@@ -507,7 +507,12 @@ def inference_command_template(definition: dict[str, Any], output_dir: str) -> s
 
 
 def build_inference_dsl(
-    definition: dict[str, Any], output_dir: str, run_id: str, files: _InferenceFiles
+    definition: dict[str, Any],
+    output_dir: str,
+    run_id: str,
+    files: _InferenceFiles,
+    *,
+    init_batch: InitImageBatch | None = None,
 ) -> str:
     options = definition["inference"]
     config = EvaluationConfig.model_validate(definition["evaluation_config"])
@@ -529,6 +534,7 @@ def build_inference_dsl(
         capacity=options.get("max_model_len"),
         reserve=config.generation.max_tokens,
         instruction=config.task_prompt or "",
+        init_batch=init_batch,
     )
     output = to_agent_storage_path(output_dir, field="output_dir")
     command = render_workflow_template(

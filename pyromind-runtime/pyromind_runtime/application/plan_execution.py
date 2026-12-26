@@ -1276,9 +1276,35 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
         )
     if any(t.kind == "train_run" for t in tasks):
         notes.append(
-            "Use sdk_query(context) project_task_out_id_args with "
-            "task_kind='workflow_run'. Verify the approved model path and "
-            "resolved_training_splits. Omit absent val. Check bound Reward if present."
+            "Train: use project_task_out_id(**execution['project_task_out_id_args']) "
+            "from sdk_query(context) for the current attempt in platform mode. "
+            "The keywords are project_id, task_id, attempt, task_kind='workflow_run'. "
+            "train_run is a plan kind. plan_task_id belongs to studio_task_status. "
+            "For a managed Train, reuse checkpoint_watch.directory if registered. "
+            "Otherwise use checkpoint_watch.suggested_directory for Watch and "
+            "Train output_path unless a different output was specified. Never "
+            "copy paths from previous training runs. "
+            "Managed LoRA needs ModelConfigBuilderNode.model_path set directly "
+            "to the approved, verified /workspace/ model directory. Registry IDs "
+            "and download node outputs cannot be merged. For the approved Init "
+            "base, use baseline_model_path from sdk_query(context) when present. "
+            "Verify identity and weights with inspect_training_model(model_path) "
+            "from pyromind_common.platform.training_data in sdk_local. Avoid "
+            "handwritten file checks. Never require chat_template.jinja. "
+            "Submission checks the offline processor on actual vision inputs. "
+            "Preserve the approved plan and check bound Reward if present. "
+        )
+    if any(t.training_data for t in tasks):
+        notes.append(
+            "Use only resolved_training_splits for Train reader paths. "
+            "The SDK compares sdk_rechecks entries against approved bytes during "
+            "submission. Do not repeat full scans or hard-code digests. If needed "
+            "read dataset_sha256 and evaluation_config.task_prompt directly from "
+            "baseline_manifest_path. A fallback prompt is not a template for "
+            "mapped messages. Check their roles and order separately. "
+            "When val is absent, omit val_data_path. training_validation is the "
+            "Watch input and may contain no answers. On a fresh canvas write "
+            "the DSL first; read an old workflow.py only if known to exist. "
         )
     if any(t.kind == "analysis" and t.report_output for t in tasks):
         notes.append("Supply evidence_paths as pending until report registration.")

@@ -7,10 +7,12 @@ import base64
 import hashlib
 import json
 import sys
+from collections import deque
 from collections.abc import Callable
-from functools import cache
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from string import Formatter
+from threading import Lock
 
 
 try:
@@ -1135,6 +1137,26 @@ def record_identity(aliases: set[str], row: dict, fields: dict[str, str]) -> str
     return "text:" + digest(prompts)
 
 
+def _ordered_training_rows(path: Path, read: Callable, *, parallel: bool):
+    """Keep validation and errors in manifest order, with bounded I/O ahead."""
+    if not parallel:
+        for row in rows(path):
+            yield row, None
+        return
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pending = deque()
+        try:
+            for row in rows(path):
+                pending.append((row, pool.submit(read, row)))
+                if len(pending) >= 8:
+                    yield pending.popleft()
+        except (OSError, ValueError):
+            # Deliver any earlier invalid media before a later JSON error.
+            yield from pending
+            raise
+        yield from pending
+
+
 def verify_existing_splits(
     splits: dict[str, Path],
     mount: Path,
@@ -1173,13 +1195,26 @@ def verify_existing_splits(
     media_fingerprints: dict[str, str] = {}
     summary = {}
 
-    @cache
+    # Coalesce concurrent reads of a shared image. Release the registry
+    # lock during remote I/O and keep locks only for in-flight paths.
+    registry = Lock()
+    in_flight = {}
+
     def image_sha(path: Path) -> str:
-        if path.stat().st_size == 0:
-            raise ValueError(f"Empty image: {path}")
-        sha = decoded_image_sha(path) if decode_images else file_sha(path)
-        media_fingerprints[path.relative_to(mount).as_posix()] = sha
-        return sha
+        key = path.relative_to(mount).as_posix()
+        with registry:
+            if key in media_fingerprints:
+                return media_fingerprints[key]
+            lock = in_flight.setdefault(key, Lock())
+        with lock:
+            if key not in media_fingerprints:
+                if path.stat().st_size == 0:
+                    raise ValueError(f"Empty image: {path}")
+                sha = decoded_image_sha(path) if decode_images else file_sha(path)
+                with registry:
+                    media_fingerprints[key] = sha
+                    del in_flight[key]
+            return media_fingerprints[key]
 
     for split, path in splits.items():
         if not path.is_absolute() or not path.is_relative_to(mount):
@@ -1187,31 +1222,44 @@ def verify_existing_splits(
         fingerprint = file_sha(path)
         count = 0
         column_types: dict[tuple[str, ...], str] = {}
+
+        def read(
+            row: dict, base: Path = path.parent
+        ) -> tuple[dict[str, str], set[str]]:
+            fields = train_fields
+            if fields is None:
+                fields = (
+                    {}
+                    if "messages" in row
+                    else {
+                        "user_prompt_field": prompt_field,
+                        "assistant_response_field": answer_field,
+                        **({"image_field": "images"} if "images" in row else {}),
+                    }
+                )
+            aliases = read_training_row(
+                row,
+                base,
+                mount,
+                image_sha,
+                fields,
+                message_media=message_media,
+            )
+            return fields, aliases
+
+        parallel = decode_images and (
+            train_fields is None
+            or "image_field" in train_fields
+            or "messages_field" in train_fields
+        )
+        stream = _ordered_training_rows(path, read, parallel=parallel)
         try:
-            for count, row in enumerate(rows(path), 1):
+            for count, (row, future) in enumerate(stream, 1):
                 if count == 1:
                     columns = tuple(row)
                 for name in columns:
                     check_train_column_types(row.get(name), (name,), column_types)
-                fields = train_fields
-                if fields is None:
-                    fields = (
-                        {}
-                        if "messages" in row
-                        else {
-                            "user_prompt_field": prompt_field,
-                            "assistant_response_field": answer_field,
-                            **({"image_field": "images"} if "images" in row else {}),
-                        }
-                    )
-                aliases = read_training_row(
-                    row,
-                    path.parent,
-                    mount,
-                    image_sha,
-                    fields,
-                    message_media=message_media,
-                )
+                fields, aliases = future.result() if future is not None else read(row)
                 identity = record_identity(aliases, row, fields)
                 if allow_train_oversampling and split == "train":
                     # Earlier messages are part of record_identity. Compare only
@@ -1243,6 +1291,8 @@ def verify_existing_splits(
                 overlap.observe(aliases, split, disjoint=split_unit == "media")
         except (OSError, ValueError) as exc:
             raise ValueError(f"{split} ({path.name}) row {count or 1}: {exc}") from exc
+        finally:
+            stream.close()
         if count == 0:
             raise ValueError(f"{split} contains no records: {path}")
         summary[split] = {"file": str(path), "n_records": count, "sha256": fingerprint}

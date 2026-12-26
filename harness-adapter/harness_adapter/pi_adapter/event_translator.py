@@ -181,6 +181,14 @@ def translate_runner_event(frame: dict[str, Any]) -> tuple[HarnessEvent, ...]:
             "operation_id": tool_operation_id(payload, common["turn_id"]),
             "name": payload.get("tool_name") or "tool",
             "output": _content(payload.get("content"), kind=kind),
+            # Runner envelope only. Tool-supplied details never suppress a span.
+            **(
+                {"observed_tool": label}
+                if kind in {"tool.completed", "tool.failed"}
+                and isinstance(label := payload.get("observed_tool"), str)
+                and 0 < len(label) <= 128
+                else {}
+            ),
             "details": payload.get("details")
             if isinstance(payload.get("details"), dict)
             or payload.get("details") is None

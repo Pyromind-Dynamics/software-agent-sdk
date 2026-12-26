@@ -9,6 +9,8 @@ from pyromind_runtime.domain.task_correlation import TaskOrigin
 class ExecutionTrace:
     trace_id: str
     parent_span_id: str
+    stage_kind: str | None = None
+    trace_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

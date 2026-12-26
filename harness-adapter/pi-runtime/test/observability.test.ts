@@ -11,6 +11,7 @@ import {
   classifyHookResult,
   redact,
 } from "../src/observability/recorder.js";
+import { reportLabel, turnLabel, workflowToolMetrics } from "../src/observability/echomind-names.js";
 import { recordFinalProviderPayload } from "../src/pi-session.js";
 import { createSecretRedactor, generationOutput } from "../src/observability/langfuse-plugin.js";
 
@@ -86,6 +87,31 @@ test("hook results classify no-op, modification and blocking", () => {
   assert.equal(classifyHookResult(null), "no_operation");
   assert.equal(classifyHookResult({ isError: true }), "modified");
   assert.equal(classifyHookResult({ block: true, reason: "repeat" }), "blocked");
+});
+
+test("completion review spans preserve stage, timing and outcome without replaying the transcript", async () => {
+  const capture = await recorder("review");
+  const root = startObservation("review-root");
+  capture.begin("notification");
+  capture.attach(root, "eval");
+  const finish = capture.beginCompletionReview("model", 27);
+  finish("continue");
+  finish("error");
+  capture.beginCompletionReview("registered_report")("settle");
+  capture.beginCompletionReview("model", 28)("error");
+  await capture.finish();
+  root.end();
+  const spans = exporter.getFinishedSpans().filter(span =>
+    span.parentSpanContext?.spanId === root.otelSpan.spanContext().spanId && span.name === "Eval · Completion Review");
+  assert.equal(spans.length, 3);
+  assert.deepEqual(spans.map(span => JSON.parse(String(span.attributes["langfuse.observation.input"]))), [
+    { source: "model", message_count: 27 }, { source: "registered_report" }, { source: "model", message_count: 28 },
+  ]);
+  assert.deepEqual(spans.map(span => {
+    const output = JSON.parse(String(span.attributes["langfuse.observation.output"]));
+    assert.ok(output.elapsed_ms >= 0);
+    return output.decision;
+  }), ["continue", "settle", "error"]);
 });
 
 test("hook wrappers preserve results, execution count and original exceptions", async () => {
@@ -311,4 +337,116 @@ test("artifact snapshots distinguish missing files and unsupported binary conten
   assert.ok(saved.some(text => text.includes('"exists":false')));
   assert.ok(saved.some(text => text.includes('"content_omitted":"unsupported_binary_or_partial_utf8"')));
   assert.ok(saved.some(text => text.includes('"gap_reasons":["artifact_content_unsupported"]')));
+});
+
+test("EchoMind labels distinguish stages, handoffs and Eval recovery without including free text", () => {
+  const cases = [
+    ["baseline_analysis", "init", "Init", "Baseline Report"], ["dataset_analysis", "dataset", "Dataset", "Data Quality Report"],
+    ["train_analysis", "train", "Train", "Training Report"], ["evaluation_analysis", "eval", "Eval", "Evaluation Report"],
+  ];
+  for (const [role, stage_kind, stage, report] of cases) {
+    assert.deepEqual(reportLabel(role, "private-id"), { stage_kind, name: `${stage} · ${report}` });
+    for (const [kind, action] of [["project_start", "Start Task"], ["project_continue", "Continue Task"],
+      ["report_handoff", "Report Interpretation"], ["workflow_run", "Completion Callback"]]) {
+      const details = { kind, stage_kind, status: "succeeded", task_id: "secret" };
+      assert.equal(turnLabel("manager", details).name, `${stage} · ${action}`);
+    }
+  }
+  assert.equal(reportLabel("checkpoint_summary", "train").name, "Eval · Checkpoint Comparison");
+  assert.equal(turnLabel("manager", {kind: "preparation_eval_failure"}).stage_kind, "init");
+  assert.equal(turnLabel("manager", {kind: "evaluation_failure"}).stage_kind, "eval");
+  assert.equal(turnLabel("manager", {kind: "preparation_review"}).stage_kind, "preparation");
+  assert.equal(turnLabel("manager", {stage_kind: "train"}, true).name, "Train · Resume Interrupted Turn");
+  assert.equal(turnLabel("chat", undefined).stage_kind, "chat");
+  assert.equal(reportLabel("__proto__", "secret").name, "Experiment · Stage Report");
+  assert.equal(turnLabel("manager", {kind: "secret", stage_kind: "__proto__"}).name, "Project · Task Notification");
+});
+
+test("EchoMind workflow actions are bounded and report their own stage", async () => {
+  const { toolLabel, generationLabel } = await import("../src/observability/echomind-names.js");
+  const cases = [
+    ["terminal", {command: "from x import submit_validated_workflow; submit_validated_workflow(secret)"}, "Preparation · Submit Platform Workflow"],
+    ["terminal", {command: "python public_data/private/submit_init.py"}, "Init · Submit Platform Workflow"],
+    ["terminal", {command: "python -m pyromind_common.platform.dataset_scan folder --preview"}, "Dataset · Preview Dataset Manifests"],
+    ["terminal", {command: "print(preview_jsonl_schemas(root, files))"}, "Dataset · Preview Dataset Manifests"],
+    ["terminal", {command: "inspect_training_model('/workspace/private/init/base')"}, "Train · Inspect Base Model Weights"],
+    ["terminal", {command: "audit_image_splits(private_arguments)"}, "Dataset · Audit Data Splits"],
+    ["terminal", {command: "python -m pyromind_common.platform.dataset_scan t --validation v"}, "Dataset · Audit Data Splits"],
+    ["grep", {path:".agents/skills", pattern:"secret"}, "Preparation · Search Skill Guides"],
+    ["ls", {path:".agents/skills/"}, "Preparation · List Skill Files"],
+    ["find", {path:"knowledge/nodes"}, "Preparation · Discover Workflow Nodes"],
+    ["read", {path:"knowledge/nodes/LoraConfigBuilderNode/LoraConfigBuilderNode.md"}, "Preparation · Read LoRA Configuration Schema"],
+    ["read", {path:"knowledge/nodes/secret/a.md"}, "Preparation · Read Workflow Node Schema"],
+    ["read", {path:".agents/skills/training-resource-config/references/decision-rules.md"}, "Preparation · Read Resource Selection Rules"],
+    ["read", {path:".agents/skills/inference-evaluation/references/rubric-authoring.md"}, "Preparation · Read Scoring Rules"],
+    ["read", {path:"public_data/init/runs/private/evaluation_config.json"}, "Init · Read Inference Configuration"],
+    ["read", {path:"public_data/init/runs/private/report.json"}, "Init · Read Baseline Report"],
+    ["read", {path:"public_data/init/runs/private/predictions.jsonl"}, "Init · Inspect Baseline Predictions"],
+    ["ask_user", {questions:[{id:"task_base_model"}]}, "Preparation · Select Base Model"],
+    ["set_preparation_plan", {}, "Plan · Save Training Plan"],
+    ["sdk_query", {operation:"get_node_info"}, "Preparation · Inspect Workflow Nodes"],
+    ["sdk_query", {operation:"iteration_baseline"}, "Reward · Check Baseline Binding"],
+    ["sdk_query", {operation:"checkpoint_status"}, "Eval · Check Checkpoint Progress"],
+    ["terminal", {command:"stage_prediction_init(credential)"}, "Init · Build Evaluation Workflow"],
+    ["get_available_gpu", {purpose:"eval"}, "Eval · Check GPU Availability"],
+    ["get_available_gpu", {purpose:"evaluation"}, "Eval · Check GPU Availability"],
+    ["run_checkpoint_eval", {operation:"watch"}, "Eval · Register Checkpoint Watch"],
+    ["training_analysis", {}, "Train · Inspect Training Metrics"],
+    ["training_analysis", {operation:"artifacts"}, "Train · Inspect Training Artifacts"],
+    ["record_plan_task", {business_status:"pending"}, "Plan · Record Pending Task"],
+    ["record_plan_task", {business_status:"completed"}, "Preparation · Record Task Completion"],
+    ["terminal", {command:"cat public_data/workflowPLAN.json"}, "Plan · Read Task Ledger"],
+    ["review_iteration_reward", {}, "Reward · Review Iteration Examples"],
+    ["record_plan_task", {business_status:"waiting_platform"}, "Preparation · Register Platform Task"],
+    ["__proto__", {path:"/private/SECRET"}, "Preparation · Run Project Tool"],
+  ] as const;
+  for (const [name, args, expected] of cases) {
+    assert.equal(toolLabel("preparation", name, args).name, expected);
+    assert.equal(generationLabel("preparation", [{type:"toolCall", name, arguments:args}]).name, expected+" Decision");
+  }
+  assert.equal(generationLabel("train", [], "error").name, "Train · Model Request Failure");
+  assert.equal(generationLabel("chat", [], "stop").name, "Chat · Compose Response");
+});
+
+
+test("only recorded EchoMind tools mark their own product event, in either subscriber order", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-observed-"));
+  const capture = new ObservationRecorder({
+    conversationId: "product", directory, snapshot: {}, secrets: [], echoMindProfile: "manager",
+  });
+  const root = startObservation("Train · Start Task");
+  const label = "Train · Validate Workflow";
+  capture.begin("r1"); capture.attach(root);
+  for (const after of [true, false]) {
+    const tool = root.startObservation(label, {}, { asType: "tool" });
+    capture.toolStarted("id", tool, label);
+    assert.equal(capture.takeToolAction("other"), undefined);
+    if (after) capture.toolEnded("id");
+    assert.equal(capture.takeToolAction("id"), label);
+    if (!after) capture.toolEnded("id");
+    assert.equal(capture.takeToolAction("id"), undefined);
+    tool.end();
+    capture.toolStarted("closed", tool, label);
+    assert.equal(capture.takeToolAction("closed"), undefined);
+  }
+  const old = root.startObservation(label, {}, { asType: "tool" });
+  capture.toolStarted("old", old, label);
+  capture.begin("r2");
+  assert.equal(capture.takeToolAction("old"), undefined);
+  old.end(); root.end();
+});
+test("workflow tool metrics retain counters without raw prompts, exit text or unrelated timings", () => {
+  const counters = workflowToolMetrics("terminal", {}, {exitCode:1, password:"private"},
+    "Workflow submission: platform_create completed in 2.7s\nWorkflow submission: training_data_validation failed after 8.2s\nprivate",true);
+  assert.deepEqual(counters,{exit_code:1, platform_create_ms:2700,training_data_validation_ms:8200, failed_phase:"training_data_validation"});
+  assert.deepEqual(workflowToolMetrics("ask_user", {questions:[{options:["private","B"]}]},
+    {user_input:{status:"answered",answer:"private"}}, "",false),{question_count:1,option_count:2,answered:true});
+  assert.deepEqual(workflowToolMetrics("validate_workflow_dsl", {}, {errors:["private"],warnings:[],valid:false}, "",false),
+    {error_count:1,warning_count:0,valid:false});
+  assert.deepEqual(workflowToolMetrics("run_checkpoint_eval", {operation:"watch",gpu_count:1},
+    {managed:true}, "",false), {gpu_count:1,managed:true});
+  assert.deepEqual(workflowToolMetrics("get_available_gpu", {wait_for_available:true},
+    {gpu_probes:1}, "",false), {probe_count:1,wait_for_available:true});
+  assert.deepEqual(workflowToolMetrics("set_preparation_plan", {plan:{tasks:[{},{}],stages:[{}]}},
+    {revision:3,approval_required:true},"",false), {task_count:2,stage_count:1,revision:3,approval_required:true});
 });

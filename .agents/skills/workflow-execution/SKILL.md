@@ -8,12 +8,19 @@ description: Formally run an existing Pyromind Storage workflow and follow its t
 Use `public_data/workflow_canvas/workflow.py` for the generated canvas, or the
 actual `/workspace/.../workflow.py` Storage path.
 
-Use an existing receipt first. When a status check is needed, use
-`studio_task_status(plan_task_id="train")` with the actual plan task ID, or
-pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
+Use an existing receipt first. For managed Eval or checkpoint selection,
+use `sdk_query(operation="checkpoint_status")` alone. A selection plan node
+does not have a separate Studio task. Never query that node via
+`studio_task_status`. For a submitted training execution, use
+`studio_task_status(plan_task_id="train")` with the actual bound execution
+task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
 `operation="get_task"` and a bound Studio ID. Never resubmit on lookup failure.
 
 1. For managed LoRA, verify the approved base weights in Storage first.
+   When reusing Init, take its mounted path from `sdk_query(context).baseline_model_path`
+   if present. Use [the model inspection helper](references/submission-context.md)
+   in `sdk_local` to check identity and weights. Never require a specific template
+   filename. Submission checks the offline processor with actual vision inputs.
    Set ModelConfigBuilderNode.model_path directly to that /workspace/ directory.
    A registry ID or download edge cannot serve as the fixed base for merging.
    Call `validate_workflow_dsl` on the intended DSL. Keep the same `dsl_path`
@@ -23,9 +30,16 @@ pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
 2. For each EchoMind Train attempt, register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
    before submission and confirm `managed=true`. Fix any rejected binding first.
    This includes Frozen Reward. Use the same validation dataset as Prepare Init.
-   Check sdk_query(context).executions[].checkpoint_watch. For explicit mode
+   Check sdk_query(context).executions[].checkpoint_watch. Reuse a registered
+   directory. For a new Watch, prefer suggested_directory unless the output
+   path was specified. Keep Train output_path identical to the accepted
+   checkpoint_directory. Never reuse a model discovered during input search.
+   For explicit mode
    use training_run, directory, recipe, rubric, gpu_product and the approved
    verification data. Standard GT selection uses its verified labels and metric.
+   If input prompts were adapted, distinguish the frozen Init instructions
+   from the original annotation text in the rubric. Bind labels by the
+   approved keys and ordered media. Preserve any required text equality.
    Only a scored Init with frozen Reward supports the short form.
    Before large writes check free space on the output mount. If insufficient,
    report the path and available space. Never delete existing artifacts.
@@ -43,6 +57,8 @@ pass one bound `studio_task_id`. In older catalogs use `sdk_query` with
    `get_project_assets` when available to reuse verified inputs and results.
    For active Project tasks, use `record_plan_task` separately from terminal
    submission. Record the attempt before submission and status afterward.
+   For Train and Eval omit `verified_outputs`, including `final_model`. Put
+   evidence in `evidence_paths` and let Runtime register models and reports.
    Runtime binds task IDs from receipts. Only legacy sessions without this
    tool need write/edit on the conversation's `public_data/workflowPLAN.json`.
    If recording fails, retry the ledger update without resubmitting the job.
@@ -57,6 +73,12 @@ For training, compare a record from each bound split with the selected loader’
 configured fields, including any reference field it reads. For flat Vision
 training, verify images in the final bound train/validation
 manifests using the training mount before submission.
+For reviewed data, the SDK already revalidates the files and media named by
+`sdk_rechecks` against the active plan. Reuse that check. Never copy hashes from
+tool output into generated code. Read `baseline_manifest_path` if an additional
+check needs Init's `dataset_sha256` or `evaluation_config.task_prompt`.
+Compare mapped system and user messages by role, preserving exact text. A
+fallback instruction need not be the two messages joined together.
 
 ## Submit the validated workflow
 

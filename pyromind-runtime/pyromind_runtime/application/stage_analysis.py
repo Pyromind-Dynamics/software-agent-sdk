@@ -209,6 +209,65 @@ def ready_stage_analyses(
     return jobs
 
 
+def verified_training_facts(
+    job: StageAnalysisJob,
+    executions: tuple[ExperimentExecutionView, ...],
+    tasks: tuple[ExternalTaskState, ...],
+    progress: list[dict],
+    cluster: str | None,
+) -> list[JsonObject]:
+    """Bind runtime evidence even when a model-only delivery has no metrics."""
+    if job.role != "train_analysis" or not cluster:
+        return []
+    successful = {
+        item.task_id
+        for item in tasks
+        if item.kind == "workflow_run"
+        and item.x_cluster == cluster
+        and item.status == "succeeded"
+    }
+    facts = []
+    for run in executions:
+        if (
+            run.run_id not in job.run_ids
+            or run.project_id != job.project_id
+            or run.plan_sequence != job.plan_sequence
+            or run.stage_id != job.stage_id
+            or run.role_id != "main"
+            or run.state != "succeeded"
+            or run.platform_task_id not in successful
+        ):
+            continue
+        # The final checkpoint may still be merging when Train closes. Count
+        # each step once, even if more than one Eval stage observes the merge.
+        ready: set[int] = set()
+        preparing: set[int] = set()
+        for row in progress:
+            step = row.get("step")
+            if (
+                row.get("training_run") != run.run_id
+                or row.get("phase") != "merge"
+                or type(step) is not int
+                or step < 0
+            ):
+                continue
+            if row.get("status") == "completed":
+                ready.add(step)
+            elif row.get("status") in {"waiting", "running"}:
+                preparing.add(step)
+        facts.append(
+            {
+                "platform_task_id": run.platform_task_id,
+                "platform_status": "succeeded",
+                "observed_checkpoints": len(ready | preparing),
+                "observed_ready_checkpoints": len(ready),
+                "observed_preparing_checkpoints": len(preparing - ready),
+                "ready_steps": sorted(ready)[:128],
+            }
+        )
+    return facts
+
+
 def stage_analysis_evidence(
     job: StageAnalysisJob,
     versions: Versions,
@@ -276,6 +335,10 @@ def validate_stage_analysis(
     ]
     quantities = re.compile(r"\d+(?:\.\d+)?", re.ASCII)
     source_numbers = {value for text in texts for value in quantities.findall(text)}
+    if isinstance(training := evidence.get("verified_training"), list):
+        for row in training:
+            if isinstance(row, dict):
+                source_numbers.update(quantities.findall(json.dumps(row)))
     for sentence in (result.summary, *result.findings):
         if set(quantities.findall(sentence)) - source_numbers:
             raise ValueError("Stage analysis contains numbers absent from the evidence")

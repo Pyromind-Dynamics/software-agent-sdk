@@ -11,10 +11,13 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from functools import cache
 from importlib import import_module
 from importlib.util import find_spec
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +52,46 @@ def _processor_pythons() -> Iterator[str]:
             yield python
 
 
+@dataclass
+class InitImageBatch:
+    """Evidence for sizing a new batch without a second pass over its images."""
+
+    rows: int = 0
+    max_tokens: int | None = None
+    _layout: tuple | None = field(default=None, init=False, repr=False)
+    _uniform: bool = True
+
+    def observe(self, messages: list[dict], shapes: list[tuple[int, int]]) -> None:
+        self.rows += 1
+        if not shapes or not self._uniform:
+            self._uniform = False
+            return
+
+        # Compare actual text and ordered dimensions. Equal character or pixel
+        # counts alone do not establish an equal processor input length.
+        def text(message: dict):
+            content = message["content"]
+            if isinstance(content, str):
+                return content
+            return tuple(part.get("text") for part in content)
+
+        layout = (tuple(shapes), tuple((m["role"], text(m)) for m in messages))
+        if self._layout is None:
+            self._layout = layout
+        elif layout != self._layout:
+            self._uniform = False
+
+    @property
+    def fits_eight_requests(self) -> bool:
+        return (
+            self.rows >= 128
+            and self._uniform
+            and self._layout is not None
+            and self.max_tokens is not None
+            and 0 < self.max_tokens <= 4096
+        )
+
+
 def check_token_budget(
     *,
     stage: str,
@@ -60,6 +103,7 @@ def check_token_budget(
     prompt_limit: int | None = None,
     instruction: str = "",
     mount: str = "/workspace",
+    init_batch: InitImageBatch | None = None,
 ) -> None:
     """Require processor measurements for image inputs with a local model."""
     if capacity and reserve >= capacity:
@@ -85,7 +129,7 @@ def check_token_budget(
             or fields.get("messages_field")
         )
     ):
-        request["samples"] = list(_samples(request))
+        request["samples"] = list(_samples(request, init_batch))
     require_measurement = bool(model) and any(
         vision for _, _, _, vision in request.get("samples", ())
     )
@@ -160,6 +204,9 @@ def check_token_budget(
                 "sequence limits before submitting."
             )
 
+    if init_batch is not None and measurements:
+        init_batch.max_tokens = max(row[2] for row in measurements) + reserve
+
 
 def _messages(row: dict, spec: dict) -> list[dict]:
     fields = spec["fields"]
@@ -199,7 +246,12 @@ def _messages(row: dict, spec: dict) -> list[dict]:
     return messages
 
 
-def _prepare(messages: list[dict], dataset: Path, spec: dict) -> tuple[int, int, int]:
+def _prepare(
+    messages: list[dict],
+    dataset: Path,
+    spec: dict,
+    shapes: list[tuple[int, int]] | None = None,
+) -> tuple[int, int, int]:
     """Rank by text, total pixels and image count, never infer tokens from bytes."""
     chars = pixels = count = 0
     fields = spec["fields"]
@@ -244,6 +296,8 @@ def _prepare(messages: list[dict], dataset: Path, spec: dict) -> tuple[int, int,
                 image = str(path)
             with Image.open(source) as info:
                 pixels += info.width * info.height
+                if shapes is not None:
+                    shapes.append(info.size)
                 if evaluation:
                     info.verify()
             count += 1
@@ -252,7 +306,44 @@ def _prepare(messages: list[dict], dataset: Path, spec: dict) -> tuple[int, int,
     return chars, pixels, count
 
 
-def _samples(spec: dict) -> Iterator[tuple[str, int, list[dict], bool]]:
+def _ranked_rows(
+    path: Path,
+    spec: dict,
+    rows: Iterator[tuple[int, str]],
+    *,
+    track_shapes: bool = False,
+) -> Iterator[tuple[int, list[dict], tuple[int, int, int], list[tuple[int, int]]]]:
+    def read(item: tuple[int, str]):
+        line, raw = item
+        try:
+            messages = _messages(json.loads(raw), spec)
+            shapes: list[tuple[int, int]] = []
+            sizes = _prepare(messages, path, spec, shapes if track_shapes else None)
+            return line, messages, sizes, shapes
+        except (KeyError, TypeError, ValueError, OSError, SyntaxError) as exc:
+            raise ValueError(f"{spec['stage']} {path} line {line}: {exc}") from exc
+
+    # The first row initializes the inference reader (runpy) on this thread.
+    # Only overlap file IO for explicit image columns. Keep inline messages
+    # serial, stream bounded batches and choose ties/errors in source order.
+    first = next(rows, None)
+    if first is None:
+        return
+    yield read(first)
+    fields = spec["fields"]
+    if fields.get("messages_field") or not (
+        fields.get("media_field") or fields.get("image_field")
+    ):
+        yield from map(read, rows)
+        return
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        while batch := list(islice(rows, 8)):
+            yield from workers.map(read, batch)
+
+
+def _samples(
+    spec: dict, init_batch: InitImageBatch | None = None
+) -> Iterator[tuple[str, int, list[dict], bool]]:
     root = Path(spec["mount"])
     for name, limit in spec["datasets"].items():
         path = Path(name).resolve(strict=True)
@@ -261,24 +352,19 @@ def _samples(spec: dict) -> Iterator[tuple[str, int, list[dict], bool]]:
         if not path.is_relative_to(root) or not path.is_file():
             raise ValueError("Expected a mounted dataset")
         longest = {}
-        seen = 0
         with path.open(encoding="utf-8-sig") as stream:
-            for line, raw in enumerate(stream, 1):
-                if not raw.strip():
-                    continue
-                try:
-                    messages = _messages(json.loads(raw), spec)
-                    sizes = _prepare(messages, path, spec)
-                except (KeyError, TypeError, ValueError, OSError, SyntaxError) as exc:
-                    raise ValueError(
-                        f"{spec['stage']} {path} line {line}: {exc}"
-                    ) from exc
+            rows = ((n, raw) for n, raw in enumerate(stream, 1) if raw.strip())
+            for line, messages, sizes, shapes in _ranked_rows(
+                path,
+                spec,
+                islice(rows, limit or None),
+                track_shapes=init_batch is not None,
+            ):
+                if init_batch is not None:
+                    init_batch.observe(messages, shapes)
                 for key, size in enumerate(sizes):
                     if key not in longest or longest[key][0] < size:
                         longest[key] = (size, line, messages, bool(sizes[2]))
-                seen += 1
-                if limit and seen >= limit:
-                    break
         measured = set()
         for _, line, messages, vision in longest.values():
             if line in measured:

@@ -158,3 +158,75 @@ test("presentation child enforces its deadline during an unfinished model stream
   assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence: {},
     stage_deadline_ms: 100 }, peer), { accepted: false, errorCode: "presentation_deadline" });
 });
+
+function dashboardDraft(response: ServerResponse, html: unknown) {
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  frame(response, { role: "assistant", tool_calls: [{
+    index: 0, id: "edit", type: "function",
+    function: { name: "register_dashboard", arguments: JSON.stringify({ html }) },
+  }] });
+  frame(response, {}, "tool_calls");
+  response.end("data: [DONE]\n\n");
+}
+
+test("Eval inspects report data once and submits full HTML after reference edits and a repair", async t => {
+  const reference = "<html><body>metrics title<script>pyromind.getReport()</script></body></html>";
+  const evidence = {
+    context: { stage_type: "eval" }, references: { html: reference },
+    report: { data: "read-only-on-inspection" },
+  };
+  const drafts: unknown[] = [];
+  const { config, peer, requests } = await fixture(t, (_body, response) => {
+    if (requests.length === 1) return tools(response, "inspect_dashboard");
+    dashboardDraft(response, requests.length === 2
+      ? { base: "reference", edits: [{ find: "metrics title", replace: "F1" }, { find: "F1", replace: "F1 $&" }] }
+      : { base: "previous", edits: [{ find: "F1 $&", replace: "F1 results" }] });
+  });
+  peer.request = async (name, args) => {
+    if (name === "inspect_dashboard") return { report: evidence.report };
+    drafts.push(args);
+    return drafts.length === 1 ? { error: "invalid_html" } : { accepted: true };
+  };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence }, peer),
+    { accepted: true });
+  assert.deepEqual(drafts, [
+    { html: reference.replace("metrics title", () => "F1 $&") },
+    { html: reference.replace("metrics title", "F1 results") },
+  ]);
+  assert.equal(JSON.stringify(requests[0].messages).includes(evidence.report.data), false);
+  assert.equal(JSON.stringify(requests[1].messages).split(evidence.report.data).length, 2);
+  assert.equal(requests.length, 3);
+});
+
+test("Eval edits bind to the inspected template and reject ambiguous or absent anchors locally", async t => {
+  const evidence = { context: { stage_type: "eval" }, references: { html: "<html>unrelated</html>" } };
+  const { config, peer, requests } = await fixture(t, (_body, response) => {
+    if (requests.length === 1) return tools(response, "inspect_dashboard");
+    const find = ["item", "missing", "item B"][requests.length - 2];
+    dashboardDraft(response, { base: "current", edits: [{ find, replace: "item C" }] });
+  });
+  let registrations = 0;
+  peer.request = async (name, args) => {
+    if (name === "inspect_dashboard") return { current_template: { html: "<html>item A item B</html>" } };
+    registrations++;
+    assert.deepEqual(args, { html: "<html>item A item C</html>" });
+    return { accepted: true };
+  };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence }, peer),
+    { accepted: true });
+  assert.equal(registrations, 1);
+  assert.equal(requests.length, 4);
+});
+
+test("invalid Eval edits cannot consume a fourth attempt or register oversized output", async t => {
+  const evidence = { context: { stage_type: "eval" }, references: { html: "<html>" + "图".repeat(87400) } };
+  const { config, peer, requests } = await fixture(t, (_body, response) => {
+    if (requests.length === 1) return tools(response, "inspect_dashboard");
+    dashboardDraft(response, { base: requests.length === 2 ? "reference" : "previous",
+      edits: [{ find: "<html>", replace: "<html lang='en'>" }] });
+  });
+  peer.request = async name => { assert.equal(name, "inspect_dashboard"); return { catalog: {} }; };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence }, peer),
+    { accepted: false, errorCode: "invalid_html" });
+  assert.equal(requests.length, 4);
+});

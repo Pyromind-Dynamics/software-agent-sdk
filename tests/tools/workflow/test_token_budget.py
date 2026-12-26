@@ -54,6 +54,7 @@ def test_inference_checks_length_before_dsl(baseline, monkeypatch):
         capacity=16384,
         reserve=8192,
         instruction="Classify" if baseline else "",
+        init_batch=None,
     )
 
 
@@ -218,6 +219,55 @@ def test_preflight_sends_only_ordered_inputs_to_processor(tmp_path, monkeypatch)
     ]
 
 
+@pytest.mark.parametrize(
+    "change,tokens,count,eligible",
+    [
+        ("none", 3072, 128, True),
+        ("none", 3073, 128, False),
+        ("none", 3072, 127, False),
+        ("prompt", 3000, 128, False),
+        ("shape", 3000, 128, False),
+    ],
+)
+def test_init_batch_uses_measured_uniform_images_only(
+    tmp_path, monkeypatch, change, tokens, count, eligible
+):
+    for name, size in [("original", (4, 3)), ("rotated", (3, 4))]:
+        Image.new("RGB", size).save(tmp_path / name, format="JPEG")
+    data = tmp_path / "data.jsonl"
+    rows = [{"q": "A", "images": ["original"]} for _ in range(count)]
+    if change == "prompt":
+        rows[-1]["q"] = "B"
+    if change == "shape":
+        rows[-1]["images"] = ["rotated"]
+    data.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    run = Mock(
+        return_value=SimpleNamespace(
+            returncode=0, stdout=json.dumps([[str(data), 1, tokens, 8192]])
+        )
+    )
+    monkeypatch.setattr(token_budget.subprocess, "run", run)
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ["processor"])
+    batch = token_budget.InitImageBatch()
+    token_budget.check_token_budget(
+        stage="Init",
+        mount=str(tmp_path),
+        model=str(tmp_path),
+        capacity=None,
+        reserve=1024,
+        fields={"media_field": "images", "user_prompt_field": "q"},
+        datasets={data: 0},
+        init_batch=batch,
+    )
+    assert run.call_count == 1
+    assert batch.rows == count
+    assert batch.max_tokens == tokens + 1024
+    assert batch.fits_eight_requests is eligible
+    request = json.loads(run.call_args.kwargs["input"])
+    assert len(request["samples"]) == 1
+    assert "init_batch" not in request
+
+
 def test_offline_processor_checks_real_mapping_and_largest_image(tmp_path, monkeypatch):
     data = tmp_path / "v.jsonl"
     rows = []
@@ -337,3 +387,53 @@ def test_length_boundaries_and_missing_processor(tmp_path, monkeypatch, caplog):
         token_budget.check_token_budget(
             **options, capacity=32768, reserve=4096, prompt_limit=2048
         )
+
+
+@pytest.mark.parametrize("bad", [False, True])
+def test_media_rank_overlaps_reads_preserving_order_and_limit(
+    tmp_path, monkeypatch, bad
+):
+    from threading import Event
+
+    fields = {"media_field": "images", "user_prompt_field": "q"}
+    data = tmp_path / "images.jsonl"
+    data.write_text(
+        "\n".join(
+            [
+                json.dumps({"q": "first", "a": "y"}),
+                "",
+                json.dumps({"q": "second", "a": "y"}),
+                json.dumps({"q": "third", "a": "y"}),
+                "not selected",
+            ]
+        )
+    )
+    spec = {
+        "mount": str(tmp_path),
+        "stage": "SFT",
+        "fields": {**fields, "assistant_response_field": "a"},
+        "instruction": "",
+        "datasets": {str(data): 3},
+    }
+    later = Event()
+
+    def prepare(messages, path, spec, shapes=None):
+        label = messages[0]["content"][0]["text"]
+        if label == "first":
+            return 1, 1, 1
+        if label == "second":
+            assert later.wait(3)
+        else:
+            later.set()
+        if bad:
+            raise ValueError(label)
+        return 10, 1, 1
+
+    monkeypatch.setattr(token_budget, "_prepare", prepare)
+    if bad:
+        with pytest.raises(ValueError, match="line 3: second"):
+            list(token_budget._samples(spec))
+    else:
+        selected = list(token_budget._samples(spec))
+        assert [row[1] for row in selected] == [3, 1]
+    assert later.is_set()

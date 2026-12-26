@@ -8,7 +8,7 @@ from hashlib import sha256
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
-from pyromind_runtime.domain.commands import EnqueueTaskCommand
+from pyromind_runtime.domain.commands import EnqueueTaskCommand, UserMessageCommand
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_chat import (
@@ -41,6 +41,32 @@ from pyromind_runtime.ports.harness import SessionSpec
 if TYPE_CHECKING:
     from pyromind_runtime.application.conversation_runtime import ConversationRuntime
     from pyromind_runtime.infrastructure.file_product_store import FileProductStore
+
+
+def _origin_text(snapshot: ConversationSnapshot, command_id: str) -> str:
+    # The model can call ENQUEUE before message.completed is projected.
+    # Dispatch keeps the accepted command until message.started, which
+    # already contains the complete user payload, even while streaming.
+    for item in reversed(snapshot.timeline):
+        if (
+            isinstance(item, TimelineMessage)
+            and item.role == "user"
+            and item.status != "failed"
+            and item.command_id == command_id
+        ):
+            return "\n".join(
+                part.text for part in item.content if isinstance(part, TextContent)
+            ).strip()
+    for task in snapshot.experiment_queue or ():
+        if task.get("kind") != "chat_message":
+            continue
+        raw = task.get("command")
+        if isinstance(raw, dict) and raw.get("command_id") == command_id:
+            command = UserMessageCommand.model_validate(raw)
+            return "\n".join(
+                part.text for part in command.content if isinstance(part, TextContent)
+            ).strip()
+    return ""
 
 
 def completed_chat_turns(
@@ -216,6 +242,11 @@ class EchoMindChat:
             work = EnqueueRequirement.model_validate(arguments)
             if not origin_command_id or not tool_call_id:
                 raise ValueError("The user command and tool call IDs are required")
+            # A Chat Agent paraphrase may turn an implementation suggestion
+            # into an invented prerequisite. Bind to the originating turn even
+            # if another user message has arrived while tools were running.
+            snapshot = await asyncio.to_thread(chat.load_snapshot)
+            instruction = _origin_text(snapshot, origin_command_id) or work.instruction
             identity = sha256(
                 json.dumps([chat_id, origin_command_id, tool_call_id]).encode()
             ).hexdigest()
@@ -223,7 +254,7 @@ class EchoMindChat:
                 manager_id,
                 EnqueueTaskCommand(
                     command_id=CHAT_REQUIREMENT_COMMAND_PREFIX + identity,
-                    instruction=work.instruction,
+                    instruction=instruction,
                 ),
                 context,
                 origin_turn_id=origin_command_id,

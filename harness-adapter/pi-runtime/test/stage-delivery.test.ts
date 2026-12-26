@@ -5,7 +5,7 @@ import { createServer, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { deliverStage } from "../src/stage-delivery.js";
-import { analyzeStage, StageAnalysisStreamError } from "../src/stage-analysis.js";
+import { analyzeStage, stageModel, StageAnalysisStreamError } from "../src/stage-analysis.js";
 import { fixture, frame, text } from "./fixtures/no-spin.js";
 
 function toolBatch(response: ServerResponse, ...names: string[]) {
@@ -235,7 +235,10 @@ test("stage failures log provider diagnostics without the model credential", asy
   assert.doesNotMatch(logged, /private-fixture-credential/);
 });
 
-test("stage runners share one report and keep retries inside their phase", async t => {
+for (const nested of [false, true]) test(
+  `stage runners share one ${nested ? "workflow" : "report"} and keep retries inside their phase`, async t => {
+  const parentId = randomBytes(8).toString("hex");
+  const workflowName = "Dataset · Data Preparation";
   const batches: string[] = [];
   let analysisCollectorResponded = false;
   const collector = createServer(async (request, response) => {
@@ -244,7 +247,7 @@ test("stage runners share one report and keep retries inside their phase", async
     for await (const chunk of request) body += chunk;
     batches.push(body);
     const reply = () => response.writeHead(200, { "content-type": "application/json" }).end("{}");
-    if (body.includes('"name":"Analysis attempt"')) {
+    if (body.includes('"name":"Dataset · Report Analysis Attempt"')) {
       setTimeout(() => {
         analysisCollectorResponded = true;
         reply();
@@ -307,7 +310,7 @@ test("stage runners share one report and keep retries inside their phase", async
         let result = {};
         if (frame.method === "stage.observation.begin") {
           phase.start_ms = Math.min(phase.start_ms, Date.now());
-          result = { traceId, spanId: phase.span_id };
+          result = { traceId, spanId: phase.span_id, ...(nested ? { traceName: workflowName } : {}) };
         } else if (frame.method === "stage.observation.end") {
           assert.equal(frame.params.outcome, "completed");
           assert.match(frame.params.attempt_span_id, /^[0-9a-f]{16}$/);
@@ -394,7 +397,8 @@ test("stage runners share one report and keep retries inside their phase", async
   const results = createInterface({ input: exporter.stdout })[Symbol.asyncIterator]();
   exporter.stdin.end(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "report",
     params: { mode: "stage_report_observations", ...evidence, conversation_id: "stage-observation-test",
-      trace_id: traceId, span_id: reportId, phases: Object.values(timings) },
+      trace_id: traceId, span_id: reportId, phases: Object.values(timings),
+      ...(nested ? { parent_span_id: parentId, trace_name: workflowName } : {}) },
   }) + "\n");
   assert.deepEqual(JSON.parse((await results.next()).value), {
     protocolVersion: 2, type: "response", requestId: "report", result: { flushed: true },
@@ -403,10 +407,25 @@ test("stage runners share one report and keep retries inside their phase", async
   const spans = batches.flatMap(body => JSON.parse(body).resourceSpans.flatMap((resource: any) =>
     resource.scopeSpans.flatMap((scope: any) => scope.spans)));
   const reportRoots = spans.filter(span => !span.parentSpanId);
-  assert.deepEqual(reportRoots.map(span => span.name), ["Stage Report"]);
-  const [report] = reportRoots;
+  assert.deepEqual(reportRoots.map(span => span.name), nested ? [] : ["Dataset · Data Quality Report"]);
+  const [report] = spans.filter(span => span.name === "Dataset · Data Quality Report");
+  assert.equal(report.spanId, reportId);
+  assert.equal(report.traceId, traceId);
+  if (nested) {
+    assert.equal(report.parentSpanId, parentId);
+    assert.equal(spans.filter(span => span.parentSpanId === parentId).length, 1);
+  }
   const attribute = (span: any, key: string) =>
     span.attributes.find((entry: any) => entry.key === key)?.value;
+  for (const span of spans) {
+    assert.match(span.name, /^Dataset · [A-Z][A-Za-z ]+$/);
+    assert.equal(attribute(span, "langfuse.trace.name")?.stringValue, nested ? workflowName : report.name);
+    assert.equal(attribute(span, "langfuse.trace.metadata.stage_kind")?.stringValue, nested ? undefined : "dataset");
+    if (nested) {
+      assert.equal(attribute(span, "langfuse.trace.input"), undefined);
+      assert.equal(attribute(span, "langfuse.trace.output"), undefined);
+    }
+  }
   const io = (span: any, key: "input" | "output") => {
     const attr = span.attributes.find((entry: any) => entry.key === `langfuse.observation.${key}`);
     assert.ok(attr?.value?.stringValue, `${span.name} ${key}`);
@@ -417,6 +436,9 @@ test("stage runners share one report and keep retries inside their phase", async
   assert.equal(millis(report.endTimeUnixNano), Math.max(...Object.values(timings).map(phase => phase.end_ms)));
   assert.deepEqual(io(report, "output").phase_observation_types, ["Analysis", "Delivery"]);
   assert.equal(io(report, "output").outcome, "completed");
+  for (const key of ["input", "output"] as const) {
+    if (!nested) assert.deepEqual(JSON.parse(attribute(report, "langfuse.trace." + key).stringValue), io(report, key));
+  }
   assert.equal(io(report, "output").sampled_job_count, 2);
   assert.equal(io(report, "output").timing_dropped_count, 0);
   assert.equal(io(report, "output").handoff_linked_count, 1);
@@ -425,21 +447,22 @@ test("stage runners share one report and keep retries inside their phase", async
   assert.equal(io(report, "output").attempt_export_unconfirmed_count, 1);
   assert.equal(io(report, "output").attempt_background_flushed_count, 1);
   const linked = spans.filter(span => span.parentSpanId === report.spanId &&
-    ["analysis.prerequisites_wait", "analysis.handoff_wait"].includes(span.name));
+    ["Dataset · Wait for Analysis Prerequisites", "Dataset · Analysis Handoff Wait"].includes(span.name));
   assert.equal(linked.length, 2);
   assert.deepEqual(io(linked[0], "input").upstream_run_ids, ["upstream", "other-upstream"]);
-  assert.equal(io(linked.find(span => span.name === "analysis.prerequisites_wait"), "output").duration_ms, 4);
+  assert.equal(io(linked.find(span => span.name === "Dataset · Wait for Analysis Prerequisites"), "output").duration_ms, 4);
   assert.equal(io(report, "input").timing_scope, "business");
-  const phases = spans.filter(span => span.parentSpanId === report.spanId && ["Analysis", "Delivery"].includes(span.name));
-  assert.deepEqual(phases.map(span => span.name).sort(), ["Analysis", "Delivery"]);
+  const phases = spans.filter(span => span.parentSpanId === report.spanId && ["Dataset · Report Analysis", "Dataset · Report Delivery"].includes(span.name));
+  assert.deepEqual(phases.map(span => span.name).sort(), ["Dataset · Report Analysis", "Dataset · Report Delivery"]);
   for (const phase of phases) {
     assert.ok(millis(phase.endTimeUnixNano) > millis(phase.startTimeUnixNano));
     assert.equal(io(phase, "input").role, "dataset_analysis");
-    assert.equal(io(phase, "output").attempt_observation, `${phase.name} attempt`);
-    const hostSpans = spans.filter(span => span.parentSpanId === phase.spanId && span.name === "runner.host");
-    assert.equal(hostSpans.length, phase.name === "Delivery" ? 2 : 1);
+    assert.equal(io(phase, "output").attempt_observation, `${phase.name} Attempt`);
+    const runner = phase.name.replace("Report ", "") + " Runner";
+    const hostSpans = spans.filter(span => span.parentSpanId === phase.spanId && span.name === runner);
+    assert.equal(hostSpans.length, phase.name === "Dataset · Report Delivery" ? 2 : 1);
     for (const hostSpan of hostSpans) {
-      const startup = spans.find(span => span.parentSpanId === hostSpan.spanId && span.name === "runner.startup");
+      const startup = spans.find(span => span.parentSpanId === hostSpan.spanId && span.name === runner + " Startup");
       assert.ok(startup);
       const runnerId = io(hostSpan, "input").runner_attempt_id;
       assert.equal(io(startup, "input").runner_attempt_id, runnerId);
@@ -456,21 +479,21 @@ test("stage runners share one report and keep retries inside their phase", async
         assert.equal(io(startup, "output").outcome, "ready");
         const segments = spans.filter(span => span.parentSpanId === hostSpan.spanId);
         assert.deepEqual(segments.map(span => span.name).sort(),
-          ["runner.cleanup", "runner.execute", "runner.export_wait", "runner.startup"]);
-        assert.equal(io(segments.find(span => span.name === "runner.export_wait"), "output").duration_ms, 5);
+          ["Dataset · Delivery Runner Cleanup", "Dataset · Delivery Runner Execution", "Dataset · Delivery Runner Startup", "Dataset · Delivery Trace Export Wait"]);
+        assert.equal(io(segments.find(span => span.name === "Dataset · Delivery Trace Export Wait"), "output").duration_ms, 5);
       }
     }
-    const attempts = spans.filter(span => span.parentSpanId === phase.spanId && span.name.endsWith(" attempt"));
-    assert.equal(attempts.length, phase.name === "Delivery" ? 2 : 1);
+    const attempts = spans.filter(span => span.parentSpanId === phase.spanId && span.name.endsWith(" Attempt"));
+    assert.equal(attempts.length, phase.name === "Dataset · Report Delivery" ? 2 : 1);
     for (const attempt of attempts) {
       assert.ok(millis(attempt.startTimeUnixNano) >= millis(phase.startTimeUnixNano));
       assert.ok(millis(attempt.endTimeUnixNano) <= millis(phase.endTimeUnixNano));
-      assert.equal(attempt.name, `${phase.name} attempt`);
+      assert.equal(attempt.name, `${phase.name} Attempt`);
       const children = spans.filter(span => span.parentSpanId === attempt.spanId);
-      const generations = children.filter(span => span.name === "LLM Call");
-      const tools = children.filter(span => span.name.startsWith("Tool: "));
-      assert.equal(generations.length, phase.name === "Delivery" ? 3 : 1);
-      assert.equal(tools.length, phase.name === "Delivery" ? 3 : 0);
+      const generations = children.filter(span => span.name === (phase.name === "Dataset · Report Delivery" ? "Dataset · Draft Report" : "Dataset · Analyze Results"));
+      const tools = children.filter(span => ["Dataset · Read Report Evidence", "Dataset · Submit Report"].includes(span.name));
+      assert.equal(generations.length, phase.name === "Dataset · Report Delivery" ? 3 : 1);
+      assert.equal(tools.length, phase.name === "Dataset · Report Delivery" ? 3 : 0);
       for (const generation of generations) {
         assert.ok(io(generation, "input").messages.length);
         assert.ok(attribute(generation, "langfuse.observation.completion_start_time"), phase.name);
@@ -481,14 +504,14 @@ test("stage runners share one report and keep retries inside their phase", async
         assert.equal(attribute(generation, "langfuse.observation.metadata.provider_client_request_id")?.stringValue,
           "stage-test-client");
         assert.ok(attribute(generation, "langfuse.observation.metadata.response_headers_ms"));
-        if (phase.name === "Analysis") {
+        if (phase.name === "Dataset · Report Analysis") {
           assert.ok(attribute(generation, "langfuse.observation.metadata.first_text_delta_ms"));
         }
       }
       assert.equal(attribute(attempt, "langfuse.observation.metadata.evidence_key").stringValue, evidenceKey);
       assert.equal(io(attempt, "input").evidence.project_id, "stage-project");
-      if (phase.name === "Delivery") {
-        const read = tools.find(span => span.name === "Tool: read_evidence");
+      if (phase.name === "Dataset · Report Delivery") {
+        const read = tools.find(span => span.name === "Dataset · Read Report Evidence");
         assert.equal(io(read, "input").offset, 24);
         const readOutput = io(read, "output");
         assert.equal(readOutput._stage_observation, undefined);
@@ -501,7 +524,7 @@ test("stage runners share one report and keep retries inside their phase", async
           assert.match(readOutput.text, /verified source rows/);
           assert.equal(Number(bytes.intValue ?? bytes.doubleValue ?? bytes.stringValue), 36);
         }
-        const submissions = tools.filter(span => span.name === "Tool: submit_report");
+        const submissions = tools.filter(span => span.name === "Dataset · Submit Report");
         assert.ok(submissions.every(span => io(span, "input").report.summary === "Verified metrics"));
         assert.ok(submissions.some(span => io(span, "output").field === "files"));
         assert.ok(submissions.some(span => io(span, "output").accepted === true));
@@ -515,8 +538,8 @@ test("stage runners share one report and keep retries inside their phase", async
       }
     }
   }
-  const recheck = spans.find(span => span.name === "analysis.recheck");
-  const lock = spans.find(span => span.name === "analysis.plan_lock_wait");
+  const recheck = spans.find(span => span.name === "Dataset · Recheck Analysis Readiness");
+  const lock = spans.find(span => span.name === "Dataset · Wait for Plan Lock");
   assert.equal(lock.parentSpanId, recheck.spanId);
   const byId = new Map(spans.map(span => [span.spanId, span]));
   for (const span of spans) {
@@ -527,7 +550,7 @@ test("stage runners share one report and keep retries inside their phase", async
   }
   for (const phase of Object.values(timings)) {
     for (const step of phase.steps as { name: string }[]) {
-      const span = spans.find(span => span.name === step.name);
+      const span = spans.find(span => attribute(span, "langfuse.observation.metadata.step_name")?.stringValue === step.name);
       assert.equal(io(span, "output").duration_ms, 1);
     }
   }
@@ -539,6 +562,74 @@ test("stage runners share one report and keep retries inside their phase", async
   assert.match(exported, /bound stage evidence/);
   assert.ok(!exported.includes(modelSecret));
   assert.ok(!exported.includes("separate-test-authorization"));
+
+  const comparison = runRunner();
+  const evaluation = "Eval · Evaluation Workflow";
+  const lines = createInterface({ input: comparison.stdout })[Symbol.asyncIterator]();
+  const selected = { selected_step: 396, candidate_count: 6, failed_step_count: 0 };
+  const { start_ms, end_ms } = host;
+  comparison.stdin.end(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "compare",
+    params: { mode: "stage_report_observations", ...evidence, conversation_id: "stage-observation-test",
+      trace_id: randomBytes(16).toString("hex"), span_id: randomBytes(8).toString("hex"),
+      ...(nested ? { parent_span_id: parentId, trace_name: evaluation } : {}),
+      phases: [{ name: "Analysis", role: "checkpoint_summary", span_id: randomBytes(8).toString("hex"),
+        start_ms, end_ms, runners: [], outcomes: [{ outcome: "completed" }], steps: [
+          { name: "checkpoint.publish", start_ms, end_ms, output: { outcome: "completed", ...selected } },
+        ] }],
+    },
+  }) + "\n");
+  assert.equal(JSON.parse((await lines.next()).value).result.flushed, true);
+  await lines.return?.();
+  const root = batches.flatMap(body => JSON.parse(body).resourceSpans.flatMap((resource: any) =>
+    resource.scopeSpans.flatMap((scope: any) => scope.spans))).find(span => span.name === "Eval · Checkpoint Comparison");
+  for (const [key, value] of Object.entries(selected)) {
+    assert.equal(io(root, "output")[key], value);
+    if (nested) {
+      assert.equal(root.parentSpanId, parentId);
+      assert.equal(attribute(root, "langfuse.trace.name").stringValue, evaluation);
+      assert.equal(attribute(root, "langfuse.trace.output"), undefined);
+    } else {
+      assert.equal(JSON.parse(attribute(root, "langfuse.trace.output").stringValue)[key], value);
+    }
+    assert.equal(io(report, "output")[key], undefined);
+  }
+});
+
+test("train analysis separates observed, preparing and ready checkpoints before Eval selection", async t => {
+  const { config } = await fixture(t, (_body, response) => text(response, ""));
+  const { instruction } = await stageModel({ model: config.model, role: "train_analysis" });
+  assert.match(instruction, /snapshot at Train analysis time/);
+  assert.match(instruction, /observed_checkpoints.+observed_ready_checkpoints.+observed_preparing_checkpoints/);
+  assert.match(instruction, /Only name steps in ready_steps as ready/);
+  assert.match(instruction, /Leave ranking and current progress to Eval/);
+});
+
+test("preflight separates malformed predictions from transport failures without changing the rubric", async t => {
+  const { config } = await fixture(t, (_body, response) => text(response, ""));
+  const { instruction } = await stageModel({ model: config.model, role: "checkpoint_preflight" });
+  assert.match(instruction, /format_error_count.+once per sample/);
+  assert.match(instruction, /transport failures separately/);
+  assert.match(instruction, /echomind_score_xyxy\(cases, classes, iou_threshold=threshold\)/);
+  assert.match(instruction, /unless the rubric counts invalid detections as FP/);
+  assert.match(instruction, /Preserve the approved scoring and ranking rules/);
+});
+
+test("checkpoint replay takes precedence over the original unscored Init status", async t => {
+  const { config, requests } = await fixture(t, (_body, response) =>
+    text(response, JSON.stringify({ summary: "Selected", findings: [], selected_step: 42, ranking_order: ["box_f1"] })));
+  for (const replay of [true, false]) {
+    await analyzeStage({
+      model: config.model, role: "checkpoint_summary",
+      evidence: {
+        approved_comparison: { selection: "Init scoring_status=unscored. Rank by F1." },
+        baseline: replay ? { scoring_status: "scored", scoring_source: "checkpoint_replay",
+          metrics: [{ label: "box_f1", value: 0 }] } : { scoring_status: "unscored" },
+      },
+    });
+    const prompt = JSON.stringify(requests.at(-1));
+    assert.equal(prompt.includes("Zero is a measured result"), replay);
+    assert.equal(prompt.includes("Compare candidates with the supplied baseline"), !replay);
+  }
 });
 
 test("stage analysis reports a retryable gateway response without an SDK retry", async t => {

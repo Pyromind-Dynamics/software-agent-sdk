@@ -54,6 +54,21 @@ test("ask_user normalizes a stringified presentation without accepting arrays or
   }
 });
 
+test("ask_user adds the text discriminator only to exact text blocks", () => {
+  const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
+  const text = { text: "Review **this**" };
+  const rest = [{ type: "image_url", url: "https://example.test/hi" },
+    { type: "image", text: "bad" }, { text: "a", url: "bad" }, { text: 3 }, { url: "bad" }];
+  const display = { title: "Select", content: [text, ...rest] };
+  for (const presentation of [display, JSON.stringify(display)]) {
+    assert.deepEqual(tool.prepareArguments?.({ questions: [], presentation }), {
+      questions: [],
+      presentation: { title: "Select", content: [{ type: "text", text: text.text }, ...rest] },
+    });
+  }
+  assert.equal("type" in text, false);
+});
+
 test("ask_user tool returns the answer as JSON content", async () => {
   const waits = new InputWaitRegistry();
   const peer = recordingPeer((_method, params) => {

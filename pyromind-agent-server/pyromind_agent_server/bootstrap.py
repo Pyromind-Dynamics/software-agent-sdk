@@ -235,6 +235,9 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
     preparation_store = build_experiment_plan_store()
     projects_root = Path(service.conversations_dir).parent / "projects"
     credential_store = build_runtime_credential_store(projects_root, config)
+    observer = build_execution_observer(service.conversations_dir)
+    if observer is not None:
+        pi_adapter.set_stage_observer(observer)
     runtime = ConversationRuntime(
         service.conversations_dir,
         adapters,
@@ -255,7 +258,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         external_task_query=PlatformWorkflowSubmission(),
         accepted_workflow_reader=read_accepted_workflow,
         accepted_node_output_reader=read_accepted_node_output,
-        observer=build_execution_observer(service.conversations_dir),
+        observer=observer,
         external_tasks=external_tasks,
         idle_eviction_seconds=idle_eviction_seconds,
         release_grace_seconds=release_grace_seconds,
@@ -337,7 +340,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
     pi_adapter.set_evaluation_reward_reader(runtime.evaluation_reward)
     pi_adapter.set_preparation_handler(
         runtime.preparation_call,
-        runtime.preparation_revision,
+        runtime.preparation_model_context,
         runtime.preparation_review,
         project_memory=runtime.project_memory,
         execution_memory=partial(runtime.project_memory, view="execution"),

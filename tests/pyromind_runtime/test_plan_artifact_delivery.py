@@ -2712,6 +2712,50 @@ def test_html_evaluation_reads_metrics_from_its_bound_evidence_only(tmp_path):
         "macro_f1": 0.79,
     }
     assert loaded == ["/evaluations/reports/run-9/metrics.json"]
+
+    # A checkpoint has a registered HTML report while selection is still pending.
+    # Its metrics may use rubric-specific names and have no legacy accuracy alias.
+    scores = {"micro_f1": 0.08135, "micro_recall": 0.08266}
+    order = ["micro_f1", "micro_recall"]
+    for data in (
+        {**scores, "ranking_order": order},
+        {"metrics": scores, "ranking_order": order},
+        {"metrics": {**scores, "ranking_order": order}},
+    ):
+        interim = observation_report_details(
+            snapshot,
+            project.project_id,
+            "eval",
+            None,
+            versions,
+            context,
+            load_dataset_source=lambda path: json.dumps(data).encode(),
+        )
+        assert interim.report_version_ids == (artifact.id,)
+        assert not interim.issues
+        assert interim.primary_metric is None
+        assert [(m.label, m.value, m.unit) for m in interim.metrics] == [
+            ("micro_f1", 0.08135, "ratio"),
+            ("micro_recall", 0.08266, "ratio"),
+        ]
+    invalid = observation_report_details(
+        snapshot,
+        project.project_id,
+        "eval",
+        None,
+        versions,
+        context,
+        load_dataset_source=lambda path: json.dumps(
+            {
+                "ranking_order": ["missing", "flag", "score", "tag"],
+                "flag": True,
+                "score": float("nan"),
+                "tag": "wrong",
+            }
+        ).encode(),
+    )
+    assert not invalid.report_version_ids and not invalid.metrics
+    assert [issue.code for issue in invalid.issues] == ["invalid_report"]
     unbound = snapshot.model_copy(
         update={
             "experiment_executions": (

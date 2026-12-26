@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { isRecord } from "../protocol.js";
 import { TraceFlags, type SpanContext } from "@opentelemetry/api";
 import type { LangfuseGeneration, LangfuseSpan, LangfuseTool } from "@langfuse/tracing";
+import { stageName, workflowName, type Stage } from "./echomind-names.js";
 import { startObservation } from "@langfuse/tracing";
 
 const SECRET_FIELD = /^(authorization|cookie|set-cookie|api[-_]?key|.*secret.*|.*password.*|(?:access|refresh|auth)[-_]?token|token|thinkingSignature)$/i;
@@ -80,6 +81,7 @@ export function classifyHookResult(result: unknown): HookOutcome {
 }
 
 export interface RecorderOptions {
+  echoMindProfile?: "manager" | "chat";
   conversationId: string;
   directory: string;
   secrets: string[];
@@ -93,8 +95,19 @@ export interface WorkflowDiagnosisResult {
   result?: string;
 }
 
+export function observationParent(trace: unknown) {
+  if (!trace || typeof trace !== "object" || !("trace_id" in trace) || !("parent_span_id" in trace) ||
+      typeof trace.trace_id !== "string" || !/^[a-f0-9]{32}$/.test(trace.trace_id) || /^0+$/.test(trace.trace_id) ||
+      typeof trace.parent_span_id !== "string" || !/^[a-f0-9]{16}$/.test(trace.parent_span_id) || /^0+$/.test(trace.parent_span_id)) return;
+  return {
+    context: { traceId: trace.trace_id, spanId: trace.parent_span_id, traceFlags: TraceFlags.SAMPLED, isRemote: true },
+    stage: "stage_kind" in trace && typeof trace.stage_kind === "string" ? trace.stage_kind : undefined,
+    name: "trace_name" in trace ? workflowName(trace.trace_name) : undefined,
+  };
+}
+
 export interface WorkflowCallbackObservation {
-  traceContext: {trace_id: string; parent_span_id: string};
+  traceContext: {trace_id: string; parent_span_id: string; trace_name?: string};
   diagnose(role: string, work: () => Promise<WorkflowDiagnosisResult>): Promise<WorkflowDiagnosisResult>;
   finish(status: string): void;
 }
@@ -102,9 +115,13 @@ export interface WorkflowCallbackObservation {
 export class ObservationRecorder {
   root?: LangfuseSpan;
   parentContext?: SpanContext;
+  parentStage?: string;
+  parentTraceName?: string;
+  private stage?: Stage;
   generation?: LangfuseGeneration;
-  startWorkflowCallback?: (notificationId: string, details: Record<string, unknown>) => WorkflowCallbackObservation;
+  startWorkflowCallback?: (notificationId: string, details: Record<string, unknown>, trace?: unknown) => WorkflowCallbackObservation;
   private readonly tools = new Map<string, LangfuseTool>();
+  private readonly toolActions = new Map<string, string>();
   private readonly hookChecks = new Map<string, unknown[]>();
   private readonly blockedCalls = new Set<string>();
   private readonly snapshotReads = new Set<string>();
@@ -131,21 +148,22 @@ export class ObservationRecorder {
 
   constructor(private readonly options: RecorderOptions) {}
 
+  get echoMindProfile() { return this.options.echoMindProfile; }
   get conversationId(): string { return this.options.conversationId; }
 
   begin(runId: string, trace?: unknown): void {
     this.root = undefined;
     this.generation = undefined;
     this.tools.clear();
+    this.toolActions.clear();
     this.hookChecks.clear();
     this.blockedCalls.clear();
     this.snapshotReads.clear();
-    this.parentContext = undefined;
-    if (trace && typeof trace === "object" && "trace_id" in trace && "parent_span_id" in trace &&
-      typeof trace.trace_id === "string" && /^[a-f0-9]{32}$/.test(trace.trace_id) && !/^0+$/.test(trace.trace_id) &&
-      typeof trace.parent_span_id === "string" && /^[a-f0-9]{16}$/.test(trace.parent_span_id) && !/^0+$/.test(trace.parent_span_id)) {
-      this.parentContext = { traceId: trace.trace_id, spanId: trace.parent_span_id, traceFlags: TraceFlags.SAMPLED, isRemote: true };
-    }
+    const parent = observationParent(trace);
+    this.parentContext = parent?.context;
+    this.parentStage = parent?.stage;
+    this.parentTraceName = parent?.name;
+    this.stage = undefined;
     this.runId = runId;
     this.bytes = 0;
     this.gaps = 0;
@@ -160,8 +178,9 @@ export class ObservationRecorder {
 
   safe(value: unknown): unknown { return redact(value, this.options.secrets); }
 
-  attach(root: LangfuseSpan): void {
+  attach(root: LangfuseSpan, stage?: Stage): void {
     this.root = root;
+    this.stage = stage;
     root.update({ metadata: {
       conversation_id: this.options.conversationId, run_id: this.runId ?? "unassigned",
       instrumentation_version: "pyromind-lf-a2",
@@ -183,7 +202,21 @@ export class ObservationRecorder {
     } }));
   }
 
-  toolStarted(id: string, tool: LangfuseTool): void { this.tools.set(id, tool); }
+  toolStarted(id: string, tool: LangfuseTool, action?: string): void {
+    this.tools.set(id, tool);
+    this.toolActions.delete(id);
+    // The extension and the product event subscriber consume the same end
+    // event in either order. Keep only the catalog label until the subscriber
+    // takes it, never tool arguments, outputs or a reference to the span.
+    if (this.echoMindProfile === "manager" && action && tool.otelSpan.isRecording()) {
+      this.toolActions.set(id, action);
+    }
+  }
+  takeToolAction(id: string): string | undefined {
+    const action = this.toolActions.get(id);
+    this.toolActions.delete(id);
+    return action;
+  }
   toolEnded(id: string): void {
     const tool = this.tools.get(id);
     const checks = this.hookChecks.get(id) ?? [];
@@ -273,11 +306,37 @@ export class ObservationRecorder {
       : undefined;
   }
 
+  beginCompletionReview(source: "model" | "registered_report", messageCount?: number) {
+    const start = performance.now();
+    let review: LangfuseSpan | undefined;
+    this.attempt(() => {
+      const name = this.stage ? stageName(this.stage, "Completion Review") : "Completion Review";
+      review = this.root?.startObservation(name, {
+        input: { source, ...(messageCount === undefined ? {} : { message_count: messageCount }) },
+        metadata: { stage_kind: this.stage, source },
+      });
+    });
+    return (decision: "settle" | "continue" | "error") => {
+      const span = review;
+      if (!span) return;
+      review = undefined;
+      this.attempt(() => span.update({
+        output: { decision, elapsed_ms: Math.round(performance.now() - start) },
+        ...(decision === "error" ? { level: "ERROR" as const } : {}),
+      }));
+      this.endObservation(span);
+    };
+  }
+
   fact(name: string, input: unknown, parent = this.root): void {
     if (!parent) return;
     this.attempt(() => {
       const clean = this.safe(input);
-      const obs = parent.startObservation(name, { input: clean });
+      const action = name === "Turn outcome" ? "Turn Summary" : name === "Harness snapshot" ? "Session Configuration"
+        : name === "Artifact snapshot: before" ? "Artifact Before Change" : "Artifact After Change";
+      const obs = parent.startObservation(this.stage ? stageName(this.stage, action) : name, this.stage
+        ? { input: { stage_kind: this.stage, action }, output: clean, metadata: { stage_kind: this.stage } }
+        : { input: clean });
       this.storeOn(obs, clean, "evidence");
       this.endObservation(obs);
     });
@@ -425,6 +484,7 @@ export class ObservationRecorder {
     } }));
     this.generation = undefined;
     this.tools.clear();
+    this.toolActions.clear();
   }
 
   async flush(): Promise<void> {

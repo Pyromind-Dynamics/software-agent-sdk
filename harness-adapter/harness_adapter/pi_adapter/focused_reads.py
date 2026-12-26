@@ -12,7 +12,10 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from pyromind_common.platform.evaluation_jobs import CheckpointEvalInspection
+from pyromind_common.platform.evaluation_jobs import (
+    PREFLIGHT_VERSION_MISMATCH,
+    CheckpointEvalInspection,
+)
 from pyromind_runtime.application.checkpoint_summary import (
     verified_checkpoint_execution,
 )
@@ -39,7 +42,16 @@ def cohort(conversation: str) -> str:
 
 class TaskReference(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
-    plan_task_id: str | None = Field(default=None, min_length=1, max_length=256)
+    plan_task_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description=(
+            "An execution task_id with a bound Studio task, e.g. a submitted "
+            "training node. For managed Eval or selection nodes, use "
+            "sdk_query(operation='checkpoint_status') with no ID."
+        ),
+    )
     studio_task_id: str | None = Field(
         default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,255}$"
     )
@@ -72,8 +84,10 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         plan = by_name["set_preparation_plan"]
         plan["description"] = (
             "Required: entry_task_id (enabled first task from plan.tasks), plan. "
-            "For SFT then RL set training_method=sft. Plan SFT and its single "
-            "Eval now with an available metric. Put later RL in plan.next_steps. "
+            "For Train, wait for verified Init before calling this tool. "
+            "Omitting baseline_run_id never starts Init. "
+            "For SFT then RL set training_method=sft and plan one SFT and one "
+            "Eval after Init. Put later RL in plan.next_steps. "
             "Do not require a future Reward for current selection. "
             "The execution stage registers the Watch after activation. "
             + plan["description"]
@@ -102,7 +116,9 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "context for bindings, splits, blockers and recent recorded_checkpoints; "
             "checkpoint_status for all Eval steps, attempts, task/run IDs and known "
             "failure types, with verified scores when available. "
-            "For Eval task IDs use checkpoint_status alone. "
+            "For Eval task IDs use checkpoint_status alone. In managed GT "
+            "Eval Init replay can start before the last report. Only compare "
+            "against Init from the final comparison. Do not run a second scorer. "
             "For Train task IDs use studio_task_status and "
             "checkpoint_status for combined status, then answer without further "
             "reads when covered. inspect_workflow_task diagnoses a bound workflow "
@@ -119,7 +135,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             ]
             fields.pop("task_id", None)
             query["description"] = (
-                "Use context alone for the verified Init baseline and dataset. "
+                "Use context alone for the verified Init baseline and dataset "
+                "or the next training_init action when not yet verified. "
                 "Use get_node_info with names for model choices. Only reconcile "
                 "uncertain submissions by signed out_id. After Studio acceptance "
                 "end the turn and wait for the callback."
@@ -129,10 +146,11 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "Only for a completed baseline_task_id returned by context. "
             "Do not poll a newly submitted Init."
             if preparing
-            else "For a Studio task use this directly, without context or out_id. "
-            "Check one plan_task_id or studio_task_id (including baseline_task_id). "
-            "Skip if context already shows no bound task. Never poll or infer "
-            "permission to resubmit. Never pass Eval IDs.",
+            else "Check one bound execution plan_task_id or studio_task_id "
+            "(including baseline_task_id) from the receipt. Managed Eval and "
+            "checkpoint selection have no separate Studio plan binding. For these "
+            "use sdk_query(operation='checkpoint_status') alone. Skip unbound "
+            "nodes. Never poll, resubmit or pass Eval IDs.",
             TaskReference.model_json_schema(),
         )
     if evaluation := by_name.get("run_checkpoint_eval"):
@@ -147,7 +165,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         schema.pop("required")
         add(
             "eval_inspect",
-            "Read Eval evidence and verified metrics by run_id or attempt_id from "
+            "Read Eval evidence, verified metrics and the bound predictions_path "
+            "for reward calibration by run_id or attempt_id from "
             "checkpoint_status. Skip if the summary already answers the question. "
             "No submit, retry or refresh. Retry requires separate "
             "authorization.",
@@ -206,7 +225,7 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return specs + additions
 
 
-# Never project arbitrary script keys, raw predictions or paths into tool results.
+# Never project arbitrary script keys, raw predictions or arbitrary paths.
 _SCORE_FIELDS = (
     "num_samples",
     "sample_coverage",
@@ -218,10 +237,20 @@ _SCORE_FIELDS = (
     "macro_f1",
     "micro_f1",
     "box_f1_iou50",
+    "box_f1",
+    "format_error_count",
+    "format_failure_count",
+    "parse_failures",
+    "fully_unparseable",
+    "num_predictions_malformed",
+    "num_inference_failures",
     "precision",
     "recall",
     "micro_precision",
     "micro_recall",
+    "template_exact_pass_rate",
+    "invalid_output_count",
+    "invalid_output_rate",
     "iou_threshold",
     "tp",
     "fp",
@@ -258,14 +287,84 @@ def score_summary(row: dict) -> dict:
             type(value) is float and math.isfinite(value)
         ):
             metrics[key] = value
-    return {"verified_metrics": metrics} if metrics else {}
+    result: dict = {"verified_metrics": metrics} if metrics else {}
+    # Derive the one standard file name from the verified Run. Never forward
+    # free-form manifest paths, URLs, tokens or predictions to the agent.
+    run_id = receipt.get("run_id")
+    if type(run_id) is int and run_id > 0:
+        path = f"/workspace/evaluations/output/runs/{run_id}/predictions.jsonl"
+        if receipt.get("predictions_path") == path:
+            result["predictions_path"] = path
+    return result
 
 
-def failure_summary(row: dict) -> dict[str, str]:
+def related_checkpoint_steps(saved: dict, rows: list[dict]) -> list[dict]:
+    """Use the same ledger snapshot, without exporting other watches or raw logs."""
+    latest = {
+        row["step"]: row
+        for row in rows
+        if row["kind"] == "checkpoint"
+        and row["training_run"] == saved["training_run"]
+        and row["node"] == saved["node"]
+        and type(row["step"]) is int
+        and row["step"] != saved["step"]
+    }
+    if len(latest) > 8:
+        return []
+    result = []
+    for step, row in sorted(latest.items()):
+        data = {"step": step, "attempt": row["attempt"], "status": row["status"]}
+        for field in ("run_id", "task_id"):
+            value = row["receipt"].get(field)
+            if type(value) is int and 0 < value < 2**53:
+                data[field] = value
+        result.append(data)
+    return result
+
+
+def failure_summary(row: dict) -> dict[str, str | int]:
     """Share a bounded classification, never platform logs or paths."""
     if row.get("status") != "failed":
         return {}
-    error = (row.get("receipt") or {}).get("error")
+    receipt = row.get("receipt") or {}
+    error = receipt.get("error")
+    reason = receipt.get("reason")
+    if receipt.get("failure_category") == "script_binding":
+        return {
+            "failure_category": "script_binding",
+            "failure_kind": "preflight_version_mismatch"
+            if error == PREFLIGHT_VERSION_MISMATCH
+            else "script_binding_failed",
+        }
+    if receipt.get("failure_category") == "script_preflight" and reason in (
+        "script_validation_failed",
+        "preflight_input_invalid",
+    ):
+        summary: dict[str, str | int] = {
+            "failure_category": "script_preflight",
+            "failure_kind": reason,
+        }
+        for field in ("validation_failures", "repair_round"):
+            count = receipt.get(field)
+            if type(count) is int and 0 <= count <= 4:
+                summary[field] = count
+        if isinstance(error, str):
+            for marker, issue in (
+                ("Define load_references", "load_references_signature"),
+                ("Define score_predictions", "score_predictions_signature"),
+                ("No complete adapter returned", "incomplete_adapter"),
+                ("Use run_scorer", "scorer_cli_not_invoked"),
+                ("Reference ID mismatch", "reference_id_mismatch"),
+                ("Host parser", "prediction_parser_mismatch"),
+                ("Missing or non-numeric ranking metric", "invalid_ranking_metric"),
+                ("Parity reference changed", "parity_reference_changed"),
+                ("dataset has changed", "dataset_changed"),
+                ("sample IDs differ from Init", "sample_identity_mismatch"),
+            ):
+                if marker in error:
+                    summary["validation_issue"] = issue
+                    break
+        return summary
     if not isinstance(error, str):
         return {}
     if "FileNotFoundError: Required file not found:" in error:

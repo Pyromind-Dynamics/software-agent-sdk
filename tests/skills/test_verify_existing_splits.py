@@ -548,3 +548,60 @@ def test_flat_reader_error_identifies_missing_answer_mapping():
         validate(fields)
     validate({**fields, "assistant_response_field": "answer"})
     validate({"messages_field": "messages"})
+
+
+def test_parallel_media_checks_preserve_order_and_read_each_file_once(tmp_path):
+    import hashlib
+    from collections import Counter
+    from threading import Barrier, Lock
+
+    verify = _verifier()["verify_existing_splits"]
+    images = [tmp_path / f"{n}.jpg" for n in range(15)]
+    for path in images:
+        path.write_bytes(path.name.encode())
+    records = [
+        {"images": [path.name], "user_prompt": str(i), "gt": "A"}
+        for i, path in enumerate([images[0], *images, *images])
+    ]
+    source = _manifest(tmp_path / "train.jsonl", records)
+    original = verify({"train": source}, tmp_path)
+    calls = Counter()
+    guard = Lock()
+    active = peak = 0
+    barrier = Barrier(2, timeout=5)
+
+    def decode(path):
+        nonlocal active, peak
+        with guard:
+            calls[path] += 1
+            active += 1
+            peak = max(peak, active)
+            started = sum(calls.values())
+        if started <= 2:
+            barrier.wait()
+        with guard:
+            active -= 1
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    verify.__globals__["decoded_image_sha"] = decode
+    result = verify({"train": source}, tmp_path, decode_images=True)
+    assert 2 <= peak <= 4
+    assert calls == Counter(images)
+    assert result == {**original, "image_validation": "decoded"}
+
+
+def test_parallel_checks_prioritize_first_bad_row_before_later_parse_error(tmp_path):
+    source = _manifest(
+        tmp_path / "train.jsonl",
+        [
+            {"images": ["missing.jpg"], "user_prompt": "detect", "gt": "A"},
+            {"images": ["other.jpg"], "user_prompt": "detect", "gt": "B"},
+        ],
+    )
+    source.write_text(source.read_text() + "bad json")
+    with pytest.raises(
+        ValueError, match=r"train \(train.jsonl\) row 1: .*missing\.jpg"
+    ):
+        _verifier()["verify_existing_splits"](
+            {"train": source}, tmp_path, decode_images=True
+        )

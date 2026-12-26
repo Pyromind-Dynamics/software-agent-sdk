@@ -26,6 +26,133 @@ from pyromind_common.platform.workflow_replay import (
 )
 
 
+def test_detect_dense_vision_model_from_mounted_config_only(tmp_path):
+    from pyromind_common.platform.evaluation import _small_dense_vision_model
+
+    root = tmp_path / "workspace"
+    base = root / "models" / "arbitrary-alias"
+    base.mkdir(parents=True)
+    assert not _small_dense_vision_model(base, root)
+    sizes = {"hidden_size": 2560, "num_hidden_layers": 36, "num_key_value_heads": 8}
+    meta = {"model_type": "qwen3_vl", "text_config": sizes}
+    config = base / "config.json"
+    config.write_text(json.dumps(meta))
+    assert _small_dense_vision_model(base, root)
+    for other in (
+        {},
+        {**meta, "model_type": "qwen3_vl_moe"},
+        {**meta, "quantization_config": {"bits": 4}},
+        {**meta, "text_config": {**sizes, "hidden_size": 4096}},
+        {**meta, "text_config": {**sizes, "num_hidden_layers": True}},
+    ):
+        config.write_text(json.dumps(other))
+        assert not _small_dense_vision_model(base, root)
+    outside = tmp_path / "external.json"
+    outside.write_text(json.dumps(meta))
+    config.unlink()
+    config.symlink_to(outside)
+    assert not _small_dense_vision_model(base, root)
+
+
+@pytest.mark.parametrize(
+    "generation,gpu,token_count,workers",
+    [
+        (None, "NVIDIA-H20", 4096, 8),
+        (None, "NVIDIA-H20", 4097, 4),
+        (None, "NVIDIA-L40S", 4096, 4),
+        ({"workers": 2}, "NVIDIA-H20", 4096, 2),
+        ({"workers": 4}, "NVIDIA-H20", 4096, 4),
+    ],
+)
+def test_initial_request_workers_frozen_before_replay(
+    tmp_path, monkeypatch, generation, gpu, token_count, workers
+):
+    from pyromind_common.platform import evaluation, evaluation_core
+
+    (tmp_path / ".agents").symlink_to(Path(__file__).resolve().parents[3] / ".agents")
+    monkeypatch.chdir(tmp_path)
+    source = tmp_path / "public_data" / "validation.jsonl"
+    source.parent.mkdir()
+    source.write_text('{"id": "one", "q": "Find defects", "imgs": ["a"]}\n')
+
+    def mounted(cls, path):
+        return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
+
+    def measure(**kwargs):
+        batch = kwargs.get("init_batch")
+        if batch is not None:
+            assert generation is None and gpu == "NVIDIA-H20"
+            for _ in range(128):
+                batch.observe(
+                    [{"role": "user", "content": "Find defects"}], [(640, 640)]
+                )
+            batch.max_tokens = token_count
+
+    monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
+    monkeypatch.setattr(evaluation, "_small_dense_vision_model", lambda path: True)
+    monkeypatch.setattr(evaluation_core, "check_token_budget", measure)
+    run = evaluation.stage_prediction_init(
+        source_path="public_data/validation.jsonl",
+        mapping={"user_prompt_field": "q", "media_field": "imgs"},
+        model_path="/workspace/models/small",
+        model_source={"type": "storage"},
+        task_prompt="Detect",
+        gpu_count=1,
+        gpu_product=gpu,
+        generation=generation,
+    )
+    folder = tmp_path / "public_data/init"
+    inputs = folder / "inputs" / run["run_id"]
+    frozen = folder / "runs" / run["run_id"]
+    config = frozen / "evaluation_config.json"
+    contents = json.loads(config.read_bytes())
+    assert (
+        contents["baseline_dataset_sha256"]
+        == hashlib.sha256(source.read_bytes()).hexdigest()
+    )
+    assert contents["generation"]["workers"] == workers
+    assert json.loads((inputs / config.name).read_bytes()) == contents
+    saved = json.loads((frozen / "evaluation-definition.json").read_bytes())
+    assert saved["evaluation_config"] == contents
+    declaration = json.loads(Path(run["replay_declaration_path"]).read_bytes())
+    assert declaration["assets"][f"/workspace/{config.relative_to(tmp_path)}"] == (
+        hashlib.sha256(config.read_bytes()).hexdigest()
+    )
+
+
+def test_prediction_init_resolves_only_conversation_local_public_manifests(tmp_path):
+    from pyromind_common.platform.evaluation import _mounted_init_source
+
+    root = tmp_path / "chat"
+    folder = root / "public_data" / "init"
+    folder.mkdir(parents=True)
+    manifest = folder / "validation.jsonl"
+    manifest.write_text("{}")
+    other = tmp_path / "other.jsonl"
+    other.write_text("{}")
+    (folder / "escape").symlink_to(other)
+    stored = "/workspace/datasets/data.jsonl"
+    assert _mounted_init_source(root, stored) == stored
+    relative = "public_data/init/validation.jsonl"
+    assert _mounted_init_source(root, relative) == str(manifest)
+    assert _mounted_init_source(root, "./" + relative) == str(manifest)
+    for invalid in (
+        "other.jsonl",
+        "public_data/../other.jsonl",
+        "public_data/init/escape",
+        "public_data/init",
+        "public_data",
+        relative + " ",
+    ):
+        with pytest.raises(ValueError):
+            _mounted_init_source(root, invalid)
+    alias = tmp_path / "alias"
+    alias.mkdir()
+    (alias / "public_data").symlink_to(root / "public_data")
+    with pytest.raises(ValueError):
+        _mounted_init_source(alias, relative)
+
+
 def test_missing_report_runtime_names_the_missing_script(tmp_path):
     with pytest.raises(FileNotFoundError) as caught:
         _validate_report_ui_bundle(tmp_path)

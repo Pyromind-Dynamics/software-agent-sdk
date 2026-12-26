@@ -1228,6 +1228,34 @@ async def test_cluster_preflight_is_independent_and_read_only(monkeypatch, sdk_s
     await adapter._workflow_gpu_hints(session, failed)
     assert not failed["content"] and client.get_gpu_info.call_count == 3
 
+    # Python and Pi validation both accept the stage shorthand. It shares
+    # the evaluation probe, including Jobs access, never the Studio-only probe.
+    fields = tools["get_available_gpu"]["input_schema"]["properties"]
+    assert set(fields["purpose"]["enum"]) == {"evaluation", "workflow", "eval"}
+    compact, canonical = await asyncio.gather(
+        adapter._cluster_preflight(
+            session,
+            {
+                "purpose": "eval",
+                "expected_cluster": cluster,
+                "wait_for_available": True,
+            },
+        ),
+        adapter._cluster_preflight(session, {"purpose": "evaluation"}),
+    )
+    assert compact["jobs"] == {"reachable": True}
+    assert canonical == {**compact, "joined": True}
+    assert client.evaluations.list_jobs.call_count == 2
+    assert client.get_gpu_info.call_count == 4
+    with pytest.raises(ValueError, match="purpose"):
+        await adapter._cluster_preflight(session, {"purpose": "other"})
+    with pytest.raises(ValueError, match="purpose"):
+        await adapter._cluster_preflight(
+            session, {"purpose": "eval", "cluster": cluster}
+        )
+    client.evaluations.create_job.assert_not_called()
+    client.evaluations.create_run.assert_not_called()
+
 
 @pytest.mark.parametrize(
     ("arguments", "receipt", "wait"),
@@ -1323,8 +1351,17 @@ async def test_checkpoint_selection_waits_for_successful_training(
 
     adapter, session, _ = sdk_session
     directory = "/workspace/checkpoints"
-    watch = {"directory": directory, "config": {"managed": True}}
+    watch = {
+        "owner": "owner",
+        "conversation": "c",
+        "project": "p",
+        "route": "r",
+        "training_run": "train",
+        "directory": directory,
+        "config": {"managed": True, "node_id": "eval"},
+    }
     ledger, storage = Mock(), Mock()
+    ledger.attempts.return_value = []
     ledger.summary.return_value = None
     ledger.remember_watch_steps.return_value = {10}
     adapter._checkpoint_training_task = AsyncMock(return_value=("studio", status))
@@ -1409,6 +1446,67 @@ async def registered_watch(eval_session, watch_request):
     await adapter._checkpoint_eval(session, watch_request)
     (watch,) = ledger.watches(session.context.user_id, session.context.x_cluster)
     return watch
+
+
+@pytest.mark.asyncio
+async def test_platform_creation_wakes_registered_watch_before_next_poll(
+    eval_session, registered_watch, monkeypatch
+):
+    adapter, session, ledger, exchange = eval_session
+    scans = asyncio.Queue()
+    release = asyncio.Event()
+
+    async def refresh(_session, _ledger, watch, _storage, _producers):
+        scans.put_nowait(watch["training_run"])
+        await release.wait()
+        return []
+
+    monkeypatch.setattr(adapter, "_refresh_checkpoint_watch", refresh)
+    session.eval_monitor = asyncio.create_task(
+        adapter._watch_ready_checkpoints(session, ledger)
+    )
+    marker = "Workflow submission: platform_create completed in 1.2s"
+
+    async def complete(mode, text, tool="terminal"):
+        await adapter._runner_event(
+            session,
+            {
+                "protocolVersion": 2,
+                "type": "pi.event",
+                "sessionId": session.session_id,
+                "eventId": f"platform-{mode}-{tool}",
+                "runId": "run",
+                "kind": "tool.completed",
+                "payload": {
+                    "tool_name": tool,
+                    "tool_call_id": "submit",
+                    "details": {"execution_mode": mode},
+                    "content": [{"type": "text", "text": text}],
+                },
+            },
+        )
+
+    try:
+        assert await asyncio.wait_for(scans.get(), 3) == "train"
+        await complete("local", marker)
+        await complete("platform", marker, "read")
+        await complete(
+            "platform", "Workflow submission: platform_create failed after 1.2s"
+        )
+        assert not session.checkpoint_wakeup.is_set()
+        # Wakeups during an in-flight scan coalesce, even if the terminal
+        # output is replayed. No credentials are acquired from the hint.
+        await complete("platform", marker)
+        await complete("platform", marker)
+        assert session.checkpoint_wakeup.is_set()
+        release.set()
+        assert await asyncio.wait_for(scans.get(), 3) == "train"
+        assert not session.checkpoint_wakeup.is_set()
+        assert scans.empty()
+        exchange.assert_not_awaited()
+    finally:
+        session.eval_monitor.cancel()
+        await asyncio.gather(session.eval_monitor, return_exceptions=True)
 
 
 @pytest.fixture
@@ -2005,7 +2103,7 @@ async def test_native_eval_validation_precedes_job_and_registration(
     work.submit.return_value = {"phase": "submitted", "run_id": 123}
     monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
 
-    async def stage(scope, kind, evidence, context, submit, role):
+    async def stage(scope, kind, evidence, context, submit, role, *, observation_group):
         assert "report_html" not in evidence
         return await submit("submit_checkpoint", {})
 
@@ -2140,7 +2238,7 @@ async def test_local_checkpoint_retry_uses_the_failed_script_for_repair(
         adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
     )
 
-    async def stage(scope, kind, evidence, context, submit, role):
+    async def stage(scope, kind, evidence, context, submit, role, *, observation_group):
         return await submit("submit_checkpoint", {})
 
     stage_runner = AsyncMock(side_effect=stage)
@@ -2342,6 +2440,59 @@ async def test_verified_pilot_publishes_after_queued_submissions(
     with pytest.raises(asyncio.CancelledError):
         await adapter._reconcile_eval_attempts(session, ledger)
     assert actions == [("submit", 20), ("inspect", pilot)]
+
+
+async def test_ready_during_inflight_report_does_not_wait_for_publisher(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, evidence, pilot = watched_checkpoint
+    ledger.record(pilot, {"phase": "submitted", "run_id": 98})
+    publishing = asyncio.Event()
+    release = asyncio.Event()
+    dispatched = asyncio.Event()
+    actions = []
+
+    async def evaluate(_, arguments):
+        if arguments["operation"] == "submit":
+            actions.append(("submit", arguments["step"]))
+            dispatched.set()
+            await release.wait()
+            return {"phase": "submitted", "run_id": 99}
+        actions.append(("inspect", arguments["attempt_id"]))
+        ledger.record(
+            pilot,
+            {
+                "phase": "waiting_report",
+                "run_id": 98,
+                "scoring_verified": True,
+                "script_sha256": "a" * 64,
+            },
+        )
+        publishing.set()
+        await release.wait()
+        return {"phase": "report_ready", "run_id": 98}
+
+    monkeypatch.setattr(adapter, "_checkpoint_eval", evaluate)
+    monitor = asyncio.create_task(adapter._reconcile_eval_attempts(session, ledger))
+    try:
+        await asyncio.wait_for(publishing.wait(), timeout=3)
+        path = "/workspace/checkpoints/checkpoint-20"
+        register_ready(
+            ledger,
+            watch,
+            {**evidence, "step": 20, "checkpoint": path, "model_path": path},
+            directory=path,
+        )
+        session.eval_wakeup.set()
+        await asyncio.wait_for(dispatched.wait(), timeout=3)
+        assert actions == [("inspect", pilot), ("submit", 20)]
+        assert len(session.eval_claims) == 2
+    finally:
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+    assert not session.eval_claims
 
 
 @pytest.fixture
@@ -3002,6 +3153,52 @@ def test_failure_hints_do_not_expose_logs(reason, kind):
     assert failure_summary({**row, "status": "submitted"}) == {}
 
 
+@pytest.mark.parametrize(
+    ("error", "issue"),
+    [
+        (
+            "Define load_references with 1 positional arguments",
+            "load_references_signature",
+        ),
+        ("ValueError: Use run_scorer for the probe", "scorer_cli_not_invoked"),
+        (
+            "Host parser rejected a verified numbered xyxy box",
+            "prediction_parser_mismatch",
+        ),
+        ("unclassified", None),
+    ],
+)
+def test_preflight_inspection_exposes_only_bounded_repair_evidence(error, issue):
+    from harness_adapter.pi_adapter.focused_reads import failure_summary
+
+    receipt = {
+        "failure_category": "script_preflight",
+        "reason": "script_validation_failed",
+        "error": error + " /private/secret.txt",
+        "validation_failures": 4,
+        "repair_round": 3,
+    }
+    row = {"status": "failed", "receipt": receipt}
+    assert failure_summary(row) == {
+        "failure_category": "script_preflight",
+        "failure_kind": "script_validation_failed",
+        "validation_failures": 4,
+        "repair_round": 3,
+        **({"validation_issue": issue} if issue else {}),
+    }
+    receipt.update(
+        reason="preflight_input_invalid",
+        validation_failures=True,
+        repair_round=-1,
+        error=None,
+    )
+    assert failure_summary(row) == {
+        "failure_category": "script_preflight",
+        "failure_kind": "preflight_input_invalid",
+    }
+    assert failure_summary({**row, "status": "waiting"}) == {}
+
+
 async def test_standard_watch_inspect_routes_to_single_script_repair(
     eval_session, watched_checkpoint, monkeypatch
 ):
@@ -3054,6 +3251,18 @@ async def test_standard_watch_inspect_routes_to_single_script_repair(
     work.submit.assert_not_called()
 
 
+async def test_model_context_supports_older_revision_only_clients(read_session):
+    adapter, session, _, _ = read_session
+    session.config["tool_allowlist"].append("set_preparation_plan")
+    data = {"revision": 3, "training_init": {"status": "unverified"}}
+    adapter.set_preparation_handler(AsyncMock(), AsyncMock(return_value=data))
+    query = {"include_training_init": True}
+    assert await adapter._runner_request(session, "preparation.version", query) == data
+    assert await adapter._runner_request(session, "preparation.version", {}) == 3
+    adapter.set_preparation_handler(AsyncMock(), AsyncMock(return_value=4))
+    assert await adapter._runner_request(session, "preparation.version", query) == 4
+
+
 def test_prepare_catalog_defers_checkpoint_tools_until_execution(
     read_session, monkeypatch
 ):
@@ -3075,6 +3284,8 @@ def test_prepare_catalog_defers_checkpoint_tools_until_execution(
     assert "repair_id" not in preview["properties"]
     assert save["if"] == {"required": ["repair_id"]}
     assert save["else"]["properties"]["plan"]["required"] == required
+    assert "wait for verified Init" in prepare["set_preparation_plan"]["description"]
+    assert "training_init" in prepare["sdk_query"]["description"]
     for name in ("set_preparation_plan", "plan_validate"):
         assert "start_execution" not in prepare[name]["input_schema"]["properties"]
         assert "start_execution" not in prepare[name]["description"]
@@ -3224,7 +3435,12 @@ async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, cap
     )
     assert invalid["is_error"] and "only operation" in str(invalid)
     read.assert_not_called()
-    assert (await call(plan_task_id="missing"))["details"]["code"] == "unbound_task"
+    field = specs["studio_task_status"]["properties"]["plan_task_id"]
+    assert "selection" in field["description"]
+    assert "checkpoint_status" in field["description"]
+    missing = await call(plan_task_id="missing")
+    assert missing["is_error"] and missing["details"]["code"] == "unbound_task"
+    assert "checkpoint_status" in str(missing) and "Never resubmit" in str(missing)
     assert (await call(studio_task_id="foreign"))["details"]["retryable"] is False
     assert (await call(plan_task_id="train", studio_task_id="owned"))["is_error"]
     scope.return_value["evaluation_callback"] = {
@@ -3276,6 +3492,39 @@ async def test_focused_task_resolution_and_shadow(read_session, monkeypatch, cap
         and "shadow studio_task_status match=True" in caplog.text
     )
     assert read.call_count == 2
+
+
+async def test_inspect_offers_retry_only_for_unsubmitted_preflight_mismatch(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    from pyromind_common.platform.evaluation_jobs import can_repair_evaluation
+
+    adapter, session, ledger, exchange = eval_session
+    _, _, attempt = watched_checkpoint
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    receipt = {
+        "phase": "failed",
+        "failure_category": "script_binding",
+        "error": "Scorer differs from the preflight version",
+    }
+    ledger.record(attempt, receipt)
+    result = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "eval_inspect", "arguments": {"attempt_id": attempt}},
+    )
+    data = result["details"]["data"]
+    assert data["failure_kind"] == "preflight_version_mismatch"
+    assert data["retry_request"] == {"operation": "retry", "attempt_id": attempt}
+    for extra in ({"job_id": 11}, {"run_id": 12}, {"live": True}, {"error": "other"}):
+        assert not can_repair_evaluation(
+            {
+                "kind": "checkpoint",
+                "status": "failed",
+                "receipt": {**receipt, **extra},
+            }
+        )
+    exchange.assert_not_awaited()
 
 
 async def test_eval_inspect_projects_receipt_without_waking_monitor(
@@ -3343,6 +3592,11 @@ async def test_checkpoint_scores_are_verified_bounded_and_read_only(
     binding = {"step": 396, "training_run": "sft", "checkpoint": "/private/396"}
     scores = {
         "box_f1_iou50": 0.78,
+        "invalid_output_count": 9,
+        "format_failure_count": 4,
+        "parse_failures": 4,
+        "fully_unparseable": 2,
+        "num_inference_failures": 0,
         "fp": 0,
         "tp": True,
         "recall": float("inf"),
@@ -3388,11 +3642,62 @@ async def test_checkpoint_scores_are_verified_bounded_and_read_only(
         assert "sensitive" not in str(result) and "private" not in str(result)
         return json.loads(result["content"][0]["text"])
 
-    expected = {"num_samples": 225, "box_f1_iou50": 0.78, "fp": 0}
+    expected = {
+        "num_samples": 225,
+        "box_f1_iou50": 0.78,
+        "fp": 0,
+        "invalid_output_count": 9,
+        "format_failure_count": 4,
+        "parse_failures": 4,
+        "fully_unparseable": 2,
+        "num_inference_failures": 0,
+    }
     report = await read("eval_inspect", {"run_id": 736})
     assert report["data"]["verified_metrics"] == expected
+    assert "saved Init predictions" not in str(report)
+    receipt["preflight"] = {"references_sha256": "confidential-proof"}
+    managed = await read("eval_inspect", {"run_id": 736})
+    assert "saved Init predictions" in managed["next_action"]
+    assert "confidential-proof" not in str(managed)
+    peer = dict(
+        row,
+        id="new",
+        step=528,
+        attempt=2,
+        status="running",
+        receipt={"run_id": 737, "task_id": 4077, "reason": "private"},
+    )
+    ledger.attempts.return_value = [
+        row,
+        dict(peer, id="old", attempt=1, status="failed", receipt={"run_id": 712}),
+        dict(peer, node="other", step=90, receipt={"run_id": 900}),
+        dict(peer, training_run="other", step=91, receipt={"run_id": 901}),
+        peer,
+    ]
+    assert (await read("eval_inspect", {"run_id": 736}))["data"]["related_steps"] == [
+        {"step": 528, "attempt": 2, "status": "running", "run_id": 737, "task_id": 4077}
+    ]
+    ledger.attempts.return_value = [row]
     summary = await read("sdk_query", {"operation": "checkpoint_status"})
     assert summary["attempts"][0]["verified_metrics"] == expected
+    assert "predictions_path" not in report["data"]
+    path = "/workspace/evaluations/output/runs/736/predictions.jsonl"
+    receipt["predictions_path"] = path
+    assert (await read("eval_inspect", {"run_id": 736}))["data"][
+        "predictions_path"
+    ] == path
+    checkpoints = await read("sdk_query", {"operation": "checkpoint_status"})
+    assert checkpoints["attempts"][0]["predictions_path"] == path
+    for invalid in (
+        path.replace("736", "123"),
+        path + "?sensitive",
+        "/private/answers.jsonl",
+    ):
+        row["receipt"] = {**receipt, "predictions_path": invalid}
+        assert (
+            "predictions_path"
+            not in (await read("eval_inspect", {"run_id": 736}))["data"]
+        )
     for change in (
         {"scoring_verified": False},
         {"phase": "submitted"},
@@ -3400,10 +3705,8 @@ async def test_checkpoint_scores_are_verified_bounded_and_read_only(
         {"verified_execution": {**receipt["verified_execution"], "step": 132}},
     ):
         row["receipt"] = {**receipt, **change}
-        assert (
-            "verified_metrics"
-            not in (await read("eval_inspect", {"run_id": 736}))["data"]
-        )
+        data = (await read("eval_inspect", {"run_id": 736}))["data"]
+        assert "verified_metrics" not in data and "predictions_path" not in data
     ledger.record.assert_not_called()
 
 
@@ -3532,13 +3835,13 @@ async def test_focused_plan_check_is_read_only_and_requires_main(
     assert check.await_count == 1
 
 
-async def test_inspect_does_not_wait_for_scorer_or_submission_slot(
+async def test_inspect_does_not_wait_for_an_attempt_lease(
     eval_session, watched_checkpoint, monkeypatch
 ):
     adapter, session, ledger, exchange = eval_session
     _, _, identity = watched_checkpoint
     monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
-    monkeypatch.setattr(adapter, "_eval_slots", asyncio.Semaphore(0))
+    assert ledger.claim_attempt(identity, {})
     async with session.eval_lock, asyncio.timeout(2):
         response = await adapter._runner_request(
             session,
@@ -3548,3 +3851,544 @@ async def test_inspect_does_not_wait_for_scorer_or_submission_slot(
     assert response["details"]["data"]["attempt_id"] == identity
     assert not response["is_error"]
     exchange.assert_not_awaited()
+
+
+async def test_training_prepares_one_scorer_before_checkpoint_and_reuses_it(
+    eval_session, registered_watch, monkeypatch
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, ledger, _ = eval_session
+    adapter._terminal_backend = "sandbox"
+    watch = registered_watch
+    baseline = {
+        "dataset_mapping": {"id_field": "id"},
+        "task_prompt": "detect",
+        "evaluation_config_path": "/init/config.json",
+    }
+    criteria = {"baseline": baseline}
+    adapter._checkpoint_comparison_criteria = AsyncMock(return_value=criteria)
+    prepared = {
+        "phase": "preflight_ready",
+        "script": "prepared",
+        "script_sha256": "a" * 64,
+        "binding": {
+            **baseline,
+            "generation": {},
+            "dataset_sha256": "b" * 64,
+            "expected_sample_ids_sha256": "c" * 64,
+            "references_sha256": "d" * 64,
+            "ranking_order": ["f1"],
+        },
+        "ready_at": 1,
+        "sample_count": 200,
+        "probe_count": 3,
+        "cli_count": 1,
+        "validation_failures": 0,
+    }
+    author = AsyncMock(return_value=prepared)
+    monkeypatch.setattr(pi, "prepare_checkpoint", author)
+    storage = Mock()
+    await adapter._warm_checkpoint_preflight(session, ledger, watch, storage)
+    await adapter._warm_checkpoint_preflight(session, ledger, watch, storage)
+    await asyncio.gather(*session.preflights.values())
+    scope = [watch[k] for k in ("owner", "conversation", "project", "route")]
+    assert not ledger.attempts(*scope)
+    assert ledger.progress(*scope)[0]["status"] == "completed"
+    work = Mock()
+    work.read.return_value = {}
+    work.submit.return_value = {"phase": "submitted", "run_id": 32}
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    runner = AsyncMock()
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    request = {
+        **watch["config"],
+        "operation": "submit",
+        "step": 20,
+        "checkpoint": "/workspace/checkpoints/checkpoint-20",
+        "model_path": "/workspace/checkpoints/checkpoint-20/merged",
+    }
+    request.pop("managed")
+    result = await adapter._checkpoint_eval(session, request)
+    assert result["run_id"] == 32
+    assert work.submit.call_args.args[1] == "prepared"
+    assert work.submit.call_args.kwargs["preflight"]["sample_count"] == 200
+    runner.assert_not_awaited()
+    author.assert_awaited_once()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_warmup_rejects_and_repairs_before_any_checkpoint_or_gpu_attempt(
+    eval_session, registered_watch, monkeypatch, interrupted
+):
+    from harness_adapter.pi_adapter import checkpoint_preflight as preflight
+    from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
+
+    adapter, session, ledger, exchange = eval_session
+    adapter._terminal_backend = "sandbox"
+    watch = registered_watch
+    scope = [watch[k] for k in ("owner", "conversation", "project", "route")]
+    criteria = {
+        "baseline": {
+            "dataset_mapping": {"id_field": "id"},
+            "task_prompt": "detect",
+            "evaluation_config_path": "/init/config.json",
+        }
+    }
+    adapter._checkpoint_comparison_criteria = AsyncMock(return_value=criteria)
+    binding = {"expected_sample_count": 6}
+    proof = {
+        "sample_count": 6,
+        "probe_count": 3,
+        "cli_count": 0,
+        "references_sha256": "a" * 64,
+        "ranking_order": ["accuracy"],
+    }
+    monkeypatch.setattr(preflight, "prepare_protocol", lambda *args: (binding, {}))
+    monkeypatch.setattr(preflight, "probe_scorer", Mock(return_value=proof))
+    workspace = Mock(spec=RemoteSandboxWorkspace)
+    monkeypatch.setattr(adapter, "_workspace", AsyncMock(return_value=workspace))
+    storage = Mock()
+    repairing = asyncio.Event()
+    release = asyncio.Event()
+    rounds = []
+
+    async def runner(_id, _role, evidence, _context, validate, _mode, **kwargs):
+        rounds.append(evidence.get("repair_round", 0))
+        if len(rounds) == 1:
+            if interrupted:
+                return {"phase": "waiting_submission", "generation_issue": "model_idle"}
+            return await validate("submit_checkpoint", {"script_content": "invalid"})
+        if interrupted:
+            assert evidence["generation_retry"] == 1
+            assert "previous_script" not in evidence and "repair_round" not in evidence
+        else:
+            assert evidence["previous_script"] == "invalid"
+            assert "load_references" in evidence["previous_failure"]
+        repairing.set()
+        await release.wait()
+        return await validate(
+            "submit_checkpoint",
+            {
+                "script_content": (
+                    "def load_references(samples): return {}\n"
+                    "def score_predictions(samples, references, predictions): return {}"
+                )
+            },
+        )
+
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    await adapter._warm_checkpoint_preflight(session, ledger, watch, storage)
+    try:
+        await asyncio.wait_for(repairing.wait(), 5)
+        # A competing poll must attach to this repair, never start a second one.
+        await adapter._warm_checkpoint_preflight(session, ledger, watch, storage)
+        (progress,) = ledger.progress(*scope)
+        assert progress["phase"] == "preflight"
+        assert progress["status"] == "running"
+        assert progress["reason"] == (
+            "preflight_generation_retry" if interrupted else "preflight_repair_1"
+        )
+        assert progress["step"] is None
+        assert progress["attempt"] == 1
+        assert ledger.attempts(*scope) == []
+    finally:
+        release.set()
+    (result,) = await asyncio.gather(*session.preflights.values())
+    assert result["phase"] == "preflight_ready"
+    if interrupted:
+        assert result["generation_retries"] == 1
+        assert result["validation_failures"] == 0 and "repair_round" not in result
+        assert "generation_pending" not in result
+        assert rounds == [0, 0]
+    else:
+        assert result["repair_round"] == result["validation_failures"] == 1
+        assert rounds == [0, 1]
+    assert ledger.attempts(*scope) == []
+    assert ledger.progress(*scope)[0]["status"] == "completed"
+    assert ledger.progress(*scope)[0]["reason"] == (
+        "preflight_generation_retried" if interrupted else "preflight_repaired_1"
+    )
+    assert ledger.progress(*scope)[0]["started_at"] == progress["started_at"]
+    exchange.assert_not_awaited()
+
+
+async def test_active_runs_and_publishers_do_not_limit_new_checkpoint_submissions(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, evidence, pilot = watched_checkpoint
+
+    def add(step):
+        path = f"/workspace/checkpoints/checkpoint-{step}"
+        return register_ready(
+            ledger,
+            watch,
+            {**evidence, "step": step, "checkpoint": path, "model_path": path},
+            directory=path,
+        )[0]
+
+    existing = [pilot, add(20), add(30), add(40), add(50)]
+    for run, key in enumerate(existing, start=1):
+        receipt = dict(phase="submitted", run_id=run)
+        if run < 3:
+            receipt.update(
+                phase="waiting_report", scoring_verified=True, script_sha256="a" * 64
+            )
+        ledger.record(key, receipt)
+    steps = list(range(60, 140, 10))
+    publishing = asyncio.Event()
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    inspections = []
+    submissions = []
+
+    async def evaluate(_, args):
+        if args["operation"] == "inspect":
+            inspections.append(args["attempt_id"])
+            if len(inspections) == len(existing):
+                publishing.set()
+        else:
+            submissions.append(args["step"])
+            if len(submissions) == len(steps):
+                ready.set()
+        await release.wait()
+        return {}
+
+    monkeypatch.setattr(adapter, "_checkpoint_eval", evaluate)
+    monitor = asyncio.create_task(adapter._reconcile_eval_attempts(session, ledger))
+    try:
+        await asyncio.wait_for(publishing.wait(), 3)
+        eligible = [add(step) for step in steps]
+        session.eval_wakeup.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        assert sorted(submissions) == steps
+        assert set(inspections) == set(existing)
+        assert all(ledger.claim_attempt(key, None) is None for key in eligible)
+        assert session.eval_claims == set(existing + eligible)
+        scope = [watch[k] for k in ("owner", "conversation", "project", "route")]
+        assert all(item["phase"] != "capacity" for item in ledger.progress(*scope))
+    finally:
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+    assert not session.eval_claims
+
+
+async def test_verified_pilot_releases_all_waiters_while_report_is_blocked(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, evidence, pilot = watched_checkpoint
+    scope = [watch[k] for k in ("owner", "conversation", "project", "route")]
+    ledger.record(pilot, {"phase": "submitted", "run_id": 98})
+    steps = [20, 30, 40, 50, 60]
+    for step in steps:
+        path = f"/workspace/checkpoints/checkpoint-{step}"
+        register_ready(
+            ledger,
+            watch,
+            {**evidence, "step": step, "checkpoint": path, "model_path": path},
+            directory=path,
+        )
+    checking, ready, blocked = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    submissions = []
+
+    async def evaluate(_, args):
+        if args["operation"] == "inspect":
+            assert args["attempt_id"] == pilot
+            checking.set()
+        else:
+            submissions.append(args["step"])
+            if len(submissions) == len(steps):
+                ready.set()
+        await blocked.wait()
+
+    monkeypatch.setattr(adapter, "_checkpoint_eval", evaluate)
+    monitor = asyncio.create_task(adapter._reconcile_eval_attempts(session, ledger))
+    try:
+        await asyncio.wait_for(checking.wait(), 3)
+        assert not submissions
+        assert all(
+            row["receipt"]["pilot_attempt_id"] == pilot
+            for row in ledger.attempts(*scope)[1:]
+        )
+        ledger.record(
+            pilot,
+            dict(
+                phase="waiting_report",
+                run_id=98,
+                scoring_verified=True,
+                script_sha256="a" * 64,
+            ),
+        )
+        session.eval_wakeup.set()
+        await asyncio.wait_for(ready.wait(), 3)
+        assert sorted(submissions) == steps
+    finally:
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+    assert not session.eval_claims
+    assert all(ledger.claim_attempt(row["id"], None) for row in ledger.attempts(*scope))
+
+
+async def test_cancellation_during_sqlite_claim_cannot_strand_an_eval_attempt(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    from threading import Event
+
+    from harness_adapter.pi_adapter import adapter as pi
+
+    _, _, ledger, _ = eval_session
+    _, _, key = watched_checkpoint
+    original = ledger.claim_attempt
+    acquired = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def slow_claim(*args):
+        lease = original(*args)
+        assert lease
+        loop.call_soon_threadsafe(acquired.set)
+        assert release.wait(timeout=5)
+        return lease
+
+    monkeypatch.setattr(ledger, "claim_attempt", slow_claim)
+    task = asyncio.create_task(pi._claim_eval_attempt(ledger, key, {}))
+    try:
+        await asyncio.wait_for(acquired.wait(), timeout=3)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert original(key, {})
+
+
+async def test_lora_merge_rewarms_paused_browser_once_without_blocking_scan(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, ledger, _ = eval_session
+    watch, _, _ = watched_checkpoint
+    watch = {**watch, "config": {**watch["config"], "managed": True}}
+    adapter._checkpoint_training_task = AsyncMock(return_value=("task", "running"))
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=watch["directory"], kind="lora")
+    )
+    monkeypatch.setattr(adapter, "_warm_checkpoint_preflight", AsyncMock())
+    monkeypatch.setattr(adapter, "_cluster_sdk_client", AsyncMock(return_value=None))
+    storage = Mock()
+    storage.list.return_value = ["checkpoint-10"]
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def warm(*args):
+        started.set()
+        await resume.wait()
+
+    rewarm = AsyncMock(side_effect=warm)
+    monkeypatch.setattr(adapter, "_warm_report_template", rewarm)
+    producers = {}
+
+    async def scan():
+        await adapter._refresh_checkpoint_watch(
+            session, ledger, watch, storage, producers
+        )
+
+    key = pi.preflight_key(watch, 1)
+    session.eval_monitor = asyncio.current_task()
+    try:
+        for phase in ("failed", "preflight_ready"):
+            prepared = asyncio.create_task(AsyncMock(return_value={"phase": phase})())
+            session.preflights[key] = prepared
+            await prepared
+            if phase == "failed":
+                await scan()
+                assert session.template_warmup is None
+        await asyncio.wait_for(scan(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=3)
+        assert session.template_warmup and not session.template_warmup.done()
+        await scan()
+        resume.set()
+        await session.template_warmup
+        await scan()
+        rewarm.assert_awaited_once_with(session, watch, key)
+        storage.list.return_value.append("checkpoint-20")
+        await scan()
+        await session.template_warmup
+        assert rewarm.await_count == 2
+        storage.list.return_value.append("checkpoint-30")
+        session.validation_retry_at = float("inf")
+        await scan()
+        assert session.template_warmup.done()
+        assert rewarm.await_count == 2
+    finally:
+        session.eval_monitor = None
+        resume.set()
+        if session.template_warmup:
+            await session.template_warmup
+
+
+async def test_training_scans_skip_submitted_steps_only_until_final_reconciliation(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, ledger, _ = eval_session
+    watch, _, first = watched_checkpoint
+    watch = {**watch, "config": {**watch["config"], "managed": True}}
+    updates = [("task", s) for s in ("running", "running", "running", "succeeded")]
+    adapter._checkpoint_training_task = AsyncMock(side_effect=updates)
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=watch["directory"], kind="full")
+    )
+    monkeypatch.setattr(adapter, "_warm_checkpoint_preflight", AsyncMock())
+    monkeypatch.setattr(adapter, "_summarize_checkpoint_watch", AsyncMock())
+    storage = Mock()
+    storage.list.side_effect = [
+        ["checkpoint-10"],
+        ["checkpoint-10"],
+        ["checkpoint-10", "checkpoint-20"],
+        ["checkpoint-10", "checkpoint-20"],
+    ]
+    refresh = Mock(return_value=[])
+    monkeypatch.setattr(pi, "refresh_watch", refresh)
+    producers = {}
+
+    async def scan():
+        await adapter._refresh_checkpoint_watch(
+            session, ledger, watch, storage, producers
+        )
+
+    await scan()  # A waiting attempt is not proof of an accepted Run.
+    assert refresh.call_args.kwargs["steps"] == {10}
+    ledger.record(first, dict(phase="submitted", run_id=1))
+    await scan()
+    assert refresh.call_count == 1
+    session.eval_wakeup.clear()
+    await scan()
+    assert session.eval_wakeup.is_set()
+    assert refresh.call_args.kwargs["steps"] == {20}
+    await scan()
+    assert refresh.call_args.kwargs["steps"] == {10, 20}
+    assert refresh.call_count == 3
+
+
+async def test_eval_sdk_keeps_claim_and_leaves_default_pool_free_for_callbacks(
+    eval_session, monkeypatch
+):
+    from harness_adapter.pi_adapter import adapter as pi
+    from pyromind_runtime.ports.checkpoint_evaluations import current_eval_claim
+
+    _, session, _, _ = eval_session
+    loop = asyncio.get_running_loop()
+    claim = ("ck", "lease")
+    token = current_eval_claim.set(claim)
+    monkeypatch.setattr(pi, "with_sdk_auth_retry", lambda _, sdk, op, **kwargs: op(sdk))
+
+    def inspect(_):
+        import threading
+
+        caller = threading.current_thread().name
+        callback = asyncio.run_coroutine_threadsafe(
+            asyncio.to_thread(lambda: threading.current_thread().name), loop
+        )
+        return current_eval_claim.get(), caller, callback.result(timeout=3)
+
+    try:
+        saved, caller, worker = await pi._eval_sdk_call(
+            session.context, Mock(), inspect, rejected=lambda _: False
+        )
+        assert saved == claim
+        assert caller.startswith("eval-sdk") and not worker.startswith("eval-sdk")
+    finally:
+        current_eval_claim.reset(token)
+
+
+@pytest.mark.parametrize("retry_delay", [0, 0.15])
+async def test_report_resumes_after_claim_release_without_waiting_for_scan(
+    eval_session, watched_checkpoint, monkeypatch, retry_delay
+):
+    import time
+
+    adapter, session, ledger, _ = eval_session
+    _, _, pilot = watched_checkpoint
+    ledger.record(pilot, {"phase": "submitted", "run_id": 98})
+    inspected = []
+    due = []
+
+    async def evaluate(_, args):
+        if due:
+            assert time.time() >= due[0]
+        inspected.append(args["attempt_id"])
+        receipt = dict(
+            phase="waiting_report" if len(inspected) == 1 else "report_ready",
+            run_id=98,
+            scoring_verified=True,
+            script_sha256="b" * 64,
+        )
+        if retry_delay and len(inspected) == 1:
+            due.append(time.time() + retry_delay)
+            receipt["report_retry_at"] = due[0]
+        ledger.record(pilot, receipt)
+        return receipt
+
+    monkeypatch.setattr(adapter, "_checkpoint_eval", evaluate)
+    session.checkpoint_wakeup.clear()
+    monitor = asyncio.create_task(adapter._reconcile_eval_attempts(session, ledger))
+    try:
+        await asyncio.wait_for(session.checkpoint_wakeup.wait(), 3)
+        assert inspected == [pilot, pilot]
+        assert pilot not in session.eval_claims
+    finally:
+        monitor.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await monitor
+
+
+def test_poll_only_accelerates_live_merges_and_runs_near_completion():
+    from harness_adapter.pi_adapter.checkpoint_gate import (
+        checkpoint_poll_interval as interval,
+    )
+
+    active = dict(
+        training_run="t",
+        stage="eval",
+        phase="execution",
+        status="running",
+        step=66,
+        started_at=1000,
+        ended_at=None,
+    )
+    past = {
+        **active,
+        "step": 44,
+        "status": "completed",
+        "started_at": 20,
+        "ended_at": 330,
+    }
+    assert interval([past, active], "execution", 1310) == 7.5
+    assert interval([past, active], "execution", 1190) == 15
+    assert interval([past, active], "execution", 1380) == 15
+    for patch in [{"stage": "other"}, {"training_run": "x"}, {"status": "failed"}]:
+        assert interval([{**past, **patch}, active], "execution", 1310) == 15
+    pilot = {
+        **active,
+        "step": 88,
+        "pilot_step": 66,
+        "phase": "pilot",
+        "status": "waiting",
+        "started_at": 1200,
+    }
+    assert interval([pilot, active], "execution", 1220) == 7.5
+    assert interval([pilot, active], "execution", 1390) == 15
+    assert interval([{**pilot, "pilot_step": 44}, active], "execution", 1220) == 15
+    merge = {**active, "phase": "merge", "reason": "model_merge"}
+    assert interval([merge], "merge", 1080) == 7.5
+    assert interval([merge], "merge", 1150) == 15
+    assert interval([{**merge, "reason": "model_ready_check"}], "merge", 1080) == 15

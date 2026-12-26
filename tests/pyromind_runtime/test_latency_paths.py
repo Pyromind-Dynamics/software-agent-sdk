@@ -125,6 +125,111 @@ def test_watch_null_slots_only():
             CheckpointEvalWatch.model_validate(_evaluation_arguments(args | patch))
 
 
+async def test_template_warmup_reuses_only_identical_empty_html_in_same_sandbox(
+    tmp_path, monkeypatch
+):
+    from pyromind_common.platform.evaluation_html import render_evaluation
+
+    adapter = PiAdapter(tmp_path / "conversations", terminal_backend="os-sandbox")
+    session = _PiSession(
+        session_id="s",
+        workspace_root=tmp_path,
+        files=PiSessionFiles(tmp_path),
+        config={},
+        context=RequestContext("owner"),
+    )
+    workspace = AsyncMock(return_value=Mock(spec=RemoteSandboxWorkspace))
+    monkeypatch.setattr(adapter, "_workspace", workspace)
+    html = render_evaluation("pcb", [], hosted=True, placeholder=True)
+    proof = {
+        "engine": "chromium",
+        "sha256": {"hosted": sha256(html.encode()).hexdigest()},
+        "sample_count": 0,
+    }
+    runner = AsyncMock(return_value=proof)
+    monkeypatch.setattr(adapter, "_stage_runner", runner)
+    watch = {"training_run": "t", "config": {"node_id": "eval", "layout": "pcb"}}
+    await adapter._warm_report_template(session, watch, "preflight")
+    warm = runner.await_args
+    assert warm is not None
+    assert warm.args[2]["report_type"] == "placeholder" and warm.args[2]["step"] is None
+    assert warm.kwargs["observation_group"].training_run == "t"
+
+    async def check(candidate):
+        return await adapter._checkpoint_report_validation(
+            session, "w", candidate, step=1
+        )
+
+    assert await check(EvaluationHtml(html)) == proof
+    runner.assert_awaited_once()
+    await check(EvaluationHtml(html, local=html))
+    await check(EvaluationHtml(html + " "))
+    assert runner.await_count == 3
+    workspace.return_value = Mock(spec=RemoteSandboxWorkspace)
+    await check(EvaluationHtml(html))
+    assert runner.await_count == 4
+    session.placeholder_proof = None
+    runner.side_effect = InvalidEvaluationHtml("unavailable")
+    await adapter._warm_report_template(session, watch, "preflight")
+    assert not session.placeholder_proof
+    with pytest.raises(InvalidEvaluationHtml):
+        await check(EvaluationHtml(html))
+
+
+async def test_agent_final_browsers_overlap_without_resetting_newer_cooldown(
+    tmp_path, monkeypatch
+):
+    from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
+
+    adapter = PiAdapter(tmp_path / "conversations", terminal_backend="os-sandbox")
+    session = _PiSession(
+        session_id="s",
+        workspace_root=tmp_path,
+        files=PiSessionFiles(tmp_path),
+        config={},
+        context=RequestContext("owner"),
+    )
+    workspace = Mock(spec=AgentWorkspace)
+    monkeypatch.setattr(adapter, "_workspace", AsyncMock(return_value=workspace))
+    first, failed = asyncio.Event(), asyncio.Event()
+    opened = []
+
+    async def run(_session, _role, evidence, *_args, **_kwargs):
+        assert evidence["report_type"] == "final"
+        assert evidence["workspace_ready_ms"] >= 0
+        assert evidence["validation_queue_ms"] >= 0
+        step = evidence["step"]
+        opened.append(step)
+        if step == 1:
+            first.set()
+            await asyncio.wait_for(failed.wait(), timeout=3)
+        elif step == 2:
+            failed.set()
+            raise SandboxEndpointError("offline")
+        return {"step": step}
+
+    monkeypatch.setattr(adapter, "_stage_runner", run)
+
+    async def check(step):
+        return await adapter._checkpoint_report_validation(
+            session, "worker", EvaluationHtml("hosted", local="local"), step=step
+        )
+
+    pending = asyncio.create_task(check(1))
+    await asyncio.wait_for(first.wait(), timeout=3)
+    with pytest.raises(SandboxEndpointError):
+        await check(2)
+    assert await pending == {"step": 1}
+    assert session.validation_failures == 1
+    with pytest.raises(InvalidEvaluationHtml):
+        await check(3)
+    assert opened == [1, 2]
+    session.validation_retry_at = 0
+    assert await check(3) == {"step": 3}
+    assert session.validation_failures == 0
+    assert not session.validation_lock.locked()
+
+
 async def test_no_validation_job_for_unavailable_actor(tmp_path, monkeypatch):
     adapter = PiAdapter(tmp_path / "conversations", terminal_backend="os-sandbox")
     session = _PiSession(
@@ -273,3 +378,88 @@ async def test_actor_recovery_probes_the_original_workspace_before_retry(
     workspace.transport.ready.assert_called_with(timeout=3)
     runner.assert_awaited_once()
     assert session.validation_failures == 0
+
+
+@pytest.mark.asyncio
+async def test_init_replay_needs_verified_peer_and_does_not_block_eval(
+    tmp_path, monkeypatch
+):
+    from contextlib import contextmanager
+
+    from harness_adapter.pi_adapter import adapter as module
+
+    adapter = PiAdapter(tmp_path / "conversations", terminal_backend="os-sandbox")
+    monkeypatch.setattr(adapter, "_terminal_backend", "sandbox")
+    session = _PiSession(
+        session_id="s",
+        workspace_root=tmp_path,
+        files=PiSessionFiles(tmp_path),
+        config={},
+        context=RequestContext("owner"),
+        eval_monitor=asyncio.current_task(),
+    )
+    watch = {
+        "training_run": "t",
+        "directory": "/path",
+        "config": {"node_id": "eval", "managed": True},
+    }
+    ref = {"predictions_sha256": "xyz"}
+    target = {"training_run": "t", "checkpoint": "/path/checkpoint-1", "step": 1}
+    row = {
+        **target,
+        "id": "ck",
+        "node": "eval",
+        "kind": "checkpoint",
+        "attempt": 1,
+        "status": "completed",
+        "config": {**target, "node_id": "eval", "model_path": "m"},
+        "receipt": {"phase": "report_ready", "run_id": 1, "script_sha256": "script"},
+    }
+
+    def prepare():
+        adapter._prepare_init_replay(session, watch, ref, [row], {1, 2})
+
+    started, resume = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def score(root, registered, reference, reports, rows, workspace):
+        assert registered == watch and reference == ref
+        assert [r["attempt_id"] for r in reports] == ["ck"]
+        started.set()
+        await resume.wait()
+        return {"metrics": []}
+
+    @contextmanager
+    def observe(cid, activity, detail):
+        seen.append((activity.role, detail))
+        yield
+
+    monkeypatch.setattr(adapter, "_checkpoint_activity", observe)
+    replay = AsyncMock(side_effect=score)
+    monkeypatch.setattr(module, "score_init_predictions", replay)
+    prepare()
+    assert not session.init_replays
+    row["receipt"]["verified_execution"] = {
+        **target,
+        "stage": "eval",
+        "model_path": "m",
+        "run_id": 1,
+    }
+    watch["config"]["frozen_reward"] = {"version": "v"}
+    row["config"]["frozen_reward"] = watch["config"]["frozen_reward"]
+    prepare()
+    assert not session.init_replays
+    del watch["config"]["frozen_reward"], row["config"]["frozen_reward"]
+    prepare()
+    await asyncio.wait_for(started.wait(), 1)
+    prepare()
+    task = session.init_replays[("t", "eval")]
+    assert not task.done()
+    resume.set()
+    await task
+    prepare()
+    replay.assert_awaited_once()
+    assert seen[0][0] == "checkpoint_init_replay"
+    assert seen[0][1].inputs == {"verified_report_count": 1}
+    assert seen[0][1].outputs == {"outcome": "available"}
+    assert seen[0][1].group.training_run == "t"

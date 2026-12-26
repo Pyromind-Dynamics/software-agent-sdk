@@ -11,6 +11,10 @@ description: 首轮或后续轮次进入 RL 时的奖励标准入口，包含代
 
 rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的条目使用 code；代码评分也通过逐例校准确认其符合业务目标。已有适用的冻结版本直接复用，范围内的训练重试和技术修复不重复请求训练授权。
 
+## 从 SFT 选出的 checkpoint 校准奖励
+
+当用户要求先 SFT 再 RL 时，读取已登记选模报告，按 selected_step 和平台 Run 核对胜出模型。优先用 sdk_query(operation="checkpoint_status") 或 eval_inspect(run_id=...) 返回的 predictions_path 读取胜出 Run 的真实预测。需要时从同一项目正式比较报告中核对 selected_model 及 reports 对应条目。不要猜测目录、遍历其他 Run、从预览 HTML 还原预测或重跑推理。按固定验证集 ID 对齐真值，独立测试集不参与校准。沿用训练集指 RL 的训练输入，除非用户另有要求，校准使用选模 Run 的真实预测和对应验证样本即可，不要求训练集预测或训练集另有 id 列。
+
 ## 定义和校准
 
 配置 `agent_rubric` 的 GT 解析、`reference_path` 或确定性 evaluator 时，用 `read` 读取 `.agents/skills/inference-evaluation/references/rubric-authoring.md`。Reward 复核批次按下文的逐例协议生成。
@@ -102,7 +106,7 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 
 每条预测传完整行 `reward.score_case(row, row["prediction"])`，包含 `row["media"]` 原图和 `row["sample"]["prompt"]` 或等价的真实用户问题。按实际字段调整 parse_record，确认没有把参考答案传给 Judge。全局 task_prompt.md 不能代替逐条问题。训练用 `studio_reward(completions, images=images, prompts=prompts)` 或带齐问题和图片的 `cases`，保持样本顺序。只有确认任务本身无逐条问题时才在首项设 `"image_only": true`。如旧脚本遗漏了问题，保留原始预测和原图，用修正的脚本重新判分并生成新的复核卡和摘要，旧分数不得用于冻结。
 
-冻结前做轻量接口小样：复用本批真实预测和输入，按已知回调契约组织少量批次，比较 `studio_reward` 与 `score_case` 的分数、顺序和有限值。按契约构造的批次如实标记，不称为真实 reader 集成验证。
+冻结前做轻量接口小样：复用本批真实预测和输入，按已知回调契约组织少量批次，比较 `studio_reward` 与 `score_case` 的分数、顺序和有限值。按契约构造的批次如实标记，不称为真实 reader 集成验证。文本任务的回调须同时用纯字符串和仅含一条 assistant 文本消息的列表检查，同一内容应同分。传入多条或非文本消息时明确处理异常，不要将消息对象转成字符串评分。
 图像任务统一处理图片路径、data URL 和 `PIL.Image.Image`，保留多图对应关系；Pillow 可用时用同一原图验证这些输入形式，依赖写入 requirements。
 已有可直接使用的训练 reader 时可复用它；缺少训练运行环境不阻塞奖励校准、冻结和计划。完整训练栈、独立沙箱和 reader 平台校验都不是冻结前置条件。
 计划要求提交前检查真实 GRPO reader，且已获准单独试跑时，按 debug-workflow 用 `validate_workflow_dsl(test_mode=True)`、会话级 `PYROMIND_TASK_CONTEXTS["workflow_debug"]` 和本轮 DebugBudget 执行独立校验。不要占用 Train 的 project_task_out_id 或 Watch。DSL 校验成功只说明结构有效。

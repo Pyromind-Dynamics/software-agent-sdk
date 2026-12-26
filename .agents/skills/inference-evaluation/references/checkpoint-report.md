@@ -7,6 +7,8 @@
 使用不超过 12,288 字符的闭合 HTML 片段。只写标题、说明、分栏和空数据位置。允许 section、div、h2、h3、p、strong、small、span，class 可为 panel、columns 或 stack。不要传入脚本、样式、事件、链接、图片地址、标识符、真实样本或预填分数。每个 data-eval 只用一次，至少有 prediction 或 comparison。
 
 - 文本任务按业务选择 input、reference、prediction，分别绑定本条输入、可核验的 GT 和预测。多图或定位任务使用 comparison，显示原图、对比、缩放及配对。框或线数据使用归一化坐标，data-scale 默认为 1000。JSON 对象数组可提供 label、bbox、point、line、image_index（从 0 开始）。带 ref 和 box 标签的文本可用 data-lines 声明第二个四坐标框表示线段的类别，用逗号分隔。两坐标表示点。
+- 对照标注是“序号. 类别 xyxy=[x1, y1, x2, y2]”且第一张为正方形待检图时，comparison 必须显式指定实际坐标上限。例如坐标为 640 × 640 原图像素，使用 `<div data-eval="comparison" data-scale="640"></div>`。按数据核实，不能用默认 1000 代替原图边长。
+- 只允许 class 和 data-eval 属性，comparison 额外支持 data-scale 和 data-lines。每个聚合字段单独写，如 `<span data-eval="aggregate.micro_f1"></span>`。没有 data-metrics 属性。
 - scores 显示本条总分、通过状态及 components，criteria 显示核验过的冻结标准，metrics 显示判分已有的数值指标。用 score.字段名、aggregate.字段名引用实际存在的单条、全量指标。用文字标明单位及范围。展示不计算评分，指标缺失时不得用估计值补齐。
 - 依据样本决定展示顺序与重点。下面仅为文本对比写法，按任务调整。
 
@@ -23,9 +25,13 @@
 
 ### 评分与恢复
 
+训练受理后，标准 GT 脚本在 CPU 上预检。脚本首次校验失败即进入自动修复，最多修复 3 次。仍在预检、自动修复或等待环境恢复时，保留 Watch 并等待，不手动提交 checkpoint。
+
 标准 GT 的 checkpoint 确认失败后，先核对原 attempt 的回执。需要修复时按回执的 `retry_request` 调用 `operation="retry"`，只给原 attempt_id 或 run_id。宿主按校验和取回原评分脚本，将失败原因和脚本交给评分 Agent 修复，复用原 Watch 和输入。不要因会话目录没有脚本而停止，也不要重登 Watch。若已有更新尝试，先检查新尝试。
 
-按“序号. 类别 xyxy=[x1, y1, x2, y2]”逐行解析整数像素框时，按实际标签核对起始序号和数字格式。GT 和预测都用宿主的 `echomind_parse_numbered_xyxy`，不得把带零小数的整数坐标判为非法，也不得将非整数四舍五入。按既定规则处理错误，不能跳过 GT 样本。
+按“序号. 类别 xyxy=[x1, y1, x2, y2]”逐行解析整数像素框时，按实际标签核对起始序号和数字格式。GT 和预测都用宿主的 `echomind_parse_numbered_xyxy`。优先整段传入。需要逐行处理时，`first_index` 传按规则枚举得到的预期序号，错误行也占位，不得直接取行首数字或重排序号。不得把带零小数的整数坐标判为非法，也不得将非整数四舍五入。按既定规则处理错误，不能跳过 GT 样本。
+
+若已批准的规则是同类整数像素框在 IoU 达到阈值时按最大匹配数一对一匹配，且零分母得分为零，可用 `echomind_score_xyxy(cases, classes, iou_threshold=threshold)` 汇总全局、分类和单样本指标。每条 `cases[id]` 包含有效预测框、真值框、额外误检类别列表。仅在规则明确计为误检时加入最后一项，无法归类的误检填 `None`。解析、边界检查、格式错误统计和排名沿用批准的规则。
 
 Frozen Reward 的托管评测沿用已批准快照与平台评分脚本。用户要求重新提交评测时，核对原训练轮次和失败回执，调用 `run_checkpoint_eval(operation="retry_failed", training_run="<原训练 Run>")`。仅重试指定步骤时另传 `step`。工具按步骤复用原模型、sample_data 和冻结 Reward，自动递增 attempt。不要重新登记 Watch 或重写输入。仅最新一次平台运行已确认失败的步骤会入队。queued 仅表示入队，用返回的 attempt_id 查询实际提交结果。无可重试项时核实原回执，禁止循环重试。
 

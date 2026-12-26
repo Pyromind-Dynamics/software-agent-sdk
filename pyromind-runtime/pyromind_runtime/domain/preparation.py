@@ -495,7 +495,12 @@ class SetPreparationPlan(ContractModel):
         ),
     )
     baseline_run_id: str | None = Field(
-        default=None, description="Defaults to the conversation's completed baseline."
+        default=None,
+        description=(
+            "For delegated training plans preserve the exact baseline_run_id "
+            "from the verified receipt or sdk_query(context). Other plans "
+            "default to this conversation's completed Init."
+        ),
     )
     route_evidence: str | None = Field(
         default=None,
@@ -569,6 +574,11 @@ def deferred_training(previous: ExperimentContext, plan: ExperimentContext) -> b
 
 
 class ProjectView(ContractModel):
+    # Internal evidence from this exact activated revision. Never include it in
+    # the project API or ask an agent to transcribe it into a training script.
+    training_data_checks: dict[str, JsonObject] = Field(
+        default_factory=dict, exclude=True, repr=False
+    )
     deleted_rounds: tuple[int, ...] = Field(default=(), exclude_if=lambda v: not v)
     name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     plan_extension_version: int = Field(
@@ -598,6 +608,20 @@ class ProjectView(ContractModel):
     reward_bundle: RewardBundle | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    def training_digests(self, task_id: str) -> dict[str, str]:
+        check = self.training_data_checks.get(task_id, {})
+        splits = check.get("splits")
+        digests: dict[str, str] = {}
+        if isinstance(splits, dict):
+            for name, row in splits.items():
+                if isinstance(row, dict) and isinstance(
+                    digest := row.get("sha256"), str
+                ):
+                    digests[name] = digest
+        if isinstance(media := check.get("media_sha256"), str):
+            digests["media"] = media
+        return digests
 
     def needs_dataset_studio(self, task: ExperimentTask) -> bool:
         """Keep the approved header intact for legacy preflight-only tasks."""

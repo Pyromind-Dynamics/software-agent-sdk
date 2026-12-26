@@ -162,6 +162,48 @@ def test_unsubmitted_train_block_carries_validated_evidence(project, snapshot, e
             record({**action, **bad})
 
 
+def test_workflow_evidence_resolves_only_public_files_in_this_conversation(
+    project, snapshot
+):
+    workflow = "public_data/workflow_canvas/workflow.py"
+    receipt = "public_data/workflow-validation/receipt.json"
+    prefix = "/workspace/.pyromind-agent/c/"
+    update = PlanTaskUpdate(
+        task_id="train",
+        plan_sequence=2,
+        business_status="in_progress",
+        evidence_paths=(
+            workflow,
+            "./" + receipt,
+            prefix + workflow,
+            "/workspace/data/x",
+        ),
+    )
+    text, patch = update_plan_task(None, project, snapshot, update)
+    expected = [prefix + workflow, prefix + receipt, "/workspace/data/x"]
+    assert patch["evidence_paths"] == expected
+    _, replay = update_plan_task(text, project, snapshot, update)
+    assert replay["evidence_paths"] == expected
+    for invalid in (
+        "public_data/",
+        "public_data/../secret",
+        "public_data/a/../../other/file",
+        "public_data/a?x=1",
+        "public_data/a\\b",
+        "private_data/a",
+        "storage/public_data/a",
+        "workflow_canvas/workflow.py",
+        "/target-workspace/file",
+    ):
+        with pytest.raises(ValueError):
+            update_plan_task(
+                text,
+                project,
+                snapshot,
+                update.model_copy(update={"evidence_paths": (invalid,)}),
+            )
+
+
 def test_updates_are_bound_to_the_current_attempt_and_receipt(project, snapshot):
     dataset = PlanTaskUpdate(
         task_id="data",
@@ -372,3 +414,60 @@ def test_training_wait_hint_only_for_dependent_work(project, snapshot):
         "await_training_callback"
         not in update_plan_task(None, only, finished, update)[1]
     )
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+async def test_verify_delayed_task_ledger_without_resubmitting(
+    tmp_path, project, snapshot, monkeypatch, conflict
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    root = tmp_path / "c"
+    root.mkdir()
+    session = _PiSession(
+        session_id="c",
+        workspace_root=root,
+        files=PiSessionFiles(root),
+        config={"tool_allowlist": ["record_plan_task"]},
+        context=RequestContext(user_id="user"),
+    )
+    update = PlanTaskUpdate(
+        task_id="data", plan_sequence=2, business_status="in_progress"
+    )
+    old = initial_plan_text(project)
+    text, expected = update_plan_task(old, project, snapshot, update)
+
+    async def prepare(_session_id, content, update, _context):
+        return update_plan_task(content, project, snapshot, update)
+
+    async def validate(*_args):
+        pass
+
+    adapter.set_plan_validation_handler(validate, task_update=prepare)
+    # Two checks before the write. The fallback reader still sees the old
+    # object for three polls, or sees a conflicting edit after the write.
+    reader = AsyncMock(
+        side_effect=[
+            old,
+            old,
+            old,
+            old,
+            old,
+            "another revision" if conflict else text,
+            text,
+        ]
+    )
+    monkeypatch.setattr(adapter, "_read_session_workspace_text", reader)
+    write = Mock()
+    monkeypatch.setattr(pi, "_write_workspace_text", write)
+    monkeypatch.setattr(pi.asyncio, "sleep", AsyncMock())
+    if conflict:
+        with pytest.raises(ValueError, match="changed"):
+            await adapter._update_plan_task(session, update)
+    else:
+        assert await adapter._update_plan_task(session, update) == expected
+    assert reader.await_count == 6
+    write.assert_called_once()

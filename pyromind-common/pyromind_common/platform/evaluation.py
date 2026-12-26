@@ -51,6 +51,7 @@ from pyromind_common.platform.preparation import (
     StagingDirectory,
 )
 from pyromind_common.platform.scene_core import validate_pipeline_topology
+from pyromind_common.platform.token_budget import InitImageBatch
 from pyromind_common.platform.workflow_replay import bind_node_replay
 from pyromind_common.platform.workflows import (
     matches_iteration_baseline,
@@ -164,6 +165,63 @@ def _score_environment(reward: dict[str, Any], mount_path: Path) -> str | None:
     )
 
 
+def _small_dense_vision_model(model: Path, mount: Path = Path("/workspace")) -> bool:
+    """Conservative eligibility for dedicated single-GPU vision inference."""
+    try:
+        base = model.resolve(strict=True)
+        config = (base / "config.json").resolve(strict=True)
+        if not base.is_relative_to(mount.resolve()) or not config.is_relative_to(base):
+            return False
+        if not config.is_file() or config.stat().st_size > 1024 * 1024:
+            return False
+        metadata = json.loads(config.read_bytes())
+        if not isinstance(metadata, dict) or metadata.get("model_type") != "qwen3_vl":
+            return False
+        text = metadata.get("text_config")
+        if (
+            not isinstance(text, dict)
+            or metadata.get("quantization_config")
+            or text.get("quantization_config")
+        ):
+            return False
+        limits = {
+            "hidden_size": 2560,
+            "num_hidden_layers": 36,
+            "num_key_value_heads": 8,
+        }
+        return all(
+            type(text.get(key)) is int and 0 < text[key] <= limit
+            for key, limit in limits.items()
+        )
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def _mounted_init_source(root: Path, source_path: str) -> str:
+    """Resolve a chat-local manifest without publishing it into user datasets."""
+    path = Path(source_path)
+    if path.is_absolute():
+        return source_path
+    if (
+        not path.parts
+        or path.parts[0] != "public_data"
+        or len(path.parts) < 2
+        or ".." in path.parts
+        or any(ord(c) < 32 for c in source_path)
+        or source_path.strip() != source_path
+    ):
+        raise ValueError("Use an absolute mounted file or public_data/<manifest>")
+    public = root / "public_data"
+    resolved = (root / path).resolve(strict=True)
+    if (
+        public.resolve(strict=True) != public
+        or not resolved.is_relative_to(public)
+        or not resolved.is_file()
+    ):
+        raise ValueError("Init manifest must remain in this workspace's public_data")
+    return str(resolved)
+
+
 def stage_prediction_init(
     *,
     source_path: str,
@@ -177,6 +235,7 @@ def stage_prediction_init(
 ) -> dict[str, str]:
     """Stage one mounted prediction-only Init. No credentials, validation or submit."""
     root = Path.cwd()
+    source_path = _mounted_init_source(root, source_path)
     run = uuid4()
     base = root / "public_data" / "init"
     inputs = base / "inputs" / str(run)
@@ -213,15 +272,33 @@ def stage_prediction_init(
     )
     for name, obj in (("dataset_config", dataset), ("evaluation_config", config)):
         (inputs / f"{name}.json").write_text(obj.model_dump_json(), encoding="utf-8")
+    # Only select new defaults here. Replay, user-specified controls and
+    # checkpoint evaluation must use the original, frozen generation verbatim.
+    batch = None
+    if (
+        generation is None
+        and gpu_count == 1
+        and gpu_product in {"NVIDIA-H20", "H20"}
+        and config.model_source.type == "storage"
+        and dataset.media_field
+        and not dataset.messages_field
+        and _small_dense_vision_model(Path(to_agent_storage_path(model_path)))
+    ):
+        batch = InitImageBatch()
     staged = stage_evaluation(
         options,
         files=LocalFiles(root),
         staging=staging,
         run_id=run,
+        _init_batch=batch,
         runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
     )
     if staged.replay_declaration_path is None:
         raise ValueError("Missing staged replay declaration")
+    if batch is not None and batch.fits_eight_requests:
+        (inputs / "evaluation_config.json").write_bytes(
+            (staging.local / "evaluation_config.json").read_bytes()
+        )
     return {
         "run_id": str(run),
         "name": staged.name,
@@ -307,6 +384,7 @@ def stage_evaluation(
     run_id: UUID,
     frozen_reward: dict[str, Any] | None = None,
     selection: ValidationSelection | None = None,
+    _init_batch: InitImageBatch | None = None,
 ) -> StagedEvaluation:
     """Freeze evaluation inputs and write DSL without HTTP validation or submission.
 
@@ -485,7 +563,19 @@ def stage_evaluation(
     elif prediction:
         dsl = build_prediction_evaluation_dsl(execution_definition, output, str(run_id))
     else:
-        dsl = build_inference_dsl(execution_definition, output, str(run_id), files)
+        batch = (
+            _init_batch
+            if prior is None
+            and (definition["evaluation_config"]["mode"] == "baseline_predictions")
+            else None
+        )
+        dsl = build_inference_dsl(
+            execution_definition, output, str(run_id), files, init_batch=batch
+        )
+        if batch is not None and batch.fits_eight_requests:
+            # DSL reads the frozen file. Update its source before writing any
+            # artifacts, so replay, Init and every checkpoint share one setting.
+            definition["evaluation_config"]["generation"]["workers"] = 8
     frozen_files = []
     artifacts = {
         "evaluation-definition.json": definition,

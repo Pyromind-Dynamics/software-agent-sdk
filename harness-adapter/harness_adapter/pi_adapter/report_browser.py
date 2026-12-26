@@ -4,6 +4,8 @@ import json
 import os
 import shlex
 import tempfile
+import time
+import zipfile
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -43,6 +45,41 @@ def copy_report_assets(
     return copied.intersection(files)
 
 
+# ActorWorkspace accepts up to 64 MiB per file. Keep the original per-file
+# transport for large candidates that cannot be packed into one upload.
+_MAX_BUNDLE_BYTES = 64 << 20
+
+
+def _stage_browser(
+    workspace: RemoteSandboxWorkspace,
+    root: PurePosixPath,
+    documents: dict[str, str],
+    spec: dict,
+) -> tuple[str, int]:
+    script = Path(__file__).with_name("report_browser_runner.py")
+    with tempfile.TemporaryDirectory(prefix="eval-browser-") as temporary:
+        staging = Path(temporary)
+        (staging / "input.json").write_text(
+            json.dumps(spec, ensure_ascii=False), encoding="utf-8"
+        )
+        for kind, html in documents.items():
+            (staging / f"{kind}.html").write_bytes(html.encode())
+        files = list(staging.iterdir())
+        bundle = staging / "browser.pyz"
+        with zipfile.ZipFile(
+            bundle, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+        ) as archive:
+            archive.write(script, "__main__.py")
+            for file in files:
+                archive.write(file, file.name)
+        if bundle.stat().st_size <= _MAX_BUNDLE_BYTES:
+            workspace.checked_file_upload(bundle, str(root / bundle.name))
+            return bundle.name, 1
+        for file in (*files, script):
+            workspace.checked_file_upload(file, str(root / file.name))
+        return script.name, len(files) + 1
+
+
 def validate_report_in_sandbox(
     workspace: RemoteSandboxWorkspace, candidate: EvaluationHtml
 ) -> dict:
@@ -72,18 +109,13 @@ def validate_report_in_sandbox(
         "storage_assets": candidate.storage_assets,
         "hosted_asset_paths": candidate.hosted_asset_paths,
     }
+    started = time.monotonic()
     try:
         created = workspace.execute_command(f"mkdir -m 700 -p -- {path}", timeout=15)
         if created.exit_code != 0:
             raise InvalidEvaluationHtml("Could not stage the HTML in the Eval sandbox")
-        with tempfile.TemporaryDirectory(prefix="eval-browser-") as temporary:
-            staging = Path(temporary)
-            (staging / "input.json").write_text(json.dumps(spec, ensure_ascii=False))
-            for kind, html in documents.items():
-                (staging / f"{kind}.html").write_bytes(html.encode())
-            script = Path(__file__).with_name("report_browser_runner.py")
-            for file in (*staging.iterdir(), script):
-                workspace.checked_file_upload(file, str(root / file.name))
+        runner, uploads = _stage_browser(workspace, root, documents, spec)
+        staged = time.monotonic()
         python = shlex.quote(interpreter)
         browser_environment = ""
         if browser_cache is not None:
@@ -106,7 +138,7 @@ def validate_report_in_sandbox(
             f"browser_python={python}; {fallback}"
             f"{browser_environment}"
             f'DEBUG=pw:browser "$browser_python" '
-            f"{shlex.quote(str(root / script.name))} {path}"
+            f"{shlex.quote(str(root / runner))} {path}"
         )
         result = workspace.execute_command(command, timeout=150)
         if result.timeout_occurred:
@@ -150,6 +182,9 @@ def validate_report_in_sandbox(
             or receipt.get("sample_count") != len(candidate.records)
         ):
             raise InvalidEvaluationHtml("Invalid browser receipt from the Eval sandbox")
+        receipt["upload_count"] = uploads
+        receipt["staging_ms"] = round((staged - started) * 1000)
+        receipt["browser_run_ms"] = round((time.monotonic() - staged) * 1000)
         return receipt
     except InvalidEvaluationHtml:
         raise

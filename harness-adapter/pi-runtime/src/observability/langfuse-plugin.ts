@@ -1,9 +1,10 @@
 // Adapted from @langfuse/pi-observability-plugin 0.1.2 (MIT).
 // Upstream: https://github.com/langfuse/pi-observability-plugin
 // License is preserved in ./LICENSE.
+import { generationLabel, knownStage, stageName, toolLabel, turnLabel, workflowToolMetrics, type Stage } from "./echomind-names.js";
 import type { ObservationRecorder } from "./recorder.js";
 import type { TerminalToolDetails } from "../terminal-tool.js";
-import { observationRunKind, redact } from "./recorder.js";
+import { observationParent, observationRunKind, redact } from "./recorder.js";
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -48,6 +49,7 @@ const ENV_PARENT_TRACE_ID = "LANGFUSE_PI_PARENT_TRACE_ID";
 const ENV_PARENT_SPAN_ID = "LANGFUSE_PI_PARENT_SPAN_ID";
 const ENV_PARENT_SESSION_ID = "LANGFUSE_PI_PARENT_SESSION_ID";
 const ENV_PARENT_DEPTH = "LANGFUSE_PI_PARENT_DEPTH";
+const ENV_PARENT_STAGE = "LANGFUSE_PI_PARENT_STAGE";
 
 const HEX_TRACE_ID = /^[0-9a-f]{32}$/;
 const HEX_SPAN_ID = /^[0-9a-f]{16}$/;
@@ -56,6 +58,7 @@ export interface InheritedParent {
   spanContext: SpanContext;
   sessionId?: string;
   depth: number;
+  stage?: Stage;
 }
 
 export function readInheritedParent(env: NodeJS.ProcessEnv = process.env): InheritedParent | undefined {
@@ -66,6 +69,7 @@ export function readInheritedParent(env: NodeJS.ProcessEnv = process.env): Inher
   // OTel defines the all-zero ids as invalid.
   if (/^0+$/.test(traceId) || /^0+$/.test(spanId)) return undefined;
   const depth = Number(env[ENV_PARENT_DEPTH] ?? "0");
+  const stage = env[ENV_PARENT_STAGE];
   return {
     spanContext: {
       traceId,
@@ -74,6 +78,7 @@ export function readInheritedParent(env: NodeJS.ProcessEnv = process.env): Inher
       isRemote: true,
     },
     sessionId: env[ENV_PARENT_SESSION_ID]?.trim() || undefined,
+    ...(knownStage(stage) && { stage }),
     depth: Number.isFinite(depth) && depth > 0 ? depth : 0,
   };
 }
@@ -463,6 +468,11 @@ interface OpenGeneration {
 }
 
 interface PromptState {
+  parentOwnsOutput: boolean;
+  stage?: Stage;
+  toolsStarted: number;
+  toolsFailed: number;
+  startedMs: number;
   root: LangfuseSpan;
   turnNumber: number;
   generationCount: number;
@@ -511,6 +521,7 @@ export default function (
     [ENV_PARENT_SPAN_ID]: process.env[ENV_PARENT_SPAN_ID],
     [ENV_PARENT_SESSION_ID]: process.env[ENV_PARENT_SESSION_ID],
     [ENV_PARENT_DEPTH]: process.env[ENV_PARENT_DEPTH],
+    [ENV_PARENT_STAGE]: process.env[ENV_PARENT_STAGE],
   };
 
   const ensureRuntime = (): Runtime => {
@@ -572,7 +583,7 @@ export default function (
 
   // The turn root is the parent for subagents. pi runs tool calls in parallel,
   // so one global variable cannot point to one of many tool spans.
-  const publishParentContext = (root: Pick<LangfuseSpan, "otelSpan">, sessionId: string) => {
+  const publishParentContext = (root: Pick<LangfuseSpan, "otelSpan">, sessionId: string, stage?: Stage) => {
     if (subagent) return;
     const ctx = root.otelSpan.spanContext();
     // Do not publish a root that the sampler dropped. Child spans would point
@@ -581,6 +592,8 @@ export default function (
     process.env[ENV_PARENT_TRACE_ID] = ctx.traceId;
     process.env[ENV_PARENT_SPAN_ID] = ctx.spanId;
     process.env[ENV_PARENT_SESSION_ID] = sessionId;
+    if (stage) process.env[ENV_PARENT_STAGE] = stage;
+    else delete process.env[ENV_PARENT_STAGE];
     process.env[ENV_PARENT_DEPTH] = String((inheritedParent?.depth ?? 0) + 1);
   };
 
@@ -600,9 +613,17 @@ export default function (
     const { text, meta } = truncateText(state.lastAssistantText ?? "");
     const media = EMIT_IMAGE_MEDIA ? state.turnImages : [];
     if (media.length) sessionHadImages = true;
+    const summary = state.stage ? {
+      stage_kind: state.stage,
+      status: opts.cancelled ? "cancelled" : state.lastStopReason === "error" ? "error" : "completed",
+      elapsed_ms: Date.now() - state.startedMs, model_calls: state.generationCount,
+      tool_calls: state.toolsStarted, failed_tools: state.toolsFailed,
+      stop_reason: state.lastStopReason,
+    } : undefined;
+    const output = state.lastAssistantText ? { role: "assistant", content: text, ...summary } : summary;
     state.root.update({
       input: media.length ? { role: "user", content: toMultimodalContent(state.userText, media) } : undefined,
-      output: state.lastAssistantText ? { role: "assistant", content: text } : undefined,
+      output,
       level: state.lastStopReason === "error" ? "ERROR" : state.sawError ? "WARNING" : undefined,
       metadata: {
         assistant_text_meta: meta,
@@ -613,10 +634,10 @@ export default function (
         ...(opts.cancelled ? { cancelled: true } : {}),
       },
     });
-    if (!inheritedParent && state.lastAssistantText) {
+    if (!inheritedParent && !state.parentOwnsOutput && output) {
       state.root.otelSpan.setAttribute(
         LangfuseOtelSpanAttributes.TRACE_OUTPUT,
-        JSON.stringify({ role: "assistant", content: text }),
+        JSON.stringify(output),
       );
     }
     state.root.end();
@@ -655,7 +676,8 @@ export default function (
     }
   };
 
-  if (recorder && !subagent) recorder.startWorkflowCallback = (notificationId, details) => {
+  if (recorder && !subagent) recorder.startWorkflowCallback = (notificationId, details, trace) => {
+    const workflow = observationParent(trace);
     const receipt = details.callback_receipt;
     const fromKafka = receipt && typeof receipt === "object" && "message_id" in receipt;
     const received = fromKafka && "received_at_ms" in receipt ? receipt.received_at_ms : undefined;
@@ -664,8 +686,10 @@ export default function (
     const startedAt = typeof received === "number" && received > 0 && received <= resumed
       ? new Date(received) : new Date(resumed);
     const hasKafkaTiming = fromKafka && Number.isFinite(recorded) && recorded >= startedAt.getTime() && recorded <= resumed;
-    const name = "Workflow failure callback";
+    const label = recorder.echoMindProfile && turnLabel(recorder.echoMindProfile, details);
+    const name = label?.name ?? "Workflow failure callback";
     const lineage = {
+      ...(label && { stage_kind: label.stage_kind }),
       notification_id: notificationId,
       conversation_id: recorder.conversationId,
       task_id: details.task_id,
@@ -676,15 +700,22 @@ export default function (
       ...(hasKafkaTiming ? {resume_delay_ms: resumed - recorded} : {}),
     };
     traceAttributes = {
-      [LangfuseOtelSpanAttributes.TRACE_NAME]: name,
+      [LangfuseOtelSpanAttributes.TRACE_NAME]: workflow?.name ?? name,
+      ...(!workflow && label && { "langfuse.trace.metadata.stage_kind": label.stage_kind }),
       [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: recorder.conversationId,
       [LangfuseOtelSpanAttributes.TRACE_TAGS]: [...BASE_TAGS, "workflow-failure", ...(observationRunKind() === "scripted_test" ? ["scripted-test"] : [])],
     };
     ensureRuntime();
-    const root = startObservation(name, {metadata: lineage}, {asType: "span", startTime: startedAt});
+    const callback = { stage_kind: label?.stage_kind, source: lineage.source, platform_status: details.status,
+      notification_id: notificationId, task_id: details.task_id };
+    const root = startObservation(name, {input: callback, metadata: lineage}, {
+      asType: "span", startTime: startedAt, parentSpanContext: workflow?.context,
+    });
+    if (!workflow) root.otelSpan.setAttribute(LangfuseOtelSpanAttributes.TRACE_INPUT, JSON.stringify(callback));
     const {traceId, spanId} = root.otelSpan.spanContext();
     if (hasKafkaTiming) {
-      const stage = startObservation("Kafka callback persisted", {
+      const stage = startObservation(label ? stageName(label.stage_kind, "Persist Kafka Callback") : "Kafka callback persisted", {
+        input: { source: "kafka", received_at_ms: received },
         metadata: {message_id: receipt.message_id, topic: "topic" in receipt ? receipt.topic : undefined},
         output: {status: "persisted"},
       }, {asType: "span", startTime: startedAt, parentSpanContext: root.otelSpan.spanContext()});
@@ -692,13 +723,14 @@ export default function (
     }
     let diagnosisStatus: string | undefined;
     return {
-      traceContext: {trace_id: traceId, parent_span_id: spanId},
+      traceContext: {trace_id: traceId, parent_span_id: spanId, trace_name: workflow?.name},
       async diagnose(role, work) {
-        const tool = root.startObservation("Workflow failure diagnosis", {
+        const tool = root.startObservation(label ? stageName(label.stage_kind, "Diagnose Platform Failure") : "Workflow failure diagnosis", {
+          input: callback,
           metadata: {subagent_role: role, task_id: details.task_id},
         }, {asType: "tool"});
         const diagnosisSpanId = tool.otelSpan.spanContext().spanId;
-        publishParentContext(tool, recorder.conversationId);
+        publishParentContext(tool, recorder.conversationId, label?.stage_kind);
         try {
           const result = await work();
           diagnosisStatus = result.status;
@@ -709,7 +741,7 @@ export default function (
           return result;
         } catch (error) {
           diagnosisStatus = "error";
-          tool.update({level: "ERROR", statusMessage: "Diagnosis interrupted"});
+          tool.update({output: {status: "interrupted"}, level: "ERROR", statusMessage: "Diagnosis interrupted"});
           throw error;
         } finally {
           if (process.env[ENV_PARENT_SPAN_ID] === diagnosisSpanId) withdrawParentContext();
@@ -717,8 +749,10 @@ export default function (
         }
       },
       finish(status) {
+        const output = {status, diagnosis_status: diagnosisStatus, elapsed_ms: Date.now() - startedAt.getTime()};
+        if (!workflow) root.otelSpan.setAttribute(LangfuseOtelSpanAttributes.TRACE_OUTPUT, JSON.stringify(output));
         root.update({
-          output: {status, diagnosis_status: diagnosisStatus},
+          output,
           ...(status === "failed" ? {level: "ERROR"} :
             diagnosisStatus === "unavailable" ? {level: "WARNING"} : {}),
         }).end();
@@ -754,12 +788,28 @@ export default function (
     const userText = [promptText, ...promptImages.map(describeImage)].filter(Boolean).join("\n");
     lastPromptText = userText;
     const isSubagent = Boolean(inheritedParent || subagent);
+    const parentStage = inheritedParent?.stage;
+    const label = parentStage
+      ? { stage_kind: parentStage, name: stageName(parentStage,
+        subagent?.role === "workflow_failure_diagnosis" ? "Investigate Failure" : "Delegated Task") }
+      : !isSubagent && recorder?.echoMindProfile
+      ? turnLabel(recorder.echoMindProfile, event.messageType === "custom" ? event.message.details : undefined,
+        event.messageType === "custom" && event.message.customType === "pyromind.recovery", recorder.parentStage)
+      : undefined;
     const traceSessionId = inheritedParent?.sessionId
-      ?? (recorder?.parentContext ? recorder.conversationId : subagent?.conversationId ?? sessionId);
-    const parentOwnsTrace = inheritedParent || (event.messageType !== "user" && recorder?.parentContext);
+      ?? (recorder && (recorder.parentContext || label) ? recorder.conversationId : subagent?.conversationId ?? sessionId);
+    // Parent and child export separately. Child attributes must not replace the product trace name.
+    const parentOwnsInput = inheritedParent || (event.messageType !== "user" && recorder?.parentContext);
+    const parentOwnsTrace = parentOwnsInput || (label && recorder?.parentContext);
+    const traceName = label?.name ?? (isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : TRACE_NAME);
     traceAttributes = {
-      ...(parentOwnsTrace ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : TRACE_NAME }),
-      ...(parentOwnsTrace ? {} : {
+      ...(recorder?.parentTraceName ? {
+        [LangfuseOtelSpanAttributes.TRACE_NAME]: recorder.parentTraceName,
+      } : parentOwnsTrace ? {} : {
+        [LangfuseOtelSpanAttributes.TRACE_NAME]: traceName,
+        ...(label && { "langfuse.trace.metadata.stage_kind": label.stage_kind }),
+      }),
+      ...(parentOwnsInput ? {} : {
         [LangfuseOtelSpanAttributes.TRACE_INPUT]: JSON.stringify({ role: event.messageType, content: userText }),
       }),
       [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: traceSessionId,
@@ -768,10 +818,12 @@ export default function (
     };
 
     const root = observe(() => startObservation(
-      isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : ROOT_OBSERVATION_NAME,
+      label && parentOwnsInput && !isSubagent && !recorder?.parentTraceName ? label.name + " Handler" :
+        label?.name ?? (isSubagent ? SUBAGENT_ROOT_OBSERVATION_NAME : ROOT_OBSERVATION_NAME),
       {
         input: { role: event.messageType, content: userText },
         metadata: {
+          ...(label && { stage_kind: label.stage_kind }),
           source: "pi",
           extension: EXTENSION_NAME,
           extension_version: EXTENSION_VERSION,
@@ -791,9 +843,14 @@ export default function (
       { asType: "agent", ...((recorder?.parentContext ?? inheritedParent?.spanContext) ? { parentSpanContext: recorder?.parentContext ?? inheritedParent?.spanContext } : {}) },
     ));
 
-    recorder?.attach(root);
+    recorder?.attach(root, label?.stage_kind);
     state = {
       root,
+      parentOwnsOutput: Boolean(parentOwnsInput),
+      stage: label?.stage_kind,
+      startedMs: Date.now(),
+      toolsStarted: 0,
+      toolsFailed: 0,
       turnNumber,
       generationCount: 0,
       openTools: new Map(),
@@ -802,7 +859,7 @@ export default function (
       userText,
       turnImages: [...promptImages],
     };
-    publishParentContext(root, traceSessionId);
+    publishParentContext(root, traceSessionId, state.stage);
     debug("root created, turn", turnNumber);
   });
 
@@ -824,13 +881,15 @@ export default function (
           : undefined;
 
     const parent = state.root.otelSpan.spanContext();
+    const stage = state.stage;
     const obs = observe(() => startObservation(
-      GENERATION_PREFIX,
+      stage ? stageName(stage, "Model Request") : GENERATION_PREFIX,
       {
         input: generationInput,
         model: ctx.model?.id,
         metadata: {
-          assistant_index: index - 1,
+          ...(stage && { stage_kind: stage }),
+        assistant_index: index - 1,
           ...(ctx.model ? { provider: ctx.model.provider } : {}),
         },
       },
@@ -890,8 +949,12 @@ export default function (
     state.lastStopReason = message.stopReason;
     if (message.stopReason === "error") state.sawError = true;
 
+    const decision = state.stage && generationLabel(state.stage, message.content, message.stopReason);
+    if (decision) gen.obs.otelSpan.updateName(decision.name);
     gen.obs.update({
-      output: generationOutput(message.content),
+      output: isError && decision ? { ...generationOutput(message.content), stop_reason: message.stopReason,
+        failure: message.errorMessage?.startsWith("Model stream idle timeout") ? "model_idle_timeout" : "model_request_failed" }
+        : generationOutput(message.content),
       model: message.responseModel || message.model,
       usageDetails: message.usage ? buildUsageDetails(message.usage) : undefined,
       costDetails: message.usage ? buildCostDetails(message.usage) : undefined,
@@ -915,6 +978,8 @@ export default function (
         ...(message.stopReason ? { stop_reason: message.stopReason } : {}),
         ...(message.responseId ? { response_id: message.responseId } : {}),
         ...(message.api ? { api: message.api } : {}),
+        ...(decision && { stage_kind: decision.stage_kind, action: decision.name }),
+        elapsed_ms: Date.now() - gen.startedMs,
         ...(message.responseModel && message.responseModel !== message.model
           ? { requested_model: message.model }
           : {}),
@@ -950,11 +1015,14 @@ export default function (
       argsMeta = t.meta;
     }
     const root = state.root;
+    const action = state.stage && toolLabel(state.stage, event.toolName, redactedArgs);
+    state.toolsStarted++;
     const obs = observe(() => root.startObservation(
-      `${TOOL_PREFIX} ${event.toolName}${typeof redactedArgs.path === "string" ? ` ${basename(redactedArgs.path).slice(0, 100)}` : ""}`,
+      action?.name ?? `${TOOL_PREFIX} ${event.toolName}${typeof redactedArgs.path === "string" ? ` ${basename(redactedArgs.path).slice(0, 100)}` : ""}`,
       {
-        input,
+        input: action && (!input || serializedArgs === "{}") ? { operation: action.name } : input,
         metadata: {
+          ...(action && { stage_kind: action.stage_kind, action: action.name }),
           tool_name: event.toolName,
           tool_id: event.toolCallId,
           ...(argsMeta ? { args_meta: argsMeta } : {}),
@@ -963,7 +1031,7 @@ export default function (
       { asType: "tool" },
     ));
     state.openTools.set(event.toolCallId, { obs, name: event.toolName, startedAt: new Date() });
-    recorder?.toolStarted(event.toolCallId, obs);
+    recorder?.toolStarted(event.toolCallId, obs, action?.name);
   });
 
   pi.on("tool_execution_end", (event, ctx) => {
@@ -972,21 +1040,29 @@ export default function (
     if (!open) return;
     state.openTools.delete(event.toolCallId);
 
-    recorder?.toolResult(event.toolName, toolArguments.get(event.toolCallId), event.result.content, event.isError, event.toolCallId);
+    const args = toolArguments.get(event.toolCallId);
+    recorder?.toolResult(event.toolName, args, event.result.content, event.isError, event.toolCallId);
     toolArguments.delete(event.toolCallId);
     recorder?.toolEnded(event.toolCallId);
     const result = event.result as { content?: unknown; usage?: PiUsage } | undefined;
     const images = extractImages(result?.content);
     const rawOutput = renderContentWithImageMarkers(result?.content) || safeStringify(result?.content);
     const { text: outText, meta: outMeta } = truncateText(rawOutput);
-    if (event.isError) state.sawError = true;
+    const workflow = state.stage ? workflowToolMetrics(event.toolName, args, event.result.details, rawOutput, event.isError) : {};
+    const failed = event.isError || ("valid" in workflow && workflow.valid === false);
+    if (failed) {
+      state.sawError = true;
+      state.toolsFailed++;
+    }
     state.turnImages.push(...images);
 
     const usage = result?.usage;
     if (usage) {
+      const stage = state.stage;
       const usageObs = observe(() => startObservation(
-        TOOL_USAGE_OBSERVATION_NAME,
+        stage ? stageName(stage, "Tool Model Usage") : TOOL_USAGE_OBSERVATION_NAME,
         {
+          ...(stage && { input: { tool: open.name }, output: { input_tokens: usage.input, output_tokens: usage.output } }),
           usageDetails: buildUsageDetails(usage),
           costDetails: buildCostDetails(usage),
           // Best effort: pi does not record which model the tool used
@@ -1016,11 +1092,13 @@ export default function (
           reward_check_hit?: boolean; gpu_probes?: number; operation?: string; failure_stage?: string } | undefined : undefined;
     const terminal = event.toolName === "terminal" ? event.result.details as TerminalToolDetails | undefined : undefined;
     open.obs.update({
-      output: outText || undefined,
-      ...(event.isError ? { level: "ERROR" as const, statusMessage: "Tool execution failed" } : {}),
+      output: outText || (state.stage ? { status: failed ? "failed" : "completed" } : undefined),
+      ...(failed ? { level: "ERROR" as const, statusMessage: "Tool execution failed" } : {}),
       metadata: {
         output_meta: outMeta,
-        is_error: Boolean(event.isError),
+        is_error: Boolean(failed),
+        ...(state.stage && { ...workflow, elapsed_ms: Date.now() - open.startedAt.getTime(),
+          status: failed ? "failed" : "completed" }),
         ...(platform?.timings_ms ? {
           tool_call_id: event.toolCallId,
           platform_operation: platform.operation,
@@ -1060,6 +1138,7 @@ export default function (
     name: string,
     ctx: ExtensionContext,
     attributes: {
+      input?: Record<string, unknown>;
       output?: { role: string; content: string };
       model?: string;
       usageDetails?: Record<string, number>;
@@ -1083,8 +1162,8 @@ export default function (
     ensureRuntime();
     const sessionId = ctx.sessionManager.getSessionId();
     traceAttributes = {
-      ...(inheritedParent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: `Pi ${name}` }),
-      [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: inheritedParent?.sessionId ?? sessionId,
+      ...(inheritedParent ? {} : { [LangfuseOtelSpanAttributes.TRACE_NAME]: recorder?.echoMindProfile ? name : `Pi ${name}` }),
+      [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: inheritedParent?.sessionId ?? (recorder?.echoMindProfile ? recorder.conversationId : sessionId),
       [LangfuseOtelSpanAttributes.TRACE_TAGS]: BASE_TAGS,
       ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
     };
@@ -1123,9 +1202,13 @@ export default function (
     const usage = entry?.usage;
     const { text: summaryText, meta: summaryMeta } = truncateText(entry?.summary ?? "");
     emitSummarizationGeneration(
-      COMPACTION_OBSERVATION_NAME,
+      state?.stage ? stageName(state.stage, "Context Compaction") :
+        recorder?.echoMindProfile ? stageName(recorder.echoMindProfile === "chat" ? "chat" : "project", "Context Compaction")
+        : COMPACTION_OBSERVATION_NAME,
       ctx,
       {
+        ...(recorder?.echoMindProfile && { input: { reason: event.reason, tokens_before: entry?.tokensBefore,
+          will_retry: event.willRetry } }),
         output: summaryText ? { role: "assistant", content: summaryText } : undefined,
         model: ctx.model?.id,
         usageDetails: usage ? buildUsageDetails(usage) : undefined,

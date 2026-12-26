@@ -7,7 +7,8 @@ import json
 import mimetypes
 import os
 import sys
-from contextlib import contextmanager
+import zipfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.parse import unquote, urlsplit
@@ -42,9 +43,9 @@ def javascript(value):
     return json.dumps(value, ensure_ascii=False).replace("<", r"\u003c")
 
 
-CHECK_SAMPLE = r"""async (view, {index, reply, images}) => {
+CHECK_SAMPLE = r"""async (view, {index, reply, images}, redraw = false) => {
     const select = document.querySelector("#eval-sample");
-    if (index) {
+    if (index || redraw) {
         select.selectedIndex = index;
         select.dispatchEvent(new Event("change", {bubbles: true}));
     }
@@ -87,8 +88,14 @@ CHECK_SAMPLE = r"""async (view, {index, reply, images}) => {
     const deadline = new Promise(resolve => {
         timeout = setTimeout(() => resolve(false), 7000);
     });
-    const decoded = Promise.all(media.map(image => {
+    const decoded = Promise.all(media.map(async image => {
         image.loading = "eager";
+        if (image.complete === false) {
+            await new Promise(resolve => {
+                image.addEventListener("load", resolve, {once:true});
+                image.addEventListener("error", resolve, {once:true});
+            });
+        }
         return image.decode().then(() => image.naturalWidth > 0, () => false);
     })).then(results => results.every(Boolean));
     const ok = await Promise.race([decoded, deadline])
@@ -96,12 +103,21 @@ CHECK_SAMPLE = r"""async (view, {index, reply, images}) => {
     if (!ok) return "A visible image could not be opened";
     const inputs = view.querySelector(".conv")
         ? view.querySelectorAll(".conv-msg.role-user img") : media;
-    const visible = Array.from(inputs).filter(image => {
+    const visible = () => Array.from(inputs).filter(image => {
         const rect = image.getBoundingClientRect();
         return rect.width && rect.height &&
             getComputedStyle(image).visibility === "visible";
     });
-    if (images > visible.length) return "Missing message image";
+    if (images > visible().length) {
+        // decode() can finish before the onload layout and ResizeObserver.
+        await new Promise(resolve => {
+            const fallback = setTimeout(resolve, 120);
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                clearTimeout(fallback); resolve();
+            }));
+        });
+        if (images > visible().length) return "Missing message image";
+    }
     return null;
 }"""
 
@@ -155,18 +171,52 @@ def report_browser():
             yield browser
 
 
+# Use the same sequential checks inside the frame, without a Python RPC per
+# sample. Only small counters cross the browser boundary.
+CHECK_SAMPLES = (
+    "async (view, samples) => { const check = "
+    + CHECK_SAMPLE
+    + """
+    const recoverable = new Set([
+        "A visible image could not be opened",
+        "Missing message image",
+        "Unavailable message media",
+    ]);
+    let retries = 0;
+    for (const sample of samples) {
+        let error = await check(view, sample);
+        for (const delay of [150, 500]) {
+            if (!recoverable.has(error)) break;
+            // Redraw only this row and repeat every check, including row zero.
+            retries++;
+            await new Promise(resolve => setTimeout(resolve, delay));
+            error = await check(view, sample, true);
+        }
+        if (error) return {error: error + " for sample " + (sample.index + 1)};
+    }
+    return {retries};
+}"""
+)
+
+
 def validate(directory: Path) -> dict:
-    spec = json.loads((directory / "input.json").read_text())
-    count = len(spec["records"])
-    storage = Path(spec["storage_root"]).resolve() if count else None
+    bundle = directory / "browser.pyz"
     documents = {}
     digests = {}
-    for name, checksum in spec["sha256"].items():
-        content = (directory / f"{name}.html").read_bytes()
-        if hashlib.sha256(content).hexdigest() != checksum:
-            raise ValueError("HTML changed before sandbox validation")
-        documents[name] = content.decode()
-        digests[name] = checksum
+    # The zip app only reads its fixed inputs. Never extract archive paths.
+    with zipfile.ZipFile(bundle) if bundle.is_file() else nullcontext() as archive:
+        source = zipfile.Path(archive) if archive else directory
+        spec = json.loads((source / "input.json").read_bytes())
+        for name, checksum in spec["sha256"].items():
+            if name not in ("hosted", "local"):
+                raise ValueError("Unexpected report document")
+            content = (source / f"{name}.html").read_bytes()
+            if hashlib.sha256(content).hexdigest() != checksum:
+                raise ValueError("HTML changed before sandbox validation")
+            documents[name] = content.decode()
+            digests[name] = checksum
+    count = len(spec["records"])
+    storage = Path(spec["storage_root"]).resolve() if count else None
 
     hosted_assets = {}
     hosted_asset_paths = spec.get("hosted_asset_paths", {})
@@ -218,12 +268,13 @@ def validate(directory: Path) -> dict:
         else:
             serve_asset(route, unquote(url.path.removeprefix("/")))
 
-    def check_samples(frame):
+    retries = {}
+
+    def check_samples(frame, kind):
         viewer = frame.locator("#view")
         select = frame.locator("#eval-sample")
         expect(select.locator("option")).to_have_count(count)
-        # Keep the full sweep, including decode(), in the frame. One RPC per
-        # sample also avoids transferring the entire ATIF corpus a second time.
+        samples = []
         image_count = 0
         for index, record in enumerate(spec["records"]):
             reply = False
@@ -244,13 +295,12 @@ def validate(directory: Path) -> dict:
                         isinstance(item, dict) and item.get("type") in IMAGE_TYPES
                         for item in content
                     )
-            error = viewer.evaluate(
-                CHECK_SAMPLE,
-                {"index": index, "reply": reply, "images": images},
-            )
-            if error:
-                raise ValueError(f"{error} for sample {index + 1}")
+            samples.append({"index": index, "reply": reply, "images": images})
             image_count += images
+        result = viewer.evaluate(CHECK_SAMPLES, samples)
+        if result.get("error"):
+            raise ValueError(f"{result['error']} in {kind}")
+        retries[kind] = result["retries"]
         return image_count
 
     with report_browser() as browser:
@@ -264,9 +314,11 @@ def validate(directory: Path) -> dict:
         page.goto(ORIGIN + "/cloud.html")
         validated_images = {}
         if count:
-            validated_images["hosted"] = check_samples(page.frame_locator("iframe"))
+            validated_images["hosted"] = check_samples(
+                page.frame_locator("iframe"), "hosted"
+            )
             page.goto(ORIGIN + "/report.html")
-            validated_images["local"] = check_samples(page)
+            validated_images["local"] = check_samples(page, "local")
         else:
             expect(page.frame_locator("iframe").locator("#view")).to_have_text(
                 "等待评测结果"
@@ -279,6 +331,7 @@ def validate(directory: Path) -> dict:
             "sha256": digests,
             "sample_count": count,
             "verified_message_images": validated_images,
+            "media_retries": retries,
         }
 
 

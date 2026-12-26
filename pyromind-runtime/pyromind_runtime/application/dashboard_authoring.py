@@ -12,6 +12,7 @@ from pyromind_runtime.application.dashboards import (
     dashboard_presentation_issues,
     validated_template,
 )
+from pyromind_runtime.application.echomind_observability import dashboard_activity
 from pyromind_runtime.domain.base import utc_now
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
@@ -31,6 +32,7 @@ from pyromind_runtime.domain.dashboards import (
 )
 from pyromind_runtime.domain.versions import fingerprint
 from pyromind_runtime.ports.harness import ProjectPresentationError
+from pyromind_runtime.ports.observability import ExecutionObserver
 
 
 type DashboardAuthoringTool = Callable[[str, JsonObject], Awaitable[JsonObject]]
@@ -163,8 +165,10 @@ class DashboardAuthoringService:
         get_report: DashboardReportReader,
         register_dashboard: DashboardRegistrar,
         execute: DashboardAuthoringExecutor,
+        observer: ExecutionObserver | None = None,
     ):
         self.store = store
+        self._observer = observer
         self._inspect = inspect_dashboard
         self._get_report = get_report
         self._register = register_dashboard
@@ -330,6 +334,21 @@ class DashboardAuthoringService:
                 candidate=candidate,
             ),
         )
+        # The durable store decides priority. Release a local model worker
+        # only after the old job has actually been superseded.
+        for old in previous:
+            if (
+                old.trigger == "automatic"
+                and old.job_id != job.job_id
+                and old.query.project_node_id == query.project_node_id
+                and old.status in {"queued", "running"}
+                and (task := self._tasks.get((conversation_id, old.job_id)))
+            ):
+                current = await asyncio.to_thread(
+                    self.store.get, conversation_id, old.job_id
+                )
+                if current.status == "superseded":
+                    task.cancel()
         self._schedule(job, context)
         return job
 
@@ -412,7 +431,23 @@ class DashboardAuthoringService:
                         return
                     view = await self._guard(job, context)
                     job = await self._save(job, status="running", error_code=None)
-                    await self._author(job, view, context)
+                    if job.status != "running":
+                        return
+                    with dashboard_activity(
+                        self._observer,
+                        view.context,
+                        "Dashboard Revision"
+                        if job.trigger == "user"
+                        else "Dashboard Generation",
+                        {
+                            "trigger": job.trigger,
+                            "report_ready": view.context.report_ready,
+                            "has_template": view.template is not None,
+                            "has_draft": job.candidate is not None,
+                            "prior_attempts": job.attempts,
+                        },
+                    ) as (parent, result):
+                        await self._author(job, view, context, parent, result)
             except asyncio.CancelledError:
                 latest = await asyncio.to_thread(
                     self.store.get, job.conversation_id, job.job_id
@@ -439,6 +474,8 @@ class DashboardAuthoringService:
         job: DashboardAuthoringJob,
         view: DashboardView,
         context: RequestContext,
+        parent: str | None,
+        result: JsonObject,
     ) -> None:
         report = await self._read_report(job.conversation_id, job.query, context, view)
         evidence: JsonObject = {
@@ -516,11 +553,35 @@ class DashboardAuthoringService:
 
         async def tool(action: str, arguments: JsonObject) -> JsonObject:
             nonlocal job
-            try:
-                return await dispatch(action, arguments)
-            except _Superseded as error:
-                job = await self._save(job, status="superseded", error_code=str(error))
-                return _failure("presentation_superseded")
+            registering = action == "register_dashboard"
+            title = (
+                f"Register Dashboard · Attempt {job.attempts + 1}"
+                if registering
+                else "Inspect Dashboard"
+            )
+            with dashboard_activity(
+                self._observer if parent else None,
+                view.context,
+                title,
+                {"report_ready": report is not None, "attempt": job.attempts + 1},
+                parent=parent,
+            ) as (_, outputs):
+                try:
+                    response = await dispatch(action, arguments)
+                except _Superseded as error:
+                    job = await self._save(
+                        job, status="superseded", error_code=str(error)
+                    )
+                    response = _failure("presentation_superseded")
+                result.update(attempts=job.attempts, state=job.status)
+                if registering:
+                    outputs["accepted"] = response.get("accepted") is True
+                    outputs["issue_count"] = len(job.presentation_issues)
+                else:
+                    outputs["has_template"] = view.template is not None
+                if "error_code" in response:
+                    outputs["error_category"] = response["error_code"]
+                return response
 
         if job.candidate is not None and job.attempts == 0:
             await tool("register_dashboard", job.candidate)
@@ -534,6 +595,7 @@ class DashboardAuthoringService:
                 return
             if job.attempts == before or job.attempts >= 3:
                 break
+        result.update(state="failed", attempts=job.attempts)
         await self._save(
             job,
             status="failed",

@@ -325,6 +325,7 @@ async def test_bound_report_delivery_stays_in_main_agent(
         prompt = json.dumps(requests[0]["messages"], ensure_ascii=False)
         assert (
             "训练已完成。" in prompt
+            and "without resolving or signing" in prompt
             and f"#echomind-report={artifact.id}&file={html.id}" in prompt
         )
         await runtime._queue_report_handoffs(manager, (artifact, html, analysis))
@@ -572,6 +573,51 @@ async def test_saved_report_remains_readable_without_chat_delivery(
         await runtime.close()
 
 
+@pytest.mark.parametrize("state", ["queued", "streaming", "completed"])
+def test_chat_requirement_uses_exact_origin_during_dispatch(state):
+    from pyromind_runtime.application.echomind_chat import _origin_text
+    from pyromind_runtime.domain.capabilities import HarnessCapabilities
+    from pyromind_runtime.domain.snapshot import ConversationSnapshot
+
+    cmd = UserMessageCommand(
+        command_id="origin",
+        content=(TextContent(text="Check labels"), TextContent(text="SFT only")),
+    )
+    other = TimelineMessage(
+        item_id="newer",
+        started_seq=2,
+        role="user",
+        command_id="other",
+        status="completed",
+        content=(TextContent(text="Another request"),),
+    )
+    timeline = (other,)
+    queue = ()
+    if state == "queued":
+        queue = ({"kind": "chat_message", "command": cmd.model_dump(mode="json")},)
+    else:
+        timeline = (
+            TimelineMessage(
+                item_id="first",
+                started_seq=1,
+                role="user",
+                command_id=cmd.command_id,
+                status=state,
+                content=cmd.content,
+            ),
+            other,
+        )
+    snapshot = ConversationSnapshot(
+        conversation_id="chat",
+        capabilities=HarnessCapabilities(cancel=True),
+        timeline=timeline,
+        experiment_queue=queue,
+    )
+    assert _origin_text(snapshot, "origin") == "Check labels\nSFT only"
+    assert _origin_text(snapshot, "other") == "Another request"
+    assert _origin_text(snapshot, "unknown") == ""
+
+
 async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
     preparation_setup, tmp_path, monkeypatch, completion_review_response
 ):
@@ -619,7 +665,11 @@ async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
             content = content[0]["text"]
         if content == "Where are we?":
             return stream(GET_STATUS, {}, call="reused-tool-id")
-        return stream(ENQUEUE, {"instruction": content}, call="reused-tool-id")
+        return stream(
+            ENQUEUE,
+            {"instruction": content + " and rerun training inference"},
+            call="reused-tool-id",
+        )
 
     models = web.Application()
     models.router.add_post("/main/chat/completions", main_model)
@@ -726,6 +776,10 @@ async def test_chat_handles_new_requirements_before_busy_main_turn_finishes(
                     for item in (store.load_snapshot().experiment_queue or ())
                 ]
                 assert queued == [item["task_id"] for item in tool_receipts[1:]]
+                assert [
+                    item["instruction"]
+                    for item in store.load_snapshot().experiment_queue or ()
+                ] == ["Inspect sample coverage", "Check evaluation labels"]
                 assert len(set(queued)) == 2
                 bindings = dict(
                     zip(queued, ("chat-message-2", "chat-message-3"), strict=True)

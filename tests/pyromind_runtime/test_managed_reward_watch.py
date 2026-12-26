@@ -311,12 +311,40 @@ async def test_watch_scans_saved_steps_and_delivers_one_verified_winner(
     adapter._checkpoint_training_task.return_value = ("train", "succeeded")
     assert len(await scan()) == 2
     runner.assert_not_awaited()
+    for status in ["Pending", "Running"]:
+        ledger.record(
+            second["id"],
+            {"phase": "submitted", "run_id": 20, "task_status": status},
+        )
+        storage.reset_mock()
+        assert len(await scan()) == 2
+        storage.list.assert_called_once_with("/checkpoints")
+        storage.read.assert_not_called()
+        runner.assert_not_awaited()
     ledger.record(second["id"], _receipt(second))
     rows = await scan()
+    assert {
+        args.args[0]
+        for args in storage.read.call_args_list
+        if args.args[0].endswith("/checkpoint-ready.json")
+    } == {f"/checkpoints/checkpoint-{step}/checkpoint-ready.json" for step in (10, 20)}
     summary = ledger.summary(watch)
     assert summary["selected_step"] == 10
     assert summary["ranking_order"] == ["mean_overall_score", "pass_rate"]
     assert verified_checkpoint_selection(watch, rows, {10, 20}, summary) == rows[0]
+    assert runtime._checkpoint_watch_delivered(ledger, watch, "eval")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            ledger, "summary", Mock(return_value={**summary, "selected_step": 20})
+        )
+        assert not runtime._checkpoint_watch_delivered(ledger, watch, "eval")
+    with monkeypatch.context() as patch:
+        new = {**rows[0], "id": "retry", "attempt": 2, "status": "waiting"}
+        patch.setattr(ledger, "attempts", Mock(return_value=rows + [new]))
+        assert not runtime._checkpoint_watch_delivered(ledger, watch, "eval")
+    with monkeypatch.context() as patch:
+        patch.setattr(ledger, "remember_watch_steps", Mock(return_value={10, 20, 30}))
+        assert not runtime._checkpoint_watch_delivered(ledger, watch, "eval")
     await scan()
     runner.assert_awaited_once()
     tied = comparison_evidence(watch, rows, {10, 20})

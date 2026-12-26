@@ -84,6 +84,17 @@ async def version_runtime(tmp_path):
     await runtime.close()
 
 
+async def test_version_reconciliation_does_not_request_a_plan_for_chat(
+    version_runtime, monkeypatch
+):
+    runtime, _, context = version_runtime
+    monkeypatch.setattr(runtime, "checkpoint_evaluations", MagicMock())
+    lookup = AsyncMock(side_effect=PermissionError("preparation is not enabled"))
+    monkeypatch.setattr(runtime, "get_project", lookup)
+    assert await runtime.reconcile_versions("c", context)
+    lookup.assert_not_awaited()
+
+
 @pytest.fixture
 def archived_runtime(version_runtime):
     runtime, _, _ = version_runtime

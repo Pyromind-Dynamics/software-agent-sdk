@@ -63,23 +63,26 @@ async function readPage(file: string, offset: number, limit: number, signal?: Ab
 
 // Only these exact session-local files are readable on the runner. Regular
 // paths continue through the existing sandbox or local workspace policy.
-export function withOutputReads(tool: AgentTool, workspace: string, access: ExecutionAccess): AgentTool {
+export function withOutputReads(
+  tool: AgentTool, workspace: string, access: ExecutionAccess, aliases?: ReadonlyMap<string, string>,
+): AgentTool {
   if (tool.name !== "read" && tool.name !== "grep") return tool;
   const checked = new Map<string, string>();
   return { ...tool, async execute(id, args, signal, update) {
     const path = isRecord(args) && typeof args.path === "string" ? args.path : "";
-    if (!OUTPUT.test(path)) return tool.execute(id, args, signal, update);
+    const target = aliases?.get(path) ?? path;
+    if (!OUTPUT.test(target)) return tool.execute(id, args, signal, update);
     try {
       const root = await outputDirectory(workspace);
-      const file = join(root, basename(path));
+      const file = join(root, basename(target));
       const info = await lstat(file, { bigint: true });
       if (!info.isFile()) throw new Error("Invalid output");
       const version = info.ino + ":" + info.ctimeNs;
-      if (basename(file).startsWith("business-tool-") && checked.get(path) !== version) {
+      if (basename(file).startsWith("business-tool-") && checked.get(target) !== version) {
         const digest = createHash("sha256");
         for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
         if (basename(file) !== "business-tool-" + digest.digest("hex") + ".txt") throw new Error("Changed snapshot");
-        checked.set(path, version);
+        checked.set(target, version);
       }
       if (tool.name === "read") {
         const { offset = 1, limit = MAX_LINES } = args as { offset?: number; limit?: number };
@@ -172,7 +175,27 @@ async function terminalFile(root: string, source: string) {
   } finally { await file.close(); }
 }
 
-export function outputPreview(workspace: string, secrets: string[], customTools: string[]): ExtensionFactory {
+// Keep the full digest in stored receipts. Give the model an exact short name
+// scoped to this session. Never resolve arbitrary prefixes against the filesystem.
+function modelReference(text: string, aliases: Map<string, string>) {
+  if (!text.includes("Full output: ")) return text;
+  return text.replace(
+    /Full output: (pi\/terminal-output\/business-tool-([a-f0-9]{16})[a-f0-9]{48}\.txt)(?= \(read offset\/limit(?: or grep)?\)\])/g,
+    (original, target: string, prefix: string) => {
+      const alias = DIRECTORY + "/result-" + prefix + ".txt";
+      const previous = aliases.get(alias);
+      if (previous !== target) {
+        if (previous || aliases.size >= 1024) return original;
+        aliases.set(alias, target);
+      }
+      return "Full output: " + alias;
+    },
+  );
+}
+
+export function outputPreview(
+  workspace: string, secrets: string[], customTools: string[], aliases?: Map<string, string>,
+): ExtensionFactory {
   const eligible = new Set(["terminal", "grep", "find", "ls", "inspect_inputs", ...customTools]);
   // Explicit file reads are already paged. Keep download links intact and out of spill files.
   for (const name of ["read", "write", "edit", "get_storage_url"]) eligible.delete(name);
@@ -220,11 +243,16 @@ export function outputPreview(workspace: string, secrets: string[], customTools:
     // already present in the preceding assistant call.
     pi.on("context", event => ({
       messages: event.messages.map(message => {
-        if (message.role !== "toolResult" || !message.isError) return message;
+        if (message.role !== "toolResult") return message;
         return { ...message, content: message.content.map(block => {
-          if (block.type !== "text" || !block.text.startsWith("Validation failed for tool ")) return block;
-          const at = block.text.indexOf("\n\nReceived arguments:\n");
-          return at < 0 ? block : { ...block, text: block.text.slice(0, at) };
+          if (block.type !== "text") return block;
+          let text = block.text;
+          if (message.isError && text.startsWith("Validation failed for tool ")) {
+            const at = text.indexOf("\n\nReceived arguments:\n");
+            if (at >= 0) text = text.slice(0, at);
+          }
+          if (aliases) text = modelReference(text, aliases);
+          return text === block.text ? block : { ...block, text };
         }) };
       }),
     }));

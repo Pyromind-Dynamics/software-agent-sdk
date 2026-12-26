@@ -1963,6 +1963,8 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
         "duplicate",
         "changed_data",
         "changed_reader",
+        "modified_answer",
+        "modified_image",
         "media_isolation",
         "group_overlap",
         "test_overlap",
@@ -2001,6 +2003,14 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
         )
     splits = {split: f"/workspace/{split}.jsonl" for split in ("train", "val")}
     reviewed_splits = splits.copy()
+    checks = {}
+    if problem in (None, "modified_answer", "modified_image"):
+        evidence = sdk_workflows.verify_training_data(
+            sdk_workflows.TrainingDataSpec(splits=splits, train_fields=fields),
+            str(tmp_path),
+        )
+        checks = {k: row["sha256"] for k, row in evidence["splits"].items()}
+        checks["media"] = evidence["media_sha256"]
     if problem == "test_overlap":
         reviewed_splits["test"] = "/workspace/test.jsonl"
         (tmp_path / "test.jsonl").write_bytes((tmp_path / "train.jsonl").read_bytes())
@@ -2014,6 +2024,7 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
                     "attempt": 1,
                     "out_ids": {"train_lora": "signed-context"},
                     "is_current_turn": True,
+                    "training_digests": checks,
                     "training_data": {
                         "splits": reviewed_splits,
                         "train_fields": fields,
@@ -2071,10 +2082,17 @@ def test_project_sft_revalidates_actual_training_inputs_before_create(
         )
     elif problem == "changed_reader":
         graph["nodes"][0]["data"]["config"]["system_prompt_field"] = "system"
+    elif problem == "modified_answer":
+        changed = tmp_path / "train.jsonl"
+        changed.write_text(changed.read_text().replace("True", "False"))
+    elif problem == "modified_image":
+        Image.new("RGB", (2, 2), "blue").save(image)
     if problem is None:
         sdk_workflows._check_sft_training_data(graph)
     if problem:
-        with pytest.raises(ValueError):
+        mismatch = {"modified_answer": "train", "modified_image": "media"}.get(problem)
+        expected = f"SFT {mismatch} changed after review" if mismatch else None
+        with pytest.raises(ValueError, match=expected):
             submit_workflow(direct_sdk, graph, out_id="signed-context")
         assert studio_http.requests == []
     else:

@@ -204,8 +204,9 @@ class TrainingAnalysisObservation(Observation):
 
 TOOL_DESCRIPTION = """Analyze a Pyromind training run through a controlled worker.
 
-For checkpoint scores use checkpoint_status when available. Skip W&B reads
-if verified scores cover the request. Use operation=artifacts to resolve
+For checkpoint scores use checkpoint_status when available. Pending scores
+come from the Eval callback. On a routine training callback use artifacts only
+unless the user or plan requires W&B diagnostics. Use operation=artifacts to resolve
 the executed output_path and discover
 same-step checkpoints/eval JSONL files without W&B. Use training_node_id when
 multiple training nodes exist. Inspect returned samples before writing scoring code.

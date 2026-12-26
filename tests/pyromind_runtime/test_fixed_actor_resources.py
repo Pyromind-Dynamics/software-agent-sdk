@@ -186,3 +186,33 @@ def test_actor_sdk_activation_failure_reports_only_safe_metadata(monkeypatch):
     assert failure.value.stage == "actor_sdk_activation"
     assert failure.value.exit_code == 7
     assert "secret" not in str(failure.value)
+
+
+def test_retries_only_versioned_resource_activation_after_upload(tmp_path):
+    from unittest.mock import Mock
+
+    import pytest
+
+    from harness_adapter.pi_adapter.agent_workspace import AgentSetupCommandError
+
+    upload = fixed_actor_resources._prepare_cached_file
+    remote = tmp_path / "resource.tgz"
+    error = AgentSetupCommandError(1)
+    workspace = Mock()
+    workspace.checked_command.side_effect = ["", error, ""]
+    upload(workspace, remote, lambda: b"data", ["unpack"], ["seed"])
+    workspace.write_file.assert_called_once_with(str(remote), b"data")
+    assert [c.args[0] for c in workspace.checked_command.call_args_list[1:]] == [
+        "unpack",
+        "unpack",
+    ]
+    for seed, failure in [
+        (None, error),
+        (["seed"], AgentSetupCommandError(1, stderr="Disk quota exceeded")),
+        (["seed"], AgentSetupCommandError(2)),
+    ]:
+        workspace = Mock()
+        workspace.checked_command.side_effect = ["", failure]
+        with pytest.raises(AgentSetupCommandError):
+            upload(workspace, remote, lambda: b"data", ["activate"], seed)
+        assert workspace.checked_command.call_count == 2

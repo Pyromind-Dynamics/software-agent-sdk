@@ -399,7 +399,10 @@ function createSandboxLaneTools(
       " When checking a model processor or multimodal token lengths, use the separate " +
       "PYROMIND_TRAIN_PROCESSOR_PYTHON interpreter when available. " +
       "PYROMIND_SDK_PYTHON is for platform operations and data pipelines. " +
-      "For image splits use pyromind_common.platform.dataset_scan.audit_image_splits in sdk_local to decode, hash and compare ordered inputs together. " +
+      "All modes run Bash. In sdk_local use python -m pyromind_common.platform.dataset_scan TRAIN " +
+      "--validation VAL --media-root ROOT --media-field images --prompt-field prompt for image splits. " +
+      "For explicit image-count subsets, see --select-images in model-evaluation-preparation. " +
+      "Wrap Python snippets with python - <<'PY' and a closing PY on its own line. " +
       "Never instantiate PyroMindAPIClient in sdk_local. Use sdk_query for status. " +
       "For single JSONL image audits prefer mode=sdk_local and python -m pyromind_common.platform.dataset_scan FILE --media-field FIELD --media-root ROOT. " +
       "Use --limit 16 to explore; omit it to check every row. Resume with identical arguments. " +
@@ -484,14 +487,30 @@ function bindPathTool(
   return {
     ...tool,
     parameters,
+    description: operation === "read"
+      ? tool.description + " Continue paging only if the result gives a next offset. A later offset returns an empty page at EOF."
+      : tool.description,
     async execute(callId, params: any, signal, onUpdate) {
       if (!isRecord(params) || typeof params.path !== "string") throw new Error("path must be a string");
       const safe = {
         ...params,
         path: await resolvePath(params.path, operation, signal),
       };
+      if (operation === "read") {
+        try {
+          return await tool.execute(callId, safe, signal, onUpdate);
+        } catch (error) {
+          // Pi reports a past-end page as an exception after the authorized read.
+          const eof = error instanceof Error && /^Offset (\d+) is beyond end of file \((\d+) lines total\)$/.exec(error.message);
+          if (!eof || Number(eof[1]) !== params.offset || Number(eof[2]) >= params.offset) throw error;
+          return {
+            content: [{ type: "text", text: `[End of file: ${eof[2]} lines. No lines at offset ${eof[1]}.]` }],
+            details: { eof: true, totalLines: Number(eof[2]) },
+          };
+        }
+      }
       const result = await tool.execute(callId, safe, signal, onUpdate);
-      if (operation !== "write" || result.isError ||
+      if (result.isError ||
           isRecord(result.details) && result.details.resultCategory === "failure") return result;
       return {
         ...result,

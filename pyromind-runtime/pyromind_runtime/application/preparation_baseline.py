@@ -46,7 +46,8 @@ def baseline_evidence(state: PreparationState) -> JsonObject:
     baseline = state.baseline
     if not baseline or baseline.status != "completed":
         return {"status": "missing_evidence", "revision": state.revision}
-    root = from_storage_api_path(baseline.output_dir)
+    root = from_storage_api_path(baseline.output_dir.rstrip("/"))
+    request = baseline.request
     evidence: JsonObject = {
         "status": "verified",
         "revision": state.revision,
@@ -62,6 +63,30 @@ def baseline_evidence(state: PreparationState) -> JsonObject:
         "dataset_sha256": baseline.request.dataset_sha256,
         "samples": baseline.total_samples,
         "failed_samples": baseline.failed_samples,
+        "init_files": {
+            "predictions": f"{root}/predictions.jsonl",
+            "report": f"{root}/report.json",
+            "manifest": f"{root}/run_manifest.json",
+        },
+        "input_columns": {
+            key: value
+            for key, value in request.dataset_mapping.items()
+            if key
+            in {
+                "id_field",
+                "media_field",
+                "user_prompt_field",
+                "system_prompt_field",
+                "reference_field",
+                "messages_field",
+            }
+            and isinstance(value, str)
+            and 0 < len(value) <= 128
+        },
+        "task_prompt_sha256": hashlib.sha256(
+            request.task_prompt.encode("utf-8")
+        ).hexdigest(),
+        "max_tokens": request.max_tokens,
         "predictions": root + "/predictions.jsonl",
         "predictions_sha256": baseline.predictions_sha256,
         "report": root + "/report.json",

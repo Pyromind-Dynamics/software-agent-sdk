@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from copy import deepcopy
@@ -8,8 +9,10 @@ from uuid import uuid4
 
 import pytest
 
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.preparation import training_init_requirement
 from pyromind_runtime.application.preparation_baseline import (
     archived_init_receipt,
     current_init_receipt,
@@ -85,6 +88,125 @@ def _restarted_plan(run_id: str) -> PreparationState:
         baseline=baseline,
     )
     return PreparationState.model_validate({"plan_history": [revision]})
+
+
+async def test_training_init_is_reported_before_a_train_draft_without_side_effects(
+    preparation_setup, tmp_path
+):
+    store, owner, other_policy = preparation_setup
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    ctx = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(root, FakeAdapter(), preparation_store=store)
+    scope = owner.conversation_id
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(root / scope),
+                preparation_policy=policy,
+                tool_allowlist=("set_preparation_plan", "sdk_query", "terminal"),
+            ),
+            ctx,
+        )
+        snapshot = runtime._store(scope).load_snapshot()
+
+        async def read(operation="context"):
+            return await runtime.platform_sdk_read_scope(
+                scope, ctx, "sdk_query", operation, None
+            )
+
+        before = store.get(owner)
+        current = await runtime.preparation_model_context(scope, ctx)
+        assert current["revision"] == await runtime.preparation_revision(scope, ctx)
+        init = current["training_init"]
+        assert isinstance(init, dict) and isinstance(init["next_action"], str)
+        assert init == (await read())["training_init"]
+        assert init["status"] == "unverified"
+        assert "stage_prediction_init" in init["next_action"]
+        assert "Never submit twice" in init["next_action"]
+        assert "training_init" not in await read("get_task")
+        assert runtime._store(scope).load_snapshot() == snapshot
+        assert store.get(owner) == before
+        with pytest.raises(PermissionError):
+            await runtime.preparation_model_context(
+                scope, replace(ctx, user_id="other")
+            )
+        assert training_init_requirement(other_policy, before, "test") is None
+        active = before.model_copy(update={"project_id": "project"})
+        assert training_init_requirement(policy, active, "test") is None
+
+        baseline = _restarted_plan(str(uuid4())).plan_history[-1].baseline
+        assert baseline is not None
+        for status in ("preparing", "submitted", "failed", "completed"):
+            changed = baseline.model_copy(update={"status": status})
+            update = before.model_copy(update={"baseline": changed})
+            requirement = training_init_requirement(policy, update, "test")
+            if status == "completed":
+                assert requirement is None
+            else:
+                assert requirement and requirement["status"] == status
+                assert isinstance(requirement["next_action"], str)
+                assert "stage_prediction_init" not in requirement["next_action"]
+        store.save(owner, update, expected_revision=before.revision)
+        assert "training_init" not in await runtime.preparation_model_context(
+            scope, ctx
+        )
+        assert "training_init" not in await read()
+        other = await runtime.preparation_model_context(
+            scope, replace(ctx, x_cluster="other")
+        )
+        assert isinstance(other["training_init"], dict)
+        assert other["training_init"]["status"] == "unavailable"
+        assert baseline.run_id not in str(other)
+    finally:
+        await runtime.close()
+
+
+async def test_legacy_init_is_retired_without_an_automatic_submission(
+    preparation_setup, tmp_path
+):
+    store, owner, _ = preparation_setup
+    ctx = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    root = tmp_path / "conversations"
+    adapter = FakeAdapter()
+    runtime = ConversationRuntime(root, adapter, preparation_store=store)
+    cid = owner.conversation_id
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=cid,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(root / cid),
+                preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+                tool_allowlist=("set_preparation_plan", "sdk_query", "terminal"),
+            ),
+            ctx,
+        )
+        active = runtime._active[cid]
+        product = runtime._store(cid)
+        runtime._queue_task(
+            product,
+            cid,
+            "preparation-init:user",
+            "preparation_init",
+            "A legacy submission instruction",
+            origin_turn_id="user",
+        )
+        await runtime._dispatch_queued_tasks(active, product)
+        assert not product.load_snapshot().experiment_queue
+        assert not adapter.external_task_notifications
+        assert not product.load_snapshot().external_tasks
+    finally:
+        await runtime.close()
 
 
 def test_only_a_fresh_restart_can_replace_the_last_archived_scored_receipt():
@@ -567,8 +689,23 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             accepted.update(validated)
             platform_status = "Running"
             pending_report = storage.pop(out + "/report.json")
+            pending_wait = None
             for kind in ("operation.started", "operation.completed"):
-                product.append(
+                if kind == "operation.completed" and same_turn and custom_name:
+                    persisted = runtime._active[scope].terminal_persisted
+                    waiting = asyncio.Event()
+
+                    async def wait_for_terminal():
+                        waiting.set()
+                        return await original()
+
+                    original = persisted.wait
+                    monkeypatch.setattr(persisted, "wait", wait_for_terminal)
+                    pending_wait = asyncio.create_task(
+                        runtime.pending_external_tasks(scope, "init-turn", ctx)
+                    )
+                    await asyncio.wait_for(waiting.wait(), timeout=2)
+                completed, _ = product.append(
                     ProductEvent(
                         conversation_id=scope,
                         run_id="init-turn",
@@ -576,7 +713,10 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                         payload={
                             "operation_id": "submit",
                             "name": "terminal",
-                            "arguments": {"command": "python submit.py"},
+                            "arguments": {
+                                "command": "python submit.py",
+                                "mode": "platform",
+                            },
                             "output": [
                                 {
                                     "type": "text",
@@ -590,6 +730,9 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                         },
                     )
                 )
+            if pending_wait:
+                runtime._publish(completed)
+                assert await pending_wait == ("task-123",)
             assert await runtime.pending_external_tasks(scope, "init-turn", ctx) == (
                 ("task-123",) if same_turn else ()
             )
@@ -684,6 +827,21 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         assert scope_info["baseline_run_id"]
         assert "baseline_run_id" not in await query("get_task")
         assert scope_info["baseline_dataset_path"] == args["dataset_path"]
+        if model_reference.startswith("/"):
+            assert scope_info["baseline_model_path"] == "/workspace/model"
+        else:
+            assert "baseline_model_path" not in scope_info
+        assert "baseline_model_path" not in await query("get_task")
+        assert "baseline_model_path" not in await query(
+            "context", replace(ctx, x_cluster="other")
+        )
+        assert (
+            scope_info["baseline_manifest_path"] == f"/workspace{out}/run_manifest.json"
+        )
+        assert "baseline_manifest_path" not in await query("get_task")
+        assert "baseline_manifest_path" not in await query(
+            "context", replace(ctx, x_cluster="other")
+        )
         assert "baseline_dataset_path" not in await query(
             "context", replace(ctx, x_cluster="other")
         )
@@ -721,6 +879,33 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 assert facts["report"].endswith("/report.json")
                 assert "instruction" not in facts
                 assert "save it for UI confirmation" not in notification.hidden_text
+                assert facts["init_files"] == {
+                    "report": f"/workspace{out}/report.json",
+                    "manifest": f"/workspace{out}/run_manifest.json",
+                    "predictions": f"/workspace{out}/predictions.jsonl",
+                }
+                assert view.baseline is not None
+                assert facts["max_tokens"] == view.baseline.request.max_tokens
+                assert (
+                    facts["task_prompt_sha256"]
+                    == hashlib.sha256(
+                        view.baseline.request.task_prompt.encode()
+                    ).hexdigest()
+                )
+                assert "task_prompt" not in facts
+                assert facts["input_columns"] == {
+                    key: value
+                    for key, value in view.baseline.request.dataset_mapping.items()
+                    if key
+                    in {
+                        "id_field",
+                        "system_prompt_field",
+                        "user_prompt_field",
+                        "media_field",
+                        "messages_field",
+                        "reference_field",
+                    }
+                }
             assert not active.adapter.sent
 
         await verify_continuation([run_id])
@@ -752,15 +937,32 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 patch.setattr(
                     runtime, "dataset_replay_reader", AsyncMock(return_value=object())
                 )
-                with pytest.raises(ValueError, match="Fixed Init dataset changed"):
-                    await call(
-                        "set_preparation_plan",
-                        plan,
-                        replace(ctx, preparation_revision=view.revision),
-                    )
-                mounted.file_sha256.assert_called_once_with(
-                    view.baseline.request.dataset_path
-                )
+                implicit = {k: v for k, v in plan.items() if k != "baseline_run_id"}
+                review = replace(ctx, preparation_revision=view.revision)
+                # Research proposals must identify the evidence they analyzed.
+                with pytest.raises(ValueError, match="Analyze this baseline"):
+                    await call("set_preparation_plan", implicit, review)
+                mounted.file_sha256.assert_not_called()
+
+                dataset_path = view.baseline.request.dataset_path
+
+                async def check_mount(request):
+                    mounted.file_sha256.reset_mock()
+                    with pytest.raises(ValueError, match="Fixed Init dataset changed"):
+                        await call("set_preparation_plan", request, review)
+                    mounted.file_sha256.assert_called_once_with(dataset_path)
+
+                await check_mount(plan)
+                # Existing sessions without a delegated researcher still accept
+                # an implicit binding, but must verify the same fixed dataset.
+                policy_data = product.access_policy()
+                policy_data["tool_allowlist"] = [
+                    name
+                    for name in policy_data["tool_allowlist"]
+                    if name != "platform_agent"
+                ]
+                patch.setattr(type(product), "access_policy", lambda self: policy_data)
+                await check_mount(implicit)
                 assert store.get(owner).revision == view.revision
                 assert store.get(owner).project_id is None
             inputs = plan["plan"]["tasks"][0]["inputs"]

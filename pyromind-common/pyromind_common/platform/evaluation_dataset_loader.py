@@ -37,7 +37,24 @@ def echomind_checkpoint_options(config, sample_count, approved=None):
         if generation is not None and not echomind_generation_matches(
             generation, config[key]
         ):
-            raise ValueError("Checkpoint generation differs from the approved protocol")
+            actual = config[key]
+            if not isinstance(actual, dict) or not isinstance(generation, dict):
+                raise ValueError(
+                    "Checkpoint generation differs from the approved protocol: "
+                    "expected an object"
+                )
+            missing = sorted(set(generation) - set(actual))
+            extra = sorted(set(actual) - set(generation))
+            changed = sorted(
+                k
+                for k in actual.keys() & generation.keys()
+                if actual[k] != generation[k]
+            )
+            raise ValueError(
+                "Checkpoint generation differs from the approved protocol: "
+                f"missing={missing}, extra={extra}, changed={changed}. "
+                "Use Init generation unchanged, including runner controls."
+            )
         generation = config[key]
     request, controls = echomind_split_generation(generation)
     workers = controls.get("workers", 4)
@@ -258,11 +275,11 @@ def echomind_load_samples(value, base_dirs=()):
 
 
 def echomind_parse_numbered_xyxy(text, classes, no_defect, *, first_index=None):
-    """Parse numbered class xyxy lines in whole pixels without rounding."""
+    """Parse whole pixels. Infer 0/1 for a full answer or check a supplied offset."""
     import re
 
-    if first_index not in (None, 0, 1):
-        raise ValueError("first_index must be 0, 1 or None")
+    if first_index is not None and (type(first_index) is not int or first_index < 0):
+        raise ValueError("first_index must be a non-negative integer or None")
     text = text.removesuffix("\n").removesuffix("\r")
     if text == no_defect:
         return [], True, []
@@ -294,3 +311,135 @@ def echomind_parse_numbered_xyxy(text, classes, no_defect, *, first_index=None):
             continue
         boxes.append((match[2], x1, y1, x2, y2))
     return boxes, False, errors
+
+
+def echomind_match_xyxy(predictions, targets, *, iou_threshold):
+    """Maximum one-to-one class/IoU matching, returning (prediction, GT) indices."""
+    from fractions import Fraction
+
+    if type(iou_threshold) not in (int, float) or not 0 < iou_threshold <= 1:
+        raise ValueError("Expected 0 < iou_threshold <= 1")
+    # Keep the inclusive boundary exact for whole-pixel coordinates.
+    threshold = Fraction(str(iou_threshold))
+
+    def valid(box):
+        return (
+            isinstance(box, (list, tuple))
+            and len(box) == 5
+            and isinstance(box[0], str)
+            and bool(box[0])
+            and all(type(n) is int for n in box[1:])
+            and 0 <= box[1] < box[3]
+            and 0 <= box[2] < box[4]
+        )
+
+    def eligible(a, b):
+        if a[0] != b[0]:
+            return False
+        w = min(a[3], b[3]) - max(a[1], b[1])
+        h = min(a[4], b[4]) - max(a[2], b[2])
+        if w <= 0 or h <= 0:
+            return False
+        intersection = w * h
+        union = (
+            (a[3] - a[1]) * (a[4] - a[2]) + (b[3] - b[1]) * (b[4] - b[2]) - intersection
+        )
+        return intersection * threshold.denominator >= union * threshold.numerator
+
+    predictions, targets = list(predictions), list(targets)
+    if not all(map(valid, predictions)) or not all(map(valid, targets)):
+        raise ValueError("Expected (class_name, x1, y1, x2, y2) in whole pixels")
+    # Find augmenting paths iteratively so crowded images cannot exhaust the
+    # recursion limit. The result maximizes count, not the sum of IoUs.
+    matched, prior = {}, {}
+    for start in range(len(predictions)):
+        queue = [start]
+        parent = {}
+        for pred in queue:
+            for gt, box in enumerate(targets):
+                if gt in parent or not eligible(predictions[pred], box):
+                    continue
+                parent[gt] = pred
+                if gt in matched:
+                    queue.append(matched[gt])
+                    continue
+                while True:
+                    pred = parent[gt]
+                    previous = prior.get(pred)
+                    matched[gt], prior[pred] = pred, gt
+                    if previous is None:
+                        break
+                    gt = previous
+                break
+            else:
+                continue
+            break
+    return sorted(prior.items())
+
+
+def echomind_score_xyxy(cases, classes, *, iou_threshold):
+    """Score same-class whole-pixel boxes. The caller owns parsing and policy.
+
+    cases maps each original ID to (predictions, targets, extra_fp_labels).
+    A label in extra_fp_labels represents one additional false positive under
+    the rubric, with None for an unassignable class. Never count a box twice.
+    Undefined ratios are zero. Return metrics, per-sample scores and pair indices.
+    """
+    if not isinstance(cases, dict) or not cases:
+        raise ValueError("Expected cases keyed by original sample ID")
+    if (
+        not isinstance(classes, (list, tuple))
+        or not classes
+        or not all(isinstance(c, str) and c for c in classes)
+        or len(set(classes)) != len(classes)
+    ):
+        raise ValueError("Expected distinct class names")
+
+    def scores(tp, fp, fn, *, prefix=""):
+        return {
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            prefix + "precision": tp / (tp + fp) if tp + fp else 0.0,
+            prefix + "recall": tp / (tp + fn) if tp + fn else 0.0,
+            prefix + "f1": 2 * tp / (2 * tp + fp + fn) if tp + fp + fn else 0.0,
+        }
+
+    by_class = {name: [0, 0, 0] for name in classes}
+    unclassified_fp = 0
+    details, matches = {}, {}
+    for key, (predictions, targets, extra_fp_labels) in cases.items():
+        if not isinstance(key, str) or not isinstance(extra_fp_labels, (list, tuple)):
+            raise ValueError("Expected a string ID and a list of extra FP labels")
+        predictions, targets = list(predictions), list(targets)
+        pairs = echomind_match_xyxy(predictions, targets, iou_threshold=iou_threshold)
+        if any(
+            box[0] not in by_class for boxes in (predictions, targets) for box in boxes
+        ):
+            raise ValueError("Box class outside approved classes")
+        matched_predictions = {i for i, _ in pairs}
+        matched_targets = {j for _, j in pairs}
+        for i, box in enumerate(predictions):
+            by_class[box[0]][0 if i in matched_predictions else 1] += 1
+        for j, box in enumerate(targets):
+            if j not in matched_targets:
+                by_class[box[0]][2] += 1
+        for label in extra_fp_labels:
+            if label is None:
+                unclassified_fp += 1
+            elif isinstance(label, str) and label in by_class:
+                by_class[label][1] += 1
+            else:
+                raise ValueError("Expected an approved extra FP label or None")
+        tp = len(pairs)
+        details[key] = scores(
+            tp, len(predictions) - tp + len(extra_fp_labels), len(targets) - tp
+        )
+        matches[key] = pairs
+    total = scores(
+        *(sum(row[k] for row in details.values()) for k in ("tp", "fp", "fn")),
+        prefix="micro_",
+    )
+    total["per_class"] = {key: scores(*counts) for key, counts in by_class.items()}
+    total["unclassified_fp"] = unclassified_fp
+    return total, details, matches

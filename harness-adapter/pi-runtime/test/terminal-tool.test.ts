@@ -13,6 +13,24 @@ import {
 import { ToolCoordinator } from "../src/tool-coordinator.js";
 import { isRecord } from "../src/protocol.js";
 
+test("only an exact nested offline SDK terminal call is unwrapped before validation", () => {
+  const plain = { operations: createLocalBashOperations() };
+  const tool = createTerminalTool(".", { ...plain, interpreterProvider: async () => ({}) });
+  const args = { mode: "sdk_local", command: "python -m helper", timeout: 30 };
+  const wrapped = { mode: "functions.terminal", parameters: args };
+  assert.deepEqual(tool.prepareArguments!(wrapped), args);
+  assert.notEqual(tool.prepareArguments!(wrapped), args);
+  assert.equal(createTerminalTool(".", plain).prepareArguments!(wrapped), wrapped);
+  for (const raw of [
+    args, { ...wrapped, mode: "functions.read" }, { ...wrapped, command: "different" },
+    { ...wrapped, parameters: JSON.stringify(args) },
+    { ...wrapped, parameters: { ...args, mode: "platform" } },
+    { ...wrapped, parameters: { ...args, command: [] } },
+    { ...wrapped, parameters: { ...args, extra: 1 } },
+    { ...wrapped, parameters: { ...args, mode: "local" } },
+  ]) assert.equal(tool.prepareArguments!(raw), raw);
+});
+
 test("terminal preserves native shell status and starts every call at its configured cwd", async (context) => {
   const cwd = await realpath(await mkdtemp(join(tmpdir(), "pi-terminal-result-")));
   context.after(() => rm(cwd, { recursive: true, force: true }));

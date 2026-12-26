@@ -134,6 +134,9 @@ class ObservationsConfig(ContractModel):
 
 
 class ObservationNode(ContractModel):
+    evaluation_progress: tuple[dict, ...] = Field(
+        default=(), exclude_if=lambda value: not value
+    )
     evaluation_attempts: tuple[dict, ...] = Field(
         default=(), exclude_if=lambda value: not value
     )
@@ -176,6 +179,7 @@ class ObservationReportDetails(ContractModel):
     )
     project_node_id: str
     report_version_ids: tuple[str, ...]
+    primary_metric: str | None = Field(default=None, exclude_if=lambda v: v is None)
     metrics: tuple[StageAnalysisMetric, ...] = ()
     files: tuple[ObservationDatasetFile, ...] = ()
     summaries: tuple[str, ...] = ()

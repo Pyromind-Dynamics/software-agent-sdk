@@ -1371,3 +1371,25 @@ def test_reuse_verification_for_fresh_iteration_task_id(
         training_digest=lambda _: "new" if changed else "abc",
     )
     assert len(calls) == (2 if changed else 1)
+
+
+def test_experiment_context_preserves_optional_research_notes():
+    from pydantic import ValidationError
+
+    legacy = ExperimentContext().model_dump(mode="json")
+    assert "hypotheses" not in legacy and "open_questions" not in legacy
+    notes = {
+        **legacy,
+        "hypotheses": [
+            {
+                "claim": "Test the candidate",
+                "status": "supported",
+                "evidence": ["report-1"],
+            }
+        ],
+        "open_questions": ["Which validation split?"],
+    }
+    assert ExperimentContext.model_validate(notes).model_dump(mode="json") == notes
+    notes["hypotheses"][0]["evidence"] = []
+    with pytest.raises(ValidationError, match="needs evidence"):
+        ExperimentContext.model_validate(notes)

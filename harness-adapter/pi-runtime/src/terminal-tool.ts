@@ -1,5 +1,5 @@
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { Type } from "typebox";
+import { Type, type Static } from "typebox";
 import { isolatedCommand, localInspection, sdkPythonCommand } from "./execution-mode.js";
 import { StringDecoder } from "node:string_decoder";
 import {
@@ -68,6 +68,16 @@ export function createTerminalTool(
       "Long output is previewed with a file for read (offset/limit) or grep. " +
       "Run scripts directly to preserve their exit status.",
     parameters: options.interpreterProvider ? parameters : { ...parameters, properties: { ...native.parameters.properties, timeout } } as typeof parameters,
+    prepareArguments(raw: unknown) {
+      // Some providers wrap an SDK tool call a second time. Only flatten a
+      // single exact envelope. Schema, routing and approval still run on it.
+      if (!options.interpreterProvider || !isRecord(raw) || Object.keys(raw).length !== 2 ||
+          raw.mode !== "functions.terminal" || !isRecord(raw.parameters)) return raw as Static<typeof parameters>;
+      const args = raw.parameters;
+      return (typeof args.command === "string" && args.mode === "sdk_local" &&
+        Object.keys(args).every(key => key === "command" || key === "mode" || key === "timeout")
+        ? { ...args } : raw) as Static<typeof parameters>;
+    },
     async execute(callId, params, signal, onUpdate) {
       let commandCwd = cwd;
       let completed: TerminalExecutionResult | undefined;

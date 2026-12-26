@@ -547,3 +547,36 @@ def test_context_occupancy_is_not_cumulative_usage():
     assert len(snapshot.context_history) == CONTEXT_HISTORY_LIMIT
     assert snapshot.context_history[0].seq == 3
     assert snapshot.context_history[-1].tokens == last_seq
+
+
+def test_measurements_ignore_users_invalid_payloads_and_preserve_parent_operations():
+    projector = SnapshotProjector()
+    snapshot = projector.reduce(
+        _snapshot(),
+        _event(
+            1,
+            "operation.started",
+            {"operation_id": "child", "parent_operation_id": "parent", "name": "read"},
+        ),
+    )
+    operation = snapshot.timeline[0]
+    assert isinstance(operation, TimelineOperation)
+    assert operation.parent_operation_id == "parent"
+    for seq, (role, tokens) in enumerate(
+        [("user", 10), ("assistant", -1), ("assistant", True)], 2
+    ):
+        snapshot = projector.reduce(
+            snapshot,
+            _event(
+                seq,
+                "message.completed",
+                {
+                    "role": role,
+                    "message_id": str(seq),
+                    "content": [],
+                    "context_usage": {"tokens": tokens, "context_window": 128000},
+                },
+            ),
+        )
+    assert snapshot.context_history == ()
+    assert snapshot.context_usage is None

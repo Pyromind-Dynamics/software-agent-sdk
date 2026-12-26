@@ -1,12 +1,16 @@
 """Prepare a deployable checkpoint with Studio's existing LoRA merge node."""
 
 import json
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from filelock import FileLock
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
+from pyromind_sdk.client.models import TrainingTaskResponse
 from pyromind_sdk.client.workflow import DslConverter, validate_workflow
 
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
@@ -41,6 +45,60 @@ class _BaseModelFiles:
             raise FileNotFoundError(path) from None
 
 
+def _merge_key(
+    context: RequestContext, training_task: str, checkpoint: str, attempt: int
+) -> str:
+    if attempt < 1:
+        raise ValueError("LoRA merge attempt must be positive")
+    identity = f"{context.x_cluster}:{training_task}:{checkpoint}"
+    if attempt > 1:
+        identity += f":attempt:{attempt}"
+    return digest(identity)
+
+
+def _merge_status(state: dict, task_id: str, task: TrainingTaskResponse) -> dict:
+    # Separate platform timestamps from the host's observation window.
+    current = {
+        **state,
+        "task_id": task_id,
+        "status": workflow_execution_state(task.status),
+    }
+    current.pop("creating", None)
+    for field in ("created_at", "started_at", "completed_at", "finished_at"):
+        value = getattr(task, field, None)
+        if isinstance(value, datetime):
+            current[field] = value.isoformat()
+        elif isinstance(value, str) and value:
+            current[field] = value
+    return current
+
+
+def checkpoint_merge_pending(
+    context: RequestContext,
+    receipt_directory: Path,
+    training_task: str,
+    checkpoint: str,
+    lookup: Callable[[str], TrainingTaskResponse],
+) -> bool:
+    """Skip remote file probes only while the recorded first merge is active."""
+    key = _merge_key(context, training_task, checkpoint, 1)
+    receipt = receipt_directory / f"{key}.json"
+    if not receipt.is_file():
+        return False
+    with FileLock(str(receipt) + ".lock"):
+        state = json.loads(receipt.read_bytes())
+        task_id = state.get("task_id")
+        if not task_id or state.get("ready") or state.get("failed"):
+            return False
+        current = _merge_status(state, task_id, lookup(task_id))
+        if current["status"] not in {"pending", "running"}:
+            # Terminal and unknown states always take the full validation path.
+            return False
+        if current != state:
+            write_receipt(receipt, current)
+        return True
+
+
 def prepare_checkpoint_adapter(
     client: PyroMindAPIClient,
     context: RequestContext,
@@ -52,13 +110,9 @@ def prepare_checkpoint_adapter(
     checkpoint: str,
     gpu_product: str,
     attempt: int = 1,
+    lookup: Callable[[str], TrainingTaskResponse] | None = None,
 ) -> str | None:
-    if attempt < 1:
-        raise ValueError("LoRA merge attempt must be positive")
-    identity = f"{context.x_cluster}:{training_task}:{checkpoint}"
-    if attempt > 1:
-        identity += f":attempt:{attempt}"
-    key = digest(identity)
+    key = _merge_key(context, training_task, checkpoint, attempt)
     name = f"echomind-lora-merge-{key[:24]}"
     model = f"{checkpoint}/merged-model-{key[:12]}"
     receipt_directory.mkdir(parents=True, exist_ok=True)
@@ -117,14 +171,26 @@ def prepare_checkpoint_adapter(
             write_receipt(receipt, {"task_id": task.task_id})
             return None
 
-        task = client.studio.get_task(task_id)
-        status = workflow_execution_state(task.status)
+        task = (lookup or client.studio.get_task)(task_id)
+        current = _merge_status(state, task_id, task)
+        status = current["status"]
         if status in {"failed", "cancelled"}:
-            write_receipt(receipt, {"task_id": task_id, "failed": True})
+            write_receipt(receipt, {**current, "failed": True})
             raise CheckpointMergeFailed(f"Studio LoRA merge {task_id} {status}")
+        if current != state:
+            write_receipt(receipt, current)
         if status != "succeeded":
             return None
-        output = client.studio.get_node_output(task_id, "1")
+        # The expected destination comes from this checkpoint and the merge
+        # key. Never start a storage read at an unverified node-supplied path.
+        expected = to_storage_api_path(model)
+        if getattr(storage, "parallel_evaluation_io", False) is True:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                model_ready = pool.submit(complete_model, storage, expected)
+                output = client.studio.get_node_output(task_id, "1")
+        else:
+            model_ready = None
+            output = client.studio.get_node_output(task_id, "1")
         if not output or str(output.get("exit_code", 0)) != "0":
             return None
         outputs = [
@@ -134,10 +200,13 @@ def prepare_checkpoint_adapter(
         ]
         if len(outputs) != 1:
             return None
-        output_path = to_storage_api_path(outputs[0])
-        if output_path != to_storage_api_path(model) or not complete_model(
-            storage, output_path
+        if to_storage_api_path(outputs[0]) != expected:
+            return None
+        if not (
+            model_ready.result()
+            if model_ready is not None
+            else complete_model(storage, expected)
         ):
             return None
-        write_receipt(receipt, {"task_id": task_id, "ready": True})
+        write_receipt(receipt, {**current, "ready": True})
         return model

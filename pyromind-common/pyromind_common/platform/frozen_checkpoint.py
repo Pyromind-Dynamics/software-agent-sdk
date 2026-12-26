@@ -12,19 +12,15 @@ from pyromind_common.platform.paths import platform_skills_root
 # /evaluations/runs/{id}/atif and /evaluations/runs/{id}/atifs cap the
 # registered preview, never the number of samples scored or stored.
 MAX_ATIF_PREVIEW_FILES = 50
+# Share the exact selection with the CPU label proof without changing the bytes
+# of pinned frozen workers. A size-limited subset cannot use the full proof.
+_PREVIEW_INDEX = (
+    "round(i * (count - 1) / max(1, min(__ATIF_LIMIT__, count) - 1))"
+).replace("__ATIF_LIMIT__", str(MAX_ATIF_PREVIEW_FILES))
 
 
-def frozen_checkpoint_script(
-    binding: dict[str, str],
-    *,
-    descriptor: dict | None = None,
-    envelope_sha256: str | None = None,
-    legacy_media: bool = False,
-    legacy_diagnostics: bool = False,
-    legacy: bool = False,
-) -> str:
+def inference_helpers(*, legacy: bool = False) -> list[str]:
     scripts = platform_skills_root() / "inference-evaluation/scripts"
-    loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
     inference = (scripts / "evaluate_inference.py").read_text(encoding="utf-8")
     # Only include the same input adapter used for baseline inference. In
     # particular, the platform worker has no generic or local rubric scorer.
@@ -50,6 +46,59 @@ def frozen_checkpoint_script(
     ]
     if len(definitions) != len(helpers):
         raise ValueError("Missing frozen evaluation inference adapter")
+    return definitions
+
+
+def checkpoint_output_helpers() -> tuple[str, str]:
+    """Share the platform ATIF layout and bounded preview with GT workers."""
+    # GT scoring follows inference. Stage the exact request images immediately,
+    # retain just their relative paths, then add diagnostics after scoring.
+    writer = _WORKER[_WORKER.index("def save(") : _WORKER.index("def trajectory(")]
+    writer += "def stage_messages(path, messages):\n    steps = []\n    extra = {}\n"
+    writer += _MESSAGES + _STORAGE_IMAGE_HEADER + _STAGE_MEDIA.lstrip("\n")
+    writer += """    return steps, extra
+
+
+def trajectory(path, row, prepared):
+    steps, media = prepared
+    extra = {
+        "eval": {"overall_score": row["overall_score"], "passed": row["passed"]},
+        **media,
+    }
+    extra["eval"].update(row["diagnostics"])
+"""
+    writer += _SAVE_TRAJECTORY
+    writer += f"""
+
+def preview_ids(ids):
+    count = len(ids)
+    for i in range(min({MAX_ATIF_PREVIEW_FILES}, count)):
+        yield ids[{_PREVIEW_INDEX}]
+"""
+    outputs = _METRICS[_METRICS.index("    selected = []") :].split("\ndef main(")[0]
+    # Timing lives in the runner manifest and never participates in ranking.
+    outputs = outputs.replace(
+        '            "result_display_type": "custom_html",',
+        '            "result_display_type": "custom_html",\n'
+        '            "worker_started_at_ms": worker_started_at_ms,\n'
+        '            "request_counts": request_counts,\n'
+        '            "worker_timings_ms": worker_timings(),',
+    )
+    return writer, outputs
+
+
+def frozen_checkpoint_script(
+    binding: dict[str, str],
+    *,
+    descriptor: dict | None = None,
+    envelope_sha256: str | None = None,
+    legacy_media: bool = False,
+    legacy_diagnostics: bool = False,
+    legacy: bool = False,
+) -> str:
+    scripts = platform_skills_root() / "inference-evaluation/scripts"
+    loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
+    definitions = inference_helpers(legacy=legacy)
     media = "" if legacy_media else _STORAGE_IMAGE_HEADER
     worker = _WORKER
     if not legacy_diagnostics:
@@ -306,7 +355,7 @@ _STORAGE_IMAGE_HEADER = r"""
                         header = "data:image/webp;base64"
 """
 
-_TRAJECTORY = r"""
+_STAGE_MEDIA = r"""
                 if not header.startswith("data:image/") or not header.endswith(
                     ";base64"
                 ):
@@ -320,7 +369,8 @@ _TRAJECTORY = r"""
                 content[index] = {"type": "image", "path": image}
                 extra.setdefault("image", image)
         steps.append({"index": len(steps), "role": "user", "content": content})
-    steps.append(
+"""
+_SAVE_TRAJECTORY = r"""    steps.append(
         {"index": len(steps), "role": "assistant", "content": row["prediction"]}
     )
     save(
@@ -332,7 +382,13 @@ _TRAJECTORY = r"""
             "extra": extra,
         },
     )
+"""
 
+# Preserve the exact source of existing frozen workers.
+_TRAJECTORY = (
+    _STAGE_MEDIA
+    + _SAVE_TRAJECTORY
+    + r"""
 
 def run(config, binding, mount=Path("/workspace")):
     configure_judge(binding, mount)
@@ -340,6 +396,7 @@ def run(config, binding, mount=Path("/workspace")):
     # Re-read the upload at execution to verify the frozen binding.
     sample_data = config.get("_uploaded_sample_data", config["sample_data"])
 """
+)
 
 _DATASET = r"""    dataset = Path(evaluation_sample_source(sample_data))
     if not dataset.is_relative_to(mount) or ".." in dataset.parts:
@@ -530,7 +587,7 @@ _METRICS = r"""            "num_samples": count,
     selected = []
     remaining = 50_000_000
     for i in range(min(__ATIF_LIMIT__, count)):
-        path = paths[round(i * (count - 1) / max(1, min(__ATIF_LIMIT__, count) - 1))]
+        path = paths[__PREVIEW_INDEX__]
         size = path.stat().st_size
         if size <= min(20_000_000, remaining):
             selected.append(path)
@@ -562,4 +619,84 @@ def main(binding):
     parser.add_argument("--config", required=True)
     args = parser.parse_args()
     run(echomind_read_runner_config(args.config), binding)
-""".replace("__ATIF_LIMIT__", str(MAX_ATIF_PREVIEW_FILES))
+""".replace("__PREVIEW_INDEX__", _PREVIEW_INDEX).replace(
+    "__ATIF_LIMIT__", str(MAX_ATIF_PREVIEW_FILES)
+)
+
+
+def frozen_probe_script(
+    worker: str, descriptor: dict, binding: dict, expected: dict
+) -> str:
+    """Run only the frozen input and reward checks, with no inference endpoint."""
+    prefix, marker, _ = worker.rpartition('if __name__ == "__main__":')
+    if not marker:
+        raise ValueError("Missing frozen worker entry point")
+    arguments = json.dumps([descriptor, binding, expected], sort_keys=True)
+    return prefix + _FROZEN_PROBE + f"    probe(*json.loads({arguments!r}))\n"
+
+
+_FROZEN_PROBE = r"""
+def probe(descriptor, binding, expected):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--preflight", required=True)
+    mount = Path(parser.parse_args().preflight)
+    try:
+        reward, spec, prompt = load_reward(binding, mount)
+        if descriptor.get("task_prompt", prompt) != prompt:
+            raise ValueError("Task prompt differs from frozen Reward")
+        directory = mount / binding["directory"].lstrip("/")
+        manifest = json.loads((directory / "manifest.json").read_bytes())
+        source = evaluation_sample_source(descriptor)
+        dataset = mount / Path(source).relative_to("/workspace")
+        if not dataset.resolve().is_relative_to(mount.resolve()):
+            raise ValueError("Invalid frozen dataset mount")
+        raw = dataset.read_bytes()
+        if _digest(raw) != expected["dataset_sha256"]:
+            raise ValueError("Frozen dataset changed")
+        samples = echomind_load_samples(raw.decode("utf-8-sig"))
+        mapping = descriptor["dataset_mapping"]
+        keys = [row.get("id", row.get("sample_id")) for row in samples]
+        ids = _digest(json.dumps(sorted(keys), ensure_ascii=False).encode())
+        if ids != expected["expected_sample_ids_sha256"]:
+            raise ValueError("Frozen sample IDs changed")
+        params, controls = echomind_split_generation(descriptor.get("generation", {}))
+        if controls.get("limit") or params.keys() - {"temperature", "max_tokens"}:
+            raise ValueError("Frozen Eval needs complete data and bound options")
+        scored = 0
+        for index, sample in enumerate(samples):
+            case = reward.parse_record(sample, {})
+            if case.get("id") != keys[index]:
+                raise ValueError(f"Reward ID mismatch on sample {index}")
+            if index >= 3:
+                continue
+            inputs = _generation_input(sample, mapping)
+            for media in _input_media(inputs, mapping):
+                if media.startswith("data:image/"):
+                    continue
+                path = _media_path(media, dataset, mapping)
+                if "://" in media or not path.resolve().is_relative_to(mount.resolve()):
+                    raise ValueError("Frozen Eval expects mounted media")
+            request = _default_request(inputs, dataset, "probe", mapping)
+            if not any(m["role"] == "user" for m in request["messages"]):
+                raise ValueError("Frozen Eval needs user input")
+            if manifest["judge_kind"] == "code":
+                text = sample.get("answer", sample.get("gt", ""))
+                case["prediction"] = text if isinstance(text, str) else json.dumps(text)
+                score = reward.score_case(case, spec)
+                if not isinstance(score.get("passed"), bool):
+                    raise ValueError("Frozen Reward passed must be boolean")
+                scored += 1
+        result = {
+            "references_sha256": expected["dataset_sha256"],
+            "sample_count": len(samples),
+            "probe_count": min(3, len(samples)),
+            "mock_scored": scored,
+            "ranking_order": ["mean_overall_score", "pass_rate"],
+        }
+    except Exception as error:
+        result = {"error": f"{type(error).__name__}: {str(error)[:500]}"}
+    print("EVAL_PREFLIGHT=" + json.dumps(result))
+
+
+if __name__ == "__main__":
+"""

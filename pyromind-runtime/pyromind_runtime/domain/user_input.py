@@ -127,7 +127,9 @@ class UserInputRequest(ContractModel):
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Optional display content: title and Chat content blocks. Use text for "
+            "Optional display content. Every block requires a type, for example "
+            '{"type":"text","text":"Review"}. Omit presentation for a simple '
+            "question. Use text for "
             "Markdown, tables and file links; images may reference HTTPS URLs or "
             "absolute Storage paths. Organize evidence here, not in UI templates. "
             "Display content never grants authorization."
@@ -172,6 +174,12 @@ class UserInputRequest(ContractModel):
         """JSON Schema for the ask_user tool parameters, reused by Node."""
         schema = cls.model_json_schema()
         schema["properties"]["questions"]["maxItems"] = 3
+        # The concrete models default their own type. The tagged union must
+        # receive the discriminator before it can select a concrete model.
+        for name in ("TextContent", "ImageContent", "ImageUrlContent"):
+            block = schema["$defs"][name]
+            if "type" not in block["required"]:
+                block["required"].append("type")
         schema["$defs"]["UserInputPresentation"]["properties"].pop("rubric_preview")
         schema["$defs"].pop("RubricPreview")
         schema["$defs"].pop("RubricPreviewItem")

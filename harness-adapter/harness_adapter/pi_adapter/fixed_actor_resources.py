@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shlex
 import tempfile
 from collections.abc import Callable, Sequence
@@ -31,6 +32,7 @@ from harness_adapter.pi_adapter.sdk_environment import (
 )
 
 
+logger = logging.getLogger(__name__)
 _IMAGE_RESOURCES = "/opt/pyromind/resources"
 
 
@@ -57,8 +59,18 @@ def _prepare_cached_file(
         except (ActorCommandFailed, AgentSetupCommandError) as error:
             if isinstance(error, ActorCommandFailed) and error.timed_out:
                 raise
+            if isinstance(error, AgentSetupCommandError) and error.storage_error:
+                raise
     workspace.write_file(str(remote), content())
-    workspace.checked_command(activate, timeout=120)
+    try:
+        workspace.checked_command(activate, timeout=120)
+    except AgentSetupCommandError as error:
+        # Only the versioned resource unpack is idempotent. An initial mount
+        # error after upload must not replay a fork, SDK setup or a user tool.
+        if not seed or error.exit_code != 1 or error.storage_error:
+            raise
+        logger.warning("Retrying versioned workspace resource activation once")
+        workspace.checked_command(activate, timeout=120)
 
 
 _ACTOR_RESOURCES = """\

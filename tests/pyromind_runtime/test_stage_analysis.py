@@ -17,13 +17,15 @@ from pyromind_runtime.application.project_observations import (
 from pyromind_runtime.application.stage_analysis import (
     ready_stage_analyses,
     validate_stage_analysis,
+    verified_training_facts,
 )
 from pyromind_runtime.application.versions import Versions, snapshot_result
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.observations import ObservationsConfig
 from pyromind_runtime.domain.preparation import ProjectView
-from pyromind_runtime.domain.snapshot import ConversationSnapshot
+from pyromind_runtime.domain.snapshot import ConversationSnapshot, ExternalTaskState
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
 from pyromind_runtime.domain.versions import (
     ArtifactVersion,
@@ -378,6 +380,91 @@ def test_dataset_analysis_uses_this_attempt_and_requires_every_artifact(stored):
     assert not ready_stage_analyses(project, rows, runs, (), (train, val, report), [])
 
 
+def test_training_analysis_binds_completion_and_only_ready_steps_to_this_run():
+    job = StageAnalysisJob(
+        job_id="job",
+        project_id="project",
+        plan_sequence=3,
+        stage_id="train",
+        role="train_analysis",
+        run_ids=("training",),
+        artifact_ids=("record",),
+        report_ids=("record",),
+    )
+    run = ExperimentExecutionView(
+        run_id="training",
+        project_id="project",
+        plan_sequence=3,
+        task_id="task",
+        stage_id="train",
+        task_name="Train",
+        role_id="main",
+        state="succeeded",
+        report_state="ready",
+        platform_task_id="4099",
+    )
+    task = ExternalTaskState(
+        task_id="4099",
+        kind="workflow_run",
+        status="succeeded",
+        x_cluster="here",
+        submitted_at="2026-12-26T00:00:00Z",
+        updated_at="2026-12-26T01:00:00Z",
+    )
+    ready = {
+        "training_run": "training",
+        "phase": "merge",
+        "status": "completed",
+        "step": 132,
+    }
+    events = [
+        ready,
+        ready,
+        {**ready, "step": 264, "status": "running"},
+        {**ready, "step": 396, "training_run": "other"},
+        {**ready, "step": 132, "status": "running", "stage": "other-eval"},
+        {**ready, "step": 265, "phase": "submission"},
+        {**ready, "step": 266, "status": "failed"},
+        {**ready, "step": True},
+        {**ready, "step": -1},
+    ]
+    facts = verified_training_facts(job, (run,), (task,), events, "here")
+    assert facts == [
+        {
+            "platform_task_id": "4099",
+            "platform_status": "succeeded",
+            "observed_checkpoints": 2,
+            "observed_preparing_checkpoints": 1,
+            "observed_ready_checkpoints": 1,
+            "ready_steps": [132],
+        }
+    ]
+    many = [{**ready, "step": i} for i in range(160)]
+    (bounded,) = verified_training_facts(job, (run,), (task,), many, "here")
+    assert (
+        bounded["observed_checkpoints"] == bounded["observed_ready_checkpoints"] == 160
+    )
+    assert bounded["observed_preparing_checkpoints"] == 0
+    assert bounded["ready_steps"] == list(range(128))
+    assert not verified_training_facts(job, (run,), (task,), events, "other")
+    assert not verified_training_facts(
+        job, (run.model_copy(update={"plan_sequence": 2}),), (task,), events, "here"
+    )
+    assert not verified_training_facts(
+        job, (run,), (task.model_copy(update={"status": "failed"}),), events, "here"
+    )
+    evidence: JsonObject = {
+        "verified_training": [*facts],
+        "reports": [{"text": '{"metrics":[]}'}],
+    }
+    report = validate_stage_analysis(
+        {"summary": "4099 已成功，已就绪 132", "findings": []}, evidence
+    )
+    assert not report.metrics
+    with pytest.raises(ValueError, match="numbers absent"):
+        validate_stage_analysis({"summary": "264 已就绪", "findings": []}, evidence)
+
+
 def test_analysis_reads_metrics_from_evidence_and_rejects_new_numerals():
     evidence: JsonObject = {
         "reports": [
@@ -397,7 +484,9 @@ def test_analysis_reads_metrics_from_evidence_and_rejects_new_numerals():
     ]
 
 
-@pytest.mark.parametrize("checkpoint_comparison", [None, "classification", "rubric"])
+@pytest.mark.parametrize(
+    "checkpoint_comparison", [None, "classification", "rubric", "ranked"]
+)
 def test_observation_details_read_bound_business_reports_before_analysis(
     tmp_path, checkpoint_comparison
 ):
@@ -513,7 +602,19 @@ def test_observation_details_read_bound_business_reports_before_analysis(
                 "json_valid_rate": 1.0,
             }
         )
+        if checkpoint_comparison == "ranked":
+            metrics = {
+                "micro_f1": 0.5453,
+                "macro_f1": 0.5556,
+                "accuracy": 0.14,
+                "parser": {"error_rate": 0.0},
+            }
         evaluation_report = {
+            **(
+                {"ranking_order": ["micro_f1", "macro_f1", "-parser.error_rate"]}
+                if checkpoint_comparison == "ranked"
+                else {}
+            ),
             "selected_step": 18,
             "reports": [
                 {
@@ -734,8 +835,18 @@ def test_observation_details_read_bound_business_reports_before_analysis(
         context,
         report_version_id=evaluation.id,
     )
+    assert scored.primary_metric == (
+        "micro_f1" if checkpoint_comparison == "ranked" else None
+    )
     assert [(metric.label, metric.value) for metric in scored.metrics] == (
         [
+            ("micro_f1", 0.5453),
+            ("macro_f1", 0.5556),
+            ("parser.error_rate", 0.0),
+            ("result_accuracy", 0.14),
+        ]
+        if checkpoint_comparison == "ranked"
+        else [
             ("result_accuracy", 0.33),
             ("macro_f1", 0.3),
             ("fail_recall", 0.41),
@@ -970,3 +1081,44 @@ def test_dataset_report_accepts_explicit_files_and_older_sources():
     assert [(file.name, file.size_bytes, file.sample_count) for file in legacy] == [
         ("val", 43, 3)
     ]
+
+
+def test_ranked_observation_preserves_metric_identity_and_rejects_invalid_scores():
+    from pyromind_runtime.application.project_observations import (
+        _selected_checkpoint_metrics,
+    )
+
+    single = {
+        "step": 12,
+        "status": "completed",
+        "metrics": {
+            "cost": 2.5,
+            "group": {"recall": 1.0},
+            "group.recall": 0.0,
+            "out": [],
+            "infinite": float("inf"),
+            "bool": True,
+            "wide": 10**500,
+        },
+    }
+    report = {
+        "selected_step": 12,
+        "reports": [single],
+        "ranking_order": [
+            "-cost",
+            "group.recall",
+            "cost",
+            "bool",
+            None,
+            "infinite",
+            "out",
+            "wide",
+            "--cost",
+            "invalid path",
+        ],
+    }
+    assert [
+        (m.label, m.value, m.unit) for m in _selected_checkpoint_metrics(report)
+    ] == [("cost", 2.5, "number"), ("group.recall", 0, "ratio")]
+    assert not _selected_checkpoint_metrics({**report, "reports": [single, single]})
+    assert not _selected_checkpoint_metrics({**report, "selected_step": 13})

@@ -1,4 +1,5 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import pytest
@@ -49,6 +50,7 @@ def test_gate_survives_restart_pilot_failure_and_explicit_repair(tmp_path):
     assert checkpoint_gate(rows, rows[1]).waiting_for == pilot
     db.record(pilot, dict(phase="failed", script_sha256="a" * 64))
     rows = db.attempts(**SCOPE)
+    assert rows[0]["receipt"]["run_id"] == 1
     assert checkpoint_gate(rows, rows[1]).reason == "checkpoint_script_repair_required"
     retry = register(db, 132, 2)
     rows = db.attempts(**SCOPE)
@@ -160,3 +162,22 @@ def test_relative_asset_outside_bound_images_never_reaches_copy_or_download(targ
         )
     copy.assert_not_called()
     client.evaluations.read_asset.assert_not_called()
+
+
+def test_manual_and_monitor_claims_conflict_only_on_the_same_attempt(tmp_path):
+    db = CheckpointEvaluations(tmp_path)
+    keys = [register(db, step) for step in range(1, 14)]
+    db.record(keys[0], dict(phase="submitted", run_id=1))
+    db.record(keys[1], dict(phase="creating_run", job_id=2))
+    assert db.claim_attempt(keys[0], {}) is None
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        manual = [pool.submit(db.claim_attempt, key, None) for key in keys[2:]]
+        monitor = [pool.submit(db.claim_attempt, key, {}) for key in keys[2:]]
+    for key, left, right in zip(keys[2:], manual, monitor, strict=True):
+        assert bool(left.result()) != bool(right.result())
+        assert db.claim_attempt(key, None) is None
+        lease = left.result() or right.result()
+        assert lease
+        db.release_attempt(key, lease)
+    assert db.claim_attempt(keys[0], dict(phase="submitted", run_id=1))
+    assert db.claim_attempt(keys[1], dict(phase="creating_run", job_id=2))

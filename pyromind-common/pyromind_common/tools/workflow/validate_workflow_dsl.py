@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Self, cast
@@ -738,6 +739,22 @@ def _format_issue(issue: WorkflowValidationIssue) -> str:
         summary = f"{code}: {message} ({location})"
     else:
         summary = f"{code}: {message}"
+    raw = issue.detail.get("raw_error")
+    if code == "DSL_PARSE_FAILED" and isinstance(raw, str):
+        # Project known parameter names only. A raw parser message may include
+        # untrusted source text, local paths or credentials.
+        names = re.findall(
+            r"unsupported value type for parameter '([A-Za-z_]\w{0,63})'",
+            raw[:4096],
+            flags=re.ASCII,
+        )
+        if names:
+            fields = ", ".join(list(dict.fromkeys(names))[:5])
+            summary += (
+                f" Unsupported parameter values ({fields}). "
+                "Use literals or a port on a previously assigned node. "
+                "Move nested node constructors to separate top-level assignments."
+            )
     dsl_context = _format_dsl_context(issue.detail)
     if dsl_context:
         return f"{summary}\n{dsl_context}"
