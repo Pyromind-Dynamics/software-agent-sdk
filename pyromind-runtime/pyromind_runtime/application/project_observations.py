@@ -2,12 +2,15 @@
 
 import hashlib
 import json
+import math
+import re
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 from typing import cast
 
+from pyromind_common.platform.evaluation_jobs import evaluation_timings
 from pyromind_runtime.application.observation_forms import observation_detail_form
 from pyromind_runtime.application.stage_analysis import (
     ROLES,
@@ -29,6 +32,7 @@ from pyromind_runtime.domain.observations import (
     PanelConfig,
     RunBinding,
 )
+from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineOperation
 from pyromind_runtime.domain.stage_analysis import ReportIssue, StageAnalysisMetric
 from pyromind_runtime.domain.storage_paths import (
@@ -736,6 +740,7 @@ def observation_report_details(
         else {}
     )
     read_ids = []
+    primary_metric = None
     metrics: list[StageAnalysisMetric] = []
     summaries: list[str] = []
     files: dict[str, ObservationDatasetFile] = {}
@@ -834,28 +839,7 @@ def observation_report_details(
                         raw = load_dataset_source(to_storage_api_path(paths[0]))
                         if len(raw) <= 2 * 1024 * 1024:
                             aggregate = json.loads(raw)
-                            metric_payload = (
-                                aggregate.get("metrics")
-                                if isinstance(aggregate, dict)
-                                and isinstance(aggregate.get("metrics"), dict)
-                                else aggregate
-                            )
-                            values = (
-                                report_metrics(aggregate)
-                                or _selected_checkpoint_metrics(
-                                    {
-                                        "selected_step": 0,
-                                        "reports": [
-                                            {
-                                                "step": 0,
-                                                "status": "completed",
-                                                "metrics": metric_payload,
-                                            }
-                                        ],
-                                    }
-                                )
-                                or baseline_evaluation_metrics(metric_payload)
-                            )
+                            values = _evaluation_report_metrics(aggregate)
                             if values:
                                 body = {
                                     "metrics": [
@@ -887,6 +871,18 @@ def observation_report_details(
             )
             if node.type == "eval" and not report_values:
                 report_values = _selected_checkpoint_metrics(body)
+                # Only the registered comparison can identify the selected score.
+                # Do not guess an ordering across multiple report versions.
+                order = body.get("ranking_order")
+                if (
+                    len(report_ids) == 1
+                    and report_values
+                    and isinstance(order, list)
+                    and order
+                    and isinstance(order[0], str)
+                    and order[0].removeprefix("-") == report_values[0].label
+                ):
+                    primary_metric = report_values[0].label
             for metric in report_values:
                 if metric not in metrics:
                     metrics.append(metric)
@@ -985,11 +981,184 @@ def observation_report_details(
         project_id=project_id,
         project_node_id=node_id,
         report_version_ids=tuple(read_ids),
+        primary_metric=primary_metric,
         metrics=tuple(metrics[:24]),
         files=file_entries,
         summaries=tuple(summaries[:8]),
         checks=dict(list(checks.items())[:32]),
         issues=tuple(dict.fromkeys(issues))[:32],
+    )
+
+
+def _ranked_metric(term: object, values: dict) -> StageAnalysisMetric | None:
+    """Read the selected row using the same literal-then-nested lookup as ranking."""
+    if not isinstance(term, str):
+        return None
+    label = term.removeprefix("-")
+    if not re.fullmatch(r"[\w][\w.@-]{0,95}", label):
+        return None
+    try:
+        validate_persisted_payload({label: 0})
+    except ValueError:
+        return None
+    value = values.get(label)
+    if label not in values:
+        value = values
+        for key in label.split("."):
+            if not isinstance(value, dict) or not key:
+                return None
+            value = value.get(key)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(number):
+        return None
+    leaf = label.rsplit(".", 1)[-1].lower()
+    ratio = leaf.split("_")[-1] in {
+        "f1",
+        "precision",
+        "recall",
+        "accuracy",
+        "rate",
+        "iou",
+        "auc",
+    }
+    unit = "ratio" if ratio and 0 <= number <= 1 else "number"
+    return StageAnalysisMetric(label=label, value=number, unit=unit)
+
+
+def init_replay_comparison(
+    baseline: object, selected: dict, order: object
+) -> dict | None:
+    """Only expose a measured, identically bound replay of the primary metric."""
+    if (
+        not isinstance(baseline, dict)
+        or baseline.get("scoring_status") != "scored"
+        or baseline.get("scoring_source") != "checkpoint_replay"
+        or not isinstance(order, list)
+        or not order
+        or not isinstance(rows := baseline.get("metrics"), list)
+        or not isinstance(values := selected.get("metrics"), dict)
+        or not (metric := _ranked_metric(order[0], values))
+        or type(count := baseline.get("num_samples")) is not int
+        or count <= 0
+        or type(values.get("num_samples")) is not int
+        or values["num_samples"] != count
+    ):
+        return None
+    for key, target in (
+        ("script_sha256", "script_sha256"),
+        ("dataset_sha256", "dataset_sha256"),
+        ("sample_ids_sha256", "verified_sample_ids_sha256"),
+    ):
+        value = baseline.get(key)
+        if (
+            not isinstance(value, str)
+            or not re.fullmatch("[a-f0-9]{64}", value)
+            or selected.get(target) != value
+        ):
+            return None
+    matches = [
+        row.get("value")
+        for row in rows
+        if isinstance(row, dict) and row.get("label") == metric.label
+    ]
+    if len(matches) != 1:
+        return None
+    initial = _ranked_metric(order[0], {metric.label: matches[0]})
+    if initial is None or initial.unit != metric.unit:
+        return None
+    return {
+        "num_samples": count,
+        "metric": metric.label,
+        "unit": metric.unit,
+        "init_value": initial.value,
+        "selected_value": metric.value,
+    }
+
+
+def checkpoint_progress_with_timings(
+    progress: list[dict], rows: list[dict]
+) -> list[dict]:
+    """Expose measured intervals only for the matching verified platform Run."""
+    times = {}
+    for row in rows:
+        receipt = row["receipt"]
+        if (
+            row["kind"] != "checkpoint"
+            or receipt.get("scoring_verified") is not True
+            or not receipt.get("run_id")
+        ):
+            continue
+        envelope = evaluation_timings(
+            receipt.get("envelope_timings_ms"), phase="envelope"
+        )
+        worker = evaluation_timings(receipt.get("worker_timings_ms"))
+        elapsed = evaluation_timings(
+            receipt.get("execution_timings_ms"), phase="execution"
+        ).get("completion_observed")
+        total, inference = worker.get("total"), worker.get("inference")
+        if (
+            len(envelope) != 2
+            or total is None
+            or inference is None
+            or inference > total
+            or not elapsed
+            or total + sum(envelope.values()) != elapsed
+        ):
+            continue
+        key = (
+            row["training_run"],
+            row["node"],
+            row["step"],
+            row["attempt"],
+            receipt["run_id"],
+        )
+        times[key] = {
+            **envelope,
+            "inference": inference,
+            "worker_other": total - inference,
+        }
+        platform = evaluation_timings(
+            receipt.get("platform_timings_ms"), phase="platform"
+        )
+        gap = platform.get("finish_to_observed")
+        if gap is not None and gap <= envelope["worker_end_to_completion_observed"]:
+            times[key]["finish_to_observed"] = gap
+
+    if not times:
+        return progress
+    result = []
+    for item in progress:
+        if item["phase"] == "execution" and item["status"] == "completed":
+            key = (
+                item["training_run"],
+                item["stage"],
+                item["step"],
+                item["attempt"],
+                item["run_id"],
+            )
+            if key in times:
+                item = {**item, "execution_breakdown_ms": times[key]}
+        result.append(item)
+    return result
+
+
+def _evaluation_report_metrics(aggregate: object) -> list[StageAnalysisMetric]:
+    """Read bound HTML report metrics without inventing a selected checkpoint."""
+    if not isinstance(aggregate, dict):
+        return []
+    if values := report_metrics(aggregate):
+        return values
+    metrics = aggregate.get("metrics")
+    if not isinstance(metrics, dict):
+        metrics = aggregate
+    order = aggregate.get("ranking_order", metrics.get("ranking_order"))
+    return _checkpoint_metric_values(metrics, order) or baseline_evaluation_metrics(
+        metrics
     )
 
 
@@ -1011,7 +1180,10 @@ def _selected_checkpoint_metrics(body: dict) -> list[StageAnalysisMetric]:
     values = candidate.get("metrics")
     if not isinstance(values, dict):
         return []
+    return _checkpoint_metric_values(values, body.get("ranking_order"))
 
+
+def _checkpoint_metric_values(values: dict, order: object) -> list[StageAnalysisMetric]:
     def ratios(source: object) -> dict:
         return source if isinstance(source, dict) else {}
 
@@ -1047,8 +1219,15 @@ def _selected_checkpoint_metrics(body: dict) -> list[StageAnalysisMetric]:
             values.get("json_valid"),
         ),
     }
-    metrics = []
+    metrics: list[StageAnalysisMetric] = []
+    if isinstance(order, list):
+        for term in order[:24]:
+            if metric := _ranked_metric(term, values):
+                if metric not in metrics:
+                    metrics.append(metric)
     for label, values_for_label in aliases.items():
+        if any(metric.label == label for metric in metrics):
+            continue
         value = next(
             (
                 item

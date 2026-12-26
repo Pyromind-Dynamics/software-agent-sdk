@@ -425,6 +425,7 @@ class SQLPreparationStore:
             plan_extension_version=active_extension_version,
             plan_extensions=active_extensions,
             plan_history=history,
+            training_data_checks=(previous or state).training_data_checks,
             superseded_task_ids=tuple(
                 dict.fromkeys(
                     task_id
@@ -644,6 +645,7 @@ class SQLPreparationStore:
             )
             return ProjectView(
                 plan_history=view.plan_history,
+                training_data_checks=view.training_data_checks,
                 plan_extension_version=view.plan_extension_version,
                 plan_extensions=view.plan_extensions,
                 superseded_task_ids=tuple(

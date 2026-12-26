@@ -79,6 +79,8 @@ class EvaluationHtml:
     storage_root: str | None = None
     storage_assets: dict[str, str] = field(default_factory=dict)
     hosted_asset_paths: dict[str, str] = field(default_factory=dict)
+    # The report may contain only a preview of the samples in the run manifest.
+    scored_sample_count: int | None = None
 
 
 class _ReportDocument(HTMLParser):
@@ -252,8 +254,17 @@ def validate_report_fragment(value: str) -> str:
                 r"[\w .,-]{0,256}", lines
             ):
                 raise ValueError("Invalid annotation scale or line types")
+        if "data-metrics" in attrs:
+            raise ValueError(
+                'Remove data-metrics. Use data-eval="metrics" for per-sample '
+                'values or one empty data-eval="aggregate.FIELD" per total.'
+            )
         if attrs:
-            raise ValueError("No scripts, links or other attributes in Eval reports")
+            raise ValueError(
+                "No scripts, links or other attributes in Eval reports. "
+                "Use only class and data-eval, plus data-scale and data-lines "
+                "on comparison."
+            )
         pending.extend((child, depth + 1) for child in el)
     if not slots.intersection({"prediction", "comparison"}):
         raise ValueError("Include a prediction or comparison slot")

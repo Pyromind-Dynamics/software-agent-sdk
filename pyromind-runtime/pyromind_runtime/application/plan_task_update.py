@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import PurePosixPath
 from typing import Literal
 
 from pydantic import Field
@@ -31,14 +32,20 @@ from pyromind_runtime.domain.experiment_plans import (
 from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
-from pyromind_runtime.domain.storage_paths import normalize_workspace_path
+from pyromind_runtime.domain.storage_paths import (
+    PUBLIC_WORKSPACE_DIRNAME,
+    normalize_workspace_path,
+    resolve_conversation_storage_path,
+)
 
 
 class PlanTaskUpdate(ContractModel):
     """Update one approved task. Runtime obtains platform IDs from submissions.
 
     Supply only local or successful Dataset output paths by declared name.
-    Runtime registers models, evaluations and reports. For an authorized repair,
+    Omit verified_outputs entirely for Train and Eval, even for final_model.
+    Include supporting files in evidence_paths. Runtime registers models,
+    evaluations and reports. For an authorized repair,
     start the next attempt with in_progress before submitting.
     """
 
@@ -52,7 +59,13 @@ class PlanTaskUpdate(ContractModel):
         description="Before Train submission report a block with status, reason "
         "and evidence as an object. Use text for ordinary follow-up.",
     )
-    evidence_paths: tuple[str, ...] = ()
+    evidence_paths: tuple[str, ...] = Field(
+        default=(),
+        description=(
+            "Supporting files only. Use /workspace/... or public_data/... "
+            "relative to this conversation, as returned by workflow tools."
+        ),
+    )
     verified_outputs: dict[str, str] = Field(
         default_factory=dict,
         description=(
@@ -238,6 +251,17 @@ def _check_evidence(
             raise ValueError("Use files inside this successful Studio output directory")
 
 
+def _evidence_path(conversation_id: str, value: str) -> str:
+    # The workflow canvas and its validation receipt use conversation-relative
+    # paths. Resolve only these public files, never arbitrary relative inputs.
+    path = PurePosixPath(value.strip())
+    if len(path.parts) > 1 and path.parts[0] == PUBLIC_WORKSPACE_DIRNAME:
+        return resolve_conversation_storage_path(
+            conversation_id, value, field="evidence_paths"
+        )
+    return normalize_workspace_path(value, field="evidence_paths")
+
+
 def update_plan_task(
     text: str | None,
     project: ProjectView,
@@ -290,7 +314,9 @@ def update_plan_task(
                 )
         validate_train_blocks(project, [{"id": task.id, **patch}], snapshot)
     validate_persisted_payload(patch)
-    paths = [normalize_workspace_path(path) for path in update.evidence_paths]
+    paths = [
+        _evidence_path(project.conversation_id, path) for path in update.evidence_paths
+    ]
     previous = record.get("evidence_paths", [])
     if not isinstance(previous, list) or not all(isinstance(p, str) for p in previous):
         raise ValueError("Expected a list of evidence paths")

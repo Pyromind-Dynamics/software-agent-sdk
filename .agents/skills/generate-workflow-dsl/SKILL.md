@@ -36,6 +36,7 @@ GRPO 提交前对照奖励校准样本核对训练和验证的实际输入。Dat
 ## DSL 与资料边界
 
 - 文件固定为 `public_data/workflow_canvas/workflow.py`；直接声明节点实例，不写 import，不当普通 Python 在 Agent 本地执行。
+- 每个节点实例各占一条顶层赋值。先分别定义 `vision` 和 `extra`，再传 `dataset_kind_config=vision.dataset_kind_config` 和 `dataset_extra_config=extra.dataset_extra_config`。不要在参数内嵌套 `DatasetConfigBuilderVisionNode(...).dataset_kind_config` 等构造表达式。
 - 顶层赋值只用于声明节点实例；节点参数使用字面量或上游节点输出。禁止模块级字面量常量，如 `TRAIN_DATA = "..."`；需复用时也将值直接写入各节点参数。
 - 数据处理、训练和推理由 Pyromind 平台节点执行；上游数据、模型及训练产物通过输出端口绑定，不写死下游产物路径，不用 Agent 本地运行替代平台节点。
 - 节点写入用户 Storage 的持久化输出路径统一使用 `/workspace/...`；不要把 `/models/...`、`/tmp/...` 或其他容器目录当作持久化产物目录。
@@ -45,6 +46,7 @@ GRPO 提交前对照奖励校准样本核对训练和验证的实际输入。Dat
 - 新建 `PyroMindWandbConfigBuilderNode` 默认显式 `wandb_api_key="Auto-fill"`，平台在提交 Argo 前按当前执行用户填入账号的 WORB Key，无需询问 Key 或检查终端 `WANDB_API_KEY`。填写 `wandb_project`，将 `wandb_config` 输出连接到训练节点；固化工作流保留 `Auto-fill`。
 - 用户明确指定其他 W&B/WORB Key 时，按授权保留该选择；项目 SDK 仍支持 `"WANDB_API_KEY"` 绑定并在提交前填入获批的终端值。普通 Builder 不解析环境变量名。回复、日志、报告和固化快照不回显真实 Key。
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败时根据错误修复并重试，不伪造路径；确实无法上传时说明具体阻塞。
+- 目录用 `ls` 查看，文件用 `read`。只按上页提示的 offset 续读，读到末尾后按标题检索。
 - 节点契约以 `validate_workflow_dsl` 的实时结果为准。缺少契约时先查下列 reference，再从 `knowledge/index.md` 定向读取节点原文；已有信息足够时直接写入 DSL。
 
 缺少目标节点定义时，在当前会话 terminal 用 `"$PYROMIND_SDK_PYTHON"` 只读查询。

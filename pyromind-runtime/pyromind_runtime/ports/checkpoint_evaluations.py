@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -9,7 +10,31 @@ class CheckpointSummaryClaim:
     budget_until: float
 
 
+# asyncio.to_thread propagates this generation to receipt callbacks.
+current_eval_claim: ContextVar[tuple[str, str] | None] = ContextVar(
+    "current_eval_claim", default=None
+)
+
+
 class CheckpointEvaluationStore(Protocol):
+    def claim_attempt(self, key: str, receipt: dict | None) -> str | None: ...
+    def release_attempt(self, key: str, generation: str) -> None: ...
+
+    def mark_progress(
+        self,
+        watch: dict,
+        phase: str,
+        step: int | None,
+        *,
+        status: str,
+        reason: str | None = None,
+        attempt: int = 1,
+    ) -> bool: ...
+
+    def progress(
+        self, owner: str, conversation: str, project: str, route: str
+    ) -> list[dict]: ...
+
     def register(
         self,
         *,

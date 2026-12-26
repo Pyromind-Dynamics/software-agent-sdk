@@ -91,7 +91,18 @@ export function createAskUserTool(
     description: spec.description,
     parameters: spec.inputSchema as TSchema,
     prepareArguments(args: unknown) {
-      return preparationTool ? args : decodeObjectArgument(args, "presentation");
+      if (preparationTool) return args;
+      const parsed = decodeObjectArgument(args, "presentation");
+      if (!isRecord(parsed) || !isRecord(parsed.presentation)) return parsed;
+      const presentation = parsed.presentation;
+      if (!Array.isArray(presentation.content)) return parsed;
+      // Normalize only the unambiguous shorthand. All other blocks must
+      // pass the existing discriminator, payload and host authorization checks.
+      const content = presentation.content.map(item =>
+        isRecord(item) && Object.keys(item).length === 1 && typeof item.text === "string"
+          ? { type: "text", text: item.text }
+          : item);
+      return { ...parsed, presentation: { ...presentation, content } };
     },
     // The human wait must serialize with the rest of the tool batch: no other
     // tool call may run while the question is open.

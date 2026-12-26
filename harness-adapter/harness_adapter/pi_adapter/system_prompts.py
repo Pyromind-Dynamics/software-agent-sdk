@@ -9,6 +9,8 @@ use cd within one command, but never rely on a directory change from an earlier 
 Workspace files use public_data/... paths; authorized absolute paths are also accepted.
 For documentation, pass the relative path starting with knowledge/ or
 .agents/skills/ directly to read. These prefixes select shared read-only resources.
+For grep and find, scope each skill search to one listed .agents/skills/<name>/
+directory or a file inside it. The shared .agents/skills root is not searchable.
 Do not prepend a workspace or Actor path, or search the filesystem for the docs.
 """
 

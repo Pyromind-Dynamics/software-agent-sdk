@@ -60,9 +60,17 @@
       if (!scoped && !allowed(value)) return value;
       const path = scoped || (config.hosted ? hostedPath(value, recordPath) : value);
       if (!assetCache.has(path)) {
-        assetCache.set(path, window.pyromindAsset(path).catch(() => ""));
+        const entry = {};
+        entry.pending = window.pyromindAsset(path).then(url => {
+          entry.url = url;
+          return url;
+        }, () => {
+          assetCache.delete(path);
+          return "";
+        });
+        assetCache.set(path, entry);
       }
-      return assetCache.get(path);
+      return assetCache.get(path).pending;
     }
     if (Array.isArray(value)) return Promise.all(value.map(item => media(item, key, recordPath, image)));
     if (value && typeof value === "object") {
@@ -74,6 +82,17 @@
     return value;
   }
   const view = document.querySelector("#view");
+  function forgetImage(image) {
+    const src = image.getAttribute("src");
+    if (!src) return;
+    for (const [path, entry] of assetCache) {
+      if (entry.url === src) assetCache.delete(path);
+    }
+    if (urls.delete(src)) URL.revokeObjectURL(src);
+  }
+  view.addEventListener("error", event => {
+    if (event.target instanceof HTMLImageElement) forgetImage(event.target);
+  }, true);
   const summary = document.querySelector(".eval-summary");
   const task = document.querySelector(".eval-task");
   const metrics = document.querySelector(".eval-metrics");
@@ -117,6 +136,11 @@
   let revision = 0;
   async function draw() {
     const current = ++revision;
+    // decode() can reject without an error event. A refresh of this same
+    // sample must not keep handing back the rejected object URL.
+    if (view.dataset.renderedSample === String(select.selectedIndex)) {
+      view.querySelectorAll("img").forEach(forgetImage);
+    }
     delete view.dataset.renderedSample;
     delete view.dataset.renderError;
     const {atif: source, path: recordPath} = reports[select.selectedIndex];

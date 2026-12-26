@@ -5,12 +5,12 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { ObservationRecorder } from "./observability/recorder.js";
 import { isRecord } from "./protocol.js";
 import { inside } from "./workspace-policy.js";
+import { searchEnabledSkills } from "./retrieval-tools.js";
 
 // Scheduler notifications can narrow the session grant, never add capabilities.
-// A report already contains verified evidence and links. No shell or delegation.
-const reportTools = ["read", "find", "grep", "get_storage_url", "product_versions"];
+const readTools = ["read", "find", "grep", "get_storage_url", "product_versions"];
 const workTools = [
-  ...reportTools, "inspect_inputs", "write", "edit", "terminal", "ask_user",
+  ...readTools, "inspect_inputs", "write", "edit", "terminal", "ask_user",
   "sdk_describe", "sdk_query", "get_project_assets", "record_plan_task",
 ];
 const workflowTools = [
@@ -25,14 +25,16 @@ const preparationTools = [
 ];
 
 const repairTools = [
-  ...reportTools, "inspect_inputs", "ask_user", "write", "edit", "validate_workflow_dsl",
+  ...readTools, "inspect_inputs", "ask_user", "write", "edit", "validate_workflow_dsl",
   "sdk_query", "sdk_describe", "get_project_assets",
 ];
 const scopes = {
-  plan_preflight: [...reportTools, "plan_validate", "get_project_assets", "inspect_inputs", "sdk_query"],
+  plan_preflight: [...readTools, "plan_validate", "get_project_assets", "inspect_inputs", "sdk_query"],
   echomind_resource_repair: [...repairTools, "propose_runtime_resources"],
   echomind_debug_repair: [...repairTools, "graph_repair_proposal", "terminal"],
-  report_handoff: reportTools,
+  // Report and preview links already open in the app. Only sign files on
+  // ordinary turns, where users can explicitly request a download.
+  report_handoff: readTools.filter(name => name !== "get_storage_url"),
   evaluation_failure: evaluationTools,
   preparation: preparationTools,
   dataset: [...workflowTools, "set_iteration_plan", "get_project_reward", "df_submit_pipeline", "df_check_progress", "df_stop_task"],
@@ -145,7 +147,17 @@ export function restrictSkillReads(
   if (!allowedRoots || !["read", "grep", "find", "ls"].includes(tool.name)) return tool;
   return { ...tool, execute: async (id, args: any, signal, update) => {
     if (typeof args.path === "string") {
-      const path = args.path.replaceAll("\\", "/");
+      const raw: string = args.path.replaceAll("\\", "/");
+      // Use the same relative alias spelling as SandboxReadMirror.resolveAlias.
+      const path = isAbsolute(raw) ? raw : raw.split("/").filter(part => part && part !== ".").join("/");
+      // Search the virtual catalog only. Never hand a broad root to the
+      // underlying tool, and keep file reads subject to the normal policy.
+      if (tool.name !== "read" && skillsDirectory && path === ".agents/skills") {
+        const root = realpathSync(skillsDirectory);
+        if (resourceRoots.includes(root)) {
+          return searchEnabledSkills(tool.name, args, root, allowedRoots, options.allowedSkillNames, signal);
+        }
+      }
       const remoteSkillsMarker = "/.agents/skills";
       const remoteSkillsAt = isAbsolute(path) && skillsDirectory
         ? path.lastIndexOf(`${remoteSkillsMarker}/`)

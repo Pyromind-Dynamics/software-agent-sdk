@@ -6,11 +6,14 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import tempfile
 from collections import Counter
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from itertools import islice
 from pathlib import Path
+from uuid import uuid4
 
 from PIL import Image, UnidentifiedImageError, __version__ as pillow_version
 
@@ -25,18 +28,34 @@ def _images(row: object, field: str | None, root: Path, line: int) -> list[Path]
         raise ValueError(f"Line {line}: expected a JSON object")
     if not field:
         return []
-    values = row.get(field)
+    column, nested, key = field.partition("[].")
+    values = row.get(column)
+    if nested:
+        if not column or not key or not isinstance(values, list):
+            raise ValueError(f"Line {line}: expected image records in {field}")
+        if any(
+            not isinstance(item, dict)
+            or item.get("type", "image") != "image"
+            or not isinstance(item.get(key), str)
+            for item in values
+        ):
+            raise ValueError(f"Line {line}: expected ordered local images in {field}")
+        values = [item[key] for item in values]
     if isinstance(values, str):
         values = [values]
     if not isinstance(values, list) or not values:
         raise ValueError(f"Line {line}: expected image path(s) in {field}")
     paths = []
     for value in values:
-        if not isinstance(value, str) or not value:
-            raise ValueError(f"Line {line}: invalid image path")
+        if not isinstance(value, str) or not value or "://" in value:
+            raise ValueError(f"Line {line}: expected a local image path in {field}")
         path = (root / value).resolve(strict=True)
         if not path.is_relative_to(root) or not path.is_file():
-            raise ValueError(f"Line {line}: expected a file inside the media root")
+            raise ValueError(
+                f"Line {line}: expected a file inside the media root. "
+                "Check the resolved image parent against the selected dataset "
+                "directory. Do not widen the root to bypass this check."
+            )
         paths.append(path)
     return paths
 
@@ -50,6 +69,181 @@ def _publish(target: Path, payload: bytes) -> None:
             os.replace(name, target)
         finally:
             name.unlink(missing_ok=True)
+
+
+def _external_media(value: object, root: Path) -> bool:
+    # Lexical warning only. Never stat a path supplied by a preview row.
+    # _images still resolves symlinks and verifies every selected file.
+    if isinstance(value, dict):
+        value = value.get("url", value.get("path"))
+    if not isinstance(value, str) or not value:
+        return False
+    if "://" in value:
+        return True
+    return not Path(os.path.abspath(root / value)).is_relative_to(root)
+
+
+def preview_training_manifests(root: str | Path) -> dict:
+    """Summarize common training and validation manifests, without opening media."""
+    base = Path(root).resolve(strict=True)
+    if not base.is_dir():
+        raise ValueError("Manifest preview expects a dataset directory")
+    candidates: list[Path] = []
+    directories = [base]
+    truncated = False
+    for directory in directories:
+        try:
+            with os.scandir(directory) as files:
+                for index, entry in enumerate(files):
+                    if index >= 512:
+                        truncated = True
+                        break
+                    if entry.name.startswith(".") or entry.is_symlink():
+                        continue
+                    path = Path(entry.path)
+                    tokens = set(re.split("[^a-z]+", path.stem.lower()))
+                    if tokens & {"test", "testset", "holdout"}:
+                        continue
+                    if directory == base and entry.is_dir(follow_symlinks=False):
+                        if tokens & {
+                            "images",
+                            "image",
+                            "media",
+                            "assets",
+                            "videos",
+                            "audio",
+                            "checkpoints",
+                        }:
+                            continue
+                        if len(directories) < 33:
+                            directories.append(path)
+                        else:
+                            truncated = True
+                    elif (
+                        path.suffix.lower() == ".jsonl"
+                        and tokens
+                        & {
+                            "sft",
+                            "train",
+                            "training",
+                            "validation",
+                            "valid",
+                            "val",
+                            "dev",
+                            "eval",
+                        }
+                        and entry.is_file(follow_symlinks=False)
+                    ):
+                        candidates.append(path.relative_to(base))
+        except OSError:
+            if directory == base:
+                raise
+            truncated = True
+    files_to_check = sorted(candidates, key=lambda x: (len(x.parts), str(x)))[:24]
+    manifests = (
+        preview_jsonl_schemas(base, files_to_check, layout=True)
+        if files_to_check
+        else {}
+    )
+    result = {"manifests": manifests, "truncated": truncated or len(candidates) > 24}
+    if any(
+        1 in counts and 2 in counts
+        for item in manifests.values()
+        for counts in item.get("media_counts", {}).values()
+    ):
+        result["mixed_image_counts"] = (
+            "Check the roles of single and paired rows before staging Init. "
+            "For an ordered two-image task with standalone auxiliary templates, "
+            "use --select-images 2 on the original train and validation manifests. "
+            "Use --copy-train-system only for a shared, uniform training instruction "
+            "missing in validation. Keep derived files in the conversation."
+        )
+    return result
+
+
+def preview_jsonl_schemas(
+    root: Path | str,
+    files: Sequence[str | Path],
+    *,
+    rows: int = 8,
+    layout: bool = False,
+) -> dict[str, dict]:
+    """Sample each manifest independently. No row values or media reads."""
+    if not 1 <= rows <= 32 or not 1 <= len(files) <= 24:
+        raise ValueError("Provide 1–24 manifests and sample 1–32 rows per file")
+    base = Path(root).resolve(strict=True)
+    result = {}
+    for name in files:
+        source = Path(name)
+        summary: dict = {"sampled": 0}
+        result[str(source)] = summary
+        try:
+            path = (base / source).resolve(strict=True)
+            if (
+                not path.is_relative_to(base)
+                or not path.is_file()
+                or path.suffix.lower() != ".jsonl"
+            ):
+                summary["error"] = "expected_jsonl_inside_root"
+                continue
+            fields: Counter[str] = Counter()
+            arities: dict[str, set[int]] = {}
+            media_counts: dict[str, Counter[int]] = {}
+            outside: Counter[str] = Counter()
+            with path.open("rb") as stream:
+                for _ in range(4096 if layout else rows):
+                    if layout and stream.tell() >= 4 * 1024 * 1024:
+                        break
+                    raw = stream.readline(1_048_577)
+                    if not raw:
+                        break
+                    if len(raw) > 1_048_576:
+                        summary["error"] = "oversize_line"
+                        break
+                    row = json.loads(raw)
+                    if not isinstance(row, dict) or not row:
+                        summary["error"] = "expected_nonempty_object"
+                        break
+                    if (
+                        len(row) > 128
+                        or any(len(k) > 128 for k in row)
+                        or len(fields.keys() | row.keys()) > 128
+                    ):
+                        summary["error"] = "oversize_schema"
+                        break
+                    summary["sampled"] += 1
+                    fields.update(row.keys())
+                    for key, value in row.items():
+                        if isinstance(value, list):
+                            arities.setdefault(key, set()).add(len(value))
+                        if key in {
+                            "image",
+                            "images",
+                            "media",
+                            "image_path",
+                            "image_paths",
+                        }:
+                            items = value if isinstance(value, list) else [value]
+                            if layout:
+                                media_counts.setdefault(key, Counter())[len(items)] += 1
+                            if any(_external_media(item, base) for item in items):
+                                outside[key] += 1
+                if layout:
+                    summary["partial"] = bool(stream.read(1)) or "error" in summary
+                    summary["media_counts"] = {
+                        k: dict(counts) for k, counts in media_counts.items()
+                    }
+            if outside:
+                summary["outside_root_rows"] = dict(outside)
+            if not summary["sampled"] and "error" not in summary:
+                summary["error"] = "empty"
+            summary["fields"] = dict(fields)
+            summary["array_lengths"] = {k: sorted(v) for k, v in arities.items()}
+        except (OSError, RuntimeError):
+            summary["error"] = "unreadable"
+        except (ValueError, RecursionError):
+            summary["error"] = "invalid_json"
+    return result
 
 
 def scan_jsonl(
@@ -149,43 +343,109 @@ def audit_image_splits(
     media_root: str | Path,
     media_field: str,
     prompt_fields: tuple[str, ...],
+    validation_media_field: str | None = None,
 ) -> dict:
     """Read-only comparison by exact prompt fields and ordered media content.
 
     Report 1-based line numbers. Do not choose splits, drop rows or certify
-    labels. Reuse image reads only inside this call.
+    labels. Reuse image reads only inside this call. For an array of image
+    objects use the explicit field "media[].url". Both splits must resolve
+    inside media_root. No remote media is fetched or inferred.
     """
-    if not media_field or not prompt_fields or isinstance(prompt_fields, str):
+    if validation_media_field is None:
+        validation_media_field = media_field
+    if (
+        not media_field
+        or not validation_media_field
+        or not prompt_fields
+        or isinstance(prompt_fields, str)
+    ):
         raise ValueError("Specify the ordered prompt fields and media field")
     root = Path(media_root).resolve(strict=True)
     sources = [Path(train), Path(validation)]
     versions = [_stamp(path) for path in sources]
+    digests: list[bytes] = []
     files: dict[Path, bytes] = {}
     groups = []
-    for source in sources:
+    can_select = media_field == validation_media_field and "[]." not in media_field
+    paired_system: str | None = None
+    uniform_system = True
+    validation_has_system = False
+    for source, field in zip(
+        sources, (media_field, validation_media_field), strict=True
+    ):
         entries = []
+        digest = hashlib.sha256()
         with source.open("rb") as stream:
             for line, raw in enumerate(stream, 1):
-                row = json.loads(raw)
-                paths = _images(row, media_field, root, line)
-                if any(not isinstance(row.get(key), str) for key in prompt_fields):
-                    raise ValueError(f"Line {line}: expected prompt strings")
+                digest.update(raw)
+                try:
+                    row = json.loads(raw)
+                except ValueError as error:
+                    raise ValueError(
+                        f"{source.name}: invalid JSON at line {line}. Verify the "
+                        "original input and rebuild derived files at a fresh path. "
+                        "Do not overwrite or reuse a partial manifest."
+                    ) from error
+                try:
+                    paths = _images(row, field, root, line)
+                except ValueError as error:
+                    raise ValueError(f"{source.name}: {error}") from error
+                for key in prompt_fields:
+                    if not isinstance(row.get(key), str):
+                        raise ValueError(
+                            f"{source.name}: Line {line}: expected prompt string "
+                            f"in {key}. Available fields include "
+                            f"{sorted(row)[:16]}. Check both manifests independently."
+                            " Preserve system prompts when constructing aligned inputs."
+                        )
+                if can_select:
+                    array = row.get(field)
+                    if not isinstance(array, list) or not all(
+                        isinstance(item, str) for item in array
+                    ):
+                        can_select = False
+                    elif len(array) == 2:
+                        if not groups:
+                            system = row.get("system_prompt")
+                            if not isinstance(system, str) or not system.strip():
+                                uniform_system = False
+                            elif paired_system is None:
+                                paired_system = system
+                            elif system != paired_system:
+                                uniform_system = False
+                        else:
+                            validation_has_system |= "system_prompt" in row
                 for path in paths:
                     files.setdefault(path, b"")
                 entries.append((tuple(row[key] for key in prompt_fields), paths))
         if not entries:
             raise ValueError(f"Empty input: {source.name}")
         groups.append(entries)
+        digests.append(digest.digest())
 
     # Bound outstanding work on network mounts even for large manifests.
     with ThreadPoolExecutor(max_workers=4) as pool:
         pending = iter(files)
         while batch := list(islice(pending, 64)):
             files.update(zip(batch, pool.map(_fingerprint, batch), strict=True))
-    if versions != [_stamp(path) for path in sources]:
-        raise ValueError("JSONL changed during verification")
+    for path, before, expected in zip(sources, versions, digests, strict=True):
+        if before != _stamp(path):
+            # A mount can finalize metadata after close. Always compare the
+            # complete bytes actually parsed, never trust a changed file by size.
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").digest() != expected:
+                    raise ValueError(
+                        f"{path.name}: JSONL changed during verification. "
+                        "Rebuild derived files at a fresh path."
+                    )
 
-    result: dict = {"unique_paths": len(files)}
+    result: dict = {
+        "unique_paths": len(files),
+        "sha256": dict(
+            zip(("train", "validation"), (d.hex() for d in digests), strict=True)
+        ),
+    }
     training = set()
     media = set()
     for name, group in zip(("train", "validation"), groups, strict=True):
@@ -202,6 +462,9 @@ def audit_image_splits(
             overlap = [i for i, key in enumerate(keys, 1) if key in training]
             result.update(
                 overlapping_inputs=len(overlap),
+                overlapping_inputs_by_image_count=dict(
+                    Counter(len(keys[i - 1][1]) for i in overlap)
+                ),
                 first_validation_lines=overlap[:16],
                 shared_media_by_position=dict(
                     Counter(
@@ -212,19 +475,249 @@ def audit_image_splits(
                     )
                 ),
             )
+    train_counts = result["train"]["media_count_histogram"]
+    validation_counts = result["validation"]["media_count_histogram"]
+    if (
+        can_select
+        and 2 in train_counts
+        and 2 in validation_counts
+        and (1 in train_counts or 1 in validation_counts)
+    ):
+        # Counts alone cannot decide whether a single image is an auxiliary
+        # template or a real example. Never filter or modify a read-only audit.
+        flags = ["--select-images", "2"]
+        if uniform_system and paired_system and not validation_has_system:
+            flags.append("--copy-train-system")
+        result["paired_input_option"] = {
+            "when": (
+                "Only for ordered two-image inputs with standalone auxiliary "
+                "templates. Rerun this split audit with these additional flags "
+                "on the original files. Removing only overlapping lines leaves "
+                "the other auxiliary rows in both splits."
+            ),
+            "append_flags": flags,
+            "train_rows": train_counts[2],
+            "validation_rows": validation_counts[2],
+            "overlapping_inputs": result["overlapping_inputs_by_image_count"].get(2, 0),
+            "staging": (
+                "Read back manifests.train, manifests.validation and mapping. "
+                "Use those exact conversation paths. Keep the source dataset "
+                "directory unchanged."
+            ),
+        }
+    return result
+
+
+def prepare_image_splits(
+    train: Path,
+    validation: Path,
+    *,
+    media_root: Path,
+    media_field: str,
+    prompt_fields: tuple[str, ...],
+    image_count: int,
+    copy_train_system: bool = False,
+) -> dict:
+    """Create fresh, verified manifests for an explicitly chosen image count.
+
+    Only flat image arrays are supported. Do not change labels, prompt text,
+    roles, image order or source files. A constant system instruction can be
+    copied to absent validation fields only by explicit request.
+    """
+    if (
+        type(image_count) is not int
+        or image_count <= 0
+        or not media_field
+        or "[]." in media_field
+    ):
+        raise ValueError("Select a positive image count and a flat image array field")
+    root = media_root.resolve(strict=True)
+    parent = Path.cwd() / "public_data" / "image-splits"
+    if parent.resolve() != parent:
+        raise ValueError("Expected a conversation-local output directory")
+    directory = parent / uuid4().hex
+    directory.mkdir(parents=True)
+    manifests = {}
+    expected = {}
+    system = None
+    copied = 0
+    has_system = False
+    excluded = {}
+    for name, source in (("train", train), ("validation", validation)):
+        target = directory / (name + ".jsonl")
+        before = _stamp(source)
+        written = hashlib.sha256()
+        ids: set[str] = set()
+        skipped: Counter[int] = Counter()
+        with source.open("rb") as stream, target.open("xb") as output:
+            for line, raw in enumerate(stream, 1):
+                row = json.loads(raw)
+                if not isinstance(row, dict) or not isinstance(
+                    row.get(media_field), list
+                ):
+                    raise ValueError(
+                        f"{source.name}: line {line} needs image array {media_field}"
+                    )
+                images = row[media_field]
+                if not images or not all(
+                    isinstance(item, str) and item for item in images
+                ):
+                    raise ValueError(
+                        f"{source.name}: line {line} needs local image paths"
+                    )
+                if len(images) != image_count:
+                    skipped[len(images)] += 1
+                    continue
+                key = row.get("id")
+                if (
+                    type(key) not in (str, int)
+                    or not str(key).strip()
+                    or str(key) in ids
+                ):
+                    raise ValueError(
+                        f"{source.name}: missing or duplicate id at line {line}"
+                    )
+                ids.add(str(key))
+                # Preserve the original array order and resolve relative paths
+                # against the authorized media root before moving the manifest.
+                row[media_field] = [
+                    str(path) for path in _images(row, media_field, root, line)
+                ]
+                if copy_train_system:
+                    if name == "train" and system is None:
+                        system = row.get("system_prompt")
+                        if not isinstance(system, str) or not system.strip():
+                            raise ValueError(
+                                "Expected a nonempty training system_prompt"
+                            )
+                    if name == "validation" and "system_prompt" not in row:
+                        row["system_prompt"] = system
+                        copied += 1
+                    if row.get("system_prompt") != system:
+                        raise ValueError(
+                            "Conflicting system prompts. Review both splits."
+                        )
+                has_system |= "system_prompt" in row
+                encoded = (
+                    json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n"
+                ).encode()
+                written.update(encoded)
+                output.write(encoded)
+        if not ids or before != _stamp(source):
+            raise ValueError(f"{source.name}: selection empty or source changed")
+        expected[name] = written.hexdigest()
+        manifests[name] = str(target)
+        excluded[name] = dict(skipped)
+    if has_system and "system_prompt" not in prompt_fields:
+        prompt_fields = (*prompt_fields, "system_prompt")
+    audit = audit_image_splits(
+        **manifests,
+        media_root=root,
+        media_field=media_field,
+        prompt_fields=prompt_fields,
+    )
+    if audit["sha256"] != expected:
+        raise ValueError("Derived JSONL is incomplete. Rebuild at a fresh path.")
+    result = {
+        "manifests": manifests,
+        "excluded_by_image_count": excluded,
+        "validation_system_prompts_copied": copied,
+        "prompt_fields": prompt_fields,
+        "audit": audit,
+    }
+    user_fields = [key for key in prompt_fields if key != "system_prompt"]
+    if len(user_fields) == 1:
+        result["mapping"] = {
+            "user_prompt_field": user_fields[0],
+            "media_field": media_field,
+            "id_field": "id",
+            **({"system_prompt_field": "system_prompt"} if has_system else {}),
+        }
     return result
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
+    parser.add_argument(
+        "--preview",
+        action="store_true",
+        help="Preview training and validation JSONL in the dataset and its subfolders",
+    )
     parser.add_argument("--media-field")
     parser.add_argument("--media-root", type=Path)
     parser.add_argument("--limit", type=int)
-    parser.add_argument("--shard-size", type=int, default=128)
+    parser.add_argument("--shard-size", type=int)
+    parser.add_argument("--validation", type=Path)
+    parser.add_argument("--prompt-field", action="append")
+    parser.add_argument(
+        "--select-images",
+        type=int,
+        help="Export rows with this image count to fresh manifests and audit them",
+    )
+    parser.add_argument(
+        "--copy-train-system",
+        action="store_true",
+        help="Copy one uniform system_prompt to missing validation fields",
+    )
     parser.add_argument("--refresh", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(scan_jsonl(cache=Path("public_data/.dataset-scan"), **vars(args))))
+    if args.preview:
+        if any(
+            val is not None and val is not False
+            for key, val in vars(args).items()
+            if key not in {"source", "preview"}
+        ):
+            parser.error("--preview only accepts a dataset directory")
+        print(json.dumps(preview_training_manifests(args.source)))
+        return
+    if args.validation is not None:
+        if (
+            not args.media_root
+            or not args.media_field
+            or args.limit is not None
+            or args.refresh
+            or args.shard_size is not None
+        ):
+            parser.error("Full split audits require --media-root and --media-field")
+        fields = tuple(args.prompt_field or ["prompt"])
+        if args.select_images is not None:
+            result = prepare_image_splits(
+                args.source,
+                args.validation,
+                media_root=args.media_root,
+                media_field=args.media_field,
+                prompt_fields=fields,
+                image_count=args.select_images,
+                copy_train_system=args.copy_train_system,
+            )
+        elif args.copy_train_system:
+            parser.error("--copy-train-system requires --select-images")
+        else:
+            result = audit_image_splits(
+                args.source,
+                args.validation,
+                media_root=args.media_root,
+                media_field=args.media_field,
+                prompt_fields=fields,
+            )
+    else:
+        if (
+            args.prompt_field
+            or args.select_images is not None
+            or args.copy_train_system
+        ):
+            parser.error("Split options require --validation")
+        result = scan_jsonl(
+            args.source,
+            cache=Path("public_data/.dataset-scan"),
+            media_field=args.media_field,
+            media_root=args.media_root,
+            limit=args.limit,
+            refresh=args.refresh,
+            shard_size=128 if args.shard_size is None else args.shard_size,
+        )
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

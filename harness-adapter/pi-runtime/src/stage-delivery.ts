@@ -161,10 +161,40 @@ function presentationErrorCode(value: unknown): string {
     ? value : "presentation_rejected";
 }
 
+// Only the runner sees edits. The host always validates one complete, scoped HTML document.
+const dashboardEdits = Type.Object({
+  base: Type.Union([Type.Literal("reference"), Type.Literal("current"), Type.Literal("previous")]),
+  edits: Type.Array(Type.Object({
+    find: Type.String({ minLength: 1, maxLength: 262144 }),
+    replace: Type.String({ maxLength: 262144 }),
+  }, { additionalProperties: false }), { minItems: 1, maxItems: 16 }),
+}, { additionalProperties: false });
+
+function editedDashboard(change: unknown, reference: string, current?: string, previous?: string): string | undefined {
+  if (!isRecord(change) || !Array.isArray(change.edits) || change.edits.length > 16) return;
+  const source = change.base === "reference" ? reference : change.base === "current" ? current
+    : change.base === "previous" ? previous : undefined;
+  if (!source) return;
+  let html = source;
+  for (const edit of change.edits) {
+    if (!isRecord(edit) || typeof edit.find !== "string" || !edit.find.trim() || typeof edit.replace !== "string") return;
+    const pos = html.indexOf(edit.find);
+    if (pos < 0 || pos !== html.lastIndexOf(edit.find)) return;
+    html = html.slice(0, pos) + edit.replace + html.slice(pos + edit.find.length);
+    if (Buffer.byteLength(html) > 262144) return;
+  }
+  return html.trim() && html !== source ? html : undefined;
+}
+
 export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPeer): Promise<PresentationResult> {
   const evidence = isRecord(request.evidence) ? request.evidence : {};
   const stage = isRecord(evidence.context) ? evidence.context.stage_type : undefined;
-  const fields = typeof stage === "string" && stage !== "train" ? { html: presentationFields.html } : presentationFields;
+  const reference = stage === "eval" && isRecord(evidence.references) && typeof evidence.references.html === "string"
+    ? evidence.references.html : undefined;
+  const htmlField = reference ? Type.Union([presentationFields.html, dashboardEdits]) : presentationFields.html;
+  const fields = typeof stage === "string" && stage !== "train" ? { html: htmlField } : presentationFields;
+  let current: string | undefined;
+  let previous: string | undefined;
   const remaining = evidence.registration_attempts_remaining;
   let registrationsLeft = typeof remaining === "number" && Number.isSafeInteger(remaining)
     ? Math.min(remaining, MAX_REGISTRATIONS) : MAX_REGISTRATIONS;
@@ -192,11 +222,23 @@ export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPee
     let result: JsonObject;
     if (tool.name === "register_dashboard") {
       registrationsLeft--;
-      result = inspected ? await peer.request(tool.name, args as JsonObject) as JsonObject
-        : { error: "presentation_not_inspected", expected: "Call inspect_dashboard first." };
+      if (!inspected) {
+        result = { error: "presentation_not_inspected", expected: "Call inspect_dashboard first." };
+      } else {
+        const html = typeof args.html === "string" ? args.html
+          : reference && editedDashboard(args.html, reference, current, previous);
+        if (html) {
+          previous = html;
+          result = await peer.request(tool.name, { ...args, html } as JsonObject) as JsonObject;
+        } else {
+          result = { error: "invalid_html", expected: "Edits require an available base, unique literal matches in order and a changed document within 256 KiB. Send complete corrected HTML if unsure." };
+        }
+      }
     } else {
       result = await peer.request(tool.name, args as JsonObject) as JsonObject;
       inspected = isRecord(result) && result.error === undefined;
+      current = inspected && isRecord(result.current_template) && typeof result.current_template.html === "string"
+        ? result.current_template.html : undefined;
     }
     if (isRecord(result) && result.error === "presentation_superseded") {
       terminal = { accepted: false, errorCode: "presentation_superseded" };
@@ -217,11 +259,18 @@ export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPee
     }
     return { content: [{ type: "text" as const, text: JSON.stringify(result) }], details: {} };
   }}));
-  const stop = await runStageAgent(request, configuration, {
+  // inspect_dashboard returns the selected report, catalog and current template.
+  // Avoid asking the model to read that entire material twice.
+  const initial = reference ? { ...request, evidence: { references: evidence.references } } : request;
+  const edits = reference ? " For Eval, inspect first. Prefer adapting the supplied HTML to the actual report fields with register_dashboard({html:{base,edits:[{find,replace}]}}). " +
+    "Use base 'reference' for references.html, 'current' for the inspected current_template.html, or 'previous' to repair your last submitted document. " +
+    "Make short, unique literal replacements in order. Keep the reference lifecycle and candidate selection. Highlight the actual ranking metrics and selected step when present. " +
+    "For broad changes or uncertain matches send the complete HTML string. Never copy report values or task identifiers into the template." : "";
+  const stop = await runStageAgent(initial, configuration, {
     tools,
     get deadline() { return deadline; },
     terminal: () => terminal !== undefined || deadline.aborted,
-    systemPrompt: instruction,
+    systemPrompt: instruction + edits,
     maxTokens: 32768,
     reminder: "Presentation registration is unfinished. Inspect the bound dashboard if needed, then call register_dashboard with the finished HTML. " +
       "Use the current evidence and validation feedback; do not restart business work. The registration budget remains three attempts in total.",

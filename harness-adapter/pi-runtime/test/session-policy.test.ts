@@ -62,6 +62,43 @@ test("skill capability ceiling enforces reads through aliases, absolute paths an
   assert.equal(calls, 2);
 });
 
+test("searches of the skill catalog project only the conversation or role's grants", async t => {
+  const workspace = realpathSync(await mkdtemp("/tmp/pi-skill-catalog-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const skills = join(workspace, "skills");
+  const names = ["inference-evaluation", "model-evaluation-preparation"];
+  const roots = names.map(name => join(skills, name));
+  const hidden = join(skills, "hidden");
+  for (const dir of [...roots, hidden]) {
+    await mkdir(dir, { recursive: true });
+    await writeFile(join(dir, "SKILL.md"), "stage_prediction_init\n");
+  }
+  await writeFile(join(skills, "root.md"), "stage_prediction_init\n");
+  await symlink(join(hidden, "SKILL.md"), join(roots[0], "alias.md"));
+  await symlink(hidden, join(roots[1], "other"));
+  const guard = (name: string, grants = roots, allowed = names) => restrictSkillReads(
+    { name, execute: async () => { throw new Error("must not search the whole root"); } } as unknown as AgentTool,
+    workspace, [skills], grants, skills, { canonicalizeWorkspacePaths: false, allowedSkillNames: allowed },
+  );
+  const request = { path: ".agents/skills", glob: "*.md", pattern: "bbox_iou|stage_prediction_init|xyxy", limit: 100 };
+  const matches = await guard("grep").execute("grep", request);
+  assert.deepEqual(matches.content, [{ type: "text", text: names.map(
+    name => `.agents/skills/${name}/SKILL.md:1:stage_prediction_init`,
+  ).join("\n") }]);
+  const first = await guard("grep").execute("limit", { ...request, limit: 1 });
+  assert.deepEqual(first.details, { truncated: true });
+  assert.doesNotMatch(JSON.stringify(first.content), /model-evaluation-preparation/);
+  const files = await guard("find").execute("find", { path: "./.agents/skills/", glob: "inference-*/SKILL.md" });
+  assert.deepEqual(files.content, [{ type: "text", text: ".agents/skills/inference-evaluation/SKILL.md" }]);
+  const list = await guard("ls", roots.slice(1), names.slice(1)).execute("list", { path: request.path });
+  assert.deepEqual(list.content, [{ type: "text", text: "model-evaluation-preparation/" }]);
+  const none = await guard("grep", [], []).execute("empty", { ...request, catalog: ["hidden"], allowedRoots: [hidden] });
+  assert.deepEqual(none.content, [{ type: "text", text: "" }]);
+  await assert.rejects(guard("grep").execute("denied", { ...request, path: ".agents/skills/hidden" }), /not enabled/);
+  await assert.rejects(guard("read").execute("root", { path: request.path }), /not enabled/);
+  await assert.rejects(guard("find").execute("unavailable", { path: "./.agents//skills/./hidden" }), /not enabled/);
+});
+
 test("sandbox reads leave remote and workspace paths to the execution plane", async () => {
   let calls = 0;
   const seen: string[] = [];
@@ -96,7 +133,7 @@ test("sandbox reads leave remote and workspace paths to the execution plane", as
 test("EchoMind scopes notifications, retries and direct tool calls to the granted stage", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let active: string[] = [];
-  const allowed = ["read", "terminal", "edit", "record_plan_task", "run_checkpoint_eval",
+  const allowed = ["read", "terminal", "edit", "record_plan_task", "run_checkpoint_eval", "get_storage_url",
     "product_versions", "graph_repair_proposal", "propose_runtime_resources",
     "training_analysis", "set_iteration_plan", "set_preparation_plan", "review_iteration_reward"];
   const pi = {
@@ -121,6 +158,12 @@ test("EchoMind scopes notifications, retries and direct tool calls to the grante
   assert(active.includes("set_preparation_plan") && !active.includes("training_analysis"));
   notify("evaluation_failure");
   assert(active.includes("run_checkpoint_eval") && !active.includes("set_iteration_plan"));
+  assert(active.includes("get_storage_url"));
+  notify("report_handoff", "eval");
+  assert.deepEqual(active, ["read", "product_versions"]);
+  assert(handlers.get("tool_call")!({
+    toolName: "get_storage_url", input: { paths: ["#echomind-report=v1477"] },
+  }).block);
   notify("report_handoff", "train", "pyromind.recovery");
   assert.deepEqual(active, ["read", "product_versions"]);
   assert(handlers.get("tool_call")!({ toolName: "product_versions", input: { action: "save" } }).block);
@@ -129,6 +172,9 @@ test("EchoMind scopes notifications, retries and direct tool calls to the grante
   notify("echomind_debug_repair");
   assert(active.includes("graph_repair_proposal") && !active.includes("propose_runtime_resources"));
   start({ messageType: "user", prompt: "report_handoff" });
+  assert.equal(handlers.get("tool_call")!({
+    toolName: "get_storage_url", input: { paths: ["public_data/report.html"] },
+  }), undefined);
   assert.deepEqual(active, allowed);
   notify("project_start", "unknown");
   assert.deepEqual(active, allowed);

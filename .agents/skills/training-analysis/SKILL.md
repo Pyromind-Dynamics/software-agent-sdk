@@ -13,11 +13,15 @@ description: >-
 
 ## 训练产物
 
+常规训练回调只需核验产物、继续评测和登记训练状态时，使用 `artifacts` 和托管评测回执。验证分数仍在等待时继续等待回调，W&B 的 `probe` 查不到平台评测进度。只有用户或已批准的计划需要训练曲线、指标诊断或异常分析时，才按下文探查 W&B。训练和评测任务的 `record_plan_task` 省略 `verified_outputs`，包括 `final_model`。
+
 训练完成后用 `operation="artifacts"` 读取实际任务的 output_path，按 trainer_state.global_step 或 checkpoint-n 识别保存步数，关联
 eval_step_n.jsonl；不依赖 W&B。多个训练节点时用
 `training_node_id` 明确目标。返回文件指纹、样例、字段和模型完整性；不能将
 不同 step 的 eval 与 checkpoint 配对。路径未解析或文件不可访问时按缺口处理。
 LoRA 检查 `adapter_signal` 的权重摘要、非有限值和全零 B 矩阵数。存在第 0 步对照时用 `changed_from_step_zero` 判断变化；没有同源对照时明确无法确认初始差值。
+
+区分模型文件检查和血缘登记。以 training_nodes[].checkpoints[].complete 核对实际检查点。lineage.checkpoints 统计登记条数，登记不可用时可能为 0。模型与训练报告已由 Runtime 登记且检查点完整时，继续按已批准的评测计划查询进度，无需仅为该计数重新扫描模型目录或重提训练。
 
 训练任务交付时保留工具返回的 `task_id`、`training_node_id`、checkpoint 和逐步预测摘要。成功返回后 Hook 用已核验的 step 登记血缘，`lineage.status=registered` 仅表示训练血缘已登记。若返回 `pending`，可用同一任务 ID 重新发现补写，并在交付中说明仍缺的证据。
 

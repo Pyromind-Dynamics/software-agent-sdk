@@ -34,6 +34,19 @@ def test_project_layout_rejects_active_or_ambiguous_markup(invalid):
         validate_report_fragment(invalid)
 
 
+def test_aggregate_metrics_are_individual_slots_without_data_metrics():
+    valid = '<div data-eval="comparison"></div><div data-eval="metrics"></div>'
+    with pytest.raises(ValueError, match="Remove data-metrics.*aggregate.FIELD"):
+        validate_report_fragment(
+            valid.replace(
+                'data-eval="metrics"',
+                'data-eval="metrics" data-metrics="aggregate.micro_f1"',
+            )
+        )
+    valid += '<span data-eval="aggregate.micro_f1"></span>'
+    assert validate_report_fragment(valid) == valid
+
+
 def test_preview_labels_require_unique_verified_evidence():
     rows = [{"id": "b", "prediction": "B"}, {"id": "a", "prediction": "A"}]
     preview = [
@@ -117,6 +130,55 @@ def test_project_layout_uses_verified_data_in_local_and_hosted_reports():
     fallback = render_evaluation("single-turn", records, hosted=True)
     assert '<template id="eval-layout">' not in fallback
     assert "window.TrajPresentation =" not in fallback
+
+
+def test_preview_uses_external_gt_only_if_proof_and_predictions_match():
+    storage = Mock()
+    request = Mock(step=44, frozen_reward=None)
+    labels = {"a": "标签 1", "b": "标签 2"}
+    preview = hashlib.sha256(
+        json.dumps(labels, ensure_ascii=False, sort_keys=True).encode()
+    ).hexdigest()
+    state = {
+        "dataset_sha256": "dataset",
+        "preflight": {
+            "dataset_sha256": "dataset",
+            "references_sha256": "all",
+            "preview_references_sha256": preview,
+        },
+    }
+    records = [
+        {
+            "atif": {
+                "trajectory_id": key,
+                "extra": {"eval": {"reference": labels[key]}},
+                "steps": [{"role": "assistant", "content": key}],
+            }
+        }
+        for key in ("b", "a")
+    ]
+    rows = [{"id": k, "prediction": k} for k in ("a", "b", "c")]
+    metrics = {"references_sha256": "all"}
+
+    def read(preview_records):
+        return _report_evidence(
+            storage, request, state, preview_records, rows, metrics
+        ).get("references")
+
+    assert read(records) == labels
+    assert not read(records[:1])
+    assert not read(records * 2)
+    metrics["references_sha256"] = "different"
+    assert not read(records)
+    metrics["references_sha256"] = "all"
+    rows[0]["prediction"] = "changed"
+    assert not read(records)
+    rows[0]["prediction"] = "a"
+    records[0]["atif"]["extra"]["eval"]["reference"] = "forged"
+    assert not read(records)
+    records[0]["atif"]["extra"] = None
+    assert not read(records)
+    storage.read.assert_not_called()
 
 
 def test_only_verified_rubric_supplies_criterion_labels_and_limits():

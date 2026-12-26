@@ -316,6 +316,55 @@ def validate_workflow_catalog(
             )
 
 
+def require_review_revision(current: PreparationState, expected_revision: int) -> None:
+    if current.revision != expected_revision:
+        raise PlanConflictError(
+            "Review context changed; consider the latest conversation "
+            "before submitting a new plan."
+        )
+
+
+def training_init_requirement(
+    policy: PreparationPolicy | None, state: PreparationState, cluster: str | None
+) -> JsonObject | None:
+    """A read-only prerequisite for the first Train plan, never a submission grant."""
+    if (
+        state.project_id
+        or not policy
+        or policy.allowed_roles
+        or "train" not in policy.baseline_required_for
+    ):
+        return None
+    baseline = state.baseline
+    if not baseline:
+        # A Studio task may already exist before its receipt is imported.
+        status = "unverified"
+        action = (
+            "No verified Init for training yet. Only for an authorized training "
+            "request, after selecting the model and validation inputs, complete "
+            "Studio Init before drafting Train. For a new prediction-only Init "
+            "use stage_prediction_init in model-evaluation-preparation. "
+            "If submitted or uncertain, reconcile the existing receipt and "
+            "wait for verification. Never submit twice."
+        )
+    elif baseline.cluster != cluster:
+        status = "unavailable"
+        action = "Check the current cluster and existing Init before proceeding."
+    elif baseline.status == "completed":
+        return None
+    elif baseline.status == "failed":
+        status = "failed"
+        action = "Diagnose the failed Init before retrying. Do not submit a duplicate."
+    else:
+        status = baseline.status
+        action = "Resume the existing Init and wait for verification. Do not resubmit."
+    return {
+        "status": status,
+        "next_action": action + " Do not call set_preparation_plan for Train yet. "
+        "Omitting baseline_run_id binds a completed Init only.",
+    }
+
+
 class PreparationBaselineRequired(ValueError):
     """A training plan does not have this conversation's completed baseline."""
 
@@ -337,8 +386,23 @@ def validate_baseline_route(
             or baseline.status != "completed"
             or (baseline_run_id is not None and baseline_run_id != baseline.run_id)
         ):
+            if not baseline:
+                next_step = (
+                    "No verified Init yet. Use the existing receipt if submitted. "
+                    "Otherwise complete the authorized Studio Init first."
+                )
+            elif baseline.status == "completed":
+                next_step = (
+                    "Omit baseline_run_id or use its exact verified ID. "
+                    "Do not rerun Init."
+                )
+            elif baseline.status == "failed":
+                next_step = "Diagnose the failed Init before retrying."
+            else:
+                next_step = "Wait for the existing Init. Do not resubmit."
             raise PreparationBaselineRequired(
-                "Training requires this conversation's completed preparation baseline"
+                "Training requires this conversation's completed preparation baseline. "
+                "Check sdk_query(context). " + next_step
             )
         if not method:
             raise ValueError("Select a training method for the plan")
@@ -511,11 +575,7 @@ class Preparations:
         current = self.store.get(owner)
         if current.project_id:
             raise ValueError("preparation is already activated")
-        if current.revision != expected_revision:
-            raise PlanConflictError(
-                "Review context changed; consider the latest conversation "
-                "before submitting a new plan."
-            )
+        require_review_revision(current, expected_revision)
         updated = self._build_plan(
             current,
             request,

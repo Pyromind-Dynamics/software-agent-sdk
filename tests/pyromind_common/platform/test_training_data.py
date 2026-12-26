@@ -8,6 +8,8 @@ from PIL import Image
 from pyromind_common.platform.training_data import (
     VERIFIER,
     TrainingDataSpec,
+    estimate_sft_schedule,
+    inspect_training_model,
     verify_training_data,
 )
 
@@ -157,3 +159,140 @@ def test_custom_reader_and_group_policy_survive_the_planning_command(tmp_path):
     assert receipt == verify_training_data(spec, str(tmp_path))
     assert receipt["group_fields"] == ["group"]
     assert receipt["group_count"] == 1
+
+
+def test_sft_schedule_counts_partial_updates_and_explicit_cadence():
+    args = dict(
+        train_rows=1050, batch_size=2, grad_accum=2, data_parallel=1, num_epochs=2
+    )
+    assert estimate_sft_schedule(**args, save_steps=250, target_checkpoints=5) == {
+        "effective_batch_size": 4,
+        "updates_per_epoch": 263,
+        "total_updates": 526,
+        "save_steps": 250,
+        "periodic_saves": 2,
+        "updates_after_last_interval": 26,
+        "checkpoints_if_final_saved": 3,
+    }
+    balanced = estimate_sft_schedule(**args, target_checkpoints=3)
+    assert balanced["save_steps"] == 176
+    assert balanced["updates_after_last_interval"] == 174
+    assert balanced["checkpoints_if_final_saved"] == 3
+    short = estimate_sft_schedule(**args, max_steps=3, target_checkpoints=6)
+    assert short["save_steps"] == 1
+    assert short["periodic_saves"] == short["checkpoints_if_final_saved"] == 3
+
+
+def test_sft_schedule_distinguishes_replica_count_and_final_save():
+    args = dict(
+        train_rows=1050, batch_size=1, grad_accum=4, data_parallel=2, num_epochs=3
+    )
+    estimate = estimate_sft_schedule(**args, save_steps=66, max_steps=-1)
+    assert estimate["effective_batch_size"] == 8
+    assert estimate["total_updates"] == 396
+    assert estimate["checkpoints_if_final_saved"] == estimate["periodic_saves"] == 6
+    short = estimate_sft_schedule(**args, save_steps=66, max_steps=23)
+    assert short["periodic_saves"] == 0
+    assert short["checkpoints_if_final_saved"] == 1
+    assert estimate_sft_schedule(**{**args, "num_epochs": 0.5})["total_updates"] == 66
+    assert "save_steps" not in estimate_sft_schedule(**args)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("train_rows", 0),
+        ("batch_size", True),
+        ("data_parallel", -1),
+        ("grad_accum", 0),
+        ("num_epochs", float("nan")),
+        ("num_epochs", 0),
+        ("num_epochs", True),
+        ("save_steps", 0),
+        ("target_checkpoints", -2),
+        ("max_steps", 3.5),
+    ],
+)
+def test_sft_schedule_rejects_invalid_inputs(key, value):
+    args = dict(
+        train_rows=17, batch_size=2, grad_accum=2, data_parallel=1, num_epochs=2
+    )
+    with pytest.raises(ValueError, match=key):
+        estimate_sft_schedule(**{**args, key: value})
+
+
+@pytest.mark.parametrize(
+    "template",
+    ["chat_template.json", "chat_template.jinja", "tokenizer_config.json", None],
+)
+def test_inspect_model_treats_template_as_a_hint_and_checks_distinct_shards(
+    tmp_path, template
+):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps({"model_type": "vl", "architectures": ["VLM"], "internal": "hidden"})
+    )
+    for name in ("first.safetensors", "last.safetensors"):
+        (model / name).write_bytes(b"abc")
+    (model / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "x": "first.safetensors",
+                    "y": "first.safetensors",
+                    "z": "last.safetensors",
+                }
+            }
+        )
+    )
+    if template:
+        (model / template).write_text(
+            "hidden"
+            if template.endswith("jinja")
+            else json.dumps({"chat_template": "hidden"})
+        )
+    assert inspect_training_model("/workspace/model", mount=str(tmp_path)) == {
+        "model_path": "/workspace/model",
+        "model_type": "vl",
+        "architectures": ["VLM"],
+        "weight_files": 2,
+        "weight_bytes": 6,
+        "template_sources": [template] if template else [],
+    }
+    (model / "last.safetensors").write_bytes(b"")
+    with pytest.raises(ValueError, match="weight shard"):
+        inspect_training_model("/model", mount=str(tmp_path))
+
+
+@pytest.mark.parametrize("name", ["model.safetensors", "pytorch_model.bin"])
+def test_inspect_monolithic_model(tmp_path, name):
+    model = tmp_path / "base"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type":"text"}')
+    with pytest.raises(ValueError, match="base weights"):
+        inspect_training_model("/base", mount=str(tmp_path))
+    (model / name).write_bytes(b"ok")
+    assert inspect_training_model("/base", mount=str(tmp_path))["weight_bytes"] == 2
+
+
+def test_inspect_training_model_rejects_untrusted_references(tmp_path):
+    root = tmp_path / "mount"
+    model = root / "base"
+    model.mkdir(parents=True)
+    (model / "config.json").write_text('{"model_type":"vl"}')
+    outside = tmp_path / "weights.safetensors"
+    outside.write_bytes(b"outside")
+    index = model / "model.safetensors.index.json"
+    for name in ("../../weights.safetensors", str(outside), "config.json", None):
+        index.write_text(json.dumps({"weight_map": {"x": name}}))
+        with pytest.raises(ValueError, match="weight_map"):
+            inspect_training_model("/base", mount=str(root))
+    index.unlink()
+    (model / "model.safetensors").symlink_to(outside)
+    with pytest.raises(ValueError, match="outside"):
+        inspect_training_model("/base", mount=str(root))
+    (root / "alias").symlink_to(tmp_path)
+    for path in ("vendor/base", "/alias", "/../base"):
+        with pytest.raises(ValueError):
+            inspect_training_model(path, mount=str(root))

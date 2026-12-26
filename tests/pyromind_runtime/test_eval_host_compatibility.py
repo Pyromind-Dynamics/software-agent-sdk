@@ -25,6 +25,7 @@ async def test_checkpoint_scan_continues_while_first_eval_script_is_pending(
     adapter = PiAdapter(tmp_path / "conversations", terminal_backend="os-sandbox")
     ledger = Mock()
     ledger.watches.return_value = [{"project": "project"}]
+    ledger.progress.return_value = []
     ledger.attempts.return_value = [
         {
             "id": "first",

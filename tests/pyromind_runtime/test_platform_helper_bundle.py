@@ -105,8 +105,15 @@ assert prepared["execution_argos"] == [{"execution_mode": "test"}]
 assert source["execution_argos"] == []
 from PIL import Image
 from pyromind_common.platform.training_data import (
-    TrainingDataSpec, verify_training_data,
+    TrainingDataSpec, inspect_training_model, verify_training_data,
 )
+base = root / "base"
+base.mkdir()
+(base / "config.json").write_text('{"model_type":"vision"}')
+(base / "model.safetensors").write_bytes(b"test")
+(base / "chat_template.json").write_text('{"chat_template":"test"}')
+evidence = inspect_training_model("/workspace/base", mount=str(root))
+assert evidence["template_sources"] == ["chat_template.json"]
 Image.new("RGB", (2, 2)).save(root / "image.png")
 from pyromind_common.platform.token_budget import check_token_budget
 cases = root / "eval.jsonl"

@@ -54,14 +54,30 @@ Project 创建后，再衔接工作流生成与已获授权的执行流程。
 交付前计算预计更新步数、验证次数、保存次数及 warmup 占比，核对 max_steps 与 epoch 的优先关系。
 结合完整验证开销估算总耗时，不能只计算训练步耗时，也不能以少做训练伪装吞吐提升。
 
+普通未打包 SFT 每轮保留尾批时，在已有 sdk_local 检查中用实际值计算更新次数。计划和回复使用同一结果。
+
+```python
+from pyromind_common.platform.training_data import estimate_sft_schedule
+
+schedule = estimate_sft_schedule(
+    train_rows=rows_after_filtering, batch_size=batch_size, grad_accum=grad_accum,
+    data_parallel=replicas, num_epochs=num_epochs, max_steps=max_steps,
+    save_steps=save_steps, target_checkpoints=candidate_budget,
+)
+print(schedule)
+```
+
+未指定的可选参数 max_steps、save_steps、target_checkpoints 传 None。正值 max_steps 覆盖轮数。优先保留已指定的 save_steps。没有指定间隔时，可按选模预算 target_checkpoints 估算均匀间隔。不要硬编码候选数量。periodic_saves 只计整间隔，checkpoints_if_final_saved 假设最后一步也保存，实际候选以训练清单为准。打包、丢尾批、采样器改变行数时使用真实读取器规则。
+
 训练微批、验证 loss 批、答案生成批、独立推理并发分别核对。
 未暴露或未知的生成批大小如实标明；不承诺改训练 batch 就能加速生成。
 训练与验证生成容量分别检查，长度、精度和资源变化都可能使旧容量证据失效。
 
 ## 平台执行边界
 
-节点字段以 [训练节点契约](../../../knowledge/nodes/TrainingConfigBuilderNode/TrainingConfigBuilderNode.md)、
-[节点映射](../generate-workflow-dsl/references/workflow-contracts.md) 和实时校验为准。
+准备阶段只查 [训练节点契约](../../../knowledge/nodes/TrainingConfigBuilderNode/TrainingConfigBuilderNode.md)，
+不读取尚未开放的工作流生成技能。进入 Project 执行阶段并启用该技能后，结合
+[节点映射](../generate-workflow-dsl/references/workflow-contracts.md) 和实时校验核对节点字段。
 知识库使用逻辑路径 `knowledge/nodes/TrainingConfigBuilderNode/TrainingConfigBuilderNode.md` 读取。
 不编造未暴露的验证 batch、精度或 warmup 字段，不通过终端探索平台源码补造契约。
 

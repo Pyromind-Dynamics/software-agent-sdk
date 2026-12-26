@@ -622,6 +622,31 @@ def test_validate_workflow_dsl_classifies_deterministic_failure_stages(monkeypat
     assert observation.retryable is False
 
 
+def test_parser_hint_shows_only_unsupported_parameters() -> None:
+    from pyromind_common.tools.workflow.validate_workflow_dsl import _format_issue
+
+    detail = {
+        "line": 1,
+        "raw_error": (
+            "Line 1: unsupported value type for parameter 'dataset_kind_config'; "
+            "Line 1: unsupported value type for parameter 'dataset_extra_config'; "
+            "Line 1: unsupported value type for parameter '/private/path'; "
+            "cannot display credentials"
+        ),
+    }
+    issue = WorkflowValidationIssue(
+        code="DSL_PARSE_FAILED",
+        message="invalid",
+        level="error",
+        source="dsl",
+        detail=detail,
+    )
+    text = _format_issue(issue)
+    assert "dataset_kind_config, dataset_extra_config" in text
+    assert "separate top-level assignments" in text
+    assert "private" not in text and "credentials" not in text
+
+
 def test_validate_workflow_dsl_tool_is_explicitly_available() -> None:
     tool = ValidateWorkflowDslTool.create(
         endpoint_url="https://validator.test/validate",

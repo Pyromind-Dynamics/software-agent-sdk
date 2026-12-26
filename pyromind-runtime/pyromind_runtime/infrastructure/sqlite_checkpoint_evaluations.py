@@ -14,7 +14,10 @@ from pyromind_common.platform.evaluation_jobs import (
     rank_checkpoint_reports,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
-from pyromind_runtime.ports.checkpoint_evaluations import CheckpointSummaryClaim
+from pyromind_runtime.ports.checkpoint_evaluations import (
+    CheckpointSummaryClaim,
+    current_eval_claim,
+)
 
 
 class CheckpointEvaluations:
@@ -76,6 +79,21 @@ class CheckpointEvaluations:
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS eval_summary_current
                     ON eval_summary_execution(scope) WHERE is_current=1;
+                CREATE TABLE IF NOT EXISTS eval_claim (
+                    id TEXT PRIMARY KEY, generation TEXT NOT NULL, expires REAL NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS eval_progress (
+                    owner TEXT NOT NULL, conversation TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    route TEXT NOT NULL, training_run TEXT NOT NULL,
+                    stage TEXT NOT NULL,
+                    step INTEGER NOT NULL, attempt INTEGER NOT NULL,
+                    phase TEXT NOT NULL,
+                    status TEXT NOT NULL, started_at REAL NOT NULL, ended_at REAL,
+                    reason TEXT, pilot_step INTEGER, run_id INTEGER,
+                    PRIMARY KEY(owner,conversation,project,route,
+                    training_run,stage,step,attempt,phase)
+                );
                 CREATE TABLE IF NOT EXISTS eval_watch_step (
                     owner TEXT NOT NULL, conversation TEXT NOT NULL,
                     project TEXT NOT NULL, route TEXT NOT NULL,
@@ -188,6 +206,15 @@ class CheckpointEvaluations:
                     payload,
                 ),
             )
+            if kind == "checkpoint" and step is not None:
+                self._progress(
+                    db,
+                    (owner, conversation, project, route, training_run, node),
+                    "merge",
+                    step,
+                    1,
+                    "completed",
+                )
             return key, worker
 
     def terminal_receipt(self, key: str) -> dict | None:
@@ -199,6 +226,200 @@ class CheckpointEvaluations:
             ).fetchone()
         return json.loads(row["receipt"]) if row else None
 
+    def claim_attempt(self, key: str, receipt: dict | None) -> str | None:
+        """Atomically claim a snapshot. Slow HTTP work runs outside this transaction."""
+        generation = uuid4().hex
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                "SELECT receipt,status FROM eval_attempt WHERE id=?",
+                (key,),
+            ).fetchone()
+            if not row or row["status"] in {"failed", "completed"}:
+                return None
+            current = json.loads(row["receipt"])
+            if receipt is not None and current != receipt:
+                return None
+            now = time()
+            # Only the same attempt conflicts. A concurrent manual submit and
+            # the monitor still cannot both send the same job or Run.
+            changed = db.execute(
+                "INSERT INTO eval_claim VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                "generation=excluded.generation,expires=excluded.expires WHERE "
+                "expires<=?",
+                (key, generation, now + 900, now),
+            )
+            return generation if changed.rowcount else None
+
+    def release_attempt(self, key: str, generation: str) -> None:
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "DELETE FROM eval_claim WHERE id=? AND generation=?", (key, generation)
+            )
+
+    @staticmethod
+    def _progress(
+        db: sqlite3.Connection,
+        scope: tuple,
+        phase: str,
+        step: int | None,
+        attempt: int,
+        status: str,
+        reason: str | None = None,
+        pilot_step: int | None = None,
+        run_id: int | None = None,
+    ) -> bool:
+        now = time()
+        result = db.execute(
+            "INSERT INTO eval_progress VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(owner,conversation,project,route,training_run,stage,step,"
+            "attempt,phase) "
+            "DO UPDATE SET status=excluded.status,ended_at=excluded.ended_at,"
+            "reason=excluded.reason, "
+            "pilot_step=coalesce(excluded.pilot_step,pilot_step),"
+            "run_id=coalesce(excluded.run_id,run_id) "
+            "WHERE ended_at IS NULL AND (status!=excluded.status OR reason IS NOT "
+            "excluded.reason "
+            "OR (excluded.pilot_step IS NOT NULL AND pilot_step IS NOT "
+            "excluded.pilot_step))",
+            (
+                *scope,
+                step if step is not None else -1,
+                attempt,
+                phase,
+                status,
+                now,
+                now if status in {"completed", "failed", "skipped"} else None,
+                reason,
+                pilot_step,
+                run_id,
+            ),
+        )
+        return bool(result.rowcount)
+
+    def mark_progress(
+        self,
+        watch: dict,
+        phase: str,
+        step: int | None,
+        *,
+        status: str,
+        reason: str | None = None,
+        attempt: int = 1,
+    ) -> bool:
+        with closing(self.connect()) as db, db:
+            scope = self._summary_scope(watch)
+            if phase == "submission":
+                db.execute("BEGIN IMMEDIATE")
+                claim = current_eval_claim.get()
+                if (
+                    claim
+                    and not db.execute(
+                        "SELECT 1 FROM eval_claim WHERE id=? AND generation=?", claim
+                    ).fetchone()
+                ):
+                    return False
+                db.execute(
+                    "UPDATE eval_progress SET status='completed',ended_at=? "
+                    "WHERE owner=? AND conversation=? AND project=? AND route=? "
+                    "AND training_run=? AND stage=? AND step=? AND attempt=? "
+                    "AND phase IN ('pilot','capacity') AND ended_at IS NULL",
+                    (time(), *scope, step, attempt),
+                )
+            return self._progress(db, scope, phase, step, attempt, status, reason)
+
+    def progress(
+        self, owner: str, conversation: str, project: str, route: str
+    ) -> list[dict]:
+        with closing(self.connect()) as db:
+            return [
+                dict(row)
+                for row in db.execute(
+                    "SELECT training_run,stage,nullif(step,-1) AS step,attempt,phase,"
+                    "status,started_at,ended_at,reason,pilot_step,run_id "
+                    "FROM eval_progress WHERE owner=? AND conversation=? AND "
+                    "project=? AND route=? ORDER BY started_at,rowid",
+                    (owner, conversation, project, route),
+                )
+            ]
+
+    @classmethod
+    def _receipt_progress(cls, db: sqlite3.Connection, key: str, receipt: dict) -> None:
+        row = db.execute(
+            "SELECT owner,conversation,project,route,training_run,node,step,attempt "
+            "FROM eval_attempt "
+            "WHERE id=? AND kind='checkpoint' AND step IS NOT NULL",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return
+        scope = tuple(row)[:6]
+        step, attempt = row["step"], row["attempt"]
+        phase = receipt.get("phase")
+        failed = phase == "failed"
+        run = receipt.get("run_id")
+        if receipt.get("pilot_attempt_id") and not run:
+            cls._progress(
+                db,
+                scope,
+                "pilot",
+                step,
+                attempt,
+                "waiting",
+                receipt.get("reason"),
+                receipt.get("pilot_step"),
+            )
+        elif run or failed:
+            db.execute(
+                "UPDATE eval_progress SET status=?,ended_at=? WHERE owner=? AND "
+                "conversation=? AND project=? AND route=? "
+                "AND training_run=? AND stage=? AND step=? AND attempt=? AND "
+                "phase IN ('pilot','capacity','submission') AND ended_at IS NULL",
+                ("failed" if failed else "completed", time(), *scope, step, attempt),
+            )
+        if not run:
+            if not failed and not receipt.get("pilot_attempt_id"):
+                db.execute(
+                    "UPDATE eval_progress SET status='waiting',reason=? WHERE owner=? "
+                    "AND conversation=? AND project=? AND route=? AND training_run=? "
+                    "AND stage=? AND step=? AND attempt=? AND phase='submission' "
+                    "AND ended_at IS NULL",
+                    (receipt.get("reason"), *scope, step, attempt),
+                )
+            return
+        passed = phase in {"waiting_report", "report_ready"}
+        cls._progress(
+            db,
+            scope,
+            "execution",
+            step,
+            attempt,
+            "failed" if failed else "completed" if passed else "running",
+            run_id=run,
+        )
+        if receipt.get("scoring_verified") is True:
+            cls._progress(db, scope, "verified", step, attempt, "completed", run_id=run)
+            cls._progress(
+                db,
+                scope,
+                "publish",
+                step,
+                attempt,
+                "completed" if phase == "report_ready" else "waiting",
+                receipt.get("reason"),
+                run_id=run,
+            )
+        elif phase == "waiting_report":
+            cls._progress(db, scope, "verified", step, attempt, "running", run_id=run)
+        elif failed:
+            db.execute(
+                "UPDATE eval_progress SET status='failed',ended_at=? WHERE owner=? "
+                "AND conversation=? AND project=? AND route=? "
+                "AND training_run=? AND stage=? AND step=? AND attempt=? AND phase IN "
+                "('verified','publish')",
+                (time(), *scope, step, attempt),
+            )
+
     def record(self, key: str, receipt: dict) -> None:
         phase = str(receipt.get("phase") or "")
         task_status = str(receipt.get("task_status") or "")
@@ -209,11 +430,35 @@ class CheckpointEvaluations:
             "report_ready": "completed",
         }.get(phase, "waiting")
         with closing(self.connect()) as db, db:
-            db.execute(
+            db.execute("BEGIN IMMEDIATE")
+            claim = current_eval_claim.get()
+            if (
+                claim
+                and claim[0] == key
+                and not db.execute(
+                    "SELECT 1 FROM eval_claim WHERE id=? AND generation=?", claim
+                ).fetchone()
+            ):
+                return
+            if phase == "failed" and not receipt.get("run_id"):
+                # Older failure callbacks omit the Run ID. Keep its identity for
+                # inspection and explicit repair without inheriting success flags.
+                existing = db.execute(
+                    "SELECT json_extract(receipt, '$.run_id') "
+                    "FROM eval_attempt WHERE id=?",
+                    (key,),
+                ).fetchone()
+                if existing and existing[0]:
+                    receipt = {**receipt, "run_id": existing[0]}
+            change = db.execute(
                 "UPDATE eval_attempt SET receipt=?, status=?, "
                 "workflow_id=coalesce(?,workflow_id), "
                 "updated_at=unixepoch() WHERE id=? "
                 "AND (receipt!=?1 OR status!=?2) "
+                "AND (json_extract(receipt,'$.run_id') IS NULL OR "
+                "json_extract(receipt,'$.run_id')=json_extract(?1,'$.run_id')) "
+                "AND (json_extract(receipt,'$.scoring_verified') IS NOT 1 OR "
+                "json_extract(?1,'$.scoring_verified')=1 OR ?2='failed') "
                 "AND (json_extract(?1,'$.pilot_attempt_id') IS NULL OR "
                 "(json_extract(receipt,'$.job_id') IS NULL AND "
                 "json_extract(receipt,'$.run_id') IS NULL AND "
@@ -238,6 +483,9 @@ class CheckpointEvaluations:
                     and receipt.get("result_validation_failed") is True,
                 ),
             )
+
+            if change.rowcount:
+                self._receipt_progress(db, key, receipt)
 
     def attempts(
         self, owner: str, conversation: str, project: str, route: str

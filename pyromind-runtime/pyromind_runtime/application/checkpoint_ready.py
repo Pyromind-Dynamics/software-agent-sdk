@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import PurePosixPath
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -14,12 +16,14 @@ from pyromind_common.platform.evaluation_jobs import (
     is_checkpoint_tokenizer_load_error as is_checkpoint_tokenizer_load_error,
 )
 from pyromind_common.platform.paths import to_storage_api_path
+from pyromind_runtime.domain.storage_paths import resolve_conversation_storage_path
 from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.storage import (
     BoundedStorageReader,
     EvaluationStorage,
     EvaluationStorageMissingError,
     EvaluationStorageTooLargeError,
+    EvaluationStorageUnavailableError,
 )
 
 
@@ -156,7 +160,18 @@ def _native_checkpoint(
     step: int,
     prepare_adapter: Callable[[str, int], str | None] | None,
 ) -> dict | None:
-    state = read_checkpoint_json(storage, f"{path}/trainer_state.json", 16 << 20)
+    trainer = f"{path}/trainer_state.json"
+    adapter_files = None
+    if (
+        producer.kind == "lora"
+        and getattr(storage, "parallel_evaluation_io", False) is True
+    ):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            listing = pool.submit(storage.list, path)
+            state = read_checkpoint_json(storage, trainer, 16 << 20)
+            adapter_files = listing.result()
+    else:
+        state = read_checkpoint_json(storage, trainer, 16 << 20)
     if type(state.get("global_step")) is not int or state["global_step"] != step:
         return None
     checkpoint = f"/workspace{path}"
@@ -165,7 +180,7 @@ def _native_checkpoint(
             return None
         model = checkpoint
     else:
-        files = storage.list(path)
+        files = storage.list(path) if adapter_files is None else adapter_files
         if (
             not prepare_adapter
             or "adapter_config.json" not in files
@@ -242,6 +257,15 @@ def checkpoint_steps(storage: EvaluationStorage, directory: str) -> set[int]:
     }
 
 
+def suggested_checkpoint_directory(conversation_id: str, training_run: str) -> str:
+    """Suggest a path for this Train attempt without reserving it."""
+    # Do not use a model-supplied task name as a path component.
+    key = hashlib.sha256(training_run.encode("utf-8")).hexdigest()[:20]
+    return resolve_conversation_storage_path(
+        conversation_id, f"public_data/training/{key}"
+    )
+
+
 def contains_saved_checkpoints(storage: EvaluationStorage, directory: str) -> bool:
     current = PurePosixPath("/")
     for part in PurePosixPath(to_storage_api_path(directory)).parts[1:]:
@@ -286,6 +310,29 @@ def record_missing_checkpoints(
         ledger.record(attempt, {"phase": "failed", "error": error})
 
 
+def _ready_manifests(
+    storage: EvaluationStorage, directory: str, steps: list[int]
+) -> Iterator[tuple[int, str, dict | Exception]]:
+    """Overlap remote reads only. Keep validation and registration in step order."""
+
+    def read(step: int) -> tuple[int, str, dict | Exception]:
+        manifest = f"{directory}/checkpoint-{step}/checkpoint-ready.json"
+        try:
+            return step, manifest, read_checkpoint_json(storage, manifest, 64 * 1024)
+        except (
+            EvaluationStorageMissingError,
+            EvaluationStorageUnavailableError,
+            ValueError,
+        ) as error:
+            return step, manifest, error
+
+    if len(steps) > 1 and getattr(storage, "parallel_evaluation_io", False) is True:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            yield from pool.map(read, steps)
+    else:
+        yield from map(read, steps)
+
+
 def refresh_watch(
     ledger: CheckpointEvaluationStore,
     watch: dict,
@@ -297,16 +344,15 @@ def refresh_watch(
 ) -> list[str]:
     directory = to_storage_api_path(watch["directory"])
     invalid = []
-    for step in sorted(
+    observed = (
         steps if steps is not None else checkpoint_steps(storage, watch["directory"])
-    ):
+    )
+    deferred: EvaluationStorageUnavailableError | None = None
+    for step, manifest, value in _ready_manifests(storage, directory, sorted(observed)):
         name = f"checkpoint-{step}"
         path = f"{directory}/{name}"
-        manifest = f"{path}/checkpoint-ready.json"
         try:
-            try:
-                evidence = read_checkpoint_json(storage, manifest, 64 * 1024)
-            except EvaluationStorageMissingError:
+            if isinstance(value, EvaluationStorageMissingError):
                 if producer is None:
                     continue
                 evidence = _native_checkpoint(
@@ -315,6 +361,10 @@ def refresh_watch(
                 if evidence is None:
                     continue
                 storage.write(manifest, json.dumps(evidence).encode())
+            elif isinstance(value, Exception):
+                raise value
+            else:
+                evidence = value
             if producer is not None:
                 ready = CheckpointReady.model_validate(evidence)
                 if producer.kind == "full" and ready.model_path != ready.checkpoint:
@@ -350,4 +400,12 @@ def refresh_watch(
             ledger.record(attempt, {"phase": "failed", "error": str(error)})
         except (ValueError, EvaluationStorageTooLargeError):
             invalid.append(name)
+        except EvaluationStorageUnavailableError as error:
+            # A transient read must not starve the other checkpoints or allow
+            # an incomplete comparison. Retry the watch after registering peers.
+            if error.retryable is False:
+                raise
+            deferred = deferred or error
+    if deferred:
+        raise deferred
     return invalid

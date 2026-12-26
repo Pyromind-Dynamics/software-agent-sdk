@@ -1,9 +1,14 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from pyromind_agent_server.observability import LangfuseExecutionObserver
 from pyromind_runtime.application.dashboard_authoring import DashboardAuthoringService
 from pyromind_runtime.application.dashboards import (
     dashboard_catalog,
@@ -418,6 +423,93 @@ async def test_stop_resumes_queued_work_with_fresh_credentials_and_process_claim
     await replacement.resume("c", fresh)
     assert (await _settled(authoring, job)).status == "succeeded"
     await replacement.stop()
+
+
+async def test_superseded_automatic_display_releases_slot_before_manual_revision(
+    authoring,
+):
+    started = asyncio.Event()
+    released = asyncio.Event()
+    authoring.service._semaphore = asyncio.Semaphore(1)
+
+    async def execute(conversation_id, evidence, context, tool):
+        if not evidence["direction"]:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                released.set()
+        assert released.is_set()
+        await tool("register_dashboard", {"html": HTML})
+
+    authoring.execute.side_effect = execute
+    first = await authoring.service.request(
+        "c", authoring.query, context=authoring.context, automatic=True
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        duplicate = await authoring.service.request(
+            "c", authoring.query, context=authoring.context, automatic=True
+        )
+        assert duplicate.job_id == first.job_id and not released.is_set()
+        second = await authoring.service.request(
+            "c", authoring.query, context=authoring.context, direction="Custom view"
+        )
+        assert (await _settled(authoring, second)).status == "succeeded"
+        assert (await _settled(authoring, first)).status == "superseded"
+        assert authoring.register.await_count == 1
+    finally:
+        await authoring.service.stop()
+
+
+async def test_dashboard_attempts_are_grouped_without_sending_html_or_report(authoring):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    observer = LangfuseExecutionObserver(provider)
+    authoring.service._observer = observer
+
+    async def execute(conversation_id, evidence, context, tool):
+        await tool("inspect_dashboard", {})
+        rejected = await tool("register_dashboard", {"html": BAD_HTML})
+        assert not rejected["accepted"]
+        await tool("register_dashboard", {"html": HTML})
+
+    authoring.execute.side_effect = execute
+    try:
+        job = await authoring.service.request(
+            "c", authoring.query, context=authoring.context, automatic=True
+        )
+        assert (await _settled(authoring, job)).status == "succeeded"
+    finally:
+        await authoring.service.stop()
+        observer.close()
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    root = spans.pop("Train · Training Workflow")
+    author = spans.pop("Train · Dashboard Generation")
+    assert author.parent and root.context and author.context
+    assert author.parent.span_id == root.context.span_id
+    assert set(spans) == {
+        "Train · Inspect Dashboard",
+        "Train · Register Dashboard · Attempt 1",
+        "Train · Register Dashboard · Attempt 2",
+    }
+    for child in spans.values():
+        assert child.parent and child.parent.span_id == author.context.span_id
+    results = {}
+    for span in (*spans.values(), author):
+        assert span.attributes
+        assert json.loads(str(span.attributes["langfuse.observation.input"]))
+        results[span.name] = json.loads(
+            str(span.attributes["langfuse.observation.output"])
+        )
+        assert not any(
+            word in str(span.attributes)
+            for word in ("<html>", "session-secret", "auth-secret", "score")
+        )
+    assert results[author.name]["attempts"] == 2
+    for i, ok in [(1, False), (2, True)]:
+        assert results[f"Train · Register Dashboard · Attempt {i}"]["accepted"] is ok
 
 
 async def test_newer_request_supersedes_older_worker(authoring):

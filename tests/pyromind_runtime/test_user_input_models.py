@@ -200,6 +200,8 @@ def test_tool_json_schema_is_array_with_bounds() -> None:
     assert questions["type"] == "array"
     assert questions["minItems"] == 1
     assert questions["maxItems"] == 3
+    for block in ("TextContent", "ImageUrlContent", "ImageContent"):
+        assert "type" in schema["$defs"][block]["required"]
     encoded = json.dumps(schema, ensure_ascii=False)
     assert "duplicate_policy" not in encoded
     assert "evidence_snapshot" not in encoded

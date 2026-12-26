@@ -4,8 +4,9 @@ import asyncio
 import json
 
 import pytest
-from harness_adapter.pi_adapter.event_translator import translate_runner_event
 from pydantic import ValidationError
+
+from harness_adapter.pi_adapter.event_translator import translate_runner_event
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.snapshot_projector import (
     SnapshotProjector,
@@ -402,3 +403,29 @@ async def test_read_recovers_activity_once_without_attaching_or_starting_work(
     assert isinstance(operation, TimelineOperation)
     assert operation.status == "completed" and operation.activity is not None
     await runtime.close()
+
+
+def test_only_trusted_completion_envelope_can_claim_an_observed_tool():
+    marker = "Train · Submit Platform Workflow"
+    for kind, label in (
+        ("tool.progress", marker),
+        ("tool.completed", None),
+        ("tool.failed", 1),
+        ("tool.completed", "X" * 129),
+    ):
+        (event,) = translate_runner_event(
+            {
+                "eventId": "native",
+                "sessionId": "chat",
+                "runId": "run",
+                "kind": kind,
+                "payload": {
+                    "tool_name": "terminal",
+                    "tool_call_id": "t",
+                    "content": [],
+                    "observed_tool": label,
+                    "details": {"observed_tool": marker},
+                },
+            }
+        )
+        assert "observed_tool" not in event.payload

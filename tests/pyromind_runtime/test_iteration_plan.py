@@ -696,12 +696,19 @@ def test_review_rebinds_frozen_train_and_validation_together(
     draft = propose()
     assert store.project(owner) == original
     assert draft.training_data_checks == {"fresh_train": checks}
+    assert not store.project(owner).training_digests("fresh_train")
     activated = store.activate(owner, draft.revision, "confirmed", cluster="test")
     assert activated.reward_bundle == reward
     assert activated.plan.tasks[0].grpo_zero_signal_steps == 5
     assert activated.plan.tasks[0].validated_workflow_sha256 == "b" * 64
     assert activated.plan_history[-1].replaced_in_round
     assert store.get(owner).training_data_checks == draft.training_data_checks
+    for current in (activated, store.project(owner)):
+        assert current.training_digests("fresh_train") == {
+            "train": "d" * 64,
+            "val": "e" * 64,
+        }
+        assert "training_data_checks" not in current.model_dump()
 
 
 def test_iteration_dependencies_follow_changed_inputs_across_new_ids(ready_request):

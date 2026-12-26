@@ -10,13 +10,14 @@ async function setup(t: TestContext) {
   const workspace = await realpath(await mkdtemp(join(tmpdir(), "pi-preview-")));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const hooks: Record<string, any> = {};
-  outputPreview(workspace, ["sensitive-value"], ["custom", "get_storage_url"])({
+  const aliases = new Map<string, string>();
+  outputPreview(workspace, ["sensitive-value"], ["custom", "get_storage_url"], aliases)({
     on(name: string, handler: unknown) { hooks[name] = handler; },
   } as any);
   const preview = (text: string, toolName = "custom", details = {}) =>
     hooks.tool_result({ toolName, details, content: [{ type: "text", text }] });
   const lookup = async (name: string, path: string, options = {}) => {
-    const tool = withOutputReads({ name, execute() { throw new Error("regular tool"); } } as any, workspace, {} as any);
+    const tool = withOutputReads({ name, execute() { throw new Error("regular tool"); } } as any, workspace, {} as any, aliases);
     const result = await tool.execute("lookup", { path, ...options });
     return result.content.map(block => block.type === "text" ? block.text : "").join("");
   };
@@ -51,6 +52,30 @@ test("repetitive output is bounded, readable by range and searchable without an 
   await symlink(join(workspace, path), join(workspace, link));
   await assert.rejects(lookup("read", link), /Cannot read/);
   await assert.rejects(lookup("grep", link), /Cannot read/);
+});
+
+test("short model references retain canonical receipts and exact session boundaries", async t => {
+  const { preview, lookup, hooks } = await setup(t);
+  const receipt = await preview("anchor\n" + "body\n".repeat(120));
+  const message = { role: "toolResult", isError: false, content: receipt.content };
+  const original = reference(message.content[0].text);
+  const projected = (msg = message) => hooks.context({ messages: [msg] }).messages[0].content[0].text;
+  const alias = reference(projected());
+  assert.match(alias, /^pi\/terminal-output\/result-[a-f0-9]{16}\.txt$/);
+  assert.equal(reference(projected()), alias);
+  assert.equal(reference(message.content[0].text), original);
+  assert.match(original, /business-tool-[a-f0-9]{64}\.txt$/);
+  assert.match(await lookup("read", alias), /^anchor/);
+  assert.match(await lookup("grep", alias, { pattern: "anchor" }), /:1:anchor/);
+  assert.match(await lookup("read", original), /^anchor/);
+  await assert.rejects(lookup("read", alias.slice(0, -6) + ".txt"), /regular tool/);
+  await assert.rejects(lookup("read", alias + "/../session.jsonl"), /regular tool/);
+  const other = await setup(t);
+  await assert.rejects(other.lookup("read", alias), /regular tool/);
+  const collision = original.slice(0, -52) + "f".repeat(48) + ".txt";
+  const block = { ...message.content[0], text: message.content[0].text.replace(original, collision) };
+  assert.equal(reference(projected({ ...message, content: [block] })), collision);
+  assert.match(await lookup("read", alias), /^anchor/);
 });
 
 test("native terminal spill retains the beginning, the failure and the actual complete log", async t => {

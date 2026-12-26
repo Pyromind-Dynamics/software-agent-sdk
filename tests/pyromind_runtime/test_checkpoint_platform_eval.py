@@ -1,7 +1,10 @@
 import hashlib
 import json
+import subprocess
+import sys
 import urllib.error
 from io import BytesIO
+from threading import Barrier
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -18,6 +21,7 @@ from pyromind_common.platform.checkpoint_graph import (
     CheckpointProducer,
     checkpoint_producer,
 )
+from pyromind_common.platform.evaluation_assets import COPY_EVALUATION_ASSETS
 from pyromind_common.platform.evaluation_html import (
     InvalidEvaluationHtml,
     render_evaluation,
@@ -143,6 +147,177 @@ def test_frozen_checkpoint_reserves_context_for_inputs(environment, descriptor, 
         assert "max_model_len" not in job.request.model_dump()
 
 
+def test_optional_timing_lookup_skips_transport_retries_on_this_call_only(monkeypatch):
+    from pyromind_sdk.client.studio import StudioClient
+
+    from pyromind_common.platform.evaluation_timing import read_task_timings
+
+    # Exercise the SDK's actual get_task and get wrappers without a network.
+    client = Mock()
+    studio = client.studio = object.__new__(StudioClient)
+    studio.timeout = 30
+    send = Mock(
+        return_value={
+            "success": True,
+            "data": {
+                "task_id": "7",
+                "name": "eval",
+                "status": "Succeeded",
+                "user_id": "u",
+                "started_at": "2026-01-01T00:00:00Z",
+                "finished_at": "2026-01-01T00:00:31Z",
+            },
+        }
+    )
+    timeouts = []
+
+    def request(self, *args, **kwargs):
+        timeouts.append(self.timeout)
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(StudioClient, "_request", request)
+    run = {"id": 4, "task_id": "7", "user_id": "u"}
+    assert read_task_timings(client, {"run_id": 4, "task_id": 7}, run) == {
+        "task": 31000
+    }
+    assert send.call_count == 1 and send.call_args.kwargs.get("retry") is False
+    assert timeouts == [2]
+    assert studio.timeout == 30
+    studio.get_task("7")
+    assert send.call_count == 2 and "retry" not in send.call_args.kwargs
+    assert timeouts == [2, 30]
+
+
+def test_request_counts_ignore_broken_or_untrusted_counters():
+    from pyromind_common.platform.evaluation_jobs import evaluation_request_counts
+
+    good = {"samples": 20, "retried_samples": 1, "retries": 3, "rate_limited": 2}
+    assert evaluation_request_counts({**good, "secret": 4}, 20) == good
+    assert evaluation_request_counts(good, 21) == {}
+    for bad in (
+        None,
+        [],
+        {},
+        {"retries": True},
+        {"retries": 0},
+        {"rate_limited": -1},
+        {"samples": 0},
+        {"retried_samples": 3_000_000},
+        {"retried_samples": 0},
+        {"rate_limited": 4},
+        {"retries": 11},
+    ):
+        assert not evaluation_request_counts(
+            {**good, **bad} if bad and isinstance(bad, dict) else bad
+        )
+
+
+def test_eval_platform_timings_use_only_the_current_runs_completed_nodes():
+    from pyromind_sdk.client.models import TrainingTaskResponse
+
+    from pyromind_common.platform.evaluation_timing import read_task_timings
+
+    def stamp(seconds):
+        return f"2026-01-01T00:00:{seconds:02}Z"
+
+    def node(code, start, end):
+        return {
+            "node_id": int(code),
+            "task_id": 77,
+            "node_code": code,
+            "node_name": "untrusted text",
+            "status": "Succeeded",
+            "started_at": stamp(start),
+            "finished_at": stamp(end),
+        }
+
+    payload = dict(
+        task_id="77",
+        name="private",
+        user_id="u",
+        status="Succeeded",
+        started_at=stamp(2),
+        finished_at=stamp(34),
+        nodes=[node("18", 3, 18), node("10", 22, 32)],
+    )
+    receipt = {
+        "run_id": 12,
+        "task_id": 77,
+        "platform_user_id": "u",
+        "submitted_at": 1767225600.0,
+        "execution_timings_ms": {"completion_observed": 37812},
+    }
+    run = {"id": 12, "task_id": 77, "user_id": "u"}
+    client = Mock()
+    client.studio.timeout = 30
+    client.studio.get_task.return_value = TrainingTaskResponse.model_validate(payload)
+    assert read_task_timings(client, receipt, run) == {
+        "task": 32000,
+        "node_18": 15000,
+        "node_10": 10000,
+        "node_18_to_10": 4000,
+        "finish_to_observed": 3812,
+    }
+    assert client.studio.timeout == 30
+    client.studio.get_task.assert_called_once_with("77")
+    for change in (
+        {"id": 9},
+        {"task_id": "../foreign"},
+        {"task_id": 78},
+        {"user_id": "foreign"},
+    ):
+        assert read_task_timings(client, receipt, {**run, **change}) == {}
+    client.studio.get_task.assert_called_once()
+    for change in (
+        {"task_id": "1"},
+        {"status": "Running"},
+        {"user_id": "foreign"},
+        {"started_at": stamp(46)},
+    ):
+        client.studio.get_task.return_value = TrainingTaskResponse(
+            **{**payload, **change}
+        )
+        assert read_task_timings(client, receipt, run) == {}
+    for nodes in ([node("18", 5, 4)], [node("18", 1, 31)], [node("18", 3, 22)] * 2, []):
+        client.studio.get_task.return_value = TrainingTaskResponse(
+            **{**payload, "nodes": nodes}
+        )
+        assert read_task_timings(client, receipt, run) == {
+            "task": 32000,
+            "finish_to_observed": 3812,
+        }
+    client.studio.get_task.side_effect = PyroMindAPIError("private", status_code=403)
+    assert read_task_timings(client, receipt, run) == {}
+
+
+def test_worker_envelope_rejects_clock_skew_and_preserves_first_observation():
+    from pyromind_common.platform.evaluation_jobs import (
+        _observe_run_time,
+        _worker_envelope,
+    )
+
+    receipt = {"submitted_at": 100}
+    with patch("time.time", return_value=116):
+        _observe_run_time(receipt, "first_running_observed")
+    with patch("time.time", return_value=140):
+        _observe_run_time(receipt, "first_running_observed")
+        _observe_run_time(receipt, "completion_observed")
+    assert receipt["execution_timings_ms"] == {
+        "first_running_observed": 16000,
+        "completion_observed": 40000,
+    }
+    timings = {"total": 15000}
+    assert _worker_envelope(receipt, {"worker_started_at_ms": 122000}, timings) == {
+        "submit_to_worker": 22000,
+        "worker_end_to_completion_observed": 3000,
+    }
+    for invalid in (-1, True, 99999, 126000, "120000", None):
+        assert (
+            _worker_envelope(receipt, {"worker_started_at_ms": invalid}, timings) == {}
+        )
+    assert not _worker_envelope({}, {}, {})
+
+
 def test_script_scope_and_submission_recovery(environment):
     request, storage, create, client = environment
     work = create(request)
@@ -152,6 +327,18 @@ def test_script_scope_and_submission_recovery(environment):
     assert not work.restore_script()
     state = work.submit(client, "print('score')")
     assert state["job_id"] == 31
+    assert set(state["submission_timings_ms"]) == {
+        "script_binding",
+        "gpu_check",
+        "input_binding",
+        "placeholder_browser",
+        "placeholder_write",
+        "create_job",
+        "create_run",
+    }
+    assert all(
+        type(v) is int and v >= 0 for v in state["submission_timings_ms"].values()
+    )
     assert state["run_id"] == 8 and state["workflow_id"] is None
     assert work.submit(client, None) == state
     client.evaluations.create_run.assert_called_once()
@@ -434,6 +621,85 @@ def test_tokenizer_service_failure_requires_model_preparation(managed):
     assert can_repair_evaluation(row, model_preparation=managed)
 
 
+@pytest.mark.parametrize("mode", ["ok", "mismatch", "unavailable", "deferred"])
+def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
+    from threading import Event
+
+    request, storage, create, client = environment
+    data = json.dumps({"dataset_path": request.sample_data})
+    work = create(request.model_copy(update={"sample_data": data}))
+    storage["/data/valid.jsonl"] = b'{"id":"a"}\n'
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)"
+    )
+    work.submit(client, source, require_sample_loader=True)
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    prefix = "/evaluations/output/runs/8"
+    storage[prefix + "/.runner/config.json"] = json.dumps(
+        {"run_id": 8, "extra_params": {"model_path": request.model_path}}
+    ).encode()
+    storage[prefix + "/metrics.json"] = b'{"accuracy":0.7}'
+    storage[prefix + "/.runner/result.json"] = (
+        b'{"num_samples":1,"predictions_path":"predictions.jsonl"}'
+    )
+    storage[prefix + "/predictions.jsonl"] = (
+        b'{"id":"b"}' if mode == "mismatch" else b'{"id":"a"}'
+    )
+    old = storage.read
+    started, proof = Event(), Event()
+    browser = Mock(return_value={"engine": "chromium", "sample_count": 1})
+
+    def read(path):
+        if path.endswith("/.runner/result.json") and mode != "deferred":
+            assert started.wait(3), "trajectory fetch was serialized after scoring"
+        return old(path)
+
+    def preview(run_id):
+        assert run_id == 8
+        started.set()
+        if mode != "mismatch":
+            assert proof.wait(3), "a slow preview delayed release of the next model"
+            assert work.read()["scoring_verified"]
+        browser.assert_not_called()
+        client.evaluations.update_job.assert_not_called()
+        if mode == "unavailable":
+            raise PyroMindAPIError("temporary read failure", status_code=503)
+        return {"atifs": [{"atif": {"steps": []}}]}
+
+    def status(receipt):
+        if receipt.get("scoring_verified"):
+            proof.set()
+
+    monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+    monkeypatch.setattr(storage, "read", read)
+    client.evaluations.read_atifs.side_effect = preview
+    result = work.inspect(
+        client,
+        validate_html=browser,
+        status_changed=status,
+        defer_report=mode == "deferred",
+    )
+    assert client.evaluations.read_atifs.call_count == (0 if mode == "deferred" else 1)
+    assert proof.is_set() == (mode != "mismatch")
+    if mode == "ok":
+        assert result["phase"] == "report_ready"
+        assert result["report_timings_ms"]["atif_read_total"] >= 0
+        browser.assert_called_once()
+    else:
+        assert result["phase"] == ("failed" if mode == "mismatch" else "waiting_report")
+        assert "/evaluations/reports/run-8/report.html" not in storage
+        client.evaluations.update_job.assert_not_called()
+        browser.assert_not_called()
+    if mode == "unavailable":
+        assert result["phase"] == "waiting_report" and result["http_status"] == 503
+        assert work.read()["scoring_verified"]
+
+
 def test_incomplete_dataset_result_is_not_published_and_can_be_repaired(environment):
     request, storage, create, client = environment
     bound_input = json.dumps({"dataset": {"path": request.sample_data, "records": 100}})
@@ -456,7 +722,10 @@ def test_incomplete_dataset_result_is_not_published_and_can_be_repaired(environm
 
 
 @pytest.mark.parametrize("last_id", ["two", "example"])
-def test_platform_predictions_match_the_bound_storage_sample_ids(environment, last_id):
+@pytest.mark.parametrize("parallel", [False, True])
+def test_platform_predictions_match_the_bound_storage_sample_ids(
+    environment, last_id, parallel, monkeypatch
+):
     request, storage, create, client = environment
     input_data = json.dumps(
         {
@@ -483,7 +752,10 @@ def test_platform_predictions_match_the_bound_storage_sample_ids(environment, la
     }
     client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
     storage["/evaluations/output/runs/8/.runner/result.json"] = (
-        b'{"num_samples":2,"predictions_path":"predictions.jsonl"}'
+        b'{"num_samples":2,"predictions_path":"predictions.jsonl",'
+        b'"request_counts":{"samples":2,"retried_samples":1,"retries":1,"rate_limited":0,"secret":1},'
+        b'"worker_timings_ms":{"model_lookup":14,"inference":"token","first_response":false,'
+        b'"total":-1,"media_drain":100000000000,"private":"ignore"}}'
     )
     storage["/evaluations/output/runs/8/predictions.jsonl"] = (
         '{"id":"one"}\n' + json.dumps({"id": last_id}) + "\n"
@@ -493,11 +765,32 @@ def test_platform_predictions_match_the_bound_storage_sample_ids(environment, la
         {"run_id": 8, "extra_params": {"model_path": request.model_path}}
     ).encode()
     storage["/evaluations/output/runs/8/metrics.json"] = b'{"accuracy":0.6}'
+    if parallel:
+        original = storage.read
+        readers = Barrier(3, timeout=4)
+
+        def concurrent(path):
+            if path.endswith(("/predictions.jsonl", "/config.json", "/metrics.json")):
+                readers.wait()
+            return original(path)
+
+        monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+        monkeypatch.setattr(storage, "read", concurrent)
     result = work.inspect(client, defer_report=True)
 
     if last_id == "two":
         assert result["phase"] == "waiting_report"
         assert work.read()["scoring_verified"] and result["verified_sample_ids_sha256"]
+        assert result["worker_timings_ms"] == {"model_lookup": 14}
+        assert result["request_counts"] == {
+            "samples": 2,
+            "retried_samples": 1,
+            "retries": 1,
+            "rate_limited": 0,
+        }
+        assert not {"worker_timings_ms", "request_counts"}.intersection(
+            result["scoring_proof"]
+        )
         client.evaluations.update_job.assert_not_called()
         result = work.inspect(client, defer_report=True)
         client.evaluations.update_job.assert_called_once()
@@ -1164,6 +1457,115 @@ def test_legacy_pcb_chat_selects_multimodal_report_before_browser_validation(
         client.evaluations.update_job.call_args.args[1]["html_template"]
         == generated.hosted
     )
+
+
+def test_copy_report_assets_preserves_collisions_and_retries(tmp_path):
+    root = tmp_path / "mount"
+    root.mkdir()
+    (root / "a").write_bytes(b"a")
+    (root / "b").write_bytes(b"b")
+    (root / "link").symlink_to(root / "b")
+    (root / "outside").symlink_to(tmp_path)
+    base = "/evaluations/reports/run-1"
+
+    def copy(files):
+        return json.loads(
+            subprocess.check_output(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    COPY_EVALUATION_ASSETS,
+                    str(root),
+                    json.dumps(files),
+                ]
+            )
+        )
+
+    files = {
+        "/b": base + "/b",
+        "/a": base + "/a",
+        "/missing": base + "/c",
+        "/link": base + "/link",
+        "/outside/a": base + "/out",
+        "/evaluations/reports/run-1/../a": base + "/other",
+    }
+    assert copy(files) == ["/b", "/a"]
+    dest = root / base.lstrip("/")
+    existing = (dest / "b").stat().st_ino
+    (root / "missing").write_bytes(b"c")
+    assert copy(files) == ["/b", "/a", "/missing"]
+    assert (dest / "b").stat().st_ino == existing
+    assert sorted(p.name for p in dest.iterdir()) == ["a", "b", "c"]
+    assert copy({"/a": base + "/x", "/b": base + "/x", base + "/x": base + "/y"}) == [
+        "/a",
+        "/b",
+        base + "/x",
+    ]
+    assert (dest / "y").read_bytes() == b"b"
+
+
+@pytest.mark.parametrize("failure", [None, "metrics.json", "atifs.json"])
+def test_concurrent_score_reads_and_report_uploads_still_gate_html(
+    environment, monkeypatch, failure
+):
+    request, storage, create, client = environment
+    work = create(request)
+    work.submit(client, "pass")
+    client.evaluations.get_run.return_value = {
+        "task_status": "Succeeded",
+        "live": False,
+    }
+    client.evaluations.read_atifs.return_value = {"atifs": [{"atif": {"steps": []}}]}
+    prefix = "/evaluations/output/runs/8"
+    storage[prefix + "/.runner/config.json"] = json.dumps(
+        {"run_id": 8, "extra_params": {"model_path": request.model_path}}
+    ).encode()
+    storage[prefix + "/metrics.json"] = b'{"accuracy":0.6}'
+    read, write = storage.read, storage.write
+    readers, writers = Barrier(2, timeout=4), Barrier(2, timeout=4)
+    output = "/evaluations/reports/run-8/"
+
+    def concurrent_read(path):
+        if path.endswith(("/config.json", "/metrics.json")):
+            readers.wait()
+        return read(path)
+
+    def concurrent_write(path, data):
+        if path.endswith(("/metrics.json", "/atifs.json")):
+            writers.wait()
+            if failure and path.endswith(failure):
+                raise EvaluationStorageUnavailableError("write failed")
+        if path.endswith("/report.html"):
+            assert (
+                output + "metrics.json" in storage and output + "atifs.json" in storage
+            )
+        write(path, data)
+
+    monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+    monkeypatch.setattr(storage, "read", concurrent_read)
+    monkeypatch.setattr(storage, "write", concurrent_write)
+    validate = Mock(return_value={"engine": "chromium", "sample_count": 1})
+    result = work.inspect(client, validate_html=validate)
+    if failure:
+        assert (
+            result["phase"] == "waiting_report"
+            and output + "report.html" not in storage
+        )
+        client.evaluations.update_job.assert_not_called()
+        failure = None
+        result = work.inspect(client, validate_html=validate)
+    client.evaluations.update_job.assert_called_once()
+    assert result["phase"] == "report_ready" and output + "report.html" in storage
+    assert set(result["report_timings_ms"]) == {
+        "atif_fetch",
+        "asset_copy",
+        "render",
+        "browser_validation",
+        "storage_write",
+        "platform_update",
+    }
+    assert all(type(v) is int and v >= 0 for v in result["report_timings_ms"].values())
 
 
 def test_report_asset_copy_keeps_the_completed_batch_after_a_transport_error():
@@ -1918,6 +2320,60 @@ def test_checkpoint_watch_is_idempotent_and_skips_bad_manifests(tmp_path):
     assert missing["receipt"]["error"] == "Saved checkpoint disappeared before Eval"
 
 
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_remote_manifest_reads_overlap_but_reconcile_in_order(
+    tmp_path, monkeypatch, unavailable
+):
+    store = CheckpointEvaluations(tmp_path)
+    storage = Storage()
+    scope = dict(owner="u", conversation="c", project="p", route="r")
+    store.watch(
+        **scope,
+        training_run="train",
+        training_node="sft",
+        directory="/workspace/run",
+        config=dict(
+            training_run="train",
+            node_id="eval",
+            recipe="fixed",
+            rubric="json",
+            sample_data="/workspace/data.jsonl",
+            gpu_product="NVIDIA-H20",
+        ),
+    )
+    [watch] = store.watches("u", "r", conversation="c")
+    barrier = Barrier(3, timeout=4)
+
+    def read(path):
+        step = int(path.split("/")[2].split("-")[1])
+        assert path == f"/run/checkpoint-{step}/checkpoint-ready.json"
+        barrier.wait()
+        if step == 1 and unavailable:
+            raise EvaluationStorageUnavailableError("temporary", retryable=True)
+        checkpoint = f"/workspace/run/checkpoint-{step}"
+        return json.dumps(
+            dict(
+                training_run="train",
+                training_node="sft",
+                step=step,
+                checkpoint=checkpoint,
+                model_path=checkpoint,
+            )
+        ).encode()
+
+    monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+    monkeypatch.setattr(storage, "read", read)
+    if unavailable:
+        with pytest.raises(EvaluationStorageUnavailableError):
+            refresh_watch(store, watch, storage, steps={1, 2, 3})
+    else:
+        assert not refresh_watch(store, watch, storage, steps={1, 2, 3})
+    assert [r["step"] for r in store.attempts(**scope)] == (
+        [2, 3] if unavailable else [1, 2, 3]
+    )
+    assert store.summary(watch) is None
+
+
 @pytest.mark.parametrize("kind", ["full", "lora"])
 def test_native_checkpoint_starts_each_evaluation_after_its_own_model_is_ready(
     tmp_path, kind
@@ -2272,6 +2728,49 @@ def test_approved_checkpoint_order_overrides_scorer_order(tmp_path):
     assert not ledger.has_active_attempts(**scope)
 
 
+def test_signed_nested_ranking_reports_measured_zero_init_without_inverting(
+    environment,
+):
+    _, storage, _, _ = environment
+    watch = {"training_run": "train", "config": {"node_id": "eval"}}
+    winner = {
+        "attempt_id": "a",
+        "status": "completed",
+        "step": 42,
+        "model_path": "/model",
+        "checkpoint": "/checkpoint",
+        "metrics": {"num_samples": 225, "defect": {"error_rate": 0.02}},
+        "script_sha256": "a" * 64,
+        "dataset_sha256": "b" * 64,
+        "verified_sample_ids_sha256": "c" * 64,
+    }
+    replay = {
+        "scoring_status": "scored",
+        "scoring_source": "checkpoint_replay",
+        "script_sha256": "a" * 64,
+        "dataset_sha256": "b" * 64,
+        "sample_ids_sha256": "c" * 64,
+        "num_samples": 225,
+        "metrics": [{"label": "defect.error_rate", "value": 0.0}],
+    }
+    result = {"selected_step": 42, "summary": "ready", "findings": ["original"]}
+    report = deliver_checkpoint_comparison(
+        storage,
+        watch,
+        [winner],
+        result,
+        approved_order=["-defect.error_rate"],
+        baseline=replay,
+    )
+    assert report["findings"] == [
+        "用本轮评分脚本复算了 Init 保存的 225 条预测。"
+        "基模的 defect.error_rate 为 0.00%，第 42 步为 2.00%。",
+        "original",
+    ]
+    assert json.loads(storage[report["path"]])["findings"] == report["findings"]
+    assert result["findings"] == ["original"]
+
+
 def test_approved_checkpoint_ranking_minimizes_error_rate():
     reports = [
         {
@@ -2518,9 +3017,17 @@ def test_lora_merge_reuses_task_and_checks_deployable_output(
     assert config["model_path"] == "/workspace/base"
     assert config["lora_path"] == "/workspace/train/checkpoint-36"
     assert config["model_type"] == loader
+    client.studio.get_task.return_value = SimpleNamespace(
+        status="Running",
+        created_at="2026-12-26T08:10:00Z",
+        started_at="2026-12-26T08:11:00Z",
+        metadata={"unrelated": 123},
+    )
     assert prepare() is None
     model = config["output_path"]
-    client.studio.get_task.return_value = SimpleNamespace(status="Succeeded")
+    client.studio.get_task.return_value = SimpleNamespace(
+        status="Succeeded", completed_at="2026-12-26T08:12:00Z"
+    )
     client.studio.get_node_output.return_value = {
         "exit_code": "0",
         "parameters": [{"name": "merged_model_path", "value": model}],
@@ -2529,7 +3036,146 @@ def test_lora_merge_reuses_task_and_checks_deployable_output(
     assert prepare() is None
     storage.write(model.removeprefix("/workspace") + "/model.safetensors", b"weights")
     assert prepare() == prepare() == model
+    [receipt] = tmp_path.glob("*.json")
+    assert json.loads(receipt.read_bytes()) == {
+        "task_id": "1678",
+        "status": "succeeded",
+        "ready": True,
+        "created_at": "2026-12-26T08:10:00Z",
+        "started_at": "2026-12-26T08:11:00Z",
+        "completed_at": "2026-12-26T08:12:00Z",
+    }
     client.studio.create.assert_called_once()
+
+
+def test_remote_adapter_checks_overlap_but_still_require_output(
+    tmp_path, monkeypatch, checkpoint_merge_node_schema
+):
+    from pyromind_runtime.application.checkpoint_ready import _native_checkpoint
+
+    client, storage = Mock(), Storage()
+    client.studio.get_node_info.return_value = checkpoint_merge_node_schema
+    client.studio.create.return_value = SimpleNamespace(task_id="51")
+    producer = CheckpointProducer(
+        "/workspace/train", "lora", "/workspace/base", "qwen3vl"
+    )
+    ctx = RequestContext(user_id="owner", x_cluster="route")
+    path = "/train/checkpoint-15"
+    storage[path + "/adapter_config.json"] = b"{}"
+    storage[path + "/adapter_model.safetensors"] = b"weights"
+    storage[path + "/trainer_state.json"] = b'{"global_step":15}'
+    listing, read = storage.list, storage.read
+    native, merged = Barrier(2, timeout=3), Barrier(2, timeout=3)
+
+    def wait_list(location):
+        if location == path:
+            native.wait()
+        elif "/merged-model-" in location:
+            merged.wait()
+        return listing(location)
+
+    def read_state(location):
+        if location.endswith("/trainer_state.json"):
+            native.wait()
+        return read(location)
+
+    def prepare(ck, _step):
+        return checkpoint_merge.prepare_checkpoint_adapter(
+            client,
+            ctx,
+            storage,
+            tmp_path,
+            producer,
+            training_task="23",
+            checkpoint=ck,
+            gpu_product="GPU",
+        )
+
+    monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+    monkeypatch.setattr(storage, "list", wait_list)
+    monkeypatch.setattr(storage, "read", read_state)
+
+    def probe():
+        return _native_checkpoint(
+            storage,
+            {"training_run": "run", "training_node": "sft"},
+            producer,
+            path,
+            15,
+            prepare,
+        )
+
+    assert probe() is None
+    task = client.studio.create.call_args.args[0]
+    model = task.workflow["nodes"][0]["data"]["config"]["output_path"]
+    client.studio.get_task.return_value = SimpleNamespace(status="Succeeded")
+    storage[model.removeprefix("/workspace") + "/config.json"] = b"{}"
+    storage[model.removeprefix("/workspace") + "/model.safetensors"] = b"weights"
+    returned = model + "-other"
+
+    def output(*_):
+        merged.wait()
+        return {"parameters": [{"name": "merged_model_path", "value": returned}]}
+
+    client.studio.get_node_output.side_effect = output
+    assert probe() is None
+    returned = model
+    verified = probe()
+    assert verified is not None and verified["model_path"] == model
+    client.studio.create.assert_called_once()
+
+
+def test_lora_merge_poll_only_skips_file_checks_for_its_own_live_task(tmp_path):
+    from functools import cache
+
+    context = RequestContext(user_id="owner", profile_id="echomind", x_cluster="east")
+    checkpoint = "/workspace/run/checkpoint-36"
+    api = Mock()
+
+    def pending(task="54", lookup=None):
+        return checkpoint_merge.checkpoint_merge_pending(
+            context, tmp_path, task, checkpoint, lookup or api.studio.get_task
+        )
+
+    assert not pending()
+    key = hashlib.sha256(f"east:54:{checkpoint}".encode()).hexdigest()
+    path = tmp_path / f"{key}.json"
+    path.write_text('{"creating":true}')
+    assert not pending()
+    path.write_text('{"task_id":"merge"}')
+    assert not pending("other")
+    api.studio.get_task.assert_not_called()
+    for status in ("Pending", "Running"):
+        api.studio.get_task.return_value = SimpleNamespace(
+            status=status, created_at="2026-12-26T08:11:00Z"
+        )
+        assert pending()
+        assert json.loads(path.read_bytes())["status"] == status.lower()
+    api.studio.get_task.return_value = SimpleNamespace(status="Succeeded")
+    api.studio.get_task.reset_mock()
+    lookup = cache(api.studio.get_task)
+    assert not pending(lookup=lookup)
+    api.studio.get_node_output.return_value = {}
+    assert (
+        checkpoint_merge.prepare_checkpoint_adapter(
+            api,
+            context,
+            Storage(),
+            tmp_path,
+            CheckpointProducer("/workspace/run", "lora", "/workspace/base"),
+            training_task="54",
+            checkpoint=checkpoint,
+            gpu_product="Test GPU",
+            lookup=lookup,
+        )
+        is None
+    )
+    api.studio.get_task.assert_called_once_with("merge")
+    assert not json.loads(path.read_bytes()).get("ready")
+    for status in ("Failed", "Cancelled", "Unknown"):
+        api.studio.get_task.return_value = SimpleNamespace(status=status)
+        assert not pending()
+    api.studio.create.assert_not_called()
 
 
 def test_lora_merge_retry_creates_a_separate_task_after_confirmed_failure(
@@ -3026,6 +3672,81 @@ def test_frozen_worker_before_label_mapping_stays_pinned(
         fresh.restore_script()
 
 
+def test_preflight_preserves_embedded_loader_across_host_update(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    source = """def main(path):
+    config = echomind_read_runner_config(path)
+    samples = echomind_load_samples(config["sample_data"])
+    return echomind_openai_endpoint(config), samples
+"""
+    current = executable_evaluation_script(source, require_sample_loader=True)
+    approved = current.replace(
+        "def echomind_load_samples(", "def echomind_load_samples(\n    ", 1
+    )
+    assert approved != current
+    checksum = hashlib.sha256(approved.encode()).hexdigest()
+    client.get_gpu_info.return_value = []
+    result = work.submit(
+        client,
+        approved,
+        use_repair_script=True,
+        require_sample_loader=True,
+        preflight={"script_sha256": checksum},
+    )
+    assert result["reason"] == "gpu_unavailable"
+    assert work.script.read_text() == approved
+    assert (
+        storage[f"{work.storage_root}/versions/{checksum}/score.py"]
+        == approved.encode()
+    )
+    client.evaluations.create_job.assert_not_called()
+
+
+def test_preflight_rejects_changed_worker_before_touching_shared_version(environment):
+    request, storage, create, client = environment
+    work = create(request)
+    approved = "print('approved')"
+    alias = f"{work.storage_root}/score.py"
+    storage[alias] = approved.encode()
+    with pytest.raises(InvalidEvaluationScript, match="preflight version"):
+        work.submit(
+            client,
+            "print('unexpected')",
+            use_repair_script=True,
+            preflight={"script_sha256": hashlib.sha256(approved.encode()).hexdigest()},
+        )
+    assert not work.script.exists()
+    assert storage == {alias: approved.encode()}
+    client.get_gpu_info.assert_not_called()
+    client.evaluations.create_job.assert_not_called()
+
+
+def test_preflight_pilot_writes_both_copies_without_reading_unusable_alias(
+    environment, monkeypatch
+):
+    request, storage, create, client = environment
+    work = create(request)
+    approved = "print('approved')"
+    checksum = hashlib.sha256(approved.encode()).hexdigest()
+    client.get_gpu_info.return_value = []
+    monkeypatch.setattr(storage, "read", Mock(side_effect=AssertionError))
+    result = work.submit(
+        client,
+        approved,
+        use_repair_script=True,
+        preflight={"script_sha256": checksum},
+    )
+    assert result["reason"] == "gpu_unavailable"
+    assert work.script.read_text() == approved
+    assert storage[f"{work.storage_root}/score.py"] == approved.encode()
+    assert (
+        storage[f"{work.storage_root}/versions/{checksum}/score.py"]
+        == approved.encode()
+    )
+    client.evaluations.create_job.assert_not_called()
+
+
 def test_verified_scorer_ignores_unverified_edits_and_fails_closed(environment):
     request, storage, create, client = environment
     first = create(request)
@@ -3299,6 +4020,122 @@ def test_checkpoint_options_apply_controls_without_changing_model_parameters():
     ):
         with pytest.raises(ValueError):
             echomind_checkpoint_options({"generation": {**options, **invalid}}, 10)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+@pytest.mark.parametrize("examples", [False, True])
+def test_checkpoint_overlaps_init_and_dataset_reads_only_trusting_matching_digest(
+    environment, monkeypatch, changed, examples
+):
+    from pyromind_common.platform.evaluation_jobs import read_checkpoint_inputs
+
+    request, storage, _, _ = environment
+    raw = b'{"id":"one","label":"A"}'
+    checksum = hashlib.sha256(raw).hexdigest()
+    config = "/init/config.json"
+    generation = {"max_tokens": 512}
+    baseline = {"dataset_sha256": checksum, "evaluation_config_path": config}
+    storage[config] = json.dumps(
+        {
+            "mode": "baseline_predictions",
+            "baseline_dataset_sha256": checksum,
+            "generation": generation,
+        }
+    ).encode()
+    storage["/data/valid.jsonl"] = raw + (b" " if changed else b"")
+    original = storage.read
+    readers = Barrier(2, timeout=4)
+
+    def concurrent(path):
+        readers.wait()
+        return original(path)
+
+    monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+    monkeypatch.setattr(storage, "read", concurrent)
+    identity, sample, options = read_checkpoint_inputs(
+        storage, request.sample_data, baseline, examples=examples
+    )
+    assert identity["expected_sample_count"] == 1
+    assert (identity["dataset_sha256"] == checksum) is not changed
+    assert bool(sample) is examples
+    assert options == (None if changed else generation)
+
+
+@pytest.mark.parametrize("case", ["ready", "changed", "unavailable", "busy"])
+def test_fresh_checkpoint_overlaps_input_reads_with_gpu_snapshot(
+    environment, monkeypatch, case
+):
+    request, storage, create, client = environment
+    raw = b'{"id":"one","label":"A"}'
+    checksum = hashlib.sha256(raw).hexdigest()
+    config = "/init/config.json"
+    baseline = {"dataset_sha256": checksum, "evaluation_config_path": config}
+    storage[config] = json.dumps(
+        {
+            "mode": "baseline_predictions",
+            "baseline_dataset_sha256": checksum,
+            "generation": {"max_tokens": 512},
+        }
+    ).encode()
+    storage["/data/valid.jsonl"] = raw + (b" " if case == "changed" else b"")
+    source = (
+        "config = echomind_read_runner_config('config.json')\n"
+        "rows = echomind_load_samples(config['sample_data'])\n"
+        "endpoint = echomind_openai_endpoint(config)\n"
+        "options = echomind_checkpoint_options(config, len(rows))"
+    )
+    read = storage.read
+    inputs = []
+    barrier = Barrier(3, timeout=4)
+
+    def load(path):
+        if path in {config, "/data/valid.jsonl"}:
+            inputs.append(path)
+            barrier.wait()
+            if case in ("unavailable", "busy"):
+                raise EvaluationStorageUnavailableError("unavailable")
+        return read(path)
+
+    def gpu(**kw):
+        barrier.wait()
+        return [] if case == "busy" else [SimpleNamespace(display_name="Test GPU")]
+
+    client.get_gpu_info.side_effect = gpu
+    monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
+    monkeypatch.setattr(storage, "read", load)
+    work = create(request)
+
+    def submit():
+        return work.submit(
+            client,
+            source,
+            require_sample_loader=True,
+            init_baseline=baseline,
+            verified_dataset_sha256=checksum,
+        )
+
+    if case == "changed":
+        with pytest.raises(InvalidEvaluationScript, match="dataset has changed"):
+            submit()
+    elif case == "ready":
+        result = submit()
+        assert result["run_id"] == 8
+        assert result["dataset_sha256"] == checksum
+        assert result["submission_timings_ms"]["input_read_total"] >= 0
+        assert submit() == result
+        client.evaluations.create_job.assert_called_once()
+        client.evaluations.create_run.assert_called_once()
+    elif case == "unavailable":
+        assert submit()["reason"] == "The bound evaluation dataset is unavailable"
+    else:
+        assert submit()["reason"] == "gpu_unavailable"
+        client.get_gpu_info.side_effect = None
+        client.get_gpu_info.return_value = []
+        assert submit()["reason"] == "gpu_unavailable"
+    if case != "ready":
+        client.evaluations.create_job.assert_not_called()
+        client.evaluations.create_run.assert_not_called()
+    assert sorted(inputs) == ["/data/valid.jsonl", config]
 
 
 def test_checkpoint_never_guesses_init_generation(environment):
@@ -3697,6 +4534,29 @@ def test_numbered_xyxy_runner_and_repair_round_trip():
         )
     )
     assert parse("无缺陷模板\n", *args) == ([], True, [])
+    # A scorer may need per-line errors to account for malformed predictions.
+    third = "2. open xyxy=[186.00,401,227,428]"
+    fourth = "3. pin-hole xyxy=[567,320,598,347]"
+    assert parse(third + "\n" + fourth, *args, first_index=2) == parse(gold, *args)
+    for position, line in enumerate((third, fourth), start=2):
+        assert parse(line, *args, first_index=position) == (
+            [parse(gold, *args)[0][position - 2]],
+            False,
+            [],
+        )
+    for invalid in (-1, True, 1.0, "2"):
+        with pytest.raises(ValueError, match="first_index"):
+            parse(third, *args, first_index=invalid)
+    assert parse(third, *args)[2] == [
+        {"line": 1, "reason": "incorrect_sequence_number"}
+    ]
+    assert parse(fourth, *args, first_index=2)[2] == [
+        {"line": 1, "reason": "incorrect_sequence_number"}
+    ]
+    assert parse(third + "\nbad\n" + fourth, *args, first_index=2)[2] == [
+        {"line": 2, "reason": "invalid_line"},
+        {"line": 3, "reason": "incorrect_sequence_number"},
+    ]
     assert (
         parse(gold, *args, first_index=1)[2][0]["reason"] == "incorrect_sequence_number"
     )
@@ -3777,13 +4637,35 @@ def test_scored_run_unblocks_queue_before_atif_preview(environment, code):
     work.submit(client, source, require_sample_loader=True)
     first = work.inspect(client, defer_report=True)
     assert first["phase"] == "waiting_report" and first["scoring_verified"]
+    proof = first["scoring_proof"]
+    assert proof["execution"]["model_path"] == request.model_path
+    assert proof["sample_ids_sha256"] == first["expected_sample_ids_sha256"]
+    assert proof["metrics_sha256"] and proof["verified_at"]
+    read = storage.read
+    storage.read = Mock(side_effect=EvaluationStorageAuthenticationError("expired"))
+    try:
+        blocked = work.inspect(client, defer_report=True)
+        assert blocked["phase"] == "waiting_report"
+        assert blocked["scoring_verified"] and work.read()["scoring_proof"] == proof
+    finally:
+        storage.read = read
     client.evaluations.read_atifs.assert_not_called()
-    result = work.inspect(client, defer_report=True)
+    browser = Mock(return_value={"engine": "chromium", "sample_count": 8})
+    result = work.inspect(client, defer_report=True, validate_html=browser)
+    candidate = browser.call_args.args[0]
+    assert candidate.scored_sample_count == 51
+    assert len(candidate.records) == 8
     assert result["phase"] == "report_ready"
     assert result["atif_source"] == "verified_run_storage"
     assert len(result["atif_paths"]) == 8
     assert result["aggregate_metrics"]["num_samples"] == 51
     assert result["verified_sample_ids_sha256"]
+    assert result["scoring_proof"] == proof
+    work.receipt.write_text(json.dumps(first))
+    storage[root + "metrics.json"] = b'{"accuracy":0.8}'
+    revoked = work.inspect(client)
+    assert revoked["result_validation_failed"]
+    assert "scoring_verified" not in revoked and "scoring_proof" not in revoked
     client.evaluations.create_run.assert_called_once()
 
 
@@ -3839,3 +4721,179 @@ def test_baseline_exception_does_not_relax_checkpoint_identity(environment):
     ):
         with pytest.raises(ValueError):
             validate_inference_metrics(bad, request)
+
+
+def test_frozen_preflight_has_no_inference_and_validates_all_cases(
+    frozen_eval, tmp_path
+):
+    import subprocess
+    import sys
+
+    from pyromind_common.platform.frozen_checkpoint import frozen_probe_script
+
+    work, _, state, binding = frozen_eval
+    descriptor = {
+        "dataset_path": "/workspace/valid.jsonl",
+        "dataset_mapping": {
+            "id_field": "id",
+            "user_prompt_field": "user_prompt",
+            "media_field": "images",
+        },
+        "task_prompt": "Approved task",
+        "generation": {"temperature": 0, "max_tokens": 1024, "limit": 0},
+    }
+    script = tmp_path / "probe.py"
+    script.write_text(
+        frozen_probe_script(work.script.read_text(), descriptor, binding, state)
+    )
+
+    def attempt():
+        response = subprocess.run(
+            [sys.executable, "-I", str(script), "--preflight", str(tmp_path)],
+            cwd=tmp_path,
+            check=True,
+            text=True,
+            capture_output=True,
+        )
+        return json.loads(response.stdout.split("EVAL_PREFLIGHT=")[1])
+
+    result = attempt()
+    assert result["mock_scored"] == result["probe_count"] == result["sample_count"] == 2
+    (tmp_path / "frozen/reward.py").write_text("raise AssertionError()")
+    assert "member digest changed" in attempt()["error"]
+
+
+@pytest.mark.parametrize("parse", [True, False])
+def test_box_assignment_helper_preserves_worker_and_repair_round_trip(parse):
+    from pyromind_common.platform.evaluation_jobs import authored_scoring_script
+
+    source = """def main(config_path, predictions, targets):
+    config = echomind_read_runner_config(config_path)
+    samples = echomind_load_samples(config["sample_data"])
+    endpoint = echomind_openai_endpoint(config)
+    opts = echomind_checkpoint_options(config, len(samples))
+    return echomind_match_xyxy(predictions, targets, iou_threshold=0.5)
+"""
+    if parse:
+        source += """
+def parse(text):
+    return echomind_parse_numbered_xyxy(text, ("open", "short"), "empty")
+"""
+    script = executable_evaluation_script(source, require_sample_loader=True)
+    assert script.count("def echomind_match_xyxy(") == 1
+    assert script.count("def echomind_parse_numbered_xyxy(") == int(parse)
+    assert authored_scoring_script(script) == source
+    assert (
+        executable_evaluation_script(
+            script, require_sample_loader=True, replace_embedded_loader=True
+        )
+        == script
+    )
+    with pytest.raises(InvalidEvaluationScript, match="local definition"):
+        executable_evaluation_script(
+            source + "def echomind_match_xyxy(*args): pass\n",
+            require_sample_loader=True,
+        )
+    namespace = {}
+    exec(script, namespace)
+    matching = namespace["echomind_match_xyxy"]
+    a = ("c", 0, 0, 10, 10)
+    b = ("c", 5, 0, 15, 10)
+    # Greedy matching picks (0,0) and cannot assign the second prediction.
+    assert matching([("c", 0, 0, 15, 10), a], [a, b], iou_threshold=0.5) == [
+        (0, 1),
+        (1, 0),
+    ]
+    assert matching([a, a], [a], iou_threshold=1) == [(0, 0)]
+    assert matching([a], [("z", *a[1:])], iou_threshold=0.5) == []
+    assert matching([a], [("c", 0, 0, 7, 10)], iou_threshold=0.7) == [(0, 0)]
+    assert matching([a], [("c", 0, 0, 7, 10)], iou_threshold=0.7001) == []
+    assert matching([], [], iou_threshold=0.5) == []
+    for bad in (0, 1.1, float("nan"), True):
+        with pytest.raises(ValueError, match="iou_threshold"):
+            matching([], [], iou_threshold=bad)
+    for box in (("c", 0, 0, 0, 5), ("x", 0.5, 0, 1, 2), None):
+        with pytest.raises(ValueError, match="whole pixels"):
+            matching([], [box], iou_threshold=0.5)
+
+
+def test_detection_scores_use_injected_matching_and_keep_old_scripts_unchanged():
+    from pyromind_common.platform.evaluation_jobs import authored_scoring_script
+
+    source = """def main(path, cases):
+    config = echomind_read_runner_config(path)
+    samples = echomind_load_samples(config["sample_data"])
+    endpoint = echomind_openai_endpoint(config)
+    opts = echomind_checkpoint_options(config, len(samples))
+    return echomind_score_xyxy(cases, ["a", "b", "c"], iou_threshold=0.5)
+"""
+    script = executable_evaluation_script(source, require_sample_loader=True)
+    assert script.count("def echomind_score_xyxy(") == 1
+    assert script.count("def echomind_match_xyxy(") == 1
+    assert "echomind_parse_numbered_xyxy" not in script
+    assert authored_scoring_script(script) == source
+    assert (
+        executable_evaluation_script(
+            script, require_sample_loader=True, replace_embedded_loader=True
+        )
+        == script
+    )
+    legacy = executable_evaluation_script(
+        source.replace(
+            'echomind_score_xyxy(cases, ["a", "b", "c"]', "echomind_match_xyxy([], []"
+        ),
+        require_sample_loader=True,
+    )
+    assert "echomind_score_xyxy" not in legacy
+    for symbol in ("echomind_score_xyxy", "echomind_match_xyxy"):
+        with pytest.raises(InvalidEvaluationScript, match="local definition"):
+            executable_evaluation_script(
+                source + f"def {symbol}(*args): pass\n", require_sample_loader=True
+            )
+    namespace = {}
+    exec(script, namespace)
+    score = namespace["echomind_score_xyxy"]
+    a = ("a", 0, 0, 10, 10)
+    b = ("b", 0, 0, 10, 10)
+    cases = {
+        "partial": ([a, a, b], [a, ("b", 0, 0, 5, 10)], ["b", None]),
+        "wrong": ([b], [a], []),
+        "miss": ([], [a], []),
+        "empty": ([], [], []),
+    }
+    m, rows, pairs = score(cases, ["a", "b", "c"], iou_threshold=0.5)
+    assert list(rows) == list(pairs) == list(cases)
+    assert pairs["partial"] == [(0, 0), (2, 1)]
+    assert pairs["wrong"] == []
+    assert m["tp"] == m["fn"] == 2
+    assert m["fp"] == 4
+    assert m["unclassified_fp"] == 1
+    assert m["micro_precision"] == pytest.approx(1 / 3)
+    assert m["micro_recall"] == 0.5
+    assert m["micro_f1"] == 0.4
+    assert m["per_class"]["a"]["f1"] == 0.4
+    assert m["per_class"]["b"]["fp"] == 2
+    assert not any(m["per_class"]["c"].values())
+    assert not any(rows["empty"].values())
+    assert rows["partial"]["fp"] == 3
+    assert rows["partial"]["f1"] == pytest.approx(4 / 7)
+    for name in ("tp", "fp", "fn"):
+        assert sum(v[name] for v in rows.values()) == m[name]
+        assert (
+            sum(v[name] for v in m["per_class"].values())
+            + (m["unclassified_fp"] if name == "fp" else 0)
+            == m[name]
+        )
+    for invalid in (
+        {},
+        {1: ([], [], [])},
+        {"1": ([b], [], [])},
+        {"1": ([], [b], [])},
+        {"1": ([], [], 1)},
+        {"1": ([], [], ["b"])},
+    ):
+        with pytest.raises(ValueError):
+            score(invalid, ["a"], iou_threshold=0.5)
+    for classes in ([], "abc", ["a", "a"], [1]):
+        with pytest.raises(ValueError):
+            score(cases, classes, iou_threshold=0.5)

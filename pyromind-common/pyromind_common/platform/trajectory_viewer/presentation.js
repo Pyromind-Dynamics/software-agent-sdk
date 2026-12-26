@@ -118,7 +118,7 @@
       dispose = window.TrajAnnotations.draw(slot, {
         images, reference, prediction, pairs: Array.isArray(score.pairs) ? score.pairs : [],
         lineTypes: (slot.dataset.lines || "").split(/[,\s]+/).filter(Boolean),
-        scale: Number(slot.dataset.scale || 1000), showPoints,
+        scale: Number(slot.dataset.scale), showPoints,
       });
     }
     if (images.length && !slots.some(slot => slot.dataset.eval === "comparison")) {
@@ -151,7 +151,9 @@
           break;
         }
         case "metrics":
-          breakdown(slot, score.metrics);
+          breakdown(slot, score.metrics ?? Object.fromEntries(
+            Object.entries(score).filter(([k, v]) => finite(v) && !["score", "overall_score"].includes(k))
+          ));
           if (!slot.textContent) slot.textContent = "未提供分项指标";
           break;
         default: {

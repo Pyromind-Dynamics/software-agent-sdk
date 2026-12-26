@@ -48,6 +48,21 @@ test("knowledge mirror searches never create a sandbox and reject external symli
   const result = await grep.execute("g", { path: "knowledge", pattern: "platform" }, new AbortController().signal);
   assert.match(JSON.stringify(result.content), /knowledge\/index.md:1:platform fact/);
   await assert.rejects(grep.execute("g", { path: "knowledge/escape", pattern: "read" }, new AbortController().signal), /symlink/);
+  await writeFile(join(root, "knowledge", "train.md"), "ModelTrainSFTNode(id=7)\nModelTrainSFTNode\n");
+  const args = { path: "knowledge", pattern: "ModelTrainSFTNode(", limit: 20 };
+  const found = await grep.execute("g", args);
+  assert.match(JSON.stringify(found.content), /train.md:1:ModelTrainSFTNode/);
+  assert.doesNotMatch(JSON.stringify(found.content), /train.md:2:/);
+  assert.match(JSON.stringify(found.content), /literal/);
+  const regular = await grep.execute("g", { ...args, pattern: "Model(Train|Merge)SFTNode$" });
+  assert.match(JSON.stringify(regular.content), /train.md:2:/);
+  for (const pattern of ["ModelTrainSFTNode(", "[xx"]) {
+    await assert.rejects(grep.execute("g", { ...args, pattern, literal: false }), (err: Error) => {
+      assert.match(err.message, /Invalid regular expression.*literal/);
+      assert.ok(err.message.length < 200);
+      return true;
+    });
+  }
 });
 
 test("ls accepts a Storage mount root already authorized by the path policy", async (t) => {

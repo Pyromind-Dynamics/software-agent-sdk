@@ -10,7 +10,8 @@ import os
 import re
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from importlib.metadata import version
 from inspect import getsource
 from pathlib import Path, PurePosixPath
@@ -18,7 +19,14 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from filelock import FileLock
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 from pyflakes.checker import Checker
 from pyflakes.messages import (
     UndefinedExport,
@@ -41,9 +49,11 @@ from pyromind_common.platform.evaluation_dataset_loader import (
     echomind_extract_json_object,
     echomind_generation_matches,
     echomind_load_samples,
+    echomind_match_xyxy,
     echomind_openai_endpoint,
     echomind_parse_numbered_xyxy,
     echomind_read_runner_config,
+    echomind_score_xyxy,
     echomind_split_generation,
     evaluation_sample_source,
 )
@@ -57,6 +67,7 @@ from pyromind_common.platform.evaluation_html import (
     stored_report_inputs,
     validate_report_fragment,
 )
+from pyromind_common.platform.evaluation_timing import read_task_timings
 from pyromind_common.platform.frozen_checkpoint import (
     MAX_ATIF_PREVIEW_FILES,
     frozen_checkpoint_script,
@@ -94,6 +105,17 @@ class ClusterPreflightRequest(BaseModel):
     expected_cluster: str | None = None
     wait_for_available: bool = True
     purpose: Literal["evaluation", "workflow"] = "evaluation"
+
+    @field_validator(
+        "purpose",
+        mode="before",
+        json_schema_input_type=Literal["evaluation", "workflow", "eval"],
+    )
+    @classmethod
+    def normalize_purpose(cls, value: object) -> object:
+        # The plan stage is called Eval. Canonicalize its short name before
+        # constructing the shared probe key and deciding whether to check Jobs.
+        return "evaluation" if value == "eval" else value
 
 
 class CheckpointEvalRetry(BaseModel):
@@ -394,9 +416,33 @@ def is_checkpoint_tokenizer_load_error(error: str) -> bool:
     )
 
 
+PREFLIGHT_VERSION_MISMATCH = "Scorer differs from the preflight version"
+
+
 def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool:
     """Whether a new explicit attempt can reuse the failed script for repair."""
     receipt = row["receipt"]
+    if receipt.get("failure_category") == "script_binding":
+        # An explicit retry can re-run preflight only before any platform work.
+        return (
+            row["status"] == "failed"
+            and row.get("kind") == "checkpoint"
+            and not (row.get("config") or {}).get("frozen_reward")
+            and receipt.get("phase") == "failed"
+            and receipt.get("error") == PREFLIGHT_VERSION_MISMATCH
+            and not any(
+                receipt.get(k)
+                for k in ("run_id", "job_id", "task_id", "live", "canceled")
+            )
+        )
+    if (
+        row["status"] == "failed"
+        and receipt.get("failure_category") == "script_preflight"
+        and not receipt.get("run_id")
+        and not receipt.get("job_id")
+        and receipt.get("error")
+    ):
+        return True
     # Editing the evaluation script cannot fix a tokenizer that prevents the
     # inference service from starting. Only a managed model preparation path
     # can repair this failure before the next service launch.
@@ -625,6 +671,38 @@ def _init_generation(
     return generation or None
 
 
+def read_checkpoint_inputs(
+    storage: EvaluationStorage,
+    sample_data: str,
+    baseline: dict,
+    *,
+    examples: bool = False,
+) -> tuple[dict, list[str], dict | None]:
+    """Read the two approved inputs concurrently, then bind them by digest."""
+    expected = baseline.get("dataset_sha256")
+    parallel = (
+        expected
+        and baseline.get("evaluation_config_path")
+        and getattr(storage, "parallel_evaluation_io", False) is True
+    )
+    with ThreadPoolExecutor(max_workers=1) if parallel else nullcontext() as pool:
+        config = (
+            pool.submit(_init_generation, storage, baseline, expected)
+            if pool and expected
+            else None
+        )
+        rows, raw = _mounted_evaluation_dataset(storage, sample_data)
+        identity = _sample_identity(rows, raw, None, baseline)
+        generation = None
+        if expected and identity.get("dataset_sha256") == expected:
+            generation = (
+                config.result()
+                if config
+                else _init_generation(storage, baseline, expected)
+            )
+    return identity, _sample_examples(rows) if examples else [], generation
+
+
 def source_sample_identity(
     storage: EvaluationStorage,
     sample_data: str,
@@ -708,6 +786,29 @@ def _sample_examples(rows: list[dict]) -> list[str]:
     return examples
 
 
+def _revoke_scoring(receipt: dict) -> None:
+    for field in (
+        "verified_execution",
+        "verified_sample_ids_sha256",
+        "scoring_verified",
+        "scoring_proof",
+        "platform_timings_ms",
+        "request_counts",
+    ):
+        receipt.pop(field, None)
+
+
+def _scoring_proof(receipt: dict, aggregate: dict) -> dict:
+    return {
+        "execution": receipt["verified_execution"],
+        "script_sha256": receipt.get("script_sha256"),
+        "dataset_sha256": receipt.get("dataset_sha256"),
+        "num_samples": receipt.get("expected_sample_count"),
+        "sample_ids_sha256": receipt.get("verified_sample_ids_sha256"),
+        "metrics_sha256": digest(json.dumps(aggregate, sort_keys=True)),
+    }
+
+
 def read_run_output_manifest(storage: EvaluationStorage, run_id: int) -> dict:
     try:
         manifest = json.loads(
@@ -787,6 +888,185 @@ def read_run_metrics(
     except EvaluationStorageMissingError:
         return None
     return metrics if isinstance(metrics, dict) else None
+
+
+_EVAL_TIMING_FIELDS = {
+    "submission": (
+        "script_binding",
+        "gpu_check",
+        "input_read_total",
+        "input_binding",
+        "placeholder_browser",
+        "placeholder_write",
+        "create_job",
+        "create_run",
+    ),
+    "execution": ("first_running_observed", "completion_observed"),
+    "verified": (
+        "input_validation",
+        "model_lookup",
+        "first_response",
+        "request_p50",
+        "request_p95",
+        "request_max",
+        "inference",
+        "media_drain",
+        "scoring",
+        "output",
+        "total",
+    ),
+    "envelope": ("submit_to_worker", "worker_end_to_completion_observed"),
+    "platform": ("task", "node_18", "node_10", "node_18_to_10", "finish_to_observed"),
+    "publish": (
+        "atif_fetch",
+        "atif_read_total",
+        "asset_copy",
+        "render",
+        "browser_validation",
+        "storage_write",
+        "platform_update",
+    ),
+}
+
+
+def evaluation_request_counts(
+    value: object, expected: int | None = None
+) -> dict[str, int]:
+    """Only keep complete, consistent transport totals from GT workers."""
+    fields = ("samples", "retried_samples", "retries", "rate_limited")
+    if not isinstance(value, dict) or not all(
+        type(value.get(k)) is int for k in fields
+    ):
+        return {}
+    samples, retried, retries, throttled = (value[k] for k in fields)
+    # The runner accepts at most ten retries for any one sample.
+    if (
+        samples <= 0
+        or (expected is not None and samples != expected)
+        or not 0 <= retried <= samples
+        or not retried <= retries <= 10 * retried
+        or not 0 <= throttled <= retries
+    ):
+        return {}
+    return {k: value[k] for k in fields}
+
+
+def evaluation_timings(value: object, *, phase: str = "verified") -> dict[str, int]:
+    """Only numeric stage durations may cross the runner/telemetry boundary."""
+    if not isinstance(value, dict):
+        return {}
+    return {
+        key: value[key]
+        for key in _EVAL_TIMING_FIELDS.get(phase, ())
+        if type(value.get(key)) is int and 0 <= value[key] <= 604_800_000
+    }
+
+
+def _observe_run_time(receipt: dict, event: str) -> None:
+    """First host observation after Run creation, including polling latency."""
+    created = receipt.get("submitted_at")
+    if (
+        not isinstance(created, (int, float))
+        or isinstance(created, bool)
+        or not 0 < created < 10**11
+    ):
+        return
+    elapsed = round(1000 * (time.time() - created))
+    if 0 <= elapsed <= 604_800_000:
+        receipt.setdefault("execution_timings_ms", {}).setdefault(event, elapsed)
+
+
+def _worker_envelope(receipt: dict, manifest: dict, timings: dict) -> dict[str, int]:
+    """Estimate the time outside the worker only for consistent clocks."""
+    created = receipt.get("submitted_at")
+    finished = receipt.get("execution_timings_ms", {}).get("completion_observed")
+    worker = manifest.get("worker_started_at_ms")
+    total = timings.get("total")
+    if (
+        not isinstance(created, (int, float))
+        or isinstance(created, bool)
+        or not 0 < created < 10**11
+        or type(finished) is not int
+        or not 0 <= finished <= 604_800_000
+        or type(worker) is not int
+        or type(total) is not int
+        or total < 0
+    ):
+        return {}
+    before = worker - round(1000 * created)
+    after = finished - before - total
+    if before < 0 or after < 0:
+        return {}
+    return {"submit_to_worker": before, "worker_end_to_completion_observed": after}
+
+
+def _read_scoring_artifacts(
+    storage: EvaluationStorage,
+    state: dict,
+    request: CheckpointEvalRequest,
+    manifest: dict,
+    expected: int | None,
+) -> tuple[list[dict], str | None, dict, dict | None]:
+    """Overlap independent reads. Accept nothing until all evidence matches."""
+    run_id = state["run_id"]
+    expected_ids = state.get("expected_sample_ids_sha256")
+    path = None
+    if expected_ids:
+        reference = manifest.get("predictions_path") or manifest.get(
+            "result_predictions_path"
+        )
+        if not isinstance(reference, str) or not reference:
+            raise ValueError("The Evaluation manifest omitted the predictions artifact")
+        path = run_output_path(run_id, reference)
+
+    def predictions() -> list[dict]:
+        if path is None:
+            return []
+        try:
+            rows = echomind_load_samples(storage.read(path).decode("utf-8-sig"))
+        except EvaluationStorageMissingError as exc:
+            if state.get("scoring_verified"):
+                raise EvaluationStorageUnavailableError("Missing predictions") from exc
+            rows = []
+        except ValueError:
+            rows = []
+        if (
+            len(rows) != expected
+            or not all(isinstance(row, dict) for row in rows)
+            or sample_ids_digest(rows) != expected_ids
+        ):
+            raise ValueError("Prediction IDs do not match the bound dataset")
+        return rows
+
+    if getattr(storage, "parallel_evaluation_io", False) is True:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            identity = pool.submit(verified_run_identity, storage, run_id, request)
+            metrics = pool.submit(read_run_metrics, storage, run_id, manifest)
+            return predictions(), path, identity.result(), metrics.result()
+    return (
+        predictions(),
+        path,
+        verified_run_identity(storage, run_id, request),
+        read_run_metrics(storage, run_id, manifest),
+    )
+
+
+def _write_report_data(
+    storage: EvaluationStorage, output: str, metrics: dict | list, records: list[dict]
+) -> None:
+    def upload(name: str, value: dict | list) -> None:
+        storage.write(
+            f"{output}/{name}.json", json.dumps(value, ensure_ascii=False).encode()
+        )
+
+    if getattr(storage, "parallel_evaluation_io", False) is True:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            atifs = pool.submit(upload, "atifs", records)
+            upload("metrics", metrics)
+            atifs.result()
+    else:
+        upload("metrics", metrics)
+        upload("atifs", records)
 
 
 def _iter_metric_dicts(payload: dict) -> list[dict]:
@@ -1224,6 +1504,13 @@ def _check_sample_descriptor_paths(module: ast.Module) -> None:
             )
 
 
+_OPTIONAL_BOX_HELPERS = (
+    echomind_parse_numbered_xyxy,
+    echomind_match_xyxy,
+    echomind_score_xyxy,
+)
+
+
 def embed_evaluation_sample_loader(
     content: str, module: ast.Module, *, require_checkpoint_options: bool = False
 ) -> str:
@@ -1302,12 +1589,15 @@ def embed_evaluation_sample_loader(
         helpers = _EVAL_CHECKPOINT_HELPERS
     elif echomind_generation_matches.__name__ in calls:
         helpers = _EVAL_COMPARISON_HELPERS
-    if echomind_parse_numbered_xyxy.__name__ in calls:
-        if echomind_parse_numbered_xyxy.__name__ in definitions:
-            raise InvalidEvaluationScript(
-                "Remove the local definition of echomind_parse_numbered_xyxy"
-            )
-        helpers = (*helpers, echomind_parse_numbered_xyxy)
+    if echomind_score_xyxy.__name__ in calls:
+        calls.add(echomind_match_xyxy.__name__)
+    for extra in _OPTIONAL_BOX_HELPERS:
+        if extra.__name__ in calls:
+            if extra.__name__ in definitions:
+                raise InvalidEvaluationScript(
+                    f"Remove the local definition of {extra.__name__}"
+                )
+            helpers = (*helpers, extra)
     loader = "\n".join(getsource(function) for function in helpers)
     lines.insert(header_end, "\n" + loader + "\n")
     return "".join(lines)
@@ -1317,9 +1607,6 @@ def authored_scoring_script(content: str) -> str:
     """Remove the injected runner helper block before sending a script for repair."""
     nodes = ast.parse(content, filename="score.py").body
     for functions in (
-        (*_EVAL_CHECKPOINT_HELPERS, echomind_parse_numbered_xyxy),
-        (*_EVAL_COMPARISON_HELPERS, echomind_parse_numbered_xyxy),
-        (*_EVAL_HOST_HELPERS, echomind_parse_numbered_xyxy),
         _EVAL_CHECKPOINT_HELPERS,
         _EVAL_COMPARISON_HELPERS,
         _EVAL_HOST_HELPERS,
@@ -1333,7 +1620,17 @@ def authored_scoring_script(content: str) -> str:
                 isinstance(node, ast.FunctionDef) for node in group
             ):
                 lines = content.splitlines(keepends=True)
-                start, end = group[0].lineno - 1, group[-1].end_lineno
+                # Optional helpers follow the base loader in declaration order.
+                last = offset + len(helpers) - 1
+                for extra in _OPTIONAL_BOX_HELPERS:
+                    if last + 1 < len(nodes):
+                        item = nodes[last + 1]
+                        if (
+                            isinstance(item, ast.FunctionDef)
+                            and item.name == extra.__name__
+                        ):
+                            last += 1
+                start, end = group[0].lineno - 1, nodes[last].end_lineno
                 # Remove the two separators inserted around the loader as well,
                 # so exporting and reloading a script preserves its checksum.
                 if (
@@ -1601,6 +1898,13 @@ class CheckpointEvaluation:
         page = client.evaluations.list_jobs(out_id=state["out_id"])
         return page.get("total") == 0 and page.get("items") == []
 
+    def _timed_checkpoint_inputs(self, baseline: dict) -> tuple[dict, dict | None, int]:
+        started = time.monotonic()
+        identity, _, generation = read_checkpoint_inputs(
+            self.storage, self.request.sample_data, baseline
+        )
+        return identity, generation, round((time.monotonic() - started) * 1000)
+
     def submit(
         self,
         client: PyroMindAPIClient,
@@ -1613,14 +1917,37 @@ class CheckpointEvaluation:
         require_sample_loader: bool = False,
         verified_script_sha256: str | None = None,
         verified_dataset_sha256: str | None = None,
+        preflight: dict | None = None,
         init_baseline: dict | None = None,
     ) -> dict:
         state: dict[str, Any] = self.read()
         if state.get("run_id"):
             return state
+        timings = evaluation_timings(
+            state.get("submission_timings_ms"), phase="submission"
+        )
+        last_mark = time.monotonic()
+
+        def mark(name: str) -> None:
+            nonlocal last_mark
+            now = time.monotonic()
+            timings[name] = round(1000 * (now - last_mark))
+            last_mark = now
+
         with FileLock(str(self.root / "script.lock")):
-            original = self._read_script()
             checksum = state.get("script_sha256")
+            # The pilot must use the supplied preflight worker. A cold local
+            # cache does not need a remote read of an alias it cannot select.
+            replace_alias = (
+                preflight
+                and use_repair_script
+                and not self.request.frozen_reward
+                and not verified_script_sha256
+                and not checksum
+                and not self.script.is_file()
+            )
+            original = "" if replace_alias else self._read_script()
+            save_script = False
             if self.request.frozen_reward is not None:
                 if script is not None:
                     raise InvalidEvaluationScript(
@@ -1629,7 +1956,10 @@ class CheckpointEvaluation:
                 content = self._ensure_frozen_script(
                     original,
                     pinned_sha256=(
-                        pinned_script_sha256 or checksum or verified_script_sha256
+                        pinned_script_sha256
+                        or checksum
+                        or verified_script_sha256
+                        or (preflight or {}).get("script_sha256")
                     ),
                 )
                 if checksum and checksum != digest(content):
@@ -1669,19 +1999,25 @@ class CheckpointEvaluation:
                     content = validated_submission_script(
                         script,
                         failed_script_sha256=failed_script_sha256,
-                        require_sample_loader=require_sample_loader,
+                        # Preflight already embedded the loader. Re-injection
+                        # after a host update would change the approved bytes.
+                        require_sample_loader=require_sample_loader
+                        and preflight is None,
                         use_repair_script=use_repair_script,
                         require_checkpoint_options=bool(init_baseline)
                         and self.request.kind == "checkpoint",
                     )
                 if require_sample_loader:
                     validate_checkpoint_binding(content, self.request)
-                if content != original or not self.script.is_file():
-                    self._store_script(content, upload=content != original)
+                save_script = content != original or not self.script.is_file()
             if verified_script_sha256 and digest(content) != verified_script_sha256:
                 raise InvalidEvaluationScript(
                     "Verified scoring script does not match this checkpoint"
                 )
+            if preflight and digest(content) != preflight["script_sha256"]:
+                raise InvalidEvaluationScript(PREFLIGHT_VERSION_MISMATCH)
+            if save_script:
+                self._store_script(content, upload=content != original)
         api = client.evaluations
         with FileLock(str(self.receipt) + ".lock"):
             state = self.read()
@@ -1754,9 +2090,35 @@ class CheckpointEvaluation:
             if recovered_run is not None:
                 run = recovered_run
             else:
+                mark("script_binding")
+                inputs = None
                 if self.request.inference_mode == "local":
+                    # Fresh managed checkpoints already have a pinned dataset.
+                    # Overlap read-only storage I/O with the GPU snapshot only
+                    # after binding the scorer and ruling out an existing POST.
+                    # Retries, including capacity waits, retain the cheap gate.
+                    parallel = (
+                        not state
+                        and require_sample_loader
+                        and init_baseline
+                        and init_baseline.get("dataset_sha256")
+                        and self.request.kind == "checkpoint"
+                        and not self.request.frozen_reward
+                        and getattr(self.storage, "parallel_evaluation_io", False)
+                        is True
+                    )
                     try:
-                        products = _available_gpu_products(client)
+                        with (
+                            ThreadPoolExecutor(max_workers=1)
+                            if parallel
+                            else nullcontext() as pool
+                        ):
+                            if pool and init_baseline:
+                                inputs = pool.submit(
+                                    self._timed_checkpoint_inputs, init_baseline
+                                )
+                            products = _available_gpu_products(client)
+                            mark("gpu_check")
                     except (TokenError, PyroMindAPIError) as error:
                         return {**state, **evaluation_sdk_failure(error, "gpu_check")}
                     if self.request.gpu_product not in products:
@@ -1765,16 +2127,33 @@ class CheckpointEvaluation:
                         return state
                 if not state.get("job_id"):
                     try:
-                        dataset_identity = (
-                            source_sample_identity(
+                        generation = None
+                        if (
+                            require_sample_loader
+                            and init_baseline
+                            and self.request.kind == "checkpoint"
+                            and not self.request.frozen_reward
+                        ):
+                            if inputs is not None:
+                                dataset_identity, generation, elapsed = inputs.result()
+                                timings["input_read_total"] = elapsed
+                            else:
+                                dataset_identity, _, generation = (
+                                    read_checkpoint_inputs(
+                                        self.storage,
+                                        self.request.sample_data,
+                                        init_baseline,
+                                    )
+                                )
+                        elif require_sample_loader or self.request.frozen_reward:
+                            dataset_identity = source_sample_identity(
                                 self.storage,
                                 self.request.sample_data,
                                 frozen_reward=self.request.frozen_reward,
                                 init_baseline=init_baseline,
                             )
-                            if require_sample_loader or self.request.frozen_reward
-                            else {}
-                        )
+                        else:
+                            dataset_identity = {}
                         if (
                             verified_dataset_sha256
                             and dataset_identity.get("dataset_sha256")
@@ -1784,27 +2163,63 @@ class CheckpointEvaluation:
                                 "The dataset has changed since checkpoint verification"
                             )
                         params = self.inference_params()
-                        if (
-                            init_baseline
-                            and self.request.kind == "checkpoint"
-                            and not self.request.frozen_reward
-                            and (dataset_sha := dataset_identity.get("dataset_sha256"))
-                        ):
-                            generation = _init_generation(
-                                self.storage, init_baseline, dataset_sha
-                            )
-                            if generation is not None:
-                                try:
-                                    echomind_checkpoint_options(
-                                        {"generation": generation},
-                                        dataset_identity["expected_sample_count"],
+                        if generation is not None:
+                            try:
+                                echomind_checkpoint_options(
+                                    {"generation": generation},
+                                    dataset_identity["expected_sample_count"],
+                                )
+                            except ValueError as error:
+                                raise InvalidEvaluationScript(str(error)) from error
+                            params["echomind_init_generation"] = generation
+                        if preflight and preflight.get("frozen"):
+                            if (
+                                not self.request.frozen_reward
+                                or dataset_identity.get("dataset_sha256")
+                                != preflight["dataset_sha256"]
+                                or dataset_identity.get("expected_sample_ids_sha256")
+                                != preflight["sample_ids_sha256"]
+                                or dataset_identity.get("expected_sample_count")
+                                != preflight["sample_count"]
+                            ):
+                                raise InvalidEvaluationScript(
+                                    "Frozen inputs changed after preflight"
+                                )
+                            dataset_identity["preflight"] = preflight
+                        elif preflight:
+                            if "echomind_init_generation" not in params:
+                                raise EvaluationStorageUnavailableError(
+                                    "Init configuration is unavailable"
+                                )
+                            if (
+                                preflight["generation"]
+                                != params["echomind_init_generation"]
+                                or not init_baseline
+                                or preflight["prompt_sha256"]
+                                != digest(
+                                    json.dumps(
+                                        [
+                                            init_baseline.get("task_prompt"),
+                                            init_baseline.get("dataset_mapping"),
+                                        ],
+                                        sort_keys=True,
                                     )
-                                except ValueError as error:
-                                    raise InvalidEvaluationScript(str(error)) from error
-                                params["echomind_init_generation"] = generation
+                                )
+                                or dataset_identity.get("dataset_sha256")
+                                != preflight["dataset_sha256"]
+                                or dataset_identity.get("expected_sample_ids_sha256")
+                                != preflight["sample_ids_sha256"]
+                                or dataset_identity.get("expected_sample_count")
+                                != preflight["sample_count"]
+                            ):
+                                raise InvalidEvaluationScript(
+                                    "Init protocol or dataset changed after preflight"
+                                )
+                            dataset_identity["preflight"] = preflight
                         placeholder = render_evaluation(
                             self.request.layout, [], hosted=True, placeholder=True
                         )
+                        mark("input_binding")
                         browser_validation = (
                             validate_html(EvaluationHtml(hosted=placeholder))
                             if validate_html
@@ -1827,7 +2242,9 @@ class CheckpointEvaluation:
                         }
                         write_receipt(self.receipt, state)
                         return state
+                    mark("placeholder_browser")
                     self.storage.write(placeholder_path, placeholder.encode())
+                    mark("placeholder_write")
                     if state.get("dataset_sha256") and state[
                         "dataset_sha256"
                     ] != dataset_identity.get("dataset_sha256"):
@@ -1845,6 +2262,7 @@ class CheckpointEvaluation:
                         "out_id": out_id,
                         "script_sha256": digest(content),
                         "placeholder_report_path": placeholder_path,
+                        "submission_timings_ms": timings,
                         "hosted_template_sha256": digest(placeholder),
                         "layout": self.request.layout,
                         **dataset_identity,
@@ -1880,6 +2298,7 @@ class CheckpointEvaluation:
                         _schedule_connect_retry(state, failure)
                         write_receipt(self.receipt, state)
                         return {**state, **failure}
+                    mark("create_job")
                     state.pop("connect_failures", None)
                     state.update(job_id=job["id"], phase="job_created")
                     write_receipt(self.receipt, state)
@@ -1891,6 +2310,8 @@ class CheckpointEvaluation:
                 write_receipt(self.receipt, state)
                 try:
                     run = api.create_run(state["job_id"])
+                    mark("create_run")
+                    state["submission_timings_ms"] = timings
                 except TokenError as error:
                     state["phase"] = "job_created"
                     write_receipt(self.receipt, state)
@@ -1904,10 +2325,15 @@ class CheckpointEvaluation:
             state.pop("submission_retry_at", None)
             state.pop("connect_failures", None)
             state.update(
-                run_id=run["id"], workflow_id=run.get("workflow_id"), phase="submitted"
+                run_id=run["id"],
+                workflow_id=run.get("workflow_id"),
+                phase="submitted",
+                submitted_at=time.time(),
             )
             if run.get("task_status"):
                 state["task_status"] = run["task_status"]
+                if workflow_execution_state(str(run["task_status"])) == "running":
+                    _observe_run_time(state, "first_running_observed")
             if run.get("task_id"):
                 state["task_id"] = run["task_id"]
             if run.get("user_id"):
@@ -1998,10 +2424,16 @@ class CheckpointEvaluation:
         result: dict,
         manifest: dict,
         rows: list[dict],
+        preview: Future[tuple[dict, int]] | None,
     ) -> list[dict]:
         """Return report examples or record why publication must wait."""
         try:
-            records = client.evaluations.read_atifs(result["run_id"]).get("atifs", [])
+            if preview is not None:
+                data, elapsed = preview.result()
+                result["report_timings_ms"]["atif_read_total"] = elapsed
+            else:
+                data = client.evaluations.read_atifs(result["run_id"])
+            records = data.get("atifs", [])
         except (TokenError, PyroMindAPIError) as error:
             if isinstance(error, PyroMindAPIError) and (
                 error.status_code == 404
@@ -2058,6 +2490,38 @@ class CheckpointEvaluation:
             return []
         return records
 
+    def _inspect_published_report(
+        self,
+        state: dict,
+        client: PyroMindAPIClient,
+        validate_html: Callable[[EvaluationHtml], dict] | None,
+    ) -> dict:
+        try:
+            manifest = read_run_output_manifest(self.storage, state["run_id"])
+            validate_inference_metrics(
+                read_run_metrics(self.storage, state["run_id"], manifest),
+                self.request,
+            )
+        except ValueError as exc:
+            state.update(phase="failed", result_validation_failed=True, error=str(exc))
+            _revoke_scoring(state)
+            write_receipt(self.receipt, state)
+        else:
+            if validate_html and state.get("report_layout") == "pcb":
+                try:
+                    return self._refresh_pcb_report(client, state, validate_html)
+                except (
+                    EvaluationStorageMissingError,
+                    EvaluationStorageUnavailableError,
+                    InvalidEvaluationHtml,
+                    PyroMindAPIError,
+                    TokenError,
+                    ValueError,
+                ) as exc:
+                    # Retry publication on inspection, never scoring.
+                    return {**state, "report_refresh_error": type(exc).__name__}
+        return state
+
     def _inspect(
         self,
         client: PyroMindAPIClient,
@@ -2068,33 +2532,7 @@ class CheckpointEvaluation:
     ) -> dict:
         state = self.read()
         if state.get("phase") == "report_ready":
-            try:
-                manifest = read_run_output_manifest(self.storage, state["run_id"])
-                validate_inference_metrics(
-                    read_run_metrics(self.storage, state["run_id"], manifest),
-                    self.request,
-                )
-            except ValueError as exc:
-                state.update(
-                    phase="failed", result_validation_failed=True, error=str(exc)
-                )
-                state.pop("verified_execution", None)
-                write_receipt(self.receipt, state)
-            else:
-                if validate_html and state.get("report_layout") == "pcb":
-                    try:
-                        return self._refresh_pcb_report(client, state, validate_html)
-                    except (
-                        EvaluationStorageMissingError,
-                        EvaluationStorageUnavailableError,
-                        InvalidEvaluationHtml,
-                        PyroMindAPIError,
-                        TokenError,
-                        ValueError,
-                    ) as exc:
-                        # Retry publication on inspection, never scoring.
-                        return {**state, "report_refresh_error": type(exc).__name__}
-            return state
+            return self._inspect_published_report(state, client, validate_html)
         if not state.get("run_id"):
             return state
         try:
@@ -2127,7 +2565,8 @@ class CheckpointEvaluation:
             "task_status": run.get("task_status"),
             "live": run.get("live"),
         }
-        result.pop("scoring_verified", None)
+        # A transient failure during publication cannot undo a verified run.
+        # Revoke only on contradictory evidence, including a different metric set.
         result.pop("atif_source", None)
         # Keep the previous publication proof in state for a PATCH retry.
         if (state.get("platform_html_update_error") or {}).get("http_status") == 401:
@@ -2138,10 +2577,14 @@ class CheckpointEvaluation:
         if run.get("user_id"):
             result["platform_user_id"] = str(run["user_id"])
         status = workflow_execution_state(str(result["task_status"] or ""))
+        if status == "running":
+            _observe_run_time(result, "first_running_observed")
         if run.get("live") or status not in {"succeeded", "failed", "cancelled"}:
             write_receipt(self.receipt, result)
             return result
+        _observe_run_time(result, "completion_observed")
         if status != "succeeded":
+            _revoke_scoring(result)
             result.update(
                 phase="failed", error=str(run.get("error_message") or status)[:4000]
             )
@@ -2153,62 +2596,110 @@ class CheckpointEvaluation:
             if status_changed:
                 status_changed(result.copy())
 
+        # Only read from the Run we just observed as successful. The storage
+        # proof and its callback never wait for the preview. Recovery writes,
+        # media access, browser validation and publishing stay behind the proof.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            preview = None
+            platform = None
+            if (
+                self.request.kind == "checkpoint"
+                and not defer_report
+                and not state.get("scoring_verified")
+                and state.get("expected_sample_ids_sha256")
+                and getattr(self.storage, "parallel_evaluation_io", False) is True
+            ):
+
+                def fetch() -> tuple[dict, int]:
+                    start = time.monotonic()
+                    data = client.evaluations.read_atifs(state["run_id"])
+                    return data, round((time.monotonic() - start) * 1000)
+
+                preview = pool.submit(fetch)
+                if self.request.inference_mode == "local" and run.get("task_id"):
+                    platform = pool.submit(
+                        read_task_timings,
+                        client,
+                        {
+                            **state,
+                            "execution_timings_ms": result.get(
+                                "execution_timings_ms", {}
+                            ),
+                        },
+                        run,
+                    )
+            return self._inspect_successful_run(
+                client,
+                state,
+                result,
+                run,
+                status_changed=status_changed,
+                validate_html=validate_html,
+                copy_assets=copy_assets,
+                defer_report=defer_report,
+                preview=preview,
+                platform=platform,
+            )
+
+    def _inspect_successful_run(
+        self,
+        client: PyroMindAPIClient,
+        state: dict,
+        result: dict,
+        run: dict,
+        *,
+        status_changed: Callable[[dict], None] | None,
+        validate_html: Callable[[EvaluationHtml], dict] | None,
+        copy_assets: Callable[[dict[str, str]], set[str]] | None,
+        defer_report: bool,
+        preview: Future[tuple[dict, int]] | None,
+        platform: Future[dict[str, int]] | None,
+    ) -> dict:
         try:
             manifest = read_run_output_manifest(self.storage, state["run_id"])
             expected = state.get("expected_sample_count") or declared_sample_count(
                 self.request.sample_data
             )
+            if not manifest and state.get("scoring_verified"):
+                raise EvaluationStorageUnavailableError("Missing result manifest")
             measured = manifest.get("num_samples")
-            error = None
-            rows: list[dict] = []
-            if expected is not None and (
-                type(measured) is not int or measured != expected
-            ):
-                actual = measured if type(measured) is int else "unspecified"
-                error = (
-                    f"Evaluation scored {actual} samples; expected {expected} "
-                    "from the bound dataset"
-                )
-            if error is None and (
-                expected_ids := state.get("expected_sample_ids_sha256")
-            ):
-                reference = manifest.get("predictions_path") or manifest.get(
-                    "result_predictions_path"
-                )
-                if isinstance(reference, str) and reference:
-                    try:
-                        rows = echomind_load_samples(
-                            self.storage.read(
-                                run_output_path(state["run_id"], reference)
-                            ).decode("utf-8-sig")
-                        )
-                    except (EvaluationStorageMissingError, ValueError):
-                        rows = []
-                    if (
-                        len(rows) == expected
-                        and all(isinstance(row, dict) for row in rows)
-                        and sample_ids_digest(rows) == expected_ids
-                    ):
-                        result["verified_sample_ids_sha256"] = expected_ids
-                        result["predictions_path"] = "/workspace" + run_output_path(
-                            state["run_id"], reference
-                        )
-                    else:
-                        error = "Prediction IDs do not match the bound dataset"
-                else:
-                    error = "The Evaluation manifest omitted the predictions artifact"
-            if error is not None:
-                result.update(
-                    phase="failed", result_validation_failed=True, error=error
-                )
-                write_receipt(self.receipt, result)
-                return result
             try:
-                identity = verified_run_identity(
-                    self.storage, state["run_id"], self.request
+                if expected is not None and (
+                    type(measured) is not int or measured != expected
+                ):
+                    actual = measured if type(measured) is int else "unspecified"
+                    raise ValueError(
+                        f"Evaluation scored {actual} samples; expected {expected} "
+                        "from the bound dataset"
+                    )
+                rows, path, identity, aggregate = _read_scoring_artifacts(
+                    self.storage, state, self.request, manifest, expected
                 )
-                aggregate = read_run_metrics(self.storage, state["run_id"], manifest)
+                if path:
+                    result["verified_sample_ids_sha256"] = state[
+                        "expected_sample_ids_sha256"
+                    ]
+                    result["predictions_path"] = "/workspace" + path
                 validate_inference_metrics(aggregate, self.request)
+                if not self.request.frozen_reward and (
+                    checked := state.get("preflight")
+                ):
+                    if not aggregate or not identity:
+                        raise EvaluationStorageUnavailableError(
+                            "Missing verified scoring evidence"
+                        )
+                    if (
+                        aggregate.get("references_sha256")
+                        != checked["references_sha256"]
+                        or aggregate.get("ranking_order") != checked["ranking_order"]
+                        or aggregate.get("dataset_sha256")
+                        != state.get("dataset_sha256")
+                        or aggregate.get("num_samples") != expected
+                        or aggregate.get("prediction_source") != "inference"
+                        or aggregate.get("num_inference_failures") != 0
+                        or not aggregate.get("model_path")
+                    ):
+                        raise ValueError("Scoring evidence differs from preflight")
                 if self.request.frozen_reward is not None:
                     verify_frozen_metrics(
                         self.request.frozen_reward, state, identity, rows, aggregate
@@ -2217,7 +2708,7 @@ class CheckpointEvaluation:
                 result.update(
                     phase="failed", result_validation_failed=True, error=str(exc)
                 )
-                result.pop("verified_execution", None)
+                _revoke_scoring(result)
                 write_receipt(self.receipt, result)
                 return result
             if identity:
@@ -2234,17 +2725,57 @@ class CheckpointEvaluation:
             # Scoring and publishing have distinct completion conditions. In
             # particular a browser outage does not invalidate verified inference.
             if aggregate and identity and expected and measured == expected:
-                result["scoring_verified"] = True
-                if defer_report and not state.get("scoring_verified"):
-                    # Yield the session lock once so queued checkpoints can
-                    # reuse the verified scorer before media and HTML upload.
+                if counts := evaluation_request_counts(
+                    manifest.get("request_counts"), expected
+                ):
+                    result["request_counts"] = counts
+                if timings := evaluation_timings(manifest.get("worker_timings_ms")):
+                    result["worker_timings_ms"] = timings
+                    if envelope := _worker_envelope(result, manifest, timings):
+                        result["envelope_timings_ms"] = envelope
+                if platform and platform.done() and (observed := platform.result()):
+                    result["platform_timings_ms"] = observed
+                proof = _scoring_proof(result, aggregate)
+                if previous := state.get("scoring_proof"):
+                    if any(previous.get(k) != v for k, v in proof.items()):
+                        _revoke_scoring(result)
+                        result.update(
+                            phase="failed",
+                            result_validation_failed=True,
+                            error="Verified scores changed during publication",
+                        )
+                        write_receipt(self.receipt, result)
+                        return result
+                else:
                     result.update(
                         phase="waiting_report",
                         reason="Scoring verified; report pending",
+                        scoring_verified=True,
+                        scoring_proof={**proof, "verified_at": time.time()},
                     )
+                    # Persist and release followers even if the publisher crashes.
                     write_receipt(self.receipt, result)
-                    return result
-            records = self._report_atifs(client, run, result, manifest, rows)
+                    if status_changed:
+                        status_changed(result.copy())
+                    if defer_report and not state.get("scoring_verified"):
+                        return result
+            elif state.get("scoring_proof"):
+                raise EvaluationStorageUnavailableError(
+                    "Missing verified run artifacts"
+                )
+            # Only this publication attempt. A retry must not inherit durations.
+            report_timings: dict[str, int] = {}
+            result["report_timings_ms"] = report_timings
+            last = time.monotonic()
+
+            def mark(name: str) -> None:
+                nonlocal last
+                now = time.monotonic()
+                report_timings[name] = round((now - last) * 1000)
+                last = now
+
+            records = self._report_atifs(client, run, result, manifest, rows, preview)
+            mark("atif_fetch")
             if not records:
                 write_receipt(self.receipt, result)
                 return result
@@ -2273,6 +2804,7 @@ class CheckpointEvaluation:
                 dataset_sha256=state.get("dataset_sha256"),
                 copy_assets=copy_assets,
             )
+            mark("asset_copy")
             if missing_assets:
                 for index, record in enumerate(records, 1):
                     for asset in report_media_paths([record], include_relative=True):
@@ -2306,6 +2838,7 @@ class CheckpointEvaluation:
                 report_html=self.request.report_html,
                 evidence=evidence,
             )
+            mark("render")
             # A failed platform PATCH does not require Chromium or three
             # uploads again when the stored document and the browser proof
             # still match. Media must always be decoded again if present.
@@ -2338,18 +2871,15 @@ class CheckpointEvaluation:
                         output,
                         storage_assets,
                         hosted_asset_paths,
+                        scored_sample_count=measured if type(measured) is int else None,
                     )
                 )
+                mark("browser_validation")
             if not published:
-                self.storage.write(
-                    output + "/metrics.json",
-                    json.dumps(aggregate or metrics, ensure_ascii=False).encode(),
-                )
-                self.storage.write(
-                    output + "/atifs.json",
-                    json.dumps(records, ensure_ascii=False).encode(),
-                )
+                _write_report_data(self.storage, output, aggregate or metrics, records)
+                # HTML is the visible artifact and must follow both uploads.
                 self.storage.write(html_path, report.encode())
+                mark("storage_write")
         except InvalidEvaluationHtml as error:
             result.update(
                 phase="waiting_report",
@@ -2398,6 +2928,7 @@ class CheckpointEvaluation:
                 return result
             else:
                 result["hosted_template_sha256"] = template_sha256
+                mark("platform_update")
         for field in (
             "reason",
             "stage",
@@ -2414,6 +2945,7 @@ class CheckpointEvaluation:
             result.pop(field, None)
         result.update(
             phase="report_ready",
+            published_at=time.time(),
             report_path=html_path,
             report_layout=layout,
             metrics_path=output + "/metrics.json",
@@ -2487,6 +3019,21 @@ def _report_evidence(
         result.update(_report_rubric(storage, request.frozen_reward))
     if not predictions or not state.get("dataset_sha256"):
         return result
+    checked = state.get("preflight") or {}
+    if not request.frozen_reward and (
+        proof := checked.get("preview_references_sha256")
+    ):
+        # The Init file may be label-free, or have different fields from the
+        # external GT. Only display what the accepted scorer actually used.
+        if (
+            checked.get("references_sha256")
+            and checked["references_sha256"] == metrics.get("references_sha256")
+            and checked.get("dataset_sha256") == state["dataset_sha256"]
+        ):
+            references = _verified_preview_labels(records, predictions, proof)
+            if references:
+                result["references"] = references
+        return result
     envelope = sample_envelope(request.sample_data)
     mapping = envelope.get("dataset_mapping") if isinstance(envelope, dict) else None
     field = mapping.get("reference_field") if isinstance(mapping, dict) else None
@@ -2499,6 +3046,28 @@ def _report_evidence(
     except (EvaluationStorageUnavailableError, ValueError):
         pass
     return result
+
+
+def _verified_preview_labels(
+    records: list[dict], predictions: list[dict], proof: str
+) -> dict:
+    """Bind ATIF labels to the preflight subset, IDs and verified predictions."""
+    samples = []
+    for record in records:
+        atif = record["atif"]
+        extra = atif.get("extra")
+        score = extra.get("eval") if isinstance(extra, dict) else None
+        label = score.get("reference") if isinstance(score, dict) else None
+        if not isinstance(label, str):
+            return {}
+        samples.append({"id": atif.get("trajectory_id"), "label": label})
+    labels = preview_references(records, samples, predictions, "label")
+    if (
+        labels
+        and digest(json.dumps(labels, ensure_ascii=False, sort_keys=True)) == proof
+    ):
+        return labels
+    return {}
 
 
 def _report_rubric(storage: EvaluationStorage, binding: dict[str, str]) -> dict:

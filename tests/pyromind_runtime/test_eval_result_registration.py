@@ -10,6 +10,7 @@ from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalWatch,
 )
 from pyromind_common.platform.training_data import TrainingDataSpec
+from pyromind_runtime.application.checkpoint_ready import suggested_checkpoint_directory
 from pyromind_runtime.application.model_evaluation_plan import checkpoint_watch_task
 from pyromind_runtime.application.native_evaluation_delivery import (
     completed_model_evaluations,
@@ -215,8 +216,76 @@ async def test_submission_checks_dataset_before_any_platform_job(
         )
 
 
+def test_watch_directory_is_scoped_to_train_attempt():
+    candidate = suggested_checkpoint_directory("chat", "project:train:1")
+    assert candidate.startswith("/workspace/.pyromind-agent/chat/public_data/training/")
+    assert suggested_checkpoint_directory("chat", "project:train:1") == candidate
+    assert candidate not in {
+        suggested_checkpoint_directory("chat", "project:train:2"),
+        suggested_checkpoint_directory("chat", "project:other:1"),
+        suggested_checkpoint_directory("chat", "revised:train:1"),
+        suggested_checkpoint_directory("other", "project:train:1"),
+    }
+    assert ".." not in suggested_checkpoint_directory("chat", "project:../train:1")
+
+
+async def test_sft_sdk_rechecks_only_active_inputs_without_digest_transcription(
+    evaluation_project, monkeypatch
+):
+    runtime, context, project, store = evaluation_project
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval", "sdk_query", "terminal"),
+        )
+    )
+    spec = TrainingDataSpec(
+        splits={"train": "/workspace/train.jsonl"},
+        train_fields={"messages_field": "messages"},
+    )
+    tasks = tuple(
+        task.model_copy(update={"training_data": spec, "inputs": ()})
+        if task.id == "train"
+        else task
+        for task in project.plan.tasks
+    )
+    verified = {
+        "train": {
+            "media_sha256": "a" * 64,
+            "splits": {"train": {"sha256": "b" * 64, "n_records": 101}},
+        },
+        "other": {"media_sha256": "c" * 64},
+    }
+    project = project.model_copy(
+        update={
+            "plan": project.plan.model_copy(update={"tasks": tasks}),
+            "training_data_checks": verified,
+        }
+    )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    scope = project.conversation_id
+    assert not project.reward_bundle
+    assert "sdk_rechecks" in plan_evidence_instruction(project)
+    assert "inspect_training_model(model_path)" in plan_evidence_instruction(project)
+    read = await runtime.platform_sdk_read_scope(
+        scope, context, "sdk_query", "context", None
+    )
+    row = next(item for item in read["executions"] if item["task_id"] == "train")
+    assert row["sdk_rechecks"] == ["media", "train"]
+    assert "a" * 64 not in json.dumps(row) and "b" * 64 not in json.dumps(row)
+    sdk = await runtime.platform_sdk_context(scope, context)
+    executions = json.loads(sdk["PYROMIND_PROJECT_EXECUTIONS"])
+    bound = {
+        item["task_id"]: item["training_digests"]
+        for item in executions
+        if "training_digests" in item
+    }
+    assert bound == {"train": {"train": "b" * 64, "media": "a" * 64}}
+
+
 async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
     evaluation_project,
+    tmp_path,
 ):
     runtime, context, project, store = evaluation_project
     store.apply_configuration(
@@ -230,7 +299,7 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
     assert train
     runtime._record_execution(store, train.model_copy(update={"state": "preparing"}))
 
-    async def read():
+    async def read(expected_watch):
         data = await runtime.platform_sdk_read_scope(
             scope,
             replace(context, x_cluster=project.cluster),
@@ -239,13 +308,21 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
             None,
         )
         assert "out_ids" not in str(data)
+        rows = [item for item in data["executions"] if item.get("checkpoint_watch")]
+        assert len(rows) == 1
+        assert rows[0]["checkpoint_watch"] == {
+            "training_run": train.run_id,
+            "mode": "explicit",
+            **expected_watch,
+        }
         return {
             r["task_id"]: r["project_task_out_id_args"]
             for r in data["executions"]
             if "project_task_out_id_args" in r
         }
 
-    assert await read() == {
+    fresh = {"suggested_directory": suggested_checkpoint_directory(scope, train.run_id)}
+    assert await read(fresh) == {
         "train": {
             "project_id": project.project_id,
             "task_id": "train",
@@ -254,13 +331,28 @@ async def test_train_context_gives_exact_sdk_arguments_without_signed_addresses(
         }
     }
     assert "task_kind='workflow_run'" in plan_evidence_instruction(project)
+    assert "checkpoint_watch.suggested_directory" in plan_evidence_instruction(project)
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+    ledger.watch(
+        context.user_id,
+        scope,
+        project.project_id,
+        project.cluster,
+        train.run_id,
+        "train",
+        "/workspace/chosen",
+        {"managed": True, "node_id": "eval", "sample_data": "/workspace/val.jsonl"},
+    )
+    bound = {"directory": "/workspace/chosen"}
+    assert await read(bound)
     runtime._record_execution(
         store,
         train.model_copy(
             update={"state": "waiting_platform", "platform_task_id": "123"}
         ),
     )
-    assert await read() == {}
+    assert await read(bound) == {}
 
 
 @pytest.mark.parametrize("case", ["valid", "no_eval", "test", "unmanaged", "no_ledger"])
@@ -320,6 +412,21 @@ async def test_train_context_requires_approved_validation_watch(
     assert entry["checkpoint_directory"] == (
         request.directory if case == "valid" else None
     )
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval", "sdk_query", "terminal"),
+        )
+    )
+    scope_result = await runtime.platform_sdk_read_scope(
+        scope, context, "sdk_query", "context", None
+    )
+    task_row = next(
+        row for row in scope_result["executions"] if row["task_id"] == "train"
+    )
+    watch = task_row.get("checkpoint_watch", {})
+    assert watch.get("directory") == entry["checkpoint_directory"]
+    assert "suggested_directory" not in watch  # This attempt already finished.
 
 
 @pytest.mark.parametrize(

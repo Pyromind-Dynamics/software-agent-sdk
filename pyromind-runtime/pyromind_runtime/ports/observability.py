@@ -10,7 +10,7 @@ from contextlib import (
     nullcontext,
 )
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic, time_ns
 from typing import Literal, Protocol, runtime_checkable
 
@@ -27,6 +27,79 @@ class ExecutionObserver(Protocol):
     def finish(self, conversation_id: str, run_id: str, status: str) -> None: ...
 
     def close(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ObservationGroup:
+    """Internal correlation only. Never serialize the keys as trace attributes."""
+
+    stage_kind: str
+    scope: str
+    stage_id: str = ""
+    plan_sequence: int | None = None
+    training_run: str = ""
+    step: int | None = None
+    attempt: int | None = None
+
+    @classmethod
+    def checkpoint(
+        cls, run: str, stage: str, step: int | None = None, attempt: int = 1
+    ) -> ObservationGroup:
+        return cls(
+            "eval",
+            "",
+            stage,
+            training_run=run,
+            step=step,
+            attempt=attempt if step is not None else None,
+        )
+
+
+@runtime_checkable
+class GroupedExecutionObserver(Protocol):
+    def bind_checkpoint_stage(
+        self, conversation_id: str, training_run: str, stage: ObservationGroup
+    ) -> None: ...
+
+    def group_trace(
+        self,
+        conversation_id: str,
+        group: ObservationGroup,
+        started_at_ns: int | None = None,
+    ) -> ExecutionTrace: ...
+
+
+@dataclass(slots=True)
+class ExecutionObservation:
+    """Request-scoped, sanitized fields. Never include the worker payload or receipt."""
+
+    inputs: JsonObject
+    outputs: JsonObject = field(default_factory=dict)
+    started: float = field(default_factory=monotonic)
+    started_at_ns: int | None = None
+    ended_at_ns: int | None = None
+    group: ObservationGroup | None = None
+    parent_run_id: str | None = None
+    closes_group: bool = False
+
+
+class CheckpointObservation(ExecutionObservation):
+    """Only filtered checkpoint facts may enter the observation."""
+
+
+@runtime_checkable
+class NamedExecutionObserver(ExecutionObserver, Protocol):
+    def start_named(
+        self,
+        conversation_id: str,
+        run_id: str,
+        *,
+        name: str,
+        stage_kind: str,
+        activity_role: str = "user_turn",
+        checkpoint: CheckpointObservation | None = None,
+        activity: ExecutionObservation | None = None,
+    ) -> ExecutionTrace: ...
 
 
 @dataclass(frozen=True, slots=True)

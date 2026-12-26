@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 import pytest
 
@@ -9,36 +10,78 @@ from pyromind_runtime.ports.observability import StageTimestamp, stage_slot, sta
 
 
 @pytest.mark.parametrize(
-    ("role", "mode", "method", "phase"),
+    ("role", "mode", "method", "phase", "succeeds"),
     [
         (
             "checkpoint_evaluation",
             "checkpoint_evaluation",
             "submit_checkpoint",
             "analysis",
+            False,
+        ),
+        (
+            "checkpoint_evaluation",
+            "checkpoint_evaluation",
+            "submit_checkpoint",
+            "analysis",
+            True,
         ),
         (
             "checkpoint_report_validation",
             "checkpoint_report_validation",
             "validate_report",
             "delivery",
+            False,
         ),
-        ("checkpoint_summary", "stage_analysis", None, "analysis"),
+        (
+            "checkpoint_report_validation",
+            "checkpoint_report_validation",
+            "validate_report",
+            "delivery",
+            True,
+        ),
+        (
+            "checkpoint_preflight",
+            "checkpoint_evaluation",
+            "submit_checkpoint",
+            "analysis",
+            True,
+        ),
+        (
+            "checkpoint_preflight",
+            "checkpoint_evaluation",
+            "submit_checkpoint",
+            "analysis",
+            False,
+        ),
+        ("checkpoint_summary", "stage_analysis", None, "analysis", True),
     ],
 )
 async def test_checkpoint_runner_publishes_live_activity(
-    monkeypatch, tmp_path, role, mode, method, phase
+    monkeypatch, tmp_path, role, mode, method, phase, succeeds
 ):
     from types import SimpleNamespace
 
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
     from harness_adapter.pi_adapter import adapter as pi
     from pyromind_agent_server.api.execution_view import execution_event
+    from pyromind_agent_server.observability import LangfuseExecutionObserver
     from pyromind_runtime.application.conversation_runtime import ConversationRuntime
     from pyromind_runtime.domain.snapshot import ConversationSnapshot
 
-    context = RequestContext(user_id="owner", profile_id="profile")
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    context = RequestContext(user_id="owner", profile_id="echomind")
     adapter = pi.PiAdapter(tmp_path, terminal_backend="os-sandbox")
-    runtime = ConversationRuntime(tmp_path, adapter)
+    runtime = ConversationRuntime(
+        tmp_path, adapter, observer=LangfuseExecutionObserver(provider)
+    )
     scope = "conversation"
     (tmp_path / scope).mkdir()
     store = runtime._store(scope)
@@ -72,7 +115,7 @@ async def test_checkpoint_runner_publishes_live_activity(
             assert active.started_at is not None and active.tool_started_at is None
             assert active.job_id == config["runner_attempt_id"]
             if method:
-                return await self.request(method, {})
+                return await self.request(method, {"script_content": "secret-text"})
             return {"accepted": True}
 
         async def close(self):
@@ -83,16 +126,49 @@ async def test_checkpoint_runner_publishes_live_activity(
         assert active.tool == name == method
         assert active.started_at and active.tool_started_at
         assert active.started_at <= active.tool_started_at
-        raise ValueError("Eval rejected the report")
+        if succeeds:
+            return receipt
+        raise pi.InvalidEvaluationHtml("Eval rejected a message image: secret-text")
 
     monkeypatch.setattr(pi, "PiRunnerProcess", Runner)
+    receipt = (
+        {
+            "engine": "chromium",
+            "browser_version": "159.0.8154.6",
+            "sha256": {"hosted": "secret-text", "local": "secret-text"},
+            "sample_count": 50,
+            "verified_message_images": {"hosted": 100, "local": 100, "secret-text": 1},
+            "extra": "secret-text",
+        }
+        if method == "validate_report"
+        else {"phase": "submitted", "run_id": 789, "extra": "secret-text"}
+    )
+    evidence = {
+        "kind": "checkpoint",
+        "step": 18,
+        "attempt": 2,
+        "script_exists": False,
+        "report_type": "final",
+        "has_local": True,
+        "scored_sample_count": 220,
+        "preview_sample_count": 50,
+        "storage_asset_count": 100,
+        "hosted_asset_count": 100,
+        "dataset_examples": ["secret-text"],
+    }
+    if role == "checkpoint_preflight":
+        evidence.update(preflight=True)
+        receipt = {"phase": "preflight_ready", "sample_count": 7}
     try:
-        call = adapter._stage_runner(scope, role, {"step": 18}, context, tool, mode)
-        if method:
-            with pytest.raises(ValueError, match="Eval rejected"):
+        runner_role = (
+            "checkpoint_evaluation" if role == "checkpoint_preflight" else role
+        )
+        call = adapter._stage_runner(scope, runner_role, evidence, context, tool, mode)
+        if not succeeds:
+            with pytest.raises(pi.InvalidEvaluationHtml, match="Eval rejected"):
                 await call
         else:
-            assert await call == {"accepted": True}
+            assert await call == (receipt if method else {"accepted": True})
         assert not (await runtime.get_snapshot(scope, context)).active_subagents
         events = tuple(store.replay())
         activities = [
@@ -102,6 +178,68 @@ async def test_checkpoint_runner_publishes_live_activity(
         ]
         assert isinstance(activities[0], dict)
         assert activities[0]["task_name"] == "Checkpoint step 18"
+        assert "checkpoint_step" not in activities[0]
+        spans = exporter.get_finished_spans()
+        if role == "checkpoint_summary":
+            assert not spans
+        else:
+            (span,) = spans
+            action = {
+                "checkpoint_evaluation": "Scoring Script Preparation and Submission",
+                "checkpoint_preflight": "Scoring Script Preflight",
+                "checkpoint_report_validation": "Report Browser Validation",
+            }[role]
+            assert span.name == f"Eval · {action}"
+            assert span.attributes
+            assert span.attributes["langfuse.trace.name"] == span.name
+            assert span.attributes["langfuse.trace.metadata.checkpoint_step"] == 18
+            assert (
+                span.attributes["langfuse.observation.metadata.run_id"]
+                == activities[0]["job_id"]
+            )
+            attrs = span.attributes
+            assert attrs["langfuse.trace.input"] == attrs["langfuse.observation.input"]
+            assert (
+                attrs["langfuse.trace.output"] == attrs["langfuse.observation.output"]
+            )
+            assert "secret-text" not in str(dict(attrs))
+            inputs = json.loads(str(attrs["langfuse.observation.input"]))
+            output = json.loads(str(attrs["langfuse.observation.output"]))
+            assert inputs["step"] == 18 and inputs["evaluation_kind"] == "checkpoint"
+            assert output.pop("elapsed_ms") >= 0
+            assert output.pop("status") == ("completed" if succeeds else "error")
+            if not succeeds:
+                assert attrs["langfuse.observation.level"] == "ERROR"
+            if role == "checkpoint_preflight":
+                assert inputs["preflight"] is True
+                assert output.pop("adapter_ready_ms") >= 0
+                assert output.pop("adapter_validation_ms") >= 0
+                assert output.pop("adapter_chars") == len("secret-text")
+                if succeeds:
+                    assert output == receipt
+            elif method == "validate_report":
+                assert inputs["views"] == ["hosted", "local"]
+                assert inputs["report_type"] == "final"
+                assert inputs["preview_sample_count"] == 50
+                assert inputs["scored_sample_count"] == 220
+                if succeeds:
+                    assert output == {
+                        "passed": True,
+                        "engine": "chromium",
+                        "browser_version": "159.0.8154.6",
+                        "verified_views": ["hosted", "local"],
+                        "preview_sample_count": 50,
+                        "verified_message_images": {"hosted": 100, "local": 100},
+                    }
+                else:
+                    assert output == {"passed": False, "error_category": "report_media"}
+                    assert (
+                        attrs["langfuse.observation.status_message"] == "report_media"
+                    )
+            else:
+                assert inputs["attempt"] == 2 and inputs["script_exists"] is False
+                if succeeds:
+                    assert output == {"phase": "submitted", "run_id": 789}
         assert all(
             activity["started_at"] == activities[0]["started_at"]
             and bool(activity.get("tool_started_at")) == bool(activity["tool"])
@@ -617,3 +755,386 @@ async def test_stage_analysis_reuses_evidence_and_retries_only_the_failed_operat
             save.assert_not_called()
     finally:
         await runtime.close()
+
+
+async def test_slot_wait_spans_use_persisted_times_across_restart(tmp_path):
+    from types import SimpleNamespace
+    from typing import cast
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from harness_adapter.pi_adapter import adapter as pi
+    from pyromind_agent_server.observability import LangfuseExecutionObserver
+    from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    adapter = pi.PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    runtime = ConversationRuntime(
+        tmp_path, adapter, observer=LangfuseExecutionObserver(provider)
+    )
+    adapter.set_checkpoint_training_handlers(
+        runtime.configure_checkpoint_watch,
+        runtime.checkpoint_training_task,
+        runtime.checkpoint_training_graph,
+        runtime.checkpoint_evaluation_changed,
+        activity=runtime.checkpoint_subagent_activity,
+    )
+    session = cast(
+        pi._PiSession,
+        SimpleNamespace(
+            session_id="c", eval_progress_seen=set(), eval_progress_since=100
+        ),
+    )
+    row = dict(
+        phase="capacity",
+        status="waiting",
+        step=12,
+        attempt=1,
+        reason="evaluation_capacity",
+        started_at=101.0,
+        ended_at=None,
+    )
+    try:
+        adapter._observe_checkpoint_progress(session, row)
+        adapter._observe_checkpoint_progress(session, row)
+        session.eval_progress_seen.clear()
+        session.eval_progress_since = 105
+        adapter._observe_checkpoint_progress(session, row)
+        row.update(status="completed", ended_at=120.5)
+        adapter._observe_checkpoint_progress(session, row)
+        adapter._observe_checkpoint_progress(session, row)
+        start, end = exporter.get_finished_spans()
+        assert start.name == "Eval · Evaluation Slot Wait Update"
+        assert end.name == "Eval · Evaluation Slot Wait"
+        assert end.start_time == 101_000_000_000
+        assert end.end_time == 120_500_000_000
+        first = json.loads(str((start.attributes or {})["langfuse.trace.output"]))
+        last = json.loads(str((end.attributes or {})["langfuse.trace.output"]))
+        assert first["status"] == "waiting"
+        assert last["elapsed_ms"] == 19500 and last["status"] == "completed"
+        assert last["reason"] == "evaluation_capacity"
+    finally:
+        await runtime.close()
+
+
+async def test_checkpoint_tree_coalesces_polling_and_links_browsers_and_comparison(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from typing import cast
+
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from harness_adapter.pi_adapter import adapter as pi
+    from pyromind_agent_server.observability import LangfuseExecutionObserver
+    from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+    from pyromind_runtime.ports.observability import (
+        CheckpointObservation,
+        ExecutionObservation,
+        ObservationGroup,
+    )
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    observer = LangfuseExecutionObserver(provider)
+    adapter = pi.PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    runtime = ConversationRuntime(tmp_path, adapter, observer=observer)
+    adapter.set_checkpoint_training_handlers(
+        runtime.configure_checkpoint_watch,
+        runtime.checkpoint_training_task,
+        runtime.checkpoint_training_graph,
+        runtime.checkpoint_evaluation_changed,
+        activity=runtime.checkpoint_subagent_activity,
+    )
+    adapter.set_stage_observer(observer)
+    session = cast(
+        pi._PiSession,
+        SimpleNamespace(
+            session_id="c",
+            context=RequestContext(user_id="owner", x_cluster="route"),
+            config={"resource_scope": "project"},
+            eval_progress_seen=set(),
+            eval_progress_since=100,
+            eval_wait_reasons={},
+        ),
+    )
+    root = ObservationGroup("eval", "project", "selection", 3)
+    observer.bind_checkpoint_stage("c", "secret-training-run", root)
+    checkpoint = ObservationGroup.checkpoint("secret-training-run", "selection", 66)
+    receipt = {
+        "run_id": 7,
+        "submission_timings_ms": {"create_job": 2000, "private": "omit"},
+        "execution_timings_ms": {"completion_observed": 38000, "secret": 310},
+        "worker_timings_ms": {"inference": 15000, "secret": "omit"},
+        "request_counts": {
+            "samples": 225,
+            "retried_samples": 4,
+            "retries": 8,
+            "rate_limited": 1,
+            "private": 2,
+        },
+        "envelope_timings_ms": {"submit_to_worker": 21000, "secret": 120},
+        "platform_timings_ms": {
+            "node_18": 16500,
+            "node_10": 14900,
+            "private": 69,
+            "task": True,
+        },
+        "report_timings_ms": {
+            "storage_write": 550,
+            "secret": 124,
+            "atif_read_total": 2500,
+        },
+        "secret": "omit",
+    }
+
+    def progress(phase, start, end=None, reason=None):
+        row = dict(
+            training_run="secret-training-run",
+            stage="selection",
+            step=66,
+            attempt=1,
+            phase=phase,
+            status="completed" if end else "waiting",
+            run_id=7,
+            reason=reason,
+            started_at=start,
+            ended_at=end,
+        )
+        for _ in range(2):
+            adapter._observe_checkpoint_progress(session, row, receipt)
+
+    def browser(kind, start):
+        child = CheckpointObservation(
+            {"step": 66, "report_type": kind},
+            {"passed": True, "engine": "chromium"},
+            group=checkpoint,
+            started_at_ns=start * 10**9,
+            ended_at_ns=(start + 1) * 10**9,
+        )
+        observer.start_named(
+            "c",
+            kind,
+            name="Eval · Report Browser Validation",
+            stage_kind="eval",
+            activity_role="checkpoint_report_validation",
+            checkpoint=child,
+        )
+        observer.finish("c", kind, "completed")
+
+    try:
+        progress("merge", 101, 104)
+        # The submission is already running when the observer resumes. Its first
+        # notification was missed, but the browser still has the correct parent.
+        session.eval_progress_since = 104.5
+        lookups = []
+
+        def lookup(*args):
+            lookups.append(args)
+            row = dict(
+                training_run="secret-training-run",
+                stage="selection",
+                step=66,
+                attempt=1,
+                phase="submission",
+                status="running",
+                started_at=104,
+                ended_at=None,
+            )
+            return [{**row, "attempt": 2}, {**row, "step": 132}, row]
+
+        monkeypatch.setattr(
+            adapter, "_checkpoint_store", SimpleNamespace(progress=lookup)
+        )
+        await adapter._observe_browser_parent(session, checkpoint, placeholder=True)
+        await adapter._observe_browser_parent(session, checkpoint, placeholder=True)
+        assert lookups == [("owner", "c", "project", "route")]
+        browser("placeholder", 105)
+        progress("submission", 104, 107)
+        progress("execution", 107)
+        progress("execution", 107, 145)
+        progress("verified", 145, 148)
+        progress("publish", 148, reason="ATIF not available")
+        progress("publish", 148, reason="private message")
+        browser("final", 151)
+        progress("publish", 148, 155)
+        reports = adapter._stage_report_observations
+        key = ("c", "project", None, "selection", "compare")
+        saved = []
+
+        async def export(k, report):
+            saved.append(report)
+
+        monkeypatch.setattr(reports, "_export", export)
+        parent = reports.begin(
+            key, "Analysis", "checkpoint_summary", run_id="secret-training-run"
+        )
+        reports.finish(key, "Analysis")
+        await reports.close("c")
+        observer.start_named(
+            "c",
+            "register",
+            name="Eval · Register Task Results",
+            stage_kind="eval",
+            activity_role="workflow_transition",
+            activity=ExecutionObservation(
+                {"attempt": 1},
+                {"selected_step": 66},
+                group=root,
+                closes_group=True,
+                ended_at_ns=160 * 10**9,
+            ),
+        )
+        observer.finish("c", "register", "completed")
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 10
+        assert not any("Update" in s.name for s in spans)
+        (top,) = [s for s in spans if s.parent is None]
+        assert top.context and top.name == "Eval · Evaluation Workflow"
+        assert top.start_time == 101 * 10**9 and top.end_time == 160 * 10**9
+        assert parent["traceId"] == f"{top.context.trace_id:032x}" == saved[0].trace_id
+        assert parent["traceName"] == top.name
+        assert saved[0].parent.parent_span_id == f"{top.context.span_id:016x}"
+        (branch,) = [s for s in spans if s.name == "Eval · Checkpoint 66"]
+        assert (
+            branch.parent == top.context
+            and branch.start_time == 101 * 10**9
+            and branch.end_time == 155 * 10**9
+        )
+        by_id = {s.context.span_id: s.name for s in spans if s.context}
+        owners = []
+        for span in spans:
+            attrs = span.attributes or {}
+            assert attrs["langfuse.trace.name"] == top.name and "secret" not in str(
+                attrs
+            )
+            assert "private message" not in str(attrs)
+            data = json.loads(str(attrs["langfuse.observation.output"]))
+            assert data and json.loads(str(attrs["langfuse.observation.input"]))
+            if span is top:
+                assert (
+                    json.loads(str(attrs["langfuse.trace.output"]))["selected_step"]
+                    == 66
+                )
+                continue
+            assert (
+                "langfuse.trace.input" not in attrs
+                and "langfuse.trace.output" not in attrs
+            )
+            assert span.parent and span.parent.trace_id == top.context.trace_id
+            if span.name.endswith("Browser Validation"):
+                owners.append(by_id[span.parent.span_id])
+            elif span.name.endswith("Report Publication"):
+                assert span.parent == branch.context and data["elapsed_ms"] == 7000
+                assert data["report_timings_ms"] == {
+                    "storage_write": 550,
+                    "atif_read_total": 2500,
+                }
+                assert data["wait_reasons"] == ["ATIF not available"]
+            elif span.name.endswith("Platform Submission"):
+                assert data["submission_timings_ms"] == {"create_job": 2000}
+            elif span.name.endswith("Platform Execution"):
+                assert data["execution_timings_ms"] == {"completion_observed": 38000}
+            elif span.name.endswith("Scoring Verified"):
+                assert data["worker_timings_ms"] == {"inference": 15000}
+                assert data["request_counts"] == {
+                    "samples": 225,
+                    "retried_samples": 4,
+                    "retries": 8,
+                    "rate_limited": 1,
+                }
+                assert data["envelope_timings_ms"] == {"submit_to_worker": 21000}
+                assert data["platform_timings_ms"] == {
+                    "node_18": 16500,
+                    "node_10": 14900,
+                }
+        assert owners == ["Eval · Platform Submission", "Eval · Report Publication"]
+    finally:
+        await runtime.close()
+
+
+def test_execution_breakdown_is_numeric_and_scoped_to_one_verified_run():
+    from pyromind_runtime.application.project_observations import (
+        checkpoint_progress_with_timings,
+    )
+
+    event = dict(
+        training_run="train",
+        stage="eval",
+        step=66,
+        attempt=2,
+        phase="execution",
+        status="completed",
+        run_id=8,
+    )
+    receipt = {
+        "run_id": 8,
+        "scoring_verified": True,
+        "execution_timings_ms": {"completion_observed": 301000},
+        "envelope_timings_ms": {
+            "submit_to_worker": 209500,
+            "worker_end_to_completion_observed": 20200,
+        },
+        "worker_timings_ms": {"total": 71300, "inference": 69550, "raw": "private"},
+    }
+    row = dict(
+        training_run="train",
+        node="eval",
+        kind="checkpoint",
+        step=66,
+        attempt=2,
+        receipt=receipt,
+    )
+    others = [
+        {**event, k: v}
+        for k, v in {
+            "training_run": "next",
+            "stage": "another",
+            "step": 22,
+            "attempt": 1,
+            "phase": "publish",
+            "status": "failed",
+            "run_id": 9,
+        }.items()
+    ]
+    first, *rest = checkpoint_progress_with_timings([event, *others], [row])
+    assert first["execution_breakdown_ms"] == {
+        "submit_to_worker": 209500,
+        "inference": 69550,
+        "worker_other": 1750,
+        "worker_end_to_completion_observed": 20200,
+    }
+    assert "execution_breakdown_ms" not in event
+    for gap in (0, 5800, 20200, 20201, -1, "private", True):
+        enriched = {
+            **receipt,
+            "platform_timings_ms": {"finish_to_observed": gap, "private": 2},
+        }
+        [extra] = checkpoint_progress_with_timings(
+            [event], [{**row, "receipt": enriched}]
+        )
+        expected = first["execution_breakdown_ms"].copy()
+        if type(gap) is int and 0 <= gap <= 20200:
+            expected["finish_to_observed"] = gap
+        assert extra["execution_breakdown_ms"] == expected
+    assert rest == others
+    for patch in [
+        {"scoring_verified": False},
+        {"envelope_timings_ms": {}},
+        {"execution_timings_ms": {"completion_observed": 1}},
+        {"worker_timings_ms": {"total": 71300, "inference": 71400}},
+        {"worker_timings_ms": {"total": 71300, "inference": True}},
+    ]:
+        changed = {**row, "receipt": {**receipt, **patch}}
+        assert checkpoint_progress_with_timings([event], [changed]) == [event]

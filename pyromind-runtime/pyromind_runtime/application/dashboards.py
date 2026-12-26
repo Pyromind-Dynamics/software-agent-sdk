@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from typing import cast
 
+from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
 from pyromind_runtime.application.project_observations import project_observations
 from pyromind_runtime.application.stage_analysis import artifact_belongs_to_execution
 from pyromind_runtime.application.versions import Versions, snapshot_result
@@ -19,7 +20,7 @@ from pyromind_runtime.domain.dashboards import (
     DashboardRegistration,
     DashboardTemplate,
 )
-from pyromind_runtime.domain.observations import ObservationOverview
+from pyromind_runtime.domain.observations import ObservationNode, ObservationOverview
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.domain.versions import ArtifactVersion, fingerprint
@@ -64,6 +65,44 @@ def automatic_dashboard_instruction(
         "and continue the approved workflow. Do not rerun tasks, query platform "
         "status, change the plan or delay a callback handoff for this display."
     )
+
+
+def observation_dashboard_query(
+    snapshot: ConversationSnapshot, node: ObservationNode
+) -> DashboardQuery | None:
+    """Use the same selection for overview discovery and report handoff."""
+    default = DashboardQuery(project_node_id=node.id)
+    project = snapshot.project
+    if node.type != "eval" or project is None or len(node.current_run_ids) != 1:
+        return default
+    for run in snapshot.experiment_executions or ():
+        if (
+            run.run_id != node.current_run_ids[0]
+            or run.stage_id != node.id
+            or run.project_id != project.project_id
+            or run.plan_sequence != project.plan_sequence
+            or run.role_id != "main"
+        ):
+            continue
+        # The provisional comparison will be replaced on this same run.
+        # Keep live per-checkpoint details available while selection is pending.
+        if (
+            run.state == "waiting_analysis"
+            and CHECKPOINT_SELECTION_PENDING in run.blockers
+        ):
+            return None
+        if (
+            run.registered_checkpoint_model
+            and len(run.registered_report_ids) == 1
+            and run.registered_report_ids == node.report_version_ids
+            and not node.analysis_report_version_ids
+        ):
+            return DashboardQuery(
+                project_node_id=node.id,
+                run_id=run.run_id,
+                report_version_id=run.registered_report_ids[0],
+            )
+    return default
 
 
 def report_dashboard_query(

@@ -68,6 +68,52 @@ for (const source of ["prompt", "notify"] as const) {
 test("iteration waits for confirmation after a single draft summary",
   { timeout: 15_000 }, t => verifyPreparationReview(t, "prompt", true));
 
+test("a training prerequisite follows the current revision and never enters history",
+  { timeout: 15_000 }, async t => {
+  t.mock.method(process, "exit", () => undefined);
+  const reminder = "FIRST_TRAINING_INIT_BEFORE_PLAN";
+  let reads = 0;
+  const f = await fixture(t, (_body, response) => {
+    if (f.requests.length === 1) {
+      response.writeHead(200, { "content-type": "text/event-stream" });
+      frame(response, { role: "assistant", tool_calls: [{
+        index: 0, id: "lookup", type: "function",
+        function: { name: "evidence", arguments: "{}" },
+      }] });
+      frame(response, {}, "tool_calls");
+      response.end("data: [DONE]\n\n");
+    } else if (f.requests.length === 2) text(response, "Init received.");
+    else text(response, '{"continue":false,"next_action":""}');
+  });
+  t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+    if (method === "preparation.version") {
+      assert.equal(params.include_training_init, true);
+      return ++reads === 1 ? { revision: 7, training_init: { status: "unverified", next_action: reminder } }
+        : { revision: 8 };
+    }
+    assert.equal(method, "tool.execute");
+    assert.equal(params.preparation_revision, 7);
+    return { is_error: false, content: [{ type: "text", text: "Verified receipt" }] };
+  });
+  const runtime = new PiAgentRuntime(f.peer);
+  t.after(async () => {
+    await runtime.handle("close", {});
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await rm(f.root, { recursive: true, force: true });
+  });
+  await runtime.handle("start", {
+    ...f.config, preparation_dialogue: true, tool_allowlist: ["evidence", "set_preparation_plan"],
+  });
+  await runtime.handle("prompt", { run_id: "init-status",
+    content: [{ type: "text", text: "Check the training inputs." }] });
+  await eventually(() => f.events.some(e => e.kind === "run.finished"));
+  assert.ok(reads >= 2);
+  assert.equal(JSON.stringify(f.requests[0].messages).split(reminder).length, 2);
+  assert.ok(!JSON.stringify(f.requests[1].messages).includes(reminder));
+  assert.ok(JSON.stringify(f.requests[1].messages).includes("Verified receipt"));
+  assert.ok(!JSON.stringify(f.events).includes(reminder));
+});
+
 async function setup(t: TestContext, submit = false) {
   t.mock.method(process, "exit", () => undefined);
   const state = { handedOff: false, queries: [] as JsonObject[] };

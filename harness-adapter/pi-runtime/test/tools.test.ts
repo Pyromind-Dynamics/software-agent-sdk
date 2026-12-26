@@ -222,6 +222,13 @@ test("workspace write and edit results report mutations while reads do not", asy
   const observed = await read.execute("read", { path });
   assert.equal(observed.details?.workspace_changed, undefined);
   assert.equal(persisted.toString(), "after");
+  persisted = Buffer.from("line\n".repeat(202));
+  const eof = await read.execute("read", { path, offset: 210, limit: 180 });
+  assert.deepEqual(eof.details, { eof: true, totalLines: 203 });
+  assert.match(JSON.stringify(eof.content), /End of file.*203.*210/);
+  const page = await read.execute("read", { path, offset: 1, limit: 3 });
+  assert.match(JSON.stringify(page.content), /Use offset=4/);
+  await assert.rejects(read.execute("read", { path: "../outside", offset: 210 }), /PATH_SCOPE_ERROR/);
 });
 
 test("sandbox read resolves the remote endpoint for Storage paths", async (context) => {

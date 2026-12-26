@@ -178,6 +178,53 @@ def test_planning_requires_current_complete_tasks_and_registered_reports(
     assert ready_plan_continuation(snapshot, project) is None
 
 
+def test_sft_followup_requires_explicit_placeholder_and_final_selection(
+    deferred_plan_case,
+):
+    case = deferred_plan_case
+    plan = case.project.plan
+    train = plan.stages[0].model_copy(update={"kind": "train"})
+    evaluation = train.model_copy(update={"id": "select", "kind": "eval"})
+    rl = train.model_copy(
+        update={"id": "rl_after_sft", "enabled": False, "placeholder": True}
+    )
+    selected = plan.tasks[1].model_copy(update={"stage_id": "select"})
+    plan = plan.model_copy(
+        update={
+            "tasks": (plan.tasks[0], selected),
+            "stages": (train, evaluation),
+            "next_steps": ("Review RL",),
+        }
+    )
+    project = case.project.model_copy(update={"plan": plan})
+    snapshot = case.store.load_snapshot()
+    assert ready_plan_continuation(snapshot, project) is None
+    project = project.model_copy(
+        update={"plan": plan.model_copy(update={"stages": (train, evaluation, rl)})}
+    )
+    run = case.runs[1].model_copy(update={"stage_id": "select"})
+    pending = run.model_copy(update={"state": "waiting_analysis"})
+    assert (
+        ready_plan_continuation(
+            snapshot.model_copy(
+                update={"experiment_executions": (case.runs[0], pending)}
+            ),
+            project,
+        )
+        is None
+    )
+    result = ready_plan_continuation(
+        snapshot.model_copy(update={"experiment_executions": (case.runs[0], run)}),
+        project,
+    )
+    assert result is not None
+    _, instruction = result
+    assert "review_iteration_reward" in instruction
+    assert "Stop for user confirmation" in instruction
+    assert "set_iteration_plan" in instruction
+    assert "report-prepare_reader" in instruction
+
+
 @pytest.mark.parametrize("approved", [True, False])
 async def test_continuation_uses_only_approved_iteration_reward(
     deferred_plan_case, approved

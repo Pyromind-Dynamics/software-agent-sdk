@@ -10,6 +10,18 @@ const PUBLIC_REPLY_HEADER = "[[echomind:reply]]";
 const INLINE_CODE_SPAN = /(?<![\\`])(`+)(?!`)[^\r\n]*?(?<!`)\1(?!`)/g;
 const REASONING_TAG = /<\/?(?:think|thinking|analysis|reasoning)(?=[\s/>])/i;
 
+// Check the final, visible body as well as the explicit public reply marker.
+// A preview link, an example in code, or a different report cannot settle it.
+export function isReportReply(message: AssistantMessage, body: unknown, version: string): boolean {
+  if (message.stopReason !== "stop" || typeof body !== "string" ||
+      message.content.some(part => part.type === "toolCall")) return false;
+  const text = message.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+  const prose = body.replace(INLINE_CODE_SPAN, " ");
+  return text.trimStart().startsWith(PUBLIC_REPLY_HEADER) && !prose.includes("```") &&
+    [...prose.matchAll(/(?<![!\\])\[[^\]\n]+\]\(#echomind-report=(v[0-9]+)\)/g)]
+      .some(match => match[1] === version);
+}
+
 export class PiEventNormalizer {
   private messageId: string | undefined;
   private commandId: string | undefined;

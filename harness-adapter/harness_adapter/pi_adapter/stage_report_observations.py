@@ -11,6 +11,11 @@ from uuid import uuid4
 
 from harness_adapter.pi_adapter.runner import PiRunnerProcess
 from pyromind_runtime.domain.content import JsonObject
+from pyromind_runtime.domain.context import ExecutionTrace
+from pyromind_runtime.ports.observability import (
+    GroupedExecutionObserver,
+    ObservationGroup,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -39,6 +44,7 @@ class _Phase:
 class _Report:
     trace_id: str = field(default_factory=lambda: uuid4().hex)
     span_id: str = field(default_factory=lambda: uuid4().hex[:16])
+    parent: ExecutionTrace | None = None
     phases: dict[str, _Phase] = field(default_factory=dict)
     active: int = 0
     timer: asyncio.TimerHandle | None = None
@@ -47,6 +53,7 @@ class _Report:
 
 class StageReportObservations:
     def __init__(self) -> None:
+        self.observer: GroupedExecutionObserver | None = None
         self._pending: dict[GroupKey, _Report] = {}
         self._exports: dict[asyncio.Task[None], str] = {}
         self._runner_export_count = 0
@@ -96,22 +103,61 @@ class StageReportObservations:
                 )
                 self._runner_export_count -= 1
 
+    def _parent(
+        self, key: GroupKey, role: str, run_id: str | None, started_ms: int
+    ) -> ExecutionTrace | None:
+        if not self.observer:
+            return None
+        conversation, project, plan, stage = key[:4]
+        kind = {
+            "baseline_analysis": "init",
+            "dataset_analysis": "dataset",
+            "train_analysis": "train",
+            "evaluation_analysis": "eval",
+        }.get(role)
+        if role == "checkpoint_summary" and run_id:
+            group = ObservationGroup.checkpoint(run_id, stage)
+        elif kind and plan is not None:
+            group = ObservationGroup(kind, project, stage, plan)
+        else:
+            return None
+        try:
+            return self.observer.group_trace(
+                conversation, group, started_ms * 1_000_000
+            )
+        except Exception:
+            logger.warning("Could not attach stage report to workflow")
+            return None
+
     def begin(
-        self, key: GroupKey, phase: str, role: str, *, start_ms: int | None = None
+        self,
+        key: GroupKey,
+        phase: str,
+        role: str,
+        *,
+        start_ms: int | None = None,
+        run_id: str | None = None,
     ) -> JsonObject:
+        started = start_ms if start_ms is not None else time_ns() // 1_000_000
         report = self._pending.get(key)
         if report is None:
-            report = self._pending[key] = _Report()
+            parent = self._parent(key, role, run_id, started)
+            report = self._pending[key] = _Report(parent=parent)
+            if parent:
+                report.trace_id = parent.trace_id
         if report.timer:
             report.timer.cancel()
             report.timer = None
         report.active += 1
-        started = start_ms if start_ms is not None else time_ns() // 1_000_000
         if phase not in report.phases:
             report.phases[phase] = _Phase(uuid4().hex[:16], role, started)
         interval = report.phases[phase]
         interval.start_ms = min(interval.start_ms, started)
-        return {"traceId": report.trace_id, "spanId": interval.span_id}
+        return {
+            "traceId": report.trace_id,
+            "spanId": interval.span_id,
+            **({"traceName": report.parent.trace_name} if report.parent else {}),
+        }
 
     def finish(
         self,
@@ -236,6 +282,14 @@ class StageReportObservations:
                         "stage_id": stage_id,
                         "trace_id": report.trace_id,
                         "span_id": report.span_id,
+                        **(
+                            {
+                                "parent_span_id": report.parent.parent_span_id,
+                                "trace_name": report.parent.trace_name,
+                            }
+                            if report.parent
+                            else {}
+                        ),
                         "phases": [
                             {
                                 "name": name,

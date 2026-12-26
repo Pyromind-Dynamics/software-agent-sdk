@@ -21,6 +21,7 @@ from pyromind_common.platform.frozen_checkpoint import (
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.application.project_observations import (
     baseline_evaluation_metrics,
+    init_replay_comparison,
 )
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
@@ -44,6 +45,8 @@ def checkpoint_submission_blocker(receipt: dict) -> str | None:
     if phase != "waiting_submission":
         return None
     reason = receipt.get("reason")
+    if reason == "evaluation_capacity":
+        return "等待评测名额。"
     if reason == "awaiting_checkpoint_script_verification":
         return (
             f"等待第 {receipt['pilot_step']} 步的评分脚本通过验证。"
@@ -572,6 +575,14 @@ def deliver_checkpoint_comparison(
         comparison["baseline"] = baseline
     if ranking is not None:
         comparison["ranking_order"] = ranking["order"]
+        if replay := init_replay_comparison(baseline, selected, ranking["order"]):
+            fmt = ".2%" if replay["unit"] == "ratio" else ".8g"
+            finding = (
+                f"用本轮评分脚本复算了 Init 保存的 {replay['num_samples']} 条预测。"
+                f"基模的 {replay['metric']} 为 {replay['init_value']:{fmt}}，"
+                f"第 {selected_step} 步为 {replay['selected_value']:{fmt}}。"
+            )
+            comparison["findings"] = [finding, *result["findings"][:7]]
     content = json.dumps(comparison, ensure_ascii=False, sort_keys=True)
     path = str(root / f"comparison-{digest(content)[:16]}.json")
     storage.write(path, content.encode())

@@ -54,6 +54,9 @@ def test_initial_sft_persists_frozen_checkpoint_eval(frozen_plan, sft_request):
     assert store.project(owner) == project
     assert saved.training_method == "sft"
     assert saved.training_data_checks["train"]["image_validation"] == "decoded"
+    assert project.training_data_checks == saved.training_data_checks
+    assert not project.training_digests("train")
+    assert "training_data_checks" not in project.model_dump()
     assert project.reward_bundle == saved.approved_reward
     train, selection = project.plan.tasks
     assert train.training_data == sft_request.plan.tasks[0].training_data

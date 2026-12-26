@@ -7,6 +7,7 @@ import { RandomIdGenerator } from "@opentelemetry/sdk-trace-node";
 import { isRecord, type JsonObject, type JsonValue } from "../protocol.js";
 import type { JsonlRpcPeer } from "../rpc-peer.js";
 import { buildCostDetails, buildUsageDetails, createRuntime, loadConfig, truncateText, type LangfuseConfig } from "./langfuse-plugin.js";
+import { reportLabel, stageName, toolLabel, workflowName, type EchoMindLabel, type Stage } from "./echomind-names.js";
 import { observationRunKind, redact } from "./recorder.js";
 
 type StageMode = "stage_delivery" | "stage_analysis";
@@ -14,7 +15,6 @@ type ChildObservation = LangfuseGeneration | LangfuseTool;
 type StageExportResult = "flushed" | "failed";
 type StageExportState = { completion?: Promise<StageExportResult> };
 export type StageOutcome = "completed" | "error" | "cancelled" | "superseded";
-const REPORT_NAME = "Stage Report";
 const FOREGROUND_EXPORT_BUDGET_MS = 3000;
 const STAGE_EXPORT_TRANSPORT_SECONDS = 15;
 const TOOL_ERROR_CODES = new Set([
@@ -22,21 +22,49 @@ const TOOL_ERROR_CODES = new Set([
   "invalid_report_metrics", "storage_unavailable", "credentials_required",
   "invalid_evidence_path", "evidence_path_out_of_scope", "invalid_evidence_offset", "evidence_changed",
 ]);
-const BUSINESS_STEP_NAMES = new Set([
-  "delivery.queue_wait", "delivery.prepare_evidence", "delivery.register_artifacts", "delivery.publish_artifacts",
-  "delivery.retry_wait", "delivery.load_artifact_index", "delivery.check_reserved_report",
-  "analysis.recheck", "analysis.plan_lock_wait", "analysis.stage_ready", "analysis.queue_wait",
-  "analysis.prepare_evidence", "analysis.persist_result", "analysis.lookup_reusable", "analysis.retry_wait",
-  "analysis.publish_result", "checkpoint.claim", "checkpoint.retry_wait", "checkpoint.publish", "checkpoint.materialize",
-  "delivery.registration_index", "delivery.registration_validation", "delivery.registration_references",
-  "delivery.registration_report", "artifact_publish_query", "artifact_publish_replay", "artifact_publish_events",
-  "artifact_publish_handoffs", "analysis.recheck_plan_read", "analysis.recheck_artifact_index",
-  "analysis.recheck_reconcile", "analysis.recheck_ready_projection",
-  "version.snapshot_local_snapshot", "version.snapshot_source_download",
-  "version.snapshot_upload", "version.snapshot_verification", "version.snapshot_commit",
-  "delivery.wait_for_input_prompt", "delivery.wait_for_user",
-  "delivery.wait_for_resubmission", "delivery.wait_for_callback",
-  "delivery.wait_for_requeue",
+const reportSteps = new Map<string, string>([
+  ["delivery.queue_wait", "Delivery Queue Wait"],
+  ["delivery.prepare_evidence", "Prepare Delivery Evidence"],
+  ["delivery.register_artifacts", "Register Report Artifacts"],
+  ["delivery.publish_artifacts", "Publish Report Artifacts"],
+  ["delivery.retry_wait", "Delivery Retry Wait"],
+  ["delivery.load_artifact_index", "Load Artifact Index"],
+  ["delivery.check_reserved_report", "Check Reserved Report"],
+  ["analysis.recheck", "Recheck Analysis Readiness"],
+  ["analysis.plan_lock_wait", "Wait for Plan Lock"],
+  ["analysis.stage_ready", "Confirm Analysis Readiness"],
+  ["analysis.queue_wait", "Analysis Queue Wait"],
+  ["analysis.prepare_evidence", "Prepare Analysis Evidence"],
+  ["analysis.persist_result", "Save Analysis Results"],
+  ["analysis.lookup_reusable", "Find Reusable Analysis"],
+  ["analysis.retry_wait", "Analysis Retry Wait"],
+  ["analysis.publish_result", "Publish Analysis Results"],
+  ["checkpoint.claim", "Reserve Checkpoint Comparison"],
+  ["checkpoint.retry_wait", "Comparison Retry Wait"],
+  ["checkpoint.publish", "Publish Checkpoint Comparison"],
+  ["checkpoint.materialize", "Build Checkpoint Comparison"],
+  ["delivery.registration_index", "Index Report Artifacts"],
+  ["delivery.registration_validation", "Validate Report Artifacts"],
+  ["delivery.registration_references", "Resolve Report References"],
+  ["delivery.registration_report", "Register Report"],
+  ["artifact_publish_query", "Query Published Artifacts"],
+  ["artifact_publish_replay", "Replay Artifact Publication"],
+  ["artifact_publish_events", "Publish Artifact Events"],
+  ["artifact_publish_handoffs", "Hand Off Published Artifacts"],
+  ["analysis.recheck_plan_read", "Read Current Analysis Plan"],
+  ["analysis.recheck_artifact_index", "Recheck Artifact Index"],
+  ["analysis.recheck_reconcile", "Reconcile Analysis Inputs"],
+  ["analysis.recheck_ready_projection", "Refresh Analysis Readiness"],
+  ["version.snapshot_local_snapshot", "Capture Local Version"],
+  ["version.snapshot_source_download", "Download Version Sources"],
+  ["version.snapshot_upload", "Upload Version Snapshot"],
+  ["version.snapshot_verification", "Verify Version Snapshot"],
+  ["version.snapshot_commit", "Commit Version Snapshot"],
+  ["delivery.wait_for_input_prompt", "Wait for Input Request"],
+  ["delivery.wait_for_user", "Wait for User Response"],
+  ["delivery.wait_for_resubmission", "Wait for Resubmission"],
+  ["delivery.wait_for_callback", "Wait for Platform Callback"],
+  ["delivery.wait_for_requeue", "Wait for Delivery Requeue"],
 ]);
 
 function buildSha(config: LangfuseConfig): string | undefined {
@@ -110,9 +138,13 @@ function traceModelInput(context: Context): Record<string, unknown> {
   };
 }
 
-function traceAttributes(config: LangfuseConfig, conversationId: JsonValue | undefined) {
+function traceAttributes(config: LangfuseConfig, conversationId: JsonValue | undefined, label: EchoMindLabel, parentName?: JsonValue) {
+  // Only the Python workflow root owns trace-level I/O. Preserve its name on
+  // every exported phase, including attempts sent from separate Pi processes.
+  const workflow = workflowName(parentName);
   return {
-    [LangfuseOtelSpanAttributes.TRACE_NAME]: REPORT_NAME,
+    [LangfuseOtelSpanAttributes.TRACE_NAME]: workflow ?? label.name,
+    ...(!workflow ? { "langfuse.trace.metadata.stage_kind": label.stage_kind } : {}),
     [LangfuseOtelSpanAttributes.TRACE_TAGS]: ["pi", ...(observationRunKind() === "scripted_test" ? ["scripted-test"] : [])],
     ...(typeof conversationId === "string" ? { [LangfuseOtelSpanAttributes.TRACE_SESSION_ID]: conversationId } : {}),
     ...(config.userId ? { [LangfuseOtelSpanAttributes.TRACE_USER_ID]: config.userId } : {}),
@@ -124,16 +156,24 @@ function reportMetadata(input: Record<string, unknown>) {
   return { ...input, observation_schema_version: 2, run_kind: observationRunKind(), ...(userName ? { user_name: userName } : {}) };
 }
 
-function startReport(input: Record<string, unknown>, role: JsonValue | undefined, startTime?: Date): LangfuseSpan {
-  return startObservation(REPORT_NAME, {
+function startReport(label: EchoMindLabel, input: Record<string, unknown>, role: JsonValue | undefined, startTime?: Date, parentSpanContext?: SpanContext): LangfuseSpan {
+  const report = startObservation(label.name, {
     input, output: { phase_observation_types: ["Analysis", "Delivery"] },
     metadata: { ...reportMetadata(input), subagent_role: role },
-  }, { asType: "agent", startTime });
+  }, { asType: "agent", startTime, parentSpanContext });
+  if (!parentSpanContext) report.otelSpan.setAttribute(LangfuseOtelSpanAttributes.TRACE_INPUT, JSON.stringify(input));
+  return report;
 }
 
-function startPhase(input: Record<string, unknown>, role: JsonValue | undefined, phase: string, parent: SpanContext, startTime?: Date, outcomes: JsonValue[] = []): LangfuseSpan {
-  return startObservation(phase, {
-    input: { ...input, role }, output: { attempt_observation: `${phase} attempt`, ...(outcomes.length ? { outcomes } : {}) },
+function finishReport(report: LangfuseSpan, output: Record<string, unknown>, endTime?: Date, nested = false) {
+  report.update({ output });
+  if (!nested) report.otelSpan.setAttribute(LangfuseOtelSpanAttributes.TRACE_OUTPUT, JSON.stringify(output));
+  report.end(endTime);
+}
+
+function startPhase(stage: Stage, input: Record<string, unknown>, role: JsonValue | undefined, phase: string, parent: SpanContext, startTime?: Date, outcomes: JsonValue[] = []): LangfuseSpan {
+  return startObservation(stageName(stage, `Report ${phase}`), {
+    input: { ...input, role }, output: { attempt_observation: stageName(stage, `Report ${phase} Attempt`), ...(outcomes.length ? { outcomes } : {}) },
     metadata: { ...reportMetadata(input), subagent_role: role, subagent_phase: phase.toLowerCase() },
   }, { asType: "span", parentSpanContext: parent, startTime });
 }
@@ -155,7 +195,9 @@ export async function startStageObservation(mode: StageMode, request: JsonObject
     const evidence = isRecord(request.evidence) ? request.evidence : {};
     const modelKey = isRecord(request.model) ? request.model.api_key : undefined;
     const secrets = [config.publicKey, config.secretKey, ...(typeof modelKey === "string" ? [modelKey] : [])];
+    const label = reportLabel(request.role, request.observation_stage_id ?? evidence.stage_id);
     const groupInput = {
+      stage_kind: label.stage_kind,
       conversation_id: request.conversation_id,
       project_id: request.observation_project_id ?? evidence.project_id,
       plan_sequence: evidence.plan_sequence,
@@ -164,14 +206,16 @@ export async function startStageObservation(mode: StageMode, request: JsonObject
       build_dirty: buildDirty(),
     };
     const grouped = request.stage_observation_grouped === true;
-    const remoteParent = grouped
-      ? parentContext(await peer.request("stage.observation.begin", {}, AbortSignal.timeout(500)))
+    const group = grouped
+      ? await peer.request("stage.observation.begin", {}, AbortSignal.timeout(500))
       : undefined;
-    const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id),
+    const remoteParent = group !== undefined ? parentContext(group) : undefined;
+    const workflowName = isRecord(group) ? group.traceName : undefined;
+    const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id, label, workflowName),
       undefined, true, undefined, grouped ? STAGE_EXPORT_TRANSPORT_SECONDS : undefined);
-    const report = remoteParent ? undefined : startReport(groupInput, request.role);
-    const phaseSpan = report && startPhase(groupInput, request.role, phase, report.otelSpan.spanContext());
-    const attempt = startObservation(`${phase} attempt`, {
+    const report = remoteParent ? undefined : startReport(label, groupInput, request.role);
+    const phaseSpan = report && startPhase(label.stage_kind, groupInput, request.role, phase, report.otelSpan.spanContext());
+    const attempt = startObservation(stageName(label.stage_kind, `Report ${phase} Attempt`), {
       input: tracePayload({ role: request.role, evidence }, secrets),
       metadata: {
         ...reportMetadata(groupInput),
@@ -195,8 +239,10 @@ export async function startStageObservation(mode: StageMode, request: JsonObject
         }, AbortSignal.timeout(500))
           .catch(() => console.error("[pi-langfuse] Could not record stage completion"))
         : undefined;
+      const output = { outcome, error_code: errorCode, ...counts };
+      phaseSpan?.update({ output });
       phaseSpan?.end();
-      report?.end();
+      if (report) finishReport(report, { phase_observation_types: [phase], ...output });
       exportState.completion = runtime.provider.shutdown().then(() => "flushed", () => "failed");
       let timer: NodeJS.Timeout | undefined;
       const exportStatus = await Promise.race([
@@ -210,7 +256,7 @@ export async function startStageObservation(mode: StageMode, request: JsonObject
         await peer.request("stage.observation.export", { status: exportStatus }, AbortSignal.timeout(200))
           .catch(() => console.error("[pi-langfuse] Could not record stage export outcome"));
       }
-    }, secrets, exportState);
+    }, secrets, exportState, label.stage_kind, phase);
   } catch {
     console.error("[pi-langfuse] Could not start stage observation");
     return undefined;
@@ -229,6 +275,9 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
     build_dirty: buildDirty(),
   };
   const root = parentContext({ traceId: request.trace_id, spanId: request.span_id });
+  const parent = request.parent_span_id === undefined ? undefined
+    : parentContext({ traceId: root.traceId, spanId: request.parent_span_id });
+  if (parent && parent.spanId === root.spanId) throw new Error("Report cannot be its own parent");
   const phases = request.phases.map(phase => {
     if (!isRecord(phase) || (phase.name !== "Analysis" && phase.name !== "Delivery") ||
         typeof phase.start_ms !== "number" || typeof phase.end_ms !== "number" || phase.end_ms < phase.start_ms) {
@@ -244,29 +293,32 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
   });
   const timingScope = phases.every(phase => phase.outcomes.length > 0) ? "business"
     : phases.some(phase => phase.outcomes.length > 0) ? "partial" : "runner";
-  const group = { ...groupInput, timing_scope: timingScope };
+  const label = reportLabel(phases[0].role, request.stage_id);
+  const group = { ...groupInput, stage_kind: label.stage_kind, timing_scope: timingScope };
   const spanIds = [root.spanId, ...phases.map(phase => phase.spanId)];
   const idGenerator = new RandomIdGenerator();
-  const runtime = createRuntime(config, () => traceAttributes(config, request.conversation_id), undefined, true, {
+  const runtime = createRuntime(config, () =>
+    traceAttributes(config, request.conversation_id, label, parent && request.trace_name), undefined, true, {
     generateTraceId: () => root.traceId,
     generateSpanId: () => spanIds.shift() ?? idGenerator.generateSpanId(),
   });
   try {
-    const report = startReport(group, phases[0].role, new Date(Math.min(...phases.map(phase => phase.start))));
+    const report = startReport(label, group, phases[0].role, new Date(Math.min(...phases.map(phase => phase.start))), parent);
     let droppedSpans = 0;
     let attemptsExpected = 0;
     let attemptsUnconfirmed = 0;
     let attemptsMissingCapture = 0;
     let attemptsFlushedInBackground = 0;
     const phaseSpans = phases.map(phase =>
-      startPhase(group, phase.role, phase.name, report.otelSpan.spanContext(), new Date(phase.start), phase.outcomes));
+      startPhase(label.stage_kind, group, phase.role, phase.name, report.otelSpan.spanContext(), new Date(phase.start), phase.outcomes));
     for (const [index, phase] of phases.entries()) {
       const span = phaseSpans[index];
       const stepParents = new Map<string, { span: LangfuseSpan; start: number; end: number }[]>();
       const phaseInput = { ...group, phase: phase.name, subagent_role: phase.role, subagent_phase: phase.name.toLowerCase() };
       const steps = phase.steps.sort((left, right) => Number(Boolean(left.parent)) - Number(Boolean(right.parent)));
       for (const step of steps) {
-        if (typeof step.name !== "string" || !BUSINESS_STEP_NAMES.has(step.name) ||
+        const action = typeof step.name === "string" && reportSteps.get(step.name);
+        if (!action ||
             typeof step.start_ms !== "number" || typeof step.end_ms !== "number" ||
             step.start_ms < phase.start || step.end_ms > phase.end || step.end_ms < step.start_ms) {
           droppedSpans++;
@@ -282,8 +334,8 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
         const parent = stepParents.get(`${step.job_id}:${step.parent}`)?.findLast(
           candidate => candidate.start <= start && candidate.end >= end,
         )?.span ?? span;
-        const child = startObservation(step.name, {
-          input, output, metadata: reportMetadata({ ...input, ...output }),
+        const child = startObservation(stageName(label.stage_kind, action), {
+          input, output, metadata: reportMetadata({ ...input, ...output, step_name: step.name }),
           ...(isRecord(step.output) && step.output.outcome === "error" ? { level: "ERROR" as const } : {}),
         }, { asType: "span", parentSpanContext: parent.otelSpan.spanContext(), startTime: new Date(step.start_ms) });
         const key = `${step.job_id}:${step.name}`;
@@ -326,7 +378,7 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
           runner_ready_ms: runner.ready_ms, runner_observation_done_ms: runner.observation_done_ms,
           runner_response_ms: runner.response_ms,
         };
-        const host = startObservation("runner.host", {
+        const host = startObservation(stageName(label.stage_kind, `${phase.name} Runner`), {
           input, output, metadata: reportMetadata({ ...input, ...output }),
           ...(runner.outcome === "error" ? { level: "ERROR" as const } : {}),
         }, { asType: "span", parentSpanContext: span.otelSpan.spanContext(), startTime: new Date(runner.start_ms) });
@@ -339,7 +391,7 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
           timeout_source: ready ? undefined : runner.timeout_source,
           error_code: ready ? undefined : runner.error_code,
         };
-        startObservation("runner.startup", {
+        startObservation(stageName(label.stage_kind, `${phase.name} Runner Startup`), {
           input, output: startupOutput, metadata: reportMetadata({ ...input, ...startupOutput }),
           ...(!ready && runner.outcome === "error" ? { level: "ERROR" as const } : {}),
         }, { asType: "span", parentSpanContext: host.otelSpan.spanContext(), startTime: new Date(runner.start_ms) }).end(new Date(startupEnd));
@@ -347,9 +399,9 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
         const done = runner.observation_done_ms;
         const response = runner.response_ms;
         const segments = [
-          ["runner.execute", ready ? startupEnd : undefined, done ?? cleanupStart, runner.execute_duration_ms, runner.outcome],
-          ["runner.export_wait", done, response, runner.export_wait_ms, runner.export_result ?? "unknown"],
-          ["runner.cleanup", cleanupStart, runner.end_ms, runner.cleanup_duration_ms,
+          ["Runner Execution", ready ? startupEnd : undefined, done ?? cleanupStart, runner.execute_duration_ms, runner.outcome],
+          ["Trace Export Wait", done, response, runner.export_wait_ms, runner.export_result ?? "unknown"],
+          ["Runner Cleanup", cleanupStart, runner.end_ms, runner.cleanup_duration_ms,
             runner.cleanup_deferred === true ? "deferred" : "completed"],
         ] as const;
         for (const [name, start, end, duration, outcome] of segments) {
@@ -360,7 +412,7 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
             continue;
           }
           const segmentOutput = { outcome, duration_ms: duration };
-          startObservation(name, { input, output: segmentOutput, metadata: reportMetadata({ ...input, ...segmentOutput }) },
+          startObservation(stageName(label.stage_kind, `${phase.name} ${name}`), { input, output: segmentOutput, metadata: reportMetadata({ ...input, ...segmentOutput }) },
             { asType: "span", parentSpanContext: host.otelSpan.spanContext(), startTime: new Date(start) }).end(new Date(end));
         }
         host.end(new Date(runner.end_ms));
@@ -399,8 +451,8 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
       const input = { ...group, subagent_phase: "analysis", job_id: ready.job_id, evidence_key: ready.evidence_key,
         upstream_run_ids: upstream, upstream_run_count: upstream.length };
       const spans = [
-        ...(sources.length > 1 ? [["analysis.prerequisites_wait", first, last]] as const : []),
-        ["analysis.handoff_wait", last, ready],
+        ...(sources.length > 1 ? [["Wait for Analysis Prerequisites", first, last]] as const : []),
+        ["Analysis Handoff Wait", last, ready],
       ] as const;
       for (const [name, origin, target] of spans) {
         const start = Number(origin.end_ms);
@@ -410,12 +462,23 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
         const monotonic = typeof startMono === "number" && typeof endMono === "number" && endMono >= startMono;
         const output = { outcome: "ready", duration_ms: monotonic ? Math.round((endMono - startMono) * 1000) : finish - start,
           duration_clock: monotonic ? "monotonic" : "wall" };
-        startObservation(name, { input, output, metadata: reportMetadata({ ...input, ...output }) },
+        startObservation(stageName(label.stage_kind, name), { input, output, metadata: reportMetadata({ ...input, ...output }) },
           { asType: "span", parentSpanContext: report.otelSpan.spanContext(), startTime: new Date(start) }).end(new Date(finish));
       }
     }
     const lastOutcome = (analysis ?? delivery)?.outcomes.at(-1);
+    const selection: JsonObject = {};
+    if (phases[0].role === "checkpoint_summary" && isRecord(lastOutcome) && lastOutcome.outcome === "completed") {
+      const result = phases[0].steps.findLast(step => step.name === "checkpoint.publish")?.output;
+      if (isRecord(result) && result.outcome === "completed") {
+        for (const key of ["selected_step", "candidate_count", "failed_step_count"]) {
+          const value = result[key];
+          if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) selection[key] = value;
+        }
+      }
+    }
     const summary = {
+      ...selection,
       report_type: phases[0].role === "checkpoint_summary" ? "checkpoint_only" : analysis ? "has_analysis" : "delivery_only",
       outcome: isRecord(lastOutcome) ? lastOutcome.outcome : undefined,
       error_code: isRecord(lastOutcome) ? lastOutcome.error_code : undefined,
@@ -428,8 +491,9 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
       attempt_export_unconfirmed_count: attemptsUnconfirmed,
       attempt_background_flushed_count: attemptsFlushedInBackground,
     };
-    report.update({ metadata: summary, output: { phase_observation_types: phases.map(phase => phase.name), ...summary } });
-    report.end(new Date(Math.max(...phases.map(phase => phase.end))));
+    report.update({ metadata: summary });
+    finishReport(report, { phase_observation_types: phases.map(phase => phase.name), ...summary },
+      new Date(Math.max(...phases.map(phase => phase.end))), Boolean(parent));
   } finally {
     await runtime.provider.shutdown();
   }
@@ -473,6 +537,8 @@ export class StageObservation {
     }) => Promise<void>,
     private readonly secrets: readonly string[],
     private readonly exportState: StageExportState,
+    private readonly stage: Stage,
+    private readonly phase: "Analysis" | "Delivery",
   ) {}
 
   async drainExport(): Promise<JsonObject> {
@@ -484,7 +550,7 @@ export class StageObservation {
     runtime.streamSimple = (model, context, options) => {
       if (this.closing) return stream(model, context, options);
       this.modelCalls++;
-      const observation = observe(() => startObservation("LLM Call", {
+      const observation = observe(() => startObservation(stageName(this.stage, this.phase === "Delivery" ? "Draft Report" : "Analyze Results"), {
         input: tracePayload(traceModelInput(context), this.secrets),
         model: model.id, metadata: { provider: model.provider, deadline_ms: deadlineMs },
       }, { asType: "generation", parentSpanContext: this.root.otelSpan.spanContext(), startTime: new Date() }));
@@ -582,7 +648,7 @@ export class StageObservation {
   async tool(name: string, args: JsonObject, execute: () => Promise<JsonValue>): Promise<JsonValue> {
     if (this.closing) return stageToolPayload(await execute());
     this.toolCalls++;
-    const observation = observe(() => startObservation(`Tool: ${name}`, {
+    const observation = observe(() => startObservation(toolLabel(this.stage, name, args).name, {
       input: tracePayload(args, this.secrets),
       metadata: { tool_name: name },
     }, { asType: "tool", parentSpanContext: this.root.otelSpan.spanContext(), startTime: new Date() }));

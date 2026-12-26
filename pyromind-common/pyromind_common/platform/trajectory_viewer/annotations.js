@@ -35,11 +35,23 @@
     });
   }
 
-  function parse(raw, lineTypes, scale) {
+  // Raw pixel coordinates are ambiguous without an explicit comparison scale.
+  // Preserve invalid line positions and draw on the inspection image only.
+  function numbered(text) {
+    return text.trim().split(/\r?\n/).map(line => {
+      const match = line.trim().match(/^\d+\.\s+([\w-]+)\s+(?:xyxy=\s*)?\[([^\[\]]+)\]$/);
+      if (!match) return null;
+      const values = match[2].split(",").map(s => s.trim());
+      if (values.length !== 4 || !values.every(s => /^\d+(?:\.0+)?$/.test(s))) return null;
+      return {label: match[1], bbox: values.map(Number)};
+    });
+  }
+
+  function parse(raw, lineTypes, scale, boxes) {
     let data = raw;
     if (typeof raw === "string") {
       try { data = JSON.parse(raw); }
-      catch { data = tagged(raw, lineTypes); }
+      catch { data = boxes ? numbered(raw) : tagged(raw, lineTypes); }
     }
     const rows = Array.isArray(data) ? data : data?.objects ?? data?.annotations ?? [data];
     const items = new Map();
@@ -164,10 +176,12 @@
   }
 
   function draw(parent, {images = [], reference, prediction, pairs, lineTypes = [], scale, showPoints}) {
+    const boxes = Number.isFinite(scale) && scale > 0 && typeof reference === "string" &&
+      /^\s*\d+\.\s+[\w-]+\s+xyxy=\s*\[/.test(reference);
     if (!Number.isFinite(scale) || scale <= 0) scale = 1000;
     const columns = [reference, prediction].map((raw, i) => ({
       label: i ? "模型预测" : "标注 GT", cls: i ? "ev-pred" : "ev-gt",
-      raw, items: parse(raw, lineTypes, scale),
+      raw, items: parse(raw, lineTypes, scale, boxes),
     }));
     const grid = add(parent, "section", "ev-grid");
     const left = add(grid, "section", "ev-pane");

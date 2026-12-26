@@ -3,16 +3,36 @@ import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import type { AddressInfo } from "node:net";
 import type { JsonObject, JsonValue, RunnerEvent } from "../src/protocol.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { PiAgentRuntime } from "../src/agent-runtime.js";
-import { evaluateCheckpoint } from "../src/checkpoint-evaluation.js";
+import { applyScoringEdit, evaluateCheckpoint, scoringStreamIssue } from "../src/checkpoint-evaluation.js";
 import type { ObservationRecorder } from "../src/observability/recorder.js";
 
+// os-sandbox redirects the runner's temp files into the conversation. The
+// next case must not inherit a workspace that its predecessor has removed.
+const originalTemp = new Map(["TMPDIR", "TMP", "TEMP"].map(key => [key, process.env[key]]));
+test.afterEach(() => {
+  for (const [key, value] of originalTemp) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+});
+
+// close schedules an exit for the next event-loop turn. Let it run under the
+// mock so it cannot terminate the test file halfway through the next case.
+function closeAfterTest(context: TestContext, runtime: PiAgentRuntime) {
+  context.mock.method(process, "exit", () => undefined);
+  context.after(async () => {
+    await runtime.handle("close", {});
+    await new Promise<void>(resolve => setImmediate(resolve));
+  });
+}
+
 test("a failed workflow callback runs the read-only child before the Main Agent", {timeout: 30000}, async (context) => {
-  const temporaryEnvironment = new Map(["TMPDIR", "TMP", "TEMP"].map(key => [key, process.env[key]]));
+  const temporaryEnvironment = new Map<string, string | undefined>();
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-workflow-diagnosis-")));
   const skills = join(root, "skills");
   await Promise.all([
@@ -33,8 +53,12 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
       response.writeHead(200, {"content-type": "application/json"}).end("{}");
       return;
     }
-    requests.push(body);
     const messages = body.messages as JsonObject[];
+    if (String(messages[0]?.content).startsWith("Review whether the assistant can end")) {
+      sendText(response, JSON.stringify({continue: false, next_action: ""}));
+      return;
+    }
+    requests.push(body);
     if ((body.tools as JsonObject[] | undefined)?.some(tool =>
       (tool.function as JsonObject).name === "inspect_workflow_task")) {
       if (messages.some(message => message.role === "tool")) {
@@ -83,7 +107,7 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
     await rm(root, {recursive: true, force: true});
   });
   await runtime.handle("start", {
-    session_id: "workflow-diagnosis", workspace_root: root, terminal_backend: "os-sandbox",
+    session_id: "workflow-diagnosis", project_dialogue: true, workspace_root: root, terminal_backend: "os-sandbox",
     session_path: path, skills_directory: skills, skill_roots: [], tools: [],
     tool_allowlist: ["read", "write", "subagent"],
     delegated_roles: [{name: role, tools: ["inspect_workflow_task"]}],
@@ -98,7 +122,7 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   const callback = {
     run_id: "callback:task-42:failed", content: "Platform workflow failed.",
     details: {
-      task_id: "task-42", status: "failed", kind: "workflow_run", diagnosis_role: role,
+      task_id: "task-42", stage_kind: "train", status: "failed", kind: "workflow_run", diagnosis_role: role,
       error_summary: "train crashed", callback_receipt: {message_id: "msg-42", topic: "workflow_monitor_topic", received_at_ms: Date.now() - 25},
       callback_recorded_at: new Date().toISOString(),
     },
@@ -115,27 +139,77 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   assert.match(JSON.stringify(requests[0]?.messages), /train crashed/);
   assert.match(JSON.stringify(requests.at(-1)?.messages), /verified failure was in node train/);
   assert.doesNotMatch(JSON.stringify(requests.at(-1)?.tools), /inspect_workflow_task/);
-  while (!spans.some(span => span.name === "Workflow failure callback")) {
+  while (!spans.some(span => span.name === "Train · Failure Callback")) {
     assert.ok(Date.now() < deadline, "callback trace was not exported");
     await new Promise(resolve => setTimeout(resolve, 20));
   }
-  const callbackSpan = spans.find(span => span.name === "Workflow failure callback")!;
+  const callbackSpan = spans.find(span => span.name === "Train · Failure Callback")!;
   assert.equal(spans.filter(span => span.name === callbackSpan.name).length, 1);
   assert.match(JSON.stringify(callbackSpan.attributes), /msg-42/);
+  for (const key of ["input", "output"]) {
+    assert.ok(JSON.stringify(callbackSpan.attributes).includes("langfuse.trace." + key));
+    assert.ok(JSON.stringify(callbackSpan.attributes).includes("langfuse.observation." + key));
+  }
   const childOf = (name: string, parent: typeof callbackSpan) => {
     const span = spans.find(span => span.name === name && span.parentSpanId === parent.spanId);
     assert.ok(span, `${name} was not exported under ${parent.name}`);
     assert.equal(span.traceId, callbackSpan.traceId);
     return span;
   };
-  const kafka = childOf("Kafka callback persisted", callbackSpan);
+  const kafka = childOf("Train · Persist Kafka Callback", callbackSpan);
   assert.match(JSON.stringify(kafka.attributes), /msg-42/);
-  const dispatch = childOf("Workflow failure diagnosis", callbackSpan);
-  const child = childOf("Subagent Turn", dispatch);
-  childOf("LLM Call", child);
-  childOf("Tool: inspect_workflow_task", child);
-  childOf("LLM Call", childOf("Conversational Turn", callbackSpan));
+  const dispatch = childOf("Train · Diagnose Platform Failure", callbackSpan);
+  const child = childOf("Train · Investigate Failure", dispatch);
+  childOf("Train · Diagnose Workflow Decision", child);
+  childOf("Train · Diagnose Workflow", child);
+  childOf("Train · Compose Response", childOf("Train · Failure Callback Handler", callbackSpan));
 
+  const parent = { trace_id: "a".repeat(32), parent_span_id: "b".repeat(16), stage_kind: "eval" };
+  await runtime.handle("prompt", {
+    run_id: "parent-turn", content: [{type: "text", text: "Review."}], trace_context: parent,
+  });
+  const waitForRun = async (id: string) => {
+    while (!events.some(event => event.kind === "run.finished" && event.runId?.startsWith(id))) {
+      assert.ok(Date.now() < deadline, "trace turn did not finish");
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  };
+  await waitForRun("parent-turn");
+  await runtime.handle("notify", {
+    run_id: "eval-handoff", content: "Explain the new report.",
+    details: { kind: "report_handoff", stage_kind: "eval", task_id: "a-private-id" },
+  });
+  await waitForRun("eval-handoff");
+  const productChild = spans.find(span => span.parentSpanId === parent.parent_span_id);
+  assert.equal(productChild?.name, "Eval · Main Conversation");
+  assert.equal(productChild.traceId, parent.trace_id);
+  for (const span of spans.filter(span => span.traceId === parent.trace_id)) {
+    assert.doesNotMatch(JSON.stringify(span.attributes), /langfuse.trace.name/);
+  }
+  const handoff = spans.find(span => span.name === "Eval · Report Interpretation");
+  assert.ok(handoff && !handoff.parentSpanId);
+  assert.notEqual(handoff.traceId, parent.trace_id);
+  assert.match(JSON.stringify(handoff.attributes), /langfuse.trace.name.*Eval · Report Interpretation/);
+  assert.match(JSON.stringify(handoff.attributes), /"session\.id".*workflow-diagnosis/);
+
+  const workflow = { trace_id: "c".repeat(32), parent_span_id: "d".repeat(16),
+    stage_kind: "eval", trace_name: "Eval · Evaluation Workflow" };
+  await runtime.handle("notify", {
+    run_id: "eval-in-workflow", content: "Interpret selection.",
+    details: { kind: "report_handoff", stage_kind: "eval", task_id: "private" },
+    trace_context: workflow,
+  });
+  await waitForRun("eval-in-workflow");
+  const grouped = spans.filter(span => span.traceId === workflow.trace_id);
+  const linked = grouped.find(span => span.name === "Eval · Report Interpretation");
+  assert.ok(linked && linked.parentSpanId === workflow.parent_span_id);
+  assert.equal(grouped.filter(span => !span.parentSpanId).length, 0);
+  for (const span of grouped) {
+    assert.match(JSON.stringify(span.attributes), /langfuse.trace.name.*Eval · Evaluation Workflow/);
+    assert.doesNotMatch(JSON.stringify(span.attributes), /langfuse.trace.(input|output)/);
+  }
+  assert.ok(!JSON.stringify(requests.at(-1)?.messages).includes(workflow.trace_id));
+  assert.ok(!(await readFile(path, "utf8")).includes(workflow.trace_id));
   const recorder = Reflect.get(runtime, "recorder") as ObservationRecorder;
   context.mock.method(recorder, "startWorkflowCallback", () => ({
     traceContext: undefined,
@@ -154,6 +228,125 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   assert.equal(calls.length, 2);
   assert.match(JSON.stringify(requests.at(-1)?.messages), /verified failure was in node train/);
   assert.doesNotMatch(JSON.stringify(requests.at(-1)?.tools), /inspect_workflow_task/);
+});
+
+test("checkpoint stream issues distinguish reconnects without leaking provider text", () => {
+  const timeout = "Model stream idle timeout: no generation progress for 120000ms";
+  assert.equal(scoringStreamIssue("error", timeout), "model_idle");
+  assert.equal(scoringStreamIssue("error", "read ECONNRESET key=private"), "model_disconnected");
+  assert.equal(scoringStreamIssue("error", "429 retry-after: 80 connection reset"), "model_rejected");
+  assert.equal(scoringStreamIssue("error", "403 Forbidden"), "model_rejected");
+  assert.equal(scoringStreamIssue("aborted", "connection reset"), "model_aborted");
+  assert.equal(scoringStreamIssue("error", "provider rejected key=private"), "model_interrupted");
+});
+
+test("a scoring edit must match exactly one complete block and keep surrounding code untouched", () => {
+  const edit = (before: string, after: string[]) =>
+    ["<<<<<<< SEARCH", before, "=======", ...after, ">>>>>>> REPLACE"].join("\n");
+  assert.equal(applyScoringEdit("a\nb\nc", edit("b", ["  $&", "c"])), "a\n  $&\nc\nc");
+  assert.equal(applyScoringEdit("a\nb\nc", edit("a\nb", ["x"])), "x\nc");
+  assert.equal(applyScoringEdit("a\nb\nc", edit("c", [])), "a\nb");
+  assert.equal(applyScoringEdit("a\nb\nc\n", edit("b", [])), "a\nc\n");
+  for (const [previous, bad] of [
+    ["a\nb\nb", edit("b", ["x"])],
+    ["ab\nc", edit("b", ["x"])],
+    ["a", edit("a", ["a"])],
+    ["a", edit("a", [])],
+    ["a", edit("b", ["x"])],
+    ["a", edit("a", ["x"]) + "\nextra"],
+    ["a", edit("a", ["x", "======="])],
+    ["a", "<<<<<<< SEARCH\na\n=======\nb"],
+  ] as const) assert.equal(applyScoringEdit(previous, bad), undefined);
+});
+
+test("only a first preflight repair can submit an exact edit for full validation", async context => {
+  const previous = "def load_references(samples):\n    unexpected()\n    return {}";
+  let calls = 0;
+  const server = createServer(async (request, response) => {
+    const body = JSON.stringify(await readJson(request));
+    const enabled = ++calls <= 2;
+    assert.equal(body.includes("shortest UNIQUE old block"), enabled);
+    sendText(response, calls === 2 ? "<<<<<<< SEARCH\nmissing\n=======\n>>>>>>> REPLACE" :
+      "<<<<<<< SEARCH\n    unexpected()\n=======\n>>>>>>> REPLACE");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address() as AddressInfo;
+  const submitted: JsonObject[] = [];
+  const peer = {
+    request: async (method: string, params: JsonObject) => {
+      assert.equal(method, "submit_checkpoint");
+      submitted.push(params);
+      return { phase: "preflight_ready" };
+    },
+  } as unknown as JsonlRpcPeer;
+  const run = (round: number, script: string) => evaluateCheckpoint({
+    role: "checkpoint_evaluation",
+    model: { provider: "openai", id: "custom-chat-model", api_key: "test-key",
+      base_url: `http://127.0.0.1:${address.port}/v1` },
+    evidence: { preflight: true, repair_round: round, previous_script: script },
+  }, peer);
+  assert.deepEqual(await run(1, previous), { phase: "preflight_ready", repair_mode: "edit" });
+  assert.equal((await run(1, previous)).repair_mode, "edit_rejected");
+  assert.equal((await run(2, previous)).reason, "script_validation_failed");
+  assert.equal((await run(1, previous.padEnd(128000))).reason, "script_validation_failed");
+  assert.deepEqual(submitted, [{script_content: "def load_references(samples):\n    return {}"}]);
+});
+
+test("preflight yields the first rejection to the durable repair loop, including STOP", async context => {
+  let calls = 0;
+  let submissions = 0;
+  const server = createServer(async (request, response) => {
+    const body = JSON.stringify(await readJson(request));
+    calls++;
+    if (calls <= 3) {
+      assert.match(body, /parity_sources/);
+      assert.match(body, /is_template=False/);
+      assert.match(body, /annotation metadata unless the approved rubric/);
+      assert.match(body, /validate unique ID joins, ordered media when shared/);
+      assert.match(body, /previous_failure and previous_script/);
+      assert.doesNotMatch(body, /Check all shared prompt/);
+    } else {
+      assert.match(body, /self-contained Python scoring script/);
+    }
+    if (calls <= 2) sendText(response, calls === 1 ? "def bad(): pass" : "STOP");
+    else sendText(response, "def incomplete(", "length");
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address() as AddressInfo;
+  const peer = {
+    request: async (method: string, params: JsonObject) => {
+      assert.equal(method, "submit_checkpoint");
+      assert.equal(params.script_content, "def bad(): pass");
+      submissions++;
+      return {phase: "script_validation_failed", error: "adapter rejected"};
+    },
+  } as unknown as JsonlRpcPeer;
+  const request = {
+    role: "checkpoint_evaluation",
+    model: {
+      provider: "openai", id: "custom-chat-model", api_key: "test-key",
+      base_url: `http://127.0.0.1:${address.port}/v1`,
+    },
+    evidence: {script_exists: false, preflight: true},
+  };
+  assert.deepEqual(await evaluateCheckpoint(request, peer), {
+    phase: "script_validation_failed", error: "adapter rejected",
+  });
+  assert.equal(calls, 1);
+  const stopped = await evaluateCheckpoint(request, peer);
+  assert.equal(stopped.phase, "failed");
+  assert.equal(stopped.reason, "script_validation_failed");
+  assert.match(String(stopped.error), /No complete adapter/);
+  const truncated = await evaluateCheckpoint(request, peer);
+  assert.equal(truncated.phase, "failed");
+  assert.equal(truncated.reason, "script_validation_failed");
+  assert.match(String(truncated.error), /shorter complete/);
+  const legacy = await evaluateCheckpoint({ ...request, evidence: {} }, peer);
+  assert.equal(legacy.phase, "waiting_submission");
+  assert.equal(calls, 4);
+  assert.equal(submissions, 1);
 });
 
 for (const mode of ["stop", "repeat", "revise"]) {
@@ -686,8 +879,7 @@ test("model receives a preview and can page a custom tool result without a sandb
     },
     emit(event: RunnerEvent) { if (event.kind === "run.finished") finished.resolve(); },
   } as unknown as JsonlRpcPeer);
-  t.mock.method(process, "exit", () => undefined);
-  t.after(() => runtime.handle("close", {}));
+  closeAfterTest(t, runtime);
   await runtime.handle("start", {
     session_id: "tool-output", workspace_root: root, terminal_backend: "sandbox",
     session_path: join(root, "pi/session.jsonl"), skills_directory: join(root, "skills"), skill_roots: [],
@@ -817,6 +1009,61 @@ test("business failures retain details through real hooks, events, persistence a
   assert.deepEqual(restored[0].message.details, failureDetails);
 });
 
+test("only a published registered report can settle a read-only handoff without model review", { timeout: 30000 }, async (context) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-report-handoff-")));
+  await Promise.all([mkdir(join(root, "public_data")), mkdir(join(root, "skills")),
+    mkdir(join(root, "pi", "terminal-output"), { recursive: true })]);
+  context.after(() => rm(root, { recursive: true, force: true }));
+  let reply = "";
+  let reviews = 0;
+  const server = createServer(async (request, response) => {
+    const body = await readJson(request);
+    if (JSON.stringify(body.messages).includes("Review whether the assistant can end the current work.")) {
+      reviews++;
+      sendText(response, JSON.stringify({ continue: false, next_action: "" }));
+    } else sendText(response, reply);
+  });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => server.close());
+  const address = server.address() as AddressInfo;
+  let finish!: (event: RunnerEvent) => void;
+  const runtime = new PiAgentRuntime({
+    emit(event: RunnerEvent) {
+      if (event.kind === "run.finished") finish(event);
+    },
+    request: async () => ({}),
+  } as unknown as JsonlRpcPeer);
+  closeAfterTest(context, runtime);
+  await runtime.handle("start", {
+    session_id: "project-handoff", workspace_root: root, project_dialogue: true,
+    terminal_backend: "os-sandbox", session_path: join(root, "session.jsonl"),
+    system_prompt: "Explain the report.", skill_root: join(root, "skills"), tool_allowlist: [], tools: [],
+    model: { provider: "openai", id: "custom-chat-model", api_key: "test-key",
+      base_url: `http://127.0.0.1:${address.port}/v1` },
+  });
+  const marker = "[[echomind:reply]]";
+  const link = "[Eval report](#echomind-report=v1438)";
+  const cases = [
+    ["report_handoff", "succeeded", marker + "See " + link, 0],
+    ["project_continue", "succeeded", marker + link, 1],
+    ["report_handoff", "failed", marker + link, 1],
+    ["report_handoff", "succeeded", marker + link.replace("1438", "1439"), 1],
+    ["report_handoff", "succeeded", marker + link.replace("1438", "1438&file=v1439"), 1],
+    ["report_handoff", "succeeded", marker + "`" + link + "`", 1],
+    ["report_handoff", "succeeded", link, 1],
+  ] as const;
+  for (const [index, [kind, status, answer, expected]] of cases.entries()) {
+    reply = answer;
+    const before = reviews;
+    const finished = new Promise<RunnerEvent>(resolve => { finish = resolve; });
+    await runtime.handle("notify", { run_id: "callback:report:" + index, content: "Share this report.",
+      details: { kind, stage_kind: "eval", task_id: "report-handoff:v1438", status } });
+    const end = await finished;
+    assert.equal((end.payload.outcome as { status: string }).status, "completed");
+    assert.equal(reviews - before, expected, "review calls for case " + index);
+  }
+});
+
 test("completion review carries unfinished work through tools in the same run", { timeout: 15000 }, async (context) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "pi-completion-review-")));
   await Promise.all([mkdir(join(root, "public_data")), mkdir(join(root, "skills")),
@@ -854,7 +1101,7 @@ test("completion review carries unfinished work through tools in the same run", 
     request: async () => ({}),
   } as unknown as JsonlRpcPeer;
   const runtime = new PiAgentRuntime(peer);
-  context.after(() => runtime.handle("close", {}));
+  closeAfterTest(context, runtime);
   await runtime.handle("start", {
     session_id: "completion-review", workspace_root: root,
     session_path: join(root, "session.jsonl"), terminal_backend: "os-sandbox",
@@ -899,7 +1146,7 @@ test("a platform callback in project preparation publishes its marked reply", { 
     },
     request: async () => ({}),
   } as unknown as JsonlRpcPeer);
-  context.after(() => runtime.handle("close", {}));
+  closeAfterTest(context, runtime);
   await runtime.handle("start", {
     session_id: "project-preparation", workspace_root: root,
     terminal_backend: "os-sandbox", session_path: join(root, "session.jsonl"),
@@ -953,7 +1200,6 @@ function sendEvents(response: ServerResponse, events: JsonObject[]): void {
 }
 
 test("a gateway failure mid tool call retries the model without replaying a tool", { timeout: 15000 }, async context => {
-  context.mock.method(process, "exit", () => undefined);
   const workspace = await realpath(await mkdtemp(join(tmpdir(), "pi-stream-retry-")));
   context.after(() => rm(workspace, { recursive: true, force: true }));
   await mkdir(join(workspace, "skills"));
@@ -987,7 +1233,7 @@ test("a gateway failure mid tool call retries the model without replaying a tool
       if (event.kind === "run.finished") finished.resolve(event.payload.outcome as JsonObject);
     },
   } as unknown as JsonlRpcPeer);
-  context.after(async () => { await runtime.handle("close", {}); });
+  closeAfterTest(context, runtime);
   await runtime.handle("start", {
     session_id: "retry-session", workspace_root: workspace, terminal_backend: "sandbox",
     session_path: join(workspace, "pi/session.jsonl"), skills_directory: join(workspace, "skills"), skill_roots: [],
