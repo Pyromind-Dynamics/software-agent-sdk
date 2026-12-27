@@ -11,6 +11,7 @@ import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
+from pyromind_runtime.application.baseline_reports import build_baseline_document
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import training_init_requirement
 from pyromind_runtime.application.preparation_baseline import (
@@ -384,7 +385,7 @@ def test_prepare_training_continuation_recovers_workspace_receipt(custom_name):
 def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
     output = "/evaluations/output/runs/99"
     files = {
-        "/data/frozen.jsonl": b'{"id":"A"}\n',
+        "/data/frozen.jsonl": b'{"id":"A","prompt":"Check colour","gt":"gold"}\n',
         f"{output}/.runner/result.json": b'{"predictions_path":"predictions.jsonl"}',
         f"{output}/predictions.jsonl": (
             b'{"id":"A","prediction":{"result":"pass"},"raw_output":"original reply"}\n'
@@ -415,6 +416,7 @@ def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
             "config": {
                 "model_path": "/workspace/base",
                 "rubric": "Inspect PCB",
+                "report_html": '<h2>Visual</h2><div data-eval="prediction"></div>',
                 "sample_data": json.dumps(
                     {
                         "dataset": {"path": "/workspace/data/frozen.jsonl"},
@@ -430,6 +432,12 @@ def test_sdk_baseline_import_uses_bound_data_and_preserves_raw_reply():
     assert baseline is not None and baseline.sample_ids == ("A",)
     imported = json.loads(files["/evaluations/reports/run-99/predictions.jsonl"])
     assert imported["prediction"] == "original reply"
+    assert baseline.report_html
+    report = build_baseline_document("test", baseline, Storage(), baseline.report_html)
+    assert "Check colour" in report.html and '"A": "gold"' in report.html
+    files["/data/frozen.jsonl"] = b'{"id":"A","gt":"other"}'
+    report = build_baseline_document("test", baseline, Storage(), baseline.report_html)
+    assert '"A": "other"' not in report.html
 
 
 def _single_main_policy(policy):
@@ -874,6 +882,11 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             and view.baseline.predictions_sha256 == digest
         )
         assert view.baseline.purpose == receipt["purpose"]
+        preview = await runtime.baseline_report(scope, ctx, run_id)
+        assert not preview.scored and not preview.layout_revision
+        assert out + "/evaluation_report.html" not in storage
+        with pytest.raises(FileNotFoundError):
+            await runtime.baseline_report(scope, ctx, "another-run")
         before = product.load_snapshot().through_seq
         assert (await query("context"))["project_id"] is None
         scope_info = await query("context")
@@ -1167,6 +1180,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             and project.baseline.predictions_sha256 == digest
         )
         assert store.project(owner) == project
+        report = await runtime.baseline_report(scope, ctx, run_id)
+        assert report.scored == bool(project.baseline.scoring)
         assert await runtime.can_settle_turn(scope, "old-init", ctx, "task-123")
         assert await runtime.can_settle_turn(
             scope,

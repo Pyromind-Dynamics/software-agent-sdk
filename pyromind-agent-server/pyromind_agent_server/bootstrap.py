@@ -266,6 +266,7 @@ def ensure_product_runtime(app: FastAPI) -> ConversationRuntime | None:
         resource_limits=resource_limits_from_environment(),
         workflow_submission=PlatformWorkflowSubmission(),
         versions=versions,
+        baseline_report_validator=pi_adapter.validate_baseline_report,
         evaluation_storage_factory=build_evaluation_storage,
         observation_storage_factory=build_observation_evaluation_storage,
         train_observer=TrainObserver(

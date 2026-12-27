@@ -97,6 +97,7 @@ def validate_report_in_sandbox(
     checksums = {kind: digest(html) for kind, html in documents.items()}
     spec = {
         "sha256": checksums,
+        "standalone": candidate.standalone,
         "records": candidate.records,
         "storage_root": (
             str(

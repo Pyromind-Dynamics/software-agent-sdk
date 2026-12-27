@@ -17,9 +17,11 @@ from pyromind_runtime.domain.context import RequestContext
 WORKFLOW_ARTIFACT_MAX_BYTES = 512 * 1024 * 1024
 
 
-class WorkflowStorageReader(Protocol):
+class StorageReader(Protocol):
     def read(self, path: str) -> bytes: ...
 
+
+class WorkflowStorageReader(StorageReader, Protocol):
     def list(self, prefix: str) -> set[str]: ...
 
 

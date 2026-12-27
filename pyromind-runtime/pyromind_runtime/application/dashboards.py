@@ -9,6 +9,7 @@ from html.parser import HTMLParser
 from typing import cast
 
 from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
+from pyromind_runtime.application.preparation_baseline import baseline_score_metrics
 from pyromind_runtime.application.project_observations import project_observations
 from pyromind_runtime.application.stage_analysis import artifact_belongs_to_execution
 from pyromind_runtime.application.versions import Versions, snapshot_result
@@ -18,9 +19,11 @@ from pyromind_runtime.domain.dashboards import (
     DashboardContext,
     DashboardQuery,
     DashboardRegistration,
+    DashboardReport,
     DashboardTemplate,
 )
 from pyromind_runtime.domain.observations import ObservationNode, ObservationOverview
+from pyromind_runtime.domain.preparation import PreparationBaseline
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.storage_paths import to_storage_api_path
 from pyromind_runtime.domain.versions import ArtifactVersion, fingerprint
@@ -141,14 +144,12 @@ def report_dashboard_query(
     if query is None:
         return None
     try:
-        scope, current = research_dashboard_context(
+        _, current = research_dashboard_context(
             snapshot, project_observations(snapshot, project.project_id), query
         )
     except ValueError:
         return None
-    return (
-        query if current and scope.stage_type in {"dataset", "train", "eval"} else None
-    )
+    return query if current else None
 
 
 class _HtmlCheck(HTMLParser):
@@ -270,6 +271,128 @@ def validated_template(
     )
 
 
+def preparation_dashboard_scope(
+    snapshot: ConversationSnapshot, overview: ObservationOverview
+) -> DashboardContext | None:
+    """Bind a verified Prepare result when the plan has no separate Init node."""
+    project = snapshot.project
+    if project is None or project.project_id != overview.project_id:
+        return None
+    baseline = project.baseline
+    if (
+        baseline is None
+        or baseline.status != "completed"
+        or not baseline.predictions_sha256
+        or (project.cluster and project.cluster != baseline.cluster)
+        or any(node.type == "init" for node in overview.nodes)
+    ):
+        return None
+    node_id = f"baseline:{baseline.run_id}"
+    if len(node_id) > 128 or any(node.id == node_id for node in overview.nodes):
+        return None
+    score = baseline.scoring
+    return DashboardContext(
+        project_id=project.project_id,
+        conversation_id=snapshot.conversation_id,
+        project_node_id=node_id,
+        plan_sequence=project.plan_sequence,
+        stage_type="init",
+        config_version=fingerprint(
+            [
+                overview.config_version,
+                baseline.predictions_sha256,
+                (
+                    score.run_id,
+                    score.status,
+                    score.reward_manifest_sha256,
+                    score.metrics_sha256,
+                )
+                if score
+                else None,
+            ]
+        ),
+        run_id=baseline.run_id,
+        task_id=baseline.task_id,
+        execution_status="succeeded",
+        report_ready=True,
+        capabilities=("getContext", "getTask", "getReport", "notify"),
+    )
+
+
+def preparation_dashboard_report(
+    baseline: PreparationBaseline,
+    context: RequestContext,
+    storage_factory: Callable[[RequestContext], EvaluationStorage] | None,
+) -> DashboardReport:
+    """Use the verified counts even if the project report is no longer readable."""
+    score = baseline.scoring
+    rescore = score if score and score.run_id != baseline.run_id else None
+    summary: JsonObject = {
+        "total": baseline.total_samples,
+        "successful_predictions": baseline.total_samples - baseline.failed_samples,
+        "failed_predictions": baseline.failed_samples,
+        "rescoring_status": rescore.status if rescore else None,
+    }
+    data: JsonObject = {"baseline": summary}
+    try:
+        storage = storage_factory(context) if storage_factory else None
+        if not isinstance(storage, BoundedStorageReader):
+            raise ValueError("Cannot read bounded reports")
+        source = "report.json"
+        root = baseline.output_dir
+        if score and score.status == "completed":
+            if rescore:
+                source, root = "batch_result.json", rescore.output_dir
+            elif score.metrics_sha256:
+                source = "metrics.json"
+        path = f"{root}/{source}"
+        payload = storage.read_bounded(to_storage_api_path(path), 48 * 1024)
+        report = json.loads(payload)
+        if not isinstance(report, dict):
+            raise ValueError("Invalid baseline report")
+        if source == "batch_result.json" and rescore:
+            metrics = baseline_score_metrics(baseline, rescore, report)
+        elif source == "metrics.json" and score:
+            if hashlib.sha256(payload).hexdigest() != score.metrics_sha256:
+                raise ValueError("Init metrics changed after verification")
+            metrics = report
+        else:
+            if (
+                report.get("status") != "succeeded"
+                or report.get("run_id", baseline.run_id) != baseline.run_id
+                or report.get("predictions_sha256", baseline.predictions_sha256)
+                != baseline.predictions_sha256
+            ):
+                raise ValueError("Baseline report does not match the completed run")
+            metrics = report.get("metrics", {})
+            if not isinstance(metrics, dict):
+                raise ValueError("Invalid baseline metrics")
+            if "mean_overall_score" in report:
+                metrics["mean_overall_score"] = report["mean_overall_score"]
+            if report.get("scoring_status") == "unscored":
+                summary["scoring_status"] = "unscored"
+        json.dumps(metrics, allow_nan=False)
+        data["projections"] = [
+            {
+                "role": "primary_report",
+                "source_role": "baseline",
+                "preservation": "derived",
+                "derived_from": source,
+                "source_sha256": "sha256:" + hashlib.sha256(payload).hexdigest(),
+                "data": {"metrics": metrics},
+            }
+        ]
+    except (
+        OSError,
+        LookupError,
+        ValueError,
+        RecursionError,
+        EvaluationStorageUnavailableError,
+    ):
+        data["documents_unavailable"] = [{"code": "baseline_metrics_unavailable"}]
+    return DashboardReport(kind="evaluation", data=data)
+
+
 def research_dashboard_context(
     snapshot: ConversationSnapshot,
     overview: ObservationOverview,
@@ -278,6 +401,17 @@ def research_dashboard_context(
     node = next(
         (node for node in overview.nodes if node.id == query.project_node_id), None
     )
+    if node is None:
+        baseline_scope = preparation_dashboard_scope(snapshot, overview)
+        if (
+            baseline_scope
+            and query.run_id in (None, baseline_scope.run_id)
+            and query
+            == DashboardQuery(
+                project_node_id=baseline_scope.project_node_id, run_id=query.run_id
+            )
+        ):
+            return baseline_scope, True
     if node is None or node.type not in {"dataset", "train", "eval", "init"}:
         raise ValueError("Dashboard node is not in the current Project plan")
     if query.graph_run_id or query.stage_run_id or query.candidate_id:

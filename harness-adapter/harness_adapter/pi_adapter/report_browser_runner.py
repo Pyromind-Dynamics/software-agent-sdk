@@ -216,7 +216,8 @@ def validate(directory: Path) -> dict:
             documents[name] = content.decode()
             digests[name] = checksum
     count = len(spec["records"])
-    storage = Path(spec["storage_root"]).resolve() if count else None
+    standalone = spec.get("standalone", False)
+    storage = Path(spec["storage_root"]).resolve() if count and not standalone else None
 
     hosted_assets = {}
     hosted_asset_paths = spec.get("hosted_asset_paths", {})
@@ -310,19 +311,24 @@ def validate(directory: Path) -> dict:
         page.on("pageerror", lambda _: errors.append(True))
         page.route("**/*", serve)
         page.goto(ORIGIN + "/hosted.html")
-        expect(page.locator("#view")).to_have_text("等待评测结果")
-        page.goto(ORIGIN + "/cloud.html")
         validated_images = {}
-        if count:
-            validated_images["hosted"] = check_samples(
-                page.frame_locator("iframe"), "hosted"
-            )
-            page.goto(ORIGIN + "/report.html")
-            validated_images["local"] = check_samples(page, "local")
+        if standalone:
+            if not count:
+                raise ValueError("An Init preview requires at least one prediction")
+            validated_images["hosted"] = check_samples(page, "hosted")
         else:
-            expect(page.frame_locator("iframe").locator("#view")).to_have_text(
-                "等待评测结果"
-            )
+            expect(page.locator("#view")).to_have_text("等待评测结果")
+            page.goto(ORIGIN + "/cloud.html")
+            if count:
+                validated_images["hosted"] = check_samples(
+                    page.frame_locator("iframe"), "hosted"
+                )
+                page.goto(ORIGIN + "/report.html")
+                validated_images["local"] = check_samples(page, "local")
+            else:
+                expect(page.frame_locator("iframe").locator("#view")).to_have_text(
+                    "等待评测结果"
+                )
         if errors:
             raise ValueError("The report raised a browser JavaScript error")
         return {

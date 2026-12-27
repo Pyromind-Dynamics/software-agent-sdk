@@ -24,6 +24,7 @@ from pyromind_runtime.application.native_evaluation_delivery import (
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
+    BaselineReportReceipt,
     BaselineScore,
     PreparationBaseline,
 )
@@ -118,12 +119,13 @@ async def managed_reward(managed_project, eval_session, watch_request):
 async def test_watch_inherits_init_and_rejects_changed_manifest(
     managed_project, eval_session, monkeypatch, path_only
 ):
-    runtime, context, project, _ = managed_project
+    runtime, context, project, store = managed_project
     adapter, session, ledger, _ = eval_session
     validation = b'{"id":"example"}'
     mapping: JsonObject = {"media_field": "images", "user_prompt_field": "question"}
     baseline = PreparationBaseline(
         run_id="original",
+        report_html=REPORT_HTML,
         output_dir="/init",
         cluster=project.cluster,
         status="completed",
@@ -188,9 +190,24 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
     for html in (" ", REPORT_HTML + "<script>foo()</script>", "a" * 12289):
         with pytest.raises(ValueError, match="Invalid Eval request.*report_html"):
             await adapter._checkpoint_eval(session, {**short, "report_html": html})
+    inherited = {key: value for key, value in short.items() if key != "report_html"}
     if path_only:
+        store.record_baseline_report(
+            project.cluster,
+            baseline.run_id,
+            BaselineReportReceipt(
+                binding="initial", sha256="a" * 64, scored=True, revision=1
+            ),
+            0,
+            REPORT_HTML,
+        )
+        with pytest.raises(ValueError, match="confirmed project layout"):
+            await adapter._checkpoint_eval(
+                session,
+                {**short, "report_html": REPORT_HTML.replace("评测对比", "未确认")},
+            )
         request = {
-            **short,
+            **inherited,
             "training_run": f"{project.project_id}:train:1",
             "node_id": "eval",
             "recipe": "selection",
@@ -204,7 +221,7 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
             project.conversation_id, context, pending
         )
     else:
-        for args in (short, padded):
+        for args in (inherited, short, padded):
             assert (await adapter._checkpoint_eval(session, args))["managed"]
     (watch,) = ledger.watches(context.user_id, project.cluster)
     assert watch["training_run"] == f"{project.project_id}:train:1"
@@ -219,6 +236,26 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         "task_prompt": "A or B",
         "generation": {"limit": 0, "temperature": 0, "max_tokens": 8},
     }
+    if not path_only:
+        revised = REPORT_HTML.replace("评测对比", "新版")
+        store.record_baseline_report(
+            project.cluster,
+            baseline.run_id,
+            BaselineReportReceipt(
+                binding="updated", sha256="b" * 64, scored=True, revision=1
+            ),
+            0,
+            revised,
+        )
+        next_watch = await runtime.checkpoint_watch_from_init(
+            project.conversation_id, context, "train"
+        )
+        assert next_watch["report_html"] == revised
+        assert (await adapter._checkpoint_eval(session, inherited))["managed"]
+        with pytest.raises(ValueError, match="differs from the frozen Watch"):
+            await adapter._checkpoint_eval(session, {**short, "report_html": revised})
+        (unchanged,) = ledger.watches(context.user_id, project.cluster)
+        assert unchanged["config"]["report_html"] == REPORT_HTML
     manifest["dataset_sha256"] = "b" * 64
     with pytest.raises(ValueError, match="Init evidence"):
         await adapter._checkpoint_eval(session, short)

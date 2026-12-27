@@ -1,7 +1,9 @@
 // Each report uses a bundled layout. All trajectory values are read as JSON.
 (() => {
   const config = JSON.parse(document.querySelector("#config").textContent);
-  const records = config.placeholder ? [] : window.__PYROMIND_EVALUATION__?.atifs ?? JSON.parse(document.querySelector("#records").textContent);
+  const embedded = () => JSON.parse(document.querySelector("#records").textContent);
+  const records = config.placeholder ? [] : config.evidence?.baseline ? embedded() :
+    window.__PYROMIND_EVALUATION__?.atifs ?? embedded();
   const reports = records.filter(record => Array.isArray(record?.atif?.steps));
   const pending = new Map();
   const urls = new Set();
@@ -148,10 +150,10 @@
     else showSummary(source?.extra?.eval);
     try {
       const input = !presentation && config.layout === "pcb" ? window.TrajPcbPrediction.adaptEvaluation(source) : source;
-      const atif = await media(input, "", recordPath);
+      const atif = config.evidence?.baseline ? input : await media(input, "", recordPath);
       if (current !== revision) return;
       if (presentation) {
-        presentation.draw(view, atif, config.evidence);
+        presentation.draw(view, atif, config.evidence, config.storageAssets);
         view.dataset.renderedSample = String(select.selectedIndex);
         return;
       }

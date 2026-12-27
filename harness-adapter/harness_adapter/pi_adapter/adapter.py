@@ -1121,7 +1121,7 @@ class PiAdapter:
 
     async def _with_presentation_references(self, evidence: JsonObject) -> JsonObject:
         scope = DashboardContext.model_validate(evidence.get("context"))
-        if scope.stage_type not in {"dataset", "train", "eval"}:
+        if scope.stage_type not in {"init", "dataset", "train", "eval"}:
             raise ProjectPresentationError("presentation_stage_unsupported")
         reference = "train.html" if scope.stage_type == "train" else "report.html"
         skill_directory = self._skills_directory / "stage-dashboard"
@@ -3194,6 +3194,22 @@ class PiAdapter:
                 type(error).__name__,
             )
 
+    async def validate_baseline_report(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        candidate: EvaluationHtml,
+        allow_restore: bool,
+    ) -> dict:
+        reader = await self.dataset_replay_reader(
+            conversation_id, context=context, for_training=allow_restore
+        )
+        if not reader:
+            raise InvalidEvaluationHtml("Init browser workspace unavailable")
+        return await asyncio.to_thread(
+            validate_report_in_sandbox, reader.workspace, candidate
+        )
+
     async def _checkpoint_report_validation(
         self,
         session: _PiSession,
@@ -3605,20 +3621,26 @@ class PiAdapter:
         if not self._checkpoint_eval_enabled(session):
             raise PermissionError("Eval requires an authorized EchoMind SDK session")
         arguments = _evaluation_arguments(arguments)
+        explicit_layout = arguments.get("report_html") is not None
         training_run = arguments.get("training_run")
         if (
             arguments.get("operation") == "watch"
             and self._watch_defaults
             and isinstance(training_run, str)
-            and any(
-                key not in arguments
-                for key in ("training_node", "node_id", "sample_data")
+            and (
+                not arguments.get("report_html")
+                or any(
+                    key not in arguments
+                    for key in ("training_node", "node_id", "sample_data")
+                )
             )
         ):
             defaults = await self._watch_defaults(
                 session.session_id, session.context, training_run
             )
             arguments = {**defaults, **arguments}
+            if arguments.get("report_html") is None and "report_html" in defaults:
+                arguments["report_html"] = defaults["report_html"]
         operation = arguments.get("operation")
         if operation in ("watch", "inspect", "retry", "retry_failed"):
             # The shared tool schema can supply null submit fields on other operations.
@@ -3725,10 +3747,10 @@ class PiAdapter:
                 else:
                     scoring_watch = watch
                 if request.report_html != config.get("report_html"):
-                    if request.report_html is not None:
+                    if explicit_layout:
                         raise ValueError("report_html differs from the frozen Watch")
                     request = type(request).model_validate(
-                        {**arguments, "report_html": config["report_html"]}
+                        {**arguments, "report_html": config.get("report_html")}
                     )
                 if config.get("frozen_reward") and (
                     isinstance(request, CheckpointEvalWatch) or request.attempt > 1

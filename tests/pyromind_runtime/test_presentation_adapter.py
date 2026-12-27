@@ -19,6 +19,7 @@ from pyromind_runtime.ports.harness import (
     ("stage_type", "result", "error_code"),
     [
         ("train", {"accepted": True}, None),
+        ("init", {"accepted": True}, None),
         ("dataset", {"accepted": True}, None),
         ("eval", {"accepted": False, "errorCode": "invalid_html"}, "invalid_html"),
         (

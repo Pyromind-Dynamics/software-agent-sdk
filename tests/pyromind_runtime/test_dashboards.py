@@ -1,4 +1,6 @@
 import asyncio
+import hashlib
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -32,7 +34,12 @@ from pyromind_runtime.domain.observations import (
     SourcePage,
     TrainingProgress,
 )
-from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    BaselineScore,
+    PreparationBaseline,
+    ProjectView,
+)
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
 from pyromind_runtime.domain.versions import (
@@ -353,6 +360,153 @@ async def test_dashboard_queries_authorize_owner_and_scope(dashboard_runtime):
     ):
         with pytest.raises(ValueError):
             await runtime.get_project_dashboard("c", "p", query, context)
+
+
+@pytest.fixture
+def prepared_dashboard(dashboard_runtime, monkeypatch):
+    runtime, context, _, snapshot = dashboard_runtime
+    baseline = PreparationBaseline(
+        status="completed",
+        task_id="204",
+        run_id="first",
+        output_dir="/runs/first",
+        cluster="test",
+        predictions_sha256="a" * 64,
+        sample_count=4,
+        failed_samples=1,
+        request=BaselineInputs(
+            source_path="/data",
+            dataset_path="/data/val.jsonl",
+            dataset_sha256="b" * 64,
+            model_path="/models/base",
+            task_prompt="detect",
+            dataset_mapping={},
+        ),
+    )
+    project = snapshot.project.model_copy(update={"baseline": baseline})
+    load = AsyncMock(return_value=snapshot.model_copy(update={"project": project}))
+    monkeypatch.setattr(runtime, "_observation_snapshot", load)
+    monkeypatch.setattr(runtime, "get_snapshot", load)
+    storage = SimpleNamespace(read_bounded=Mock())
+    monkeypatch.setattr(runtime, "_observation_storage_factory", lambda _: storage)
+    query = DashboardQuery(project_node_id="baseline:first")
+    return runtime, context, query, storage, load
+
+
+async def test_prepare_dashboard_uses_the_bound_baseline_without_an_init_stage(
+    prepared_dashboard, monkeypatch
+):
+    runtime, context, query, storage, _ = prepared_dashboard
+    schedule = Mock()
+    monkeypatch.setattr(runtime, "_schedule_dashboard_authoring", schedule)
+    storage.read_bounded.return_value = json.dumps(
+        {
+            "status": "succeeded",
+            "run_id": "first",
+            "predictions_sha256": "a" * 64,
+            "scoring_status": "unscored",
+            "metrics": {"total": 4},
+        }
+    ).encode()
+    for _ in range(2):
+        overview = await runtime.get_project_observations("c", "p", context)
+        assert [n.id for n in overview.nodes] == ["train"]
+    assert [c.args[1] for c in schedule.call_args_list].count(query) == 1
+    view = await runtime.get_project_dashboard("c", "p", query, context)
+    assert view.context.stage_type == "init"
+    assert view.context.run_id == "first" and view.context.report_ready
+    host_query = query.model_copy(update={"run_id": view.context.run_id})
+    report = await runtime.get_project_dashboard_report("c", "p", host_query, context)
+    assert report.data["baseline"]["successful_predictions"] == 3
+    assert report.data["baseline"]["scoring_status"] == "unscored"
+    storage.read_bounded.assert_called_once_with("/runs/first/report.json", 48 * 1024)
+    for foreign in (
+        {"project_node_id": "baseline:other"},
+        {"run_id": "train"},
+        {"graph_run_id": "anything"},
+    ):
+        with pytest.raises(ValueError):
+            await runtime.get_project_dashboard(
+                "c", "p", query.model_copy(update=foreign), context
+            )
+
+
+async def test_prepare_dashboard_uses_only_matching_rescore_metrics(prepared_dashboard):
+    runtime, context, query, storage, load = prepared_dashboard
+    snapshot = load.return_value
+    project = snapshot.project
+    baseline = project.baseline
+    view = await runtime.get_project_dashboard("c", "p", query, context)
+    registration = DashboardRegistration(
+        project_node_id=query.project_node_id, html=HTML
+    )
+    saved = await runtime.register_project_dashboard("c", "p", registration, context)
+    score = BaselineScore(
+        run_id="rescored",
+        output_dir="/runs/score",
+        status="completed",
+        reward_directory="/reward",
+        reward_manifest_sha256="c" * 64,
+    )
+    project = project.model_copy(
+        update={"baseline": baseline.model_copy(update={"scoring": score})}
+    )
+    load.return_value = snapshot.model_copy(update={"project": project})
+    batch = {
+        "run_id": score.run_id,
+        "reward_manifest_sha256": score.reward_manifest_sha256,
+        "steps": [
+            {
+                "role": "baseline",
+                "metrics": {
+                    "request_count": 0,
+                    "source_sha256": baseline.predictions_sha256,
+                    "completed_scores": 3,
+                    "mean_overall_score": 0.75,
+                },
+            }
+        ],
+    }
+    storage.read_bounded.return_value = json.dumps(batch).encode()
+    updated = await runtime.get_project_dashboard("c", "p", query, context)
+    assert updated.context.config_version != view.context.config_version
+    assert updated.template == saved.template
+    report = await runtime.get_project_dashboard_report("c", "p", query, context)
+    assert (
+        report.data["projections"][0]["data"]["metrics"]["mean_overall_score"] == 0.75
+    )
+    storage.read_bounded.assert_called_with("/runs/score/batch_result.json", 48 * 1024)
+    storage.read_bounded.return_value = json.dumps(
+        {**batch, "run_id": "other"}
+    ).encode()
+    report = await runtime.get_project_dashboard_report("c", "p", query, context)
+    assert report.data["documents_unavailable"] and "projections" not in report.data
+
+
+async def test_iteration_dashboard_checks_the_original_scored_init(prepared_dashboard):
+    runtime, context, query, storage, load = prepared_dashboard
+    snapshot = load.return_value
+    baseline = snapshot.project.baseline
+    raw = b'{"total":4,"mean_overall_score":0.0}'
+    score = BaselineScore(
+        run_id=baseline.run_id,
+        output_dir=baseline.output_dir,
+        status="completed",
+        reward_directory="/reward",
+        reward_manifest_sha256="c" * 64,
+        metrics_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+    project = snapshot.project.model_copy(
+        update={"baseline": baseline.model_copy(update={"scoring": score})}
+    )
+    load.return_value = snapshot.model_copy(update={"project": project})
+    storage.read_bounded.return_value = raw
+    report = await runtime.get_project_dashboard_report("c", "p", query, context)
+    assert report.data["projections"][0]["data"]["metrics"]["mean_overall_score"] == 0
+    storage.read_bounded.assert_called_with("/runs/first/metrics.json", 48 * 1024)
+    storage.read_bounded.return_value = b'{"mean_overall_score":1.0}'
+    report = await runtime.get_project_dashboard_report("c", "p", query, context)
+    assert "projections" not in report.data
 
 
 async def test_published_dashboard_registration_cannot_override_release(

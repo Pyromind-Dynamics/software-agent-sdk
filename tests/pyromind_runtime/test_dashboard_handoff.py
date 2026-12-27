@@ -107,7 +107,7 @@ async def dashboard_handoff(tmp_path, request, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "dashboard_handoff", ["dataset", "train", "eval"], indirect=True
+    "dashboard_handoff", ["init", "dataset", "train", "eval"], indirect=True
 )
 async def test_report_delivery_automatically_requests_current_stage_dashboard(
     dashboard_handoff,
@@ -265,18 +265,6 @@ async def test_checkpoint_dashboard_discovery_and_delivery_share_final_selection
         )
         == default
     )
-
-
-@pytest.mark.parametrize("dashboard_handoff", ["init"], indirect=True)
-async def test_baseline_report_retains_existing_delivery_only(dashboard_handoff):
-    runtime, context, snapshot, report = dashboard_handoff
-    assert report_dashboard_query(snapshot, report.id) is None
-    instruction = await runtime._report_handoff_instruction(
-        "conversation", report.id, "Baseline complete", context
-    )
-    assert instruction is not None
-    assert "Verified result" in instruction
-    assert "inspect_dashboard" not in instruction
 
 
 @pytest.mark.parametrize("dashboard_handoff", ["dataset"], indirect=True)
