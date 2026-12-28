@@ -61,6 +61,8 @@ test("short model references retain canonical receipts and exact session boundar
   const original = reference(message.content[0].text);
   const projected = (msg = message) => hooks.context({ messages: [msg] }).messages[0].content[0].text;
   const alias = reference(projected());
+  assert.match(projected(), /unavailable in terminal or Python/);
+  assert.doesNotMatch(message.content[0].text, /unavailable in terminal or Python/);
   assert.match(alias, /^pi\/terminal-output\/result-[a-f0-9]{16}\.txt$/);
   assert.equal(reference(projected()), alias);
   assert.equal(reference(message.content[0].text), original);

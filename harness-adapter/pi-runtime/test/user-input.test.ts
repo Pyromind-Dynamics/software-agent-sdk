@@ -54,6 +54,23 @@ test("ask_user normalizes a stringified presentation without accepting arrays or
   }
 });
 
+test("ask_user normalizes only an unambiguous question label before Init", () => {
+  const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
+  const item = { id: "base", question: "Choose a model", options: [{ id: "a", label: "A" }] };
+  const ambiguous = [
+    { ...item, prompt: "Different" }, { ...item, prompt: null },
+    { ...item, question: 3 }, null, { id: "x", prompt: "Valid" },
+  ];
+  const args = { questions: [item, ...ambiguous] };
+  assert.deepEqual(tool.prepareArguments?.(args), {
+    questions: [{ id: "base", prompt: item.question, options: item.options }, ...ambiguous],
+  });
+  assert.equal("prompt" in item, false);
+  const prepare = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true,
+    undefined, "review_iteration_reward");
+  assert.equal(prepare.prepareArguments?.(args), args);
+});
+
 test("ask_user adds the text discriminator only to exact text blocks", () => {
   const tool = createAskUserTool(recordingPeer(), toolSpec, new InputWaitRegistry(), () => true);
   const text = { text: "Review **this**" };

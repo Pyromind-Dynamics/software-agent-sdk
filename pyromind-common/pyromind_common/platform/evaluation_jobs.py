@@ -419,6 +419,31 @@ def is_checkpoint_tokenizer_load_error(error: str) -> bool:
 PREFLIGHT_VERSION_MISMATCH = "Scorer differs from the preflight version"
 
 
+def has_submission_evidence(receipt: dict) -> bool:
+    return receipt.get("phase") in {
+        "creating_job",
+        "job_created",
+        "creating_run",
+        "submitted",
+        "waiting_report",
+        "report_ready",
+    } or any(
+        receipt.get(k)
+        for k in (
+            "job_id",
+            "run_id",
+            "task_id",
+            "workflow_id",
+            "out_id",
+            "live",
+            "canceled",
+            "scoring_proof",
+            "scoring_verified",
+            "submission_failure",
+        )
+    )
+
+
 def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool:
     """Whether a new explicit attempt can reuse the failed script for repair."""
     receipt = row["receipt"]
@@ -430,10 +455,7 @@ def can_repair_evaluation(row: dict, *, model_preparation: bool = False) -> bool
             and not (row.get("config") or {}).get("frozen_reward")
             and receipt.get("phase") == "failed"
             and receipt.get("error") == PREFLIGHT_VERSION_MISMATCH
-            and not any(
-                receipt.get(k)
-                for k in ("run_id", "job_id", "task_id", "live", "canceled")
-            )
+            and not has_submission_evidence(receipt)
         )
     if (
         row["status"] == "failed"
@@ -916,7 +938,16 @@ _EVAL_TIMING_FIELDS = {
         "total",
     ),
     "envelope": ("submit_to_worker", "worker_end_to_completion_observed"),
-    "platform": ("task", "node_18", "node_10", "node_18_to_10", "finish_to_observed"),
+    "platform": (
+        "created_to_start",
+        "task",
+        "start_to_node_18",
+        "node_18",
+        "node_18_to_10",
+        "node_10",
+        "node_10_to_finish",
+        "finish_to_observed",
+    ),
     "publish": (
         "atif_fetch",
         "atif_read_total",
@@ -1664,6 +1695,10 @@ def checkpoint_evaluation_storage_root(
     return f"/.pyromind-agent/{conversation_id}/evaluations/{recipe}"
 
 
+def checkpoint_receipt_key(recipe: str, request: CheckpointEvalRequest) -> str:
+    return digest(recipe + request.model_dump_json(exclude={"operation"}))
+
+
 class CheckpointEvaluation:
     def __init__(
         self,
@@ -1682,7 +1717,7 @@ class CheckpointEvaluation:
         self.storage = storage
         self.root = directory / recipe
         self.root.mkdir(parents=True, exist_ok=True)
-        self.key = digest(recipe + request.model_dump_json(exclude={"operation"}))
+        self.key = checkpoint_receipt_key(recipe, request)
         self.receipt = self.root / (self.key + ".json")
         self.script = self.root / "score.py"
         self.job_name = "echomind-eval-" + self.key[:32]
@@ -2747,6 +2782,20 @@ class CheckpointEvaluation:
                         write_receipt(self.receipt, result)
                         return result
                 else:
+                    # Only these scores survive publication byte-for-byte.
+                    # Other formats can omit per-sample or nested values.
+                    if (
+                        self.request.kind == "checkpoint"
+                        and state.get("preflight")
+                        and not self.request.frozen_reward
+                        and not {
+                            "per_sample",
+                            "samples",
+                            "predictions",
+                            "metrics",
+                        }.intersection(aggregate)
+                    ):
+                        proof["complete_aggregate"] = True
                     result.update(
                         phase="waiting_report",
                         reason="Scoring verified; report pending",
@@ -2756,7 +2805,13 @@ class CheckpointEvaluation:
                     # Persist and release followers even if the publisher crashes.
                     write_receipt(self.receipt, result)
                     if status_changed:
-                        status_changed(result.copy())
+                        progress = result.copy()
+                        # Only the in-flight callback may offer verified metrics
+                        # for an analysis draft. Keep the public receipt and the
+                        # recovery file free of unpublished scores and URLs.
+                        if not defer_report and proof.get("complete_aggregate"):
+                            progress["comparison_candidate"] = aggregate
+                        status_changed(progress)
                     if defer_report and not state.get("scoring_verified"):
                         return result
             elif state.get("scoring_proof"):

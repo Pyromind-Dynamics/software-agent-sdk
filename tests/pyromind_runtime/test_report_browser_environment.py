@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import zipfile
+from typing import get_args
 from unittest.mock import Mock
 
 import pytest
@@ -9,8 +10,24 @@ import pytest
 from harness_adapter.pi_adapter import report_browser
 from harness_adapter.pi_adapter.report_browser import validate_report_in_sandbox
 from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
-from pyromind_common.platform.evaluation_html import VIEWER, EvaluationHtml
+from pyromind_common.platform.evaluation_html import (
+    VIEWER,
+    EvaluationHtml,
+    Layout,
+    render_evaluation,
+)
 from pyromind_common.sdk.workspace.models import CommandResult
+
+
+@pytest.mark.parametrize("layout", get_args(Layout))
+def test_placeholder_keeps_host_bridge_without_bundling_the_full_scene(layout):
+    pending = render_evaluation(layout, [], hosted=True, placeholder=True)
+    published = render_evaluation(layout, [], hosted=True)
+    scene = (VIEWER / "examples" / layout / "scene.js").read_text()
+    assert len(pending.encode()) < len(published.encode()) / 10
+    assert scene not in pending and scene in published
+    assert "pyromind-asset-request" in pending
+    assert "等待评测结果" in pending
 
 
 def test_trajectory_viewer_keeps_extensionless_input_images():

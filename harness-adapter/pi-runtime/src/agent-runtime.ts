@@ -275,8 +275,8 @@ export class PiAgentRuntime {
       for (const translated of this.normalizer.translate(event, publicUpdates, preparation, projectDialogue)) {
         if (event.type === "tool_execution_end" &&
             (translated.kind === "tool.completed" || translated.kind === "tool.failed")) {
-          const action = this.recorder?.takeToolAction(event.toolCallId);
-          if (action) translated.payload.observed_tool = action;
+          const recorded = this.recorder?.takeRecordedToolName(event.toolCallId);
+          if (recorded) translated.payload.observed_tool = recorded;
         }
         if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "user") {
           const commandId = this.immediateCommands.get(event.message);

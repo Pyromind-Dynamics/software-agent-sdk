@@ -1080,6 +1080,30 @@ def init_replay_comparison(
     }
 
 
+def _studio_intervals(platform: dict[str, int]) -> dict[str, int]:
+    # Only Studio's internal intervals partition its task. Creation precedes
+    # the task and the observation delay is already in the host breakdown.
+    task = platform.get("task")
+    if task is None:
+        return {}
+    fields = (
+        "start_to_node_18",
+        "node_18",
+        "node_18_to_10",
+        "node_10",
+        "node_10_to_finish",
+    )
+    spans = {key: platform[key] for key in fields if key in platform}
+    if sum(spans.values()) > task or (
+        len(spans) == len(fields) and sum(spans.values()) != task
+    ):
+        return {}
+    result = {"task": task, **spans}
+    if "created_to_start" in platform:
+        result["created_to_start"] = platform["created_to_start"]
+    return result
+
+
 def checkpoint_progress_with_timings(
     progress: list[dict], rows: list[dict]
 ) -> list[dict]:
@@ -1090,9 +1114,22 @@ def checkpoint_progress_with_timings(
         if (
             row["kind"] != "checkpoint"
             or receipt.get("scoring_verified") is not True
-            or not receipt.get("run_id")
+            or type(receipt.get("run_id")) is not int
+            or receipt["run_id"] <= 0
         ):
             continue
+        key = (
+            row["training_run"],
+            row["node"],
+            row["step"],
+            row["attempt"],
+            receipt["run_id"],
+        )
+        platform = evaluation_timings(
+            receipt.get("platform_timings_ms"), phase="platform"
+        )
+        if studio := _studio_intervals(platform):
+            times[key] = {"platform_timings_ms": studio}
         envelope = evaluation_timings(
             receipt.get("envelope_timings_ms"), phase="envelope"
         )
@@ -1110,24 +1147,15 @@ def checkpoint_progress_with_timings(
             or total + sum(envelope.values()) != elapsed
         ):
             continue
-        key = (
-            row["training_run"],
-            row["node"],
-            row["step"],
-            row["attempt"],
-            receipt["run_id"],
-        )
-        times[key] = {
+        breakdown = {
             **envelope,
             "inference": inference,
             "worker_other": total - inference,
         }
-        platform = evaluation_timings(
-            receipt.get("platform_timings_ms"), phase="platform"
-        )
         gap = platform.get("finish_to_observed")
         if gap is not None and gap <= envelope["worker_end_to_completion_observed"]:
-            times[key]["finish_to_observed"] = gap
+            breakdown["finish_to_observed"] = gap
+        times.setdefault(key, {})["execution_breakdown_ms"] = breakdown
 
     if not times:
         return progress
@@ -1142,7 +1170,7 @@ def checkpoint_progress_with_timings(
                 item["run_id"],
             )
             if key in times:
-                item = {**item, "execution_breakdown_ms": times[key]}
+                item = {**item, **times[key]}
         result.append(item)
     return result
 

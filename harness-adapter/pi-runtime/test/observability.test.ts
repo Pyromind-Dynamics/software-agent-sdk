@@ -262,7 +262,7 @@ test("tool evidence and normal hook checks stay on their tool while snapshots re
   const root = startObservation("evidence-root");
   capture.begin("run"); capture.attach(root);
   capture.hook("no-progress-guard", "tool_call", { prior_repeats: 0 }, "read-id", () => undefined);
-  const tool = root.startObservation("Tool: read", {}, { asType: "tool" });
+  const tool = root.startObservation("read", {}, { asType: "tool" });
   capture.toolStarted("read-id", tool);
   await capture.captureFile("public_data/input.txt", "initial", "read-id");
   capture.hook("tool-result-status", "tool_result", {}, "read-id", () => undefined);
@@ -270,10 +270,10 @@ test("tool evidence and normal hook checks stay on their tool while snapshots re
   capture.toolEnded("read-id"); capture.endObservation(tool);
   await capture.finish(); root.end();
   const spans = exporter.getFinishedSpans().filter(span => span.spanContext().traceId === root.otelSpan.spanContext().traceId);
-  assert.deepEqual(spans.map(span => span.name).sort(), ["Artifact snapshot: before", "Harness snapshot", "Tool: read", "Turn outcome", "evidence-root"].sort());
+  assert.deepEqual(spans.map(span => span.name).sort(), ["Artifact snapshot: before", "Harness snapshot", "read", "Turn outcome", "evidence-root"].sort());
   const snapshot = spans.find(span => span.name === "Artifact snapshot: before")!;
   assert.equal(snapshot.parentSpanContext?.spanId, tool.otelSpan.spanContext().spanId);
-  const recordedTool = spans.find(span => span.name === "Tool: read")!;
+  const recordedTool = spans.find(span => span.name === "read")!;
   for (const field of ["file_evidence", "hook_checks_evidence"]) {
     const evidence = JSON.parse(String(recordedTool.attributes[`langfuse.observation.metadata.${field}`]));
     assert.equal(evidence.status, "saved");
@@ -288,7 +288,7 @@ test("long model inputs preserve replayable messages, redaction and evidence ref
   const capture = await recorder("request", directory);
   const root = startObservation("request-root");
   capture.begin("run"); capture.attach(root);
-  const tool = root.startObservation("Tool: read", {}, { asType: "tool" });
+  const tool = root.startObservation("read", {}, { asType: "tool" });
   capture.toolStarted("skill-id", tool);
   capture.toolResult("read", { path: ".agents/skills/example/SKILL.md" }, [{ type: "text", text: "skill instructions" }], false, "skill-id");
   capture.toolEnded("skill-id"); capture.endObservation(tool);
@@ -415,24 +415,24 @@ test("only recorded EchoMind tools mark their own product event, in either subsc
     conversationId: "product", directory, snapshot: {}, secrets: [], echoMindProfile: "manager",
   });
   const root = startObservation("Train · Start Task");
-  const label = "Train · Validate Workflow";
+  const name = "validate_workflow_dsl";
   capture.begin("r1"); capture.attach(root);
   for (const after of [true, false]) {
-    const tool = root.startObservation(label, {}, { asType: "tool" });
-    capture.toolStarted("id", tool, label);
-    assert.equal(capture.takeToolAction("other"), undefined);
+    const tool = root.startObservation(name, {}, { asType: "tool" });
+    capture.toolStarted("id", tool, name);
+    assert.equal(capture.takeRecordedToolName("other"), undefined);
     if (after) capture.toolEnded("id");
-    assert.equal(capture.takeToolAction("id"), label);
+    assert.equal(capture.takeRecordedToolName("id"), name);
     if (!after) capture.toolEnded("id");
-    assert.equal(capture.takeToolAction("id"), undefined);
+    assert.equal(capture.takeRecordedToolName("id"), undefined);
     tool.end();
-    capture.toolStarted("closed", tool, label);
-    assert.equal(capture.takeToolAction("closed"), undefined);
+    capture.toolStarted("closed", tool, name);
+    assert.equal(capture.takeRecordedToolName("closed"), undefined);
   }
-  const old = root.startObservation(label, {}, { asType: "tool" });
-  capture.toolStarted("old", old, label);
+  const old = root.startObservation(name, {}, { asType: "tool" });
+  capture.toolStarted("old", old, name);
   capture.begin("r2");
-  assert.equal(capture.takeToolAction("old"), undefined);
+  assert.equal(capture.takeRecordedToolName("old"), undefined);
   old.end(); root.end();
 });
 test("workflow tool metrics retain counters without raw prompts, exit text or unrelated timings", () => {

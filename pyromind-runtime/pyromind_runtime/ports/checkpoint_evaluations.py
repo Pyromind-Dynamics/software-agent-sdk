@@ -1,6 +1,12 @@
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointPreparationFailure:
+    category: Literal["checkpoint_save", "model_preparation"]
+    error: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -8,6 +14,7 @@ class CheckpointSummaryClaim:
     input_key: str
     generation: str
     budget_until: float
+    draft_reserved: bool = False
 
 
 # asyncio.to_thread propagates this generation to receipt callbacks.
@@ -37,6 +44,8 @@ class CheckpointEvaluationStore(Protocol):
 
     def register(
         self,
+        preparation_failure: CheckpointPreparationFailure | None = None,
+        /,
         *,
         owner: str,
         conversation: str,
@@ -88,6 +97,14 @@ class CheckpointEvaluationStore(Protocol):
     def remember_watch_steps(self, watch: dict, steps: set[int]) -> set[int]: ...
     def summary(self, watch: dict) -> dict | None: ...
     def record_summary(self, watch: dict, result: dict) -> None: ...
+
+    def reserve_summary_draft(self, watch: dict, input_key: str) -> bool: ...
+
+    def cancel_unstarted_draft(self, watch: dict, input_key: str) -> None: ...
+
+    def defer_summary_draft(
+        self, watch: dict, input_key: str, not_before: float
+    ) -> None: ...
 
     def claim_summary(
         self, watch: dict, input_key: str, observed_at_ns: int

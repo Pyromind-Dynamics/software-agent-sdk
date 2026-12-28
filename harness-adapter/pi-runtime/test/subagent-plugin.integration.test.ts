@@ -109,7 +109,7 @@ test("real plugin bridges tools and model, resumes persisted history, and owns b
   assert.equal(childSpan.traceId, parentSpan.traceId);
   const childNames = exportedSpans.filter(span => span.parentSpanId === childSpan.spanId).map(span => span.name);
   assert.ok(childNames.includes("LLM Call"));
-  assert.ok(childNames.includes("Tool: read evidence.txt"));
+  assert.ok(childNames.includes("read"));
   const launch = session.messages.find(m => m.role === "toolResult" && m.toolCallId === "launch-with-message");
   assert.ok(launch?.role === "toolResult" && !launch.isError, JSON.stringify(launch));
   assert.match(JSON.stringify(launch.content), /CHILD_EVIDENCE_937/);

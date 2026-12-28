@@ -139,49 +139,69 @@ def comparison_evidence(
         or any(row["status"] not in {"completed", "failed"} for row in latest.values())
     ):
         return None
-    reports = []
-    for step, row in sorted(latest.items()):
-        receipt = row["receipt"]
-        identity = verified_checkpoint_execution(row)
-        reports.append(
+    return [
+        _comparison_report(watch, row, verified_checkpoint_execution(row))
+        for _step, row in sorted(latest.items())
+    ]
+
+
+def _comparison_report(watch: dict, row: dict, identity: dict | None) -> dict:
+    receipt = row["receipt"]
+    step = row["step"]
+    return {
+        "attempt_id": row["id"],
+        "step": step,
+        "checkpoint": row["checkpoint"],
+        "model_path": row["config"].get("model_path"),
+        "status": row["status"],
+        "report_path": receipt.get("report_path"),
+        "platform_url": receipt.get("platform_url"),
+        "script_sha256": receipt.get("script_sha256"),
+        "dataset_sha256": receipt.get("dataset_sha256"),
+        **(
             {
-                "attempt_id": row["id"],
-                "step": step,
-                "checkpoint": row["checkpoint"],
-                "model_path": row["config"].get("model_path"),
-                "status": row["status"],
-                "report_path": receipt.get("report_path"),
-                "platform_url": receipt.get("platform_url"),
-                "script_sha256": receipt.get("script_sha256"),
-                "dataset_sha256": receipt.get("dataset_sha256"),
-                **(
-                    {
-                        "reward_manifest_sha256": receipt.get("reward_manifest_sha256"),
-                    }
-                    if watch["config"].get("frozen_reward")
-                    else {}
-                ),
-                "verified_execution": identity,
-                "verified_sample_ids_sha256": receipt.get("verified_sample_ids_sha256"),
-                "predictions_path": receipt.get("predictions_path"),
-                "metrics": bind_checkpoint_metric_step(
-                    receipt.get("aggregate_metrics") or {},
-                    step if identity else None,
-                )
-                or receipt.get("sample_metrics", []),
-                "error": receipt.get("error"),
+                "reward_manifest_sha256": receipt.get("reward_manifest_sha256"),
             }
+            if watch["config"].get("frozen_reward")
+            else {}
+        ),
+        "verified_execution": identity,
+        "verified_sample_ids_sha256": receipt.get("verified_sample_ids_sha256"),
+        "predictions_path": receipt.get("predictions_path"),
+        "metrics": bind_checkpoint_metric_step(
+            receipt.get("aggregate_metrics") or {},
+            step if identity else None,
         )
-    return reports
+        or receipt.get("sample_metrics", []),
+        "error": receipt.get("error"),
+    }
 
 
 def verified_checkpoint_execution(row: dict) -> dict | None:
-    """Match a platform Eval receipt to the exact registered checkpoint request."""
+    """Match a published platform report to the exact checkpoint request."""
+    receipt = row["receipt"]
+    if receipt.get("phase") != "report_ready":
+        return None
+    identity = _execution_identity(row)
+    proof = receipt.get("scoring_proof")
+    # A contradictory full score cannot be used even by a fresh analysis.
+    # Older receipts can hash more than the published aggregate.
+    if (
+        isinstance(proof, dict)
+        and proof.get("complete_aggregate") is True
+        and not _matches_scoring_proof(
+            receipt, identity, receipt.get("aggregate_metrics")
+        )
+    ):
+        return None
+    return identity
+
+
+def _execution_identity(row: dict) -> dict | None:
     receipt, config = row["receipt"], row["config"]
     identity = receipt.get("verified_execution")
     if (
-        receipt.get("phase") != "report_ready"
-        or not receipt.get("run_id")
+        not receipt.get("run_id")
         or not isinstance(identity, dict)
         or identity.get("run_id") != receipt["run_id"]
         or identity.get("stage") != row["node"]
@@ -196,6 +216,82 @@ def verified_checkpoint_execution(row: dict) -> dict | None:
     ):
         return None
     return identity
+
+
+def _matches_scoring_proof(
+    receipt: dict, identity: dict | None, metrics: dict | None
+) -> bool:
+    proof = receipt.get("scoring_proof")
+    return bool(
+        identity
+        and receipt.get("scoring_verified") is True
+        and isinstance(proof, dict)
+        and proof.get("execution") == identity
+        and receipt.get("script_sha256")
+        and proof.get("script_sha256") == receipt["script_sha256"]
+        and receipt.get("dataset_sha256")
+        and proof.get("dataset_sha256") == receipt["dataset_sha256"]
+        and receipt.get("verified_sample_ids_sha256")
+        and proof.get("sample_ids_sha256") == receipt["verified_sample_ids_sha256"]
+        and receipt.get("expected_sample_ids_sha256") == proof["sample_ids_sha256"]
+        and receipt.get("expected_sample_count")
+        and receipt["expected_sample_count"] == proof.get("num_samples")
+        and isinstance(metrics, dict)
+        and metrics.get("num_samples") == proof["num_samples"]
+        and digest(json.dumps(metrics, sort_keys=True)) == proof.get("metrics_sha256")
+    )
+
+
+def verified_comparison_inputs(
+    watch: dict,
+    rows: list[dict],
+    steps: set[int],
+    candidates: dict[str, dict] | None = None,
+) -> list[dict] | None:
+    """Check score proofs before drafting and again against actual publication.
+
+    A projection with in-flight candidates is only a model input, never
+    delivery evidence. Without candidates, every report must be published.
+    """
+    config = watch["config"]
+    if not config.get("managed") or config.get("frozen_reward") or not steps:
+        return None
+    latest = latest_watch_attempts(watch, rows)
+    if set(latest) != steps:
+        return None
+    pending = False
+    reports = []
+    for _, row in sorted(latest.items()):
+        receipt = row["receipt"]
+        identity = _execution_identity(row)
+        if not identity:
+            return None
+        report = _comparison_report(watch, row, identity)
+        if row["status"] == "waiting" and receipt.get("phase") == "waiting_report":
+            metrics = candidates.get(row["id"]) if candidates else None
+            if not metrics:
+                return None
+            pending = True
+            # Project the deterministic Run destination only inside this
+            # isolated model input. The real path must match after publication.
+            report.update(
+                status="completed",
+                metrics=metrics,
+                report_path=f"/evaluations/reports/run-{identity['run_id']}/report.html",
+            )
+        elif row["status"] != "completed" or receipt.get("phase") != "report_ready":
+            return None
+        if not _matches_scoring_proof(receipt, identity, report["metrics"]):
+            return None
+        reports.append(report)
+    if (
+        pending != (candidates is not None)
+        or len({r["dataset_sha256"] for r in reports}) != 1
+    ):
+        return None
+    if checkpoint_comparison_error(watch, reports):
+        return None
+    return reports
 
 
 def _same_scoring_script(config: dict, reports: list[dict]) -> bool:

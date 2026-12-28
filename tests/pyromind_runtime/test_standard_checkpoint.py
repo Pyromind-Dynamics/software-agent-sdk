@@ -453,7 +453,10 @@ def test_claim_rejects_stale_updates_and_tracks_phase_times(tmp_path):
     watch = {**scope, "training_run": "t", "config": {"node_id": "s"}}
     assert ledger.mark_progress(watch, "merge", 20, status="running")
     key, _ = ledger.register(
-        **scope,
+        owner=scope["owner"],
+        conversation=scope["conversation"],
+        project=scope["project"],
+        route=scope["route"],
         training_run="t",
         node="s",
         checkpoint="ck",
@@ -528,6 +531,74 @@ def test_claim_rejects_stale_updates_and_tracks_phase_times(tmp_path):
     assert ledger.claim_attempt(key, pilot) is None
     assert not ledger.progress(**{**scope, "owner": "other"})
     ledger.release_attempt(key, valid)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "script",
+        "criteria",
+        "references",
+        "dataset",
+        "other_error",
+        "unverified",
+    ],
+)
+async def test_preflight_rechecks_exact_worker_only_on_unsubmitted_version_mismatch(
+    tmp_path, protocol, monkeypatch, change
+):
+    from unittest.mock import AsyncMock
+
+    from harness_adapter.pi_adapter import checkpoint_preflight as preflight
+    from pyromind_common.platform.evaluation_jobs import PREFLIGHT_VERSION_MISMATCH
+
+    watch = {"training_run": "t", "config": {"sample_data": "valid", "rubric": "gt"}}
+    criteria = {"baseline": {"num_samples": protocol["expected_sample_count"]}}
+    monkeypatch.setattr(preflight, "prepare_protocol", lambda *args: (protocol, {}))
+    proof = probe(tmp_path, standard_checkpoint_script(protocol, TASK))
+    sandbox = Mock(return_value=proof)
+    monkeypatch.setattr(preflight, "probe_scorer", sandbox)
+
+    async def generate(evidence, validate):
+        return await validate("submit_checkpoint", {"script_content": TASK})
+
+    runner = AsyncMock(side_effect=generate)
+    common = (tmp_path, watch, criteria)
+    deps = (Mock(), AsyncMock(), runner)
+    first = await preflight.prepare_checkpoint(*common, 1, *deps)
+    file = tmp_path / (preflight.preflight_key(watch, 1) + ".json")
+    error = PREFLIGHT_VERSION_MISMATCH
+    if change == "script":
+        file.write_text(json.dumps({**first, "script": "# unverified"}))
+    elif change == "criteria":
+        criteria["baseline"]["max_tokens"] = 270
+    elif change == "references":
+        sandbox.return_value = {**proof, "references_sha256": "2" * 64}
+    elif change == "dataset":
+        protocol["dataset_sha256"] = "3" * 64
+    elif change == "other_error":
+        error = "Wrong results"
+    original = file.read_bytes()
+    second = await preflight.prepare_checkpoint(
+        *common,
+        2,
+        *deps,
+        previous_failure=error,
+        allow_worker_reuse=change != "unverified",
+    )
+    assert second["phase"] == "preflight_ready"
+    assert file.read_bytes() == original
+    assert second["context"] != first["context"]
+    assert runner.await_count == (1 if change == "none" else 2)
+    assert sandbox.call_count == (3 if change == "references" else 2)
+    if change == "none":
+        assert second["reused_attempt"] == 1
+        assert second["script"] == first["script"]
+        assert sandbox.call_args.args[1] == first["script"]
+    else:
+        assert "reused_attempt" not in second
+    assert second == await preflight.prepare_checkpoint(*common, 2, *deps)
 
 
 async def test_preflight_recovers_candidate_without_regeneration(
@@ -941,3 +1012,36 @@ def test_generation_telemetry_allows_only_machine_categories():
     )
     assert observation.outputs["error_category"] == "model_idle"
     assert "secret" not in str(observation)
+
+
+async def test_unsubmitted_version_repair_is_durable_scoped_and_bounded(
+    tmp_path, protocol, monkeypatch
+):
+    from unittest.mock import AsyncMock
+
+    from harness_adapter.pi_adapter import checkpoint_preflight as preflight
+
+    watch = {"training_run": "t", "config": {"sample_data": "valid", "rubric": "gt"}}
+    criteria = {"baseline": {}}
+    monkeypatch.setattr(preflight, "prepare_protocol", lambda *args: (protocol, {}))
+    proof = probe(tmp_path, standard_checkpoint_script(protocol, TASK))
+    monkeypatch.setattr(preflight, "probe_scorer", Mock(return_value=proof))
+    rounds = []
+
+    async def generate(evidence, validate):
+        rounds.append(evidence.get("repair_round", 0))
+        return await validate("submit_checkpoint", {"script_content": TASK})
+
+    params = (tmp_path, watch, criteria, 1, Mock(), AsyncMock(), generate)
+    first = await preflight.prepare_checkpoint(*params)
+    reopen = preflight.reopen_unsubmitted_preflight
+    sha = first["script_sha256"]
+    assert not reopen(tmp_path, watch, {}, 1, sha)
+    assert not reopen(tmp_path, watch, criteria, 1, "b" * 64)
+    assert reopen(tmp_path, watch, criteria, 1, sha)
+    assert not reopen(tmp_path, watch, criteria, 1, sha)
+    result = await preflight.prepare_checkpoint(*params)
+    assert result["phase"] == "preflight_ready"
+    assert rounds == [0, 1]
+    assert not reopen(tmp_path, watch, criteria, 1, result["script_sha256"])
+    assert result == await preflight.prepare_checkpoint(*params)

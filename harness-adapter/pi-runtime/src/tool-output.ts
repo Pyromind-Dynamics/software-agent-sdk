@@ -152,7 +152,7 @@ function modelReference(text: string, aliases: Map<string, string>) {
         if (previous || aliases.size >= 1024) return original;
         aliases.set(alias, target);
       }
-      return "Full output: " + alias;
+      return "Session alias, unavailable in terminal or Python. Full output: " + alias;
     },
   );
 }
