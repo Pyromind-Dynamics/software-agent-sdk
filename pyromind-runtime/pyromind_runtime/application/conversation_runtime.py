@@ -192,6 +192,7 @@ from pyromind_runtime.application.plan_execution import (
     DATASET_STUDIO_REOPENED,
     INVALID_PLAN_STATUS,
     PLAN_PATH,
+    SFT_INIT_REJECTED,
     UNSUBMITTED_TURN_PAUSED,
     UNSUBMITTED_TURN_PAUSED_REASON,
     completed_callback_task,
@@ -256,9 +257,11 @@ from pyromind_runtime.application.preparation_baseline import (
     recover_review_init,
     require_frozen_baseline_score,
     review_init_submission,
+    sft_init_graphs,
     validated_init_graphs,
     verify_baseline_score,
     verify_iteration_init,
+    verify_sft_init,
 )
 from pyromind_runtime.application.project_assets import project_assets
 from pyromind_runtime.application.project_memory import render_project_memory
@@ -2286,15 +2289,43 @@ class ConversationRuntime:
         project = await self._plan_io(self._preparations.store.project, owner)
         if self._observer and (active := self._active.get(conversation_id)):
             active.workflow_bindings.bind_plan(project)
-        if project is None or not uses_managed_checkpoint_eval(project):
-            return project
+        if project is None:
+            return None
         store = self._store(conversation_id)
-        if self.checkpoint_evaluations is None or not store.permits_tool(
-            "run_checkpoint_eval"
-        ):
+        managed = (
+            uses_managed_checkpoint_eval(project)
+            and self.checkpoint_evaluations is not None
+            and store.permits_tool("run_checkpoint_eval")
+        )
+        if not managed and not project.sft_init_task_id:
             return project
         snapshot = await asyncio.to_thread(store.load_snapshot)
-        return self._checkpoint_execution_project(project, snapshot)
+        project = self._preserve_started_iteration(project, snapshot)
+        return (
+            self._checkpoint_execution_project(project, snapshot)
+            if managed
+            else project
+        )
+
+    @staticmethod
+    def _preserve_started_iteration(
+        project: ProjectView, snapshot: ConversationSnapshot
+    ) -> ProjectView:
+        # Older runtimes could already have bound the previous Init to this entry.
+        if project.sft_init_task_id and any(
+            run.project_id == project.project_id
+            and run.plan_sequence == project.plan_sequence
+            and (
+                (run.task_id == project.sft_init_task_id and run.preparation_run_id)
+                or (
+                    (run.stage_snapshot or {}).get("kind") == "train"
+                    and (run.platform_task_id or run.platform_task_ids)
+                )
+            )
+            for run in snapshot.experiment_executions or ()
+        ):
+            return project.model_copy(update={"sft_init_task_id": None})
+        return project
 
     @staticmethod
     def _checkpoint_execution_project(
@@ -5198,7 +5229,9 @@ class ConversationRuntime:
                 }
                 if (
                     operation == "context"
-                    and task.kind == "train_run"
+                    and (
+                        task.kind == "train_run" or task.id == project.sft_init_task_id
+                    )
                     and not identities
                     and run
                     and run.state in {"queued", "preparing", "needs_input"}
@@ -5208,9 +5241,16 @@ class ConversationRuntime:
                         "project_id": project.project_id,
                         "task_id": task.id,
                         "attempt": attempt,
-                        "task_kind": "workflow_run",
+                        "task_kind": "evaluation"
+                        if task.id == project.sft_init_task_id
+                        else "workflow_run",
                     }
-                if task.id in watch_tasks:
+                if task.id == project.sft_init_task_id:
+                    row["requires_fresh_init"] = True
+                elif project.sft_init_task_id and task.kind == "train_run":
+                    row.pop("project_task_out_id_args", None)
+                    row["blocked_by"] = [project.sft_init_task_id]
+                elif task.id in watch_tasks:
                     training_run = f"{project.project_id}:{task.id}:{attempt}"
                     binding: JsonObject = {
                         "mode": "frozen_reward"
@@ -5443,7 +5483,9 @@ class ConversationRuntime:
                         submission_target = reference
                         break
 
-        def out_ids(execution: ProjectTaskReference | None = None) -> dict[str, str]:
+        def out_ids(
+            execution: ProjectTaskReference | None = None, *, sft_init: bool = False
+        ) -> dict[str, str]:
             return {
                 kind: store.issue_task_out_id(
                     TaskCorrelation(
@@ -5455,7 +5497,7 @@ class ConversationRuntime:
                     )
                 )
                 for kind in PLATFORM_TASK_KINDS
-                if not eval_only or kind != "evaluation"
+                if not eval_only or kind != "evaluation" or sft_init
             }
 
         resumed_runs: set[str] = set()
@@ -5573,12 +5615,22 @@ class ConversationRuntime:
                     and not resumed_unsubmitted
                 )
                 contexts: JsonObject = {}
+                sft_init = (
+                    task.id == project.sft_init_task_id
+                    and not identities
+                    and not waiting_for
+                    and current is not None
+                    and current.state in {"queued", "preparing", "needs_input"}
+                    and cluster == context.x_cluster
+                )
                 if (
                     task.id not in project.pending_task_ids
                     and task.id not in project.superseded_task_ids
                     and not (current and current.training_artifacts_verified)
                 ):
-                    contexts.update(out_ids(execution))
+                    contexts.update(out_ids(execution, sft_init=sft_init))
+                    if stage.kind == "train" and project.sft_init_task_id:
+                        contexts.pop("workflow_run", None)
                 entry: JsonObject = {
                     "project_id": execution.project_id,
                     "task_id": execution.task_id,
@@ -5588,6 +5640,16 @@ class ConversationRuntime:
                     "platform_task_ids": identities,
                     "out_ids": contexts,
                 }
+                if sft_init and contexts and project.baseline:
+                    graphs = sft_init_graphs(project, snapshot)
+                    init_digests: list[JsonValue] = [
+                        workflow_sha256(graph) for graph in graphs.values()
+                    ]
+                    entry["sft_init"] = {
+                        "conversation_id": conversation_id,
+                        "dataset_sha256": project.baseline.request.dataset_sha256,
+                        "validated_graphs": init_digests[-16:],
+                    }
                 if stage.kind == "train" and project.reward_bundle is not None:
                     entry["reward_manifest_sha256"] = (
                         project.reward_bundle.manifest_digest
@@ -6152,6 +6214,10 @@ class ConversationRuntime:
                 "Checkpoint watch training_node or training_run does not match "
                 "the current approved Train task and attempt"
             )
+        if project.sft_init_task_id:
+            raise ValueError(
+                "Wait for verified SFT Init before registering a checkpoint watch"
+            )
         if self._watch_targets_input(project, train, request.directory):
             raise ValueError(
                 "Watch directory matches a Train input. Use the fresh output_path "
@@ -6220,7 +6286,7 @@ class ConversationRuntime:
         baseline = project.baseline.request
         dataset = evaluation_dataset_path(sample_data)
         if not dataset or to_storage_api_path(dataset) != baseline.dataset_path:
-            if project.reward_bundle:
+            if project.reward_bundle or project.baseline.evaluation_config_sha256:
                 raise ValueError("Checkpoint Eval must use the fixed baseline dataset")
             return
         path = baseline.dataset_path
@@ -6556,6 +6622,10 @@ class ConversationRuntime:
                     max_tokens=baseline.request.max_tokens,
                     evaluation_config_path=f"{baseline.output_dir.rstrip('/')}/evaluation_config.json",
                 )
+                if baseline.evaluation_config_sha256:
+                    reference["evaluation_config_sha256"] = (
+                        baseline.evaluation_config_sha256
+                    )
             criteria["baseline"] = reference
         return criteria
 
@@ -7250,8 +7320,18 @@ class ConversationRuntime:
         project: ProjectView,
     ) -> ConversationSnapshot:
         baseline = preparation_baseline_execution(project)
-        if baseline is None or self._plan_attempt(snapshot, project, baseline.task_id):
+        if baseline is None:
             return snapshot
+        current = self._plan_attempt(snapshot, project, baseline.task_id)
+        if current:
+            if (
+                current.preparation_run_id
+                or current.platform_task_id != baseline.platform_task_id
+            ):
+                return snapshot
+            baseline = baseline.model_copy(
+                update={"run_id": current.run_id, "plan_attempt": current.plan_attempt}
+            )
         self._record_execution(store, baseline)
         return store.load_snapshot()
 
@@ -7436,6 +7516,104 @@ class ConversationRuntime:
                 snapshot = store.load_snapshot()
         return snapshot
 
+    async def _adopt_sft_init(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        context: RequestContext,
+    ) -> ProjectView:
+        task_id = project.sft_init_task_id
+        if (
+            not task_id
+            or not self._preparations
+            or not self._evaluation_storage_factory
+            or not self._accepted_workflow_reader
+            or project.cluster != context.x_cluster
+            or task_id in project.superseded_task_ids
+            or task_id in project.pending_task_ids
+        ):
+            return project
+        run = self._plan_attempt(snapshot, project, task_id)
+        if not run or not run.platform_task_id:
+            return project
+        reference = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id=task_id,
+            attempt=run.plan_attempt or 1,
+        )
+        if not any(
+            task.task_id == run.platform_task_id
+            and task.status == "succeeded"
+            and task.correlation
+            and task.correlation.type == "main"
+            and task.correlation.task_kind == "evaluation"
+            and task.correlation.cluster == project.cluster
+            and task.correlation.conversation_id == project.conversation_id
+            and task.correlation.execution == reference
+            and store.verify_task_correlation(task.correlation)
+            for task in snapshot.external_tasks
+        ):
+            return project
+        try:
+            graph = await self._accepted_workflow_reader(run.platform_task_id, context)
+            graphs = sft_init_graphs(project, snapshot)
+            if not matches_validated_init(graph, graphs):
+                raise ValueError("SFT Init differs from the approved validation graph")
+            storage = self._evaluation_storage_factory(context)
+            baseline = await asyncio.to_thread(
+                verify_sft_init,
+                project,
+                run.platform_task_id,
+                graphs[str(graph["id"])],
+                storage,
+            )
+            if self._plan_attempt(store.load_snapshot(), project, task_id) != run:
+                return project
+            await self._plan_io(
+                self._preparations.store.save_sft_init,
+                store.plan_owner(),
+                project,
+                baseline,
+            )
+        except (
+            EvaluationStorageMissingError,
+            EvaluationStorageUnavailableError,
+            ProductRuntimeError,
+            OSError,
+        ):
+            logger.warning(
+                "Awaiting SFT Init evidence for task %s", run.platform_task_id
+            )
+            return project
+        except (KeyError, TypeError, ValueError) as exc:
+            reason = (
+                str(exc)
+                if isinstance(exc, ValueError) and str(exc).startswith("SFT Init")
+                else "SFT Init verification failed. Check validation inputs, "
+                "sample coverage, reasoning and final answers."
+            )
+            self._record_execution(
+                store,
+                run.model_copy(
+                    update={
+                        "state": "needs_input",
+                        "waiting_reason": reason,
+                        "blockers": (SFT_INIT_REJECTED,),
+                    }
+                ),
+                projected_from=run,
+            )
+            return project
+        self._baseline_reports.schedule(
+            project.conversation_id, store, context, baseline, storage
+        )
+        self._notify_preparation(project.conversation_id, "project.changed")
+        return project.model_copy(
+            update={"baseline": baseline, "sft_init_task_id": None}
+        )
+
     async def _recover_evaluation_submissions(
         self,
         active: _ActiveConversation,
@@ -7468,7 +7646,10 @@ class ConversationRuntime:
         graphs = None
         restored = False
         for task in project.plan.tasks:
-            if task.id not in eligible or task.stage_id not in stages:
+            sft_init = task.id == project.sft_init_task_id
+            if task.id not in eligible or (
+                not sft_init and task.stage_id not in stages
+            ):
                 continue
             run = self._plan_attempt(snapshot, project, task.id)
             if run and (run.platform_task_id or run.platform_task_ids):
@@ -7525,6 +7706,8 @@ class ConversationRuntime:
                         for row in rows
                     ):
                         continue
+                elif sft_init:
+                    continue
                 else:
                     # Older SDKs only printed the submission result. Require both
                     # the active attempt's ledger and the same turn's validation.
@@ -7556,7 +7739,12 @@ class ConversationRuntime:
                     continue
                 expected = portable_sdk_workflow(graphs[identity])
                 actual = portable_sdk_workflow(accepted)
-                if any(expected[key] != actual[key] for key in ("nodes", "edges")):
+                if sft_init:
+                    if not matches_validated_init(
+                        accepted, sft_init_graphs(project, snapshot)
+                    ):
+                        continue
+                elif any(expected[key] != actual[key] for key in ("nodes", "edges")):
                     continue
                 if correlation is None:
                     origins = {
@@ -7587,16 +7775,17 @@ class ConversationRuntime:
                     )
                 elif workflow_id != identity:
                     continue
-                paths = sdk_inference_paths(
-                    actual,
-                    require_lora_merge=requires_lora_merge(task),
-                    expected_lora_bases=planned_lora_bases(project, task),
-                )
-                if paths is None:
-                    continue
-                validate_evaluation_inputs(
-                    project, task, rows, *paths, require_bindings=True
-                )
+                if not sft_init:
+                    paths = sdk_inference_paths(
+                        actual,
+                        require_lora_merge=requires_lora_merge(task),
+                        expected_lora_bases=planned_lora_bases(project, task),
+                    )
+                    if paths is None:
+                        continue
+                    validate_evaluation_inputs(
+                        project, task, rows, *paths, require_bindings=True
+                    )
                 self.register_external_task(
                     project.conversation_id,
                     {
@@ -8321,11 +8510,21 @@ class ConversationRuntime:
                     if self._uses_checkpoint_eval(store)
                     else {}
                 )
+                direct = required - managed.keys()
+                if project.sft_init_task_id:
+                    direct.add(project.sft_init_task_id)
                 if await self._recover_evaluation_submissions(
-                    active, store, snapshot, project, rows, required - managed.keys()
+                    active, store, snapshot, project, rows, direct
                 ):
                     snapshot = store.load_snapshot()
-                    registered = snapshot.experiment_executions or ()
+                if project.sft_init_task_id:
+                    project = await self._adopt_sft_init(
+                        store, snapshot, project, active.context
+                    )
+                    snapshot = self._sync_preparation_baseline_execution(
+                        store, store.load_snapshot(), project
+                    )
+                registered = snapshot.experiment_executions or ()
                 artifact_index_started = StageTimestamp.now()
                 recheck_steps.append(
                     (
@@ -8435,6 +8634,11 @@ class ConversationRuntime:
                     ):
                         continue
                     if previous and previous.preparation_run_id:
+                        continue
+                    if run.task_id == project.sft_init_task_id and (
+                        run.state == "succeeded"
+                        or (previous and previous.platform_task_id)
+                    ):
                         continue
                     if (
                         previous is not None
@@ -15019,6 +15223,7 @@ class ConversationRuntime:
             self._plan_io(self._preparations.store.identity, owner),
         )
         if project is not None and not policy.allowed_roles:
+            project = self._preserve_started_iteration(project, snapshot)
             if (
                 uses_managed_checkpoint_eval(project)
                 and self.checkpoint_evaluations is not None
@@ -15335,9 +15540,18 @@ class ConversationRuntime:
         )
         pending_evaluation = self._accepted_workflow_reader is not None and any(
             run.role_id == "main"
-            and run.state == "preparing"
-            and (run.stage_snapshot or {}).get("kind") == "eval"
-            and not (run.platform_task_id or run.platform_task_ids)
+            and (
+                (
+                    run.state == "preparing"
+                    and (run.stage_snapshot or {}).get("kind") == "eval"
+                    and not (run.platform_task_id or run.platform_task_ids)
+                )
+                or (
+                    (run.stage_snapshot or {}).get("kind") == "init"
+                    and not run.preparation_run_id
+                    and run.platform_task_id in succeeded_tasks
+                )
+            )
             for run in snapshot.experiment_executions or ()
         )
         needs_projection = (

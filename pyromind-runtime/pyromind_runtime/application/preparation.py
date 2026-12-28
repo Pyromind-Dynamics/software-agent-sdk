@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.training_data import VERIFIER, TrainingDataSpec
 from pyromind_runtime.application.model_evaluation_plan import (
+    evaluation_role,
     training_dataset_inputs,
     validate_checkpoint_plan,
     validate_evaluation_task_bindings,
@@ -771,6 +772,22 @@ class Preparations:
             if resource is None or not resource.reference:
                 raise ValueError(missing_inputs)
             inputs[item.name] = resource.reference
+        if (
+            isinstance(request, SetIterationPlan)
+            and training_method == "sft"
+            and stage.kind == "init"
+            and task.kind == "bench"
+            and not plan.stage_executions.get(stage.id)
+        ):
+            if frozen_reward:
+                raise ValueError("A frozen Reward requires its approved Init")
+            if not current.baseline or any(
+                to_storage_api_path(inputs[item.name])
+                != current.baseline.request.dataset_path
+                for item in task.inputs
+                if evaluation_role(item) == "dataset"
+            ):
+                raise ValueError("SFT Init requires the fixed validation dataset")
         entry = DelegateExperimentTask(
             role_id=node.roles[0] if node.roles else "main",
             request_id=task.id,

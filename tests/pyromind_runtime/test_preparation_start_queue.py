@@ -3,12 +3,20 @@ from dataclasses import replace
 
 import pytest
 
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import CreateProjectCommand
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
+from pyromind_runtime.domain.experiment_plans import PlanConflictError
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    PreparationBaseline,
+    SetIterationPlan,
+    SetPreparationPlan,
+)
 from pyromind_runtime.ports.harness import DelegatedRole, SessionSpec
 
 from .fake_adapter import FakeAdapter
@@ -93,6 +101,83 @@ async def queued_preparation(preparation_setup, ready_request, tmp_path):
         )
     finally:
         await runtime.close()
+
+
+def test_sft_iteration_binds_one_fresh_init_without_renumbering(queued_preparation):
+    _, store, owner, context, request = queued_preparation
+    service = Preparations(store)
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy is not None
+    body = request.model_dump(mode="json")
+    body["plan"]["stages"][0]["kind"] = "init"
+    body["plan"]["tasks"][0]["kind"] = "bench"
+    first = service.set_plan(
+        owner,
+        SetPreparationPlan.model_validate(body),
+        policy,
+        context.preparation_revision,
+    )
+    original = store.activate(owner, first.revision, "first", cluster="test")
+    assert original.sft_init_task_id is None
+    body["entry_task_id"] = body["plan"]["tasks"][0]["id"] = "rerun"
+    body["plan"]["resources"][0]["storage_path"] = "/workspace/test.jsonl"
+    with pytest.raises(ValueError, match="fixed validation dataset"):
+        service.set_iteration_plan(
+            owner, SetIterationPlan.model_validate(body), policy, first.revision
+        )
+    body["plan"]["resources"][0]["storage_path"] = "/workspace/eval.jsonl"
+    draft = service.set_iteration_plan(
+        owner, SetIterationPlan.model_validate(body), policy, first.revision
+    )
+    assert store.project(owner).sft_init_task_id is None
+    project = store.activate(owner, draft.revision, "second", cluster="test")
+    assert project.sft_init_task_id == "rerun"
+    assert project.baseline == original.baseline
+    active = store.get(owner)
+    stale_draft = active.model_copy(
+        update={"phase": "ready", "plan_history": active.archive_active_plan()}
+    )
+    fresh = project.baseline.model_copy(
+        update={
+            "run_id": "baseline-2",
+            "task_id": "2298",
+            "output_dir": "/workspace/init/baseline-2",
+            "predictions_sha256": "b" * 64,
+            "evaluation_config_sha256": "c" * 64,
+            "sample_ids": ("one",),
+        }
+    )
+    with pytest.raises(PlanConflictError):
+        store.save_sft_init(owner, original, fresh)
+    with pytest.raises(ValueError, match="fresh"):
+        store.save_sft_init(
+            owner,
+            project,
+            fresh.model_copy(update={"run_id": original.baseline.run_id}),
+        )
+    store.save_sft_init(owner, project, fresh)
+    store.save_sft_init(owner, project, fresh)
+    with pytest.raises(PlanConflictError, match="baseline changed"):
+        store.save_iteration(owner, stale_draft, active.revision)
+    with pytest.raises(PlanConflictError):
+        store.save_sft_init(
+            owner, project, fresh.model_copy(update={"task_id": "2299"})
+        )
+    saved = store.project(owner)
+    assert saved.sft_init_task_id is None
+    assert saved.baseline == fresh
+    assert saved.plan_history[-1].baseline == original.baseline
+    assert saved.plan == project.plan
+    assert saved.plan_sequence == store.get(owner).revision == draft.revision
+    body["baseline_run_id"] = fresh.run_id
+    body["entry_task_id"] = body["plan"]["tasks"][0]["id"] = "rerun_again"
+    draft = service.set_iteration_plan(
+        owner, SetIterationPlan.model_validate(body), policy, saved.plan_sequence
+    )
+    third = store.activate(owner, draft.revision, "third", cluster="test")
+    assert third.sft_init_task_id == "rerun_again"
+    assert third.baseline == third.plan_history[-1].baseline == fresh
+    assert third.plan_history[-2].baseline == original.baseline
 
 
 @pytest.mark.parametrize("from_baseline_callback", [True, False])

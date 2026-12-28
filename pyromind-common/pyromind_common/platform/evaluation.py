@@ -335,7 +335,7 @@ def stage_iteration_score(*, approval_id: str) -> dict[str, str]:
         original.get("run_id") != binding.get("baseline_run_id")
         or original.get("dataset_sha256") != binding["validation"]["sha256"]
         or not isinstance(generation, dict)
-        or not GenerationOptions.model_fields.keys() <= generation.keys()
+        or not GenerationOptions().model_dump().keys() <= generation.keys()
     ):
         raise ValueError("Init manifest lacks matching generation evidence")
     GenerationOptions.model_validate(generation, strict=True)

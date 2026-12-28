@@ -17,6 +17,7 @@ from pyromind_runtime.domain.persisted_payload import validate_persisted_payload
 from pyromind_runtime.domain.preparation import (
     IterationReward,
     IterationRewardReview,
+    PreparationBaseline,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -199,6 +200,57 @@ class SQLPreparationStore:
     ) -> PreparationState:
         return self._save(owner, view, expected_revision, iteration=True)
 
+    def save_sft_init(
+        self, owner: PlanOwner, project: ProjectView, baseline: PreparationBaseline
+    ) -> None:
+        with write_transaction(self.engine) as conn:
+            row = self._row(conn, owner)
+            current = PreparationState.model_validate(row["document"])
+            if (
+                current.phase != "active"
+                or row["project_id"] != project.project_id
+                or current.plan_sequence != project.plan_sequence
+                or project.conversation_id != owner.conversation_id
+                or current.plan_extension_version != project.plan_extension_version
+            ):
+                raise PlanConflictError("Project changed while verifying SFT Init")
+            if current.baseline == baseline and project.baseline != baseline:
+                return
+            if (
+                not project.sft_init_task_id
+                or current.sft_init_task_id != project.sft_init_task_id
+                or not current.baseline
+                or current.baseline != project.baseline
+                or current.iteration_draft
+                or current.iteration_reward_review
+            ):
+                raise PlanConflictError("SFT Init or Reward review changed")
+            if (
+                baseline.status != "completed"
+                or not baseline.task_id
+                or not baseline.predictions_sha256
+                or baseline.failed_samples
+                or baseline.cluster != current.baseline.cluster
+                or baseline.cluster != project.cluster
+                or any(
+                    old.baseline
+                    and (
+                        old.baseline.run_id == baseline.run_id
+                        or old.baseline.task_id == baseline.task_id
+                        or old.baseline.output_dir == baseline.output_dir
+                    )
+                    for old in current.plan_history
+                )
+            ):
+                raise ValueError("Expected a fresh, verified SFT Init")
+            # The active plan's revision identifies all signed task attempts.
+            updated = current.model_copy(update={"baseline": baseline})
+            conn.execute(
+                preparations.update()
+                .where(preparations.c.owner_key == owner_key(owner))
+                .values(document=_checked_document(updated))
+            )
+
     def restart_preparation(
         self,
         owner: PlanOwner,
@@ -263,6 +315,12 @@ class SQLPreparationStore:
                 raise PlanConflictError("preparation changed; reread and merge")
             if iteration:
                 saved = PreparationState.model_validate(row["document"])
+                if (
+                    saved.phase == "active"
+                    and view.plan_history
+                    and saved.baseline != view.plan_history[-1].baseline
+                ):
+                    raise PlanConflictError("Project baseline changed")
                 if saved.iteration_reward != view.iteration_reward:
                     raise PlanConflictError("Project Reward review changed")
                 view = view.model_copy(update={"iteration_reward": None})
@@ -297,6 +355,7 @@ class SQLPreparationStore:
                 or row["project_id"] != current.project_id
                 or saved.phase != "active"
                 or saved.revision != current.revision
+                or saved.baseline != current.baseline
                 or saved.iteration_reward != current.iteration_reward
             ):
                 raise PlanConflictError("Project or Reward review changed")
@@ -422,6 +481,7 @@ class SQLPreparationStore:
             state.plan_history[:-1] if previous is not None else state.plan_history
         )
         return ProjectView(
+            sft_init_task_id=state.sft_init_task_id,
             plan_extension_version=active_extension_version,
             plan_extensions=active_extensions,
             plan_history=history,
@@ -644,6 +704,7 @@ class SQLPreparationStore:
                 .values(project_id=identity, document=activated.model_dump(mode="json"))
             )
             return ProjectView(
+                sft_init_task_id=activated.sft_init_task_id,
                 plan_history=view.plan_history,
                 training_data_checks=view.training_data_checks,
                 plan_extension_version=view.plan_extension_version,

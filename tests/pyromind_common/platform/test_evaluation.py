@@ -62,6 +62,7 @@ def test_detect_dense_vision_model_from_mounted_config_only(tmp_path):
         (None, "NVIDIA-L40S", 4096, 4),
         ({"workers": 2}, "NVIDIA-H20", 4096, 2),
         ({"workers": 4}, "NVIDIA-H20", 4096, 4),
+        ({"chat_template_kwargs": {"enable_thinking": True}}, "H20", 4096, 4),
     ],
 )
 def test_initial_request_workers_frozen_before_replay(
@@ -111,6 +112,14 @@ def test_initial_request_workers_frozen_before_replay(
         == hashlib.sha256(source.read_bytes()).hexdigest()
     )
     assert contents["generation"]["workers"] == workers
+    if generation and "chat_template_kwargs" in generation:
+        assert contents["generation"]["chat_template_kwargs"] == {
+            "enable_thinking": True
+        }
+        assert contents["generation"]["require_reasoning"] is True
+    else:
+        assert "chat_template_kwargs" not in contents["generation"]
+        assert "require_reasoning" not in contents["generation"]
     assert json.loads((inputs / config.name).read_bytes()) == contents
     saved = json.loads((frozen / "evaluation-definition.json").read_bytes())
     assert saved["evaluation_config"] == contents

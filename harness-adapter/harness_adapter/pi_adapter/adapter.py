@@ -2832,9 +2832,11 @@ class PiAdapter:
         frozen_reward = watch["config"].get("frozen_reward")
         baseline = None
         if not error and isinstance(reference, dict):
-            baseline = await asyncio.to_thread(
-                load_checkpoint_baseline, storage, reference, reports
-            )
+            replay_required = bool(reference.get("evaluation_config_sha256"))
+            if not replay_required:
+                baseline = await asyncio.to_thread(
+                    load_checkpoint_baseline, storage, reference, reports
+                )
             if (
                 baseline is None
                 and not frozen_reward
@@ -2873,6 +2875,8 @@ class PiAdapter:
                     baseline = previous["baseline"]
             if frozen_reward and baseline is None:
                 error = "基模与 checkpoint 的固定验证集或冻结 Reward 不一致，请复核。"
+            if replay_required and baseline is None:
+                error = "无法用本轮 checkpoint 评分器复核全量 Init 预测，请检查回执。"
         if draft_only and (error or not fallback_ranking):
             return
         if error:

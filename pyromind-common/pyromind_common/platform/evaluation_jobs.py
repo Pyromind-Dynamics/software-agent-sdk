@@ -79,6 +79,7 @@ from pyromind_common.platform.frozen_checkpoint import (
 )
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
+from pyromind_common.platform.workflow_replay import workflow_sha256
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageAuthenticationError,
@@ -668,22 +669,28 @@ def _init_generation(
     path = baseline.get("evaluation_config_path")
     if not path or baseline.get("dataset_sha256") != dataset_sha256:
         return None
+    expected = baseline.get("evaluation_config_sha256")
     try:
         config = json.loads(storage.read(path))
         if (
             not isinstance(config, dict)
+            or (expected and workflow_sha256(config) != expected)
             or config.get("mode") not in ("baseline_predictions", "agent_rubric")
             or config.get("baseline_dataset_sha256")
             != (dataset_sha256 if config["mode"] == "baseline_predictions" else None)
             or not config.get("generation")
         ):
-            return None
+            raise ValueError("Invalid Init configuration")
         options = GenerationOptions.model_validate(config["generation"])
-    except (
-        EvaluationStorageMissingError,
-        EvaluationStorageUnavailableError,
-        ValueError,
-    ):
+    except EvaluationStorageUnavailableError:
+        if expected:
+            raise
+        return None
+    except (EvaluationStorageMissingError, ValueError) as exc:
+        if expected:
+            raise InvalidEvaluationScript(
+                "The verified Init configuration is missing or changed"
+            ) from exc
         # A runner with its own parameters can still score without an Init file.
         return None
     generation = options.model_dump(exclude_unset=True)
@@ -721,6 +728,15 @@ def read_checkpoint_inputs(
                 config.result()
                 if config
                 else _init_generation(storage, baseline, expected)
+            )
+        if baseline.get("evaluation_config_sha256") and (
+            not generation
+            or identity.get("expected_sample_count") != baseline.get("num_samples")
+            or identity.get("expected_sample_ids_sha256")
+            != baseline.get("sample_ids_sha256")
+        ):
+            raise InvalidEvaluationScript(
+                "Checkpoint inputs differ from the verified Init"
             )
     return identity, _sample_examples(rows) if examples else [], generation
 
@@ -2198,6 +2214,16 @@ class CheckpointEvaluation:
                                 "The dataset has changed since checkpoint verification"
                             )
                         params = self.inference_params()
+                        if (
+                            self.request.kind == "checkpoint"
+                            and init_baseline
+                            and init_baseline.get("evaluation_config_sha256")
+                            and not self.request.frozen_reward
+                            and (not preflight or generation is None)
+                        ):
+                            raise InvalidEvaluationScript(
+                                "Verified Init requires a matching checkpoint preflight"
+                            )
                         if generation is not None:
                             try:
                                 echomind_checkpoint_options(

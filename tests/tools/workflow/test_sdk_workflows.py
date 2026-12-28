@@ -122,6 +122,88 @@ def test_managed_main_agent_cannot_submit_studio_evaluation(monkeypatch, data):
     client.studio.create.assert_not_called()
 
 
+def test_managed_sft_init_binds_validated_graph_and_both_receipts(
+    tmp_path, monkeypatch, direct_sdk, studio_http
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_TRAIN_SUBMISSION_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv("PYROMIND_EVAL_SUBAGENT_ONLY", "1")
+    run = uuid4()
+    relative = f".pyromind-agent/owner/public_data/init/runs/{run}"
+    folder = tmp_path / relative
+    (tmp_path / "dataset.json").write_text('{"user_prompt_field":"question"}')
+    (tmp_path / "evaluation.json").write_text(
+        json.dumps(
+            {
+                "mode": "baseline_predictions",
+                "task_prompt": "Evaluate",
+                "baseline_dataset_sha256": "a" * 64,
+                "generation": {"chat_template_kwargs": {"enable_thinking": True}},
+            }
+        )
+    )
+    staged = stage_evaluation(
+        EvaluationOptions(
+            operation="inference",
+            input_path="/workspace/validation.jsonl",
+            model_path="/workspace/models/base",
+            dataset_config_path="dataset.json",
+            evaluation_config_path="evaluation.json",
+        ),
+        files=LocalFiles(tmp_path),
+        run_id=run,
+        runtime_dir=Path(__file__).resolve().parents[3]
+        / ".agents/skills/inference-evaluation/scripts",
+        staging=StagingDirectory(folder, f"/workspace/{relative}"),
+    )
+    graph = DslConverter().from_python(staged.dsl, name=staged.name)
+    graph["id"] = "validated-init"
+    identity: dict = dict(project_id="project", task_id="bench", attempt=2)
+    route = dict(
+        conversation_id="owner",
+        dataset_sha256="b" * 64,
+        validated_graphs=[sdk_workflows.workflow_sha256(graph)],
+    )
+    entry = dict(**identity, sft_init=route, out_ids={"evaluation": "signed"})
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    address = project_task_out_id(**identity, task_kind="evaluation")
+    with pytest.raises(ValueError, match="validation set"):
+        submit_workflow(direct_sdk, graph, out_id=address)
+    route["dataset_sha256"] = "a" * 64
+    monkeypatch.setenv("PYROMIND_PROJECT_EXECUTIONS", json.dumps([entry]))
+    with pytest.raises(ValueError, match="built-in SFT Init"):
+        submit_workflow(direct_sdk, {**graph, "id": "different"}, out_id=address)
+    with pytest.raises(PermissionError, match="run_checkpoint_eval"):
+        submit_workflow(direct_sdk, graph, out_id="unrelated")
+    assert not studio_http.requests
+    document = json.dumps(graph).encode()
+    receipt = tmp_path / f"{hashlib.sha256(document).hexdigest()}.json"
+    receipt.write_bytes(document)
+    studio_http.responses.append(
+        (200, {"data": {"task_id": "124", "name": staged.name, "status": "Pending"}})
+    )
+    submit_validated_workflow(
+        direct_sdk,
+        receipt,
+        out_id=address,
+        replay_declaration_path=staged.replay_declaration_path,
+    )
+    assert json.loads((folder / "iteration-init.json").read_bytes()) == {
+        "run_id": str(run),
+        "task_id": "124",
+        "output_dir": str(folder),
+    }
+    filename = sdk_workflows.evaluation_submission_filename("project:bench:2")
+    assert json.loads((tmp_path / filename).read_bytes()) == {
+        "task_id": "124",
+        "out_id": address,
+        "workflow_id": graph["id"],
+    }
+    with pytest.raises(ValueError, match="iteration-init.json"):
+        submit_workflow(direct_sdk, graph, out_id=address)
+    assert len(studio_http.requests) == 1
+
+
 def test_managed_init_rescore_cannot_replace_checkpoint_eval(
     tmp_path, monkeypatch, direct_sdk, studio_http
 ):

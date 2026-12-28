@@ -7,6 +7,14 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 明确要求首次训练且仅需预测的 Init，按 [实验准备](../model-evaluation-preparation/SKILL.md) 开头的第 4 至 6 步使用 stage_prediction_init、校验并提交。无显式生成参数时保留自动配置。已提交则沿用原回执，收到核验结果后再制定训练计划。
 
+## 已激活 SFT 项目重新执行 Init
+
+本轮以新的 Init 阶段 bench 为入口且未绑定历史阶段结果时，先查 sdk_query(operation="context") 中该任务的 attempt、platform_task_ids 和 project_task_out_id_args。已有平台任务或运行目录已有 iteration-init.json 时先核对原任务，unconfirmed 也禁止重投。
+
+1. 使用本轮批准的基模和原验证集，固定样本 ID、输入映射和提示词。按[实验准备](../model-evaluation-preparation/SKILL.md)第 4 步用 stage_prediction_init 新建完整预测。要求 Thinking 时传 `generation={"chat_template_kwargs":{"enable_thinking":True},"require_reasoning":True,"limit":0}`，同时保留其他约定的解码参数。每条响应必须有非空 reasoning 或 reasoning_content 及独立最终答案。使用内置工作流，不要复用自定义推理脚本。
+2. validate_workflow_dsl 校验后，在新的 platform 终端从 pyromind_common.platform.workflows 导入 project_task_out_id 和 submit_validated_workflow。用 `out_id=project_task_out_id(**execution["project_task_out_id_args"])` 提交校验回执和 replay_declaration_path，其中 execution 为上一步查询到的当前任务，task_kind 必须为 evaluation。不要使用首次准备的全局地址或 RL 的 new_init。
+3. 等待平台成功回调及全量预测核验后再启动训练。后续托管 checkpoint Eval 沿用 Init 的验证集、输入和生成参数，用同一份评分器对 Init 与 checkpoint 的最终答案打分，推理过程不参与评分。
+
 ## 已激活项目更换 RL 基线
 
 仅当用户明确要求新 Init，且本轮 Reward 已审核通过时，走以下流程。原预测重评分仍按 rubric-elicitation 操作。不要用 workflow_run、run_checkpoint_eval 或独立 test 替代新 Init。
