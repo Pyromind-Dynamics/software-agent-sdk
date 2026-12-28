@@ -31,6 +31,10 @@ from pyromind_agent_server.echomind_storage import (
     ProjectLeaseTimeout,
     project_directory,
 )
+from pyromind_agent_server.echomind_storage_cleanup import (
+    StorageCleanupError,
+    StorageClusterMismatch,
+)
 from pyromind_runtime.domain.cleanup import CleanupScope, ScopeKind
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.echomind_deployments import TERMINAL_DEPLOYMENT_STATUSES
@@ -83,10 +87,12 @@ class ProjectLifecycle:
                 ).project.cluster
                 for pid in ids
             }
-            if len(clusters) > 1 or (
-                context.x_cluster and clusters and context.x_cluster not in clusters
-            ):
-                raise ValueError("项目所属集群不一致。")
+            if len(clusters) > 1:
+                raise StorageCleanupError(
+                    "关联项目分属多个集群，请联系管理员核对项目的集群归属后重试。"
+                )
+            if context.x_cluster and clusters and context.x_cluster not in clusters:
+                raise StorageClusterMismatch(next(iter(clusters)))
             with ExitStack() as stack:
                 for pid in ids:
                     self.service._context(pid, context)

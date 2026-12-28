@@ -28,6 +28,7 @@ from pyromind_agent_server.echomind_graph_runs import GraphRunStore
 from pyromind_agent_server.echomind_projects import ProjectStore
 from pyromind_agent_server.echomind_stage_runs import ProjectRunStore
 from pyromind_agent_server.echomind_storage import ProjectLease, ProjectLeaseTimeout
+from pyromind_agent_server.echomind_storage_cleanup import StorageCleanupError
 from pyromind_agent_server.profiles import DEFAULT_PRODUCT_PROFILE, ConversationProfile
 from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_common.platform.evaluation_html import InvalidEvaluationHtml
@@ -372,6 +373,8 @@ def create_product_router(
                 raise _product_error(exc) from exc
             except (PermissionError, FileNotFoundError, ProductStoreError):
                 raise _not_found(conversation_id) from None
+            except StorageCleanupError as exc:
+                raise HTTPException(409, str(exc)) from None
             except ValueError:
                 raise HTTPException(
                     409, "轮次不可独立清理、存在待确认计划或项目状态已变化。"
@@ -406,9 +409,11 @@ def create_product_router(
                 raise _product_error(exc) from exc
             except (FileNotFoundError, PermissionError, ProductStoreError) as exc:
                 raise _not_found(conversation_id) from exc
+            except StorageCleanupError as exc:
+                raise HTTPException(409, str(exc)) from None
             except ValueError:
                 raise HTTPException(
-                    409, "项目正在更新或集群不匹配，无法确认清理范围。"
+                    409, "暂时无法确认清理范围，请稍后重新预览。"
                 ) from None
 
         @router.get(
@@ -482,6 +487,8 @@ def create_product_router(
                         status.HTTP_409_CONFLICT,
                         detail="关联 Project 正在更新，请稍后重试删除。",
                     ) from exc
+                except StorageCleanupError as exc:
+                    raise HTTPException(409, str(exc)) from None
                 except (
                     FileNotFoundError,
                     PermissionError,

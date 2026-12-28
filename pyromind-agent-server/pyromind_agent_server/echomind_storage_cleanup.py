@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
@@ -20,6 +21,7 @@ from pyromind_agent_server.echomind_runtime_contracts import (
     RuntimeCredentialUnavailableError,
 )
 from pyromind_agent_server.evaluation_storage import STORAGE_TIMEOUT_SECONDS
+from pyromind_common.platform.credentials import redact_failure_text
 from pyromind_common.sdk.utils.redact import redact_text_secrets
 from pyromind_common.tools.pyromind_dataset.definition import (
     _default_storage_base_url,
@@ -43,11 +45,74 @@ from pyromind_runtime.domain.storage_paths import (
 
 
 logger = logging.getLogger(__name__)
-_LOGIN = "请重新登录项目所属账号后重试 Storage 操作。"
+_LOGIN = "未登录或登录已失效，请重新登录项目所属账号后重试。"
+_DENIED = (
+    "Storage 权限不足，请确认当前账号对目标目录有操作权限，或联系管理员授权后重试。"
+)
 
 
-class _StorageResultUnknown(RuntimeError):
+class StorageCleanupError(RuntimeError):
+    """Only sanitized Storage diagnostics may be returned to the owner."""
+
+
+class StorageClusterMismatch(StorageCleanupError):
+    def __init__(self, cluster: str):
+        target = f"「{cluster}」" if re.fullmatch(r"[\w.#-]{1,100}", cluster) else ""
+        super().__init__(
+            f"当前集群与项目所属集群不匹配，请切换到项目所属集群{target}后重试。"
+        )
+
+
+class _StorageLoginError(RuntimeCredentialUnavailableError, StorageCleanupError):
+    pass
+
+
+class _InvalidListing(ValueError, StorageCleanupError):
+    pass
+
+
+class _StorageResultUnknown(StorageCleanupError):
     """The portal did not confirm either success or failure."""
+
+
+def _logged_out(payload: object) -> bool:
+    return isinstance(payload, dict) and any(
+        isinstance(part, dict) and part.get("isLoggedIn") is False
+        for part in (payload, payload.get("data"))
+    )
+
+
+def _portal_reason(response: httpx.Response) -> str:
+    """Only extract a diagnostic, never a raw JSON dump or an HTML error page."""
+    try:
+        body = response.json()
+    except (ValueError, RecursionError):
+        if response.headers.get("content-type", "").startswith("text/plain"):
+            text = response.text.strip()
+            if text and not text.startswith(("<", "{", "[")):
+                return text.splitlines()[0]
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    code = body.get("error_code")
+    code = str(code) if isinstance(code, (str, int)) and code else ""
+    fields = ("detail", "message", "msg", "reason", "error", "errors")
+    for part in (body.get("data"), body):
+        if not isinstance(part, dict):
+            continue
+        for key in (*fields, "failed", "failed_files", "failed_objects"):
+            value = part.get(key)
+            if isinstance(value, list) and value:
+                value = value[0]
+            if isinstance(value, dict):
+                value = next(
+                    (value[k] for k in fields if isinstance(value.get(k), str)), ""
+                )
+            elif key not in fields:
+                continue  # A list of filenames isn't a diagnostic.
+            if isinstance(value, str) and value.strip():
+                return " · ".join(filter(None, (code, value)))
+    return code
 
 
 def _canonical(path: str) -> str:
@@ -74,10 +139,41 @@ class PlatformStorageDeleter:
                 self._client = None
                 self._folders.clear()
 
-    def _post(self, operation: str, **params: str) -> dict[str, Any]:
+    def _redact(self, reason: str) -> str:
+        cookie = self.headers.get("cookie", "")
+        secrets = [
+            cookie,
+            *(part.partition("=")[2].strip() for part in cookie.split(";")),
+        ]
+        safe = redact_text_secrets(redact_failure_text(reason, secrets))
+        return " ".join(safe.split())[:360]
+
+    def _failure_detail(
+        self, operation: str, response: httpx.Response | None, exc: Exception
+    ) -> str:
+        stage = "查询目录" if operation == "file_list" else "删除目录"
+        status = (
+            f"HTTP {response.status_code}"
+            if response is not None
+            else "未收到 HTTP 响应"
+        )
+        reason = str(exc)
+        if isinstance(exc, httpx.TimeoutException) and not reason:
+            reason = "Storage 请求超时。"
+        if response is not None and not isinstance(exc, ValueError):
+            if isinstance(exc, httpx.HTTPStatusError):
+                reason = response.reason_phrase
+            reason = " · ".join(filter(None, (reason, _portal_reason(response))))
+        return (
+            f"Storage {stage}失败（{operation}，{status}，{type(exc).__name__}）"
+            f"{self._redact(reason)}"
+        )
+
+    def _post(self, operation: str, **params: str) -> tuple[int, dict[str, Any]]:
         started = monotonic()
-        status = None
+        response = None
         error = None
+        detail = ""
         try:
             post = self._client.post if self._client else httpx.post
             response = post(
@@ -86,42 +182,54 @@ class PlatformStorageDeleter:
                 headers=self.headers,
                 timeout=STORAGE_TIMEOUT_SECONDS,
             )
-            status = response.status_code
-            return self._response_data(response)
+            return response.status_code, self._response_data(response)
         except Exception as exc:
             error = type(exc).__name__
             self._folders.clear()
-            if isinstance(exc, (httpx.RequestError, ValueError)):
-                raise _StorageResultUnknown("Storage 请求未完成，请重试。") from None
             if isinstance(exc, httpx.HTTPStatusError):
-                raise RuntimeError("Storage 请求未完成，请重试。") from None
-            raise
+                response = exc.response
+            detail = self._failure_detail(operation, response, exc)
+            if isinstance(exc, RuntimeCredentialUnavailableError):
+                raise _StorageLoginError(detail) from None
+            if isinstance(exc, (httpx.RequestError, ValueError, _StorageResultUnknown)):
+                raise _StorageResultUnknown(detail) from None
+            raise StorageCleanupError(detail) from None
         finally:
             if self._client is not None:
                 logger.log(
                     logging.WARNING if error else logging.INFO,
-                    "Storage operation=%s path=%r elapsed_ms=%.1f status=%s error=%s",
+                    "Storage operation=%s path=%r elapsed_ms=%.1f status=%s error=%s%s",
                     operation,
                     redact_text_secrets(params["path"]),
                     (monotonic() - started) * 1000,
-                    status,
+                    response.status_code if response is not None else None,
                     error,
+                    f" detail={detail}" if detail else "",
                 )
 
     @staticmethod
     def _response_data(response: httpx.Response) -> dict[str, Any]:
-        if response.status_code in (401, 403):
+        if response.status_code == 401:
             raise RuntimeCredentialUnavailableError(_LOGIN)
+        if response.status_code == 403:
+            # A non-JSON 403 is still a definitive denial, never an ambiguous delete.
+            try:
+                logged_out = _logged_out(response.json())
+            except (ValueError, RecursionError):
+                logged_out = False
+            if logged_out:
+                raise RuntimeCredentialUnavailableError(_LOGIN)
+            raise StorageCleanupError(_DENIED)
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict):
             raise _StorageResultUnknown("Storage 返回格式异常。")
         data = payload.get("data")
+        if _logged_out(payload):
+            raise RuntimeCredentialUnavailableError(_LOGIN)
         for part in (payload, data):
             if not isinstance(part, dict):
                 continue
-            if part.get("isLoggedIn") is False:
-                raise RuntimeCredentialUnavailableError(_LOGIN)
             if part.get("success") is False or any(
                 part.get(k)
                 for k in ("failed", "errors", "failed_files", "failed_objects")
@@ -134,7 +242,24 @@ class PlatformStorageDeleter:
         return data if isinstance(data, dict) else {}
 
     def entries(self, folder: str) -> dict[str, dict[str, Any]]:
-        data = self._post("file_list", path=folder, search="")
+        status, data = self._post("file_list", path=folder, search="")
+        try:
+            return self._validate_entries(folder, data)
+        except (RuntimeError, ValueError, TypeError, OverflowError) as exc:
+            error = (
+                StorageCleanupError
+                if isinstance(exc, RuntimeError)
+                else _InvalidListing
+            )
+            raise error(
+                f"Storage 目录清单校验失败（file_list，HTTP {status}，"
+                f"{type(exc).__name__}）{self._redact(str(exc))}"
+            ) from None
+
+    @staticmethod
+    def _validate_entries(
+        folder: str, data: dict[str, Any]
+    ) -> dict[str, dict[str, Any]]:
         rows = data.get("list")
         if (
             not isinstance(rows, list)
@@ -207,11 +332,17 @@ class PlatformStorageDeleter:
         }
         try:
             self._post("delete", path=path, type=item["type"])
-        except _StorageResultUnknown:
+        except _StorageResultUnknown as original:
             # Only reconcile ambiguous replies. Never repeat the delete or walk
             # a directory tree that the portal may still display after deletion.
-            if path in self.entries(str(PurePosixPath(path).parent)):
-                raise
+            try:
+                entries = self.entries(str(PurePosixPath(path).parent))
+            except StorageCleanupError as check:
+                raise type(check)(f"{original} · 删除后复查失败，{check}") from None
+            if path in entries:
+                raise _StorageResultUnknown(
+                    f"{original} · 复查时目录仍存在。"
+                ) from None
         return None
 
     def _files(self, root: str) -> set[str]:
@@ -335,8 +466,10 @@ def build_storage_deleter(
     *, owner_user_id: str, cluster: str, request: RequestContext | None = None
 ) -> PlatformStorageDeleter:
     cluster = validate_explicit_cluster(cluster)
-    if not request or not request.cookie or request.user_id != owner_user_id:
-        raise RuntimeCredentialUnavailableError(_LOGIN)
+    if not request or not request.cookie:
+        raise _StorageLoginError(f"Storage 登录凭据检查失败。{_LOGIN}")
+    if request.user_id != owner_user_id:
+        raise StorageCleanupError("当前账号权限不足，请切换到项目所属账号后重试。")
     if request.x_cluster and request.x_cluster != cluster:
-        raise PermissionError("会话集群不匹配。")
+        raise StorageClusterMismatch(cluster)
     return PlatformStorageDeleter(cluster, request.cookie)
