@@ -125,23 +125,42 @@
     }
     const layout = document.querySelector("#eval-layout").content.cloneNode(true);
     const slots = [...layout.querySelectorAll("[data-eval]")];
+    const fields = new Set(slots.map(slot => slot.dataset.eval));
     view.replaceChildren(layout);
     const showPoints = (parent, values) => breakdown(parent, values, data.criteria);
+    function media(slot) {
+      if (images.length) dispose = window.TrajAnnotations.media(slot, images);
+      else add(slot, "p", "本条样本没有原图。", "ev-note");
+    }
     function compare(slot) {
       dispose = window.TrajAnnotations.draw(slot, {
         images, reference, prediction, pairs: Array.isArray(score.pairs) ? score.pairs : [],
         lineTypes: (slot.dataset.lines || "").split(/[,\s]+/).filter(Boolean),
         scale: Number(slot.dataset.scale), showPoints,
       });
+      if (dispose) return;
+      const stack = add(slot, "section", "", "stack");
+      const answers = add(stack, "section", "", "columns");
+      for (const [key, title, value] of [
+        ["reference", "参考答案", reference], ["prediction", "模型预测", prediction],
+      ]) {
+        if (fields.has(key)) continue;
+        const panel = add(answers, "div", "", "panel");
+        add(panel, "h3", title);
+        add(panel, "div", show(value)).dataset.eval = key;
+      }
+      if (!answers.childElementCount) answers.remove();
+      if (images.length) media(stack);
     }
-    if (images.length && !slots.some(slot => slot.dataset.eval === "comparison")) {
-      const media = document.createElement("div");
-      view.prepend(media);
-      compare(media);
+    if (images.length && !fields.has("comparison") && !fields.has("media")) {
+      const original = document.createElement("div");
+      view.prepend(original);
+      media(original);
     }
     for (const slot of slots) {
       const key = slot.dataset.eval;
       switch (key) {
+        case "media": media(slot); break;
         case "comparison": compare(slot); break;
         case "prediction": slot.textContent = show(prediction); break;
         case "reference": slot.textContent = show(reference); break;

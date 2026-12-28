@@ -412,6 +412,7 @@ def _single_main_policy(policy):
     ("method", "init_outcome", "suspended", "purpose"),
     [
         ("sft", "Succeeded", False, "training_plan"),
+        ("sft", "Succeeded", False, "evaluation_only"),
         ("rule_rl", "Succeeded", False, "training_plan"),
         ("rule_rl", "Succeeded", False, "evaluation_only"),
         ("rubric_rl", "Succeeded", False, "training_plan"),
@@ -893,6 +894,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                 assert facts["evidence_id"] == notification.task_id.split(":", 1)[1]
                 assert facts["status"] == "verified"
                 assert facts["purpose"] == receipt["purpose"]
+                assert notification.trigger_turn
                 assert facts["predictions"].endswith("/predictions.jsonl")
                 assert facts["report"].endswith("/report.json")
                 assert "instruction" not in facts

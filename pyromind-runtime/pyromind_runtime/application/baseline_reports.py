@@ -462,7 +462,12 @@ class BaselineReports:
                 layout = (
                     await asyncio.to_thread(workspace_layout, storage, cid) or active
                 )
-            binding = _binding(baseline, layout)
+            # The viewer is embedded in the HTML. Keep archived documents intact
+            # while invalidating live reports built with the old annotation viewer.
+            source = _binding(baseline, layout)
+            binding = _hash(f"viewer-v2:{source}".encode())
+            if historical and cached and cached.binding == source:
+                binding = source
             token = _hash(f"{cid}:{revision}:{binding}".encode())
             if layout_id and layout_id != token:
                 raise LayoutConflict("预览内容或版本已变化，请重新预览后再确认。")

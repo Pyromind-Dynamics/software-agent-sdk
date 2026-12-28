@@ -73,7 +73,7 @@ output_schema 或 convert_format。不另提交工作流调试或正式工作流
 ### 提交本次评测
 
 提交前按[任务关联与等待约定](../../workflow-execution/references/submission-context.md)
-选择上下文并准备脚本和配置。Prepare Init 提交后只用 SDK 的 `prepare-init.json` 跟踪任务，回调时按回执核验产物。
+选择上下文并准备脚本和配置。Prepare Init 在同一提交命令里核对 SDK 写入的 `prepare-init.json`。受理后简报任务 ID 并结束本轮，等待 Runtime 通知。不要用 SDK、终端或工具反复查询任务、日志和产物。恢复后按通知的 `init_files` 或回执的 `output_dir` 读取实际产物，不自行拼接目录。仅评测时将结果交回主 Agent 汇报。
 通过 Studio 提交的 Project 评测使用匹配 project/task/attempt 的
 `out_ids["evaluation"]` 关联回调和记录；实际工作流就绪后直接提交，调度字段不作为门槛。
 保存提交调用返回的任务 ID 和状态并简报进度。Runtime 在终态回调后自动恢复，

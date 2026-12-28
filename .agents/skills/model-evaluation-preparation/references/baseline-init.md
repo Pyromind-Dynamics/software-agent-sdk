@@ -130,7 +130,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 ```
 
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
-受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
+受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时按通知的 init_files 或回执的 output_dir 读取 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。仅评测时交付结果即结束。用户已要求训练时，Runtime 核验基线后继续原训练目标。
 
 把原始预测、指标、失败样本、数据范围和局限交回主 Agent，供它判断是否训练、选择方案和与用户讨论。只评测时交付结果即可。
 按主 Agent 委派的本轮设计提交计划，保留 baseline_run_id、training_method 和 route_evidence。训练目标需覆盖 Train 和 Eval，数据加工可作为上游依赖，缺少设计依据时向主 Agent 说明具体问题。独立数据交付无需训练方法。

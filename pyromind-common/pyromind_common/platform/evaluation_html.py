@@ -209,6 +209,7 @@ def validate_evaluation_html(
 
 _REPORT_TAGS = {"section", "div", "h2", "h3", "p", "span", "strong", "small"}
 _REPORT_SLOTS = {
+    "media",
     "comparison",
     "reference",
     "prediction",
@@ -267,6 +268,8 @@ def validate_report_fragment(value: str) -> str:
                 "on comparison."
             )
         pending.extend((child, depth + 1) for child in el)
+    if {"media", "comparison"} <= slots:
+        raise ValueError("Use either media or comparison to display images")
     if not slots.intersection({"prediction", "comparison"}):
         raise ValueError("Include a prediction or comparison slot")
     return value

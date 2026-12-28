@@ -29,7 +29,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 已有真值和明确的确定性评分规则时，可按[训练前 Init](references/baseline-init.md)的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
    仅在用户只要预测、评分规则待定或需冻结 Reward 时，使用下列预测流程。用 sdk_local 暂存固定 JSONL，按实际列名映射唯一的 `id_field` 和输入。挂载模型使用 model_source={"type":"storage"}。提交后保留验证文件原路径和内容。
    新建预测 Init 首选下列函数。用户未指定生成参数时，省略 generation。函数在原长样本检查中复用真实输入测量，满足下文条件时自动使用 8 路请求。无需单独遍历图片或重复加载 processor。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
-   Init 采用 [Eval 报告展示约定](../inference-evaluation/references/checkpoint-report.md)，优先复用项目布局或内置模板，缺少合适布局才编写。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
+   Init 采用 [Eval 报告展示约定](../inference-evaluation/references/checkpoint-report.md)，所有任务均根据样本与用户目标选择、调整或生成布局，已有布局适合时直接复用。普通图文展示原图和文字对照，定位任务再使用叠加绘制。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
    `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
    `stage_prediction_init` 返回字典。只需打印一次，按键读取 `result["workflow_path"]`、`result["name"]` 和 `result["replay_declaration_path"]`。若路径已经打印，直接沿用这份工作流，无需重新暂存。
