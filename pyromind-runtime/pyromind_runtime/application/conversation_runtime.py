@@ -339,6 +339,12 @@ from pyromind_runtime.application.studio_checkpoint_selection import (
 )
 from pyromind_runtime.application.task_monitor import TaskMonitor
 from pyromind_runtime.application.train_observer import TrainObserver
+from pyromind_runtime.application.turn_recovery import (
+    PROFILES,
+    ConversationRecoveryCoordinator,
+    gated,
+    recovery_view,
+)
 from pyromind_runtime.application.user_input_coordinator import UserInputCoordinator
 from pyromind_runtime.application.versions import (
     Versions,
@@ -455,6 +461,7 @@ from pyromind_runtime.domain.project_storage import (
     ProjectStorageBinding,
     StorageProxyConfig,
 )
+from pyromind_runtime.domain.recovery import RecoveryAction, RecoveryView, TurnRecovery
 from pyromind_runtime.domain.reward_bundle import (
     APPROVE_REWARD,
     MAX_REWARD_FILE_BYTES,
@@ -553,6 +560,7 @@ from pyromind_runtime.ports.harness import (
     ProjectPresentationAgent,
     ProjectReportAgent,
     ProjectStageAnalyzer,
+    RecoverableSession,
     RestoreWorkflowSpec,
     SessionContextReader,
     SessionHandle,
@@ -828,6 +836,7 @@ class ConversationRuntime:
         # execution boundary because one check cannot cover cancellation races.
         self._auto_execution_wakeups: dict[str, asyncio.Event] = {}
         self._closing = False
+        self.turn_recovery: ConversationRecoveryCoordinator | None = None
         self._workflows = (
             ReusableWorkflows(
                 workflows,
@@ -4692,6 +4701,12 @@ class ConversationRuntime:
     async def _dispatch_queued_tasks(
         self, active: _ActiveConversation, store: FileProductStore
     ) -> None:
+        if (
+            self.turn_recovery
+            and (record := store.recovery_record())
+            and record.phase not in {"executing", "stopped"}
+        ):
+            return
         snapshot = store.load_snapshot()
         if (
             snapshot.status == "running"
@@ -5027,6 +5042,12 @@ class ConversationRuntime:
         # Acknowledgment can precede the native user message. Keep the durable
         # head until that message is recorded.
         active.chat_dispatching = command.command_id
+        if self.turn_recovery:
+            rec = self.turn_recovery.plan(
+                store, active.context, command.command_id, command
+            )
+            if rec and store.save_recovery(store.recovery_record(), rec):
+                self.turn_recovery.admitted(store, rec)
         context = self._observe_user_turn(snapshot, command, active.context)
         try:
             response = await active.adapter.send(active.handle, command, context)
@@ -5034,6 +5055,8 @@ class ConversationRuntime:
                 self._finish_observation(
                     snapshot.conversation_id, command.command_id, "rejected"
                 )
+                if self.turn_recovery:
+                    self.turn_recovery.reject(store, command.command_id)
                 active.chat_dispatching = None
             elif snapshot.automatic_turns_suspended:
                 await self._user_input.release_after_message(
@@ -5060,7 +5083,24 @@ class ConversationRuntime:
         async with manager.lock_chat_creation() if linked else contextlib.nullcontext():
             if linked:
                 manager.authorize(context.user_id, MANAGER_PROFILE)
-            receipt, _ = store.claim_command(command)
+            # A crash can occur after accepting the queue head but before any
+            # runner is attached. Never replace the intent of a preceding turn.
+            recovery = None
+            if self.turn_recovery and linked:
+                previous = store.recovery_record()
+                snapshot = store.load_snapshot()
+                if (
+                    (previous is None or previous.phase == "stopped")
+                    and not snapshot.experiment_queue
+                    and snapshot.status != "running"
+                    and not gated(snapshot)
+                ):
+                    recovery = self.turn_recovery.plan(
+                        store, context, command.command_id, command
+                    )
+            receipt, claimed = store.claim_command(command, recovery=recovery)
+            if claimed and recovery and self.turn_recovery:
+                self.turn_recovery.schedule(conversation_id, time.time() + 10)
             if receipt.status == "accepted":
                 task_id = f"chat-message:{command.command_id}"
                 event, _ = store.append(
@@ -14930,6 +14970,8 @@ class ConversationRuntime:
         except Exception:
             await adapter.close(handle)
             raise
+        if self.turn_recovery and context.profile_id in PROFILES:
+            self.turn_recovery.own(store)
         active = self._start_pump(handle, adapter, store, context)
         self._active[handle.session_id] = active
         ready_started_at = time.perf_counter()
@@ -14955,6 +14997,321 @@ class ConversationRuntime:
         if spec.preparation_policy is not None:
             return await self.get_snapshot(handle.session_id, context)
         return snapshot
+
+    async def start_turn_recovery(
+        self,
+        access: Callable[[RequestContext], RequestContext],
+        remember: Callable[[RequestContext], None] | None = None,
+    ) -> None:
+        if self.turn_recovery or os.getenv("ECHOMIND_TURN_RECOVERY", "1") == "0":
+            return
+        self.turn_recovery = ConversationRecoveryCoordinator(
+            self.conversation_root, self._recover_turn, access
+        )
+        self.turn_recovery.probe = self._probe_execution
+        self.turn_recovery.remember = remember
+        await self.turn_recovery.start()
+
+    async def _probe_execution(self, cid: str, run_id: str) -> bool:
+        active = self._active.get(cid)
+        if not active:
+            return False
+        if not isinstance(active.adapter, RecoverableSession):
+            return True
+        return await active.adapter.check_execution(active.handle, run_id)
+
+    def retain_execution(self, cid: str) -> bool:
+        if os.getenv("ECHOMIND_TURN_RECOVERY", "1") == "0":
+            return False
+        try:
+            record = self._store(cid).recovery_record()
+        except (OSError, ValueError):
+            logger.warning("Quarantined invalid recovery record %s", cid)
+            return True
+        return bool(record and record.phase != "stopped")
+
+    async def control_recovery(
+        self, cid: str, action: RecoveryAction, context: RequestContext
+    ) -> RecoveryView | None:
+        store = await self._authorized_store(cid, context)
+        if (
+            not self.turn_recovery
+            or context.profile_id not in PROFILES
+            or store.load_snapshot().capabilities.read_only
+        ):
+            raise ProductRuntimeError(
+                "capability_not_supported", "Recovery unavailable"
+            )
+        self.turn_recovery.own(store)
+        try:
+            previous = store.recovery_record()
+            record = self.turn_recovery.control(store, action)
+            if previous == record:
+                return recovery_view(record)
+            if action.action == "stop":
+                await self._user_input.suspend(store, cid, "recovery_stopped")
+                if active := self._active.get(cid):
+                    if isinstance(active.adapter, RecoverableSession):
+                        await active.adapter.stop_recovery(active.handle)
+            else:
+                self._task_contexts[cid] = context
+            return recovery_view(record)
+        finally:
+            if cid not in self._active:
+                self.turn_recovery.release(cid)
+
+    async def _recover_turn(self, cid: str, record: TurnRecovery) -> None:
+        coordinator = self.turn_recovery
+        if not coordinator or self._closing:
+            return
+        store = self._store(cid)
+        if store.is_workspace_archived() or record.profile_id not in PROFILES:
+            coordinator.schedule(cid, None)
+            return
+        store.authorize(record.user_id, record.profile_id)
+        coordinator.own(store)
+        try:
+            if store.recovery_record() != record or cid in coordinator.running:
+                return
+            snapshot = store.load_snapshot()
+            if gated(snapshot):
+                coordinator.cancel(store)
+                return
+            if (
+                (cluster := store.load_x_cluster()) is not None
+                and record.cluster != cluster
+            ) or (
+                record.plan_sequence is not None
+                and snapshot.project
+                and snapshot.project.plan_sequence != record.plan_sequence
+            ):
+                coordinator.save(
+                    store, record, phase="blocked", reason="scope_changed", due=0
+                )
+                return
+            if record.profile_id == CHAT_PROFILE:
+                self._store(cid.removeprefix(CHAT_PREFIX)).authorize(
+                    record.user_id, MANAGER_PROFILE
+                )
+            if record.command:
+                receipt = store.existing_command(record.command)
+                if (
+                    not receipt
+                    or receipt.status == "failed"
+                    or receipt.response.get("accepted") is False
+                ):
+                    coordinator.cancel(store)
+                    return
+            context = self._task_contexts.get(cid)
+            if (
+                context is None
+                or context.user_id != record.user_id
+                or context.profile_id != record.profile_id
+                or (context.x_cluster and context.x_cluster != record.cluster)
+            ):
+                context = RequestContext(
+                    user_id=record.user_id,
+                    profile_id=record.profile_id,
+                    x_cluster=record.cluster,
+                )
+            context = replace(context, x_cluster=record.cluster)
+            resolved = await self._project_context(cid, store, context)
+            if resolved.x_cluster != context.x_cluster:
+                coordinator.save(
+                    store, record, phase="blocked", reason="scope_changed", due=0
+                )
+                return
+            if not (context.authorization or context.cookie):
+                context = await asyncio.to_thread(coordinator.access, context)
+            adapter = self._adapter(store.harness_id())
+            if not isinstance(adapter, RecoverableSession):
+                coordinator.save(
+                    store, record, phase="blocked", reason="unsupported", due=0
+                )
+                return
+            if isinstance(
+                adapter, BackgroundExecutionContext
+            ) and not adapter.can_recover_on_read(context):
+                coordinator.save(
+                    store, record, phase="authorization", reason="authorization", due=0
+                )
+                return
+            check = coordinator.save(
+                store, record, phase="checking", generation=record.generation + 1, due=0
+            )
+            if not check:
+                return
+            async with asyncio.timeout(90):
+                await self._ensure_active(cid, context)
+                async with self._use(cid) as active:
+                    if self._closing:
+                        return
+                    if store.recovery_record() != check:
+                        if store.recovery_record() is None:
+                            await adapter.resume_scheduling(active.handle)
+                            await self._resume_pending_external_tasks(active, store)
+                        return
+                    snapshot = store.load_snapshot()
+                    if gated(snapshot):
+                        coordinator.cancel(store)
+                        return
+                    if snapshot.active_run_id and snapshot.active_run_id not in {
+                        check.run_id,
+                        check.dispatch_from_run_id,
+                    }:
+                        coordinator.save(
+                            store, check, phase="blocked", reason="scope_changed"
+                        )
+                        return
+                    if any(
+                        c.workflow_xyflow is not None
+                        or any(not isinstance(b, TextContent) for b in c.content)
+                        for c in (check.command, *check.pending_commands)
+                        if c
+                    ):
+                        coordinator.save(
+                            store, check, phase="blocked", reason="workflow_unverified"
+                        )
+                        return
+                    if check.attempts >= (
+                        5 if check.reason == "model_transient" else 3
+                    ):
+                        coordinator.save(
+                            store, check, phase="blocked", reason="exhausted"
+                        )
+                        return
+                    if (
+                        check.task_id
+                        and snapshot.project
+                        and context.profile_id == MANAGER_PROFILE
+                    ):
+                        await self._capture_plan_progress(active, store)
+                    if store.recovery_record() != check or self._closing:
+                        return
+                    run_id = "recovery:" + uuid4().hex
+                    commands = [
+                        x for x in (check.command, *check.pending_commands) if x
+                    ]
+                    request: JsonObject = {
+                        "run_id": run_id,
+                        "previous_run_id": check.run_id,
+                        "root_run_id": check.root_run_id,
+                        "task_id": check.task_id,
+                        "recovery_id": check.recovery_id,
+                        "commands": [x.model_dump(mode="json") for x in commands],
+                        "last_reply": next(
+                            (
+                                "\n".join(
+                                    block.text
+                                    for block in item.content
+                                    if isinstance(block, TextContent)
+                                ).strip()
+                                for item in reversed(snapshot.timeline)
+                                if isinstance(item, TimelineMessage)
+                                and item.role == "assistant"
+                                and item.status == "completed"
+                                and item.started_seq > check.through_seq
+                            ),
+                            None,
+                        ),
+                        "preparation": snapshot.preparation is not None,
+                        "project": snapshot.project is not None,
+                        "open_operations": list(check.operation_ids),
+                        "completed_operations": [
+                            item.item_id
+                            for item in snapshot.timeline
+                            if isinstance(item, TimelineOperation)
+                            and item.category == "tool"
+                            and not item.parent_operation_id
+                            and item.status == "completed"
+                            and item.started_seq > check.through_seq
+                        ],
+                        "user_recorded": any(
+                            isinstance(item, TimelineMessage)
+                            and item.role == "user"
+                            and (item.command_id or item.run_id) == check.root_run_id
+                            for item in snapshot.timeline
+                        ),
+                    }
+                    if check.task_id:
+                        active.project_user_turns[run_id] = check.task_id
+                    dispatch = coordinator.save(
+                        store,
+                        check,
+                        phase="dispatching",
+                        run_id=run_id,
+                        dispatch_from_run_id=snapshot.active_run_id,
+                        attempts=check.attempts + 1,
+                        since=check.since or time.time(),
+                    )
+                    if not dispatch:
+                        return
+                    result = await adapter.resume_turn(
+                        active.handle,
+                        request,
+                        context,
+                        lambda: (
+                            not self._closing
+                            and store.recovery_record() == dispatch
+                            and not gated(store.load_snapshot())
+                        ),
+                    )
+                    if result == "accepted":
+                        if store.recovery_record() == dispatch:
+                            coordinator.admitted(store, dispatch)
+                        if check.command:
+                            receipt = store.existing_command(check.command)
+                            if receipt and receipt.status == "accepted":
+                                store.complete_command(
+                                    receipt.model_copy(
+                                        update={
+                                            "status": "completed",
+                                            "response": {
+                                                "accepted": True,
+                                                "run_id": run_id,
+                                            },
+                                        }
+                                    )
+                                )
+                        return
+                    active.project_user_turns.pop(run_id, None)
+                    prior = coordinator.save(
+                        store,
+                        dispatch,
+                        run_id=check.run_id,
+                        attempts=check.attempts,
+                        phase="checking",
+                    )
+                    if not prior:
+                        return
+                    if result == "authorization":
+                        coordinator.save(
+                            store, prior, phase="authorization", reason=result
+                        )
+                    elif result in {"environment", "submission_unknown"}:
+                        coordinator.defer(store, prior, result)
+                    else:
+                        coordinator.save(store, prior, phase="blocked", reason=result)
+        except Exception as exc:
+            current = store.recovery_record()
+            if (
+                current
+                and current.recovery_id == record.recovery_id
+                and current.phase in {"checking", "dispatching"}
+            ):
+                coordinator.defer(
+                    store,
+                    current,
+                    "environment"
+                    if current.phase == "checking"
+                    else "dispatch_uncertain",
+                )
+            logger.warning(
+                "Recovery deferred conversation=%s error=%s", cid, type(exc).__name__
+            )
+        finally:
+            if cid not in self._active:
+                coordinator.release(cid)
 
     async def get_snapshot(
         self,
@@ -14999,6 +15356,10 @@ class ConversationRuntime:
             if not snapshot.capabilities.read_only:
                 await asyncio.to_thread(store.save_x_cluster, context.x_cluster)
             self._schedule_read_recovery(conversation_id, store, context)
+            if self.turn_recovery:
+                snapshot = snapshot.model_copy(
+                    update={"recovery": recovery_view(store.recovery_record())}
+                )
             # Live workers belong to this Runtime. An interrupted process must
             # never replay an old start as a currently running child.
             snapshot = snapshot.model_copy(
@@ -15420,6 +15781,22 @@ class ConversationRuntime:
     ) -> None:
         if self._closing or store.harness_id() not in self.adapters:
             return
+        if (
+            self.turn_recovery
+            and (record := store.recovery_record())
+            and record.phase != "stopped"
+        ):
+            if (
+                (context.cookie or context.authorization)
+                and context.profile_id == record.profile_id
+                and context.user_id == record.user_id
+                and (not context.x_cluster or context.x_cluster == record.cluster)
+            ):
+                self._task_contexts[conversation_id] = context
+                if record.phase == "authorization":
+                    self.turn_recovery.schedule(conversation_id)
+            if record.phase != "executing" or conversation_id not in self._active:
+                return
         adapter = self._adapter(store.harness_id())
         if (
             context.profile_id == MANAGER_PROFILE
@@ -16118,6 +16495,27 @@ class ConversationRuntime:
         self._adapter(store.harness_id())
         context = await self._project_context(conversation_id, store, context)
         store.require_command(command.type)
+        if (
+            self.turn_recovery
+            and context.profile_id in PROFILES
+            and isinstance(command, (UserMessageCommand, CancelCommand))
+        ):
+            existing = store.existing_command(command)
+            if existing:
+                return existing
+            if isinstance(command, UserMessageCommand):
+                self.turn_recovery.refresh_access(context)
+            if isinstance(command, CancelCommand):
+                self.turn_recovery.own(store)
+                self.turn_recovery.cancel(store)
+            elif (
+                isinstance(command, UserMessageCommand)
+                and (record := store.recovery_record())
+                and record.phase not in {"executing", "stopped"}
+            ):
+                raise ProductRuntimeError(
+                    "conversation_busy", "请先停止恢复或完成核对。"
+                )
         if isinstance(command, RestartPreparationCommand):
             return await self._restart_preparation(
                 conversation_id, command, context, store, preparation_policy
@@ -16260,9 +16658,16 @@ class ConversationRuntime:
         store = await self._ensure_active(conversation_id, context)
         self._task_contexts[conversation_id] = context
         store.save_x_cluster(context.x_cluster)
-        receipt, claimed = store.claim_command(command)
+        recovery = None
+        if self.turn_recovery and isinstance(command, UserMessageCommand):
+            recovery = self.turn_recovery.plan(
+                store, context, command.command_id, command
+            )
+        receipt, claimed = store.claim_command(command, recovery=recovery)
         if not claimed:
             return receipt
+        if self.turn_recovery and recovery:
+            self.turn_recovery.admitted(store, recovery)
         if (
             isinstance(command, (UserMessageCommand, InputResponseCommand))
             and not immediate
@@ -16346,6 +16751,8 @@ class ConversationRuntime:
                     self._first_delta_started_at.pop(
                         (conversation_id, command.command_id), None
                     )
+                    if self.turn_recovery and isinstance(command, UserMessageCommand):
+                        self.turn_recovery.reject(store, command.command_id)
                     self._complete_failed_command(store, receipt, error)
                     raise
             if isinstance(command, UserMessageCommand) and pre_send is not None:
@@ -16393,10 +16800,14 @@ class ConversationRuntime:
                         },
                     }
                 )
+                if self.turn_recovery and isinstance(command, UserMessageCommand):
+                    self.turn_recovery.reject(store, command.command_id)
                 store.complete_command(failed)
                 raise
             if response.get("accepted") is False:
                 if isinstance(command, UserMessageCommand):
+                    if self.turn_recovery:
+                        self.turn_recovery.reject(store, command.command_id)
                     self._finish_observation(
                         conversation_id, command.command_id, "rejected"
                     )
@@ -17477,9 +17888,22 @@ class ConversationRuntime:
 
     def task_monitor_context(self, conversation_id: str) -> RequestContext | None:
         context = self._task_contexts.get(conversation_id)
-        if context is None or not (context.cookie or context.authorization):
-            return None
         store = self._store(conversation_id)
+        if context is None or not (context.cookie or context.authorization):
+            if not self.turn_recovery or not store.metadata_path.is_file():
+                return None
+            profile = store.access_policy()["profile_id"]
+            if profile not in PROFILES:
+                return None
+            context = self.turn_recovery.access(
+                RequestContext(
+                    user_id=store.owner_id(),
+                    profile_id=profile,
+                    x_cluster=store.load_x_cluster(),
+                )
+            )
+            if not context.platform_access_key:
+                return None
         store.authorize(context.user_id, context.profile_id)
         return replace(context, x_cluster=store.load_x_cluster())
 
@@ -17519,6 +17943,13 @@ class ConversationRuntime:
         if not snapshot.automatic_turns_suspended and self._has_pending_external_work(
             snapshot, context
         ):
+            if (
+                self.turn_recovery
+                and (record := store.recovery_record())
+                and record.phase != "stopped"
+            ):
+                self.turn_recovery.schedule(conversation_id)
+                return
             await self._ensure_active(conversation_id, context)
 
     async def recover_consolidation_workflow(
@@ -18012,6 +18443,8 @@ class ConversationRuntime:
         # Release admission waiters first so shutdown can fail them immediately
         # instead of blocking on a suspended graph.
         self._closing = True
+        if self.turn_recovery:
+            await self.turn_recovery.stop()
         scheduling = tuple(self._dashboard_schedule_tasks.values())
         for task in scheduling:
             task.cancel()
@@ -18078,6 +18511,9 @@ class ConversationRuntime:
             *(conversation.task for conversation in active),
             return_exceptions=True,
         )
+        if self.turn_recovery:
+            for cid in tuple(self.turn_recovery.leases):
+                self.turn_recovery.release(cid)
         if self._observer:
             try:
                 await asyncio.to_thread(self._observer.close)
@@ -19067,6 +19503,8 @@ class ConversationRuntime:
             store = self._store(conversation_id)
             if store.metadata_path.is_file():
                 store.authorize(context.user_id, context.profile_id)
+            if self.turn_recovery and context.profile_id in PROFILES:
+                self.turn_recovery.own(store)
             # Coordinate leftover inputs only after the old run is gone so attach
             # receives the current policy.
             await self._user_input.coordinate_recovery(store, conversation_id)
@@ -19082,7 +19520,11 @@ class ConversationRuntime:
             handle = await adapter.attach_session(
                 conversation_id,
                 context,
-                recovery=self._user_input.attach_recovery(store),
+                recovery=self._user_input.attach_recovery(store).model_copy(
+                    update={
+                        "defer_automatic_turns": self.retain_execution(conversation_id)
+                    }
+                ),
             )
             if handle.harness_id != harness_id:
                 await adapter.close(handle)
@@ -19165,6 +19607,12 @@ class ConversationRuntime:
     async def _resume_pending_external_tasks(
         self, active: _ActiveConversation, store: FileProductStore
     ) -> None:
+        if (
+            self.turn_recovery
+            and (record := store.recovery_record())
+            and record.phase not in {"executing", "stopped"}
+        ):
+            return
         self._schedule_notification_retry(active.handle.session_id)
         await self._replay_external_observations(active.handle.session_id)
         if (
@@ -19253,6 +19701,12 @@ class ConversationRuntime:
     async def _resume_notifications(
         self, active: _ActiveConversation, store: FileProductStore
     ) -> None:
+        if (
+            self.turn_recovery
+            and (record := store.recovery_record())
+            and record.phase not in {"executing", "stopped"}
+        ):
+            return
         # Keep notifications pending during suspension; results are saved, and the
         # user must explicitly resume execution.
         if store.load_snapshot().automatic_turns_suspended:
@@ -19489,8 +19943,31 @@ class ConversationRuntime:
                                 handle.session_id,
                                 type(exc).__name__,
                             )
+                    if (
+                        self.turn_recovery
+                        and harness_event.type == "run.finished"
+                        and harness_event.payload.get("recoverable")
+                    ):
+                        self.turn_recovery.finish(store, harness_event)
+                        if self.retain_execution(handle.session_id):
+                            error = harness_event.payload.get("error")
+                            if isinstance(error, dict):
+                                harness_event = harness_event.model_copy(
+                                    update={
+                                        "payload": {
+                                            **harness_event.payload,
+                                            "error": {**error, "severity": "warning"},
+                                        }
+                                    }
+                                )
                     for completed in await workflow_hook.accept(harness_event):
                         self._publish(completed)
+                    if (
+                        self.turn_recovery
+                        and harness_event.type == "run.finished"
+                        and not harness_event.payload.get("recoverable")
+                    ):
+                        self.turn_recovery.finish(store, harness_event)
                     if harness_event.type == "run.finished":
                         outcome = harness_event.payload.get(
                             "outcome", harness_event.payload
@@ -19636,6 +20113,10 @@ class ConversationRuntime:
                 persisted, snapshot = await asyncio.to_thread(
                     store.append, product_event
                 )
+                if self.turn_recovery and (
+                    owner := self._active.get(handle.session_id)
+                ):
+                    self.turn_recovery.event(store, owner.context, persisted)
                 if persisted.type in {"operation.completed", "operation.failed"}:
                     self._observe_transition(persisted, snapshot)
                 if (
@@ -19805,6 +20286,12 @@ class ConversationRuntime:
             finally:
                 active = self._active.get(handle.session_id)
                 if active is not None and active.task is asyncio.current_task():
+                    if (
+                        self.turn_recovery
+                        and (rec := store.recovery_record())
+                        and rec.phase == "executing"
+                    ):
+                        self.turn_recovery.defer(store, rec, "pump_failed")
                     await self._stop_failed_execution(
                         active, store, "event_pump_failed"
                     )
@@ -20086,6 +20573,8 @@ class ConversationRuntime:
                 conversation_id,
             )
         await asyncio.gather(active.task, return_exceptions=True)
+        if self.turn_recovery:
+            self.turn_recovery.release(conversation_id)
         self._schedule_retention(active)
 
     def _schedule_retention(self, active: _ActiveConversation) -> None:
@@ -20096,6 +20585,8 @@ class ConversationRuntime:
         The deadline is anchored to the last product access rather than to this
         release, so the configured window is the total idle time the user sees.
         """
+        if self.retain_execution(active.handle.session_id):
+            return
         if self._resource_retention_seconds <= 0:
             return
         conversation_id = active.handle.session_id
@@ -20122,7 +20613,11 @@ class ConversationRuntime:
             lock = self._activation_locks.setdefault(conversation_id, asyncio.Lock())
             async with lock:
                 retained = self._retained.get(conversation_id)
-                if retained is None or retained.task is not asyncio.current_task():
+                if (
+                    retained is None
+                    or retained.task is not asyncio.current_task()
+                    or self.retain_execution(conversation_id)
+                ):
                     return
                 logger.info(
                     "purging retained conversation %s harness=%s",

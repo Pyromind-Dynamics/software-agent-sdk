@@ -35,6 +35,12 @@ class SandboxLifecycle:
         self._custom = custom
         self._workers: AsyncReadWriteLock | None = None
         self.closing = False
+        self.retain: Callable[[str], bool] | None = None
+
+    def protect(self, retain: Callable[[str], bool]) -> None:
+        self.retain = self._agent.retain_execution = self._custom.retain_execution = (
+            retain
+        )
 
     async def start(self, access: RecoveryAccess) -> None:
         if self._workers is not None:
@@ -61,6 +67,10 @@ class SandboxLifecycle:
                 return
             try:
                 async with limit:
+                    if self.retain and await asyncio.to_thread(
+                        self.retain, directory.name
+                    ):
+                        return
                     credentials = await asyncio.to_thread(access, directory.name)
                     if not credentials:
                         logger.warning(

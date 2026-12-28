@@ -338,3 +338,80 @@ test("stage tasks queue behind replies, wait for their exact round, and cancel o
   await runtime.handle("stage.cancel", { request_id: "report" });
   assert.equal(aborts, 0);
 });
+
+function interruptedTurn() {
+  const events: RunnerEvent[] = [];
+  const runtime = new PiAgentRuntime({
+    emit: (event: RunnerEvent) => events.push(event),
+  } as unknown as JsonlRpcPeer);
+  const manager = SessionManager.inMemory();
+  manager.appendCustomEntry("pyromind.turn", { runId: "original" });
+  manager.appendMessage({role: "user", content: "once", timestamp: 1});
+  const sent: unknown[] = [];
+  Object.assign(runtime, {
+    sessionId: "session",
+    session: {
+      sessionManager: manager, messages: [assistant("stop")], isStreaming: false,
+      agent: { state: {} },
+      sendCustomMessage: async (message: unknown) => sent.push(message),
+    },
+  });
+  const request = {
+    run_id: "recovery:1", root_run_id: "original", recovery_id: "repair",
+    commands: [{command_id: "original", content: [{type:"text", text:"once"}]}],
+    user_recorded: true,
+  };
+  return { runtime, manager, events, sent, request };
+}
+
+test("missing write receipts prevent dispatch even with the original prompt available", async () => {
+  const {runtime, manager, request, events, sent} = interruptedTurn();
+  manager.appendMessage({...assistant("toolUse") as AssistantMessage,
+    content: [{type:"toolCall", id:"call-1", name:"write", arguments:{path:"output"}}]});
+  assert.equal(await runtime.handle("turn.recover", {...request,open_operations:["call-1"]}), "submission_unknown");
+  assert.equal(sent.length, 0);
+  assert.equal(events.length, 0);
+});
+
+test("a read missing its result is paired before resuming without another user turn", async () => {
+  const {runtime, manager, request, sent} = interruptedTurn();
+  manager.appendMessage({...assistant("toolUse") as AssistantMessage,
+    content: [{type:"toolCall", id:"read-1", name:"read", arguments:{path:"input"}}]});
+  assert.equal(await runtime.handle("turn.recover", {...request, open_operations:["read-1"]}), "accepted");
+  await new Promise(resolve => setImmediate(resolve));
+  const branch = manager.getBranch();
+  assert.equal(branch.filter(e => e.type==="message" && e.message.role==="user").length, 1);
+  assert.equal(branch.filter(e => e.type==="message" && e.message.role==="toolResult" &&
+    e.message.toolCallId==="read-1" && e.message.isError).length, 1);
+  assert.equal(sent.length, 1);
+});
+
+for (const projected of [false,true]) {
+  test("completed native output settles without another model call, projected=" + projected, async () => {
+    const {runtime,manager,request,events,sent} = interruptedTurn();
+    manager.appendMessage(assistant("stop"));
+    assert.equal(await runtime.handle("turn.recover", {...request,last_reply:projected ? "A completed response." : null}), "accepted");
+    assert.equal(events.filter(e => e.kind === "message.completed").length, projected ? 0 : 1);
+    assert.equal(events.at(-1)?.kind, "run.finished");
+    assert.equal(sent.length, 0);
+  });
+}
+
+test("projected writes missing from native history block continuation", async () => {
+  const {runtime, request, events, sent} = interruptedTurn();
+  assert.equal(await runtime.handle("turn.recover", {
+    ...request, completed_operations: ["saved-write"],
+  }), "submission_unknown");
+  assert.deepEqual(events, []);
+  assert.deepEqual(sent, []);
+});
+
+test("a turn marker without its user message cannot replay an observed operation", async () => {
+  const {runtime, manager, request, events, sent} = interruptedTurn();
+  manager.branch(manager.getBranch()[0]!.id);
+  assert.equal(await runtime.handle("turn.recover", {
+    ...request, user_recorded: false, open_operations: ["write"],
+  }), "history_missing");
+  assert.deepEqual(events, []);
+  assert.deepEqual(sent, []);
+});
