@@ -159,15 +159,46 @@ test("presentation child enforces its deadline during an unfinished model stream
     stage_deadline_ms: 100 }, peer), { accepted: false, errorCode: "presentation_deadline" });
 });
 
-function dashboardDraft(response: ServerResponse, html: unknown) {
+function dashboardDraft(response: ServerResponse, html: unknown, metrics?: unknown) {
   response.writeHead(200, { "content-type": "text/event-stream" });
   frame(response, { role: "assistant", tool_calls: [{
     index: 0, id: "edit", type: "function",
-    function: { name: "register_dashboard", arguments: JSON.stringify({ html }) },
+    function: { name: "register_dashboard", arguments: JSON.stringify({ html, metrics }) },
   }] });
   frame(response, {}, "tool_calls");
   response.end("data: [DONE]\n\n");
 }
+
+test("Train edits keep metric descriptors, see host feedback and repair the submitted template", async t => {
+  const reference = "<html><head></head><body>training<script>pyromind.getMetrics()</script></body></html>";
+  const metrics = [{ key: "loss", title: "Loss" }];
+  const evidence = {
+    context: { stage_type: "train" }, references: { html: reference },
+    report: { data: "inspect-only-training-report" },
+  };
+  const calls: unknown[] = [];
+  const { config, peer, requests } = await fixture(t, (_body, response) => {
+    if (requests.length === 1) return tools(response, "inspect_dashboard");
+    if (requests.length === 2) {
+      return dashboardDraft(response, { base: "reference", edits: [{ find: "training", replace: "loss" }] }, metrics);
+    }
+    dashboardDraft(response, { base: "previous", edits: [{ find: "loss", replace: "loss curve" }] }, metrics);
+  });
+  peer.request = async (name, args) => {
+    if (name === "inspect_dashboard") return { report: evidence.report };
+    calls.push(args);
+    return calls.length === 1
+      ? { error: "presentation_revision_required", presentation_issues: ["revise-train-label"] }
+      : { accepted: true };
+  };
+  assert.deepEqual(await deliverPresentation({ model: config.model, role: "stage_presentation", evidence }, peer),
+    { accepted: true });
+  assert.deepEqual(calls, ["loss", "loss curve"].map(label => ({ html: reference.replace("training", label), metrics })));
+  assert.equal(JSON.stringify(requests[0].messages).includes(evidence.report.data), false);
+  assert.equal(JSON.stringify(requests[1].messages).split(evidence.report.data).length, 2);
+  assert.match(JSON.stringify(requests[2].messages), /revise-train-label/);
+  assert.equal(requests.length, 3);
+});
 
 test("Eval inspects report data once and submits full HTML after reference edits and a repair", async t => {
   const reference = "<html><body>metrics title<script>pyromind.getReport()</script></body></html>";

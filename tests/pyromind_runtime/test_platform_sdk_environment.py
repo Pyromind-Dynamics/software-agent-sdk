@@ -3509,7 +3509,16 @@ async def test_inspect_offers_retry_only_for_unsubmitted_preflight_mismatch(
     data = result["details"]["data"]
     assert data["failure_kind"] == "preflight_version_mismatch"
     assert data["retry_request"] == {"operation": "retry", "attempt_id": attempt}
-    for extra in ({"job_id": 11}, {"run_id": 12}, {"live": True}, {"error": "other"}):
+    for extra in (
+        {"job_id": 11},
+        {"run_id": 12},
+        {"live": True},
+        {"error": "other"},
+        {"workflow_id": "w"},
+        {"out_id": "o"},
+        {"canceled": True},
+        {"scoring_proof": {"run_id": 12}},
+    ):
         assert not can_repair_evaluation(
             {
                 "kind": "checkpoint",
@@ -3517,6 +3526,59 @@ async def test_inspect_offers_retry_only_for_unsubmitted_preflight_mismatch(
                 "receipt": {**receipt, **extra},
             }
         )
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_preflight_mismatch_retry_denied_if_receipt_survives(
+    eval_session, watched_checkpoint, monkeypatch, legacy
+):
+    from pyromind_common.platform.evaluation_jobs import (
+        PREFLIGHT_VERSION_MISMATCH,
+        CheckpointEvalRequest,
+    )
+
+    adapter, session, ledger, exchange = eval_session
+    watch, _, attempt = watched_checkpoint
+    scope = [watch[k] for k in ("owner", "conversation", "project", "route")]
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    ledger.record(
+        attempt,
+        {
+            "phase": "failed",
+            "failure_category": "script_binding",
+            "error": PREFLIGHT_VERSION_MISMATCH,
+        },
+    )
+    [row] = ledger.attempts(*scope)
+    original = CheckpointEvalRequest.model_validate(
+        {
+            **row["config"],
+            "expected_cluster": None if legacy else watch["route"],
+        }
+    )
+    work = adapter._checkpoint_evaluation_work(
+        session, original, watch["project"], watch["route"]
+    )
+    work.receipt.write_text('{"phase": "creating_run", "job_id": 345}')
+    inspection = await adapter._runner_request(
+        session,
+        "tool.execute",
+        {"tool_name": "eval_inspect", "arguments": {"attempt_id": attempt}},
+    )
+    assert "retry_request" not in inspection["details"]["data"]
+    with pytest.raises(ValueError, match="Retry requires"):
+        await adapter._checkpoint_eval(
+            session, {"operation": "retry", "attempt_id": attempt}
+        )
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    with pytest.raises(ValueError, match="prior submission"):
+        await adapter._checkpoint_eval(
+            session, {**row["config"], "operation": "submit", "attempt": 2}
+        )
+    assert ledger.attempts(*scope) == [row]
     exchange.assert_not_awaited()
 
 
@@ -3846,8 +3908,9 @@ async def test_inspect_does_not_wait_for_an_attempt_lease(
     exchange.assert_not_awaited()
 
 
+@pytest.mark.parametrize("mismatch", [False, True])
 async def test_training_prepares_one_scorer_before_checkpoint_and_reuses_it(
-    eval_session, registered_watch, monkeypatch
+    eval_session, registered_watch, monkeypatch, mismatch
 ):
     from harness_adapter.pi_adapter import adapter as pi
 
@@ -3905,12 +3968,26 @@ async def test_training_prepares_one_scorer_before_checkpoint_and_reuses_it(
         "model_path": "/workspace/checkpoints/checkpoint-20/merged",
     }
     request.pop("managed")
+    if mismatch:
+        reopen = Mock(return_value=True)
+        monkeypatch.setattr(pi, "reopen_unsubmitted_preflight", reopen)
+        work.submit.side_effect = [
+            pi.InvalidEvaluationScript(pi.PREFLIGHT_VERSION_MISMATCH),
+            work.submit.return_value,
+        ]
+        pending = await adapter._checkpoint_eval(session, request)
+        assert pending["reason"] == "preflight_in_progress"
+        assert session.eval_wakeup.is_set() and not session.preflights
+        reopen.assert_called_once()
+        assert len(ledger.attempts(*scope)) == 1
+        await adapter._warm_checkpoint_preflight(session, ledger, watch, storage)
+        await asyncio.gather(*session.preflights.values())
     result = await adapter._checkpoint_eval(session, request)
     assert result["run_id"] == 32
     assert work.submit.call_args.args[1] == "prepared"
     assert work.submit.call_args.kwargs["preflight"]["sample_count"] == 200
     runner.assert_not_awaited()
-    author.assert_awaited_once()
+    assert author.await_count == 1 + int(mismatch)
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
@@ -4365,7 +4442,9 @@ def test_poll_only_accelerates_live_merges_and_runs_near_completion():
         "started_at": 20,
         "ended_at": 330,
     }
-    assert interval([past, active], "execution", 1310) == 7.5
+    assert interval([past, active], "execution", 1310) == 3
+    assert interval([past, active], "execution", 1285) == 7.5
+    assert interval([past, active], "execution", 1335) == 7.5
     assert interval([past, active], "execution", 1190) == 15
     assert interval([past, active], "execution", 1380) == 15
     for patch in [{"stage": "other"}, {"training_run": "x"}, {"status": "failed"}]:
@@ -4379,9 +4458,609 @@ def test_poll_only_accelerates_live_merges_and_runs_near_completion():
         "started_at": 1200,
     }
     assert interval([pilot, active], "execution", 1220) == 7.5
+    assert interval([past, pilot, active], "execution", 1310) == 3
+    assert (
+        interval([past, {**active, "started_at": 1024}, active], "execution", 1310) == 3
+    )
     assert interval([pilot, active], "execution", 1390) == 15
     assert interval([{**pilot, "pilot_step": 44}, active], "execution", 1220) == 15
     merge = {**active, "phase": "merge", "reason": "model_merge"}
     assert interval([merge], "merge", 1080) == 7.5
+    assert (
+        interval([{**past, "phase": "merge", "ended_at": 110}, merge], "merge", 1080)
+        == 3
+    )
     assert interval([merge], "merge", 1150) == 15
     assert interval([{**merge, "reason": "model_ready_check"}], "merge", 1080) == 15
+
+
+@pytest.fixture
+def attempt_receipts(eval_session, watched_checkpoint, monkeypatch):
+    adapter, session, ledger, _ = eval_session
+    watch, _, attempt = watched_checkpoint
+    scope = [watch[k] for k in ("owner", "conversation", "project", "route")]
+    primary, legacy = Mock(), Mock()
+    primary.read.return_value = {}
+    legacy.read.return_value = {}
+    monkeypatch.setattr(
+        adapter, "_checkpoint_evaluation_work", Mock(side_effect=[primary, legacy])
+    )
+    monkeypatch.setattr(
+        adapter, "_cluster_sdk_client", AsyncMock(return_value=nullcontext())
+    )
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.prepare_full_checkpoint_for_inference",
+        Mock(side_effect=AssertionError),
+    )
+    monkeypatch.setattr(adapter, "_stage_runner", AsyncMock(side_effect=AssertionError))
+    return adapter, session, ledger, scope, attempt, primary, legacy
+
+
+@pytest.mark.parametrize("legacy_key", [False, True])
+@pytest.mark.parametrize(
+    ("prior", "blocked"),
+    [
+        ({"phase": "creating_job", "out_id": "prior"}, True),
+        ({"phase": "job_created", "job_id": 14}, True),
+        ({"phase": "creating_run", "job_id": 14}, True),
+        ({"phase": "submitted", "job_id": 14, "run_id": 41}, True),
+        ({"phase": "waiting_submission", "job_id": 14}, True),
+        ("truncated", True),
+        (None, False),
+        ({"phase": "waiting_submission", "reason": "evaluation_capacity"}, False),
+        ({"status": "waiting", "reason": "gpu_unavailable"}, False),
+        (
+            {"phase": "failed", "run_id": 41, "task_status": "Failed", "error": "OOM"},
+            False,
+        ),
+    ],
+)
+async def test_retry_checks_local_receipts_after_an_expired_claim(
+    attempt_receipts, monkeypatch, legacy_key, prior, blocked
+):
+    from pyromind_runtime.infrastructure import sqlite_checkpoint_evaluations as sqlite
+
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    (before,) = ledger.attempts(*scope)
+    assert ledger.claim_attempt(attempt, before["receipt"])
+    previous = PiAdapter._checkpoint_evaluation_work(
+        adapter,
+        session,
+        CheckpointEvalRequest.model_validate(
+            {**before["config"], "expected_cluster": None if legacy_key else scope[3]}
+        ),
+        scope[2],
+        scope[3],
+    )
+    if prior is not None:
+        previous.receipt.write_text("{" if prior == "truncated" else json.dumps(prior))
+    # The host can crash between a local write and ledger.record. Only
+    # the terminal control case has already persisted its platform failure.
+    terminal = isinstance(prior, dict) and prior.get("phase") == "failed"
+    if terminal:
+        ledger.record(attempt, prior)
+    if isinstance(prior, dict) and prior.get("phase") == "job_created":
+        # Guard supersession even when the new attempt already has a script.
+        primary.read.return_value = {"script_sha256": "warm"}
+    expired = sqlite.time() + 901
+    monkeypatch.setattr(sqlite, "time", lambda: expired)
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.prepare_full_checkpoint_for_inference",
+        Mock(),
+    )
+    primary.restore_script.return_value = True
+    primary.submit.return_value = {"phase": "submitted", "job_id": 15, "run_id": 42}
+
+    async def generate(_session, _role, _inputs, _context, submit, *_args, **_kwargs):
+        return await submit("submit_checkpoint", {})
+
+    monkeypatch.setattr(adapter, "_stage_runner", generate)
+    request = {**before["config"], "operation": "submit", "attempt": 2}
+    if blocked:
+        with pytest.raises(ValueError, match="prior submission"):
+            await adapter._checkpoint_eval(session, request)
+        assert ledger.attempts(*scope) == [before]
+        primary.submit.assert_not_called()
+    else:
+        result = await adapter._checkpoint_eval(session, request)
+        assert result["run_id"] == 42
+        first, second = ledger.attempts(*scope)
+        assert second["attempt"] == 2
+        if terminal:
+            assert first["receipt"] == prior
+        else:
+            assert first["receipt"]["reason"] == "superseded"
+        primary.submit.assert_called_once()
+    legacy.submit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("proof", "local"),
+    [
+        ({"phase": "creating_job", "out_id": "a"}, {}),
+        ({"phase": "job_created", "job_id": 14}, {"phase": "waiting_submission"}),
+        (
+            {"phase": "creating_run", "job_id": 14},
+            {"phase": "job_created", "job_id": 14},
+        ),
+        (
+            {"phase": "job_created", "job_id": 14},
+            {"phase": "creating_run", "job_id": 15},
+        ),
+        (
+            {"phase": "creating_job", "out_id": "a"},
+            {"phase": "creating_job", "out_id": "b"},
+        ),
+        (
+            {"phase": "creating_job", "job_retried": True},
+            {"phase": "creating_job"},
+        ),
+        (
+            {"phase": "creating_run", "job_id": 14},
+            {
+                "phase": "creating_run",
+                "job_id": 14,
+                "submission_failure": {"delivery": "not_sent"},
+            },
+        ),
+        ({"phase": "submitted", "run_id": 41}, {}),
+    ],
+)
+async def test_submit_never_restarts_a_lost_or_stale_receipt(
+    attempt_receipts, proof, local
+):
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    ledger.record(attempt, proof)
+    primary.read.return_value = local
+    (before,) = ledger.attempts(*scope)
+    progress = ledger.progress(*scope)
+    result = await adapter._checkpoint_eval(
+        session, {**before["config"], "operation": "submit"}
+    )
+    assert result["receipt_source"] == "database_fallback"
+    assert result["attempt_id"] == attempt
+    assert all(result[k] == v for k, v in proof.items())
+    assert ledger.attempts(*scope) == [before]
+    assert ledger.progress(*scope) == progress
+    primary.submit.assert_not_called()
+    legacy.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("matching_legacy", [False, True])
+@pytest.mark.parametrize(
+    ("proof", "other"),
+    [
+        (
+            {"phase": "job_created", "job_id": 14},
+            {"phase": "submitted", "job_id": 15, "run_id": 41},
+        ),
+        (
+            {"phase": "job_created", "job_id": 14},
+            {"phase": "creating_run", "job_id": 15},
+        ),
+        (
+            {"phase": "creating_run", "job_id": 14},
+            {"phase": "creating_run", "job_id": 15},
+        ),
+        (
+            {"phase": "job_created", "job_id": 14},
+            {"phase": "submitted", "job_id": 15},
+        ),
+        (
+            {"phase": "job_created", "job_id": 14, "out_id": "current"},
+            {"phase": "submitted", "job_id": 14, "out_id": "old", "run_id": 41},
+        ),
+    ],
+)
+async def test_submit_blocks_conflicting_run_even_with_a_matching_job_cache(
+    attempt_receipts, matching_legacy, proof, other
+):
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    ledger.record(attempt, proof)
+    matching, conflict = (legacy, primary) if matching_legacy else (primary, legacy)
+    matching.read.return_value = proof
+    conflict.read.return_value = other
+    matching.submit.return_value = {"phase": "submitted", "job_id": 14, "run_id": 42}
+    (before,) = ledger.attempts(*scope)
+    progress = ledger.progress(*scope)
+    result = await adapter._checkpoint_eval(
+        session, {**before["config"], "operation": "submit"}
+    )
+    primary.submit.assert_not_called()
+    legacy.submit.assert_not_called()
+    assert result == {
+        **proof,
+        "attempt_id": attempt,
+        "receipt_source": "database_fallback",
+        "local_receipt_conflict": True,
+    }
+    assert ledger.attempts(*scope) == [before]
+    assert ledger.progress(*scope) == progress
+
+
+@pytest.mark.parametrize("matching_legacy", [False, True])
+async def test_inspect_requires_the_ledger_run_even_with_two_caches(
+    attempt_receipts, matching_legacy
+):
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    proof = {"phase": "submitted", "run_id": 41}
+    ledger.record(attempt, proof)
+    primary.read.return_value = {**proof, "run_id": 42}
+    primary.inspect.side_effect = AssertionError
+    if matching_legacy:
+        legacy.read.return_value = proof
+        legacy.inspect.return_value = {**proof, "phase": "report_ready"}
+    result = await adapter._checkpoint_eval(
+        session, {"operation": "inspect", "attempt_id": attempt}
+    )
+    assert result["run_id"] == 41
+    if matching_legacy:
+        legacy.inspect.assert_called_once()
+        assert ledger.terminal_receipt(attempt) == legacy.inspect.return_value
+    else:
+        legacy.inspect.assert_not_called()
+        assert result["receipt_source"] == "database_fallback"
+        assert ledger.attempts(*scope)[0]["receipt"] == proof
+
+
+async def test_submit_continues_reconciliation_with_matching_job(attempt_receipts):
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    proof = {"phase": "creating_run", "job_id": 14}
+    ledger.record(attempt, proof)
+    primary.read.return_value = proof
+    primary.submit.return_value = {"phase": "submitted", "job_id": 14, "run_id": 41}
+    (row,) = ledger.attempts(*scope)
+    result = await adapter._checkpoint_eval(
+        session, {**row["config"], "operation": "submit"}
+    )
+    assert result["run_id"] == 41
+    primary.submit.assert_called_once()
+    legacy.submit.assert_not_called()
+
+
+async def test_duplicate_submit_preserves_authoritative_run(attempt_receipts):
+    adapter, session, ledger, scope, attempt, primary, legacy = attempt_receipts
+    proof = {"phase": "waiting_report", "run_id": 41, "scoring_verified": True}
+    ledger.record(attempt, proof)
+    primary.read.return_value = {"phase": "submitted", "run_id": 41}
+    (row,) = ledger.attempts(*scope)
+    result = await adapter._checkpoint_eval(
+        session, {**row["config"], "operation": "submit"}
+    )
+    assert result == {**proof, "attempt_id": attempt}
+    assert ledger.attempts(*scope) == [row]
+    primary.submit.assert_not_called()
+    legacy.submit.assert_not_called()
+
+
+async def test_explicit_retry_of_unsubmitted_scorer_still_preflights(
+    attempt_receipts, monkeypatch
+):
+    from pyromind_common.platform.evaluation_jobs import PREFLIGHT_VERSION_MISMATCH
+
+    adapter, session, ledger, scope, attempt, primary, _ = attempt_receipts
+    proof = {
+        "phase": "failed",
+        "failure_category": "script_binding",
+        "error": PREFLIGHT_VERSION_MISMATCH,
+    }
+    ledger.record(attempt, proof)
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.prepare_full_checkpoint_for_inference",
+        Mock(),
+    )
+    preflight = AsyncMock(
+        return_value={"phase": "waiting_submission", "reason": "preflight_in_progress"}
+    )
+    monkeypatch.setattr(adapter, "_checkpoint_preflight", preflight)
+    result = await adapter._checkpoint_eval(
+        session, {"operation": "retry", "attempt_id": attempt}
+    )
+    first, retry = ledger.attempts(*scope)
+    assert first["receipt"] == proof
+    assert retry["attempt"] == 2
+    assert result["attempt_id"] == retry["id"]
+    assert result["reason"] == "preflight_in_progress"
+    preflight.assert_awaited_once()
+    assert preflight.await_args is not None
+    assert preflight.await_args.kwargs["allow_worker_reuse"] is True
+    primary.submit.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed", "terminated", "stopped"])
+async def test_recovered_scan_warms_only_unsubmitted_successful_training(
+    eval_session, registered_watch, monkeypatch, status
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, ledger, _ = eval_session
+    watch = {
+        **registered_watch,
+        "config": {**registered_watch["config"], "managed": True},
+    }
+    adapter._checkpoint_training_task = AsyncMock(return_value=("task", status))
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=watch["directory"], kind="full")
+    )
+    order = []
+    warm = AsyncMock(side_effect=lambda *_: order.append("preflight"))
+    monkeypatch.setattr(adapter, "_warm_checkpoint_preflight", warm)
+    monkeypatch.setattr(adapter, "_summarize_checkpoint_watch", AsyncMock())
+    monkeypatch.setattr(
+        pi, "refresh_watch", lambda *a, **kw: order.append("scan") or []
+    )
+    storage = Mock()
+    storage.list.side_effect = [[], ["checkpoint-10"]]
+    for _ in range(2):
+        await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+    assert warm.await_count == int(status == "succeeded")
+    if status == "succeeded":
+        assert order[-2:] == ["preflight", "scan"]
+
+
+async def test_final_scan_rechecks_ready_manifests_after_pilot_wait(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter, session, ledger, _ = eval_session
+    watch, _, first = watched_checkpoint
+    watch = {**watch, "config": {**watch["config"], "managed": True}}
+    adapter._checkpoint_training_task = AsyncMock(return_value=("task", "succeeded"))
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=watch["directory"], kind="full")
+    )
+    monkeypatch.setattr(adapter, "_summarize_checkpoint_watch", AsyncMock())
+    storage = Mock()
+    storage.list.side_effect = [["checkpoint-10", "checkpoint-20"]] * 2
+    refresh = Mock(return_value=[])
+    monkeypatch.setattr(pi, "refresh_watch", refresh)
+    scope = {k: watch[k] for k in ("owner", "conversation", "project", "route")}
+    row = ledger.attempts(**scope)[0]
+    path = watch["directory"] + "/checkpoint-20"
+    peer, _ = ledger.register(
+        **scope,
+        training_run=watch["training_run"],
+        node=row["node"],
+        checkpoint=path,
+        step=20,
+        kind="checkpoint",
+        attempt=1,
+        config={**row["config"], "checkpoint": path, "model_path": path, "step": 20},
+    )
+    ledger.record(first, dict(phase="submitted", run_id=1))
+    ledger.record(
+        peer,
+        dict(
+            phase="waiting_submission",
+            reason="awaiting_checkpoint_script_verification",
+            pilot_step=10,
+        ),
+    )
+    await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+    refresh.assert_not_called()
+    ledger.record(first, dict(phase="report_ready", run_id=1))
+    await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+    assert refresh.call_args.kwargs["steps"] == {10, 20}
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "match",
+        "changed",
+        "stale",
+        "rejected",
+        "unavailable",
+        "crash",
+        "invalid",
+        "late",
+        "revoke",
+        "quota",
+        "quota_locked",
+        "stale_metrics",
+        "legacy_projection",
+        "raced",
+        "slow",
+        "late_failure",
+        "new_step",
+    ],
+)
+async def test_comparison_draft_requires_exact_published_evidence(
+    eval_session, watched_checkpoint, monkeypatch, case
+):
+    from pyromind_common.platform.evaluation_jobs import digest
+
+    adapter, session, ledger, _ = eval_session
+    watch, evidence, attempt = watched_checkpoint
+    storage = Mock()
+    storage.list.return_value = ["checkpoint-10"]
+    adapter._checkpoint_training_task = AsyncMock(return_value=("studio", "succeeded"))
+    adapter._checkpoint_training_graph = AsyncMock(
+        return_value=SimpleNamespace(directory=watch["directory"], kind="full")
+    )
+    metrics = {"ranking_order": ["accuracy"], "accuracy": 0.8, "num_samples": 3}
+    execution = {**evidence, "stage": watch["config"]["node_id"], "run_id": 92}
+    receipt = {
+        "phase": "waiting_report",
+        "run_id": 92,
+        "task_status": "Succeeded",
+        "verified_execution": execution,
+        "scoring_verified": True,
+        "script_sha256": "script",
+        "dataset_sha256": "data",
+        "expected_sample_count": 3,
+        "expected_sample_ids_sha256": "samples",
+        "verified_sample_ids_sha256": "samples",
+        "scoring_proof": {
+            "complete_aggregate": True,
+            "metrics_sha256": digest(json.dumps(metrics, sort_keys=True)),
+            "execution": execution,
+            "script_sha256": "script",
+            "dataset_sha256": "data",
+            "num_samples": 3,
+            "sample_ids_sha256": "samples",
+        },
+    }
+    ledger.record(attempt, receipt)
+    session.comparison_candidates[attempt] = (
+        {**metrics, "accuracy": 1.0} if case == "invalid" else metrics
+    )
+    release = asyncio.Event()
+    if case != "late":
+        release.set()
+    calls = []
+
+    async def analyze(_session, role, inputs, _actor, tool, *args, **kwargs):
+        assert role == "checkpoint_summary"
+        calls.append(inputs["reports"][0]["metrics"]["accuracy"])
+        await release.wait()
+        if case in {"quota", "quota_locked"} and len(calls) == 1:
+            from pyromind_runtime.ports.harness import StageAnalysisModelError
+
+            raise StageAnalysisModelError(
+                "provider",
+                first_response_received=False,
+                deadline_ms=55_000,
+                provider_status=429,
+                retry_after_ms=100_000,
+            )
+        if case == "unavailable" and len(calls) == 1:
+            raise TimeoutError
+        return {
+            "selected_step": 20
+            if case in ("raced", "rejected") and len(calls) == 1
+            else 10,
+            "summary": f"Analysis {len(calls)}",
+            "findings": [],
+            "ranking_order": ["accuracy"],
+        }
+
+    deferred: list[float] = []
+    if case == "quota_locked":
+        import sqlite3
+
+        defer = ledger.defer_summary_draft
+
+        def transient_lock(watch, key, not_before):
+            deferred.append(not_before)
+            if len(deferred) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            defer(watch, key, not_before)
+
+        monkeypatch.setattr(ledger, "defer_summary_draft", transient_lock)
+    if case == "raced":
+        reserve = ledger.reserve_summary_draft
+        loop = asyncio.get_running_loop()
+
+        def failure_during_reservation(watch, key):
+            loop.call_soon_threadsafe(session.comparison_candidates.clear)
+            return reserve(watch, key)
+
+        monkeypatch.setattr(ledger, "reserve_summary_draft", failure_during_reservation)
+    monkeypatch.setattr(adapter, "_stage_runner", analyze)
+    await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+    if case in ("invalid", "raced"):
+        assert not session.comparison_drafts
+    else:
+        (draft,) = session.comparison_drafts.values()
+        if case != "late":
+            await asyncio.wait_for(draft.task, 2)
+        await adapter._refresh_checkpoint_watch(session, ledger, watch, storage, {})
+        assert len(session.comparison_drafts) == 1
+        assert not ledger.reserve_summary_draft(watch, draft.key)
+        if case == "crash":
+            session.comparison_drafts.clear()
+        if case == "stale":
+            draft.discarded = True
+    assert not ledger.summary(watch)
+    assert ledger.terminal_receipt(attempt) is None
+    storage.write.assert_not_called()
+
+    final = {
+        **receipt,
+        "phase": "report_ready",
+        "aggregate_metrics": metrics,
+        "report_path": "/evaluations/reports/run-92/report.html",
+    }
+    if case in {"changed", "stale_metrics"}:
+        final["aggregate_metrics"] = {**metrics, "accuracy": 0.7}
+    if case == "changed":
+        final["scoring_proof"] = {
+            **receipt["scoring_proof"],
+            "metrics_sha256": digest(
+                json.dumps(final["aggregate_metrics"], sort_keys=True)
+            ),
+        }
+    if case == "legacy_projection":
+        # Old receipts can hash additional private fields omitted at publication.
+        final["scoring_proof"] = dict(receipt["scoring_proof"])
+        del final["scoring_proof"]["complete_aggregate"]
+        final["scoring_proof"]["metrics_sha256"] = "unprojected"
+    if case == "revoke":
+        final["scoring_proof"] = {
+            **receipt["scoring_proof"],
+            "metrics_sha256": "changed",
+        }
+    ledger.record(attempt, final)
+    if case in {"quota", "quota_locked"}:
+        import time
+
+        from pyromind_runtime.infrastructure import (
+            sqlite_checkpoint_evaluations as sqlite,
+        )
+
+        later = time.time() + 60
+        monkeypatch.setattr(sqlite, "time", lambda: later)
+        await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, {10})
+        assert len(calls) == 1 and not ledger.summary(watch)
+        if case == "quota_locked":
+            assert len(deferred) == 2 and deferred[0] == deferred[1]
+        later += 41
+    if case == "late":
+        await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, {10})
+        assert not ledger.summary(watch)
+        storage.write.assert_not_called()
+        release.set()
+        await asyncio.wait_for(next(iter(session.comparison_drafts.values())).task, 2)
+    if case in {"slow", "late_failure", "new_step"}:
+        import time
+
+        from pyromind_runtime.infrastructure import (
+            sqlite_checkpoint_evaluations as sqlite,
+        )
+
+        def during_write(*_args):
+            if case == "slow":
+                later = time.time() + 31
+                monkeypatch.setattr(sqlite, "time", lambda: later)
+            elif case == "late_failure":
+                ledger.record(
+                    attempt,
+                    {"phase": "failed", "run_id": 92, "result_validation_failed": True},
+                )
+            else:
+                ledger.remember_watch_steps(watch, {10, 20})
+
+        storage.write.side_effect = during_write
+    for _ in range(2):
+        await adapter._summarize_checkpoint_watch(session, ledger, watch, storage, {10})
+    result = ledger.summary(watch)
+    if case in {"revoke", "stale_metrics"}:
+        assert result and result.get("error") and "selected_step" not in result
+        assert calls == [0.8]
+        storage.write.assert_not_called()
+        return
+    if case in {"late_failure", "new_step"}:
+        assert not result or "selected_step" not in result
+        return
+    assert result and result.get("selected_step") == 10
+    assert result["summary"] == f"Analysis {len(calls)}"
+    assert calls == (
+        [0.8]
+        if case in ("match", "late", "invalid", "slow")
+        else [0.8, 0.7]
+        if case == "changed"
+        else [0.8, 0.8]
+    )
+    storage.write.assert_called_once()

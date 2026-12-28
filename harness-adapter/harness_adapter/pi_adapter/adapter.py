@@ -24,7 +24,7 @@ from contextlib import (
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from functools import cache, partial
+from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal, cast
 from urllib.parse import urlparse
@@ -34,10 +34,7 @@ import httpx
 from pydantic import SecretStr, ValidationError
 from pyromind_sdk import PyroMindAPIClient
 
-from harness_adapter.checkpoint_merge import (
-    checkpoint_merge_pending,
-    prepare_checkpoint_adapter,
-)
+from harness_adapter.checkpoint_merge import refresh_checkpoint_adapters
 from harness_adapter.pi_adapter import focused_reads, sdk_reads
 from harness_adapter.pi_adapter.actor_replay import RecordedActorReplayReader
 from harness_adapter.pi_adapter.actor_workspace import (
@@ -61,6 +58,7 @@ from harness_adapter.pi_adapter.checkpoint_gate import (
     ScriptGate,
     checkpoint_gate,
     checkpoint_poll_interval,
+    preparation_failed,
 )
 from harness_adapter.pi_adapter.checkpoint_observations import (
     checkpoint_observation,
@@ -72,6 +70,7 @@ from harness_adapter.pi_adapter.checkpoint_preflight import (
     Submit,
     preflight_key,
     prepare_checkpoint,
+    reopen_unsubmitted_preflight,
     score_init_predictions,
     validation_failure,
 )
@@ -136,6 +135,7 @@ from pyromind_common.platform.evaluation_html import (
     report_error_kind,
 )
 from pyromind_common.platform.evaluation_jobs import (
+    PREFLIGHT_VERSION_MISMATCH,
     CheckpointEvalInspection,
     CheckpointEvalRequest,
     CheckpointEvalRetry,
@@ -145,11 +145,14 @@ from pyromind_common.platform.evaluation_jobs import (
     InvalidEvaluationScript,
     can_repair_evaluation,
     check_evaluation_routes,
+    checkpoint_evaluation_storage_root,
+    checkpoint_receipt_key,
     digest,
     evaluation_capacity_rejected,
     evaluation_request_counts,
     evaluation_timings,
     frozen_sample_data,
+    has_submission_evidence,
     matches_evaluation_retry,
     source_sample_evidence,
     validate_checkpoint_binding,
@@ -208,6 +211,7 @@ from pyromind_runtime.application.checkpoint_summary import (
     latest_watch_attempts,
     load_checkpoint_baseline,
     retryable_watch_attempts,
+    verified_comparison_inputs,
 )
 from pyromind_runtime.application.pipeline_runs import PipelineRuns
 from pyromind_runtime.application.plan_execution import PLAN_PATH, validate_plan_write
@@ -538,6 +542,15 @@ class _PendingPermission:
 
 
 @dataclass(slots=True)
+class _ComparisonDraft:
+    key: str
+    attempts: frozenset[str]
+    task: asyncio.Task[JsonObject | None]
+    discarded: bool = False
+    pending_retry_at: float | None = None
+
+
+@dataclass(slots=True)
 class _PiSession:
     session_id: str
     workspace_root: Path
@@ -577,6 +590,10 @@ class _PiSession:
     template_warmup: asyncio.Task[None] | None = None
     template_merge_steps: dict[str, int] = field(default_factory=dict, repr=False)
     init_replays: dict[tuple[str, str], asyncio.Task[None]] = field(
+        default_factory=dict, repr=False
+    )
+    comparison_candidates: dict[str, dict] = field(default_factory=dict, repr=False)
+    comparison_drafts: dict[tuple[str, str], _ComparisonDraft] = field(
         default_factory=dict, repr=False
     )
     validation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
@@ -1757,6 +1774,7 @@ class PiAdapter:
         finally:
             pending: list[asyncio.Task[Any]] = list(session.preflights.values())
             pending.extend(session.init_replays.values())
+            pending.extend(draft.task for draft in session.comparison_drafts.values())
             if session.template_warmup is not None:
                 pending.append(session.template_warmup)
             for task in pending:
@@ -1764,6 +1782,8 @@ class PiAdapter:
             await asyncio.gather(*pending, return_exceptions=True)
             session.template_warmup = None
             session.template_merge_steps.clear()
+            session.comparison_candidates.clear()
+            session.comparison_drafts.clear()
             session.init_replays.clear()
             session.preflights.clear()
 
@@ -1821,7 +1841,7 @@ class PiAdapter:
                         route,
                     )
                     period = checkpoint_poll_interval(progress, "merge", time.time())
-                    delay = max(5.0, period - (time.monotonic() - started))
+                    delay = max(min(5.0, period), period - (time.monotonic() - started))
             try:
                 await asyncio.wait_for(session.checkpoint_wakeup.wait(), timeout=delay)
             except TimeoutError:
@@ -2160,6 +2180,7 @@ class PiAdapter:
             "preflight_repair_exhausted",
             "preflight_generation_retry",
             "preflight_generation_retried",
+            "preflight_worker_revalidated",
             "preflight_input_invalid",
             "script_validation_failed",
             "preflight_authentication",
@@ -2168,6 +2189,8 @@ class PiAdapter:
             "preflight_storage_unavailable",
             "model_merge",
             "model_ready_check",
+            "checkpoint_save",
+            "model_preparation",
             "gpu_unavailable",
             "Job submission awaits reconciliation",
             "Run submission awaits reconciliation",
@@ -2256,6 +2279,7 @@ class PiAdapter:
         *,
         attempt: int = 1,
         previous_failure: str | None = None,
+        allow_worker_reuse: bool = False,
     ) -> dict | None:
         config = watch["config"]
         if (
@@ -2347,6 +2371,7 @@ class PiAdapter:
                     generate,
                     previous_failure,
                     on_repair=repairing,
+                    allow_worker_reuse=allow_worker_reuse,
                 )
                 status = {
                     "preflight_ready": "completed",
@@ -2361,6 +2386,8 @@ class PiAdapter:
                         reason = f"preflight_repaired_{repair}"
                     elif status == "failed" and reason == "script_validation_failed":
                         reason = "preflight_repair_exhausted"
+                elif status == "completed" and result.get("reused_attempt"):
+                    reason = "preflight_worker_revalidated"
                 elif status == "completed" and result.get("generation_retries"):
                     reason = "preflight_generation_retried"
                 await asyncio.to_thread(
@@ -2422,7 +2449,10 @@ class PiAdapter:
         if any(
             row["training_run"] == watch["training_run"]
             and row["node"] == watch["config"]["node_id"]
-            and (row["receipt"].get("run_id") or row["status"] == "failed")
+            and (
+                row["receipt"].get("run_id")
+                or (row["status"] == "failed" and not preparation_failed(row))
+            )
             for row in rows
         ):
             return
@@ -2460,13 +2490,17 @@ class PiAdapter:
             raise ValueError(
                 "Checkpoint watch does not match the accepted training graph"
             )
-        if not terminal:
+
+        async def warm_preflight() -> None:
             try:
                 await self._warm_checkpoint_preflight(session, ledger, watch, storage)
             except Exception as error:
                 logger.warning(
                     "Checkpoint preflight inputs deferred: %s", type(error).__name__
                 )
+
+        if not terminal:
+            await warm_preflight()
         if status in {"pending", "queued"}:
             return []
         steps = await asyncio.to_thread(checkpoint_steps, storage, watch["directory"])
@@ -2481,9 +2515,10 @@ class PiAdapter:
                 watch["project"],
                 watch["route"],
             )
+            registered = latest_watch_attempts(watch, rows)
             submitted = {
                 step: row
-                for step, row in latest_watch_attempts(watch, rows).items()
+                for step, row in registered.items()
                 if row["receipt"].get("run_id")
                 and row["receipt"].get("phase")
                 in {"submitted", "waiting_report", "report_ready"}
@@ -2492,17 +2527,44 @@ class PiAdapter:
                 steps = steps.difference(submitted)
                 if not steps:
                     return []
+            elif not submitted and steps.difference(registered):
+                # A restarted Watch may first see the training graph after
+                # completion. Overlap the CPU probe with remaining merges.
+                await warm_preflight()
             elif (
                 steps == observed_steps
-                and steps <= submitted.keys()
-                and any(submitted[step]["status"] != "completed" for step in steps)
+                and steps <= registered.keys()
+                and any(row["status"] != "completed" for row in submitted.values())
+                and all(
+                    step in submitted
+                    or (
+                        registered[step]["status"] == "waiting"
+                        and registered[step]["receipt"].get("reason")
+                        == "awaiting_checkpoint_script_verification"
+                        and registered[step]["receipt"].get("pilot_step") in submitted
+                    )
+                    for step in steps
+                )
             ):
-                # The directory is unchanged and every saved model already has
-                # a Run. A new/missing step or the last report forces a full
-                # scan before selection, even if a report arrives during I/O.
+                # Each step already has a Run or is waiting for that pilot.
+                # A new/missing step or the last report forces a full scan
+                # before selection, even if a report arrives during I/O.
                 _, criteria = await self._checkpoint_watch_with_criteria(session, watch)
                 if criteria and isinstance(reference := criteria.get("baseline"), dict):
                     self._prepare_init_replay(session, watch, reference, rows, steps)
+                if (
+                    session.comparison_candidates
+                    and (watch["training_run"], watch["config"]["node_id"])
+                    not in session.comparison_drafts
+                    and all(
+                        registered[n]["status"] == "completed"
+                        or registered[n]["id"] in session.comparison_candidates
+                        for n in steps
+                    )
+                ):
+                    await self._summarize_checkpoint_watch(
+                        session, ledger, watch, storage, steps, draft_only=True
+                    )
                 return []
         if steps and producer.kind == "lora" and session.preflights:
             self._queue_template_warmup(
@@ -2538,39 +2600,16 @@ class PiAdapter:
             )
 
             def scan(sdk: PyroMindAPIClient) -> list[str]:
-                # One per-scan lookup per accepted merge, including the poll
-                # which observes success and validates the output model.
-                lookup = cache(sdk.studio.get_task)
-                ready_to_scan = {
-                    step
-                    for step in steps
-                    if not checkpoint_merge_pending(
-                        actor,
-                        receipts,
-                        task_id,
-                        f"{watch['directory']}/checkpoint-{step}",
-                        lookup,
-                    )
-                }
-                return refresh_watch(
+                return refresh_checkpoint_adapters(
+                    sdk,
+                    actor,
+                    storage,
+                    receipts,
+                    producer,
                     ledger,
                     watch,
-                    storage,
-                    producer=producer,
-                    steps=ready_to_scan,
-                    prepare_adapter=lambda checkpoint, _step: (
-                        prepare_checkpoint_adapter(
-                            sdk,
-                            actor,
-                            storage,
-                            receipts,
-                            producer,
-                            training_task=task_id,
-                            checkpoint=checkpoint,
-                            lookup=lookup,
-                            gpu_product=watch["config"]["gpu_product"],
-                        )
-                    ),
+                    training_task=task_id,
+                    steps=steps,
                 )
 
             with client:
@@ -2693,6 +2732,8 @@ class PiAdapter:
         watch: dict,
         storage: EvaluationStorage,
         steps: set[int],
+        *,
+        draft_only: bool = False,
     ) -> None:
         observed_at_ns = time.time_ns()
         claim_started = StageTimestamp.now()
@@ -2724,7 +2765,23 @@ class PiAdapter:
                 },
             }
         watch = comparison_watch(watch, rows, steps)
-        reports = comparison_evidence(watch, rows, steps) if steps else []
+        scope = (watch["training_run"], watch["config"]["node_id"])
+        pending_inputs: dict[str, dict] = {}
+        if draft_only:
+            if previous or scope in session.comparison_drafts:
+                return
+            pending_inputs = {
+                row["id"]: session.comparison_candidates[row["id"]]
+                for row in rows
+                if row["id"] in session.comparison_candidates
+                and row["step"] in steps
+                and row["training_run"] == scope[0]
+            }
+            reports = verified_comparison_inputs(watch, rows, steps, pending_inputs)
+            if not reports:
+                return
+        else:
+            reports = comparison_evidence(watch, rows, steps) if steps else []
         if reports is None:
             if criteria and isinstance(reference := criteria.get("baseline"), dict):
                 self._prepare_init_replay(
@@ -2816,6 +2873,8 @@ class PiAdapter:
                     baseline = previous["baseline"]
             if frozen_reward and baseline is None:
                 error = "基模与 checkpoint 的固定验证集或冻结 Reward 不一致，请复核。"
+        if draft_only and (error or not fallback_ranking):
+            return
         if error:
             # Preserve a published historical comparison until a new attempt exists.
             if (
@@ -2923,6 +2982,115 @@ class PiAdapter:
         ):
             record_reuse()
             return
+        if draft_only:
+            # The model has no write tools. Never acquire a publication
+            # lease, materialize a comparison, or notify the main turn here.
+            def still_publishing() -> bool:
+                return all(
+                    session.comparison_candidates.get(key) is value
+                    for key, value in pending_inputs.items()
+                )
+
+            if not still_publishing() or not await asyncio.to_thread(
+                ledger.reserve_summary_draft, watch, observation_key
+            ):
+                return
+            if not still_publishing():
+                await asyncio.to_thread(
+                    ledger.cancel_unstarted_draft, watch, observation_key
+                )
+                return
+
+            async def analyze() -> JsonObject | None:
+                try:
+                    with (
+                        self.stage_report_work(
+                            session.session_id,
+                            watch["project"],
+                            None,
+                            scope[1],
+                            "Analysis",
+                            "checkpoint_summary",
+                            claim_started,
+                            job_id=digest("draft:" + observation_key),
+                            run_id=scope[0],
+                            evidence_key=observation_key,
+                        ),
+                        stage_step("checkpoint.draft") as details,
+                    ):
+                        details["candidate_count"] = len(reports)
+                        async with asyncio.timeout(60):
+                            result = await self._stage_runner(
+                                session.session_id,
+                                "checkpoint_summary",
+                                evidence,
+                                session.context,
+                                deny,
+                                "stage_analysis",
+                                observation_key=observation_key,
+                                checkpoint_scope=(watch["project"], scope[1]),
+                                checkpoint_model_deadline_ms=55_000,
+                            )
+                        details["outcome"] = "drafted"
+                        return result
+                except Exception as exc:
+                    if isinstance(exc, StageAnalysisModelError) and exc.retryable:
+                        delay = max(30.0, (exc.retry_after_ms or 0) / 1000)
+                        retry_at = time.time() + delay
+                        try:
+                            await asyncio.to_thread(
+                                ledger.defer_summary_draft,
+                                watch,
+                                observation_key,
+                                retry_at,
+                            )
+                        except Exception as error:
+                            # Keep the original deadline across a transient store
+                            # failure. A failed task.result() would poison every scan.
+                            session.comparison_drafts[scope].pending_retry_at = retry_at
+                            logger.warning(
+                                "Comparison backoff not persisted: %s",
+                                type(error).__name__,
+                            )
+                    logger.warning(
+                        "Comparison draft unavailable: %s", type(exc).__name__
+                    )
+                    return None
+                finally:
+                    session.checkpoint_wakeup.set()
+
+            session.comparison_drafts[scope] = _ComparisonDraft(
+                observation_key, frozenset(attempt_ids), asyncio.create_task(analyze())
+            )
+            return
+
+        # This invocation follows the full terminal scan. Only the exact
+        # published reports, baseline, criteria and ordering can reuse a draft.
+        draft = session.comparison_drafts.get(scope)
+        if (
+            draft
+            and draft.key == observation_key
+            and draft.pending_retry_at is not None
+        ):
+            # Retry only persistence, before claiming any more provider work.
+            if draft.pending_retry_at > time.time():
+                await asyncio.to_thread(
+                    ledger.defer_summary_draft, watch, draft.key, draft.pending_retry_at
+                )
+            draft.pending_retry_at = None
+        candidate = None
+        if (
+            draft
+            and not draft.discarded
+            and draft.key == observation_key
+            and verified_comparison_inputs(watch, rows, steps) == reports
+        ):
+            if not draft.task.done():
+                # The completion callback wakes a fresh scan without keeping
+                # a database lease or trusting this snapshot while waiting.
+                return
+            if not draft.task.cancelled():
+                candidate = draft.task.result()
         claim = await asyncio.to_thread(
             ledger.claim_summary, watch, observation_key, observed_at_ns
         )
@@ -2957,21 +3125,29 @@ class PiAdapter:
                 StageTimestamp.now(),
                 {
                     "outcome": "scheduled",
-                    "claim_mode": "sqlite_generation",
+                    "claim_mode": "verified_draft"
+                    if claim.draft_reserved and candidate is not None
+                    else "sqlite_generation",
                     "lookup_key": lookup_key,
                     "reuse_count": 0,
                 },
             )
             retry_reason = None
             failure_code = "checkpoint_summary_budget_exhausted"
+            use_draft = False
             receipt: dict | None = None
             while True:
                 remaining = claim.budget_until - time.time()
                 model_deadline_ms = min(180_000, int((remaining - 20) * 1000))
                 if model_deadline_ms <= 0:
                     break
-                attempt = await asyncio.to_thread(
-                    ledger.reserve_summary_attempt, watch, claim, model_deadline_ms
+                use_draft = claim.draft_reserved and candidate is not None
+                attempt = (
+                    1
+                    if use_draft
+                    else await asyncio.to_thread(
+                        ledger.reserve_summary_attempt, watch, claim, model_deadline_ms
+                    )
                 )
                 if attempt is None:
                     break
@@ -2979,17 +3155,23 @@ class PiAdapter:
                     work.attempt_index = attempt
                     work.retry_reason = retry_reason
                 try:
-                    result = await self._stage_runner(
-                        session.session_id,
-                        "checkpoint_summary",
-                        evidence,
-                        session.context,
-                        deny,
-                        "stage_analysis",
-                        observation_key=observation_key,
-                        checkpoint_scope=(watch["project"], watch["config"]["node_id"]),
-                        checkpoint_model_deadline_ms=model_deadline_ms,
-                    )
+                    if use_draft and candidate is not None:
+                        result, candidate = candidate, None
+                    else:
+                        result = await self._stage_runner(
+                            session.session_id,
+                            "checkpoint_summary",
+                            evidence,
+                            session.context,
+                            deny,
+                            "stage_analysis",
+                            observation_key=observation_key,
+                            checkpoint_scope=(
+                                watch["project"],
+                                watch["config"]["node_id"],
+                            ),
+                            checkpoint_model_deadline_ms=model_deadline_ms,
+                        )
                 except StageAnalysisModelError as exc:
                     failure_code = exc.reason
                     if exc.reason == "invalid_response" and attempt < 2:
@@ -3104,6 +3286,7 @@ class PiAdapter:
                     selected = receipt.get("selected_step")
                     if type(selected) is int:
                         published["selected_step"] = selected
+                    published["draft_used"] = use_draft
                     published["candidate_count"] = len(reports)
                     published["failed_step_count"] = sum(
                         report.get("status") == "failed" for report in reports
@@ -3116,6 +3299,62 @@ class PiAdapter:
             self._checkpoint_eval_changed(
                 session.session_id, None if failed else session.context
             )
+
+    def _unsubmitted_version_retry(
+        self, session: _PiSession, row: dict, project: str, route: str
+    ) -> bool:
+        """Require the original failed binding and absence of both receipt keys."""
+        return can_repair_evaluation(row) and self._local_submission_absent(
+            session, row, project, route, require_missing=True
+        )
+
+    def _local_submission_absent(
+        self,
+        session: _PiSession,
+        row: dict,
+        project: str,
+        route: str,
+        *,
+        require_missing: bool = False,
+    ) -> bool:
+        """Check both receipt keys using the earlier attempt's exact binding."""
+        if not row.get("config"):
+            return False
+        try:
+            request = CheckpointEvalRequest.model_validate(row["config"])
+            scope = json.dumps(
+                [session.context.user_id, session.session_id, project, route]
+            )
+            recipe = checkpoint_evaluation_storage_root(
+                scope, request, session.session_id
+            ).rsplit("/", 1)[-1]
+            root = (
+                self._conversation_root / ".platform-eval" / session.session_id / recipe
+            )
+            for cluster in (route, None):
+                key = checkpoint_receipt_key(
+                    recipe, request.model_copy(update={"expected_cluster": cluster})
+                )
+                path = root / f"{key}.json"
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                # Version mismatches predate any receipt. Other pending attempts
+                # can have a local wait recorded before the first platform POST.
+                if require_missing or path.is_symlink() or not path.is_file():
+                    return False
+                local = json.loads(path.read_bytes())
+                if not isinstance(local, dict) or has_submission_evidence(local):
+                    return False
+                if local.get("phase") != "waiting_submission" and not (
+                    local.get("status") == "waiting"
+                    and local.get("reason") == "gpu_unavailable"
+                ):
+                    return False
+        except (OSError, ValueError):
+            return False
+        return True
 
     def _checkpoint_evaluation_work(
         self,
@@ -3826,6 +4065,13 @@ class PiAdapter:
                     )
                 [saved] = matches
             repairable = saved["kind"] == "checkpoint" and can_repair_evaluation(saved)
+            if (
+                repairable
+                and saved["receipt"].get("failure_category") == "script_binding"
+            ):
+                repairable = self._unsubmitted_version_retry(
+                    session, saved, project, route
+                )
             superseded = repairable and self._superseded_attempt(saved, rows)
             if request.operation == "retry":
                 if not repairable:
@@ -3990,36 +4236,24 @@ class PiAdapter:
                 project,
                 route,
             )
-            recorded = work.read()
-            legacy_receipt = legacy.read()
-            if not recorded.get("run_id") and (
-                legacy_receipt.get("run_id")
-                or (not recorded.get("job_id") and legacy_receipt.get("job_id"))
-                or (not recorded.get("phase") and legacy_receipt.get("phase"))
-            ):
-                work = legacy
-                recorded = legacy_receipt
-            if (
-                request.operation == "inspect"
-                and not recorded.get("run_id")
-                and saved is not None
-                and saved["receipt"].get("run_id")
-            ):
-                return {
-                    **saved["receipt"],
-                    "attempt_id": saved["id"],
-                    "receipt_source": "database_fallback",
-                    "local_receipt_missing": True,
-                }
+            copies = [(work, work.read()), (legacy, legacy.read())]
+            copies.sort(
+                key=lambda pair: (
+                    bool(pair[1].get("run_id")),
+                    bool(pair[1].get("job_id")),
+                    pair[1].get("phase") == "creating_run",
+                    pair[1].get("phase") == "creating_job",
+                    bool(pair[1].get("phase")),
+                ),
+                reverse=True,
+            )
+            work, recorded = copies[0]
             managed_watch = (
                 scoring_watch if request.model_path == request.checkpoint else None
             )
             repair_from = None
-            if (
-                request.operation == "submit"
-                and request.attempt > 1
-                and not recorded.get("script_sha256")
-            ):
+            allow_worker_reuse = False
+            if request.operation == "submit" and request.attempt > 1:
                 excluded = {"operation", "expected_cluster"}
                 if request.inference_mode == "local":
                     # Local Eval resolves the model from the served model path.
@@ -4030,30 +4264,60 @@ class PiAdapter:
                     session.context.user_id, session.session_id, project, route
                 ):
                     if (
-                        can_repair_evaluation(
-                            earlier, model_preparation=bool(managed_watch)
+                        earlier["training_run"] != request.training_run
+                        or earlier["node"] != request.node_id
+                        or earlier["kind"] != request.kind
+                        or earlier["checkpoint"] != request.checkpoint
+                        or earlier["attempt"] >= request.attempt
+                    ):
+                        continue
+                    # The local write-ahead receipt may outlive a crashed
+                    # submitter's lease before SQLite learns about its Job/Run.
+                    if (
+                        request.kind == "checkpoint"
+                        and earlier["status"] not in {"completed", "failed"}
+                        and not self._local_submission_absent(
+                            session, earlier, project, route
                         )
-                        and earlier["training_run"] == request.training_run
-                        and earlier["node"] == request.node_id
-                        and earlier["kind"] == request.kind
-                        and earlier["checkpoint"] == request.checkpoint
-                        and (
-                            {
-                                key: value
-                                for key, value in earlier["config"].items()
-                                if key not in excluded
-                            }
-                            == previous_config
-                            or matches_evaluation_retry(
-                                earlier,
-                                request.model_dump(
-                                    exclude={"operation", "expected_cluster"}
-                                ),
-                            )
+                    ):
+                        raise ValueError(
+                            "Reconcile prior submission before retrying this checkpoint"
+                        )
+                    if recorded.get("script_sha256") or repair_from is not None:
+                        continue
+                    binding_failure = (
+                        earlier["receipt"].get("failure_category") == "script_binding"
+                        and earlier["receipt"].get("error")
+                        == PREFLIGHT_VERSION_MISMATCH
+                    )
+                    if (
+                        binding_failure
+                        and not recorded
+                        and not self._unsubmitted_version_retry(
+                            session, earlier, project, route
+                        )
+                    ):
+                        raise ValueError(
+                            "Reconcile prior submission before retrying this checkpoint"
+                        )
+                    if can_repair_evaluation(
+                        earlier, model_preparation=bool(managed_watch)
+                    ) and (
+                        {
+                            key: value
+                            for key, value in earlier["config"].items()
+                            if key not in excluded
+                        }
+                        == previous_config
+                        or matches_evaluation_retry(
+                            earlier,
+                            request.model_dump(
+                                exclude={"operation", "expected_cluster"}
+                            ),
                         )
                     ):
                         repair_from = earlier["receipt"]
-                        break
+                        allow_worker_reuse = binding_failure and not recorded
 
             failed_script_sha256 = (
                 str(repair_from.get("script_sha256") or "")
@@ -4069,12 +4333,13 @@ class PiAdapter:
                 else None
             )
 
-            resume_submission = recorded.get("phase") in {
+            submission_phases = {
                 "creating_job",
                 "job_created",
                 "creating_run",
                 "submitted",
             }
+            resume_submission = recorded.get("phase") in submission_phases
             repair_script = None
             # Reconciliation can submit any registered attempt without its transient
             # file path. Reject an invalid repair before it enters the ledger.
@@ -4130,13 +4395,8 @@ class PiAdapter:
                 saved is None or terminal.get("phase") == "failed"
             ):
                 return terminal
-            gate = ScriptGate()
-            if (
-                request.kind == "checkpoint"
-                and request.operation == "submit"
-                and not resume_submission
-                and not recorded.get("run_id")
-            ):
+            attempts: list[dict] = []
+            if saved is None:
                 attempts = await asyncio.to_thread(
                     ledger.attempts,
                     session.context.user_id,
@@ -4145,6 +4405,87 @@ class PiAdapter:
                     route,
                 )
                 current = next(row for row in attempts if row["id"] == attempt_id)
+            else:
+                current = saved
+
+            # A stale job_created file would POST a second Run after the ledger
+            # already entered creating_run. Only resume from matching evidence
+            # at or beyond the last possible platform write.
+            proof = current["receipt"]
+            phase = proof.get("phase")
+            if phase in submission_phases or proof.get("job_id") or proof.get("run_id"):
+
+                def matches_submission(local: dict) -> bool:
+                    return all(
+                        not proof.get(k) or proof[k] == local.get(k)
+                        for k in ("run_id", "job_id", "out_id")
+                    )
+
+                # Check both keys before resuming a Job. Without a ledger Run
+                # ID, a conflicting Run in either cache may already own a GPU.
+                run_phases = {
+                    "creating_run",
+                    "submitted",
+                    "waiting_report",
+                    "report_ready",
+                }
+                conflicting_run = (
+                    request.operation == "submit"
+                    and not proof.get("run_id")
+                    and any(
+                        not matches_submission(local)
+                        and (local.get("run_id") or local.get("phase") in run_phases)
+                        for _, local in copies
+                    )
+                )
+                for work, recorded in copies:
+                    if conflicting_run or not matches_submission(recorded):
+                        continue
+                    if recorded.get("run_id"):
+                        if proof.get("run_id") and request.operation == "submit":
+                            return {**proof, "attempt_id": attempt_id}
+                        break
+                    if phase == "submitted":
+                        continue
+                    if phase == "creating_run" and recorded.get("phase") != phase:
+                        continue
+                    # An older cache must not reinstate an exhausted retry or
+                    # claim an ambiguous POST was never sent.
+                    if recorded.get("phase") == phase and (
+                        (proof.get("job_retried") and not recorded.get("job_retried"))
+                        or (
+                            recorded.get("submission_failure", {}).get("delivery")
+                            == "not_sent"
+                            and proof.get("submission_failure", {}).get("delivery")
+                            != "not_sent"
+                        )
+                    ):
+                        continue
+                    if recorded.get("job_id"):
+                        break
+                    if phase == recorded.get("phase") == "creating_job":
+                        break
+                else:
+                    flag = (
+                        "local_receipt_conflict"
+                        if any(receipt for _, receipt in copies)
+                        else "local_receipt_missing"
+                    )
+                    return {
+                        **proof,
+                        "attempt_id": attempt_id,
+                        "receipt_source": "database_fallback",
+                        flag: True,
+                    }
+                resume_submission = True
+
+            gate = ScriptGate()
+            if (
+                request.kind == "checkpoint"
+                and request.operation == "submit"
+                and not resume_submission
+                and not recorded.get("run_id")
+            ):
                 gate = checkpoint_gate(
                     attempts, current, repair=repair_script is not None
                 )
@@ -4203,8 +4544,15 @@ class PiAdapter:
                         future.cancel()
                         return set()
 
+                def offer_scores(metrics: dict) -> None:
+                    session.comparison_candidates[attempt_id] = metrics
+                    session.checkpoint_wakeup.set()
+
                 def update_progress(receipt: dict) -> None:
+                    candidate = receipt.pop("comparison_candidate", None)
                     ledger.record(attempt_id, receipt)
+                    if candidate:
+                        event_loop.call_soon_threadsafe(offer_scores, candidate)
                     if receipt.get("phase") == "waiting_report":
                         # A verified scorer releases every matching checkpoint
                         # before report generation finishes.
@@ -4214,24 +4562,35 @@ class PiAdapter:
                             self._checkpoint_eval_changed, session.session_id, None
                         )
 
-                result = await _eval_sdk_call(
-                    actor,
-                    client,
-                    lambda sdk: work.inspect(
-                        sdk,
-                        status_changed=update_progress,
-                        validate_html=validate_html,
-                        copy_assets=copy_assets,
-                        defer_report=defer_report,
-                    ),
-                    rejected=lambda receipt: (
-                        receipt.get("http_status") == 401
-                        or (receipt.get("platform_html_update_error") or {}).get(
-                            "http_status"
-                        )
-                        == 401
-                    ),
-                )
+                published = False
+                try:
+                    result = await _eval_sdk_call(
+                        actor,
+                        client,
+                        lambda sdk: work.inspect(
+                            sdk,
+                            status_changed=update_progress,
+                            validate_html=validate_html,
+                            copy_assets=copy_assets,
+                            defer_report=defer_report,
+                        ),
+                        rejected=lambda receipt: (
+                            receipt.get("http_status") == 401
+                            or (receipt.get("platform_html_update_error") or {}).get(
+                                "http_status"
+                            )
+                            == 401
+                        ),
+                    )
+                    published = bool(result and result.get("phase") == "report_ready")
+                finally:
+                    if (
+                        session.comparison_candidates.pop(attempt_id, None)
+                        and not published
+                    ):
+                        for draft in session.comparison_drafts.values():
+                            if attempt_id in draft.attempts:
+                                draft.discarded = True
                 if result:
                     ledger.record(attempt_id, result)
                 if (
@@ -4286,6 +4645,7 @@ class PiAdapter:
                     work.storage,
                     attempt=request.attempt,
                     previous_failure=str(repair_from["error"]) if repair_from else None,
+                    allow_worker_reuse=allow_worker_reuse,
                 )
                 if candidate and candidate["phase"] != "preflight_ready":
                     pending = {
@@ -4359,7 +4719,7 @@ class PiAdapter:
                 claim = current_eval_claim.get()
                 if claim and claim[0] == attempt_id:
                     return await dispatch(name, params, use_repair_script)
-                generation = await _claim_eval_attempt(ledger, attempt_id, None)
+                generation = await _claim_eval_attempt(ledger, attempt_id, proof)
                 if not generation:
                     session.eval_wakeup.set()
                     existing = ledger.terminal_receipt(attempt_id) or work.read()
@@ -4426,6 +4786,42 @@ class PiAdapter:
                         ),
                     )
                 except InvalidEvaluationScript as error:
+                    if (
+                        str(error) == PREFLIGHT_VERSION_MISMATCH
+                        and candidate
+                        and scoring_watch
+                        and criteria
+                        and not request.frozen_reward
+                        and not gate.script
+                        and not recorded
+                        and not resume_submission
+                        and not has_submission_evidence(proof)
+                        and await asyncio.to_thread(
+                            reopen_unsubmitted_preflight,
+                            self._conversation_root
+                            / ".platform-eval"
+                            / session.session_id
+                            / "preflight",
+                            scoring_watch,
+                            criteria,
+                            request.attempt,
+                            candidate["script_sha256"],
+                        )
+                    ):
+                        # The worker rejected its binding before any platform
+                        # write. Keep the pilot and its lease identity in place.
+                        session.preflights.pop(
+                            preflight_key(scoring_watch, request.attempt), None
+                        )
+                        retrying = {
+                            "preflight_reopened": True,
+                            "phase": "waiting_submission",
+                            "reason": "preflight_in_progress",
+                            "attempt_id": attempt_id,
+                        }
+                        ledger.record(attempt_id, retrying)
+                        session.eval_wakeup.set()
+                        return retrying
                     if request.frozen_reward or gate.script or preflight:
                         failure: JsonObject = {
                             "phase": "failed",
@@ -5260,6 +5656,34 @@ class PiAdapter:
             timeout=3,
         )
 
+    async def _read_plan_mount(
+        self,
+        session: _PiSession,
+        workspace: AgentWorkspace,
+        *,
+        max_bytes: int,
+        timeout: float,
+    ) -> str | None:
+        reader = RecordedActorReplayReader(
+            workspace, max_read_bytes=max_bytes, timeout=timeout
+        )
+        started = time.monotonic()
+        try:
+            data = await asyncio.to_thread(
+                reader.read_mounted_file,
+                str(PurePosixPath(workspace.working_dir) / PLAN_PATH),
+            )
+        except EvaluationStorageMissingError:
+            data = None
+        tool = self._control_tool_context(session)
+        if self._agent_sandbox.recorded_workspace(tool, session.files) is not workspace:
+            raise EvaluationStorageUnavailableError("Workflow plan mount changed.")
+        logger.info(
+            "plan.read source=mount elapsed_ms=%.1f",
+            (time.monotonic() - started) * 1000,
+        )
+        return data.decode("utf-8") if data is not None else None
+
     async def _read_session_workspace_text(
         self,
         session: _PiSession,
@@ -5269,7 +5693,7 @@ class PiAdapter:
     ) -> str | None:
         if (
             self._terminal_backend == "sandbox"
-            and path == "public_data/workflowPLAN.json"
+            and path == PLAN_PATH
             and isinstance(self._sandbox_for(session), AgentSandboxExecutionManager)
         ):
             # Read the writer's mount without starting a sandbox or caching a
@@ -5277,29 +5701,16 @@ class PiAdapter:
             tool = self._control_tool_context(session)
             workspace = self._agent_sandbox.recorded_workspace(tool, session.files)
             if workspace is not None:
-                reader = RecordedActorReplayReader(
-                    workspace,
-                    max_read_bytes=max_bytes if max_bytes is not None else 1024 * 1024,
-                    timeout=3,
-                )
-                started = time.monotonic()
                 try:
-                    data = await asyncio.to_thread(
-                        reader.read_mounted_file,
-                        str(PurePosixPath(workspace.working_dir) / path),
+                    value = await self._read_plan_mount(
+                        session,
+                        workspace,
+                        max_bytes=max_bytes if max_bytes is not None else 1024 * 1024,
+                        timeout=3,
                     )
-                    if (
-                        self._agent_sandbox.recorded_workspace(tool, session.files)
-                        is workspace
-                    ):
-                        value = data.decode("utf-8")
-                        logger.info(
-                            "plan.read source=mount elapsed_ms=%.1f",
-                            (time.monotonic() - started) * 1000,
-                        )
+                    if value is not None:
                         return value
                 except (
-                    EvaluationStorageMissingError,
                     EvaluationStorageUnavailableError,
                     binascii.Error,
                     UnicodeDecodeError,
@@ -6919,8 +7330,13 @@ class PiAdapter:
                         "training_run": saved["training_run"],
                         "step": saved["step"],
                     }
-            elif can_repair_evaluation(saved) and not self._superseded_attempt(
-                saved, rows
+            elif (
+                can_repair_evaluation(saved)
+                and not self._superseded_attempt(saved, rows)
+                and (
+                    receipt.get("failure_category") != "script_binding"
+                    or self._unsubmitted_version_retry(session, saved, project, route)
+                )
             ):
                 data["retry_request"] = {
                     "operation": "retry",
@@ -7309,10 +7725,60 @@ class PiAdapter:
         if handler is None:
             raise PermissionError("Task updates require an active Project")
 
-        async def read() -> str | None:
-            return await self._read_session_workspace_text(
-                session, PLAN_PATH, max_bytes=PLAN_DOCUMENT_MAX_BYTES
-            )
+        rebound = False
+
+        async def read(deadline: asyncio.Timeout | None = None) -> str | None:
+            nonlocal workspace, rebound
+            if not isinstance(workspace, AgentWorkspace):
+                return await self._read_session_workspace_text(
+                    session, PLAN_PATH, max_bytes=PLAN_DOCUMENT_MAX_BYTES
+                )
+            # A stale Storage revision (including a 404) is unsafe for either
+            # the read/modify/write check or acknowledgement of a successful upload.
+            while True:
+                tool = self._control_tool_context(session)
+                bound = self._agent_sandbox.recorded_workspace(tool, session.files)
+                if bound is workspace:
+                    try:
+                        return await self._read_plan_mount(
+                            session,
+                            workspace,
+                            max_bytes=PLAN_DOCUMENT_MAX_BYTES,
+                            timeout=8,
+                        )
+                    except (EvaluationStorageUnavailableError, TimeoutError):
+                        if workspace.connected:
+                            raise
+                elif workspace.connected:
+                    raise ValueError("Workflow plan mount changed.")
+                if rebound:
+                    raise EvaluationStorageUnavailableError("Plan mount disconnected.")
+                record = session.files.load_sandbox() or {}
+                if (
+                    record.get("sandbox_type") != "agent"
+                    or not record.get("workspace_ready")
+                    or record.get("sandbox_id") != workspace.sandbox_id
+                    or record.get("workspace_path") != workspace.working_dir
+                    or "pending_create" in record
+                    or session.files.load_pending_sandbox_staging() is not None
+                ):
+                    raise ValueError("Workflow plan mount changed.")
+                rebound = True
+                logger.info(
+                    "plan.read reconnect conversation_id=%s after_upload=%s",
+                    session.session_id,
+                    deadline is not None,
+                )
+                if deadline is not None and (end := deadline.when()) is not None:
+                    deadline.reschedule(end + 8)
+                replacement = await self._workspace(session)
+                if (
+                    not isinstance(replacement, AgentWorkspace)
+                    or replacement.sandbox_id != workspace.sandbox_id
+                    or replacement.working_dir != workspace.working_dir
+                ):
+                    raise ValueError("Workflow plan mount changed.")
+                workspace = replacement
 
         async with session.submission_lock:
             workspace = await self._workspace(session)
@@ -7326,23 +7792,28 @@ class PiAdapter:
                 await asyncio.to_thread(
                     _write_workspace_text, workspace, Path(PLAN_PATH), content
                 )
-                # The writer's mount can detach during verification. Its
-                # Storage fallback may briefly return the pre-write revision.
-                # Retry reads only, never replay a successful upload.
+                # Retry reads only, never replay a successful upload. Bound
+                # Agent verification including I/O, allowing one reconnect.
+                agent = isinstance(workspace, AgentWorkspace)
                 until = time.monotonic() + 12
-                for delay in (0, 0.25, 1, 2, 4):
-                    if delay:
-                        if time.monotonic() + delay >= until:
-                            break
-                        await asyncio.sleep(delay)
-                    observed = await read()
-                    if observed == content:
-                        return result
-                    if observed is not None and observed != original:
-                        raise ValueError(
-                            "Workflow plan changed after the update. "
-                            "Read the latest plan before continuing."
-                        )
+                try:
+                    async with asyncio.timeout(12 if agent else None) as deadline:
+                        for delay in (0, 0.25, 1, 2, 4):
+                            if delay:
+                                if not agent and time.monotonic() + delay >= until:
+                                    break
+                                await asyncio.sleep(delay)
+                            observed = await read(deadline)
+                            if observed == content:
+                                return result
+                            if observed is not None and observed != original:
+                                raise ValueError(
+                                    "Workflow plan changed after the update. "
+                                    "Read the latest plan before continuing."
+                                )
+                except (EvaluationStorageUnavailableError, TimeoutError):
+                    if not agent:
+                        raise
                 raise ValueError(
                     "Task write returned success but the new revision is not "
                     "visible yet. Read the plan before any further update."

@@ -8,7 +8,7 @@ import { observationParent, observationRunKind, redact } from "./recorder.js";
 
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { LangfuseSpanProcessor } from "@langfuse/otel";
 import {
@@ -29,7 +29,6 @@ const ROOT_OBSERVATION_NAME = "Conversational Turn";
 const SUBAGENT_ROOT_OBSERVATION_NAME = "Subagent Turn";
 const TRACE_NAME = "Pi Turn";
 const GENERATION_PREFIX = "LLM Call";
-const TOOL_PREFIX = "Tool:";
 const COMPACTION_OBSERVATION_NAME = "Compaction";
 const BRANCH_SUMMARY_OBSERVATION_NAME = "Branch Summary";
 const TOOL_USAGE_OBSERVATION_NAME = "Tool LLM Usage";
@@ -725,27 +724,28 @@ export default function (
     return {
       traceContext: {trace_id: traceId, parent_span_id: spanId, trace_name: workflow?.name},
       async diagnose(role, work) {
-        const tool = root.startObservation(label ? stageName(label.stage_kind, "Diagnose Platform Failure") : "Workflow failure diagnosis", {
+        // This automatic callback dispatch can reuse a diagnosis without calling any tool.
+        const dispatch = root.startObservation(label ? stageName(label.stage_kind, "Diagnose Platform Failure") : "Workflow failure diagnosis", {
           input: callback,
           metadata: {subagent_role: role, task_id: details.task_id},
-        }, {asType: "tool"});
-        const diagnosisSpanId = tool.otelSpan.spanContext().spanId;
-        publishParentContext(tool, recorder.conversationId, label?.stage_kind);
+        }, {asType: "span"});
+        const diagnosisSpanId = dispatch.otelSpan.spanContext().spanId;
+        publishParentContext(dispatch, recorder.conversationId, label?.stage_kind);
         try {
           const result = await work();
           diagnosisStatus = result.status;
-          tool.update({
+          dispatch.update({
             output: {status: result.status},
             ...(result.status === "unavailable" ? {level: "WARNING", statusMessage: "Diagnosis unavailable"} : {}),
           });
           return result;
         } catch (error) {
           diagnosisStatus = "error";
-          tool.update({output: {status: "interrupted"}, level: "ERROR", statusMessage: "Diagnosis interrupted"});
+          dispatch.update({output: {status: "interrupted"}, level: "ERROR", statusMessage: "Diagnosis interrupted"});
           throw error;
         } finally {
           if (process.env[ENV_PARENT_SPAN_ID] === diagnosisSpanId) withdrawParentContext();
-          tool.end();
+          dispatch.end();
         }
       },
       finish(status) {
@@ -1018,7 +1018,8 @@ export default function (
     const action = state.stage && toolLabel(state.stage, event.toolName, redactedArgs);
     state.toolsStarted++;
     const obs = observe(() => root.startObservation(
-      action?.name ?? `${TOOL_PREFIX} ${event.toolName}${typeof redactedArgs.path === "string" ? ` ${basename(redactedArgs.path).slice(0, 100)}` : ""}`,
+      // Keep the native identifier for tracing and host deduplication, regardless of stage.
+      event.toolName,
       {
         input: action && (!input || serializedArgs === "{}") ? { operation: action.name } : input,
         metadata: {
@@ -1031,7 +1032,7 @@ export default function (
       { asType: "tool" },
     ));
     state.openTools.set(event.toolCallId, { obs, name: event.toolName, startedAt: new Date() });
-    recorder?.toolStarted(event.toolCallId, obs, action?.name);
+    recorder?.toolStarted(event.toolCallId, obs, event.toolName);
   });
 
   pi.on("tool_execution_end", (event, ctx) => {

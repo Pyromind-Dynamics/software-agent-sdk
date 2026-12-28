@@ -30,6 +30,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
    Init 采用 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示)，优先复用项目布局或内置模板，缺少合适布局才编写。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
    `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
+   `stage_prediction_init` 返回字典。只需打印一次，按键读取 `result["workflow_path"]`、`result["name"]` 和 `result["replay_declaration_path"]`。若路径已经打印，直接沿用这份工作流，无需重新暂存。
 5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。通过后在单独的 platform 终端执行下例，使用校验回执路径和上一步 replay_declaration_path。sdk_local 无凭证。初次提交前不探测空回执或 SDK 源码。
    `import os, json`
    `from pyromind_sdk import PyroMindAPIClient`

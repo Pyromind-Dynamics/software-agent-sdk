@@ -3,8 +3,11 @@
 import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
+from time import perf_counter
 from uuid import NAMESPACE_URL, uuid5
 
 from filelock import FileLock
@@ -24,10 +27,13 @@ from pyromind_common.platform.workflows import (
     studio_task_request,
 )
 from pyromind_runtime.application.checkpoint_ready import (
+    AdapterReads,
     CheckpointMergeFailed,
     complete_model,
+    refresh_watch,
 )
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
@@ -45,6 +51,116 @@ class _BaseModelFiles:
             raise FileNotFoundError(path) from None
 
 
+@dataclass(frozen=True)
+class _MergeProbe:
+    key: str
+    task_id: str
+    start: float
+    lookup_ms: int
+    inputs: AdapterReads
+    output: dict | None | Exception
+    output_ms: int
+
+    def timings(self, current: dict, ready_at: datetime) -> dict[str, int]:
+        times = {
+            **self.inputs.timings_ms,
+            "status_lookup": self.lookup_ms,
+            "node_output": self.output_ms,
+            "probe_to_ready": round((perf_counter() - self.start) * 1000),
+        }
+        # A successful task can precede the last visible shard by several scans.
+        try:
+            observed = datetime.fromisoformat(current.get("succeeded_observed_at", ""))
+            elapsed = (ready_at - observed).total_seconds()
+        except (ValueError, TypeError, OverflowError):
+            return times
+        if elapsed >= 0:
+            times["observed_to_ready"] = round(elapsed * 1000)
+        # Wall-clock differences across hosts are only meaningful for
+        # timezone-aware timestamps with no apparent negative interval.
+        end = current.get("completed_at") or current.get("finished_at")
+        if isinstance(end, str):
+            try:
+                lag = observed - datetime.fromisoformat(end)
+            except (ValueError, TypeError, OverflowError):
+                return times
+            if lag.total_seconds() >= 0:
+                times["platform_end_to_observed"] = round(lag.total_seconds() * 1000)
+        return times
+
+
+def refresh_checkpoint_adapters(
+    client: PyroMindAPIClient,
+    context: RequestContext,
+    storage: EvaluationStorage,
+    receipt_directory: Path,
+    producer: CheckpointProducer,
+    ledger: CheckpointEvaluationStore,
+    watch: dict,
+    *,
+    training_task: str,
+    steps: set[int],
+) -> list[str]:
+    """Share the Studio task snapshot within one scan, including validation."""
+    lookup = cache(client.studio.get_task)
+    parallel = getattr(storage, "parallel_evaluation_io", False) is True
+    ready_to_scan: set[int] = set()
+    probes: dict[int, _MergeProbe] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for step in sorted(steps):
+            checkpoint = f"{watch['directory'].rstrip('/')}/checkpoint-{step}"
+            key = _merge_key(context, training_task, checkpoint, 1)
+            before = perf_counter()
+            poll = _poll_merge(receipt_directory / f"{key}.json", lookup)
+            if poll.get("status") in {"pending", "running"}:
+                continue
+            ready_to_scan.add(step)
+            if not parallel or poll.get("status") != "succeeded":
+                continue
+            # Only Storage permits concurrent requests. Keep SDK calls on
+            # their owner thread and all validation and writes in step order.
+            start = perf_counter()
+            inputs = AdapterReads.start(
+                pool, storage, checkpoint, _model_path(checkpoint, key)
+            )
+            output_start = perf_counter()
+            try:
+                output = client.studio.get_node_output(poll["task_id"], "1")
+            except Exception as error:
+                # An existing manifest remains authoritative. Propagate the
+                # SDK error only if the native adapter requires this output.
+                output = error
+            probes[step] = _MergeProbe(
+                key=key,
+                task_id=poll["task_id"],
+                start=start,
+                lookup_ms=round((start - before) * 1000),
+                inputs=inputs,
+                output=output,
+                output_ms=round((perf_counter() - output_start) * 1000),
+            )
+        return refresh_watch(
+            ledger,
+            watch,
+            storage,
+            producer=producer,
+            steps=ready_to_scan,
+            read_ahead={step: probe.inputs for step, probe in probes.items()},
+            prepare_adapter=lambda checkpoint, step: prepare_checkpoint_adapter(
+                client,
+                context,
+                storage,
+                receipt_directory,
+                producer,
+                training_task=training_task,
+                checkpoint=checkpoint,
+                lookup=lookup,
+                gpu_product=watch["config"]["gpu_product"],
+                probe=probes.get(step),
+            ),
+        )
+
+
 def _merge_key(
     context: RequestContext, training_task: str, checkpoint: str, attempt: int
 ) -> str:
@@ -58,6 +174,8 @@ def _merge_key(
 
 def _merge_status(state: dict, task_id: str, task: TrainingTaskResponse) -> dict:
     # Separate platform timestamps from the host's observation window.
+    if getattr(task, "task_id", task_id) != task_id:
+        return {**state, "status": "unknown"}
     current = {
         **state,
         "task_id": task_id,
@@ -82,21 +200,31 @@ def checkpoint_merge_pending(
 ) -> bool:
     """Skip remote file probes only while the recorded first merge is active."""
     key = _merge_key(context, training_task, checkpoint, 1)
-    receipt = receipt_directory / f"{key}.json"
+    poll = _poll_merge(receipt_directory / f"{key}.json", lookup)
+    return poll.get("status") in {"pending", "running"}
+
+
+def _poll_merge(receipt: Path, lookup: Callable[[str], TrainingTaskResponse]) -> dict:
     if not receipt.is_file():
-        return False
+        return {}
     with FileLock(str(receipt) + ".lock"):
         state = json.loads(receipt.read_bytes())
         task_id = state.get("task_id")
         if not task_id or state.get("ready") or state.get("failed"):
-            return False
+            return {}
         current = _merge_status(state, task_id, lookup(task_id))
-        if current["status"] not in {"pending", "running"}:
-            # Terminal and unknown states always take the full validation path.
-            return False
-        if current != state:
+        if current["status"] == "succeeded" and "succeeded_observed_at" not in current:
+            current["succeeded_observed_at"] = datetime.now(UTC).isoformat()
+        if (
+            current["status"] in {"pending", "running", "succeeded"}
+            and current != state
+        ):
             write_receipt(receipt, current)
-        return True
+        return current
+
+
+def _model_path(checkpoint: str, key: str) -> str:
+    return f"{checkpoint}/merged-model-{key[:12]}"
 
 
 def prepare_checkpoint_adapter(
@@ -111,14 +239,21 @@ def prepare_checkpoint_adapter(
     gpu_product: str,
     attempt: int = 1,
     lookup: Callable[[str], TrainingTaskResponse] | None = None,
+    probe: _MergeProbe | None = None,
 ) -> str | None:
     key = _merge_key(context, training_task, checkpoint, attempt)
     name = f"echomind-lora-merge-{key[:24]}"
-    model = f"{checkpoint}/merged-model-{key[:12]}"
+    model = _model_path(checkpoint, key)
     receipt_directory.mkdir(parents=True, exist_ok=True)
     receipt = receipt_directory / f"{key}.json"
     with FileLock(str(receipt) + ".lock"):
         state = json.loads(receipt.read_text()) if receipt.exists() else {}
+        if probe is not None and (
+            probe.key != key or probe.task_id != state.get("task_id")
+        ):
+            # A changed receipt invalidates all speculative reads, and must
+            # never turn a verification pass into another GPU submission.
+            return None
         if state.get("ready"):
             return model
         task_id = state.get("task_id")
@@ -133,20 +268,33 @@ def prepare_checkpoint_adapter(
         if not task_id:
             if producer.base_model is None:
                 raise ValueError("LoRA merge requires the verified training base model")
-            model_type = lora_merge_model_type(
-                _BaseModelFiles(storage),
-                producer.base_model,
-                model_type=producer.model_type,
-            )
+            if (
+                producer.model_type is None
+                and getattr(storage, "parallel_evaluation_io", False) is True
+            ):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    loader = pool.submit(
+                        lora_merge_model_type,
+                        _BaseModelFiles(storage),
+                        producer.base_model,
+                    )
+                    node_info = client.studio.get_node_info(names="ModelMergeLoraNode")
+                    model_type = loader.result()
+            else:
+                model_type = lora_merge_model_type(
+                    _BaseModelFiles(storage),
+                    producer.base_model,
+                    model_type=producer.model_type,
+                )
+                node_info = client.studio.get_node_info(names="ModelMergeLoraNode")
+            if "ModelMergeLoraNode" not in node_info:
+                raise CheckpointMergeFailed("LoRA merge node schema is unavailable")
             dsl = (
                 f"merge = ModelMergeLoraNode(id=1, lora_path={checkpoint!r}, "
                 f"model_path={producer.base_model!r}, output_path={model!r}, "
                 f"gpu_count=1, gpu_product={gpu_product!r}, "
                 f"model_type={model_type!r})\n"
             )
-            node_info = client.studio.get_node_info(names="ModelMergeLoraNode")
-            if "ModelMergeLoraNode" not in node_info:
-                raise CheckpointMergeFailed("LoRA merge node schema is unavailable")
             workflow = DslConverter(node_info).from_python(dsl, name=name)
             workflow["id"] = str(uuid5(NAMESPACE_URL, f"pyromind:merge:{key}"))
             valid, _ = validate_workflow(workflow, node_info=node_info)
@@ -184,12 +332,16 @@ def prepare_checkpoint_adapter(
         # The expected destination comes from this checkpoint and the merge
         # key. Never start a storage read at an unverified node-supplied path.
         expected = to_storage_api_path(model)
-        if getattr(storage, "parallel_evaluation_io", False) is True:
+        model_ready = None
+        if probe is not None:
+            if isinstance(probe.output, Exception):
+                raise probe.output
+            output = probe.output
+        elif getattr(storage, "parallel_evaluation_io", False) is True:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 model_ready = pool.submit(complete_model, storage, expected)
                 output = client.studio.get_node_output(task_id, "1")
         else:
-            model_ready = None
             output = client.studio.get_node_output(task_id, "1")
         if not output or str(output.get("exit_code", 0)) != "0":
             return None
@@ -202,7 +354,15 @@ def prepare_checkpoint_adapter(
             return None
         if to_storage_api_path(outputs[0]) != expected:
             return None
-        if not (
+        if probe is not None:
+            if probe.inputs.destination != expected or not probe.inputs.model.result():
+                return None
+            ready_at = datetime.now(UTC)
+            current.update(
+                merge_timings_ms=probe.timings(current, ready_at),
+                ready_at=ready_at.isoformat(),
+            )
+        elif not (
             model_ready.result()
             if model_ready is not None
             else complete_model(storage, expected)

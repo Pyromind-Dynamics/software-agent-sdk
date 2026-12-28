@@ -236,6 +236,7 @@ def test_eval_platform_timings_use_only_the_current_runs_completed_nodes():
         name="private",
         user_id="u",
         status="Succeeded",
+        created_at=stamp(1),
         started_at=stamp(2),
         finished_at=stamp(34),
         nodes=[node("18", 3, 18), node("10", 22, 32)],
@@ -253,9 +254,12 @@ def test_eval_platform_timings_use_only_the_current_runs_completed_nodes():
     client.studio.get_task.return_value = TrainingTaskResponse.model_validate(payload)
     assert read_task_timings(client, receipt, run) == {
         "task": 32000,
+        "created_to_start": 1000,
+        "start_to_node_18": 1000,
         "node_18": 15000,
         "node_10": 10000,
         "node_18_to_10": 4000,
+        "node_10_to_finish": 2000,
         "finish_to_observed": 3812,
     }
     assert client.studio.timeout == 30
@@ -284,8 +288,23 @@ def test_eval_platform_timings_use_only_the_current_runs_completed_nodes():
         )
         assert read_task_timings(client, receipt, run) == {
             "task": 32000,
+            "created_to_start": 1000,
             "finish_to_observed": 3812,
         }
+    for created in (None, stamp(5), stamp(1).removesuffix("Z")):
+        client.studio.get_task.return_value = TrainingTaskResponse(
+            **{**payload, "created_at": created, "nodes": [node("10", 20, 34)]}
+        )
+        assert read_task_timings(client, receipt, run) == {
+            "task": 32000,
+            "node_10": 14000,
+            "node_10_to_finish": 0,
+            "finish_to_observed": 3812,
+        }
+    client.studio.get_task.return_value = TrainingTaskResponse(
+        **{**payload, "nodes": [node("18", 3, 23), node("10", 22, 32)]}
+    )
+    assert "node_18_to_10" not in read_task_timings(client, receipt, run)
     client.studio.get_task.side_effect = PyroMindAPIError("private", status_code=403)
     assert read_task_timings(client, receipt, run) == {}
 
@@ -621,7 +640,7 @@ def test_tokenizer_service_failure_requires_model_preparation(managed):
     assert can_repair_evaluation(row, model_preparation=managed)
 
 
-@pytest.mark.parametrize("mode", ["ok", "mismatch", "unavailable", "deferred"])
+@pytest.mark.parametrize("mode", ["ok", "mismatch", "unavailable", "deferred", "draft"])
 def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
     from threading import Event
 
@@ -650,6 +669,24 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
     storage[prefix + "/predictions.jsonl"] = (
         b'{"id":"b"}' if mode == "mismatch" else b'{"id":"a"}'
     )
+    if mode == "draft":
+        receipt = work.read()
+        receipt["preflight"] = {
+            "references_sha256": "labels",
+            "ranking_order": ["accuracy"],
+        }
+        work.receipt.write_text(json.dumps(receipt))
+        storage[prefix + "/metrics.json"] = json.dumps(
+            {
+                **receipt["preflight"],
+                "prediction_source": "inference",
+                "num_inference_failures": 0,
+                "model_path": request.model_path,
+                "num_samples": 1,
+                "accuracy": 0.7,
+                "dataset_sha256": receipt["dataset_sha256"],
+            }
+        ).encode()
     old = storage.read
     started, proof = Event(), Event()
     browser = Mock(return_value={"engine": "chromium", "sample_count": 1})
@@ -671,8 +708,16 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
             raise PyroMindAPIError("temporary read failure", status_code=503)
         return {"atifs": [{"atif": {"steps": []}}]}
 
+    candidates = []
+
     def status(receipt):
         if receipt.get("scoring_verified"):
+            if "comparison_candidate" in receipt:
+                assert "comparison_candidate" not in work.read()
+                assert not receipt.get("report_path") and not receipt.get(
+                    "aggregate_metrics"
+                )
+                candidates.append(receipt["comparison_candidate"])
             proof.set()
 
     monkeypatch.setattr(storage, "parallel_evaluation_io", True, raising=False)
@@ -686,7 +731,12 @@ def test_checkpoint_read_ahead_waits_for_proof(environment, monkeypatch, mode):
     )
     assert client.evaluations.read_atifs.call_count == (0 if mode == "deferred" else 1)
     assert proof.is_set() == (mode != "mismatch")
-    if mode == "ok":
+    assert "comparison_candidate" not in result
+    assert bool(result.get("scoring_proof", {}).get("complete_aggregate")) == (
+        mode == "draft"
+    )
+    assert candidates == ([result["aggregate_metrics"]] if mode == "draft" else [])
+    if mode in {"ok", "draft"}:
         assert result["phase"] == "report_ready"
         assert result["report_timings_ms"]["atif_read_total"] >= 0
         browser.assert_called_once()

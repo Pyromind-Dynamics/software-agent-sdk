@@ -92,7 +92,17 @@ export function createAskUserTool(
     parameters: spec.inputSchema as TSchema,
     prepareArguments(args: unknown) {
       if (preparationTool) return args;
-      const parsed = decodeObjectArgument(args, "presentation");
+      let parsed = decodeObjectArgument(args, "presentation");
+      if (isRecord(parsed) && Array.isArray(parsed.questions) &&
+          parsed.questions.some(q => isRecord(q) && "question" in q)) {
+        const questions = parsed.questions.map(q => {
+          // Let schema validation reject ambiguous or malformed questions.
+          if (!isRecord(q) || "prompt" in q || typeof q.question !== "string") return q;
+          const { question, ...fields } = q;
+          return { ...fields, prompt: question };
+        });
+        parsed = { ...parsed, questions };
+      }
       if (!isRecord(parsed) || !isRecord(parsed.presentation)) return parsed;
       const presentation = parsed.presentation;
       if (!Array.isArray(presentation.content)) return parsed;
