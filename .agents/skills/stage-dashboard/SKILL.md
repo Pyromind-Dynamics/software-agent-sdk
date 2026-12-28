@@ -1,7 +1,7 @@
 ---
 name: stage-dashboard
 description: >-
-  为 EchoMind RSI Overview 创建或修订 Dataset、Train、Eval 的动态 HTML 看板。
+  为 EchoMind RSI Overview 创建或修订 Init、Dataset、Train、Eval 的动态 HTML 看板。
   随研发阶段准备和报告交付自动生成，用于实时展示、结果结构变化或看板修订；
   看板是独立展示产物，不负责运行任务、业务报告交付或修改评分规则。
 ---
@@ -12,7 +12,7 @@ description: >-
 
 ## 报告与看板一起产出
 
-整理 Dataset、Train、Eval 报告时，宿主可提供 `presentation`：当前节点上下文、
+整理 Init、Dataset、Train、Eval 报告时，宿主可提供 `presentation`：当前节点上下文、
 SDK catalog、已有模板和可信参考。结合你正在提交的真实报告结构，一起编写 HTML，
 通过 `submit_report` 的可选 `presentation: {html, sdk_version, metrics?}` 返回。
 业务报告与展示是两份产物；HTML 校验失败不会否定已通过的业务报告。
@@ -36,7 +36,7 @@ Cookie、任意文件路径或 URL。无需读文件工具，可信参考正文�
 使用宿主提供的当前阶段可信参考正文，再按 inspect 的真实契约调整：
 
 - Train：`references/train.html`，包含等待态、动态指标和增量曲线。
-- Dataset/Eval：`references/report.html`，包含指标、表格和已有报告的字段展示。
+- Init/Dataset/Eval：`references/report.html`，包含指标、表格和已有报告的字段展示。
 
 参考文件提供展示与数据读取的写法，不是所有 Project 的固定业务模板。
 根据当前数据选择指标、单位、分组和图表；不要把参考字段、示例数值或指标名称
@@ -103,7 +103,14 @@ Train 按游标增量合并并去重；区分 `observation_status` 不可用、�
 隐藏暂停，关闭清理；401/403 停止自动重试。图片替换时调用
 `pyromindReleaseAsset(url)`，不让读图失败遮住报告文本。
 
-## 多 checkpoint 评测与训练进度
+## 基模 Init、多个 checkpoint 与训练进度
+
+Init 以基模为当前查看对象，展示样本数、生成成功和失败数。准备阶段独立完成的
+基模通过 `getReport()` 的 `data.baseline` 提供核验数量，评分指标读取报告或
+`source_role=baseline` 的投影。尚未评分时标明「待评分」，不得把生成成功率
+当成得分或通过率。重评分完成时用当前绑定的评分结果，区分生成总数与计分数量。
+有真实样例与媒体能力时按任务选择输入、参考和预测的对照方式。
+Init 无需 checkpoint 选择器，也不能据此给出训练后提升幅度。
 
 Eval 报告包含多个 checkpoint 或候选时，首屏给出全部候选的关键指标对比，
 同时提供下拉或行选择，切换当前候选的图表、混淆矩阵、详细指标及证据。

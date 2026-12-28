@@ -12,7 +12,7 @@
 
 选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用和角色。准备数据时一并核实输出挂载点的剩余空间。空间不足时保留现有文件，报告可用容量和受阻步骤。已挂载且可读的媒体优先直接引用绝对路径，仅生成新清单，避免为转换字段逐张复制。出现模板图与待检图等配对素材时，先按样本 ID 对照原始标注、正式输入和两侧数据转换规则，核实模型实际接收单图还是图组，避免把辅助图当作独立待检样本。有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-训练计划以本会话已完成的基模 Init 为依据。在用户授权测评且输入、指令、基模足以推理时提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由受托的测评执行者按 [inference-evaluation](../../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
+首次 Init 按 [Eval 报告展示约定](../../inference-evaluation/references/checkpoint-report.md) 检查并复用合适的布局。训练计划以本会话已完成的基模 Init 为依据。在用户授权测评且输入、指令、基模足以推理时提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由受托的测评执行者按 [inference-evaluation](../../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
 用户未指定基模时，合并本轮集群缓存和中心仓候选。用 local 执行 `find /workspace/models/ -name config.json -print`。
 中心仓优先调用 `sdk_query(operation="get_node_info", names=["CloneAndCacheModel"])`，读取 `nodes.CloneAndCacheModel.input.required.model[1].enum`。
@@ -90,6 +90,7 @@ options = EvaluationOptions.model_validate({
 staging = StagingDirectory.mounted(base / "runs" / str(run_id))
 staged = stage_evaluation(
     options, files=LocalFiles(root), staging=staging, run_id=run_id,
+    report_reference_field=None if scored else "answer",
     runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
 )
 print(staged.name, staged.workflow_path.relative_to(root), run_id, staging.storage)

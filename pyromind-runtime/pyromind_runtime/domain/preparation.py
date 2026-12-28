@@ -73,7 +73,25 @@ class BaselineScore(BaselineJob):
     reward_manifest_sha256: str
 
 
+class BaselineReportReceipt(ContractModel):
+    binding: str
+    sha256: str
+    scored: bool
+    revision: int = Field(ge=0)
+
+
+class ProjectReportLayouts(ContractModel):
+    revisions: tuple[str, ...] = ()
+    reports: dict[str, BaselineReportReceipt] = Field(default_factory=dict)
+
+
 class PreparationBaseline(BaselineJob):
+    report_reference_field: str | None = Field(
+        default=None, max_length=256, exclude_if=lambda value: value is None
+    )
+    report_html: str | None = Field(
+        default=None, max_length=12288, exclude_if=lambda value: value is None
+    )
     purpose: Literal["training_plan", "evaluation_only"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

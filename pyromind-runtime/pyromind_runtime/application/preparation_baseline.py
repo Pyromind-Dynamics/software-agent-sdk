@@ -10,9 +10,11 @@ from pathlib import PurePosixPath
 from typing import Any, cast
 from uuid import UUID
 
+from pyromind_common.platform.baseline_report import baseline_layout
 from pyromind_common.platform.credentials import matches_bound_profile_command
 from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
+from pyromind_common.platform.evaluation_html import validate_report_fragment
 from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
 from pyromind_common.platform.workflow_replay import workflow_sha256
@@ -38,6 +40,7 @@ from pyromind_runtime.domain.storage_paths import (
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageMissingError,
+    StorageReader,
 )
 
 
@@ -159,6 +162,11 @@ def verify_baseline(
             if type(mean) in (float, int) and math.isfinite(mean)
             else None,
             "predictions_sha256": digest,
+            "report_html": baseline.report_html
+            or baseline_layout(
+                baseline.request.dataset_mapping,
+                has_media=any(row.get("media") for row in rows),
+            ),
             "sample_ids": tuple(ids),
             "failed_samples": len(rows) - usable,
         }
@@ -381,6 +389,7 @@ def import_sdk_baseline(
             task_id=task_id,
             output_dir=root,
             cluster=cluster,
+            report_html=_init_report_layout(config),
             request=input_,
             purpose="training_plan",
         ),
@@ -405,15 +414,16 @@ def require_frozen_baseline_score(
     return score
 
 
-def verify_baseline_score(
-    baseline: PreparationBaseline, score: BaselineScore, storage: EvaluationStorage
-) -> BaselineScore:
-    batch = json.loads(storage.read(f"{score.output_dir}/batch_result.json"))
+def baseline_score_metrics(
+    baseline: PreparationBaseline, score: BaselineScore, batch: dict
+) -> JsonObject:
     steps = batch.get("steps", [])
     if (
         batch.get("run_id") != score.run_id
         or batch.get("reward_manifest_sha256") != score.reward_manifest_sha256
+        or not isinstance(steps, list)
         or len(steps) != 1
+        or not isinstance(steps[0], dict)
         or steps[0].get("role") != "baseline"
     ):
         raise ValueError(
@@ -421,12 +431,21 @@ def verify_baseline_score(
         )
     metrics = steps[0].get("metrics", {})
     if (
-        metrics.get("source_sha256") != baseline.predictions_sha256
+        not isinstance(metrics, dict)
+        or metrics.get("source_sha256") != baseline.predictions_sha256
         or metrics.get("request_count") != 0
         or metrics.get("completed_scores")
         != baseline.total_samples - baseline.failed_samples
     ):
         raise ValueError("Scoring batch did not reuse the verified predictions")
+    return metrics
+
+
+def verify_baseline_score(
+    baseline: PreparationBaseline, score: BaselineScore, storage: StorageReader
+) -> BaselineScore:
+    batch = json.loads(storage.read(f"{score.output_dir}/batch_result.json"))
+    baseline_score_metrics(baseline, score, batch)
     source = storage.read(f"{baseline.output_dir}/predictions.jsonl")
     if hashlib.sha256(source).hexdigest() != baseline.predictions_sha256:
         raise ValueError("Baseline predictions changed after verification")
@@ -593,6 +612,16 @@ def review_init_submission(
         return None
     graphs = validated_init_graphs(snapshot, origin_run_id=task.run_id)
     return (task.task_id, graphs) if graphs else None
+
+
+def _init_report_layout(definition: dict) -> str | None:
+    layout = definition.get("report_html")
+    if not isinstance(layout, str) or len(layout) > 12288:
+        return None
+    try:
+        return validate_report_fragment(layout)
+    except ValueError:
+        return None
 
 
 def _init_definition(storage: EvaluationStorage, output: str) -> dict:
@@ -783,6 +812,8 @@ def verify_iteration_init(
     baseline = verify_baseline(
         PreparationBaseline(
             run_id=init.run_id,
+            report_html=_init_report_layout(definition),
+            report_reference_field=definition.get("report_reference_field"),
             task_id=receipt.task_id,
             output_dir=output,
             cluster=cluster,
@@ -1123,6 +1154,8 @@ def import_init_receipt(
                 cluster=cluster,
                 output_dir=output,
                 purpose=receipt.get("purpose"),
+                report_html=_init_report_layout(definition),
+                report_reference_field=definition.get("report_reference_field"),
                 request=inputs,
             ),
             storage,

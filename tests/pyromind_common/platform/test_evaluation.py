@@ -347,7 +347,14 @@ def test_staged_evaluation_declares_replay_without_changing_the_validated_graph(
         runtime_dir=Path(__file__).resolve().parents[3]
         / ".agents/skills/inference-evaluation/scripts",
         run_id=run_id,
+        report_html='<div data-eval="prediction"></div>',
+        report_reference_field="display_only_gt",
     )
+    definition = json.loads((local / "evaluation-definition.json").read_bytes())
+    assert definition["report_reference_field"] == "display_only_gt"
+    assert "display_only_gt" not in staged.workflow_path.read_text()
+    assert definition["report_html"] == '<div data-eval="prediction"></div>'
+    assert "data-eval" not in staged.dsl
     graph = DslConverter().from_python(staged.dsl, name=staged.name)
     graph["nodes"].reverse()
     original = deepcopy(graph)

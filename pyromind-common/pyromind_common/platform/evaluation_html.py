@@ -81,6 +81,7 @@ class EvaluationHtml:
     hosted_asset_paths: dict[str, str] = field(default_factory=dict)
     # The report may contain only a preview of the samples in the run manifest.
     scored_sample_count: int | None = None
+    standalone: bool = False
 
 
 class _ReportDocument(HTMLParser):

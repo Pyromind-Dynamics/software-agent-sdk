@@ -79,6 +79,9 @@ data processing and training beyond the local environment. Ask platform_agent
 to check availability, run authorized work, recover jobs or translate an agreed
 design into a workflow. Share the goal, constraints, inputs and evidence needed.
 Let platform_agent load relevant skills on demand.
+Share Eval display preferences with platform_agent before Init or Eval.
+For report layout changes at any stage, request only the presentation
+update. Reuse existing predictions and preserve scoring and published runs.
 
 Preserve the user's goals, constraints and required reviews. Planning alone does
 not authorize execution. Keep human decisions with the user. Use ask_user

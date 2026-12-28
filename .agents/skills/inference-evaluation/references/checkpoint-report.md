@@ -2,7 +2,9 @@
 
 `/evaluations/runs/{id}/atif` 和 `/evaluations/runs/{id}/atifs` 的预览清单最多包含 **50 个 ATIF 文件**。多样本时，`atif_files`（绝对路径）和 `result_atif_paths`（相对输出目录的路径）必须引用同一批文件，每个文件最多 20 MB，合计最多 50 MB。超过上限时只抽样展示。全量样本仍要推理、评分并保存轨迹和预测，`num_samples` 和指标按全量统计。不要因预览超限重提评测。
 
-登记 Watch 时，Main 根据任务目标、真实输入、GT、基模预测和已批准评分项编写一次 `report_html`。将它与 `training_node`、`directory` 一起传入，保留 Init 自动继承。平台为每个 checkpoint 绑定本轮数据，重试及发布后的飞轮复用该布局。任务未变时沿用已有布局。此字段只控制平台评测详情，RSI 侧栏仍由 Stage Report Agent 独立维护。
+Init 和 checkpoint Eval 共用报告布局。首次评测前，按真实输入、GT、预测结构和评分项检查项目已有布局和内置模板。合适就复用，省略 `report_html`。文本可用单轮或多轮模板，图文用多模态模板，定位任务核对图像顺序和坐标尺度。仅预测时分数留空，判分后自动填入。
+
+没有合适布局，或用户在任意阶段提出展示要求时，直接用 write 或 edit 更新当前会话的 `public_data/eval-report-layout.html`，只写下述 HTML 片段。重新打开当前 Init 报告和登记新 Watch 时会读取它。沿用同一 Watch 的各 checkpoint、重试和已发布飞轮保留原布局。只改展示不重跑评测、不改评分规则，不要求用户另行确认。RSI 侧栏看板独立维护。
 
 使用不超过 12,288 字符的闭合 HTML 片段。只写标题、说明、分栏和空数据位置。允许 section、div、h2、h3、p、strong、small、span，class 可为 panel、columns 或 stack。不要传入脚本、样式、事件、链接、图片地址、标识符、真实样本或预填分数。每个 data-eval 只用一次，至少有 prediction 或 comparison。
 
@@ -21,7 +23,7 @@
 <div class="panel" data-eval="scores"></div>
 ```
 
-布局不合法时先修正片段。旧项目、无定制需求的任务可省略此字段，继续用原有查看器。不得为调整展示重复提交训练或评测。
+可用 `pyromind_common.platform.evaluation_html.validate_report_fragment` 校验片段，失败时修正后再保存。
 
 ### 评分与恢复
 

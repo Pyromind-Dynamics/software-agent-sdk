@@ -38,6 +38,13 @@ from pyromind_common.platform.evaluation_jobs import (
     sample_ids_digest,
 )
 from pyromind_common.platform.recipe import dataset_submission_filename
+from pyromind_runtime.application.baseline_reports import (
+    BaselineDocument,
+    BaselineReports,
+    BrowserCheck,
+    report_layout as baseline_report_layout,
+    workspace_layout,
+)
 from pyromind_runtime.application.checkpoint_ready import (
     contains_saved_checkpoints,
     suggested_checkpoint_directory,
@@ -77,6 +84,8 @@ from pyromind_runtime.application.dashboards import (
     dashboard_presentation_issues,
     dashboard_report_documents,
     observation_dashboard_query,
+    preparation_dashboard_report,
+    preparation_dashboard_scope,
     report_dashboard_query,
     research_dashboard_context,
     validated_template,
@@ -716,6 +725,7 @@ class ConversationRuntime:
         experiment_index: ExperimentIndex | None = None,
         train_observer: TrainObserver | None = None,
         dashboard_store: DashboardStore | None = None,
+        baseline_report_validator: BrowserCheck | None = None,
         evaluation_storage_factory: Callable[[RequestContext], EvaluationStorage]
         | None = None,
         observation_storage_factory: Callable[[RequestContext], EvaluationStorage]
@@ -770,6 +780,7 @@ class ConversationRuntime:
         self.versions = versions
         self._experiment_index = experiment_index
         self._evaluation_storage_factory = evaluation_storage_factory
+        self._baseline_reports = BaselineReports(baseline_report_validator)
         self._observation_storage_factory = (
             observation_storage_factory or evaluation_storage_factory
         )
@@ -1634,7 +1645,7 @@ class ConversationRuntime:
                 case_card=card.request,
                 receipt=receipt,
             )
-        await self._save_case_review(owner, current, receipt)
+        await self._save_case_review(owner, current, receipt, context)
         return card
 
     async def _save_case_review(
@@ -1642,6 +1653,7 @@ class ConversationRuntime:
         owner: PlanOwner,
         current: PreparationState,
         receipt: CaseReviewReceipt,
+        context: RequestContext,
         review: RewardReview | None = None,
     ) -> None:
         assert self._preparations and current.baseline
@@ -1685,6 +1697,14 @@ class ConversationRuntime:
                 }
             )
         await self._plan_io(store.save, owner, updated, current.revision)
+        if self._evaluation_storage_factory and updated.baseline:
+            self._baseline_reports.schedule(
+                owner.conversation_id,
+                self._store(owner.conversation_id),
+                context,
+                updated.baseline,
+                self._evaluation_storage_factory(context),
+            )
         self._notify_preparation(owner.conversation_id, "preparation.changed")
 
     async def _stage_reward_review(
@@ -1756,7 +1776,11 @@ class ConversationRuntime:
             verified_studio_entry=True,
         )
         await self._save_case_review(
-            owner, current, receipt, RewardReview(request_id=request_id, bundle=bundle)
+            owner,
+            current,
+            receipt,
+            context,
+            RewardReview(request_id=request_id, bundle=bundle),
         )
         return PreparedUserInput(
             request=card,
@@ -2112,6 +2136,71 @@ class ConversationRuntime:
         ):
             self._queue_verified_preparation(self._store(conversation_id), state)
         return state, policy
+
+    async def baseline_report(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        run_id: str,
+        *,
+        publish: bool = False,
+        preview: bool = False,
+        layout_id: str | None = None,
+    ) -> BaselineDocument:
+        owner = await asyncio.to_thread(
+            self._preparation_owner, conversation_id, context
+        )
+        assert self._preparations is not None
+        state = await self._plan_io(self._preparations.store.get, owner)
+        store = self._store(conversation_id)
+        historical = False
+        if publish or preview:
+            snapshot = await self._load_saved_snapshot(
+                conversation_id, store, context, recover_inputs=False
+            )
+            if snapshot.capabilities.read_only:
+                raise PermissionError("Baseline report is read-only")
+        selected = state.baseline
+        if state.project_id:
+            project = await self._plan_io(self._preparations.store.project, owner)
+            if not project or project.cluster != context.x_cluster:
+                raise PermissionError("Project unavailable")
+            selected = project.baseline
+            if (
+                not publish
+                and not preview
+                and (not selected or selected.run_id != run_id)
+            ):
+                historical = True
+                selected = next(
+                    (
+                        rev.baseline
+                        for rev in reversed(project.plan_history)
+                        if rev.baseline
+                        and rev.baseline.run_id == run_id
+                        and rev.plan_sequence not in project.deleted_rounds
+                    ),
+                    None,
+                )
+        if (
+            not selected
+            or selected.run_id != run_id
+            or selected.cluster != context.x_cluster
+        ):
+            raise FileNotFoundError("No matching baseline")
+        if not self._evaluation_storage_factory or selected.status != "completed":
+            raise ValueError("Baseline not ready")
+        return await self._baseline_reports.document(
+            conversation_id,
+            store,
+            context,
+            selected,
+            self._evaluation_storage_factory(context),
+            publish=publish,
+            preview=preview,
+            layout_id=layout_id,
+            historical=historical,
+        )
 
     async def patch_workflow_plan(
         self, conversation_id: str, context: RequestContext, text: str, update: dict
@@ -2478,6 +2567,9 @@ class ConversationRuntime:
         saved = await self._plan_io(
             self._preparations.store.save, owner, updated, state.revision
         )
+        self._baseline_reports.schedule(
+            owner.conversation_id, store, context, updated.baseline, storage
+        )
         self._notify_preparation(owner.conversation_id, "preparation.changed")
         if (
             saved.baseline
@@ -2569,6 +2661,13 @@ class ConversationRuntime:
                         owner,
                         state.model_copy(update={"baseline": baseline}),
                         state.revision,
+                    )
+                    self._baseline_reports.schedule(
+                        owner.conversation_id,
+                        self._store(owner.conversation_id),
+                        context,
+                        baseline,
+                        storage,
                     )
                     self._notify_preparation(
                         owner.conversation_id, "preparation.changed"
@@ -3269,6 +3368,18 @@ class ConversationRuntime:
                 require_checkpoint_eval=self.checkpoint_evaluations is not None
                 and store.permits_tool("run_checkpoint_eval"),
             )
+            if (
+                (verified_init or verified_score)
+                and updated.baseline
+                and self._evaluation_storage_factory
+            ):
+                self._baseline_reports.schedule(
+                    owner.conversation_id,
+                    store,
+                    context,
+                    updated.baseline,
+                    self._evaluation_storage_factory(context),
+                )
             self._notify_preparation(owner.conversation_id, "project.changed")
         return {
             "phase": "ready",
@@ -5832,6 +5943,33 @@ class ConversationRuntime:
                 return watched_checkpoint_models(watch, attempts, steps)
         return None
 
+    async def _watch_report_layout(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        store: FileProductStore,
+        baseline: PreparationBaseline | None,
+    ) -> JsonObject:
+        if self._evaluation_storage_factory:
+            layout = await asyncio.to_thread(
+                workspace_layout,
+                self._evaluation_storage_factory(context),
+                conversation_id,
+            )
+            if layout:
+                return {"report_html": layout}
+        if (
+            baseline
+            and baseline.status == "completed"
+            and baseline.cluster == context.x_cluster
+        ):
+            return {
+                "report_html": await asyncio.to_thread(
+                    baseline_report_layout, baseline, store
+                )
+            }
+        return {}
+
     async def checkpoint_watch_defaults(
         self, conversation_id: str, context: RequestContext, training_run: str
     ) -> JsonObject:
@@ -5860,6 +5998,9 @@ class ConversationRuntime:
         train, selection = candidates[0]
         path = self._checkpoint_validation_path(snapshot, project, selection)
         return {
+            **await self._watch_report_layout(
+                conversation_id, context, store, project.baseline
+            ),
             "training_node": train,
             "node_id": selection.stage_id,
             **({"sample_data": path} if path else {}),
@@ -5926,6 +6067,9 @@ class ConversationRuntime:
             "training_run": training_run,
             "node_id": stages.pop(),
             "recipe": f"init-{baseline.run_id}",
+            **await self._watch_report_layout(
+                conversation_id, context, store, baseline
+            ),
             "rubric": f"Frozen Project Reward {project.reward_bundle.manifest_digest}",
             "layout": "multimodal"
             if mapping.get("media_field")
@@ -11368,14 +11512,14 @@ class ConversationRuntime:
         snapshot = observation_round(snapshot, project_id, plan_sequence)
         overview = project_observations(snapshot, project_id)
         if not historical and not snapshot.capabilities.read_only:
+            pending_dashboards: list[tuple[DashboardQuery, str]] = []
             for node in overview.nodes:
                 if node.type == "train" or (
-                    node.type in {"dataset", "eval"} and node.report_version_ids
+                    node.type in {"dataset", "eval", "init"} and node.report_version_ids
                 ):
                     query = observation_dashboard_query(snapshot, node)
                     if query is None:
                         continue
-                    key = (conversation_id, node.id)
                     evidence = fingerprint(
                         [
                             overview.config_version,
@@ -11384,11 +11528,20 @@ class ConversationRuntime:
                             node.analysis_report_version_ids,
                         ]
                     )
-                    if self._dashboard_automatic_evidence.get(key) != evidence:
-                        self._dashboard_automatic_evidence[key] = evidence
-                        self._schedule_dashboard_authoring(
-                            conversation_id, query, context
-                        )
+                    pending_dashboards.append((query, evidence))
+            baseline = preparation_dashboard_scope(snapshot, overview)
+            if baseline:
+                pending_dashboards.append(
+                    (
+                        DashboardQuery(project_node_id=baseline.project_node_id),
+                        baseline.config_version,
+                    )
+                )
+            for query, evidence in pending_dashboards:
+                key = (conversation_id, query.project_node_id)
+                if self._dashboard_automatic_evidence.get(key) != evidence:
+                    self._dashboard_automatic_evidence[key] = evidence
+                    self._schedule_dashboard_authoring(conversation_id, query, context)
         policy = snapshot.preparation.policy if snapshot.preparation else None
         if (
             not historical
@@ -11761,7 +11914,12 @@ class ConversationRuntime:
         run: ExperimentExecutionView,
         context: RequestContext,
     ) -> JsonObject | None:
-        if (run.stage_snapshot or {}).get("kind") not in {"dataset", "train", "eval"}:
+        if (run.stage_snapshot or {}).get("kind") not in {
+            "init",
+            "dataset",
+            "train",
+            "eval",
+        }:
             return None
         if (
             not isinstance(
@@ -12175,6 +12333,19 @@ class ConversationRuntime:
                 raise FileNotFoundError("This attempt has no registered report data")
             return bound_report
         assert snapshot is not None
+        if (
+            scope.stage_type == "init"
+            and snapshot.project
+            and (baseline := snapshot.project.baseline)
+            and scope.project_node_id == f"baseline:{baseline.run_id}"
+            and scope.run_id == baseline.run_id
+        ):
+            return await asyncio.to_thread(
+                preparation_dashboard_report,
+                baseline,
+                context,
+                self._observation_storage_factory,
+            )
         report_id = scope.report_version_id
         if report_id is None and scope.run_id:
             selected = next(
@@ -17392,6 +17563,7 @@ class ConversationRuntime:
         for task in scheduling:
             task.cancel()
         await asyncio.gather(*scheduling, return_exceptions=True)
+        await self._baseline_reports.close()
         await self._dashboard_authoring.stop()
         if self._sdk_workflow_archive:
             await self._sdk_workflow_archive.close()

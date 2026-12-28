@@ -44,6 +44,7 @@ from pyromind_common.platform.evaluation_core import (
     read_evaluation_config,
     storage_path,
 )
+from pyromind_common.platform.evaluation_html import validate_report_fragment
 from pyromind_common.platform.paths import to_agent_storage_path
 from pyromind_common.platform.preparation import (
     LocalFiles,
@@ -232,6 +233,8 @@ def stage_prediction_init(
     gpu_product: str,
     gpu_count: int,
     generation: dict[str, Any] | None = None,
+    report_html: str | None = None,
+    report_reference_field: str | None = None,
 ) -> dict[str, str]:
     """Stage one mounted prediction-only Init. No credentials, validation or submit."""
     root = Path.cwd()
@@ -287,6 +290,8 @@ def stage_prediction_init(
         batch = InitImageBatch()
     staged = stage_evaluation(
         options,
+        report_html=report_html,
+        report_reference_field=report_reference_field,
         files=LocalFiles(root),
         staging=staging,
         run_id=run,
@@ -384,6 +389,8 @@ def stage_evaluation(
     run_id: UUID,
     frozen_reward: dict[str, Any] | None = None,
     selection: ValidationSelection | None = None,
+    report_html: str | None = None,
+    report_reference_field: str | None = None,
     _init_batch: InitImageBatch | None = None,
 ) -> StagedEvaluation:
     """Freeze evaluation inputs and write DSL without HTTP validation or submission.
@@ -398,6 +405,19 @@ def stage_evaluation(
     """
     frozen_reward = evaluation_reward_binding(frozen_reward)
     request = options.request()
+    if report_reference_field is not None and (
+        options.operation != "inference"
+        or not isinstance(report_reference_field, str)
+        or not report_reference_field.strip()
+        or len(report_reference_field) > 256
+    ):
+        raise ValueError("Use a single reference column for the Init report")
+    if report_html is not None:
+        if options.operation != "inference" or len(report_html) > 12288:
+            raise ValueError(
+                "An Init report layout requires inference and at most 12288 characters"
+            )
+        report_html = validate_report_fragment(report_html)
     prior = None
     if options.operation == "resume":
         if options.resume_run_id != run_id:
@@ -527,6 +547,12 @@ def stage_evaluation(
             "dataset_config": dataset,
             "evaluation_config": evaluation.model_dump(exclude_none=True),
             "report_spec": report_spec,
+            **({"report_html": report_html} if report_html else {}),
+            **(
+                {"report_reference_field": report_reference_field}
+                if report_reference_field
+                else {}
+            ),
             "input_path": storage_path(request.input_path),
             "cpu": request.cpu,
             "memory": request.memory,

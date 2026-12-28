@@ -18,13 +18,18 @@
     document.body.classList.add("ev-report");
     const summary = document.querySelector(".eval-summary");
     const heading = summary.querySelector(".eval-summary-heading");
-    if (finite(data.step)) add(heading, "b", "Checkpoint " + data.step, "ev-step");
+    if (data.baseline) add(heading, "b", data.unscored ? "基模 · 待评分" : "基模", "ev-step");
+    else if (finite(data.step)) add(heading, "b", "Checkpoint " + data.step, "ev-step");
     const tools = add(summary, "div", "", "ev-tools");
     tools.append(summary.querySelector("label"));
     const metrics = summary.querySelector(".eval-metrics");
     const summaryValues = data.metrics || {};
     for (const [key, label, formatter] of [
       ["num_samples", "全量评测样本", String],
+      ...(data.baseline ? [
+        ["successful_predictions", "预测成功", String],
+        ["failed_predictions", "预测失败", String]
+      ] : []),
       ["mean_overall_score", "综合得分 / 100", points],
       ["pass_rate", "通过率", percent]
     ]) {
@@ -38,7 +43,7 @@
       const score = atif.extra?.eval ?? {};
       const value = score.overall_score ?? score.score;
       const label = finite(score.overall_score) ? points(score.overall_score) + " / 100" :
-        finite(value) ? String(value) : "";
+        finite(value) ? String(value) : data.baseline ? (score.error ? "执行失败" : "待评分") : "";
       select.options[index].textContent = (index + 1) + " / " + reports.length +
         "　" + (atif.trajectory_id || "") + "　" + label;
       return {index, value, failed: score.passed === false};
@@ -97,7 +102,7 @@
   }
 
   let dispose;
-  function draw(view, atif, data) {
+  function draw(view, atif, data, assets) {
     dispose?.();
     dispose = null;
     const score = atif.extra?.eval || {};
@@ -106,10 +111,18 @@
     const prediction = textContent(messages.findLast(m => ["assistant", "agent"].includes(m.role ?? m.source)));
     const inputs = messages.filter(m => (m.role ?? m.source) === "user");
     const images = inputs.flatMap(m => m.content ?? m.message)
-      .filter(p => ["image", "image_url", "input_image"].includes(p?.type))
+      .filter(p => ["image", "image_url", "input_image"].includes(p?.type) ||
+        (data.baseline && p?.type === "missing_image"))
       .map(p => p.path ?? p.image_url?.url ?? p.image_url ?? p.url ?? p.source?.url)
       .filter(url => typeof url === "string");
-    if (!images.length && typeof atif.extra?.image === "string") images.push(atif.extra.image);
+    if (data.baseline) {
+      for (const [i, id] of images.entries()) {
+        const src = read(assets, id);
+        images[i] = typeof src === "string" && src.startsWith("data:image/") ? src : "";
+      }
+    } else if (!images.length && typeof atif.extra?.image === "string") {
+      images.push(atif.extra.image);
+    }
     const layout = document.querySelector("#eval-layout").content.cloneNode(true);
     const slots = [...layout.querySelectorAll("[data-eval]")];
     view.replaceChildren(layout);
@@ -136,14 +149,32 @@
         case "scores": {
           const title = add(slot, "div", "", "ev-title");
           add(title, "b", "本条得分");
-          add(title, "strong", finite(score.overall_score) ? points(score.overall_score) + " / 100" : show(score.score));
+          const pending = data.baseline && !finite(score.overall_score) && typeof score.passed !== "boolean";
+          add(title, "strong", pending ? (score.error ? "执行失败" : "待评分") :
+            finite(score.overall_score) ? points(score.overall_score) + " / 100" : show(score.score));
           if (typeof score.passed === "boolean") {
             add(title, "span", score.passed ? "通过" : "未通过", score.passed ? "ev-positive" : "ev-negative");
           }
           showPoints(slot, score.components);
+          if (data.baseline && !score.components) {
+            for (const item of score.rubric_results || []) {
+              if (item?.name && finite(item.score)) breakdown(slot, {[item.name]: item.score});
+            }
+          }
           break;
         }
         case "criteria": {
+          if (data.baseline && !Object.keys(data.criteria || {}).length) {
+            for (const item of score.rubric_results || []) {
+              if (!item?.name) continue;
+              const weight = finite(item.weight) ? " · 权重 " + item.weight : "";
+              add(slot, "p", item.name + weight + (item.required ? " · 必须满足" : ""));
+              if (item.criterion) add(slot, "small", item.criterion);
+            }
+            if (data.aggregation) add(slot, "small", data.aggregation);
+            if (!slot.textContent) add(slot, "small", data.unscored ? "待评分" : "未提供评分项");
+            break;
+          }
           for (const rule of Object.values(data.criteria || {})) {
             add(slot, "p", rule.label + (finite(rule.max) ? " · " + rule.max + " 分" : " · 必须满足"));
           }

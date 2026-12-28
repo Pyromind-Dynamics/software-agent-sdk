@@ -1,6 +1,6 @@
 ---
 name: inference-evaluation
-description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 平台 Eval、Studio Init、基模 Benchmark、GT 对比和评测报告。
+description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 平台 Eval、Studio Init、基模 Benchmark、GT 对比，以及在任意阶段生成、复用或调整评测报告布局。
 ---
 
 # 模型推理评测
@@ -22,7 +22,7 @@ Prepare 由受托的评测执行者按[基线评测流程](../model-evaluation-p
 
 Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展开后的输入加预留输出须能放入推理上下文。挂载模型处理图片时须实测。暂存工具已执行依赖和模板检查，正常流程直接暂存。若排查缺少依赖，在目标解释器显式 `import importlib.util` 后使用 `importlib.util.find_spec("transformers")`，按用户授权补齐，可用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 指定解释器后重新暂存。超限时核对分辨率、输出需求和上下文上限，保留原评测清单。
 
-1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。另按[报告与恢复约定](references/checkpoint-report.md)编排 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。需要选卡且本轮尚未查过时调用 `get_available_gpu` 选卡，默认省略 `expected_cluster`，显式指定时使用项目绑定的完整集群名。Watch 传 `gpu_product`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。按[报告与恢复约定](references/checkpoint-report.md)复用布局，默认省略 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。需要选卡且本轮尚未查过时调用 `get_available_gpu` 选卡，默认省略 `expected_cluster`，显式指定时使用项目绑定的完整集群名。Watch 传 `gpu_product`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
    从 `sdk_query(context).executions[].checkpoint_watch` 读取本次目录。已有 `directory` 时沿用已登记路径。新建时优先用 `suggested_directory`，用户明确指定路径时按其要求核验。训练节点的 `output_path` 与成功回执的 `checkpoint_directory` 保持一致。不能从模型搜索结果复制历史训练目录。
 2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后由首个就绪模型验证评分链路。首评全量评分核验通过后，其余就绪模型并行提交，不必等首份报告。用 `sdk_query(operation="checkpoint_status")` 一次核对各 step、task_id、run_id 和评分状态，信息齐全就停止查询。仅需单条细节且工具可用时，用 `eval_inspect` 传 attempt_id 或 run_id。当返回 related_steps 时，按这次 observed_at 更新同轮进度，不能凭早期快照断言其他步尚未启动。区分 Eval 的 run_id 和 Studio 的 task_id。托管评测的 task_id 不属于训练任务。托管选模节点由各步评分汇总产生，不单独提交 Studio，不能把它的计划 ID 传给 studio_task_status。缺少明细时保留已有回执，等待调度。
@@ -37,6 +37,6 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 ## 按当前任务读取
 
 - 更新已激活项目的基线前，核对[实验阶段基模复评](references/iteration-baseline.md)。沿用原预测重评分时无需新建推理。
-- 配置 Watch、核对漏评、已有预测或补充报告时，读 [平台 Eval 报告与评分恢复](references/checkpoint-report.md)。
+- 选择或调整 Init / Eval 报告布局、配置 Watch、核对漏评、已有预测或补充报告时，读 [平台 Eval 报告与评分恢复](references/checkpoint-report.md)。
 - 新推理的字段、评分、资源、暂存与平台提交见 [推理输入与执行](references/evaluation-submission.md)。按需读取其中的配置示例。先核验已有的任务 ID 和回执，结果不明时禁止重复提交。
 - 查询进度、停止、恢复、打标或交付前，读 [结果验证与恢复](references/evaluation-recovery.md)。区分阶段看板与用户要求的独立附件。平台成功后仍需核对实际产物和评测覆盖。

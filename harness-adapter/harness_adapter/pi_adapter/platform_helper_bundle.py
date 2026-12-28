@@ -50,6 +50,7 @@ HELPER_SOURCE_FILES = (
     "platform/preparation.py",
     "platform/environment.py",
     "platform/evaluation_core.py",
+    "platform/evaluation_html.py",
     "platform/evaluation.py",
 )
 _REQUIREMENTS = (

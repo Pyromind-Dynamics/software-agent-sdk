@@ -30,6 +30,8 @@ from pyromind_agent_server.echomind_stage_runs import ProjectRunStore
 from pyromind_agent_server.echomind_storage import ProjectLease, ProjectLeaseTimeout
 from pyromind_agent_server.profiles import DEFAULT_PRODUCT_PROFILE, ConversationProfile
 from pyromind_agent_server.service_context import ProductServiceContext
+from pyromind_common.platform.evaluation_html import InvalidEvaluationHtml
+from pyromind_runtime.application.baseline_reports import LayoutConflict
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.conversation_storage_cleanup import (
     ConversationStorageCleanupStatus,
@@ -64,6 +66,10 @@ from pyromind_runtime.infrastructure.file_product_store import (
     ProductStoreError,
 )
 from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.storage import (
+    EvaluationStorageMissingError,
+    EvaluationStorageUnavailableError,
+)
 
 
 _SSE_HEARTBEAT_SECONDS = 15.0
@@ -664,6 +670,52 @@ def create_product_router(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    @router.get("/{conversation_id}/preparation/baseline-report")
+    @router.post("/{conversation_id}/preparation/baseline-report")
+    async def baseline_report(
+        conversation_id: str,
+        run_id: Annotated[str, Query(min_length=1, max_length=128)],
+        request: Request,
+        preview: bool = False,
+        layout_id: Annotated[str | None, Query(pattern="^[a-f0-9]{64}$")] = None,
+    ) -> JSONResponse:
+        _require_profile(request, conversation_id, profile)
+        try:
+            document = await get_product_runtime(request).baseline_report(
+                conversation_id,
+                context_for(request),
+                run_id,
+                publish=request.method == "POST",
+                preview=preview,
+                layout_id=layout_id,
+            )
+        except (FileNotFoundError, PermissionError, ProductStoreError) as exc:
+            raise _not_found(conversation_id) from exc
+        except LayoutConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except InvalidEvaluationHtml as exc:
+            raise HTTPException(
+                409, "基模报告展示校验未通过，已保留原报告。请检查沙箱后重试。"
+            ) from exc
+        except EvaluationStorageMissingError as exc:
+            raise HTTPException(
+                409, "未找到本次基模预测或评分产物，请检查 Storage。"
+            ) from exc
+        except EvaluationStorageUnavailableError as exc:
+            raise HTTPException(503, "暂时无法读取基模评测产物，请稍后重试。") from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise HTTPException(409, "基模报告尚未就绪或产物校验失败。") from exc
+        return JSONResponse(
+            {
+                "html": document.html,
+                "run_id": run_id,
+                "scored": document.scored,
+                "layout_id": document.layout_id,
+                "layout_revision": document.layout_revision,
+            },
+            headers={"Cache-Control": "private, no-store"},
         )
 
     @router.get("/{conversation_id}/preparation")

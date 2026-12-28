@@ -32,7 +32,11 @@ from pyromind_runtime.domain.evaluation import EvaluationCommitState
 from pyromind_runtime.domain.events import ProductEvent, WorkflowRunState
 from pyromind_runtime.domain.experiment_plans import PlanOwner
 from pyromind_runtime.domain.pipeline import PipelineRun
-from pyromind_runtime.domain.preparation import PreparationPolicy
+from pyromind_runtime.domain.preparation import (
+    BaselineReportReceipt,
+    PreparationPolicy,
+    ProjectReportLayouts,
+)
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
     CONTEXT_HISTORY_LIMIT,
@@ -1492,6 +1496,39 @@ class FileProductStore:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+
+    def _report_layouts_path(self, cluster: str) -> Path:
+        key = hashlib.sha256(cluster.encode()).hexdigest()
+        return self.directory / f"eval-layouts-{key}.json"
+
+    def report_layouts(self, cluster: str) -> ProjectReportLayouts:
+        try:
+            data = self._report_layouts_path(cluster).read_bytes()
+        except FileNotFoundError:
+            return ProjectReportLayouts()
+        return ProjectReportLayouts.model_validate_json(data)
+
+    def record_baseline_report(
+        self,
+        cluster: str,
+        run_id: str,
+        receipt: BaselineReportReceipt,
+        expected_revision: int,
+        new_layout: str | None,
+    ) -> None:
+        with self._lock():
+            state = self.report_layouts(cluster)
+            if len(state.revisions) != expected_revision:
+                raise ValueError("Report layout changed during verification")
+            revisions = state.revisions
+            if new_layout is not None:
+                revisions = (*revisions, new_layout)
+            updated = ProjectReportLayouts(
+                revisions=revisions, reports={**state.reports, run_id: receipt}
+            )
+            self._atomic_write(
+                self._report_layouts_path(cluster), updated.model_dump_json()
+            )
 
     @staticmethod
     def _atomic_write(path: Path, payload: str) -> None:
