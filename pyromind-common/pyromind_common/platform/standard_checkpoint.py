@@ -160,6 +160,8 @@ def prepare_protocol(
         "generation": generation,
         "scorers": {},
     }
+    if baseline.get("evaluation_config_sha256"):
+        binding["evaluation_config_sha256"] = baseline["evaluation_config_sha256"]
     evidence = {
         "dataset_identity": identity,
         "dataset_examples": examples,
@@ -250,7 +252,7 @@ def standard_checkpoint_script(binding: dict, adapter: str) -> str:
     source = "\n\n".join(
         [
             _HEADER,
-            *inference_helpers(),
+            *inference_helpers(prediction_fields=True),
             writer,
             _ADAPTER
             + textwrap.indent(adapter.strip(), "    ")
@@ -574,9 +576,9 @@ def run(config, binding, mount, probe):
             response = api(
                 base, "/chat/completions", timeout, retries, payload, retry_codes
             )
-            answer = response["choices"][0]["message"]["content"]
-            if not isinstance(answer, str):
-                raise ValueError("Inference response must contain text")
+            answer = _prediction_fields(
+                response["choices"][0]["message"], binding["generation"]
+            )
             received = time.monotonic()
             # Never queue an entire dataset of base64 strings behind a slow mount.
             slots.acquire()
@@ -602,11 +604,11 @@ def run(config, binding, mount, probe):
             prepared = [future.result() for future in pending]
             if len(prepared) != len(ids):
                 raise RuntimeError("Incomplete evaluation trajectories")
-            predictions = dict(zip(ids, answers))
+            predictions = {k: row["prediction"] for k, row in zip(ids, answers)}
         staged = time.monotonic()
         save_lines(
             out / "predictions.jsonl",
-            [{"id": k, "prediction": predictions[k]} for k in ids],
+            [{"id": k, **row} for k, row in zip(ids, answers)],
         )
     scoring = time.monotonic()
     result = score(copy.deepcopy(samples), references.copy(), predictions.copy())

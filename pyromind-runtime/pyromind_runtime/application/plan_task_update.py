@@ -291,6 +291,10 @@ def update_plan_task(
         record,
         studio_dataset=stage.kind == "dataset" and project.needs_dataset_studio(task),
     )
+    if task.id == project.sft_init_task_id and (
+        update.business_status == "completed" or update.verified_outputs
+    ):
+        raise ValueError("Runtime verifies SFT Init predictions before completion")
     _check_evidence(task, stage.kind, run, snapshot, update)
     if record.get("attempt", record.get("plan_attempt", 1)) != update.attempt:
         record = {}

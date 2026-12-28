@@ -59,6 +59,7 @@ INVALID_PLAN_STATUS = (
 )
 UNSUBMITTED_TURN_PAUSED = "unsubmitted_turn_paused"
 DATASET_STUDIO_REOPENED = "dataset_studio_reopened"
+SFT_INIT_REJECTED = "sft_init_rejected"
 UNSUBMITTED_TURN_PAUSED_REASON = (
     "本轮执行已停止，当前步骤尚未提交平台任务。可继续当前步骤，沿用本次执行。"
 )
@@ -527,7 +528,8 @@ def preparation_baseline_execution(
     """Project a verified preparation receipt onto its approved Init bench task."""
     baseline = project.baseline
     if (
-        baseline is None
+        project.sft_init_task_id
+        or baseline is None
         or baseline.status != "completed"
         or not baseline.task_id
         or not baseline.predictions_sha256
@@ -561,7 +563,10 @@ def preparation_baseline_execution(
     except StoragePathError:
         return None
     predictions = [
-        output.name for output in task.outputs if output.kind == "trajectory"
+        output.name
+        for output in task.outputs
+        if output.kind == "trajectory"
+        or (output.kind == "evaluation" and output.name == "baseline_predictions")
     ]
     report_path = f"{output_root}/report.json"
     report = task.report_output
@@ -1258,6 +1263,15 @@ def plan_evidence_instruction(project: ProjectView, task_id: str | None = None) 
         "or blockers via record_plan_task (legacy: update only this ledger row). "
         "Runtime binds submissions and reports."
     ]
+    if any(t.id == project.sft_init_task_id for t in tasks):
+        notes.append(
+            "Run a new full stage_prediction_init on the fixed validation set. "
+            "For Thinking set generation.chat_template_kwargs.enable_thinking "
+            "and generation.require_reasoning to true. Validate the built-in DSL "
+            "and use this attempt's project_task_out_id_args from sdk_query(context) "
+            "for evaluation in platform mode. Wait for verified predictions before "
+            "Train. See inference-evaluation/references/iteration-baseline.md."
+        )
     if any(project.needs_dataset_studio(t) for t in tasks):
         notes.append(
             "Test the same pipeline with run_pipeline_locally. Use the "
@@ -1926,6 +1940,12 @@ def accepts_pending_retry(
     failed = {"failed", "stopped", "terminated", "cancelled"}
     outcomes = {statuses.get(job) for job in jobs}
     if (
+        SFT_INIT_REJECTED in previous.blockers
+        and not previous.preparation_run_id
+        and outcomes == {"succeeded"}
+    ):
+        return True
+    if (
         rejected_dataset_task_id
         and outcomes == {"succeeded"}
         and rejected_dataset_output(previous, rejected_dataset_task_id)
@@ -2088,6 +2108,8 @@ def independent_plan_steps(
     external = {t.task_id: t for t in snapshot.external_tasks}
 
     def execution_completed(run: ExperimentExecutionView) -> bool:
+        if run.task_id == project.sft_init_task_id:
+            return False
         receipt = external.get(run.platform_task_id or "")
         return run.state == "succeeded" and bool(
             run.preparation_run_id

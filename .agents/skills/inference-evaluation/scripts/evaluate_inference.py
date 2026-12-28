@@ -553,30 +553,47 @@ def _agent_rubric_evaluation(
     }
 
 
-def _response_text(response: dict[str, Any]) -> str:
-    choices = response.get("choices")
-    if not isinstance(choices, list) or not choices:
-        raise ValueError("response has no choices")
-    message = choices[0].get("message")
+def _prediction_fields(
+    message: dict[str, Any], generation: dict[str, Any]
+) -> dict[str, str]:
     if not isinstance(message, dict):
         raise ValueError("response has no assistant message")
+    reasoning = next(
+        (
+            value.strip()
+            for key in ("reasoning", "reasoning_content")
+            if isinstance(value := message.get(key), str) and value.strip()
+        ),
+        None,
+    )
+    thinking = (generation.get("chat_template_kwargs") or {}).get("enable_thinking")
+    if generation.get("require_reasoning", thinking) and not reasoning:
+        raise ValueError("assistant message has no nonempty reasoning")
     content = message.get("content")
-    if isinstance(content, str) and content.strip():
-        return content.strip()
     if isinstance(content, list):
         values = []
         for part in content:
-            if not isinstance(part, dict):
+            if not isinstance(part, dict) or part.get("type", "text") not in (
+                "text",
+                "output_text",
+            ):
                 continue
             text = part.get("text", part.get("value"))
             if isinstance(text, str) and text.strip():
                 values.append(text.strip())
-        if values:
-            return "\n".join(values)
-    reasoning = message.get("reasoning_content")
-    if isinstance(reasoning, str) and reasoning.strip():
-        return reasoning.strip()
-    raise ValueError("assistant message has no text")
+        content = "\n".join(values)
+    answer = content.strip() if isinstance(content, str) else ""
+    while answer.lower().startswith("<think>"):
+        end = answer.lower().find("</think>")
+        if end < 0:
+            raise ValueError("assistant message has unclosed thinking block")
+        answer = answer[end + len("</think>") :].lstrip()
+    if not answer:
+        raise ValueError("assistant message has no final answer")
+    fields = {"prediction": answer}
+    if reasoning:
+        fields["reasoning"] = reasoning
+    return fields
 
 
 def _context_overflow(detail: str) -> bool:
@@ -665,9 +682,15 @@ def _case_id(sample: dict[str, Any], config: dict[str, Any], index: int) -> str:
     return str(value) if value is not None else f"case-{index:06d}"
 
 
-def _has_reusable_prediction(result: dict[str, Any] | None) -> bool:
+def _has_reusable_prediction(
+    result: dict[str, Any] | None, require_reasoning: bool = False
+) -> bool:
     if result is None:
         return False
+    if require_reasoning:
+        reasoning = result.get("reasoning")
+        if not isinstance(reasoning, str) or not reasoning.strip():
+            return False
     prediction = result.get("prediction")
     return isinstance(prediction, str) and bool(prediction.strip())
 
@@ -710,10 +733,7 @@ def _evaluate_case(
     endpoint: str,
     model: str,
     api_key: str,
-    max_tokens: int,
-    temperature: float,
-    timeout_seconds: int,
-    max_retries: int,
+    generation: dict[str, Any],
     on_request: Callable[[], None],
     generate_only: bool = False,
 ) -> dict[str, Any]:
@@ -730,30 +750,36 @@ def _evaluate_case(
     except (OSError, TypeError, ValueError, KeyError) as exc:
         return _error_result(case_id, sample, None, None, [], exc)
     payload.setdefault("model", model)
-    payload.setdefault("max_tokens", max_tokens)
-    payload.setdefault("temperature", temperature)
+    payload["max_tokens"] = generation["max_tokens"]
+    payload["temperature"] = generation["temperature"]
+    if "chat_template_kwargs" in generation:
+        payload["chat_template_kwargs"] = generation["chat_template_kwargs"]
+    max_retries = generation["max_retries"]
     last_error: Exception | None = None
     response: dict[str, Any] | None = None
-    prediction: str | None = None
+    fields: dict[str, str] | None = None
     elapsed: float | None = None
     for attempt in range(max_retries + 1):
         try:
             on_request()
-            response, elapsed = _call_api(endpoint, payload, api_key, timeout_seconds)
-            prediction = _response_text(response)
-            if not prediction.strip():
-                raise ValueError("empty model prediction")
+            response, elapsed = _call_api(
+                endpoint, payload, api_key, generation["timeout_seconds"]
+            )
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise ValueError("response has no choices")
+            fields = _prediction_fields(choices[0].get("message"), generation)
             break
         except ContextLengthError as exc:
             raise ContextLengthError(f"Sample {case_id}: {exc}") from exc
         except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
             last_error = exc
-            response, prediction, elapsed = None, None, None
             if attempt < max_retries:
                 time.sleep(2**attempt)
-    if response is None or prediction is None or elapsed is None:
+    if response is None or fields is None or elapsed is None:
         assert last_error is not None
         return _error_result(case_id, sample, reference, None, media, last_error)
+    prediction = fields["prediction"]
     try:
         evaluation_latency = 0.0
         if generate_only:
@@ -769,7 +795,7 @@ def _evaluate_case(
                 _agent_rubric_evaluation(reference, prediction, evaluation_config)
             )
     except (OSError, RuntimeError, TypeError, ValueError, KeyError) as exc:
-        return _error_result(
+        error = _error_result(
             case_id,
             sample,
             reference,
@@ -779,13 +805,14 @@ def _evaluate_case(
             latency_seconds=round(elapsed, 3),
             usage=response.get("usage"),
         )
+        return {**error, **fields}
     return {
         "id": case_id,
         "passed": evaluation["passed"],
         "overall_score": evaluation["overall_score"],
         "rubric_results": evaluation["rubric_results"],
         "reference": reference,
-        "prediction": prediction,
+        **fields,
         "metrics": evaluation["metrics"],
         "details": evaluation["details"],
         "latency_seconds": round(elapsed, 3),
@@ -1736,6 +1763,8 @@ def evaluate_inference(
     timeout_seconds: int = 240,
     max_retries: int = 3,
     limit: int = 0,
+    chat_template_kwargs: dict[str, bool] | None = None,
+    require_reasoning: bool | None = None,
     business_scoring: dict[str, Any] | None = None,
     frozen_reward: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1757,6 +1786,13 @@ def evaluate_inference(
         dataset_file = validation_file
     config = _json_object(dataset_config_json, "dataset config")
     evaluation = _json_object(evaluation_config_json, "evaluation config")
+    options = evaluation.get("generation", {})
+    if chat_template_kwargs is None:
+        chat_template_kwargs = options.get("chat_template_kwargs")
+    if require_reasoning is None:
+        require_reasoning = options.get("require_reasoning")
+    if require_reasoning is None and chat_template_kwargs == {"enable_thinking": True}:
+        require_reasoning = True
     baseline = evaluation.get("mode") == "baseline_predictions"
     generate_only = baseline or frozen_reward is not None
     task_prompt = evaluation.get("task_prompt")
@@ -1894,6 +1930,18 @@ def evaluate_inference(
             if not value.startswith("data:"):
                 media = _media_path(value, dataset_file, config)
                 media_digests[str(media)] = _file_digest(media)
+    generation: dict[str, Any] = {
+        "workers": workers,
+        "max_tokens": max_tokens,
+        "temperature": temperature,
+        "timeout_seconds": timeout_seconds,
+        "max_retries": max_retries,
+        "limit": limit,
+    }
+    if chat_template_kwargs is not None:
+        generation["chat_template_kwargs"] = chat_template_kwargs
+    if require_reasoning is not None:
+        generation["require_reasoning"] = require_reasoning
     manifest = {
         "schema_version": 1,
         "run_id": run_id,
@@ -1913,14 +1961,7 @@ def evaluate_inference(
         "runtime_sha256": _runtime_sha256(
             Path(report_assets_dir) if report_assets_dir is not None else None
         ),
-        "generation": {
-            "workers": workers,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "timeout_seconds": timeout_seconds,
-            "max_retries": max_retries,
-            "limit": limit,
-        },
+        "generation": generation,
         **(
             {
                 "reward_manifest_sha256": frozen_reward["manifest_sha256"],
@@ -1954,7 +1995,7 @@ def evaluate_inference(
     reused = {
         key: completed[key] if generate_only else _rescore(completed[key], evaluation)
         for key in ids
-        if _has_reusable_prediction(completed.get(key))
+        if _has_reusable_prediction(completed.get(key), bool(require_reasoning))
     }
     completed = dict(reused)
     pending = [
@@ -2018,10 +2059,7 @@ def evaluate_inference(
                 endpoint_url,
                 model,
                 "",
-                max_tokens,
-                temperature,
-                timeout_seconds,
-                max_retries,
+                generation,
                 record_request,
                 **({"generate_only": True} if generate_only else {}),
             )
@@ -2044,10 +2082,32 @@ def evaluate_inference(
                     os.fsync(stream.fileno())
             write_progress()
     results = [completed[key] for key in ids]
+    usable = sum(
+        _has_reusable_prediction(row, bool(require_reasoning)) for row in results
+    )
+    if require_reasoning and usable != len(results):
+        error = (
+            f"Only {usable}/{len(results)} responses have both nonempty reasoning "
+            "and a final answer. Check predictions.jsonl for failed samples."
+        )
+        _write_jsonl(output / "predictions.jsonl", results)
+        _atomic_json(
+            output / "report.json",
+            {
+                "run_id": run_id,
+                "status": "failed",
+                "error": error,
+                "metrics": {
+                    "total": len(results),
+                    "successful_predictions": usable,
+                    "failed_predictions": len(results) - usable,
+                },
+            },
+        )
+        raise NoUsablePredictions(error)
     if baseline:
         predictions = output / "predictions.jsonl"
         _write_jsonl(predictions, results)
-        usable = sum(_has_reusable_prediction(row) for row in results)
         storage_dir = str(output).removeprefix("/workspace")
         source = {
             "role": "baseline",
@@ -2141,9 +2201,7 @@ def evaluate_inference(
             "request_count": previous_requests + current_requests,
             "current_request_count": current_requests,
             "reused_predictions": len(reused),
-            "successful_predictions": sum(
-                _has_reusable_prediction(row) for row in results
-            ),
+            "successful_predictions": usable,
             "evaluated_cases": sum(row.get("error") is None for row in results),
         }
     )

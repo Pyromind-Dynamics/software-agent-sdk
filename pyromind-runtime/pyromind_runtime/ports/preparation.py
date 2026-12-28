@@ -6,6 +6,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.experiment_plans import ExperimentContext, PlanOwner
 from pyromind_runtime.domain.preparation import (
     IterationReward,
+    PreparationBaseline,
     PreparationState,
     ProjectIdentity,
     ProjectView,
@@ -41,6 +42,10 @@ class PreparationStore(Protocol):
     def save_iteration(
         self, owner: PlanOwner, view: PreparationState, expected_revision: int
     ) -> PreparationState: ...
+
+    def save_sft_init(
+        self, owner: PlanOwner, project: ProjectView, baseline: PreparationBaseline
+    ) -> None: ...
 
     def restart_preparation(
         self,

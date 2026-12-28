@@ -21,6 +21,7 @@ from pyromind_common.platform.standard_checkpoint import (
     prepare_protocol,
     standard_checkpoint_script,
 )
+from pyromind_common.platform.workflow_replay import workflow_sha256
 
 
 GENERATION = {
@@ -271,9 +272,8 @@ def test_gt_transport_counts_recovered_retries_and_stops_after_fatal_errors(
             raise TimeoutError()
         return BytesIO(b'{"choices":[{"message":{"content":"ok"}}]}')
 
-    backoff = Mock()
     monkeypatch.setattr(namespace["urllib"].request, "urlopen", urlopen)
-    monkeypatch.setattr(namespace["time"], "sleep", backoff)
+    namespace["time"] = Mock(wraps=namespace["time"], sleep=Mock())
     config = runner_config(protocol, tmp_path / "run")
     result = Path(config["runner_result_path"])
     if failure:
@@ -286,7 +286,7 @@ def test_gt_transport_counts_recovered_retries_and_stops_after_fatal_errors(
         return
 
     namespace["run"](config, binding, tmp_path, False)
-    assert len(calls) == 9 and backoff.call_count == 3
+    assert len(calls) == 9 and namespace["time"].sleep.call_count == 3
     manifest = json.loads(result.read_bytes())
     assert manifest["request_counts"] == {
         "samples": 6,
@@ -337,6 +337,56 @@ def test_gt_preview_samples_match_registered_trajectories(tmp_path, protocol):
     assert len(labels) == 50 and "0" in labels and "224" in labels
     assert namespace["fingerprint"](labels) == receipt["preview_references_sha256"]
     assert receipt["preview_references_sha256"] != receipt["references_sha256"]
+
+
+def test_checkpoint_inherits_verified_thinking_and_only_scores_final_text(
+    tmp_path, protocol
+):
+    config = json.loads((tmp_path / "init.json").read_bytes())
+    generation = config["generation"]
+    generation.update(
+        chat_template_kwargs={"enable_thinking": True}, require_reasoning=True
+    )
+    storage = Mock()
+    storage.read.side_effect = lambda path: (tmp_path / path.lstrip("/")).read_bytes()
+    baseline = {
+        **protocol,
+        "evaluation_config_path": "/init.json",
+        "evaluation_config_sha256": workflow_sha256(config),
+        "num_samples": protocol["expected_sample_count"],
+        "sample_ids_sha256": protocol["expected_sample_ids_sha256"],
+    }
+    args = (storage, "/workspace/valid.jsonl", "/workspace/score.py", baseline)
+    with pytest.raises(InvalidEvaluationScript, match="configuration"):
+        prepare_protocol(*args)
+    (tmp_path / "init.json").write_text(json.dumps(config))
+    result = prepare_protocol(*args)
+    assert result
+    binding, _ = result
+    source = standard_checkpoint_script(binding, TASK)
+    binding.update(probe(tmp_path, source))
+    worker: dict = {"__name__": "test"}
+    exec(source, worker)
+    message = {"content": "<think>private</think>ok", "reasoning_content": "trace"}
+
+    def infer(base, route, timeout, retries, payload=None, retry_codes=None):
+        if route == "/models":
+            return {"data": [{"id": "default"}]}
+        assert payload is not None
+        assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+        assert "require_reasoning" not in payload
+        return {"choices": [{"message": message}]}
+
+    worker["api"] = infer
+    options = runner_config(binding, tmp_path)
+    worker["run"](options, binding, tmp_path, False)
+    saved = (tmp_path / "predictions.jsonl").read_text().splitlines()
+    assert len(saved) == 6
+    assert json.loads(saved[0]) == {"id": "0", "prediction": "ok", "reasoning": "trace"}
+    assert json.loads((tmp_path / "metrics.json").read_bytes())["accuracy"] == 1
+    message["reasoning_content"] = "  "
+    with pytest.raises(ValueError, match="reasoning"):
+        worker["run"](options, binding, tmp_path, False)
 
 
 def test_gt_preflight_and_worker_use_same_protocol(tmp_path, protocol):
@@ -664,6 +714,9 @@ async def test_replay_verified_worker_on_saved_init_without_inference(
     from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
 
     watch = {"training_run": "t", "config": {"managed": True}}
+    protocol["evaluation_config_sha256"] = workflow_sha256(
+        json.loads((tmp_path / "init.json").read_bytes())
+    )
     result = probe(tmp_path, standard_checkpoint_script(protocol, TASK))
     binding = {
         **protocol,
@@ -690,6 +743,7 @@ async def test_replay_verified_worker_on_saved_init_without_inference(
             "id": str(i),
             "sample": {"id": str(i)},
             "prediction": "ok" if i < 3 else "wrong",
+            "reasoning": "not part of the answer",
         }
         for i in reversed(range(6))
     ]
@@ -711,6 +765,7 @@ async def test_replay_verified_worker_on_saved_init_without_inference(
 
     ref = {
         "metrics_path": "/metrics.json",
+        "evaluation_config_sha256": binding["evaluation_config_sha256"],
         "predictions_sha256": save(rows),
         "num_samples": 6,
         "sample_ids_sha256": binding["expected_sample_ids_sha256"],
@@ -748,6 +803,9 @@ async def test_replay_verified_worker_on_saved_init_without_inference(
     assert "metrics_path" not in baseline
     get.reset_mock()
     assert await replay() == baseline
+    ref["evaluation_config_sha256"] = "0" * 64
+    assert await replay() is None
+    ref["evaluation_config_sha256"] = binding["evaluation_config_sha256"]
     reports[0]["script_sha256"] = "different"
     assert await replay() is None
     get.assert_not_awaited()

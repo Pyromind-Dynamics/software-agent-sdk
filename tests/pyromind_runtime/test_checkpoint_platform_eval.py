@@ -3516,9 +3516,11 @@ def test_frozen_eval_bundles_extensionless_images_only(frozen_eval, tmp_path):
     assert (tmp_path / relative).read_bytes() == jpeg
 
 
-@pytest.mark.parametrize("uploaded", [False, True])
+@pytest.mark.parametrize(
+    ("uploaded", "thinking"), [(False, False), (True, False), (False, True)]
+)
 def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
-    frozen_eval, environment, tmp_path, uploaded
+    frozen_eval, environment, tmp_path, uploaded, thinking
 ):
     work, _, _, binding = frozen_eval
     _, _, create, _ = environment
@@ -3529,6 +3531,10 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
             "dataset": {"path": str(dataset)},
             "generation": {"temperature": 0, "max_tokens": 8},
         }
+    if thinking:
+        descriptor["generation"].update(
+            chat_template_kwargs={"enable_thinking": True}, require_reasoning=True
+        )
     retry = create(
         work.request.model_copy(update={"sample_data": json.dumps(descriptor)})
     )
@@ -3560,6 +3566,10 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
         image = payload["messages"][1]["content"][0]["image_url"]["url"]
         assert image.startswith("data:image/png")
         requests.append(payload)
+        if thinking:
+            assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+            assert "require_reasoning" not in payload
+            return {"choices": [{"message": {"content": "one", "reasoning": "why"}}]}
         return {"choices": [{"message": {"content": "one"}}]}
 
     worker["api"] = inference
@@ -3568,6 +3578,9 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
     metrics = json.loads((root / "metrics.json").read_text())
     assert metrics["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     assert [(req["temperature"], req["max_tokens"]) for req in requests] == [(0, 8)] * 2
+    if thinking:
+        rows = (root / "predictions.jsonl").read_text().splitlines()
+        assert all(json.loads(row)["reasoning"] == "why" for row in rows)
     if uploaded:
         upload.write_text(json.dumps({**descriptor, "max_tokens": 1024}))
         with pytest.raises(ValueError, match="descriptor changed"):

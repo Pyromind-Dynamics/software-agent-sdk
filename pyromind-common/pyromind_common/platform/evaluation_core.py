@@ -175,6 +175,11 @@ class Rubric(BaseModel):
     evaluator: RubricEvaluator
 
 
+class ChatTemplateKwargs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enable_thinking: bool
+
+
 class GenerationOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     workers: int = Field(default=4, ge=1, le=64)
@@ -183,6 +188,23 @@ class GenerationOptions(BaseModel):
     timeout_seconds: int = Field(default=240, ge=1)
     max_retries: int = Field(default=3, ge=0, le=10)
     limit: int = Field(default=0, ge=0)
+    chat_template_kwargs: ChatTemplateKwargs | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    require_reasoning: bool | None = Field(
+        default=None, strict=True, exclude_if=lambda value: value is None
+    )
+
+    @model_validator(mode="after")
+    def thinking_settings(self):
+        if self.chat_template_kwargs is None:
+            return self
+        thinking = self.chat_template_kwargs.enable_thinking
+        if thinking and self.require_reasoning is None:
+            self.require_reasoning = True
+        if not thinking and self.require_reasoning:
+            raise ValueError("Cannot require reasoning with enable_thinking=false")
+        return self
 
 
 class StorageModelSource(BaseModel):

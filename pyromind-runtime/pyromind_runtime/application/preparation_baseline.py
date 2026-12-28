@@ -13,12 +13,18 @@ from uuid import UUID
 from pyromind_common.platform.baseline_report import baseline_layout
 from pyromind_common.platform.credentials import matches_bound_profile_command
 from pyromind_common.platform.evaluation_core import GenerationOptions
-from pyromind_common.platform.evaluation_dataset_loader import evaluation_sample_source
+from pyromind_common.platform.evaluation_dataset_loader import (
+    echomind_load_samples,
+    evaluation_sample_source,
+)
 from pyromind_common.platform.evaluation_html import validate_report_fragment
 from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
 from pyromind_common.platform.workflow_replay import workflow_sha256
-from pyromind_runtime.application.model_evaluation_plan import sdk_evaluation_node
+from pyromind_runtime.application.model_evaluation_plan import (
+    evaluation_role,
+    sdk_evaluation_node,
+)
 from pyromind_runtime.application.sdk_execution_metadata import portable_sdk_workflow
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.preparation import (
@@ -146,6 +152,26 @@ def verify_baseline(
         raise ValueError("Baseline predictions fingerprint does not match the report")
     rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
     ids = [row["id"] for row in rows]
+    config = manifest.get("evaluation_config", {})
+    generation = config.get("generation") or {}
+    if "chat_template_kwargs" in generation or "require_reasoning" in generation:
+        options = GenerationOptions.model_validate(generation)
+        if manifest.get("generation") != generation:
+            raise ValueError("Thinking Init generation differs from the actual request")
+        if options.require_reasoning and any(
+            not isinstance(row.get("reasoning"), str)
+            or not row["reasoning"].strip()
+            or not isinstance(row.get("prediction"), str)
+            or not row["prediction"].strip()
+            or row.get("error")
+            for row in rows
+        ):
+            raise ValueError(
+                "Thinking Init requires reasoning and a final answer for every sample"
+            )
+        baseline = baseline.model_copy(
+            update={"evaluation_config_sha256": workflow_sha256(config)}
+        )
     usable = sum(
         "prediction" in row and row["prediction"] is not None and not row.get("error")
         for row in rows
@@ -566,6 +592,125 @@ def validated_init_graphs(
     return graphs
 
 
+def sft_init_graphs(
+    project: ProjectView, snapshot: ConversationSnapshot
+) -> dict[str, JsonObject]:
+    """Only bind a new full inference to the approved Init model and validation set."""
+    baseline = project.baseline
+    if not baseline or not project.sft_init_task_id:
+        return {}
+    task = next(t for t in project.plan.tasks if t.id == project.sft_init_task_id)
+    resources = {r.id: r.reference for r in project.plan.resources}
+    models = {
+        _model_reference(path)
+        for item in task.inputs
+        if (item.name == "base_model" or evaluation_role(item) == "model")
+        and item.resource_id
+        and (path := resources.get(item.resource_id))
+    }
+    models = models or {_model_reference(baseline.request.model_path)}
+    dataset = baseline.request.dataset_path
+    if any(
+        item.resource_id
+        and evaluation_role(item) == "dataset"
+        and (path := resources.get(item.resource_id))
+        and to_storage_api_path(path) != dataset
+        for item in task.inputs
+    ):
+        return {}
+    previous = {r.baseline.run_id for r in project.plan_history if r.baseline}
+    graphs = {}
+    for key, graph in validated_init_graphs(snapshot).items():
+        nodes = graph.get("nodes")
+        init = init_inference(nodes, project.conversation_id)
+        if not init or init.run_id in previous or not isinstance(nodes, list):
+            continue
+        if len(nodes) != 2 and not (
+            len(nodes) == 3
+            and any(
+                isinstance(n, dict)
+                and isinstance(data := n.get("data"), dict)
+                and data.get("nodeType")
+                in ("CloneAndCacheModel", "DownloadAndCacheModel")
+                for n in nodes
+            )
+        ):
+            continue
+        node = sdk_evaluation_node(graph)
+        if (
+            node
+            and node.output_dir == init.output_dir
+            and to_storage_api_path(init.input_path) == dataset
+            and models == {_model_reference(node.model)}
+            and isinstance(edges := graph.get("edges"), list)
+            and len(edges) == len(nodes) - 1
+        ):
+            graphs[key] = graph
+    return graphs
+
+
+def verify_sft_init(
+    project: ProjectView, task_id: str, graph: JsonObject, storage: EvaluationStorage
+) -> PreparationBaseline:
+    previous = project.baseline
+    if not project.cluster or not previous:
+        raise ValueError("SFT Init requires an existing Project baseline")
+    updated = recover_review_init(
+        project.conversation_id,
+        PreparationState(),
+        project.cluster,
+        storage,
+        task_id,
+        graph,
+    )
+    baseline = updated.baseline
+    if (
+        not baseline
+        or baseline.failed_samples
+        or baseline.request.dataset_path != previous.request.dataset_path
+        or baseline.request.dataset_sha256 != previous.request.dataset_sha256
+    ):
+        raise ValueError(
+            "SFT Init needs complete predictions on the fixed validation set"
+        )
+    definition = _init_definition(storage, baseline.output_dir)
+    config = definition["evaluation_config"]
+    options = GenerationOptions.model_validate(config["generation"])
+    raw = storage.read(baseline.request.dataset_path)
+    field = baseline.request.dataset_mapping.get("id_field") or "id"
+    text = raw.decode("utf-8-sig").strip()
+    if not text.startswith(("[", "{")):
+        raise ValueError("SFT Init requires JSON or JSONL validation samples")
+    rows = echomind_load_samples(text)
+    ids = [
+        str(row[field])
+        for row in rows
+        if isinstance(row, dict) and row.get(field) is not None
+    ]
+    if (
+        options.limit
+        or field != (previous.request.dataset_mapping.get("id_field") or "id")
+        or len(ids) != len(rows)
+        or not all(item.strip() for item in ids)
+        or definition.get("test_source")
+        or hashlib.sha256(raw).hexdigest() != baseline.request.dataset_sha256
+        or (
+            baseline.evaluation_config_sha256
+            and workflow_sha256(config) != baseline.evaluation_config_sha256
+        )
+        or len(ids) != len(baseline.sample_ids)
+        or set(ids) != set(baseline.sample_ids)
+        or json.loads(storage.read(baseline.output_dir + "/evaluation_config.json"))
+        != config
+    ):
+        raise ValueError(
+            "SFT Init must cover the unchanged validation set exactly once"
+        )
+    return baseline.model_copy(
+        update={"evaluation_config_sha256": workflow_sha256(config)}
+    )
+
+
 def _archived_jobs(state: PreparationState) -> Iterator[BaselineJob]:
     for revision in state.plan_history:
         if revision.baseline:
@@ -651,6 +796,10 @@ def baseline_watch_samples(
         or manifest.get("dataset_config") != request.dataset_mapping
         or definition.get("dataset_config") != request.dataset_mapping
         or config.get("task_prompt") != request.task_prompt
+        or (
+            baseline.evaluation_config_sha256 is not None
+            and workflow_sha256(config) != baseline.evaluation_config_sha256
+        )
     ):
         raise ValueError("Init evidence does not match the approved baseline")
     options = GenerationOptions.model_validate(config.get("generation", {}))
@@ -662,7 +811,13 @@ def baseline_watch_samples(
             "dataset_mapping": request.dataset_mapping,
             "task_prompt": request.task_prompt,
             "generation": options.model_dump(
-                include={"max_tokens", "temperature", "limit"}
+                include={
+                    "max_tokens",
+                    "temperature",
+                    "limit",
+                    "chat_template_kwargs",
+                    "require_reasoning",
+                }
             ),
         },
         ensure_ascii=False,
@@ -693,6 +848,7 @@ def iteration_baseline_binding(
     baseline = project.baseline
     if (
         not baseline
+        or project.sft_init_task_id
         or state.phase != "active"
         or state.plan_sequence != project.plan_sequence
         or state.baseline != baseline

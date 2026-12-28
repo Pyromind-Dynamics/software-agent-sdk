@@ -18,6 +18,7 @@ Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用�
 展示本轮数据和参数变化，结束回合等待用户在 UI 确认。确认前不提交新任务；确认后 Runtime
 切换执行上下文，保留旧计划和结果。版本记录中的 new_iteration 不会创建执行任务。
 计划记录切换依据、模型来源、奖励版本和本轮停止条件，沿用范围内的训练授权。
+普通 SFT 需要在新计划确认后重跑 Init 时，新增启用的 init 阶段和 bench 任务，将 entry_task_id 指向该任务，绑定本轮基模和原验证集，留空该阶段的 stage_executions。确认后按[计划内重跑 Init](../../inference-evaluation/references/iteration-baseline.md#已确认的-sft-计划内重跑-init)执行。若已有核验通过的新 Init，继续按复评流程传 new_init。沿用旧基线可直接从后续任务开始，或在 stage_executions 中明确绑定原 Init。
 同轮更换数据、训练配置或验收范围时，用 `set_iteration_plan(revise_current_round=true)`
 提交剩余完整计划，使用新任务 ID 和已核验资源，保留历史并等待界面确认。台账备注不能更改审批。
 SFT 提交前发现绑定的训练文件与目标不符时，用 record_plan_task 标为 blocked，next_action 传入含 status=check_failed、reason 和 evidence 的对象，写清实际差异。

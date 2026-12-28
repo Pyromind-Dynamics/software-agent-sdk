@@ -577,10 +577,14 @@ def replay(binding, source, source_sha):
     root = Path(sys.argv[-1])
     stored = worker["mounted"](source, root)
     report = json.loads(stored.with_name("report.json").read_bytes())
-    if (
-        report.get("status") != "succeeded"
-        or report.get("scoring_status") != "unscored"
-        or report.get("predictions_sha256") != source_sha
+    if report.get("status") != "succeeded":
+        return {}
+    if report.get("scoring_status") == "unscored":
+        if report.get("predictions_sha256") != source_sha:
+            return {}
+    elif (
+        not binding.get("evaluation_config_sha256")
+        or report.get("metrics", {}).get("evaluation_mode") != "agent_rubric"
     ):
         return {}
     raw = stored.read_bytes()
@@ -649,7 +653,7 @@ async def score_init_predictions(
     attempts: list[dict],
     get_workspace: Callable[[], Awaitable[object]],
 ) -> dict | None:
-    """Only compare an unscored Init with its own verified standard GT worker."""
+    """Score approved Init predictions with the verified checkpoint GT worker."""
     predictions = reference.get("predictions_sha256")
     scripts = {row.get("script_sha256") for row in reports}
     if (
@@ -685,6 +689,8 @@ async def score_init_predictions(
         worker = candidate["script"]
         if (
             digest(worker) != script_sha
+            or binding.get("evaluation_config_sha256")
+            != reference.get("evaluation_config_sha256")
             or binding["dataset_sha256"] != reference.get("dataset_sha256")
             or binding["expected_sample_count"] != reference.get("num_samples")
             or binding["expected_sample_ids_sha256"]

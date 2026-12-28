@@ -19,7 +19,9 @@ _PREVIEW_INDEX = (
 ).replace("__ATIF_LIMIT__", str(MAX_ATIF_PREVIEW_FILES))
 
 
-def inference_helpers(*, legacy: bool = False) -> list[str]:
+def inference_helpers(
+    *, legacy: bool = False, prediction_fields: bool = False
+) -> list[str]:
     scripts = platform_skills_root() / "inference-evaluation/scripts"
     inference = (scripts / "evaluate_inference.py").read_text(encoding="utf-8")
     # Only include the same input adapter used for baseline inference. In
@@ -38,6 +40,8 @@ def inference_helpers(*, legacy: bool = False) -> list[str]:
     }
     if not legacy:
         helpers.add("_context_overflow")
+    if prediction_fields:
+        helpers.add("_prediction_fields")
     lines = inference.splitlines(keepends=True)
     definitions = [
         "".join(lines[node.lineno - 1 : node.end_lineno])
@@ -98,7 +102,11 @@ def frozen_checkpoint_script(
 ) -> str:
     scripts = platform_skills_root() / "inference-evaluation/scripts"
     loader = (scripts / "frozen_reward.py").read_text(encoding="utf-8")
-    definitions = inference_helpers(legacy=legacy)
+    generation = (descriptor or {}).get("generation", {})
+    thinking = isinstance(generation, dict) and bool(
+        generation.keys() & {"chat_template_kwargs", "require_reasoning"}
+    )
+    definitions = inference_helpers(legacy=legacy, prediction_fields=thinking)
     media = "" if legacy_media else _STORAGE_IMAGE_HEADER
     worker = _WORKER
     if not legacy_diagnostics:
@@ -117,6 +125,12 @@ def frozen_checkpoint_script(
     if envelope_sha256:
         worker += _UPLOADED_ENVELOPE.format(checksum=json.dumps(envelope_sha256))
     worker += _SCORING
+    worker += _THINKING_OPTIONS if thinking else _LEGACY_OPTIONS
+    worker += _INFERENCE
+    worker += _THINKING_ANSWER if thinking else _LEGACY_ANSWER
+    worker += _SCORE
+    if thinking:
+        worker += "        row.update(answer)\n"
     worker += _LEGACY_RESULTS if legacy_diagnostics else _DIAGNOSTIC_RESULTS
     worker += _PREDICTIONS
     if not legacy_diagnostics:
@@ -441,9 +455,21 @@ _SCORING = r"""    samples = echomind_load_samples(raw.decode("utf-8-sig"))
             mapping = {"user_prompt_field": field}
         mapping["media_field"] = "images" if "images" in first else "image"
     params, controls = echomind_split_generation(sample_data.get("generation", {}))
-    if controls.get("limit") or params.keys() - {"temperature", "max_tokens"}:
+"""
+
+_LEGACY_OPTIONS = (
+    '    if controls.get("limit") or params.keys() - {"temperature", "max_tokens"}:\n'
+    '        raise ValueError("Frozen Eval needs complete data and bound options")\n'
+)
+
+_THINKING_OPTIONS = r"""    params.pop("require_reasoning", None)
+    if controls.get("limit") or params.keys() - {
+        "temperature", "max_tokens", "chat_template_kwargs"
+    }:
         raise ValueError("Frozen Eval needs complete data and bound options")
-    base = echomind_openai_endpoint(config)
+"""
+
+_INFERENCE = r"""    base = echomind_openai_endpoint(config)
     model = api(base, "/models", controls)["data"][0]["id"]
     if not isinstance(model, str) or not model:
         raise ValueError("Platform inference advertised no model")
@@ -477,10 +503,20 @@ _SCORING = r"""    samples = echomind_load_samples(raw.decode("utf-8-sig"))
         request["messages"] = [{"role": "system", "content": prompt}, *user]
         request.update({"temperature": 0, "max_tokens": 1024, **params})
         response = api(base, "/chat/completions", controls, request)
-        prediction = response["choices"][0]["message"]["content"]
+"""
+
+_LEGACY_ANSWER = r"""        prediction = response["choices"][0]["message"]["content"]
         if not isinstance(prediction, str):
             raise ValueError("Platform inference produced no text")
-        try:
+"""
+
+_THINKING_ANSWER = r"""        answer = _prediction_fields(
+            response["choices"][0]["message"], sample_data["generation"]
+        )
+        prediction = answer["prediction"]
+"""
+
+_SCORE = r"""        try:
             case = reward.parse_record(sample, {})
             case["prediction"] = prediction
             score = reward.score_case(case, spec)
@@ -660,7 +696,10 @@ def probe(descriptor, binding, expected):
         if ids != expected["expected_sample_ids_sha256"]:
             raise ValueError("Frozen sample IDs changed")
         params, controls = echomind_split_generation(descriptor.get("generation", {}))
-        if controls.get("limit") or params.keys() - {"temperature", "max_tokens"}:
+        params.pop("require_reasoning", None)
+        if controls.get("limit") or params.keys() - {
+            "temperature", "max_tokens", "chat_template_kwargs"
+        }:
             raise ValueError("Frozen Eval needs complete data and bound options")
         scored = 0
         for index, sample in enumerate(samples):

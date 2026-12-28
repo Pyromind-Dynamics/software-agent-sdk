@@ -86,6 +86,9 @@ class ProjectReportLayouts(ContractModel):
 
 
 class PreparationBaseline(BaselineJob):
+    evaluation_config_sha256: str | None = Field(
+        default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
+    )
     report_reference_field: str | None = Field(
         default=None, max_length=256, exclude_if=lambda value: value is None
     )
@@ -341,6 +344,51 @@ class PreparationState(ContractModel):
         return self.active_sequence
 
     @property
+    def sft_init_task_id(self) -> str | None:
+        """An iteration's entry bench needs fresh predictions until it replaces Init."""
+        entry = self.entry_task
+        plan = self.plan
+        if (
+            self.phase != "active"
+            or self.training_method != "sft"
+            or not self.plan_history
+            or not self.baseline
+            or self.baseline.status != "completed"
+            or self.reward_for_plan() is not None
+            or not plan
+            or not entry
+            or entry.intent != "execute"
+            or not entry.stage_id
+            or plan.stage_executions.get(entry.stage_id)
+        ):
+            return None
+        previous = self.plan_history[-1].baseline
+        if (
+            not previous
+            or previous.run_id != self.baseline.run_id
+            or previous.task_id != self.baseline.task_id
+        ):
+            return None
+        if not any(
+            stage.id == entry.stage_id
+            and stage.kind == "init"
+            and stage.enabled
+            and not stage.placeholder
+            for stage in plan.stages
+        ):
+            return None
+        return next(
+            (
+                task.id
+                for task in plan.tasks
+                if task.id == entry.request_id
+                and task.stage_id == entry.stage_id
+                and task.kind == "bench"
+            ),
+            None,
+        )
+
+    @property
     def next_reward(self) -> RewardBundle | None:
         if self.iteration_reward:
             return self.iteration_reward.approved_bundle()
@@ -592,6 +640,7 @@ def deferred_training(previous: ExperimentContext, plan: ExperimentContext) -> b
 
 
 class ProjectView(ContractModel):
+    sft_init_task_id: str | None = Field(default=None, exclude=True, repr=False)
     # Internal evidence from this exact activated revision. Never include it in
     # the project API or ask an agent to transcribe it into a training script.
     training_data_checks: dict[str, JsonObject] = Field(

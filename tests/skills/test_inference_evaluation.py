@@ -24,6 +24,7 @@ from uuid import uuid4
 
 import pytest
 
+from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_runtime.domain.reward_bundle import RewardCandidate, freeze_reward_files
 
 
@@ -186,6 +187,72 @@ def test_http_report_and_identical_resume(
     assert resumed["metrics"]["current_request_count"] == 0
     assert resumed["metrics"]["reused_predictions"] == 1
     assert len((output / "processed.jsonl").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("reasoning_key", ["reasoning", "reasoning_content"])
+def test_thinking_scores_only_the_final_answer(
+    evaluation_module, evaluation_inputs, monkeypatch, reasoning_key
+):
+    generation = GenerationOptions.model_validate(
+        {"chat_template_kwargs": {"enable_thinking": True}, "max_retries": 0}
+    ).model_dump()
+    assert generation["require_reasoning"] is True
+
+    def serve(request, timeout):
+        payload = json.loads(request.data)
+        assert payload["chat_template_kwargs"] == {"enable_thinking": True}
+        assert "require_reasoning" not in payload
+        message = {reasoning_key: "inspect", "content": "<think>draft</think>hello"}
+        return BytesIO(json.dumps({"choices": [{"message": message}]}).encode())
+
+    monkeypatch.setattr(evaluation_module.urllib.request, "urlopen", serve)
+    result = evaluation_module.evaluate_inference(**(evaluation_inputs | generation))
+    assert result["metrics"]["pass_rate"] == 1
+    output = Path(evaluation_inputs["output_dir"])
+    row = json.loads((output / "predictions.jsonl").read_text())
+    assert (row["prediction"], row["reasoning"]) == ("hello", "inspect")
+    assert json.loads((output / "run_manifest.json").read_text())["generation"] == (
+        generation
+    )
+
+
+def test_thinking_baseline_requires_full_coverage_and_retries_only_missing_cases(
+    evaluation_module, evaluation_inputs, monkeypatch
+):
+    dataset = Path(evaluation_inputs["dataset_path"])
+    dataset.write_text('{"id":"a","prompt":"one"}\n{"id":"b","prompt":"two"}\n')
+    evaluation_inputs.update(
+        evaluation_config_json=json.dumps(
+            {
+                "mode": "baseline_predictions",
+                "task_prompt": "inspect",
+                "generation": {"chat_template_kwargs": {"enable_thinking": True}},
+            }
+        ),
+        workers=1,
+    )
+    replies = iter(
+        [
+            {"content": "one", "reasoning": "first"},
+            {"content": "two", "reasoning": "  "},
+            {"content": None, "reasoning_content": "no answer"},
+            {"content": "two", "reasoning": "second"},
+        ]
+    )
+
+    def serve(*args):
+        return {"choices": [{"message": next(replies)}]}, 0.1
+
+    monkeypatch.setattr(evaluation_module, "_call_api", serve)
+    for reason in ("nonempty reasoning", "no final answer"):
+        with pytest.raises(evaluation_module.NoUsablePredictions, match="1/2"):
+            evaluation_module.evaluate_inference(**evaluation_inputs)
+        output = Path(evaluation_inputs["output_dir"])
+        assert json.loads((output / "report.json").read_text())["status"] == "failed"
+        assert reason in (output / "predictions.jsonl").read_text()
+    result = evaluation_module.evaluate_inference(**evaluation_inputs)
+    assert result["metrics"]["successful_predictions"] == 2
+    assert result["metrics"]["reused_predictions"] == 1
 
 
 def test_baseline_uses_the_explicit_flat_system_prompt(

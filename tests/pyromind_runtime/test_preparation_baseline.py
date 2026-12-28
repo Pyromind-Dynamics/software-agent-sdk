@@ -13,6 +13,11 @@ from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.baseline_reports import build_baseline_document
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.application.plan_execution import plan_executions
+from pyromind_runtime.application.plan_task_update import (
+    PlanTaskUpdate,
+    update_plan_task,
+)
 from pyromind_runtime.application.preparation import training_init_requirement
 from pyromind_runtime.application.preparation_baseline import (
     archived_init_receipt,
@@ -1202,19 +1207,53 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
         await runtime.close()
 
 
-def _review_init_files(output: str, run: str, mode: str):
+def _init_graph(inference_graph, output, run):
+    path = "/workspace" + output
+    graph = inference_graph
+    graph["id"] = str(uuid4())
+    graph["nodes"][1]["data"]["config"]["command"] = (
+        f'python3 {path}/evaluate_inference.py --endpoint "$param" '
+        f"--run-id {run} --model-reference /models/merged "
+        f"--dataset-path /workspace/val.jsonl --output-dir {path} "
+        f"--dataset-config {path}/dataset_config.json "
+        f"--evaluation-config {path}/evaluation_config.json"
+    )
+    return graph
+
+
+def _review_init_files(
+    output: str,
+    run: str,
+    mode: str,
+    *,
+    data: bytes = b"",
+    reasoning: str = "trace",
+    drift: bool = False,
+):
+    checksum = hashlib.sha256(data).hexdigest() if data else "a" * 64
+    generation = (
+        {"chat_template_kwargs": {"enable_thinking": True}, "require_reasoning": True}
+        if data
+        else {}
+    )
     run_config = dict(
         run_id=run,
         dataset_config={"messages_field": "messages"},
         evaluation_config={
             "mode": mode,
             "task_prompt": "Inspect the sample",
-            "baseline_dataset_sha256": "a" * 64,
+            "baseline_dataset_sha256": checksum,
+            "generation": generation,
         },
     )
     predictions = b'{"id":"A","prediction":"ok"}\n'
+    if data:
+        predictions = json.dumps(
+            dict(id="A", prediction="ok", reasoning=reasoning)
+        ).encode()
     digest = hashlib.sha256(predictions).hexdigest()
     files = {
+        "evaluation_config.json": json.dumps(run_config["evaluation_config"]).encode(),
         "evaluation-definition.json": json.dumps(
             dict(
                 **run_config,
@@ -1225,7 +1264,8 @@ def _review_init_files(output: str, run: str, mode: str):
         "run_manifest.json": json.dumps(
             dict(
                 **run_config,
-                dataset_sha256="a" * 64,
+                generation={} if drift else generation,
+                dataset_sha256=checksum,
                 model_reference="/models/merged",
             )
         ).encode(),
@@ -1234,6 +1274,8 @@ def _review_init_files(output: str, run: str, mode: str):
     }
 
     def read(path: str) -> bytes:
+        if data and path == "/val.jsonl":
+            return data
         if not path.startswith(output + "/"):
             raise EvaluationStorageMissingError(path)
         return files[path.removeprefix(output + "/")]
@@ -1303,16 +1345,7 @@ async def test_review_recovers_only_verified_init_without_receipt(
     )
     run = str(uuid4())
     output = f"/.pyromind-agent/{scope}/public_data/init/runs/{run}"
-    path = "/workspace" + output
-    graph = inference_graph
-    graph["id"] = str(uuid4())
-    graph["nodes"][1]["data"]["config"]["command"] = (
-        f'python3 {path}/evaluate_inference.py --endpoint "$param" '
-        f"--run-id {run} --model-reference /models/merged "
-        f"--dataset-path /workspace/val.jsonl --output-dir {path} "
-        f"--dataset-config {path}/dataset_config.json "
-        f"--evaluation-config {path}/evaluation_config.json"
-    )
+    graph = _init_graph(inference_graph, output, run)
     query = Mock(spec=ExternalTaskQueryPort)
     query.query.return_value = {
         "status": "Running" if change == "pending" else "Succeeded",
@@ -1452,3 +1485,249 @@ def test_init_graph_matching_allows_custom_names_but_rejects_mismatch(change):
     assert matches_validated_init(accepted, {original["id"]: original}) is (
         change is None
     )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        None,
+        "partial",
+        "empty_reasoning",
+        "wrong_graph",
+        "generation_drift",
+        "old_attempt",
+        "legacy_binding",
+    ],
+)
+async def test_sft_iteration_init_requires_new_verified_studio_result(
+    preparation_setup, inference_graph, change, tmp_path
+):
+    store, owner, _ = preparation_setup
+    policy = ECHOMIND_PRODUCT_PROFILE.preparation_policy
+    assert policy
+    scope = owner.conversation_id
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    run = str(uuid4())
+    output = f"/.pyromind-agent/{scope}/public_data/init/runs/{run}"
+    graph = _init_graph(inference_graph, output, run)
+    data = b'{"id":"A"}' + (b'\n{"id":"B"}' if change == "partial" else b"")
+    storage, _ = _review_init_files(
+        output,
+        run,
+        "baseline_predictions",
+        data=data,
+        reasoning=" " if change == "empty_reasoning" else "trace",
+        drift=change == "generation_drift",
+    )
+    revision = _restarted_plan(str(uuid4())).plan_history[0]
+    previous = revision.baseline
+    assert previous
+    previous = previous.model_copy(
+        update={
+            "scoring": None,
+            "purpose": "training_plan",
+            "predictions_sha256": "a" * 64,
+            "request": previous.request.model_copy(
+                update={"dataset_sha256": hashlib.sha256(data).hexdigest()}
+            ),
+        }
+    )
+    state = PreparationState.model_validate(
+        dict(
+            phase="ready",
+            training_method="sft",
+            baseline=previous,
+            plan_history=[revision.model_copy(update={"baseline": previous})],
+            entry_task=dict(
+                role_id="main",
+                request_id="rerun",
+                stage_id="init",
+                intent="execute",
+                task=dict(name="Init", instruction="Rerun"),
+            ),
+            plan=dict(
+                stages=[
+                    dict(id="init", kind="init", name="Init"),
+                    dict(id="train", kind="train", name="Train"),
+                ],
+                tasks=[
+                    dict(
+                        id="rerun",
+                        kind="bench",
+                        stage_id="init",
+                        name="New baseline",
+                        outputs=[dict(name="baseline_predictions", kind="evaluation")],
+                    ),
+                    dict(id="fit", kind="train_run", stage_id="train", name="Train"),
+                ],
+            ),
+        )
+    )
+    runtime = ConversationRuntime(
+        tmp_path,
+        FakeAdapter(),
+        preparation_store=store,
+        accepted_workflow_reader=AsyncMock(
+            return_value={**graph, "edges": []} if change == "wrong_graph" else graph
+        ),
+        evaluation_storage_factory=lambda _: storage,
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / scope),
+                preparation_policy=policy,
+                tool_allowlist=(
+                    "run_checkpoint_eval",
+                    "terminal",
+                    "sdk_query",
+                    "set_iteration_plan",
+                ),
+            ),
+            context,
+        )
+        saved = store.save(owner, state, 0)
+        project = store.activate(owner, saved.revision, "start", cluster="test")
+        product = runtime._store(scope)
+        ledger = [
+            {
+                "id": "rerun",
+                "stage_id": "init",
+                "business_status": "blocked",
+                "attempt": 1,
+            }
+        ]
+        entry = next(plan_executions(project, ledger))
+        if change == "legacy_binding":
+            entry = entry.model_copy(
+                update={
+                    "state": "succeeded",
+                    "preparation_run_id": previous.run_id,
+                    "platform_task_id": previous.task_id,
+                }
+            )
+            runtime._record_execution(product, entry)
+            restored = await runtime.get_project(scope, context)
+            assert restored and restored.sft_init_task_id is None
+            assert restored.baseline == previous
+            return
+        runtime._record_execution(product, entry)
+        for kind in ("operation.started", "operation.completed"):
+            product.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    run_id="origin",
+                    type=kind,
+                    payload={
+                        "operation_id": "validate",
+                        "name": "validate_workflow_dsl",
+                        "details": {
+                            "valid": True,
+                            "workflow_id": graph["id"],
+                            "raw_response": {"data": {"workflow": graph}},
+                        },
+                    },
+                )
+            )
+        env = await runtime.platform_sdk_context(scope, context)
+        init, train = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
+        assert init["sft_init"]["validated_graphs"]
+        assert "PYROMIND_ITERATION_BASELINE" not in env
+        if change is None:
+            info = await runtime.platform_sdk_read_scope(
+                scope, context, "sdk_query", "context", None
+            )
+            rows = info["executions"]
+            assert isinstance(rows, list) and isinstance(rows[0], dict)
+            assert rows[0]["requires_fresh_init"]
+            assert rows[0]["project_task_out_id_args"] == dict(
+                project_id=project.project_id,
+                task_id="rerun",
+                attempt=1,
+                task_kind="evaluation",
+            )
+            with pytest.raises(ValueError, match="Runtime verifies SFT Init"):
+                update_plan_task(
+                    None,
+                    project,
+                    product.load_snapshot(),
+                    PlanTaskUpdate(
+                        task_id="rerun",
+                        plan_sequence=project.plan_sequence,
+                        business_status="completed",
+                    ),
+                )
+        assert "evaluation" not in json.loads(env["PYROMIND_TASK_CONTEXTS"])
+        assert (
+            "evaluation" not in train["out_ids"]
+            and "workflow_run" not in train["out_ids"]
+        )
+        correlation = product.resolve_task_correlation(init["out_ids"]["evaluation"])
+        assert (
+            correlation
+            and correlation.execution
+            and correlation.execution.task_id == "rerun"
+        )
+        if change == "old_attempt":
+            ledger[0]["attempt"] = 2
+            runtime._record_execution(product, next(plan_executions(project, ledger)))
+        runtime.register_external_task(
+            scope,
+            dict(
+                task_id="101",
+                kind=correlation.external_task_kind,
+                status="running",
+                correlation=correlation.model_dump(mode="json"),
+            ),
+        )
+        await runtime.deliver_external_task_status(
+            scope, task_id="101", status="Succeeded", trusted_platform=True
+        )
+        env = await runtime.platform_sdk_context(scope, context)
+        init, train = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
+        if change == "old_attempt":
+            assert init["attempt"] == 2 and "evaluation" in init["out_ids"]
+        else:
+            assert "evaluation" not in init["out_ids"]
+        current = store.project(owner)
+        assert (
+            current
+            and current.baseline
+            and current.plan_sequence == project.plan_sequence
+        )
+        if change:
+            assert current.baseline == previous
+            assert "workflow_run" not in train["out_ids"]
+            if change == "empty_reasoning":
+                update_plan_task(
+                    None,
+                    current,
+                    product.load_snapshot(),
+                    PlanTaskUpdate(
+                        task_id="rerun",
+                        plan_sequence=project.plan_sequence,
+                        attempt=2,
+                        business_status="in_progress",
+                    ),
+                )
+            return
+        assert (
+            current.baseline.task_id == "101"
+            and current.baseline.evaluation_config_sha256
+        )
+        assert "workflow_run" in train["out_ids"]
+        attempt = runtime._plan_attempt(product.load_snapshot(), current, "rerun")
+        assert (
+            attempt
+            and attempt.state == "succeeded"
+            and attempt.preparation_run_id == run
+            and attempt.execution_outputs.get("baseline_predictions")
+            == f"/workspace{output}/predictions.jsonl"
+        )
+    finally:
+        await runtime.close()

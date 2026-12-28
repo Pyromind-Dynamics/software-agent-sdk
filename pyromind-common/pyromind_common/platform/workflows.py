@@ -834,7 +834,14 @@ def _invalid_message_media(messages: list, images: object) -> bool:
     return bool(images) and not inline_images
 
 
+class _SftInitContext(BaseModel):
+    conversation_id: str
+    dataset_sha256: str
+    validated_graphs: list[str]
+
+
 class _ProjectTaskContext(BaseModel):
+    sft_init: _SftInitContext | None = None
     training_digests: dict[str, str] = Field(default_factory=dict)
     reward_manifest_sha256: str | None = None
     grpo_zero_signal_steps: int | None = Field(default=None, ge=1, le=100, strict=True)
@@ -1091,6 +1098,42 @@ def matches_iteration_baseline(definition: dict[str, Any]) -> bool:
     )
 
 
+def _iteration_init_file(run: Path, name: str) -> dict:
+    path = run / name
+    if path.resolve(strict=True) != path:
+        raise ValueError("Unexpected iteration Init file redirection")
+    return json.loads(path.read_bytes())
+
+
+def _sft_init_submission(workflow: dict, route: _SftInitContext) -> Path:
+    graph, _ = detach_replay_declaration(workflow)
+    init = init_inference(graph.get("nodes"), route.conversation_id)
+    if not init or workflow_sha256(graph) not in route.validated_graphs:
+        raise ValueError(
+            "Validate a fresh built-in SFT Init for the approved base model and "
+            "validation dataset with stage_prediction_init."
+        )
+    root = Path(WORKSPACE_ROOT).resolve(strict=True)
+    run = root / to_storage_api_path(init.output_dir).lstrip("/")
+    definition = _iteration_init_file(run, "evaluation-definition.json")
+    config = definition["evaluation_config"]
+    if (
+        definition.get("run_id") != init.run_id
+        or definition.get("test_source")
+        or definition.get("frozen_reward")
+        or config.get("mode") != "baseline_predictions"
+        or config.get("baseline_dataset_sha256") != route.dataset_sha256
+        or config.get("generation", {}).get("limit") != 0
+        or to_storage_api_path(definition["input_path"])
+        != to_storage_api_path(init.input_path)
+        or _iteration_init_file(run, "evaluation_config.json") != config
+        or _iteration_init_file(run, "dataset_config.json")
+        != definition["dataset_config"]
+    ):
+        raise ValueError("SFT Init requires the complete, unchanged validation set")
+    return run / "iteration-init.json"
+
+
 def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
     binding = json.loads(os.environ.get("PYROMIND_ITERATION_BASELINE", "{}"))
     route = binding.get("new_init")
@@ -1106,13 +1149,7 @@ def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
     root = Path(WORKSPACE_ROOT).resolve(strict=True)
     run = root / to_storage_api_path(init.output_dir).lstrip("/")
 
-    def load(name: str) -> dict:
-        path = run / name
-        if path.resolve(strict=True) != path:
-            raise ValueError("Unexpected iteration Init file redirection")
-        return json.loads(path.read_bytes())
-
-    definition = load("evaluation-definition.json")
+    definition = _iteration_init_file(run, "evaluation-definition.json")
     config = definition["evaluation_config"]
     if (
         definition["run_id"] != init.run_id
@@ -1123,12 +1160,14 @@ def _iteration_init_submission(workflow: dict, out_id: str) -> Path | None:
             frozen
             and (
                 definition.get("frozen_reward") != binding["frozen_reward"]
-                or load("frozen_reward.json") != binding["frozen_reward"]
+                or _iteration_init_file(run, "frozen_reward.json")
+                != binding["frozen_reward"]
             )
         )
         or config.get("generation", {}).get("limit") != 0
-        or load("evaluation_config.json") != config
-        or load("dataset_config.json") != definition["dataset_config"]
+        or _iteration_init_file(run, "evaluation_config.json") != config
+        or _iteration_init_file(run, "dataset_config.json")
+        != definition["dataset_config"]
         or to_storage_api_path(init.input_path)
         != to_storage_api_path(definition["input_path"])
         or init.run_id in route["previous_runs"]
@@ -1293,7 +1332,9 @@ def submit_workflow(
             )
     init_receipt = None
     scoring = list(prediction_scorers(workflow.get("nodes"))) if managed_eval else []
-    if managed_eval and inference_runtime_paths(workflow.get("nodes")):
+    if execution and execution.sft_init and out_id == addresses.get("evaluation"):
+        init_receipt = _sft_init_submission(workflow, execution.sft_init)
+    elif managed_eval and inference_runtime_paths(workflow.get("nodes")):
         init_receipt = _iteration_init_submission(workflow, out_id)
         if init_receipt is None:
             raise PermissionError(
@@ -1518,7 +1559,8 @@ def submit_workflow(
                 "Studio accepted Init %s. Recover its receipt without resubmitting.",
                 response.task_id,
             )
-        return response
+        if execution is None:
+            return response
     if prepare_receipt is not None:
         _record_init_submission(*prepare_receipt, task_id=str(response.task_id))
     directory = os.environ.get(TRAIN_SUBMISSION_ENVIRONMENT)
