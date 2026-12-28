@@ -53,6 +53,28 @@ def _hash(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_layout(storage: EvaluationStorage, name: str) -> str:
+    raw = (
+        storage.read_bounded(name, 49152)
+        if isinstance(storage, BoundedStorageReader)
+        else storage.read(name)
+    )
+    layout = validate_report_fragment(raw.decode().strip())
+    validate_persisted_payload(layout)
+    return layout
+
+
+def workspace_layout(storage: EvaluationStorage, cid: str) -> str | None:
+    name = f"/.pyromind-agent/{cid}/public_data/eval-report-layout.html"
+    try:
+        return _read_layout(storage, name)
+    except EvaluationStorageMissingError:
+        return None
+    except (ValueError, EvaluationStorageUnavailableError) as exc:
+        logger.warning("Skipping Eval layout for %s (%s)", cid, type(exc).__name__)
+        return None
+
+
 def report_layout(baseline: PreparationBaseline, store: FileProductStore) -> str:
     revisions = store.report_layouts(baseline.cluster).revisions
     if revisions:
@@ -75,13 +97,7 @@ def _draft_layout(storage: EvaluationStorage, cid: str, run_id: str) -> str:
         raise ValueError("Invalid Init run")
     name = f"/.pyromind-agent/{cid}/public_data/eval-report-layout/{run_id}.html"
     try:
-        raw = (
-            storage.read_bounded(name, 49152)
-            if isinstance(storage, BoundedStorageReader)
-            else storage.read(name)
-        )
-        layout = validate_report_fragment(raw.decode().strip())
-        validate_persisted_payload(layout)
+        return _read_layout(storage, name)
     except EvaluationStorageMissingError as error:
         raise LayoutConflict(
             "还没有调整草稿，请先在 Main Agent 对话里说明希望如何调整基模评测报告。"
@@ -90,7 +106,6 @@ def _draft_layout(storage: EvaluationStorage, cid: str, run_id: str) -> str:
         raise LayoutConflict(
             "展示草稿未通过校验，请让 Main Agent 按 Eval 展示约定修订。"
         ) from error
-    return layout
 
 
 def _image_url(
@@ -436,13 +451,17 @@ class BaselineReports:
             active = (
                 state.revisions[revision - 1] if revision else _init_layout(baseline)
             )
-            layout = (
-                await asyncio.to_thread(_draft_layout, storage, cid, baseline.run_id)
-                if preview
-                else active
-            )
-            if preview and layout == active:
-                raise LayoutConflict("展示草稿与当前版本相同。")
+            layout = active
+            if preview:
+                layout = await asyncio.to_thread(
+                    _draft_layout, storage, cid, baseline.run_id
+                )
+                if layout == active:
+                    raise LayoutConflict("展示草稿与当前版本相同。")
+            elif not historical:
+                layout = (
+                    await asyncio.to_thread(workspace_layout, storage, cid) or active
+                )
             binding = _binding(baseline, layout)
             token = _hash(f"{cid}:{revision}:{binding}".encode())
             if layout_id and layout_id != token:
@@ -477,7 +496,9 @@ class BaselineReports:
                 or proof.get("sample_count") != len(records)
             ):
                 raise InvalidEvaluationHtml("Invalid Init browser receipt")
-            new_layout = layout if layout_id and (preview or not revision) else None
+            new_layout = (
+                layout if layout != active or (layout_id and not revision) else None
+            )
             if new_layout:
                 validate_persisted_payload(new_layout)
                 revision += 1

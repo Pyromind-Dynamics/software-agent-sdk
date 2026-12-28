@@ -4598,8 +4598,8 @@ class PiAdapter:
                 "Put scoring instructions in rubric, not in recipe."
             )
             submit_fields["report_html"]["description"] = (
-                "Optional task-specific Eval presentation fragment for watch or "
-                "submit. Compose it from the task and verified evidence using "
+                "Omit for watch to reuse the project layout or built-in viewer. "
+                "For a custom watch or submit, use verified evidence with "
                 "static headings and empty data-eval slots such as "
                 '<h2>Comparison</h2><div data-eval="comparison"></div>'
                 '<div data-eval="scores"></div>. Use data-eval="metrics" '

@@ -91,6 +91,20 @@ async def browser_receipt(cid, context, candidate, manual):
     }
 
 
+async def test_workspace_layout_applies_on_read_without_publishing(baseline_files):
+    args, files = baseline_files
+    service = BaselineReports(browser_receipt)
+    original = await service.document(*args, publish=True, manual=False)
+    asset = "/.pyromind-agent/c/public_data/eval-report-layout.html"
+    files[asset] = b'<h2>Side by side</h2><div data-eval="comparison"></div>'
+    current = await service.document(*args, publish=False)
+    assert "Side by side" in current.html and "bound answer" in current.html
+    assert files[REPORT] == original.html.encode()
+    assert await service.document(*args, publish=False, historical=True) == original
+    files[asset] = b"<script>unsafe()</script>"
+    assert await service.document(*args, publish=False) == original
+
+
 async def test_layout_preview_confirmation_and_reuse(baseline_files):
     args, files = baseline_files
     _, store, _, baseline, storage = args

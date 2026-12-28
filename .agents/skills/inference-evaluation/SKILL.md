@@ -1,6 +1,6 @@
 ---
 name: inference-evaluation
-description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 平台 Eval、Studio Init、基模 Benchmark、GT 对比和评测报告。
+description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 平台 Eval、Studio Init、基模 Benchmark、GT 对比，以及在任意阶段生成、复用或调整评测报告布局。
 ---
 
 # 模型推理评测
@@ -35,7 +35,7 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 
 Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展开后的输入加预留输出须能放入推理上下文。挂载模型处理图片时须实测。暂存工具已执行依赖和模板检查，正常流程直接暂存。若排查缺少依赖，在目标解释器显式 `import importlib.util` 后使用 `importlib.util.find_spec("transformers")`，按用户授权补齐，可用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 指定解释器后重新暂存。超限时核对分辨率、输出需求和上下文上限，保留原评测清单。
 
-1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。有 Init 时省略 `report_html`，自动继承项目确认版或 Init 初稿。没有 Init 时按下文编排展示布局。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。需要选卡且本轮尚未查过时调用 `get_available_gpu` 选卡，默认省略 `expected_cluster`，显式指定时使用项目绑定的完整集群名。Watch 传 `gpu_product`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
+1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。按下文检查报告布局，默认省略 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。需要选卡且本轮尚未查过时调用 `get_available_gpu` 选卡，默认省略 `expected_cluster`，显式指定时使用项目绑定的完整集群名。Watch 传 `gpu_product`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
    从 `sdk_query(context).executions[].checkpoint_watch` 读取本次目录。已有 `directory` 时沿用已登记路径。新建时优先用 `suggested_directory`，用户明确指定路径时按其要求核验。训练节点的 `output_path` 与成功回执的 `checkpoint_directory` 保持一致。不能从模型搜索结果复制历史训练目录。
 2. 确认回执 `managed=true` 再提交 Train。缺少验证集或下游选模任务、Watch 被拒或未托管时，保留实际错误并修正绑定。即使上下文缺少 `requires_checkpoint_watch=true` 也不能跳过，禁止因绑定失败而切换到 Studio 手动提交候选评测。
 3. Studio 接收后 Runtime 扫描每个保存的 step，核验全参权重或用本轮基模合并对应 LoRA adapter，登记 `checkpoint-ready.json` 后由首个就绪模型验证评分链路。首评全量评分核验通过后，其余就绪模型并行提交，不必等首份报告。用 `sdk_query(operation="checkpoint_status")` 一次核对各 step、task_id、run_id 和评分状态，信息齐全就停止查询。仅需单条细节且工具可用时，用 `eval_inspect` 传 attempt_id 或 run_id。当返回 related_steps 时，按这次 observed_at 更新同轮进度，不能凭早期快照断言其他步尚未启动。区分 Eval 的 run_id 和 Studio 的 task_id。托管评测的 task_id 不属于训练任务。托管选模节点由各步评分汇总产生，不单独提交 Studio，不能把它的计划 ID 传给 studio_task_status。缺少明细时保留已有回执，等待调度。
@@ -51,9 +51,9 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 
 `/evaluations/runs/{id}/atif` 和 `/evaluations/runs/{id}/atifs` 的预览清单最多包含 **50 个 ATIF 文件**。多样本时，`atif_files`（绝对路径）和 `result_atif_paths`（相对输出目录的路径）必须引用同一批文件，每个文件最多 20 MB，合计最多 50 MB。超过上限时只抽样展示。全量样本仍要推理、评分并保存轨迹和预测，`num_samples` 和指标按全量统计。不要因预览超限重提评测。
 
-用户要求调整平台评测报告时，先通过 sdk_query 的 context 取得当前 baseline_run_id。用 write 在会话工作区 `public_data/eval-report-layout/<baseline_run_id>.html` 只写下文允许的布局片段（文件名使用实际 run_id），不写样本数据和脚本。请用户进入「基模评测报告 → 预览调整」，确认后才复用。不要为改版提交推理、改写历史产物或替用户确认。新的 Watch 省略 report_html 会自动复用项目确认版，已冻结的 Watch 和已发布飞轮沿用各自版本。
+Init 和 checkpoint Eval 共用报告布局。首次评测前，按真实输入、GT、预测结构和评分项检查项目已有布局和内置模板。合适就复用，省略 `report_html`。文本可用单轮或多轮模板，图文用多模态模板，定位任务核对图像顺序和坐标尺度。仅预测时分数留空，判分后自动填入。
 
-首次 Studio Init 时，Main 根据任务目标、真实输入、GT 和输出结构编排 `report_html`，传给 `stage_evaluation` 或 `stage_prediction_init`。仅预测也要预留待评分区域。重评分与 Watch 默认自动沿用已核验的 Init 布局，无须重复传入。如需结合基模预测或已批准评分项调整展示，请走上面的草稿预览和确认流程。不要在 Watch 中覆盖项目确认版。平台为每个 checkpoint 绑定本轮数据，重试及发布后的飞轮复用该布局。任务未变时沿用已有布局。此字段只控制平台评测详情，RSI 侧栏仍由 Stage Report Agent 独立维护。
+没有合适布局，或用户在任意阶段提出展示要求时，直接用 write 或 edit 更新当前会话的 `public_data/eval-report-layout.html`，只写下述 HTML 片段。重新打开当前 Init 报告和登记新 Watch 时会读取它。沿用同一 Watch 的各 checkpoint、重试和已发布飞轮保留原布局。只改展示不重跑评测、不改评分规则，不要求用户另行确认。RSI 侧栏看板独立维护。
 
 使用不超过 12,288 字符的闭合 HTML 片段。只写标题、说明、分栏和空数据位置。允许 section、div、h2、h3、p、strong、small、span，class 可为 panel、columns 或 stack。不要传入脚本、样式、事件、链接、图片地址、标识符、真实样本或预填分数。每个 data-eval 只用一次，至少有 prediction 或 comparison。
 
@@ -72,7 +72,7 @@ Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展
 <div class="panel" data-eval="scores"></div>
 ```
 
-布局不合法时先修正片段。旧项目、无定制需求的任务可省略此字段，继续用原有查看器。不得为调整展示重复提交训练或评测。
+可用 `pyromind_common.platform.evaluation_html.validate_report_fragment` 校验片段，失败时修正后再保存。
 
 ### 评分与恢复
 

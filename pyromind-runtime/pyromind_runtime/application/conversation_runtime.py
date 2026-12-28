@@ -45,6 +45,7 @@ from pyromind_runtime.application.baseline_reports import (
     BaselineReports,
     BrowserCheck,
     report_layout as baseline_report_layout,
+    workspace_layout,
 )
 from pyromind_runtime.application.checkpoint_ready import (
     contains_saved_checkpoints,
@@ -5970,6 +5971,33 @@ class ConversationRuntime:
                 return watched_checkpoint_models(watch, attempts, steps)
         return None
 
+    async def _watch_report_layout(
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        store: FileProductStore,
+        baseline: PreparationBaseline | None,
+    ) -> JsonObject:
+        if self._evaluation_storage_factory:
+            layout = await asyncio.to_thread(
+                workspace_layout,
+                self._evaluation_storage_factory(context),
+                conversation_id,
+            )
+            if layout:
+                return {"report_html": layout}
+        if (
+            baseline
+            and baseline.status == "completed"
+            and baseline.cluster == context.x_cluster
+        ):
+            return {
+                "report_html": await asyncio.to_thread(
+                    baseline_report_layout, baseline, store
+                )
+            }
+        return {}
+
     async def checkpoint_watch_defaults(
         self, conversation_id: str, context: RequestContext, training_run: str
     ) -> JsonObject:
@@ -5997,18 +6025,9 @@ class ConversationRuntime:
             return {}
         train, selection = candidates[0]
         path = self._checkpoint_validation_path(snapshot, project, selection)
-        baseline = project.baseline
         return {
-            **(
-                {
-                    "report_html": await asyncio.to_thread(
-                        baseline_report_layout, baseline, store
-                    )
-                }
-                if baseline
-                and baseline.status == "completed"
-                and baseline.cluster == project.cluster
-                else {}
+            **await self._watch_report_layout(
+                conversation_id, context, store, project.baseline
             ),
             "training_node": train,
             "node_id": selection.stage_id,
@@ -6076,8 +6095,8 @@ class ConversationRuntime:
             "training_run": training_run,
             "node_id": stages.pop(),
             "recipe": f"init-{baseline.run_id}",
-            "report_html": await asyncio.to_thread(
-                baseline_report_layout, baseline, store
+            **await self._watch_report_layout(
+                conversation_id, context, store, baseline
             ),
             "rubric": f"Frozen Project Reward {project.reward_bundle.manifest_digest}",
             "layout": "multimodal"
@@ -6124,30 +6143,6 @@ class ConversationRuntime:
                 "Checkpoint watch training_node or training_run does not match "
                 "the current approved Train task and attempt"
             )
-        if project.cluster and project.baseline:
-            layouts = await asyncio.to_thread(store.report_layouts, project.cluster)
-            if layouts.revisions and request.report_html != layouts.revisions[-1]:
-                watches = (
-                    await asyncio.to_thread(
-                        self.checkpoint_evaluations.watches,
-                        context.user_id,
-                        project.cluster,
-                        conversation=conversation_id,
-                    )
-                    if self.checkpoint_evaluations
-                    else []
-                )
-                if not any(
-                    watch["project"] == project.project_id
-                    and watch["training_run"] == request.training_run
-                    and watch["training_node"] == request.training_node
-                    and watch["config"].get("report_html") == request.report_html
-                    for watch in watches
-                ):
-                    raise ValueError(
-                        "Omit report_html to inherit the confirmed project layout. "
-                        "Preview and confirm changes in the baseline report first."
-                    )
         if self._watch_targets_input(project, train, request.directory):
             raise ValueError(
                 "Watch directory matches a Train input. Use the fresh output_path "

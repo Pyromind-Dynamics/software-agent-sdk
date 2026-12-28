@@ -27,10 +27,9 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 4. 先确定评分方式。已有真值和明确的确定性评分规则时，直接按「训练前 Init」的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
    仅在用户只要预测、评分规则待定或需冻结 Reward 时，使用下列预测流程。用 sdk_local 暂存固定 JSONL，按实际列名映射唯一的 `id_field` 和输入。挂载模型使用 model_source={"type":"storage"}。提交后保留验证文件原路径和内容。
    新建预测 Init 首选下列函数。用户未指定生成参数时，省略 generation。函数在原长样本检查中复用真实输入测量，满足下文条件时自动使用 8 路请求。无需单独遍历图片或重复加载 processor。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
-   按下文「训练前 Init」的展示约定编排项目布局，按实际输入调整以下示例，保留预测和待评分区。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
+   Init 采用 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示)，优先复用项目布局或内置模板，缺少合适布局才编写。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
-   `report_html = '<div data-eval="input"></div><div data-eval="comparison"></div><div data-eval="scores"></div><div data-eval="criteria"></div>'`
-   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count, report_html=report_html))`
+   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
 5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。通过后在单独的 platform 终端执行下例，使用校验回执路径和上一步 replay_declaration_path。sdk_local 无凭证。初次提交前不探测空回执或 SDK 源码。
    `import os, json`
    `from pyromind_sdk import PyroMindAPIClient`
@@ -105,7 +104,7 @@ PY
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
 新建预测 Init 时，stage_prediction_init 对单卡 H20、挂载的非量化小型 Qwen3-VL 稠密模型检查输入。显式图片列至少 128 行、系统和用户文本一致、每行图片数量与对应尺寸一致，且实测输入加最大输出不超过 4096 token 时，默认用 8 路请求。其他情况按原配置，默认 4 路。已传 generation 则不自动调整。workers 表示单个模型服务的请求并发，后续 checkpoint 复用 Init 的值。不能为提速降低输出长度、减少样本或改动已冻结的协议。
-首次 Init 就按 [Eval 报告展示约定](../inference-evaluation/SKILL.md) 编排当前项目的 `report_html`，传给 `stage_evaluation` 或 `stage_prediction_init`。单纯文本省略 comparison，图像按真实输入顺序和标注坐标尺度配置 comparison，预留预测和判分位置。布局只含受限展示槽位，不包含真实答案、样本、脚本或地址。未判分时保留待评分状态，评分后和各 checkpoint 沿用。展示失败时用已保存预测重新生成展示，不重做推理。用户要求改版时按 inference-evaluation 的展示约定写 `public_data/eval-report-layout/<baseline_run_id>.html`，在「基模评测报告」中预览后由用户确认。
+评测前按 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示) 选择布局。展示变更沿用已有预测。
 
 下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../inference-evaluation/references/rubric-authoring.md)选择评分器。示例演示区分大小写的文本精确匹配，按实际规则选择真值字段、评分项和大小写设置。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
 挂载模型处理图片时，在同一个进程中加载一次离线 processor，用真实输入模板同时核验训练长样本与验证输入长度。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。缺依赖时按用户授权补齐，用同一 Python 复测后继续。
@@ -155,17 +154,9 @@ options = EvaluationOptions.model_validate({
     "evaluation_config_path": str((inputs / "evaluation_config.json").relative_to(root)),
     "gpu_product": gpu_product, "gpu_count": gpu_count,
 })
-report_html = (
-    '<section class="panel"><h2>任务输入</h2><div data-eval="input"></div></section>'
-    '<div data-eval="comparison"></div>'
-    '<section class="columns"><div><h3>参考答案</h3><div data-eval="reference"></div></div>'
-    '<div><h3>模型输出</h3><div data-eval="prediction"></div></div></section>'
-    '<div data-eval="scores"></div><div data-eval="criteria"></div>'
-)
 staging = StagingDirectory.mounted(base / "runs" / str(run_id))
 staged = stage_evaluation(
     options, files=LocalFiles(root), staging=staging, run_id=run_id,
-    report_html=report_html,
     report_reference_field=None if scored else "answer",
     runtime_dir=root / ".agents/skills/inference-evaluation/scripts",
 )

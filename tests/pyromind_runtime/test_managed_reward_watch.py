@@ -161,11 +161,23 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         "model_reference": "/base",
     }
     storage = Mock(spec=EvaluationStorage)
-    storage.read.side_effect = lambda path: {
-        "/val.jsonl": validation,
-        "/init/evaluation-definition.json": json.dumps(definition).encode(),
-        "/init/run_manifest.json": json.dumps(manifest).encode(),
-    }[path]
+    layout_path = (
+        f"/.pyromind-agent/{project.conversation_id}/"
+        "public_data/eval-report-layout.html"
+    )
+    files = {}
+
+    def read(path):
+        if path == layout_path and path not in files:
+            raise EvaluationStorageMissingError(path)
+        return {
+            "/val.jsonl": validation,
+            "/init/evaluation-definition.json": json.dumps(definition).encode(),
+            "/init/run_manifest.json": json.dumps(manifest).encode(),
+            **files,
+        }[path]
+
+    storage.read.side_effect = read
     storage.list.return_value = set()
     monkeypatch.setattr(runtime, "_evaluation_storage_factory", lambda _: storage)
     short = {
@@ -199,13 +211,9 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
                 binding="initial", sha256="a" * 64, scored=True, revision=1
             ),
             0,
-            REPORT_HTML,
+            REPORT_HTML.replace("评测对比", "旧布局"),
         )
-        with pytest.raises(ValueError, match="confirmed project layout"):
-            await adapter._checkpoint_eval(
-                session,
-                {**short, "report_html": REPORT_HTML.replace("评测对比", "未确认")},
-            )
+        files[layout_path] = REPORT_HTML.encode()
         request = {
             **inherited,
             "training_run": f"{project.project_id}:train:1",
@@ -238,15 +246,7 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
     }
     if not path_only:
         revised = REPORT_HTML.replace("评测对比", "新版")
-        store.record_baseline_report(
-            project.cluster,
-            baseline.run_id,
-            BaselineReportReceipt(
-                binding="updated", sha256="b" * 64, scored=True, revision=1
-            ),
-            0,
-            revised,
-        )
+        files[layout_path] = revised.encode()
         next_watch = await runtime.checkpoint_watch_from_init(
             project.conversation_id, context, "train"
         )
