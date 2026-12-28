@@ -145,6 +145,9 @@ def test_frozen_checkpoint_reserves_context_for_inputs(environment, descriptor, 
         assert job.inference_params().get("max_model_len") == window
         assert job.request.sample_data == sample
         assert "max_model_len" not in job.request.model_dump()
+    explicit = CheckpointEvalRequest(**bound.model_dump(), max_model_len=32768)
+    assert create(explicit).inference_params()["max_model_len"] == 32768
+    assert explicit.sample_data == sample
 
 
 def test_optional_timing_lookup_skips_transport_retries_on_this_call_only(monkeypatch):
@@ -856,8 +859,13 @@ def test_local_test_context_retry_preserves_inputs_and_checks_runner(environment
     request, storage, create, client = environment
     original = request.model_dump()
     assert "max_model_len" not in original
-    with pytest.raises(ValueError, match="local tests"):
-        CheckpointEvalRequest(**original, max_model_len=16384)
+    explicit = CheckpointEvalRequest(**original, max_model_len=16384)
+    assert create(explicit).inference_params()["max_model_len"] == 16384
+    for other in ({"kind": "baseline"}, {"inference_mode": "external"}):
+        with pytest.raises(ValueError, match="local checkpoint or test"):
+            CheckpointEvalRequest.model_validate(
+                {**original, **other, "max_model_len": 16384}
+            )
     original["kind"] = "test"
     retry = {**original, "attempt": 2, "max_model_len": 16384}
     previous = {

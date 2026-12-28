@@ -127,7 +127,7 @@ from pyromind_common.platform.checkpoint_graph import (
     TRAIN_SUBMISSION_ENVIRONMENT,
     CheckpointProducer,
 )
-from pyromind_common.platform.credentials import WORB_API_KEY_ENV
+from pyromind_common.platform.credentials import WORB_API_KEY_ENV, redact_failure_text
 from pyromind_common.platform.evaluation_html import (
     EvaluationHtml,
     InvalidEvaluationHtml,
@@ -423,6 +423,7 @@ _MAX_WORKFLOW_DSL_BYTES = 2 * 1024 * 1024
 # Blocking SDK calls can synchronously wait for browser or asset callbacks
 # that themselves use asyncio.to_thread. Never occupy that same executor.
 _EVAL_SDK_IO = ThreadPoolExecutor(thread_name_prefix="eval-sdk")
+_WATCH_PROBE_TIMEOUT = 20
 
 
 async def _claim_eval_attempt(
@@ -3854,6 +3855,74 @@ class PiAdapter:
             ledger.record(row["id"], receipt)
         return {**receipt, "attempt_id": row["id"]}
 
+    async def _measure_checkpoint_tokens(
+        self, session: _PiSession, options: dict
+    ) -> int | str:
+        """Return a measured peak or a safe diagnostic, never an estimate."""
+        if self._terminal_backend != "sandbox":
+            return "no mounted sandbox for offline measurement"
+        step = "sandbox connection"
+        deadline = asyncio.timeout(_WATCH_PROBE_TIMEOUT)
+        try:
+            async with deadline:
+                workspace = await self._workspace(session)
+                if not isinstance(workspace, RemoteSandboxWorkspace):
+                    return "sandbox workspace unavailable"
+                step = "SDK interpreter"
+                python = await self._sandbox_for(session).sdk_python(
+                    self._control_tool_context(session), session.files
+                )
+                step = "input scan and processor"
+                remaining = (deadline.when() or 0) - asyncio.get_running_loop().time()
+                if remaining < 1:
+                    return "probe deadline reached before input scan"
+                argv = [
+                    python,
+                    "-I",
+                    "-c",
+                    "import json, sys\n"
+                    "from pyromind_common.platform import token_budget as tb\n"
+                    "report = tb.plan_token_budget(**json.loads(sys.argv[1]))\n"
+                    "print(json.dumps(report))",
+                    json.dumps({**options, "processor_timeout": max(1, remaining - 3)}),
+                ]
+                result = await asyncio.to_thread(
+                    workspace.execute_command, shlex.join(argv), timeout=remaining
+                )
+                tail = result.stderr.strip().rpartition("\n")[2]
+                if result.timeout_occurred or result.exit_code:
+                    failure = (
+                        "sandbox command timed out"
+                        if result.timeout_occurred
+                        else f"exit code {result.exit_code}"
+                    )
+                    tail = tail or result.stdout.strip().rpartition("\n")[2]
+                    detail = f"{step}: {failure}: {tail}"
+                else:
+                    step = "processor result"
+                    try:
+                        report = json.loads(result.stdout.strip().rpartition("\n")[2])
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"invalid JSON ({exc}): {tail}") from exc
+                    peak = report.get("input_tokens")
+                    if (
+                        report.get("source") == "measured"
+                        and type(peak) is int
+                        and peak > 0
+                    ):
+                        return peak
+                    detail = str(report.get("warning") or "no measured input count")
+        except Exception as exc:
+            if deadline.expired():
+                return f"{step}: probe timed out after {_WATCH_PROBE_TIMEOUT}s"
+            detail = f"{step}: {type(exc).__name__}: {exc}"
+            if isinstance(exc, PlatformSDKSetupError) and exc.log_tail:
+                detail += " " + exc.log_tail.strip().rpartition("\n")[2]
+        safe = session.sdk_secrets.mask_secrets_in_output(
+            detail.partition(";base64,")[0]
+        )
+        return " ".join(redact_failure_text(safe).split())[:512]
+
     async def _checkpoint_eval(
         self,
         session: _PiSession,
@@ -3908,6 +3977,7 @@ class PiAdapter:
                         "report_html",
                         "gpu_product",
                         "gpu_count",
+                        "max_model_len",
                         "expected_cluster",
                     }
                 ):
@@ -3948,6 +4018,7 @@ class PiAdapter:
         route = self._require_bound_cluster(session, request.expected_cluster)
         project = str(session.config.get("resource_scope") or session.session_id)
         scoring_watch = None
+        managed = []
         if isinstance(request, (CheckpointEvalRetry, CheckpointEvalWatch)) or (
             isinstance(request, CheckpointEvalRequest)
             and request.operation == "submit"
@@ -4146,9 +4217,16 @@ class PiAdapter:
                 or not route
             ):
                 raise RuntimeError("Evaluation project Storage is unavailable")
+            token_warnings: list[str] = []
             stage = (
                 await self._configure_checkpoint_watch(
-                    session.session_id, session.context, request
+                    session.session_id,
+                    session.context,
+                    request,
+                    measure_tokens=None
+                    if managed
+                    else partial(self._measure_checkpoint_tokens, session),
+                    on_token_warning=token_warnings.append,
                 )
                 if self._configure_checkpoint_watch is not None
                 else None
@@ -4194,6 +4272,7 @@ class PiAdapter:
                 "checkpoint_directory": request.directory,
                 "managed": stage is not None,
                 **({"stage_id": stage} if stage else {}),
+                **({"token_warning": token_warnings[0]} if token_warnings else {}),
             }
         if (
             request.operation == "submit"

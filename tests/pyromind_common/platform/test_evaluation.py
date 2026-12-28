@@ -65,8 +65,9 @@ def test_detect_dense_vision_model_from_mounted_config_only(tmp_path):
         ({"chat_template_kwargs": {"enable_thinking": True}}, "H20", 4096, 4),
     ],
 )
+@pytest.mark.parametrize("window", [None, 16384])
 def test_initial_request_workers_frozen_before_replay(
-    tmp_path, monkeypatch, generation, gpu, token_count, workers
+    tmp_path, monkeypatch, generation, gpu, token_count, workers, window
 ):
     from pyromind_common.platform import evaluation, evaluation_core
 
@@ -80,6 +81,7 @@ def test_initial_request_workers_frozen_before_replay(
         return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
 
     def measure(**kwargs):
+        assert kwargs["capacity"] == window
         batch = kwargs.get("init_batch")
         if batch is not None:
             assert generation is None and gpu == "NVIDIA-H20"
@@ -88,6 +90,7 @@ def test_initial_request_workers_frozen_before_replay(
                     [{"role": "user", "content": "Find defects"}], [(640, 640)]
                 )
             batch.max_tokens = token_count
+        return token_count - 1024
 
     monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
     monkeypatch.setattr(evaluation, "_small_dense_vision_model", lambda path: True)
@@ -101,6 +104,7 @@ def test_initial_request_workers_frozen_before_replay(
         gpu_count=1,
         gpu_product=gpu,
         generation=generation,
+        **({"max_model_len": window} if window else {}),
     )
     folder = tmp_path / "public_data/init"
     inputs = folder / "inputs" / run["run_id"]
@@ -122,6 +126,8 @@ def test_initial_request_workers_frozen_before_replay(
         assert "require_reasoning" not in contents["generation"]
     assert json.loads((inputs / config.name).read_bytes()) == contents
     saved = json.loads((frozen / "evaluation-definition.json").read_bytes())
+    assert saved["measured_input_tokens"] == token_count - 1024
+    assert saved["inference"].get("max_model_len") == window
     assert saved["evaluation_config"] == contents
     declaration = json.loads(Path(run["replay_declaration_path"]).read_bytes())
     assert declaration["assets"][f"/workspace/{config.relative_to(tmp_path)}"] == (

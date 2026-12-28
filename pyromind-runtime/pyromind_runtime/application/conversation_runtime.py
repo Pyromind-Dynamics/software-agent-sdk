@@ -33,8 +33,11 @@ from pyromind_common.platform.checkpoint_graph import (
 )
 from pyromind_common.platform.credentials import WORB_API_KEY_ENV, supplied_worb_key
 from pyromind_common.platform.evaluation_jobs import (
+    DEFAULT_CHECKPOINT_WINDOW,
     CheckpointEvalRequest,
     CheckpointEvalWatch,
+    checkpoint_context_length,
+    sample_envelope,
     sample_ids_digest,
 )
 from pyromind_common.platform.recipe import dataset_submission_filename
@@ -415,6 +418,7 @@ from pyromind_runtime.domain.experiment_plans import (
     PLAN_DOCUMENT_MAX_BYTES,
     ExperimentTask,
     PlanConflictError,
+    PlanInput,
     PlanOwner,
 )
 from pyromind_runtime.domain.experiments import ExperimentCatalog, ExperimentMetric
@@ -6217,6 +6221,9 @@ class ConversationRuntime:
         conversation_id: str,
         context: RequestContext,
         request: CheckpointEvalWatch,
+        *,
+        measure_tokens: Callable[[dict], Awaitable[int | str]] | None = None,
+        on_token_warning: Callable[[str], None] | None = None,
     ) -> str | None:
         store = await self._authorized_store(conversation_id, context)
         project = await self.get_project(conversation_id, context)
@@ -6294,8 +6301,116 @@ class ConversationRuntime:
                     "Check checkpoint_watch.suggested_directory in sdk_query(context) "
                     "and use the same fresh path for Watch and Train output_path."
                 )
+            if measure_tokens is not None:
+                reason = await self._check_watch_tokens(
+                    snapshot, project, train, request, measure_tokens
+                )
+                if reason:
+                    warning = f"Checkpoint Eval token length unmeasured: {reason}"
+                    logger.warning("%s", warning)
+                    if on_token_warning:
+                        on_token_warning(warning)
         self._bind_checkpoint_observation(project, request.training_run, eval_stage)
         return eval_stage
+
+    async def _check_watch_tokens(
+        self,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        train: ExperimentTask,
+        request: CheckpointEvalWatch,
+        measure: Callable[[dict], Awaitable[int | str]],
+    ) -> str | None:
+        # Called only for a fresh Watch, after checking the mounted dataset digest.
+        baseline = project.baseline
+        path = evaluation_dataset_path(request.sample_data)
+        if not path:
+            return "missing evaluation dataset path"
+        dataset = to_storage_api_path(path)
+        if baseline and (
+            baseline.status != "completed" or baseline.cluster != project.cluster
+        ):
+            baseline = None
+        initial = baseline.request if baseline else None
+        same = initial if initial and initial.dataset_path == dataset else None
+        descriptor = sample_envelope(request.sample_data)
+        settings = descriptor if isinstance(descriptor, dict) else {}
+        generation = settings.get("generation", {})
+        if not isinstance(generation, dict):
+            return "invalid generation settings"
+        fields = settings.get("dataset_mapping", same.dataset_mapping if same else None)
+        if "prompt_field" in settings and "dataset_mapping" not in settings:
+            fields = {"user_prompt_field": settings["prompt_field"]}
+        prompt = settings.get("task_prompt", same.task_prompt if same else "")
+        template = generation.get("chat_template_kwargs") or {}
+        output = generation.get(
+            "max_tokens", settings.get("max_tokens", same.max_tokens if same else None)
+        )
+        if (
+            type(output) is not int
+            or output <= 0
+            or not isinstance(fields, dict)
+            or not fields
+            or not isinstance(template, dict)
+            or not isinstance(prompt, str)
+        ):
+            return "incomplete input settings (mapping, prompt or output budget)"
+        capacity = (
+            checkpoint_context_length(
+                request, frozen=bool(project.reward_bundle), inherited_output=output
+            )
+            or DEFAULT_CHECKPOINT_WINDOW
+        )
+        if output >= capacity:
+            raise ValueError(
+                f"Checkpoint Eval: max_model_len={capacity} leaves no input space "
+                f"with reserved_output_tokens={output}. Increase max_model_len."
+            )
+        models = [
+            item
+            for item in train.inputs
+            if evaluation_role(item) == "model"
+            or item.name in {"base_model", "starting_model"}
+        ]
+        model = initial.model_path if initial and not models else None
+        if len(models) == 1:
+            model = self._checkpoint_input_path(snapshot, project, models[0])
+        if not model or not model.startswith("/"):
+            return "no unambiguous mounted base model path"
+        model = to_storage_api_path(model)
+        peak = None
+        if (
+            baseline
+            and same
+            and same.model_path.startswith("/")
+            and model == to_storage_api_path(same.model_path)
+            and fields == same.dataset_mapping
+            and prompt == same.task_prompt
+            and template.get("enable_thinking") == baseline.measured_thinking
+        ):
+            peak = baseline.measured_input_tokens
+        if peak is None:
+            peak = await measure(
+                dict(
+                    stage="Init",
+                    model=from_storage_api_path(model),
+                    datasets={from_storage_api_path(dataset): 0},
+                    fields=fields,
+                    instruction=prompt,
+                    reserve=output,
+                    chat_template_kwargs=template,
+                )
+            )
+            if isinstance(peak, str):
+                return peak
+        if peak + output > capacity:
+            raise ValueError(
+                f"Checkpoint Eval: input_tokens={peak}, "
+                f"reserved_output_tokens={output}, context_limit={capacity}. "
+                f"Set max_model_len to at least {peak + output} within the "
+                "model limit and register the Watch again."
+            )
+        return None
 
     def _bind_checkpoint_observation(
         self, project: ProjectView, training_run: str, stage: str
@@ -6413,20 +6528,29 @@ class ConversationRuntime:
         project: ProjectView,
         selection: ExperimentTask,
     ) -> str | None:
-        validation = checkpoint_selection_validation(selection)
-        if validation is None:
+        return self._checkpoint_input_path(
+            snapshot, project, checkpoint_selection_validation(selection)
+        )
+
+    def _checkpoint_input_path(
+        self,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        item: PlanInput | None,
+    ) -> str | None:
+        if item is None:
             return None
-        if validation.task_id:
-            upstream = self._plan_attempt(snapshot, project, validation.task_id)
+        if item.task_id:
+            upstream = self._plan_attempt(snapshot, project, item.task_id)
             if not upstream or upstream.state != "succeeded":
                 return None
             outputs = {**upstream.execution_outputs, **upstream.delivery_outputs}
-            return outputs.get(validation.output_name or "")
+            return outputs.get(item.output_name or "")
         return next(
             (
                 resource.storage_path
                 for resource in project.plan.resources
-                if resource.id == validation.resource_id
+                if resource.id == item.resource_id
             ),
             None,
         )

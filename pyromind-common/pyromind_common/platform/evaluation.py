@@ -233,6 +233,7 @@ def stage_prediction_init(
     gpu_product: str,
     gpu_count: int,
     generation: dict[str, Any] | None = None,
+    max_model_len: int | None = None,
     report_html: str | None = None,
     report_reference_field: str | None = None,
 ) -> dict[str, str]:
@@ -265,6 +266,7 @@ def stage_prediction_init(
             "model_path": model_path,
             "gpu_product": gpu_product,
             "gpu_count": gpu_count,
+            "max_model_len": max_model_len,
             "dataset_config_path": str(
                 (inputs / "dataset_config.json").relative_to(root)
             ),
@@ -598,6 +600,10 @@ def stage_evaluation(
         dsl = build_inference_dsl(
             execution_definition, output, str(run_id), files, init_batch=batch
         )
+        if prior is None and "measured_input_tokens" in execution_definition:
+            definition["measured_input_tokens"] = execution_definition[
+                "measured_input_tokens"
+            ]
         if batch is not None and batch.fits_eight_requests:
             # DSL reads the frozen file. Update its source before writing any
             # artifacts, so replay, Init and every checkpoint share one setting.

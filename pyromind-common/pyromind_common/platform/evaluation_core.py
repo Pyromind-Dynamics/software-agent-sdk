@@ -548,7 +548,7 @@ def build_inference_dsl(
         else None
     )
     dataset = Path(to_agent_storage_path(definition["input_path"]))
-    check_token_budget(
+    measured = check_token_budget(
         stage="Init" if config.mode == "baseline_predictions" else "Eval",
         model=to_agent_storage_path(processor_model) if processor_model else "",
         datasets={dataset: config.generation.limit},
@@ -558,6 +558,8 @@ def build_inference_dsl(
         instruction=config.task_prompt or "",
         init_batch=init_batch,
     )
+    if measured is not None:
+        definition["measured_input_tokens"] = measured
     output = to_agent_storage_path(output_dir, field="output_dir")
     command = render_workflow_template(
         inference_command_template(definition, output_dir),

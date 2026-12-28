@@ -55,7 +55,10 @@ def _model_reference(model: str) -> str:
 
 
 def verify_baseline(
-    baseline: PreparationBaseline, storage: EvaluationStorage
+    baseline: PreparationBaseline,
+    storage: EvaluationStorage,
+    *,
+    definition: dict | None = None,
 ) -> PreparationBaseline:
     root = baseline.output_dir
     report = json.loads(storage.read(f"{root}/report.json"))
@@ -107,9 +110,35 @@ def verify_baseline(
         raise ValueError(
             "Baseline report lacks consistent per-sample generation evidence"
         )
+    # Prefer the actual full-run prompt peak. A generation cap is not a measurement.
+    peak = None
+    template = generation.get("chat_template_kwargs") or {}
+    if (
+        not generation.get("limit")
+        and not (manifest.get("generation") or {}).get("limit")
+        and manifest.get("dataset_config") == baseline.request.dataset_mapping
+    ):
+        counts = [
+            count
+            for row in rows
+            if isinstance(usage := row.get("usage"), dict)
+            and type(count := usage.get("prompt_tokens", usage.get("input_tokens")))
+            is int
+            and count > 0
+        ]
+        if usable == len(rows) == len(counts):
+            peak = max(counts)
+        elif (
+            definition and not template and definition.get("run_id") == baseline.run_id
+        ):
+            measured = definition.get("measured_input_tokens")
+            if type(measured) is int and measured > 0:
+                peak = measured
     return baseline.model_copy(
         update={
             "status": "completed",
+            "measured_input_tokens": peak,
+            "measured_thinking": template.get("enable_thinking") if peak else None,
             "predictions_sha256": digest,
             "report_html": baseline.report_html
             or baseline_layout(
@@ -824,6 +853,7 @@ def verify_iteration_init(
             ),
         ),
         storage,
+        definition=definition,
     )
     key = baseline.request.dataset_mapping.get("id_field", "id")
     ids = [str(json.loads(line)[key]) for line in raw.splitlines() if line.strip()]
@@ -1144,6 +1174,7 @@ def import_init_receipt(
                 request=inputs,
             ),
             storage,
+            definition=definition,
         )
         state = state.model_copy(
             update={

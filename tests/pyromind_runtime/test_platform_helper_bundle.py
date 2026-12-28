@@ -115,11 +115,17 @@ base.mkdir()
 evidence = inspect_training_model("/workspace/base", mount=str(root))
 assert evidence["template_sources"] == ["chat_template.json"]
 Image.new("RGB", (2, 2)).save(root / "image.png")
-from pyromind_common.platform.token_budget import check_token_budget
+from pyromind_common.platform.token_budget import check_token_budget, plan_token_budget
 cases = root / "eval.jsonl"
 cases.write_text(json.dumps({"q": "inspect", "media": [{"url": "image.png"}]}))
+budget = plan_token_budget(
+    stage="Eval", model="", datasets={cases: 0}, mount=str(root), reserve=256,
+    fields={"user_prompt_field": "q", "media_field": "media"},
+)
+assert budget["source"] == "estimated"
 check_token_budget(
-    stage="Eval", model="", datasets={cases: 0}, mount=str(root), capacity=None,
+    stage="Eval", model="", datasets={cases: 0}, mount=str(root),
+    capacity=budget["suggested"]["max_model_len"], reserve=256,
     fields={"user_prompt_field": "q", "media_field": "media"},
 )
 row = {"images": ["image.png"], "question": "Inspect", "answer": "OK"}

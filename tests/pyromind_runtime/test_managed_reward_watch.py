@@ -1,14 +1,17 @@
+import asyncio
 import hashlib
 import json
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
+from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
 from pyromind_common.platform.evaluation_jobs import (
     CheckpointEvalRequest,
     CheckpointEvalWatch,
 )
+from pyromind_common.sdk.workspace.models import CommandResult
 from pyromind_runtime.application.checkpoint_ready import register_ready
 from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_comparison_error,
@@ -21,6 +24,7 @@ from pyromind_runtime.application.checkpoint_summary import (
 from pyromind_runtime.application.native_evaluation_delivery import (
     verified_checkpoint_selection,
 )
+from pyromind_runtime.application.preparation_baseline import verify_baseline
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
@@ -115,9 +119,11 @@ async def managed_reward(managed_project, eval_session, watch_request):
     return watch
 
 
-@pytest.mark.parametrize("path_only", [False, True])
+@pytest.mark.parametrize(
+    "path_only,window", [(False, None), (True, None), (False, 8192), (True, 16384)]
+)
 async def test_watch_inherits_init_and_rejects_changed_manifest(
-    managed_project, eval_session, monkeypatch, path_only
+    managed_project, eval_session, monkeypatch, path_only, window
 ):
     runtime, context, project, store = managed_project
     adapter, session, ledger, _ = eval_session
@@ -165,7 +171,12 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         f"/.pyromind-agent/{project.conversation_id}/"
         "public_data/eval-report-layout.html"
     )
-    files = {}
+    files = {
+        "/init/report.json": b'{"status":"succeeded"}',
+        "/init/predictions.jsonl": (
+            b'{"id":"example","prediction":"A","usage":{"prompt_tokens":512}}'
+        ),
+    }
 
     def read(path):
         if path == layout_path and path not in files:
@@ -186,6 +197,17 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         "directory": "/workspace/checkpoints",
         "report_html": REPORT_HTML,
     }
+    if window:
+        short["max_model_len"] = window
+    accepted = verify_baseline(baseline, storage)
+    assert accepted.measured_input_tokens == 512
+    runtime.get_project.return_value = project.model_copy(update={"baseline": accepted})
+    probe = AsyncMock(side_effect=AssertionError("reuse verified Init"))
+    monkeypatch.setattr(adapter, "_measure_checkpoint_tokens", probe)
+    with pytest.raises(ValueError, match="max_model_len to at least 520"):
+        await adapter._checkpoint_eval(session, {**short, "max_model_len": 519})
+    assert not ledger.watches(context.user_id, project.cluster)
+    probe.assert_not_awaited()
     padded = {
         **short,
         "expected_cluster": None,
@@ -194,7 +216,7 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         "model": None,
         "openai_endpoint": None,
         "model_path": None,
-        "max_model_len": None,
+        "max_model_len": window,
     }
     for invalid in ({"step": 0}, {"unknown": None}, {"frozen_reward": None}):
         with pytest.raises(ValueError, match="Extra inputs are not permitted"):
@@ -235,6 +257,8 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
     assert watch["training_run"] == f"{project.project_id}:train:1"
     config = watch["config"]
     assert config["gpu_product"] == baseline.request.gpu_product
+    probe.assert_not_awaited()
+    assert config.get("max_model_len") == window
     assert config["layout"] == "multimodal"
     assert config["report_html"] == REPORT_HTML
     assert config["node_id"] == "eval"
@@ -743,3 +767,224 @@ async def test_short_watch_explains_explicit_gt_without_registering(
             },
         )
     assert not ledger.watches(context.user_id, project.cluster)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "model",
+        "dataset",
+        "prompt",
+        "mapping",
+        "thinking",
+        "no_usage",
+        "missing_packages",
+    ],
+)
+async def test_watch_remeasures_before_freeze_only_once(
+    managed_project, eval_session, watch_request, monkeypatch, caplog, change
+):
+    from pyromind_runtime.domain.experiment_plans import PlanInput
+
+    runtime, context, project, store = managed_project
+    adapter, session, ledger, _ = eval_session
+    data, train, select, control = project.plan.tasks
+    if change == "model":
+        train = train.model_copy(
+            update={
+                "inputs": (
+                    *train.inputs,
+                    PlanInput(name="starting_model", resource_id="base"),
+                )
+            }
+        )
+    run = runtime._plan_attempt(store.load_snapshot(), project, train.id)
+    raw = b'{"id":"one","q":"hello"}'
+    mapping: JsonObject = {"user_prompt_field": "q"}
+    initial = PreparationBaseline(
+        run_id="first",
+        status="completed",
+        cluster=project.cluster,
+        output_dir="/init",
+        measured_input_tokens=None
+        if change in {"no_usage", "missing_packages"}
+        else 32,
+        request=BaselineInputs(
+            source_path="/workspace/val.jsonl",
+            dataset_path="/workspace/old.jsonl"
+            if change == "dataset"
+            else "/workspace/val.jsonl",
+            dataset_sha256=hashlib.sha256(raw).hexdigest(),
+            model_path="/workspace/previous"
+            if change == "model"
+            else "/workspace/base",
+            task_prompt="original",
+            max_tokens=128,
+            dataset_mapping=mapping,
+        ),
+    )
+    project = project.model_copy(
+        update={
+            "baseline": initial,
+            "reward_bundle": None,
+            "plan": project.plan.model_copy(
+                update={"tasks": (data, train, select, control)}
+            ),
+        }
+    )
+    runtime.get_project.return_value = project
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.return_value = raw
+    storage.list.return_value = set()
+    monkeypatch.setattr(runtime, "_evaluation_storage_factory", lambda _: storage)
+    missing = "import torch: ModuleNotFoundError: No module named 'torch'"
+    probe = AsyncMock(return_value=missing if change == "missing_packages" else 600)
+    monkeypatch.setattr(adapter, "_measure_checkpoint_tokens", probe)
+    sample: dict = {"dataset_path": "/workspace/val.jsonl"}
+    if change == "dataset":
+        sample.update(dataset_mapping=mapping, task_prompt="original", max_tokens=128)
+    if change == "prompt":
+        sample["task_prompt"] = "changed"
+    if change == "mapping":
+        sample["dataset_mapping"] = {"user_prompt_field": "other"}
+    if change == "thinking":
+        sample["generation"] = {"chat_template_kwargs": {"enable_thinking": True}}
+    args = {
+        **watch_request,
+        "training_run": run.run_id,
+        "training_node": "train",
+        "report_html": REPORT_HTML,
+        "max_model_len": 727,
+        "sample_data": json.dumps(sample),
+    }
+    if change != "missing_packages":
+        with pytest.raises(ValueError, match="max_model_len to at least 728"):
+            await adapter._checkpoint_eval(session, args)
+        assert not ledger.watches(context.user_id, project.cluster)
+        assert probe.await_args is not None
+        assert probe.await_args.args[1]["model"] == "/workspace/base"
+        args["max_model_len"] = 728
+        probe.reset_mock()
+    result = await adapter._checkpoint_eval(session, args)
+    assert result["managed"]
+    if change == "missing_packages":
+        assert missing in result["token_warning"] and missing in caplog.text
+    else:
+        assert "token_warning" not in result
+    again = await adapter._checkpoint_eval(session, args)
+    assert again["managed"] and "token_warning" not in again
+    probe.assert_awaited_once()
+    (watch,) = ledger.watches(context.user_id, project.cluster)
+    assert watch["config"]["max_model_len"] == args["max_model_len"]
+    assert "token_warning" not in watch["config"]
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("measured", 600),
+        ("estimated", "apply_chat_template (line 7): RuntimeError: bad grid"),
+        ("error", "exit code 1: ValueError: missing image"),
+        ("combined", "exit code 1: ValueError: missing image"),
+        ("timeout", "sandbox command timed out"),
+        ("invalid", "processor result: ValueError: invalid JSON"),
+        ("sdk", "SDK interpreter: RuntimeError: unavailable"),
+    ],
+)
+async def test_watch_processor_diagnostics(eval_session, monkeypatch, case, expected):
+    adapter, session, _, _ = eval_session
+    adapter._terminal_backend = "sandbox"
+    session.sdk_secrets.update_secrets({"SDK_KEY": "exported-value"})
+    session.sdk_secrets.get_secret_value("SDK_KEY")
+    secrets = " api_key=private-key exported-value https://host/path?sig=private-url"
+    report = {
+        "source": "estimated" if case == "estimated" else "measured",
+        "input_tokens": 600,
+        "warning": "apply_chat_template (line 7): RuntimeError: bad grid" + secrets,
+    }
+    output = "processor log\n" + json.dumps(report)
+    failure = "Traceback\nValueError: missing image" + secrets
+    workspace = Mock(spec=RemoteSandboxWorkspace)
+    workspace.execute_command.return_value = CommandResult(
+        command="probe",
+        exit_code=1 if case in ("error", "combined") else 0,
+        stdout=failure if case == "combined" else "" if case == "invalid" else output,
+        stderr=failure if case in {"error", "invalid", "timeout"} else "",
+        timeout_occurred=case == "timeout",
+    )
+    manager = Mock(sdk_python=AsyncMock(return_value="/sdk/python"))
+    if case == "sdk":
+        manager.sdk_python.side_effect = RuntimeError("unavailable" + secrets)
+    monkeypatch.setattr(adapter, "_workspace", AsyncMock(return_value=workspace))
+    monkeypatch.setattr(adapter, "_sandbox_for", Mock(return_value=manager))
+    result = await adapter._measure_checkpoint_tokens(session, {})
+    if case == "measured":
+        assert result == expected
+    else:
+        assert expected in result
+        if case in {"invalid", "timeout"}:
+            assert "missing image" in result
+        assert not any(
+            v in result for v in ("private-key", "exported-value", "private-url")
+        )
+    manager.debug_state_path.assert_not_called()
+
+
+async def test_watch_deadline_covers_setup_without_swallowing_cancel(
+    eval_session, monkeypatch
+):
+    adapter, session, _, _ = eval_session
+    adapter._terminal_backend = "sandbox"
+    monkeypatch.setattr("harness_adapter.pi_adapter.adapter._WATCH_PROBE_TIMEOUT", 0.02)
+
+    async def slow_workspace(_):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(adapter, "_workspace", slow_workspace)
+    async with asyncio.timeout(1):
+        result = await adapter._measure_checkpoint_tokens(session, {})
+    assert "sandbox connection: probe timed out" in result
+    monkeypatch.setattr(
+        adapter, "_workspace", AsyncMock(side_effect=asyncio.CancelledError)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await adapter._measure_checkpoint_tokens(session, {})
+
+
+@pytest.mark.parametrize("limit,expected", [(0, 700), (1, None)])
+def test_init_peak_retains_offline_evidence_only_for_complete_split(limit, expected):
+    mapping: JsonObject = {"user_prompt_field": "q"}
+    baseline = PreparationBaseline(
+        run_id="first",
+        output_dir="/init",
+        cluster="test",
+        request=BaselineInputs(
+            source_path="/val.jsonl",
+            dataset_path="/val.jsonl",
+            model_path="/base",
+            dataset_sha256="a" * 64,
+            task_prompt="prompt",
+            dataset_mapping=mapping,
+        ),
+    )
+    assert "measured_input_tokens" not in baseline.model_dump()
+    manifest = {
+        "run_id": "first",
+        "model_reference": "/base",
+        "dataset_config": mapping,
+        "dataset_sha256": "a" * 64,
+        "evaluation_config": {"generation": {"limit": limit}},
+    }
+    files = {
+        "/init/report.json": b'{"status":"succeeded"}',
+        "/init/run_manifest.json": json.dumps(manifest).encode(),
+        "/init/predictions.jsonl": b'{"id":"1","prediction":"A"}',
+    }
+    storage = Mock(spec=EvaluationStorage)
+    storage.read.side_effect = files.__getitem__
+    definition = {**manifest, "measured_input_tokens": 700}
+    assert (
+        verify_baseline(baseline, storage, definition=definition).measured_input_tokens
+        == expected
+    )
+    assert verify_baseline(baseline, storage).measured_input_tokens is None

@@ -7,6 +7,11 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 明确要求首次训练且仅需预测的 Init，按 [实验准备](../model-evaluation-preparation/SKILL.md) 开头的第 4 至 6 步使用 stage_prediction_init、校验并提交。无显式生成参数时保留自动配置。已提交则沿用原回执，收到核验结果后再制定训练计划。
 
+新建本地推理配置前，模型、模板、清单、映射、指令和生成参数与 Init 一致时复用长度依据。否则在 sdk_local 先测量再配置。
+`from pyromind_common.platform.token_budget import plan_token_budget`
+`print(plan_token_budget(stage="Eval", model=model_path, datasets={path: limit}, fields=mapping, instruction=prompt, reserve=output_tokens))`
+使用挂载模型目录（LoRA 用基模）、实际映射和指令（没有则传空串）。limit 对齐生成范围（0 为全部），reserve 对齐按任务选择的 generation.max_tokens。按返回值中 `suggested` 的 `max_model_len` 配置 EvaluationOptions 或新建的本地 Watch、独立测试。输入预留约 15%，另外保留输出。缺包时按估算继续并注明。实测放不下时核对模型上限和输入输出需求。保留冻结口径、用户指定值、已登记 Watch 和重试配置。
+
 ## 已激活 SFT 项目重新执行 Init
 
 本轮以新的 Init 阶段 bench 为入口且未绑定历史阶段结果时，先查 sdk_query(operation="context") 中该任务的 attempt、platform_task_ids 和 project_task_out_id_args。已有平台任务或运行目录已有 iteration-init.json 时先核对原任务，unconfirmed 也禁止重投。
@@ -40,8 +45,6 @@ Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind �
 非 Frozen Reward 且计分依赖标准答案时，登记 Watch 前核对实际答案来源。Init 清单可能只有推理输入。标签独立存放时，核对已批准的验证集、唯一 ID 全量对应关系、提示词及有序媒体内容，在 rubric 写明标签文件、字段和按 ID 关联规则。单独标注表的 prompt 是原始任务说明还是匹配键，要写清楚。若模型输入已按计划改写，固定 Init 的实际输入，仅核对标注侧的 ID、有序媒体和真值。需要用提问区分同图多题或约定文本须相同时，明确指定并逐条核验。保留 Init 清单作为推理输入，禁止按行号猜测、将标签发给模型或用测试集补标签。
 
 引用现有评分程序时，明确区分实际要运行的 CLI 与仅供比对的基线实现。仅作一致性对照的纯函数脚本，每次都在绝对路径前紧贴写 `parity against`。实际运行的 CLI 保留真实参数和调用约定。
-
-Init 和 Eval 按实际模板检查长文本、大图和多图样本，图文展开后的输入加预留输出须能放入推理上下文。挂载模型处理图片时须实测。暂存工具已执行依赖和模板检查，正常流程直接暂存。若排查缺少依赖，在目标解释器显式 `import importlib.util` 后使用 `importlib.util.find_spec("transformers")`，按用户授权补齐，可用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 指定解释器后重新暂存。超限时核对分辨率、输出需求和上下文上限，保留原评测清单。
 
 1. 每个 Train attempt 提交前先登记一次 `run_checkpoint_eval(operation="watch")`。已完成 Init 冻结判分的项目只需指定 `training_node` 和本次训练的全新 `directory`，平台自动继承验证集、映射、提示词、推理参数及当前轮次。按下文检查报告布局，默认省略 `report_html`。`gpu_product` 与 `gpu_count` 仅在需要调整资源时提供。其他项目沿用完整参数，填写 `training_run=<project_id>:<Train task ID>:<attempt>`、`training_node=<Train task ID>`、`node_id=<Eval stage ID>`，`directory` 使用本次训练工作流独立的 Storage `output_path`。需要选卡且本轮尚未查过时调用 `get_available_gpu` 选卡，默认省略 `expected_cluster`，显式指定时使用项目绑定的完整集群名。Watch 传 `gpu_product`、`recipe`（固定短标识，最多 128 字符）。`rubric` 写明已确认的输入映射、生成参数和计分口径，沿用计划的选模标准。`sample_data` 绑定计划的固定验证清单，有 Init 时沿用其原文件。
    从 `sdk_query(context).executions[].checkpoint_watch` 读取本次目录。已有 `directory` 时沿用已登记路径。新建时优先用 `suggested_directory`，用户明确指定路径时按其要求核验。训练节点的 `output_path` 与成功回执的 `checkpoint_directory` 保持一致。不能从模型搜索结果复制历史训练目录。

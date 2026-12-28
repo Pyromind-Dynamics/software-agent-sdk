@@ -154,7 +154,7 @@ def test_bad_media_rejected_without_processor(
 
 
 @pytest.mark.parametrize("stage", ["Init", "Eval", "SFT", "GRPO"])
-def test_mounted_image_inputs_require_processor(tmp_path, monkeypatch, stage):
+def test_image_inputs_allow_missing_processor(tmp_path, monkeypatch, caplog, stage):
     Image.new("RGB", (4, 3)).save(tmp_path / "sample.png")
     path = tmp_path / "samples.jsonl"
     path.write_text(json.dumps({"q": "Inspect", "gt": "OK", "photos": ["sample.png"]}))
@@ -164,15 +164,114 @@ def test_mounted_image_inputs_require_processor(tmp_path, monkeypatch, stage):
         "assistant_response_field": "gt",
         "media_field" if stage in {"Init", "Eval"} else "image_field": "photos",
     }
-    with pytest.raises(ValueError, match=f"{stage}.*PYROMIND_TRAIN_PROCESSOR_PYTHON"):
-        token_budget.check_token_budget(
-            stage=stage,
-            mount=str(tmp_path),
-            model=str(tmp_path),
-            fields=fields,
-            datasets={path: 0},
-            capacity=8192,
-        )
+    token_budget.check_token_budget(
+        stage=stage,
+        mount=str(tmp_path),
+        model=str(tmp_path),
+        fields=fields,
+        datasets={path: 0},
+        capacity=8192,
+    )
+    assert f"{stage} token length unmeasured: no Python" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("result", "reason"),
+    [
+        (SimpleNamespace(returncode=1, stderr="RuntimeError: failed"), "RuntimeError"),
+        (
+            token_budget.subprocess.TimeoutExpired(
+                "python", 90, stderr=b"[processor step] import torch\n"
+            ),
+            "timed out during import torch",
+        ),
+        (
+            SimpleNamespace(returncode=1, stderr="ModuleNotFoundError: missing torch"),
+            "ModuleNotFoundError: missing torch",
+        ),
+        (SimpleNamespace(returncode=0, stdout="[]"), "no measurements"),
+        (SimpleNamespace(returncode=0, stdout=""), "invalid output"),
+        (
+            SimpleNamespace(returncode=0, stdout='[["p", 1, null, 4096]]'),
+            "expected token count rows",
+        ),
+    ],
+)
+def test_unavailable_measurement_does_not_raise_init_concurrency(
+    tmp_path, monkeypatch, caplog, result, reason
+):
+    Image.new("RGB", (4, 3)).save(tmp_path / "sample.png")
+    path = tmp_path / "samples.jsonl"
+    path.write_text('{"q":"Inspect","photos":["sample.png"]}\n' * 128)
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ["processor"])
+    monkeypatch.setattr(token_budget.subprocess, "run", Mock(side_effect=[result]))
+    batch = token_budget.InitImageBatch()
+    token_budget.check_token_budget(
+        stage="Init",
+        mount=str(tmp_path),
+        model=str(tmp_path),
+        fields={"media_field": "photos", "user_prompt_field": "q"},
+        datasets={path: 0},
+        capacity=8192,
+        init_batch=batch,
+    )
+    assert "Init token length unmeasured" in caplog.text
+    assert reason in caplog.text
+    assert batch.rows == 128 and batch.max_tokens is None
+    assert not batch.fits_eight_requests
+
+
+@pytest.mark.parametrize(
+    ("failure", "step"),
+    [
+        ("load", "AutoProcessor.from_pretrained"),
+        ("encode", "apply_chat_template"),
+    ],
+)
+def test_processor_warning_has_step_and_redacted_cause(
+    tmp_path, monkeypatch, caplog, capsys, failure, step
+):
+    hf = Mock()
+    load = hf.AutoProcessor.from_pretrained
+    operation = load if failure == "load" else load.return_value.apply_chat_template
+    operation.side_effect = RuntimeError(
+        "operator torchvision::nms does not exist api_key=private-key "
+        "https://user:pass@host/model?sig=private-url env-value Bearer private-token "
+        "data:image/png;base64,private-image"
+    )
+    monkeypatch.setenv("HF_TOKEN", "env-value")
+    monkeypatch.setattr(token_budget, "import_module", lambda _: hf)
+    spec = {"model": str(tmp_path), "stage": "Eval", "samples": [("data", 7, [], True)]}
+    with pytest.raises(RuntimeError) as error:
+        token_budget._measure(spec)
+    stderr = capsys.readouterr().err + f"RuntimeError: {error.value}"
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ["processor"])
+    monkeypatch.setattr(
+        token_budget.subprocess,
+        "run",
+        Mock(return_value=SimpleNamespace(returncode=1, stderr=stderr)),
+    )
+    token_budget.check_token_budget(
+        stage="Eval",
+        mount=str(tmp_path),
+        model=str(tmp_path),
+        fields={},
+        datasets={},
+        capacity=8192,
+    )
+    assert "Eval token length unmeasured" in caplog.text
+    assert step in caplog.text and "line 7" in caplog.text
+    assert "RuntimeError: operator torchvision::nms does not exist" in caplog.text
+    assert "[redacted]" in caplog.text
+    for secret in (
+        "private-key",
+        "user:pass",
+        "private-url",
+        "env-value",
+        "private-token",
+        "private-image",
+    ):
+        assert secret not in caplog.text
 
 
 def test_preflight_sends_only_ordered_inputs_to_processor(tmp_path, monkeypatch):
@@ -341,6 +440,48 @@ def test_default_python_after_missing_processor(tmp_path, monkeypatch, caplog):
     assert "python=/usr/bin/python3" in caplog.text
 
 
+def test_estimate_preserves_nested_failures_and_shares_deadline(
+    tmp_path, monkeypatch, caplog
+):
+    data = tmp_path / "questions.jsonl"
+    data.write_text('{"question":"hello"}\n')
+    (tmp_path / "config.json").write_text("{")
+    error = ImportError("Cannot import processor")
+    error.__cause__ = RuntimeError("vision operator missing api_key=private-key")
+    responses = [
+        SimpleNamespace(
+            returncode=1,
+            stderr="[processor step] AutoProcessor.from_pretrained (line 1)\n"
+            + token_budget._processor_error(error),
+        ),
+        SimpleNamespace(
+            returncode=1,
+            stderr="[processor step] import torch\nModuleNotFoundError: missing torch",
+        ),
+    ]
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ("first", "second"))
+    monkeypatch.setattr(token_budget, "monotonic", Mock(side_effect=[0, 1, 4]))
+    run = Mock(side_effect=responses)
+    monkeypatch.setattr(token_budget.subprocess, "run", run)
+    result = token_budget.plan_token_budget(
+        stage="Eval",
+        model=str(tmp_path),
+        datasets={data: 0},
+        fields={"user_prompt_field": "question"},
+        reserve=32,
+        mount=str(tmp_path),
+        processor_timeout=5,
+    )
+    assert [call.kwargs["timeout"] for call in run.call_args_list] == [4, 1]
+    assert result["source"] == "estimated" and result["suggested"]["max_model_len"]
+    assert "config.json: JSONDecodeError" in caplog.text
+    for message in (result["warning"], caplog.text):
+        assert "AutoProcessor.from_pretrained (line 1)" in message
+        assert "RuntimeError: vision operator missing" in message
+        assert "import torch: ModuleNotFoundError: missing torch" in message
+        assert "private-key" not in message
+
+
 def test_missing_model_before_processor_check(tmp_path, monkeypatch, caplog):
     run = Mock()
     monkeypatch.setattr(token_budget.subprocess, "run", run)
@@ -437,3 +578,133 @@ def test_media_rank_overlaps_reads_preserving_order_and_limit(
         selected = list(token_budget._samples(spec))
         assert [row[1] for row in selected] == [3, 1]
     assert later.is_set()
+
+
+@pytest.mark.parametrize("stage", ["Init", "Eval", "SFT", "GRPO"])
+def test_plan_before_configuration_uses_real_inputs_and_preserves_output(
+    stage, tmp_path, monkeypatch
+):
+    data = tmp_path / "cases.jsonl"
+    Image.new("RGB", (200, 160)).save(tmp_path / "a.png")
+    data.write_text('{"q":"say","gt":"private answer","imgs":["a.png"]}\n')
+    inference = stage in {"Init", "Eval"}
+    reserve = 0 if stage == "SFT" else 2048
+    fields = {
+        "user_prompt_field": "q",
+        "assistant_response_field": "gt",
+        "media_field" if inference else "image_field": "imgs",
+    }
+
+    def run(*args, **kwargs):
+        spec = json.loads(kwargs["input"])
+        [(name, line, messages, vision)] = spec["samples"]
+        assert vision and name == str(data)
+        assert messages[0]["content"] == "instruction"
+        assert ("private answer" in str(messages)) == (stage == "SFT")
+        return SimpleNamespace(
+            returncode=0, stdout=json.dumps([[name, line, 12000, 32768]])
+        )
+
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ["python"])
+    monkeypatch.setattr(token_budget.subprocess, "run", run)
+    kwargs: dict[str, Any] = dict(
+        stage=stage,
+        model=str(tmp_path),
+        datasets={data: 0},
+        fields=fields,
+        reserve=reserve,
+        instruction="instruction",
+        mount=str(tmp_path),
+    )
+    budget = token_budget.plan_token_budget(**kwargs)
+    assert budget["source"] == "measured" and budget["input_tokens"] == 12000
+    assert budget["margin_tokens"] >= 1800 and not budget["exceeds_model_limit"]
+    limits = budget["suggested"]
+    capacity = limits["max_model_len" if inference else "max_seq_length"]
+    assert capacity >= 13800 + reserve
+    if stage == "GRPO":
+        assert limits["max_prompt_length"] + limits["max_completion_length"] == capacity
+        assert limits["max_completion_length"] == reserve
+    token_budget.check_token_budget(
+        **kwargs, capacity=capacity, prompt_limit=limits.get("max_prompt_length")
+    )
+    with pytest.raises(ValueError, match="input_tokens=12000"):
+        token_budget.check_token_budget(**kwargs, capacity=8192)
+
+
+def test_plan_estimates_with_missing_dependencies_and_model_hints(
+    tmp_path, monkeypatch, caplog
+):
+    data = tmp_path / "cases.jsonl"
+    Image.new("RGB", (320, 320)).save(tmp_path / "a.png")
+    data.write_text(
+        '{"q":"short","imgs":["a.png"]}\n{"q":"long","imgs":["a.png","a.png"]}\n'
+    )
+    (tmp_path / "config.json").write_text(
+        json.dumps(
+            {
+                "vision_config": {"patch_size": 16, "spatial_merge_size": 2},
+                "text_config": {"max_position_embeddings": 4096},
+            }
+        )
+    )
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ["python"])
+    monkeypatch.setattr(
+        token_budget.subprocess,
+        "run",
+        Mock(
+            return_value=SimpleNamespace(
+                returncode=1, stderr="ModuleNotFoundError: No module named 'torch'"
+            )
+        ),
+    )
+
+    def estimate(n):
+        return token_budget.plan_token_budget(
+            stage="Init",
+            model=str(tmp_path),
+            datasets={str(data): n},
+            fields={"user_prompt_field": "q", "media_field": "imgs"},
+            reserve=256,
+            mount=str(tmp_path),
+        )
+
+    single, both = estimate(1), estimate(0)
+    assert single["source"] == "estimated" and "torch" in caplog.text
+    assert both["scanned_rows"] == 2 and both["sample_count"] == 0
+    assert both["input_tokens"] == 4 + 32 + 2 * 100
+    assert both["model_limit"] == 4096
+    assert both["suggested"]["max_model_len"] > single["suggested"]["max_model_len"]
+    (tmp_path / "config.json").write_text('{"max_position_embeddings":512}')
+    capped = estimate(0)
+    assert capped["exceeds_model_limit"] and capped["suggested"] == {
+        "max_model_len": 512
+    }
+    (tmp_path / "a.png").unlink()
+    with pytest.raises(ValueError, match="Image file not found"):
+        estimate(0)
+
+
+@pytest.mark.parametrize("peak, expected", [(3500, 4096), (3900, None)])
+def test_plan_respects_finite_model_limit_without_cutting_answers(
+    tmp_path, monkeypatch, peak, expected
+):
+    data = tmp_path / "text.jsonl"
+    data.write_text('{"q":"question"}\n')
+    (tmp_path / "config.json").write_text('{"max_position_embeddings":4096}')
+    monkeypatch.setattr(
+        token_budget,
+        "_measure_inputs",
+        lambda _: ([(str(data), 1, peak, 10**30)], "python"),
+    )
+    value = token_budget.plan_token_budget(
+        stage="Eval",
+        model=str(tmp_path),
+        datasets={data: 0},
+        fields={"user_prompt_field": "q"},
+        reserve=512,
+        mount=str(tmp_path),
+    )
+    assert value["suggested"].get("max_model_len") == expected
+    assert value["reserved_output_tokens"] == 512
+    assert value["exceeds_model_limit"] == (expected is None)

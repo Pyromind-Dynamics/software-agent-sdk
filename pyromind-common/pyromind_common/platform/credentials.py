@@ -7,7 +7,7 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal
@@ -48,6 +48,32 @@ _WORB_ASSIGNMENT = re.compile(
     rf"\b{WORB_API_KEY_ENV}[ \t]*(?:[=:：]|[,，][ \t]*(?:直接)?填写)"
     rf"[ \t]*[\"']?({_WORB_API_KEY})(?![A-Za-z0-9_-])"
 )
+
+_URL_QUERY = re.compile(r"(https?://[^\s\"'<>?]+)\?[^\s\"'<>]+", re.IGNORECASE)
+_URL_CREDENTIAL = re.compile(r"([a-z][\w+.-]*://)[^\s/'\"@]+@", re.IGNORECASE)
+_AUTH_HEADER = re.compile(r"(\b(?:authorization|cookie)[\"']?\s*[:=]\s*).*", re.I)
+_CREDENTIAL = re.compile(
+    r"(\b[\w.-]*(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|password|"
+    r"token)[\"']?\s*[:=]\s*)"
+    r"(\"[^\"]*\"|'[^']*'|[^\s,;]+)",
+    re.IGNORECASE,
+)
+_KNOWN_TOKEN = re.compile(
+    r"\b(?:Bearer\s+[\w.+/=-]+|wandb_[\w-]{20,}|"
+    r"sk-[\w-]{16,}|eyJ[\w-]+\.[\w-]+\.[\w-]+|[0-9a-fA-F]{40})\b",
+    re.IGNORECASE,
+)
+
+
+def redact_failure_text(text: str, secrets: Iterable[str | None] = ()) -> str:
+    for value in secrets:
+        if value:
+            text = text.replace(value, "[redacted]")
+    text = _URL_QUERY.sub(r"\1?[redacted]", text)
+    text = _URL_CREDENTIAL.sub(r"\1[redacted]@", text)
+    text = _AUTH_HEADER.sub(r"\1[redacted]", text)
+    text = _CREDENTIAL.sub(r"\1[redacted]", text)
+    return _KNOWN_TOKEN.sub("[redacted]", text)
 
 
 def is_dataset_key_parameter(value: str) -> bool:
