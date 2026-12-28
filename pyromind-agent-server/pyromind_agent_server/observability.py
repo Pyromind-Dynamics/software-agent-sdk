@@ -337,9 +337,16 @@ class LangfuseExecutionObserver:
             self._attributes(
                 span, conversation_id, trace_name, stage_kind, root=not parent
             )
+            observation_type = "span" if parent else "agent"
+            if activity_role == "workflow_tool" and detail:
+                observation_type = "tool"
+                span.set_attribute("langfuse.observation.metadata.tool_name", name)
+                span.set_attribute(
+                    "langfuse.observation.metadata.action", str(detail.inputs["action"])
+                )
             span.set_attributes(
                 {
-                    "langfuse.observation.type": "span" if parent else "agent",
+                    "langfuse.observation.type": observation_type,
                     "langfuse.observation.metadata.run_id": run_id,
                     "langfuse.observation.metadata.scope": (
                         "product dispatch through harness completion"

@@ -1,5 +1,6 @@
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -471,3 +472,126 @@ async def test_verify_delayed_task_ledger_without_resubmitting(
         assert await adapter._update_plan_task(session, update) == expected
     assert reader.await_count == 6
     write.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "connected",
+        "before_upload",
+        "after_upload",
+        "changed_before",
+        "changed_after",
+        "different_sandbox",
+        "different_path",
+        "replaced_record",
+        "unavailable_before",
+        "second_disconnect",
+        "timeout",
+    ],
+)
+async def test_task_update_verifies_only_the_original_agent_mount(
+    tmp_path, project, snapshot, monkeypatch, case
+):
+    from unittest.mock import AsyncMock, Mock
+
+    from harness_adapter.pi_adapter import adapter as pi
+
+    adapter = PiAdapter(tmp_path, terminal_backend="sandbox")
+    session = _PiSession(
+        session_id="c",
+        workspace_root=tmp_path,
+        files=PiSessionFiles(tmp_path),
+        config={"tool_allowlist": ["record_plan_task"]},
+        context=RequestContext(user_id="user", cookie="auth_token=example"),
+    )
+    update = PlanTaskUpdate(
+        task_id="train", plan_sequence=2, business_status="in_progress"
+    )
+    old = initial_plan_text(project)
+    text, expected = update_plan_task(old, project, snapshot, update)
+    prepare = AsyncMock(return_value=(text, expected))
+    monkeypatch.setattr(adapter, "_plan_task_update", prepare)
+
+    def writer():
+        return Mock(
+            spec=pi.AgentWorkspace,
+            sandbox_id="sb-c",
+            working_dir="/workspace/.pyromind-agent/c",
+            connected=True,
+        )
+
+    first, rebound = writer(), writer()
+    session.files.save_sandbox(
+        {
+            "sandbox_type": "agent",
+            "sandbox_id": first.sandbox_id,
+            "workspace_path": first.working_dir,
+            "workspace_ready": True,
+        }
+    )
+    if case == "different_sandbox":
+        rebound.sandbox_id = "sb-other"
+    if case == "different_path":
+        rebound.working_dir += "-other"
+    attach = AsyncMock(side_effect=[first, rebound])
+    monkeypatch.setattr(adapter, "_workspace", attach)
+    monkeypatch.setattr(
+        adapter._agent_sandbox,
+        "recorded_workspace",
+        lambda *_: first if first.connected else rebound if rebound.connected else None,
+    )
+    stale = AsyncMock(return_value=old)
+    monkeypatch.setattr(adapter, "_read_stored_workspace_text", stale)
+    write = Mock()
+    monkeypatch.setattr(pi, "_write_workspace_text", write)
+    monkeypatch.setattr(pi.asyncio, "sleep", AsyncMock())
+    reads = []
+    before = case in {"before_upload", "changed_before", "unavailable_before"}
+    disconnects = set() if case == "connected" else {2 if before else 3}
+    if case == "second_disconnect":
+        disconnects.add(4)
+
+    def read(reader, path):
+        reads.append(reader.workspace)
+        assert reader.timeout == 8
+        assert path == first.working_dir + "/" + PLAN_PATH
+        if len(reads) in disconnects:
+            # A timed-out command invalidates the binding. A fresh Storage
+            # request can still return the previous revision after upload.
+            reader.workspace.connected = False
+            if case == "replaced_record":
+                session.files.save_sandbox({"sandbox_id": "sb-other"})
+            raise pi.EvaluationStorageUnavailableError("disconnected")
+        if case == "unavailable_before" and reader.workspace is rebound:
+            raise pi.EvaluationStorageUnavailableError("unavailable")
+        if reader.workspace is rebound and case in {"changed_before", "changed_after"}:
+            return b"another revision"
+        if case == "timeout" and write.called:
+            raise TimeoutError
+        return (text if write.called else old).encode()
+
+    monkeypatch.setattr(pi.RecordedActorReplayReader, "read_mounted_file", read)
+    if case in {"connected", "before_upload", "after_upload"}:
+        assert await adapter._update_plan_task(session, update) == expected
+        assert reads[-1] is (first if case == "connected" else rebound)
+    elif case in {"timeout", "second_disconnect"}:
+        with pytest.raises(ValueError, match="new revision is not visible"):
+            await adapter._update_plan_task(session, update)
+    elif case == "unavailable_before":
+        with pytest.raises(pi.EvaluationStorageUnavailableError):
+            await adapter._update_plan_task(session, update)
+    else:
+        with pytest.raises(ValueError, match="changed"):
+            await adapter._update_plan_task(session, update)
+    if case in {"different_sandbox", "different_path"}:
+        assert rebound not in reads
+    assert attach.await_count == (1 if case in {"connected", "replaced_record"} else 2)
+    prepare.assert_awaited_once_with("c", old, update, session.context)
+    stale.assert_not_called()
+    if case in {"changed_before", "unavailable_before"}:
+        write.assert_not_called()
+    else:
+        write.assert_called_once_with(
+            rebound if before else first, Path(PLAN_PATH), text
+        )

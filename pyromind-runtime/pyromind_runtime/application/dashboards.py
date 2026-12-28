@@ -151,6 +151,24 @@ def report_dashboard_query(
     )
 
 
+class DashboardHtmlError(ValueError):
+    """Keep authoring feedback independent of raw exceptions and page content."""
+
+    def __init__(self, message: str, *, repair: str) -> None:
+        super().__init__(message)
+        self.repair = repair
+
+
+_FORBIDDEN_TAGS = {
+    "iframe": "Render the content inline using the injected SDK.",
+    "object": "Render the content inline without a plugin.",
+    "embed": "Render the content inline without a plugin.",
+    "form": "Use read-only controls without a form.",
+    "base": "Keep all references local to the document.",
+    "link": "Put styles in an inline style element and omit external resources.",
+}
+
+
 class _HtmlCheck(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -158,15 +176,26 @@ class _HtmlCheck(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.tags.add(tag)
-        if tag in {"iframe", "object", "embed", "form", "base", "link"}:
-            raise ValueError(f"Dashboard HTML cannot contain {tag}")
+        # Only allowlisted names and parser positions may enter repair hints.
+        # In particular, tags on a rejected URL can be arbitrary custom names.
+        if tag in _FORBIDDEN_TAGS:
+            raise DashboardHtmlError(
+                f"Dashboard HTML cannot contain {tag}",
+                repair=f"Remove the forbidden {tag} element on line "
+                f"{self.getpos()[0]}. {_FORBIDDEN_TAGS[tag]}",
+            )
         for name, value in attrs:
             if (
                 name in {"src", "href"}
                 and value
                 and not value.startswith(("data:", "blob:", "#"))
             ):
-                raise ValueError("Dashboard HTML must be self-contained")
+                raise DashboardHtmlError(
+                    "Dashboard HTML must be self-contained",
+                    repair=f"Remove the non-local {name} from the element starting "
+                    f"on line {self.getpos()[0]}. Inline the resource or use a "
+                    "same-document fragment for navigation.",
+                )
 
 
 class _PresentationCheck(HTMLParser):
@@ -241,15 +270,34 @@ def validated_template(
     scope: DashboardContext, request: DashboardRegistration
 ) -> DashboardTemplate:
     if len(request.html.encode()) > 256 * 1024:
-        raise ValueError("Dashboard HTML exceeds 256 KiB")
+        raise DashboardHtmlError(
+            "Dashboard HTML exceeds 256 KiB",
+            repair="Reduce the UTF-8 size of the document to at most 256 KiB.",
+        )
     parser = _HtmlCheck()
     parser.feed(request.html)
-    if not {"html", "head", "body", "script"}.issubset(parser.tags):
-        raise ValueError("Provide a complete HTML document with an SDK script")
+    missing = [
+        tag for tag in ("html", "head", "body", "script") if tag not in parser.tags
+    ]
+    if missing:
+        raise DashboardHtmlError(
+            "Provide a complete HTML document with an SDK script",
+            repair=f"Add the missing document elements ({', '.join(missing)}). "
+            "Use an inline script that calls the injected pyromind SDK.",
+        )
     if not re.search(r"\bpyromind\s*\.", request.html):
-        raise ValueError("Dashboard HTML must use the injected pyromind SDK")
+        raise DashboardHtmlError(
+            "Dashboard HTML must use the injected pyromind SDK",
+            repair="No direct pyromind SDK reference was found. Call "
+            "pyromind.getContext() directly in the inline script instead of "
+            "using only an alias or optional chaining.",
+        )
     if len({item.key for item in request.metrics}) != len(request.metrics):
-        raise ValueError("Dashboard metric keys must be unique")
+        raise DashboardHtmlError(
+            "Dashboard metric keys must be unique",
+            repair="Duplicate Train metric keys were found. Keep one metrics "
+            "descriptor per key and remove repeated entries.",
+        )
     identity = fingerprint(
         [
             scope.project_id,

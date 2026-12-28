@@ -9,6 +9,7 @@ from uuid import uuid4
 from pydantic import JsonValue, ValidationError
 
 from pyromind_runtime.application.dashboards import (
+    DashboardHtmlError,
     dashboard_presentation_issues,
     validated_template,
 )
@@ -141,6 +142,8 @@ def _check_registration(
             "invalid_presentation: Submit only html (up to 256 KiB), optional "
             "sdk_version (rsi-html-v1) and optional Train metric descriptors.",
         )
+    except DashboardHtmlError as error:
+        return None, (f"invalid_html: {error.repair}",)
     except ValueError:
         return None, (
             "invalid_html: Provide self-contained html, head, body and script "

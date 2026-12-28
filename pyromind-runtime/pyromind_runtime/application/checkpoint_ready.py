@@ -5,8 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import PurePosixPath
+from threading import Lock
+from time import perf_counter
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,7 +20,10 @@ from pyromind_common.platform.evaluation_jobs import (
 )
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_runtime.domain.storage_paths import resolve_conversation_storage_path
-from pyromind_runtime.ports.checkpoint_evaluations import CheckpointEvaluationStore
+from pyromind_runtime.ports.checkpoint_evaluations import (
+    CheckpointEvaluationStore,
+    CheckpointPreparationFailure,
+)
 from pyromind_runtime.ports.storage import (
     BoundedStorageReader,
     EvaluationStorage,
@@ -50,6 +56,65 @@ def read_checkpoint_json(storage: EvaluationStorage, path: str, limit: int) -> d
     if len(content) > limit or not isinstance(document := json.loads(content), dict):
         raise ValueError("Invalid checkpoint JSON")
     return document
+
+
+def _saved_step(storage: EvaluationStorage, directory: str) -> int | None:
+    trainer = read_checkpoint_json(storage, f"{directory}/trainer_state.json", 16 << 20)
+    step = trainer.get("global_step")
+    return step if type(step) is int else None
+
+
+@dataclass(frozen=True)
+class AdapterReads:
+    """One scan's read-only probes, never shared across checkpoints or retries."""
+
+    directory: str
+    destination: str
+    manifest: Future[dict]
+    step: Future[int | None]
+    files: Future[set[str]]
+    model: Future[bool]
+    timings_ms: dict[str, int]
+
+    @classmethod
+    def start(
+        cls,
+        pool: ThreadPoolExecutor,
+        storage: EvaluationStorage,
+        checkpoint: str,
+        model: str,
+    ) -> AdapterReads:
+        path = to_storage_api_path(checkpoint)
+        destination = to_storage_api_path(model)
+        timings: dict[str, int] = {}
+        lock = Lock()
+
+        def timed[T](name: str, read: Callable[[], T]) -> T:
+            start = perf_counter()
+            try:
+                return read()
+            finally:
+                # Missing manifests are expected for newly merged models.
+                with lock:
+                    timings[name] = round((perf_counter() - start) * 1000)
+
+        return cls(
+            path,
+            destination,
+            pool.submit(
+                timed,
+                "manifest",
+                lambda: read_checkpoint_json(
+                    storage, f"{path}/checkpoint-ready.json", 64 << 10
+                ),
+            ),
+            pool.submit(timed, "trainer_state", lambda: _saved_step(storage, path)),
+            pool.submit(timed, "adapter_files", lambda: storage.list(path)),
+            pool.submit(
+                timed, "model_files", lambda: complete_model(storage, destination)
+            ),
+            timings,
+        )
 
 
 def complete_model(storage: EvaluationStorage, directory: str) -> bool:
@@ -159,20 +224,23 @@ def _native_checkpoint(
     path: str,
     step: int,
     prepare_adapter: Callable[[str, int], str | None] | None,
+    reads: AdapterReads | None = None,
 ) -> dict | None:
-    trainer = f"{path}/trainer_state.json"
     adapter_files = None
-    if (
+    if reads is not None:
+        saved = reads.step.result()
+        adapter_files = reads.files.result()
+    elif (
         producer.kind == "lora"
         and getattr(storage, "parallel_evaluation_io", False) is True
     ):
         with ThreadPoolExecutor(max_workers=1) as pool:
             listing = pool.submit(storage.list, path)
-            state = read_checkpoint_json(storage, trainer, 16 << 20)
+            saved = _saved_step(storage, path)
             adapter_files = listing.result()
     else:
-        state = read_checkpoint_json(storage, trainer, 16 << 20)
-    if type(state.get("global_step")) is not int or state["global_step"] != step:
+        saved = _saved_step(storage, path)
+    if saved != step:
         return None
     checkpoint = f"/workspace{path}"
     if producer.kind == "full":
@@ -201,7 +269,12 @@ def _native_checkpoint(
 
 
 def register_ready(
-    ledger: CheckpointEvaluationStore, watch: dict, evidence: dict, *, directory: str
+    ledger: CheckpointEvaluationStore,
+    watch: dict,
+    evidence: dict,
+    *,
+    directory: str,
+    preparation_failure: CheckpointPreparationFailure | None = None,
 ) -> tuple[str, str]:
     ready = CheckpointReady.model_validate(evidence)
     if (ready.training_run, ready.training_node) != (
@@ -232,6 +305,7 @@ def register_ready(
         )
     )
     return ledger.register(
+        preparation_failure,
         owner=watch["owner"],
         conversation=watch["conversation"],
         project=watch["project"],
@@ -275,6 +349,28 @@ def contains_saved_checkpoints(storage: EvaluationStorage, directory: str) -> bo
     return bool(checkpoint_steps(storage, directory))
 
 
+def _register_preparation_failure(
+    ledger: CheckpointEvaluationStore,
+    watch: dict,
+    step: int,
+    failure: CheckpointPreparationFailure,
+) -> None:
+    checkpoint = f"{watch['directory'].rstrip('/')}/checkpoint-{step}"
+    register_ready(
+        ledger,
+        watch,
+        {
+            "training_run": watch["training_run"],
+            "training_node": watch["training_node"],
+            "step": step,
+            "checkpoint": checkpoint,
+            "model_path": checkpoint,
+        },
+        directory=checkpoint,
+        preparation_failure=failure,
+    )
+
+
 def record_missing_checkpoints(
     ledger: CheckpointEvaluationStore,
     watch: dict,
@@ -294,30 +390,28 @@ def record_missing_checkpoints(
         and row["kind"] == "checkpoint"
     }
     for step in sorted(steps - attempted):
-        checkpoint = f"{watch['directory'].rstrip('/')}/checkpoint-{step}"
-        attempt, _ = register_ready(
-            ledger,
-            watch,
-            {
-                "training_run": watch["training_run"],
-                "training_node": watch["training_node"],
-                "step": step,
-                "checkpoint": checkpoint,
-                "model_path": checkpoint,
-            },
-            directory=checkpoint,
+        _register_preparation_failure(
+            ledger, watch, step, CheckpointPreparationFailure("checkpoint_save", error)
         )
-        ledger.record(attempt, {"phase": "failed", "error": error})
 
 
 def _ready_manifests(
-    storage: EvaluationStorage, directory: str, steps: list[int]
+    storage: EvaluationStorage,
+    directory: str,
+    steps: list[int],
+    read_ahead: dict[int, AdapterReads],
 ) -> Iterator[tuple[int, str, dict | Exception]]:
     """Overlap remote reads only. Keep validation and registration in step order."""
 
     def read(step: int) -> tuple[int, str, dict | Exception]:
-        manifest = f"{directory}/checkpoint-{step}/checkpoint-ready.json"
+        path = f"{directory}/checkpoint-{step}"
+        manifest = f"{path}/checkpoint-ready.json"
         try:
+            if step in read_ahead:
+                probe = read_ahead[step]
+                if probe.directory != path:
+                    raise ValueError("Checkpoint read belongs to a different directory")
+                return step, manifest, probe.manifest.result()
             return step, manifest, read_checkpoint_json(storage, manifest, 64 * 1024)
         except (
             EvaluationStorageMissingError,
@@ -326,7 +420,11 @@ def _ready_manifests(
         ) as error:
             return step, manifest, error
 
-    if len(steps) > 1 and getattr(storage, "parallel_evaluation_io", False) is True:
+    if (
+        len(steps) > 1
+        and not set(steps) <= read_ahead.keys()
+        and getattr(storage, "parallel_evaluation_io", False) is True
+    ):
         with ThreadPoolExecutor(max_workers=4) as pool:
             yield from pool.map(read, steps)
     else:
@@ -341,6 +439,7 @@ def refresh_watch(
     producer: CheckpointProducer | None = None,
     prepare_adapter: Callable[[str, int], str | None] | None = None,
     steps: set[int] | None = None,
+    read_ahead: dict[int, AdapterReads] | None = None,
 ) -> list[str]:
     directory = to_storage_api_path(watch["directory"])
     invalid = []
@@ -348,7 +447,10 @@ def refresh_watch(
         steps if steps is not None else checkpoint_steps(storage, watch["directory"])
     )
     deferred: EvaluationStorageUnavailableError | None = None
-    for step, manifest, value in _ready_manifests(storage, directory, sorted(observed)):
+    probes = read_ahead or {}
+    for step, manifest, value in _ready_manifests(
+        storage, directory, sorted(observed), probes
+    ):
         name = f"checkpoint-{step}"
         path = f"{directory}/{name}"
         try:
@@ -356,7 +458,13 @@ def refresh_watch(
                 if producer is None:
                     continue
                 evidence = _native_checkpoint(
-                    storage, watch, producer, path, step, prepare_adapter
+                    storage,
+                    watch,
+                    producer,
+                    path,
+                    step,
+                    prepare_adapter,
+                    probes.get(step),
                 )
                 if evidence is None:
                     continue
@@ -385,19 +493,12 @@ def refresh_watch(
         except EvaluationStorageMissingError:
             continue
         except CheckpointMergeFailed as error:
-            attempt, _ = register_ready(
+            _register_preparation_failure(
                 ledger,
                 watch,
-                {
-                    "training_run": watch["training_run"],
-                    "training_node": watch["training_node"],
-                    "step": step,
-                    "checkpoint": f"/workspace{path}",
-                    "model_path": f"/workspace{path}",
-                },
-                directory=f"/workspace{path}",
+                step,
+                CheckpointPreparationFailure("model_preparation", str(error)),
             )
-            ledger.record(attempt, {"phase": "failed", "error": str(error)})
         except (ValueError, EvaluationStorageTooLargeError):
             invalid.append(name)
         except EvaluationStorageUnavailableError as error:

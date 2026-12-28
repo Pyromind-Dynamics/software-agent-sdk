@@ -3578,7 +3578,12 @@ class ConversationRuntime:
                 )
             )
             self._notify_preparation(conversation_id, "project.changed")
-            observe_workflow(self._observer, conversation_id, project=project)
+            observe_workflow(
+                self._observer,
+                conversation_id,
+                project=project,
+                preparation=preparation,
+            )
             await self._ensure_active(conversation_id, context)
             return receipt
 
@@ -4480,6 +4485,10 @@ class ConversationRuntime:
                     else None,
                     baseline_task=baseline_task,
                 )
+                if notification.kind == "project_start":
+                    active.workflow_bindings.project_start = (
+                        (notification.task_id, group) if group else None
+                    )
                 if group:
                     trace = self._observer.group_trace(snapshot.conversation_id, group)
                     if baseline_task:

@@ -13,7 +13,13 @@ test("model idle timeout has a bounded default and an explicit disable switch", 
   }
 });
 
-for (const reason of ["Upstream response stream was interrupted", "Upstream HTTP/2 stream failed", "Upstream service temporarily unavailable", "Upstream request failed"]) {
+for (const reason of [
+  "Upstream response stream was interrupted",
+  "Upstream HTTP/2 stream failed",
+  "Upstream service temporarily unavailable",
+  "Upstream request failed",
+  "Upstream request failed, please try again later",
+]) {
   test(`the existing retry budget handles: ${reason}`, async () => {
     const { model } = await createPiModelRuntime({ provider: "openai", modelId: "gateway-test",
       apiKey: "test", baseUrl: "http://127.0.0.1:9000/v1" });
@@ -38,6 +44,22 @@ for (const reason of ["Upstream response stream was interrupted", "Upstream HTTP
     assert.equal(isRetryableAssistantError(thrown), true);
   });
 }
+
+test("an upstream rejection or cancellation must not be reclassified as an outage", async () => {
+  const { model } = await createPiModelRuntime({ provider: "openai", modelId: "gateway-test",
+    apiKey: "test", baseUrl: "http://127.0.0.1:9000/v1" });
+  const transient = "Upstream request failed, please try again later";
+  for (const reason of ["Upstream request failed, invalid API key", transient + " (403)", transient]) {
+    const controller = new AbortController();
+    if (reason === transient) controller.abort();
+    const result = await modelStreamWithIdleTimeout(model, { signal: controller.signal }, () => {
+      throw new Error(reason);
+    }).result();
+    assert.equal(result.errorMessage, reason);
+    assert.equal(result.stopReason, controller.signal.aborted ? "aborted" : "error");
+    assert.equal(isRetryableAssistantError(result), false);
+  }
+});
 
 function frame(response: ServerResponse, delta: object, reason: string | null = null): void {
   response.write(`data: ${JSON.stringify({ id: "local", object: "chat.completion.chunk",

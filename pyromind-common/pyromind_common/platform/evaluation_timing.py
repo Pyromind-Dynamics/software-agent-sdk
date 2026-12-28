@@ -28,6 +28,9 @@ def _durations(task: TrainingTaskResponse, receipt: dict) -> dict[str, int]:
     if start is None or end is None or not 0 <= end - start <= 604_800_000:
         return {}
     result = {"task": end - start}
+    task_created = _timestamp(task.created_at)
+    if task_created is not None and 0 <= start - task_created <= 604_800_000:
+        result["created_to_start"] = start - task_created
     # The host timestamps start after the Run creation response. The server
     # clock may already be ahead of that observation. Never clamp a negative
     # gap to zero or use it to infer time spent queuing.
@@ -61,6 +64,10 @@ def _durations(task: TrainingTaskResponse, receipt: dict) -> dict[str, int]:
     for code, spans in nodes.items():
         if len(spans) == 1:
             result[f"node_{code}"] = spans[0][1] - spans[0][0]
+    if "node_18" in result:
+        result["start_to_node_18"] = nodes["18"][0][0] - start
+    if "node_10" in result:
+        result["node_10_to_finish"] = end - nodes["10"][0][1]
     if "node_18" in result and "node_10" in result:
         gap = nodes["10"][0][0] - nodes["18"][0][1]
         if gap >= 0:

@@ -189,10 +189,11 @@ function editedDashboard(change: unknown, reference: string, current?: string, p
 export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPeer): Promise<PresentationResult> {
   const evidence = isRecord(request.evidence) ? request.evidence : {};
   const stage = isRecord(evidence.context) ? evidence.context.stage_type : undefined;
-  const reference = stage === "eval" && isRecord(evidence.references) && typeof evidence.references.html === "string"
+  const reference = (stage === "eval" || stage === "train") && isRecord(evidence.references) && typeof evidence.references.html === "string"
     ? evidence.references.html : undefined;
   const htmlField = reference ? Type.Union([presentationFields.html, dashboardEdits]) : presentationFields.html;
-  const fields = typeof stage === "string" && stage !== "train" ? { html: htmlField } : presentationFields;
+  const fields = typeof stage === "string" && stage !== "train"
+    ? { html: htmlField } : { ...presentationFields, html: htmlField };
   let current: string | undefined;
   let previous: string | undefined;
   const remaining = evidence.registration_attempts_remaining;
@@ -262,10 +263,14 @@ export async function deliverPresentation(request: JsonObject, peer: JsonlRpcPee
   // inspect_dashboard returns the selected report, catalog and current template.
   // Avoid asking the model to read that entire material twice.
   const initial = reference ? { ...request, evidence: { references: evidence.references } } : request;
-  const edits = reference ? " For Eval, inspect first. Prefer adapting the supplied HTML to the actual report fields with register_dashboard({html:{base,edits:[{find,replace}]}}). " +
+  const edits = reference ? " Inspect first. Prefer short edits to the supplied HTML with register_dashboard({html:{base,edits:[{find,replace}]}}). " +
     "Use base 'reference' for references.html, 'current' for the inspected current_template.html, or 'previous' to repair your last submitted document. " +
-    "Make short, unique literal replacements in order. Keep the reference lifecycle and candidate selection. Highlight the actual ranking metrics and selected step when present. " +
-    "For broad changes or uncertain matches send the complete HTML string. Never copy report values or task identifiers into the template." : "";
+    "Make unique literal replacements in order. Keep the reference lifecycle. " +
+    (stage === "train"
+      ? "Preserve capability checks and incremental pyromind.getMetrics calls. Include any needed Train metrics descriptors with distinct keys on every attempt. "
+      : "Keep candidate selection. Highlight the actual ranking metrics and selected step when present. ") +
+    "For broad changes or uncertain matches send a complete document with html, head, body and an inline script using pyromind. " +
+    "Omit link, form, iframe, object, embed, base and external URLs. Never copy report values or task identifiers into the template." : "";
   const stop = await runStageAgent(initial, configuration, {
     tools,
     get deadline() { return deadline; },

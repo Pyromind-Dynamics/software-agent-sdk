@@ -373,6 +373,10 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
             {"task_id": "t", "business_status": "completed", "decision": "secret"},
             {},
         ),
+        ("review_reward_cases", {}, {}),
+        ("review_iteration_reward", {}, {}),
+        ("review_iteration_reward_cases", {}, {}),
+        ("terminal", {"command": "stage_iteration_score(secret)"}, {}),
         ("terminal", {"command": "echo secret"}, {}),
     ]
     for index, (name, args, details) in enumerate(cases, 1):
@@ -431,7 +435,7 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
                     # Mismatched name must preserve the distinct transition.
                     **(
                         {"observed_tool": "Train · Another Action"}
-                        if op is saved[-2]
+                        if op.name == "record_plan_task"
                         else {}
                     ),
                 },
@@ -442,7 +446,14 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
     from harness_adapter.pi_adapter.event_translator import translate_runner_event
 
     # Only the last command (plain echo) is not a workflow milestone.
-    names = [span.name for span in exporter.get_finished_spans()]
+    names = [
+        str(
+            (span.attributes or {}).get(
+                "langfuse.observation.metadata.action", span.name
+            )
+        )
+        for span in exporter.get_finished_spans()
+    ]
     for op, label in zip(saved[:-1], names, strict=True):
         (runner_event,) = translate_runner_event(
             {
@@ -474,6 +485,10 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
         )
     spans = exporter.get_finished_spans()
     assert [s.name for s in spans] == [
+        "Train · Record Task Completion" if op.name == "record_plan_task" else op.name
+        for op in saved[:-1]
+    ]
+    assert names == [
         "Dataset · Audit Data Splits",
         "Train · Select Base Model",
         "Init · Validate Workflow",
@@ -482,6 +497,10 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
         "Train · Submit Platform Workflow",
         "Train · Inspect Training Artifacts",
         "Train · Record Task Completion",
+        "Reward · Review Scored Examples",
+        "Reward · Review Iteration Examples",
+        "Reward · Review Iteration Examples",
+        "Reward · Build Evaluation Workflow",
     ]
     for index, span in enumerate(spans):
         fields = span.attributes or {}
@@ -493,12 +512,12 @@ def test_tool_milestones_pair_committed_attempts_without_copying_arguments():
         assert result["elapsed_ms"] == 2000
         assert (result["status"] == "error") == (index in {0, 2})
         assert (span.end_time or 0) - (span.start_time or 0) == 2_000_000_000
-    artifacts = json.loads(str((spans[-2].attributes or {})["langfuse.trace.output"]))
+    artifacts = json.loads(str((spans[6].attributes or {})["langfuse.trace.output"]))
     assert (
         artifacts["complete_checkpoints"] == 1
         and artifacts["registered_checkpoints"] == 0
     )
-    result = json.loads(str((spans[-3].attributes or {})["langfuse.trace.output"]))
+    result = json.loads(str((spans[5].attributes or {})["langfuse.trace.output"]))
     assert result["platform_create_ms"] == 1200 and result["command_ms"] == 1400
     observer.close()
 
@@ -693,3 +712,132 @@ def test_milestone_uses_its_own_dispatch_in_overlapping_turns():
     assert "langfuse.trace.output" not in audit.attributes
     assert "langfuse.trace.metadata.stage_kind" not in audit.attributes
     observer.close()
+
+
+def test_approval_shares_the_entry_workflow_across_queued_tool_calls():
+    from pyromind_runtime.application.echomind_observability import (
+        WorkflowBindings,
+        observe_workflow,
+    )
+    from pyromind_runtime.domain.events import ProductEvent
+    from pyromind_runtime.domain.experiment_plans import (
+        ExperimentContext,
+        ExperimentStage,
+        ExperimentTask,
+    )
+    from pyromind_runtime.domain.preparation import PreparationState, ProjectView
+    from pyromind_runtime.domain.snapshot import TimelineOperation
+    from pyromind_runtime.ports.observability import ObservationGroup
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    observer = LangfuseExecutionObserver(provider)
+    project = ProjectView(
+        conversation_id="c",
+        project_id="p",
+        plan_sequence=4,
+        creation_command_id="start",
+        plan=ExperimentContext(
+            stages=(
+                ExperimentStage(id="first", kind="dataset", name="Dataset"),
+                ExperimentStage(id="sft", kind="train", name="Train"),
+            ),
+            tasks=(ExperimentTask(id="train-1", stage_id="sft", name="SFT"),),
+        ),
+    )
+    preparation = PreparationState.model_validate(
+        {
+            "project_id": "p",
+            "entry_task": {
+                "role_id": "main",
+                "request_id": "train-1",
+                "stage_id": "sft",
+                "task": {"name": "SFT", "instruction": "Train"},
+            },
+        }
+    )
+    group = ObservationGroup("train", "p", "sft", 4)
+    parent = observer.group_trace("c", group)
+    observe_workflow(observer, "c", project=project, preparation=preparation)
+    (activation,) = exporter.get_finished_spans()
+    assert activation.name == "Plan · Activate Approved Plan"
+    assert activation.parent and activation.parent.span_id == int(
+        parent.parent_span_id, 16
+    )
+    assert (
+        json.loads(str((activation.attributes or {})["langfuse.observation.output"]))[
+            "approval"
+        ]
+        == "confirmed"
+    )
+    assert "langfuse.trace.output" not in (activation.attributes or {})
+
+    # The callback already has a Train parent while the product only sees
+    # a queued task. Its native tool and the fallback must never both appear.
+    bindings = WorkflowBindings(project_start=("project-start:p", group))
+    for name, action, failed in (
+        ("get_available_gpu", "Check GPU Availability", False),
+        ("validate_workflow_dsl", "Validate Workflow", True),
+    ):
+        op = TimelineOperation(
+            item_id=name,
+            name=name,
+            task_id="project-start:p",
+            started_seq=1,
+            completed_seq=2,
+            status="failed" if failed else "completed",
+        )
+        snapshot = ConversationSnapshot(
+            conversation_id="c",
+            capabilities=HarnessCapabilities(),
+            timeline=(op,),
+        )
+        # A different training stage can be running while this entry is queued.
+        other = ExperimentExecutionView(
+            run_id="other",
+            project_id="p",
+            plan_sequence=4,
+            stage_id="other",
+            stage_snapshot={"kind": "train"},
+            task_id="another",
+            task_name="Other",
+            role_id="main",
+            state="running",
+            report_state="not_started",
+        )
+        for marker in (name, f"Train · {action}", f"Project · {action}", None):
+            before = len(exporter.get_finished_spans())
+            observe_workflow(
+                observer,
+                "c",
+                snapshot=snapshot
+                if marker
+                else snapshot.model_copy(update={"experiment_executions": (other,)}),
+                bindings=bindings if not marker else None,
+                event=ProductEvent(
+                    conversation_id="c",
+                    seq=2,
+                    type="operation.failed" if failed else "operation.completed",
+                    payload={
+                        "operation_id": name,
+                        **({"observed_tool": marker} if marker else {}),
+                    },
+                ),
+            )
+            emitted = exporter.get_finished_spans()[before:]
+            if marker:
+                assert not emitted
+                continue
+            (fallback,) = emitted
+            assert fallback.parent == activation.parent
+            assert fallback.name == name
+            attrs = fallback.attributes or {}
+            assert attrs["langfuse.observation.type"] == "tool"
+            assert attrs["langfuse.observation.metadata.tool_name"] == name
+            assert attrs["langfuse.observation.metadata.action"] == f"Train · {action}"
+            assert (attrs.get("langfuse.observation.level") == "ERROR") == failed
+    observer.close()
+    assert [s.name for s in exporter.get_finished_spans() if not s.parent] == [
+        "Train · Training Workflow"
+    ]
