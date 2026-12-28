@@ -49,6 +49,16 @@ class RuntimeCredentialStore:
         credential = self._load(user_id, cluster)
         return credential.access_key.get_secret_value() if credential else None
 
+    def load_for_owner(self, user_id: str, cluster: str) -> SecretStr | None:
+        try:
+            value = self._load(user_id, cluster)
+            if value:
+                _require_identity(value, user_id)
+                return value.access_key
+        except RuntimeCredentialStoreError:
+            return None
+        return None
+
     def needs_refresh(
         self,
         user_id: str,

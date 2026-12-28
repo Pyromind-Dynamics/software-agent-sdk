@@ -24,6 +24,7 @@ from pyromind_runtime.domain.preparation import (
     ProjectIdentity,
     ProjectView,
 )
+from pyromind_runtime.domain.recovery import RecoveryView
 from pyromind_runtime.domain.stage_analysis import StageAnalysisJob
 from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
@@ -324,6 +325,7 @@ class SubagentActivity(ContractModel):
 
 
 class ConversationSnapshot(ContractModel):
+    recovery: RecoveryView | None = Field(default=None, exclude_if=lambda v: v is None)
     schema_version: int = Field(default=1, ge=1)
     conversation_id: str = Field(min_length=1)
     through_seq: int = Field(default=0, ge=0)

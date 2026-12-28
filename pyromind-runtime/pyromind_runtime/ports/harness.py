@@ -105,6 +105,7 @@ class AttachRecovery(ContractModel):
 
     automatic_turns_suspended: bool = False
     interrupted_inputs: tuple[InterruptedInputRecord, ...] = ()
+    defer_automatic_turns: bool = False
 
 
 class RestoreWorkflowSpec(ContractModel):
@@ -237,6 +238,23 @@ class HarnessAdapter(Protocol):
         survive for the next attach implement this as a no-op.
         """
         ...
+
+
+@runtime_checkable
+class RecoverableSession(Protocol):
+    async def resume_turn(
+        self,
+        handle: SessionHandle,
+        request: JsonObject,
+        context: RequestContext,
+        current: Callable[[], bool],
+    ) -> str: ...
+
+    async def stop_recovery(self, handle: SessionHandle) -> None: ...
+
+    async def check_execution(self, handle: SessionHandle, run_id: str) -> bool: ...
+
+    async def resume_scheduling(self, handle: SessionHandle) -> None: ...
 
 
 @runtime_checkable

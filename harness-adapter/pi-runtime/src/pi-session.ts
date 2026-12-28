@@ -277,7 +277,7 @@ export async function createPiSession(
       other_registered_behaviors: [...(enableDelegation ? ["subagent-host", "pi-subagents"] : []), ...(config.terminalBackend === "sandbox" ? ["sandbox-path-rewrite", "skill-context-rewrite"] : [])],
       hook_inventory: "project registrations; third-party handlers not enumerated",
       terminal_backend: config.terminalBackend,
-      retry: modelRetrySettings(),
+      retry: params.supervise_retries === true ? modelRetrySettings({PYROMIND_PI_MODEL_MAX_RETRIES: "0"}) : modelRetrySettings(),
       thinking_level: config.thinkingLevel,
     },
   });
@@ -287,7 +287,7 @@ export async function createPiSession(
       ...DEFAULT_COMPACTION_SETTINGS,
       reserveTokens: Math.max(DEFAULT_COMPACTION_SETTINGS.reserveTokens, model.contextWindow - contextBudget),
     },
-    retry: modelRetrySettings(),
+    retry: params.supervise_retries === true ? modelRetrySettings({PYROMIND_PI_MODEL_MAX_RETRIES: "0"}) : modelRetrySettings(),
     defaultThinkingLevel: config.thinkingLevel,
   });
   const budget = Math.max(1, Math.min(contextBudget, model.contextWindow - DEFAULT_COMPACTION_SETTINGS.reserveTokens));

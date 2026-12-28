@@ -53,6 +53,7 @@ from pyromind_runtime.domain.experiments import (
     ExperimentMetric,
     ExperimentVersion,
 )
+from pyromind_runtime.domain.recovery import RecoveryAction, RecoveryView
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
@@ -563,6 +564,25 @@ def create_product_router(
             if isinstance(item, TimelineOperation) and item.item_id == operation_id:
                 return item
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Operation not found")
+
+    @router.post("/{conversation_id}/recovery")
+    async def recovery_action(
+        conversation_id: str, action: RecoveryAction, request: Request
+    ) -> RecoveryView | None:
+        _require_profile(request, conversation_id, profile)
+        try:
+            return await get_product_runtime(request).control_recovery(
+                conversation_id, action, context_for(request)
+            )
+        except ProductRuntimeError as exc:
+            raise _product_error(exc) from exc
+        except (
+            FileNotFoundError,
+            PermissionError,
+            ProductStoreError,
+            ValueError,
+        ) as exc:
+            raise HTTPException(404, detail="Conversation not found") from exc
 
     @router.post(
         "/{conversation_id}/commands",

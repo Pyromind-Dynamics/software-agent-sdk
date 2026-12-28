@@ -127,6 +127,20 @@ def execution_snapshot(
                     else None,
                 }
             )
+        # A completion review may repeat the same public answer in a resumed turn.
+        if (
+            isinstance(item, TimelineMessage)
+            and item.role == "assistant"
+            and item.run_id
+            and item.run_id.startswith("recovery:")
+            and timeline
+            and isinstance(previous := timeline[-1], TimelineMessage)
+            and previous.run_id == item.run_id
+            and previous.role == "assistant"
+            and previous.status == item.status == "completed"
+            and previous.content == item.content
+        ):
+            continue
         timeline.append(item)
     return snapshot.model_copy(update={"timeline": tuple(timeline)})
 

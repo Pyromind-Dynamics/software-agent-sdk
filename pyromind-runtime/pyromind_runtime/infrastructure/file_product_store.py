@@ -37,6 +37,7 @@ from pyromind_runtime.domain.preparation import (
     PreparationPolicy,
     ProjectReportLayouts,
 )
+from pyromind_runtime.domain.recovery import TurnRecovery
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import (
     CONTEXT_HISTORY_LIMIT,
@@ -1017,7 +1018,41 @@ class FileProductStore:
         )
         return persisted, updated
 
-    def claim_command(self, command: ProductCommand) -> tuple[CommandReceipt, bool]:
+    @property
+    def recovery_path(self) -> Path:
+        return self.directory / "recovery" / "current.json"
+
+    def recovery_record(self) -> TurnRecovery | None:
+        try:
+            return TurnRecovery.model_validate_json(self.recovery_path.read_bytes())
+        except FileNotFoundError:
+            return None
+
+    def save_recovery(
+        self, previous: TurnRecovery | None, record: TurnRecovery | None
+    ) -> bool:
+        with self._lock():
+            if self.recovery_record() != previous:
+                return False
+            if record is None:
+                self.recovery_path.unlink(missing_ok=True)
+            else:
+                self.recovery_path.parent.mkdir(mode=0o700, exist_ok=True)
+                self._atomic_write(self.recovery_path, record.model_dump_json())
+            return True
+
+    def existing_command(self, command: ProductCommand) -> CommandReceipt | None:
+        with self._lock():
+            existing = self._load_commands(repair_tail=True).get(command.command_id)
+            if not existing:
+                return None
+            if existing.fingerprint != self._fingerprint(command):
+                raise CommandConflictError("command_id reused with different payload")
+            return existing.receipt
+
+    def claim_command(
+        self, command: ProductCommand, *, recovery: TurnRecovery | None = None
+    ) -> tuple[CommandReceipt, bool]:
         fingerprint = self._fingerprint(command)
         intent = None
         if isinstance(command, InputResponseCommand):
@@ -1036,6 +1071,8 @@ class FileProductStore:
                         f"{command.command_id}"
                     )
                 return existing.receipt, False
+            if recovery is not None:
+                self.save_recovery(self.recovery_record(), recovery)
             receipt = CommandReceipt(command_id=command.command_id, status="accepted")
             self._append_line(
                 self.commands_path,
