@@ -168,6 +168,38 @@ test("queued user progress requests bypass the wait without losing the user turn
   assert.match(JSON.stringify(f.requests[1]), /Show progress/);
 });
 
+test("steering while a submission is being generated still delivers the user request", { timeout: 15_000 }, async t => {
+  const f = await setup(t, async (count, response) => {
+    if (count === 1) {
+      await f.runtime.handle("steer", { run_id: "progress", content: [{ type: "text", text: "Show progress." }] });
+      commands(response, "submit-sdk");
+    } else if (count === 2) commands(response, "inspect-progress");
+    else text(response, "Running.");
+  });
+  await f.run("main");
+  assert.deepEqual(f.state.executed, ["submit-sdk", "inspect-progress"]);
+  assert.match(JSON.stringify(f.requests[1]), /Show progress/);
+});
+
+for (const mode of ["steer", "queued", "immediate"] as const) {
+  test(`${mode} allows the user to act without bypassing a later Init wait`, { timeout: 15_000 }, async t => {
+    const f = await setup(t, async (count, response) => {
+      if (count === 1) {
+        await f.runtime.handle(mode === "steer" ? "steer" : "prompt", {
+          run_id: "user-init", immediate: mode === "immediate",
+          content: [{ type: "text", text: "Run Init." }],
+        });
+        text(response, "Ready.");
+      } else if (count === 2) commands(response, "submit-sdk", "poll-task");
+      else text(response, "Done.");
+    }, true, mode === "steer" ? "preparation" : "project");
+    await f.run("main");
+    assert.match(JSON.stringify(f.requests[1]), /Run Init/);
+    assert.deepEqual(f.state.executed, ["submit-sdk"]);
+    assert.equal(f.requests.length, 2);
+  });
+}
+
 test("immediate project guidance overtakes follow-ups and skips unstarted tools from the old decision", { timeout: 15_000 }, async t => {
   const f = await setup(t, (count, response) => {
     if (count === 1) commands(response, "check-config", "submit-with-old-config");

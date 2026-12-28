@@ -27,7 +27,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
 4. 先确定评分方式。已有真值和明确的确定性评分规则时，直接按「训练前 Init」的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
    仅在用户只要预测、评分规则待定或需冻结 Reward 时，使用下列预测流程。用 sdk_local 暂存固定 JSONL，按实际列名映射唯一的 `id_field` 和输入。挂载模型使用 model_source={"type":"storage"}。提交后保留验证文件原路径和内容。
    新建预测 Init 首选下列函数。用户未指定生成参数时，省略 generation。函数在原长样本检查中复用真实输入测量，满足下文条件时自动使用 8 路请求。无需单独遍历图片或重复加载 processor。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
-   Init 采用 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示)，优先复用项目布局或内置模板，缺少合适布局才编写。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
+   Init 采用 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示)。所有任务均根据样本与用户目标选择、调整或生成布局，已有布局适合时直接复用。普通图文展示原图和文字对照，定位任务再使用叠加绘制。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
    `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
    `stage_prediction_init` 返回字典。只需打印一次，按键读取 `result["workflow_path"]`、`result["name"]` 和 `result["replay_declaration_path"]`。若路径已经打印，直接沿用这份工作流，无需重新暂存。
@@ -198,7 +198,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 ```
 
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
-受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时先读回执和原目录的 report.json、predictions.jsonl，不重复推理。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
+受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时按通知的 init_files 或回执的 output_dir 读取 report.json、predictions.jsonl，不重复推理。仅评测请求交付报告即结束。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
 用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
 

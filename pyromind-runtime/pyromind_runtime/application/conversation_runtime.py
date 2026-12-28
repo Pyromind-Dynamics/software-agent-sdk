@@ -2583,6 +2583,20 @@ class ConversationRuntime:
             and saved.baseline != state.baseline
         ):
             observe_workflow(self._observer, owner.conversation_id, preparation=saved)
+            # A recovered Init has no automatic Studio turn. Hand off only a
+            # newly verified result so reopening an old report cannot wake Main.
+            if (
+                not state.baseline
+                and saved.baseline.purpose == "evaluation_only"
+                and saved.baseline.status == "completed"
+                and any(
+                    task.task_id == saved.baseline.task_id
+                    and task.kind == "workflow_run"
+                    and not task.resume_auto_run
+                    for task in snapshot.external_tasks
+                )
+            ):
+                self._queue_verified_preparation(store, saved, report_only=True)
         return saved
 
     def _verified_init_tasks(
@@ -2725,10 +2739,14 @@ class ConversationRuntime:
         self._schedule_notification_retry(snapshot.conversation_id)
 
     def _queue_verified_preparation(
-        self, store: FileProductStore, state: PreparationState
+        self,
+        store: FileProductStore,
+        state: PreparationState,
+        *,
+        report_only: bool = False,
     ) -> None:
         baseline = state.baseline
-        job = state.planning_evidence()
+        job = baseline if report_only else state.planning_evidence()
         if not job or not baseline:
             return
         scope = store.load_snapshot()
@@ -2787,13 +2805,15 @@ class ConversationRuntime:
             evidence["reward_approval_id"] = (
                 state.approved_reward.approval_id if state.approved_reward else None
             )
-        self._queue_task(
-            store,
-            scope.conversation_id,
-            task_id,
-            "preparation_evidence",
-            "Verified preparation evidence is available. Continue the user's current "
-            "request using these artifacts and the session’s preparation instructions. "
+        instruction = (
+            "The requested Init is verified for evaluation only. Deliver the "
+            "requested report using init_files. Honor later scope changes and "
+            "stop requests. Do not poll Studio, rerun inference, plan or start "
+            "training."
+            if report_only
+            else "Verified preparation evidence is available. Continue the "
+            "user's current request using these artifacts and the session’s "
+            "preparation instructions. "
             "Honor a later change of scope or stop request. "
             "The Init below is verified. Use baseline_dataset_path directly. "
             "Omit baseline_run_id in set_preparation_plan to bind this Init. "
@@ -2816,7 +2836,14 @@ class ConversationRuntime:
             "reply, respecting max_steps. Do not claim estimated saves as real. "
             "If preparing a plan, save it for UI confirmation and stop "
             "after a brief summary. "
-            "Only the user can start the saved plan.\n" + json.dumps(evidence),
+            "Only the user can start the saved plan."
+        )
+        self._queue_task(
+            store,
+            scope.conversation_id,
+            task_id,
+            "preparation_evidence",
+            instruction + "\n" + json.dumps(evidence),
             origin_turn_id=latest_origin(scope),
         )
         self._schedule_notification_retry(scope.conversation_id)
@@ -4745,6 +4772,14 @@ class ConversationRuntime:
                 if baseline and baseline.cluster != active.context.x_cluster:
                     return
                 job = state.planning_evidence()
+                if (
+                    baseline
+                    and baseline.purpose == "evaluation_only"
+                    and baseline.status == "completed"
+                    and not state.plan
+                    and not state.project_id
+                ):
+                    job = baseline
                 baseline_task = baseline.task_id if baseline else None
                 if not job or task_id != f"preparation-evidence:{job.run_id}":
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)

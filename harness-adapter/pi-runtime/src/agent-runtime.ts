@@ -52,7 +52,7 @@ export class PiAgentRuntime {
   private hasDelegatedRoles = false;
   private queueUserMessages = false;
   private turnSettlementEnabled = false;
-  private externalTaskWaitBypassed = false;
+  private userIntervention?: { existingTasks?: Set<string> };
   private normalizer: PiEventNormalizer | undefined;
   private readonly storageUrls = new Map<string, string>();
   /** Blocks automatic scheduling (notifications, stages) until a user prompt. */
@@ -171,7 +171,7 @@ export class PiAgentRuntime {
           // report. Further execution belongs to the scheduler, not the reviewer.
           const report = this.reportDispatch;
           if (report?.published && report.runId === this.activeRunId && !this.latestUserCommandId &&
-              !this.externalTaskWaitBypassed && !this.pendingCommandIds.length &&
+              !this.userIntervention && !this.pendingCommandIds.length &&
               !this.session?.agent.peekQueuedMessages().length) {
             this.recorder?.beginCompletionReview("registered_report")("settle");
             return false;
@@ -196,14 +196,14 @@ export class PiAgentRuntime {
         const decision = await finishTurn?.(turn, signal) ?? undefined;
         const runId = this.activeRunId;
         if (decision?.action === "end" || !runId || runId !== this.trainingDispatch ||
-            signal?.aborted || this.externalTaskWaitBypassed || this.latestUserCommandId ||
+            signal?.aborted || this.userIntervention || this.latestUserCommandId ||
             !turn.toolResults.length || !turn.toolResults.every(result =>
               result.toolName === "record_plan_task" && !result.isError &&
               isObject(result.details) && result.details.await_training_callback === true)) return decision;
         // Only a scheduler turn can yield here. A normal user submission still
         // needs its final reply, and a concurrent user message takes precedence.
         if (await this.canSettleTurn(runId) && this.activeRunId === runId &&
-            !this.externalTaskWaitBypassed && !session.agent.peekQueuedMessages().length) {
+            !this.userIntervention && !session.agent.peekQueuedMessages().length) {
           return { action: "end" };
         }
         return decision;
@@ -230,9 +230,8 @@ export class PiAgentRuntime {
       }
       if (event.type === "agent_start" && !this.normalizer) {
         this.autonomousRunId = `extension:${randomUUID()}`;
-        this.activeRunId = this.autonomousRunId;
+        this.beginRun(this.autonomousRunId);
         this.normalizer = new PiEventNormalizer(sessionId, this.autonomousRunId, this.pendingCommandIds, this.storageUrls);
-        this.outcome.reset();
       }
       this.outcome.observe(event);
       if (event.type === "tool_execution_start" ||
@@ -345,6 +344,10 @@ export class PiAgentRuntime {
       const decision = await finishTurn?.(turn, signal) ?? undefined;
       if (decision?.action === "end" || signal?.aborted) return decision;
       if (!await this.waitingForExternalTask(signal)) return decision;
+      if (this.userIntervention && session.agent.peekQueuedMessages().some(message => message.role === "user")) {
+        this.userIntervention = {};
+        return decision;
+      }
       if (!this.cancelling && !this.executionSuspended && !signal?.aborted) {
         void this.idleSummary?.prepare(session).catch(() => this.recorder?.gap("idle_summary_failed"));
       }
@@ -383,8 +386,9 @@ export class PiAgentRuntime {
   }
 
   private queuedTaskWait(runId: string) {
-    const queued = this.pendingNotifications.filter(({ message }) =>
-      message.details.run_id === runId && message.details.blocks_origin_turn !== false);
+    const queued = this.pendingNotifications.filter(({ message: { details } }) =>
+      details.run_id === runId && details.blocks_origin_turn !== false &&
+      !(typeof details.task_id === "string" && this.userIntervention?.existingTasks?.has(details.task_id)));
     if (queued.length) return {
       queued: true,
       taskIds: queued.map(({ message }) => message.details.task_id).filter((id): id is string => typeof id === "string"),
@@ -393,18 +397,25 @@ export class PiAgentRuntime {
 
   private async externalTaskWait(signal?: AbortSignal) {
     const runId = this.activeRunId;
-    if (!runId || this.externalTaskWaitBypassed) return;
+    if (!runId) return;
     const queued = this.queuedTaskWait(runId);
-    if (queued) return queued;
+    if (queued && (!this.userIntervention || this.userIntervention.existingTasks)) return queued;
     const result = await this.peer.request("external_task.waiting", { run_id: runId }, signal);
     if (!isObject(result) || !Array.isArray(result.task_ids) ||
         !result.task_ids.every(id => typeof id === "string" && id.length > 0)) {
       throw new Error("invalid external task waiting response");
     }
-    if (this.activeRunId !== runId || this.externalTaskWaitBypassed) return;
+    if (this.activeRunId !== runId) return;
     // A terminal notification can arrive while the host reads the snapshot.
-    return this.queuedTaskWait(runId) ??
-      (result.task_ids.length ? { queued: false, taskIds: result.task_ids as string[] } : undefined);
+    const callbacks = this.queuedTaskWait(runId);
+    const pending = result.task_ids as string[];
+    if (this.userIntervention && !this.userIntervention.existingTasks) {
+      // A follow-up may inspect outstanding tasks. New submissions in the same run must still yield.
+      this.userIntervention.existingTasks = new Set([...pending, ...(callbacks?.taskIds ?? [])]);
+      return;
+    }
+    const taskIds = pending.filter(id => !this.userIntervention?.existingTasks?.has(id));
+    return callbacks ?? (taskIds.length ? { queued: false, taskIds } : undefined);
   }
 
   private createAskUserTool(
@@ -516,7 +527,7 @@ export class PiAgentRuntime {
         };
         this.immediateCommands.set(message, runId);
         session.agent.steer(message);
-        this.externalTaskWaitBypassed = true;
+        this.userIntervention = {};
         this.executionSuspended = false;
         return { accepted: true, steered: true, run_id: this.normalizer?.runId ?? runId };
       }
@@ -528,16 +539,14 @@ export class PiAgentRuntime {
           else await session.steer(prompt.text, prompt.images);
         }
         catch (error) { this.discardCommand(runId); throw error; }
-        this.externalTaskWaitBypassed = true;
+        this.userIntervention = {};
         if (this.suspensionRevision === suspensionRevision) this.executionSuspended = false;
         return this.queueUserMessages ? { accepted: true, queued: true } : { accepted: true, steered: true };
       }
       if (this.normalizer) throw conversationBusyError();
       this.normalizer = new PiEventNormalizer(this.sessionId!, runId, this.pendingCommandIds, this.storageUrls);
-      this.activeRunId = runId;
-      this.externalTaskWaitBypassed = false;
+      this.beginRun(runId);
       this.executionSuspended = false;
-      this.outcome.reset();
       this.pendingCommandIds.push(runId);
       setImmediate(() => void this.runPrompt(runId, prompt, params.trace_context));
       return { accepted: true, steered: false };
@@ -576,6 +585,12 @@ export class PiAgentRuntime {
   private releaseRunNormalizer(runId: string): void {
     if (this.normalizer?.runId === runId) this.normalizer = undefined;
     this.drainNotifications();
+  }
+
+  private beginRun(runId: string): void {
+    this.activeRunId = runId;
+    this.userIntervention = undefined;
+    this.outcome.reset();
   }
 
   private finishRun(runId: string, outcome: RunOutcome): void {
@@ -746,7 +761,7 @@ export class PiAgentRuntime {
     const executionRunId = `${runId}:${randomUUID()}`;
     this.normalizer = new PiEventNormalizer(this.sessionId!, executionRunId, this.pendingCommandIds, this.storageUrls,
       typeof message.details.task_id === "string" ? message.details.task_id : undefined, message.details.public_project_reply === true);
-    this.activeRunId = executionRunId;
+    this.beginRun(executionRunId);
     const version = message.details.kind === "report_handoff" && message.details.status === "succeeded" &&
       typeof message.details.task_id === "string" && /^report-handoff:(v[0-9]+)$/.exec(message.details.task_id)?.[1];
     this.reportDispatch = version ? { runId: executionRunId, version, published: false } : undefined;
@@ -754,8 +769,6 @@ export class PiAgentRuntime {
       (message.details.kind === "project_start" || message.details.kind === "project_continue")
       ? executionRunId : undefined;
     this.latestUserCommandId = undefined;
-    this.externalTaskWaitBypassed = false;
-    this.outcome.reset();
     setImmediate(() => void this.runNotification(executionRunId, message, runId));
   }
 
@@ -924,8 +937,7 @@ export class PiAgentRuntime {
       if (stage.state !== "queued") continue;
       stage.state = "running";
       this.normalizer = new PiEventNormalizer(this.sessionId!, stage.executionId, this.pendingCommandIds, this.storageUrls);
-      this.activeRunId = stage.executionId;
-      this.outcome.reset();
+      this.beginRun(stage.executionId);
       setImmediate(() => void this.runStage(id));
       return;
     }

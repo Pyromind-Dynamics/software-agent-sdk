@@ -13,10 +13,15 @@ from pyromind_common.platform.evaluation_html import (
 from pyromind_runtime.application.baseline_reports import (
     BaselineReports,
     LayoutConflict,
+    _binding,
     report_layout,
 )
 from pyromind_runtime.domain.context import RequestContext
-from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBaseline
+from pyromind_runtime.domain.preparation import (
+    BaselineInputs,
+    BaselineReportReceipt,
+    PreparationBaseline,
+)
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
@@ -89,6 +94,29 @@ async def browser_receipt(cid, context, candidate, manual):
         "sample_count": len(candidate.records),
         "sha256": {"hosted": hashlib.sha256(candidate.hosted.encode()).hexdigest()},
     }
+
+
+async def test_old_viewer_refreshes_only_the_live_report(baseline_files):
+    args, files = baseline_files
+    _, store, _, baseline, _ = args
+    old = files[REPORT] = b"old annotation viewer"
+    store.record_baseline_report(
+        baseline.cluster,
+        baseline.run_id,
+        BaselineReportReceipt(
+            binding=_binding(baseline, report_layout(baseline, store)),
+            sha256=hashlib.sha256(old).hexdigest(),
+            revision=0,
+            scored=False,
+        ),
+        0,
+        None,
+    )
+    service = BaselineReports(browser_receipt)
+    current = await service.document(*args, publish=False)
+    assert "bound answer" in current.html
+    archived = await service.document(*args, publish=False, historical=True)
+    assert archived.html.encode() == files[REPORT] == old
 
 
 async def test_workspace_layout_applies_on_read_without_publishing(baseline_files):

@@ -462,6 +462,7 @@ def _single_main_policy(policy):
     ("method", "init_outcome", "suspended"),
     [
         ("sft", "Succeeded", False),
+        ("evaluation_only", "Succeeded", False),
         ("rule_rl", "Succeeded", False),
         ("rubric_rl", "Succeeded", False),
         ("sft", "Failed", False),
@@ -480,6 +481,9 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
     same_turn,
     tmp_path,
 ):
+    report_only = method == "evaluation_only"
+    if report_only:
+        method = "sft"
     store, owner, policy = preparation_setup
     policy = _single_main_policy(policy).model_copy(
         update={
@@ -669,7 +673,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             task_id="task-123", run_id=run_id, source_path=args["source_path"]
         )
         receipt["purpose"] = (
-            "evaluation_only" if method == "rule_rl" else "training_plan"
+            "evaluation_only" if report_only or method == "rule_rl" else "training_plan"
         )
         receipt_path = f"/agent-runs/{scope}/prepare-init.json"
         out = f"/agent-runs/{scope}/baseline/{run_id}"
@@ -872,6 +876,24 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             if recovery:
                 await recovery
             assert store.get(owner).baseline.task_id == "task-123"
+            if report_only:
+                for _ in range(2):
+                    await runtime.get_preparation(scope, ctx)
+                    await runtime._resume_notifications(active, product)
+                assert isinstance(active.adapter, FakeAdapter)
+                notices = [
+                    n
+                    for _, n, _ in active.adapter.external_task_notifications
+                    if n.kind == "preparation_evidence"
+                ]
+                assert len(notices) == 1
+                notice = notices[0]
+                assert notice.task_id == f"preparation-evidence:{run_id}"
+                assert notice.trigger_turn and "evaluation only" in notice.hidden_text
+                assert "set_preparation_plan" not in notice.hidden_text
+                assert f"/workspace{out}/report.json" in notice.hidden_text
+                assert store.get(owner).planning_evidence() is None
+                return
         else:
             callback("task-123")
         await runtime.close()

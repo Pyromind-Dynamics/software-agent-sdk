@@ -24,6 +24,8 @@ from pyromind_common.platform.evaluation_jobs import (
         '<img src="https://example.com">',
         '<div data-eval="comparison" data-scale="0"></div>',
         '<div data-eval="comparison"></div>' * 2,
+        '<div data-eval="media"></div><div data-eval="comparison"></div>',
+        '<div data-eval="media"></div>',
         '<span data-eval="scores">100</span>',
         '<div data-eval="prediction"/>',
         "<section>没有样本绑定</section>",
@@ -76,7 +78,7 @@ def test_project_layout_uses_verified_data_in_local_and_hosted_reports():
     storage = Mock()
     storage.read.return_value = source
     fragment = (
-        '<h2>单据识别</h2><section class="columns">'
+        '<h2>单据识别</h2><div data-eval="media"></div><section class="columns">'
         '<div data-eval="reference"></div>'
         '<div data-eval="prediction"></div></section>'
     )

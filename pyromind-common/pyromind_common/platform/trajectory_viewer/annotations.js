@@ -98,13 +98,13 @@
     return node;
   }
 
-  function diagram(parent, src, index, columns, scale) {
+  function diagram(parent, src, index, columns = [], scale = 1000) {
     const tools = add(parent, "div", "ev-tools");
     const panel = add(parent, "div", "ev-scroll");
     const board = add(panel, "div", "ev-board");
     const image = add(board, "img");
     image.alt = "原图 " + (index + 1);
-    const svg = overlay(board, "svg", {
+    const svg = columns.length && overlay(board, "svg", {
       viewBox: "0 0 " + scale + " " + scale, preserveAspectRatio: "none", "aria-hidden": "true",
     });
     const layers = columns.map(col => {
@@ -120,7 +120,7 @@
       }
       return layer;
     });
-    const modes = ["原图", "标注 GT", "模型预测", "叠加"];
+    const modes = columns.length ? ["原图", "标注 GT", "模型预测", "叠加"] : [];
     const controls = modes.map((label, i) => button(tools, label, () => mode(i)));
     function mode(mask) {
       controls.forEach((btn, i) => btn.setAttribute("aria-pressed", i === mask));
@@ -150,7 +150,7 @@
     image.onerror = () => {
       tools.remove();
       panel.replaceChildren();
-      add(panel, "p", "", "原图不可用，仍可查看标记和原文。");
+      add(panel, "p", "", "原图不可用。");
     };
     image.onload = () => fit(zoom);
     if (safeImage(src)) image.src = src;
@@ -175,14 +175,26 @@
     };
   }
 
+  function media(parent, images) {
+    const grid = add(parent, "section", "columns");
+    const views = images.map((src, i) => {
+      const pane = add(grid, "div", "ev-pane");
+      if (images.length > 1) add(pane, "h3", "ev-note", "原图 " + (i + 1));
+      return diagram(pane, src, i);
+    });
+    return () => views.forEach(view => view.dispose());
+  }
+
   function draw(parent, {images = [], reference, prediction, pairs, lineTypes = [], scale, showPoints}) {
-    const boxes = Number.isFinite(scale) && scale > 0 && typeof reference === "string" &&
+    const explicitScale = Number.isFinite(scale) && scale > 0;
+    const boxes = explicitScale && typeof reference === "string" &&
       /^\s*\d+\.\s+[\w-]+\s+xyxy=\s*\[/.test(reference);
-    if (!Number.isFinite(scale) || scale <= 0) scale = 1000;
+    if (!explicitScale) scale = 1000;
     const columns = [reference, prediction].map((raw, i) => ({
       label: i ? "模型预测" : "标注 GT", cls: i ? "ev-pred" : "ev-gt",
       raw, items: parse(raw, lineTypes, scale, boxes),
     }));
+    if (!explicitScale && !lineTypes.length && !columns.some(col => col.items.size)) return null;
     const grid = add(parent, "section", "ev-grid");
     const left = add(grid, "section", "ev-pane");
     const right = add(grid, "section", "ev-pane");
@@ -255,5 +267,5 @@
     return () => diagrams.forEach(view => view.dispose());
   }
 
-  window.TrajAnnotations = {draw};
+  window.TrajAnnotations = {draw, media};
 })();
