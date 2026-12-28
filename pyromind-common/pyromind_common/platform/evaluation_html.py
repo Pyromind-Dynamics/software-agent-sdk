@@ -341,35 +341,44 @@ def render_evaluation(
         text = text.replace("<", r"\u003c")
         return f'<script type="application/json" id="{name}">{text}</script>'
 
-    scene = "examples/" + layout
-    css = "\n".join(
-        (VIEWER / path).read_text()
-        for path in (
-            "base/style.css",
-            "base/host.css",
-            scene + "/style.css",
-            "base/report.css",
-        )
-    )
     fragment = ""
-    additional_scripts = ()
-    if report_html and not placeholder:
-        fragment = (
-            '<template id="eval-layout">'
-            + validate_report_fragment(report_html)
-            + "</template>"
+    if placeholder:
+        # render.js ignores even platform-injected trajectories until publication.
+        # Keep its asset bridge, but omit the unused scene and layout bundles.
+        css = (
+            "body{margin:0;background:#0b0f17;color:#e6edf7;font:14px system-ui}"
+            ".eval-report{max-width:1460px;margin:auto;padding:clamp(12px,2.5vw,28px)}"
         )
-        additional_scripts = ("annotations.js", "presentation.js")
-    js = "\n".join(
-        (VIEWER / path).read_text()
-        for path in (
-            *SCRIPTS,
-            scene + "/scene.js",
-            "pcb-prediction.js",
-            *additional_scripts,
-            "render.js",
+        js = (VIEWER / "render.js").read_text()
+    else:
+        scene = "examples/" + layout
+        css = "\n".join(
+            (VIEWER / path).read_text()
+            for path in (
+                "base/style.css",
+                "base/host.css",
+                scene + "/style.css",
+                "base/report.css",
+            )
         )
-    )
+        additional_scripts = ()
+        if report_html:
+            fragment = (
+                '<template id="eval-layout">'
+                + validate_report_fragment(report_html)
+                + "</template>"
+            )
+            additional_scripts = ("annotations.js", "presentation.js")
+        js = "\n".join(
+            (VIEWER / path).read_text()
+            for path in (
+                *SCRIPTS,
+                scene + "/scene.js",
+                "pcb-prediction.js",
+                *additional_scripts,
+                "render.js",
+            )
+        )
     html = (
         '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'

@@ -73,6 +73,10 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
       }
       return;
     }
+    if (messages.at(-1)?.role === "user" && JSON.stringify(messages.at(-1)?.content).includes("Review.")) {
+      sendToolCall(response, "read", {path: "public_data/diagnosis.txt"}, "read-diagnosis");
+      return;
+    }
     sendText(response, "Main reviewed the diagnosis.");
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -153,7 +157,7 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   const childOf = (name: string, parent: typeof callbackSpan) => {
     const span = spans.find(span => span.name === name && span.parentSpanId === parent.spanId);
     assert.ok(span, `${name} was not exported under ${parent.name}`);
-    assert.equal(span.traceId, callbackSpan.traceId);
+    assert.equal(span.traceId, parent.traceId);
     return span;
   };
   const kafka = childOf("Train · Persist Kafka Callback", callbackSpan);
@@ -161,10 +165,18 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   const dispatch = childOf("Train · Diagnose Platform Failure", callbackSpan);
   const child = childOf("Train · Investigate Failure", dispatch);
   childOf("Train · Diagnose Workflow Decision", child);
-  childOf("Train · Diagnose Workflow", child);
+  const attr = (span: typeof callbackSpan, key: string) =>
+    (span.attributes as Array<{key: string; value: {stringValue?: string}}>)
+      .find(entry => entry.key === "langfuse.observation." + key)?.value.stringValue;
+  const inspection = childOf("inspect_workflow_task", child);
+  assert.equal(attr(dispatch, "type"), "span");
+  assert.equal(attr(inspection, "type"), "tool");
+  assert.equal(attr(inspection, "metadata.tool_name"), inspection.name);
+  assert.equal(attr(inspection, "metadata.action"), "Train · Diagnose Workflow");
   childOf("Train · Compose Response", childOf("Train · Failure Callback Handler", callbackSpan));
 
   const parent = { trace_id: "a".repeat(32), parent_span_id: "b".repeat(16), stage_kind: "eval" };
+  await writeFile(join(root, "public_data/diagnosis.txt"), "Verified failure");
   await runtime.handle("prompt", {
     run_id: "parent-turn", content: [{type: "text", text: "Review."}], trace_context: parent,
   });
@@ -183,6 +195,12 @@ test("a failed workflow callback runs the read-only child before the Main Agent"
   const productChild = spans.find(span => span.parentSpanId === parent.parent_span_id);
   assert.equal(productChild?.name, "Eval · Main Conversation");
   assert.equal(productChild.traceId, parent.trace_id);
+  const read = childOf("read", productChild);
+  assert.equal(attr(read, "type"), "tool");
+  assert.equal(attr(read, "metadata.tool_name"), read.name);
+  const completed = events.find(event => event.kind === "tool.completed" && event.payload.tool_name === "read");
+  assert.equal(completed?.payload.observed_tool, read.name);
+  assert.match(attr(read, "input")!, /diagnosis\.txt/);
   for (const span of spans.filter(span => span.traceId === parent.trace_id)) {
     assert.doesNotMatch(JSON.stringify(span.attributes), /langfuse.trace.name/);
   }

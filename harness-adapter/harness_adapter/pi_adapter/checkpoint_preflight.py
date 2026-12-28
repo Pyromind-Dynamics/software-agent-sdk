@@ -18,6 +18,7 @@ from filelock import FileLock, Timeout
 
 from harness_adapter.pi_adapter.sandbox_workspace import RemoteSandboxWorkspace
 from pyromind_common.platform.evaluation_jobs import (
+    PREFLIGHT_VERSION_MISMATCH,
     InvalidEvaluationScript,
     digest,
     executable_evaluation_script,
@@ -142,6 +143,76 @@ def _waiting(reason: str, state: dict) -> dict:
     }
 
 
+def reopen_unsubmitted_preflight(
+    root: Path, watch: dict, criteria: dict, attempt: int, rejected_sha: str
+) -> bool:
+    """Consume one CPU repair, once, only for the exact unsubmitted candidate."""
+    key = preflight_key(watch, attempt)
+    file = root / f"{key}.json"
+    context = digest(json.dumps([key, criteria], sort_keys=True))
+    try:
+        with FileLock(str(file) + ".lock", timeout=0):
+            state = json.loads(file.read_bytes())
+            if (
+                not isinstance(state, dict)
+                or state.get("context") != context
+                or state.get("phase") != "preflight_ready"
+                or state.get("script_sha256") != rejected_sha
+                or state.get("frozen")
+                or state.get("version_repair")
+                or state.get("repair_round", 0) >= MAX_PREFLIGHT_REPAIRS
+            ):
+                return False
+            write_receipt(
+                file,
+                {
+                    "context": context,
+                    "phase": "repairing",
+                    "version_repair": True,
+                    "repair_round": state.get("repair_round", 0) + 1,
+                    "last_validation_error": PREFLIGHT_VERSION_MISMATCH,
+                    "failures": state.get("failures", {}),
+                    "validation_failures": state.get("validation_failures", 0) + 1,
+                },
+            )
+            return True
+    except (Timeout, ValueError, OSError):
+        return False
+
+
+def _previous_worker(
+    root: Path, watch: dict, criteria: dict, attempt: int, binding: dict
+) -> dict | None:
+    """A previous probe is a candidate, never proof of a successful platform Run."""
+    key = preflight_key(watch, attempt)
+    try:
+        previous = json.loads((root / f"{key}.json").read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    if not isinstance(previous, dict):
+        return None
+    script = previous.get("script")
+    old = previous.get("binding")
+    if (
+        previous.get("phase") != "preflight_ready"
+        or previous.get("context")
+        != digest(json.dumps([key, criteria], sort_keys=True))
+        or not isinstance(script, str)
+        or not script
+        or len(script.encode()) > 1024 * 1024
+        or digest(script) != previous.get("script_sha256")
+        or not isinstance(old, dict)
+        or {
+            k: v
+            for k, v in old.items()
+            if k not in {"ranking_order", "references_sha256"}
+        }
+        != binding
+    ):
+        return None
+    return previous
+
+
 async def prepare_checkpoint(
     root: Path,
     watch: dict,
@@ -153,6 +224,7 @@ async def prepare_checkpoint(
     previous_failure: str | None = None,
     *,
     on_repair: Callable[[int], Awaitable[None]] | None = None,
+    allow_worker_reuse: bool = False,
 ) -> dict:
     """Coalesce callback, polling and restart. A probe never creates a platform Job."""
     root.mkdir(parents=True, exist_ok=True)
@@ -250,6 +322,57 @@ async def prepare_checkpoint(
             if prepared is None:
                 return persist({"phase": "unsupported"})
             binding, evidence = prepared
+            # Only a version mismatch with no platform side effects can reuse
+            # an earlier worker. Re-read inputs and probe the exact bytes on CPU.
+            if (
+                attempt > 1
+                and allow_worker_reuse
+                and previous_failure == PREFLIGHT_VERSION_MISMATCH
+                and not state.get("candidate")
+                and not state.get("repair_round")
+                and not state.get("reuse_rejected")
+                and (
+                    old := _previous_worker(root, watch, criteria, attempt - 1, binding)
+                )
+            ):
+                try:
+                    proof = await asyncio.to_thread(
+                        probe_scorer,
+                        await get_workspace(),
+                        old["script"],
+                        binding["expected_sample_count"],
+                    )
+                except InvalidEvaluationScript:
+                    proof = {}
+                if proof and all(
+                    proof[key] == old["binding"].get(key)
+                    for key in ("references_sha256", "ranking_order")
+                ):
+                    state.clear()
+                    return persist(
+                        {
+                            "context": context_hash,
+                            "failures": {},
+                            "phase": "preflight_ready",
+                            "reused_attempt": attempt - 1,
+                            "binding": old["binding"],
+                            "script": old["script"],
+                            "script_sha256": old["script_sha256"],
+                            "ready_at": time.time(),
+                            "validation_failures": 0,
+                            **{
+                                k: proof[k]
+                                for k in (
+                                    "sample_count",
+                                    "probe_count",
+                                    "cli_count",
+                                    "preview_references_sha256",
+                                )
+                                if k in proof
+                            },
+                        }
+                    )
+                persist({"reuse_rejected": True})
             evidence.update(
                 kind="checkpoint",
                 preflight=True,

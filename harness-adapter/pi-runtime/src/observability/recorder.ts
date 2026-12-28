@@ -121,7 +121,7 @@ export class ObservationRecorder {
   generation?: LangfuseGeneration;
   startWorkflowCallback?: (notificationId: string, details: Record<string, unknown>, trace?: unknown) => WorkflowCallbackObservation;
   private readonly tools = new Map<string, LangfuseTool>();
-  private readonly toolActions = new Map<string, string>();
+  private readonly recordedToolNames = new Map<string, string>();
   private readonly hookChecks = new Map<string, unknown[]>();
   private readonly blockedCalls = new Set<string>();
   private readonly snapshotReads = new Set<string>();
@@ -155,7 +155,7 @@ export class ObservationRecorder {
     this.root = undefined;
     this.generation = undefined;
     this.tools.clear();
-    this.toolActions.clear();
+    this.recordedToolNames.clear();
     this.hookChecks.clear();
     this.blockedCalls.clear();
     this.snapshotReads.clear();
@@ -202,20 +202,20 @@ export class ObservationRecorder {
     } }));
   }
 
-  toolStarted(id: string, tool: LangfuseTool, action?: string): void {
+  toolStarted(id: string, tool: LangfuseTool, name?: string): void {
     this.tools.set(id, tool);
-    this.toolActions.delete(id);
+    this.recordedToolNames.delete(id);
     // The extension and the product event subscriber consume the same end
-    // event in either order. Keep only the catalog label until the subscriber
+    // event in either order. Keep only the tool name until the subscriber
     // takes it, never tool arguments, outputs or a reference to the span.
-    if (this.echoMindProfile === "manager" && action && tool.otelSpan.isRecording()) {
-      this.toolActions.set(id, action);
+    if (this.echoMindProfile === "manager" && name && tool.otelSpan.isRecording()) {
+      this.recordedToolNames.set(id, name);
     }
   }
-  takeToolAction(id: string): string | undefined {
-    const action = this.toolActions.get(id);
-    this.toolActions.delete(id);
-    return action;
+  takeRecordedToolName(id: string): string | undefined {
+    const name = this.recordedToolNames.get(id);
+    this.recordedToolNames.delete(id);
+    return name;
   }
   toolEnded(id: string): void {
     const tool = this.tools.get(id);
@@ -484,7 +484,7 @@ export class ObservationRecorder {
     } }));
     this.generation = undefined;
     this.tools.clear();
-    this.toolActions.clear();
+    this.recordedToolNames.clear();
   }
 
   async flush(): Promise<void> {

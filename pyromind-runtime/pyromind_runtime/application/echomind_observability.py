@@ -318,14 +318,19 @@ def _emit(
     action: str,
     detail: ExecutionObservation,
     status: str = "completed",
+    *,
+    tool_name: str | None = None,
 ) -> None:
     run_id = uuid4().hex
+    label = f"{_STAGE_NAMES[stage]} · {action}"
+    if tool_name:
+        detail.inputs["action"] = label
     observer.start_named(
         conversation,
         run_id,
-        name=f"{_STAGE_NAMES[stage]} · {action}",
+        name=tool_name or label,
         stage_kind=stage,
-        activity_role="workflow_transition",
+        activity_role="workflow_tool" if tool_name else "workflow_transition",
         activity=detail,
     )
     observer.finish(conversation, run_id, status)
@@ -376,8 +381,17 @@ class WorkflowBindings:
 
     tasks: dict[str, ObservationGroup] = field(default_factory=dict)
     baseline_callback: tuple[str, ObservationGroup] | None = None
+    project_start: tuple[str, ObservationGroup] | None = None
 
     def bind_plan(self, project: ProjectView | None) -> None:
+        if self.project_start:
+            _, entry = self.project_start
+            if (
+                not project
+                or project.project_id != entry.scope
+                or project.plan_sequence != entry.plan_sequence
+            ):
+                self.project_start = None
         if not project:
             self.tasks.clear()
             return
@@ -433,7 +447,10 @@ class WorkflowBindings:
 
 
 def _operation_group(
-    snapshot: ConversationSnapshot, op: TimelineOperation, stage: str
+    snapshot: ConversationSnapshot,
+    op: TimelineOperation,
+    stage: str,
+    callback: ObservationGroup | None,
 ) -> ObservationGroup | None:
     args = op.arguments if isinstance(op.arguments, dict) else {}
     details = op.details if isinstance(op.details, dict) else {}
@@ -463,6 +480,8 @@ def _operation_group(
             or (run.platform_task_id and args.get("task_id") == run.platform_task_id)
         ):
             return _execution_group(run)
+    if callback and callback.stage_kind == stage and op.name != "record_plan_task":
+        return callback
     # A single active stage can supply the context for tools without a task ID.
     # Never put work from a new plan into an old, still-open stage.
     if op.name != "record_plan_task" and matches:
@@ -487,7 +506,11 @@ def _operation_observation(
 ) -> tuple[str, str, ExecutionObservation] | None:
     args = op.arguments if isinstance(op.arguments, dict) else {}
     details = op.details if isinstance(op.details, dict) else {}
-    stage = _operation_stage(snapshot, op)
+    # During project_start the queue may still be the only evidence of
+    # the entry stage. Use the exact callback binding, never another turn.
+    entry = bindings.project_start if bindings else None
+    callback = entry[1] if entry and entry[0] == op.task_id else None
+    stage = callback.stage_kind if callback else _operation_stage(snapshot, op)
     inputs: JsonObject = {}
     outputs: JsonObject = {"outcome": op.status}
     if op.name == "ask_user":
@@ -596,7 +619,12 @@ def _operation_observation(
         "review_iteration_reward",
         "review_iteration_reward_cases",
     }:
-        stage, action = "reward", "Review Scoring Examples"
+        stage = "reward"
+        action = (
+            "Review Scored Examples"
+            if op.name == "review_reward_cases"
+            else "Review Iteration Examples"
+        )
     elif op.name == "terminal":
         command = args.get("command")
         if not isinstance(command, str):
@@ -626,7 +654,7 @@ def _operation_observation(
         elif re.search(r"\bstage_prediction_init\s*\(", source):
             stage, action = "init", "Build Evaluation Workflow"
         elif re.search(r"\bstage_iteration_score\s*\(", source):
-            stage, action = "reward", "Build Scoring Workflow"
+            stage, action = "reward", "Build Evaluation Workflow"
         else:
             return None
         if type(details.get("exitCode")) is int:
@@ -638,7 +666,7 @@ def _operation_observation(
         for key in ("queue", "execute", "sdk_environment", "command", "host_total"):
             if type(value := timings.get(key)) is int and value >= 0:
                 outputs[f"{key}_ms"] = value
-    group = _operation_group(snapshot, op, stage)
+    group = _operation_group(snapshot, op, stage, callback)
     if not group and bindings:
         group = bindings.resolve(op, stage, snapshot)
         if group and op.name == "record_plan_task":
@@ -676,6 +704,20 @@ def observe_workflow(
             enabled = [
                 s for s in project.plan.stages if s.enabled and not s.placeholder
             ]
+            entry = preparation.entry_task if preparation else None
+            group = next(
+                (
+                    ObservationGroup(
+                        stage.kind, project.project_id, stage.id, project.plan_sequence
+                    )
+                    for stage in enabled
+                    if entry
+                    and stage.id == entry.stage_id
+                    and stage.kind
+                    and stage.kind in _STAGE_NAMES
+                ),
+                None,
+            )
             _emit(
                 observer,
                 conversation,
@@ -693,6 +735,7 @@ def observe_workflow(
                         "task_count": len(project.plan.tasks),
                         "approval": "confirmed",
                     },
+                    group=group,
                 ),
             )
         elif preparation and preparation.baseline:
@@ -738,14 +781,16 @@ def observe_workflow(
             )
             if op and (observation := _operation_observation(snapshot, op, bindings)):
                 stage, action, info = observation
-                # A recording Pi TOOL already has the native parent, inputs,
-                # results and timings. Keep host fallback for missing traces,
-                # older runners and distinct workflow transitions.
-                if (
-                    event.payload.get("observed_tool")
-                    == f"{_STAGE_NAMES[stage]} · {action}"
-                ):
+                # Only the trusted completion envelope can claim a recording.
+                # Older runners sent an action label, whose stage may differ
+                # while the entry task is still queued in the product snapshot.
+                marker = event.payload.get("observed_tool")
+                if marker == op.name or (marker == "bash" and op.name == "terminal"):
                     return
+                if isinstance(marker, str):
+                    prefix, _, recorded = marker.partition(" · ")
+                    if prefix in _STAGE_NAMES.values() and recorded == action:
+                        return
                 failed = op.status == "failed" or info.outputs.get("valid") is False
                 _emit(
                     observer,
@@ -754,6 +799,7 @@ def observe_workflow(
                     action,
                     info,
                     "error" if failed else "completed",
+                    tool_name=None if marker else op.name,
                 )
         elif (
             event

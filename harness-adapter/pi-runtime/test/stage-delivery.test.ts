@@ -418,7 +418,12 @@ for (const nested of [false, true]) test(
   const attribute = (span: any, key: string) =>
     span.attributes.find((entry: any) => entry.key === key)?.value;
   for (const span of spans) {
-    assert.match(span.name, /^Dataset · [A-Z][A-Za-z ]+$/);
+    if (attribute(span, "langfuse.observation.type")?.stringValue === "tool") {
+      assert.equal(span.name, attribute(span, "langfuse.observation.metadata.tool_name")?.stringValue);
+      assert.match(attribute(span, "langfuse.observation.metadata.action")?.stringValue, /^Dataset · /);
+    } else {
+      assert.match(span.name, /^Dataset · [A-Z][A-Za-z ]+$/);
+    }
     assert.equal(attribute(span, "langfuse.trace.name")?.stringValue, nested ? workflowName : report.name);
     assert.equal(attribute(span, "langfuse.trace.metadata.stage_kind")?.stringValue, nested ? undefined : "dataset");
     if (nested) {
@@ -491,7 +496,7 @@ for (const nested of [false, true]) test(
       assert.equal(attempt.name, `${phase.name} Attempt`);
       const children = spans.filter(span => span.parentSpanId === attempt.spanId);
       const generations = children.filter(span => span.name === (phase.name === "Dataset · Report Delivery" ? "Dataset · Draft Report" : "Dataset · Analyze Results"));
-      const tools = children.filter(span => ["Dataset · Read Report Evidence", "Dataset · Submit Report"].includes(span.name));
+      const tools = children.filter(span => attribute(span, "langfuse.observation.type")?.stringValue === "tool");
       assert.equal(generations.length, phase.name === "Dataset · Report Delivery" ? 3 : 1);
       assert.equal(tools.length, phase.name === "Dataset · Report Delivery" ? 3 : 0);
       for (const generation of generations) {
@@ -511,7 +516,7 @@ for (const nested of [false, true]) test(
       assert.equal(attribute(attempt, "langfuse.observation.metadata.evidence_key").stringValue, evidenceKey);
       assert.equal(io(attempt, "input").evidence.project_id, "stage-project");
       if (phase.name === "Dataset · Report Delivery") {
-        const read = tools.find(span => span.name === "Dataset · Read Report Evidence");
+        const read = tools.find(span => span.name === "read_evidence");
         assert.equal(io(read, "input").offset, 24);
         const readOutput = io(read, "output");
         assert.equal(readOutput._stage_observation, undefined);
@@ -524,7 +529,8 @@ for (const nested of [false, true]) test(
           assert.match(readOutput.text, /verified source rows/);
           assert.equal(Number(bytes.intValue ?? bytes.doubleValue ?? bytes.stringValue), 36);
         }
-        const submissions = tools.filter(span => span.name === "Dataset · Submit Report");
+        const submissions = tools.filter(span => span.name === "submit_report");
+        assert.equal(submissions.length, 2);
         assert.ok(submissions.every(span => io(span, "input").report.summary === "Verified metrics"));
         assert.ok(submissions.some(span => io(span, "output").field === "files"));
         assert.ok(submissions.some(span => io(span, "output").accepted === true));
@@ -563,10 +569,35 @@ for (const nested of [false, true]) test(
   assert.ok(!exported.includes(modelSecret));
   assert.ok(!exported.includes("separate-test-authorization"));
 
-  const comparison = runRunner();
   const evaluation = "Eval · Evaluation Workflow";
+  if (nested) {
+    const draft = runRunner();
+    const events = createInterface({ input: draft.stdout })[Symbol.asyncIterator]();
+    const { start_ms, end_ms } = host;
+    draft.stdin.end(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "draft",
+      params: { mode: "stage_report_observations", ...evidence, conversation_id: "stage-observation-test",
+        trace_id: randomBytes(16).toString("hex"), span_id: randomBytes(8).toString("hex"),
+        parent_span_id: parentId, trace_name: evaluation,
+        phases: [{ name: "Analysis", role: "checkpoint_summary", span_id: randomBytes(8).toString("hex"),
+          start_ms, end_ms, runners: [], outcomes: [{ outcome: "completed" }], steps: [
+            { name: "checkpoint.draft", start_ms, end_ms, output: { outcome: "drafted", candidate_count: 4 } },
+          ] }],
+      },
+    }) + "\n");
+    assert.equal(JSON.parse((await events.next()).value).result.flushed, true);
+    await events.return?.();
+    const draftSpans = batches.flatMap(body => JSON.parse(body).resourceSpans.flatMap((resource: any) =>
+      resource.scopeSpans.flatMap((scope: any) => scope.spans)));
+    const draftRoot = draftSpans.find(span => span.name === "Eval · Checkpoint Comparison Draft");
+    assert.equal(draftRoot.parentSpanId, parentId);
+    assert.equal(io(draftRoot, "output").selected_step, undefined);
+    assert.equal(io(draftRoot, "output").report_type, "checkpoint_draft");
+    const analysis = draftSpans.find(span => span.name === "Eval · Draft Checkpoint Analysis");
+    assert.equal(io(analysis, "output").candidate_count, 4);
+  }
+  const comparison = runRunner();
   const lines = createInterface({ input: comparison.stdout })[Symbol.asyncIterator]();
-  const selected = { selected_step: 396, candidate_count: 6, failed_step_count: 0 };
+  const selected = { selected_step: 396, candidate_count: 6, failed_step_count: 0, draft_used: true };
   const { start_ms, end_ms } = host;
   comparison.stdin.end(JSON.stringify({ protocolVersion: 2, type: "request", method: "start", requestId: "compare",
     params: { mode: "stage_report_observations", ...evidence, conversation_id: "stage-observation-test",

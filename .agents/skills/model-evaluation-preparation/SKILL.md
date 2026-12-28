@@ -32,6 +32,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
    Init 采用 [Eval 报告展示约定](../inference-evaluation/references/checkpoint-report.md)，优先复用项目布局或内置模板，缺少合适布局才编写。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
    `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
+   `stage_prediction_init` 返回字典。只需打印一次，按键读取 `result["workflow_path"]`、`result["name"]` 和 `result["replay_declaration_path"]`。若路径已经打印，直接沿用这份工作流，无需重新暂存。
 
 新建预测 Init 时，stage_prediction_init 对单卡 H20、挂载的非量化小型 Qwen3-VL 稠密模型检查输入。显式图片列至少 128 行、系统和用户文本一致、每行图片数量与对应尺寸一致，且实测输入加最大输出不超过 4096 token 时，默认用 8 路请求。其他情况按原配置，默认 4 路。已传 generation 则不自动调整。workers 表示单个模型服务的请求并发，后续 checkpoint 复用 Init 的值。不能为提速降低输出长度、减少样本或改动已冻结的协议。
 

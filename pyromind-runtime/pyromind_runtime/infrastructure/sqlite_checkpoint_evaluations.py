@@ -11,10 +11,12 @@ from time import time
 from uuid import uuid4
 
 from pyromind_common.platform.evaluation_jobs import (
+    has_submission_evidence,
     rank_checkpoint_reports,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.ports.checkpoint_evaluations import (
+    CheckpointPreparationFailure,
     CheckpointSummaryClaim,
     current_eval_claim,
 )
@@ -111,6 +113,8 @@ class CheckpointEvaluations:
 
     def register(
         self,
+        preparation_failure: CheckpointPreparationFailure | None = None,
+        /,
         *,
         owner: str,
         conversation: str,
@@ -124,6 +128,10 @@ class CheckpointEvaluations:
         attempt: int,
         config: dict,
     ) -> tuple[str, str]:
+        if preparation_failure and (
+            kind != "checkpoint" or step is None or attempt != 1
+        ):
+            raise ValueError("Preparation failures require an initial checkpoint")
         scope = (conversation, project, route, training_run, node, kind)
         keys = (
             "conversation=? AND project=? AND route=? AND training_run=? "
@@ -138,7 +146,18 @@ class CheckpointEvaluations:
                 (*scope, checkpoint, attempt),
             ).fetchone()
             if row:
-                if row["owner"] != owner or row["config"] != payload:
+                # A late failed scan only knows the checkpoint directory, never
+                # the merged model path already bound by a successful scan.
+                stale_failure = (
+                    preparation_failure
+                    and row["step"] == step
+                    and config.get("model_path") == checkpoint
+                    and {**json.loads(row["config"]), "model_path": checkpoint}
+                    == config
+                )
+                if row["owner"] != owner or (
+                    row["config"] != payload and not stale_failure
+                ):
                     raise ValueError(
                         "Evaluation attempt owner or configuration differs"
                     )
@@ -156,19 +175,21 @@ class CheckpointEvaluations:
                 receipt = json.loads(previous["receipt"])
                 if (
                     previous["status"] == "running"
-                    or receipt.get("run_id")
-                    or receipt.get("phase")
-                    in {
-                        "creating_job",
-                        "job_created",
-                        "creating_run",
-                        "waiting_report",
-                    }
+                    or has_submission_evidence(receipt)
+                    # The ledger may still say waiting while the owner of
+                    # this lease is sending the platform request.
+                    or db.execute(
+                        "SELECT 1 FROM eval_claim WHERE id=? AND expires>?",
+                        (previous["id"], time()),
+                    ).fetchone()
                 ):
                     raise ValueError(
                         f"Evaluation attempt {previous['attempt']} is still active; "
                         "continue that attempt before retrying"
                     )
+                # Fence off delayed callbacks from an expired claim in the
+                # same transaction that supersedes its attempt.
+                db.execute("DELETE FROM eval_claim WHERE id=?", (previous["id"],))
                 receipt.update(
                     phase="failed",
                     reason="superseded",
@@ -186,10 +207,19 @@ class CheckpointEvaluations:
             ).fetchone()
             worker = available["worker"] if available else uuid4().hex
             key = uuid4().hex
+            # A scanner failure must never be observable as claimable work.
+            receipt = {}
+            if preparation_failure:
+                receipt = {
+                    "phase": "failed",
+                    "failure_category": preparation_failure.category,
+                    "error": preparation_failure.error,
+                }
             db.execute(
                 "INSERT INTO eval_attempt (id,owner,conversation,project,route,"
                 "training_run,node,checkpoint,"
-                "step,kind,attempt,worker,config) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "step,kind,attempt,worker,config,status,receipt) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     key,
                     owner,
@@ -204,6 +234,8 @@ class CheckpointEvaluations:
                     attempt,
                     worker,
                     payload,
+                    "failed" if preparation_failure else "waiting",
+                    json.dumps(receipt, ensure_ascii=False),
                 ),
             )
             if kind == "checkpoint" and step is not None:
@@ -213,7 +245,8 @@ class CheckpointEvaluations:
                     "merge",
                     step,
                     1,
-                    "completed",
+                    "failed" if preparation_failure else "completed",
+                    preparation_failure.category if preparation_failure else None,
                 )
             return key, worker
 
@@ -358,6 +391,27 @@ class CheckpointEvaluations:
         phase = receipt.get("phase")
         failed = phase == "failed"
         run = receipt.get("run_id")
+        if receipt.get("preflight_reopened") is True:
+            # Count only the new CPU interval. Training can run for minutes
+            # between the successful probe and its invalidation at submission.
+            db.execute(
+                "UPDATE eval_progress SET status='waiting',reason=?,"
+                "started_at=?,ended_at=NULL WHERE owner=? AND conversation=? "
+                "AND project=? AND route=? AND training_run=? AND stage=? "
+                "AND step=-1 AND attempt=? AND phase='preflight' "
+                "AND status='completed' AND ended_at IS NOT NULL",
+                (receipt["reason"], time(), *scope, attempt),
+            )
+            # Binding was rejected before the platform write. A fresh submission
+            # interval starts only when the repaired scorer is dispatched.
+            db.execute(
+                "DELETE FROM eval_progress WHERE owner=? AND conversation=? "
+                "AND project=? AND route=? AND training_run=? AND stage=? "
+                "AND step=? AND attempt=? AND phase='submission' "
+                "AND ended_at IS NULL AND run_id IS NULL",
+                (*scope, step, attempt),
+            )
+            return
         if receipt.get("pilot_attempt_id") and not run:
             cls._progress(
                 db,
@@ -440,6 +494,18 @@ class CheckpointEvaluations:
                 ).fetchone()
             ):
                 return
+            if receipt.get("preflight_reopened") is True:
+                previous = db.execute(
+                    "SELECT receipt FROM eval_attempt WHERE id=?", (key,)
+                ).fetchone()
+                if (
+                    phase != "waiting_submission"
+                    or receipt.get("reason") != "preflight_in_progress"
+                    or has_submission_evidence(receipt)
+                    or not previous
+                    or has_submission_evidence(json.loads(previous["receipt"]))
+                ):
+                    return
             if phase == "failed" and not receipt.get("run_id"):
                 # Older failure callbacks omit the Run ID. Keep its identity for
                 # inspection and explicit repair without inheriting success flags.
@@ -770,6 +836,45 @@ class CheckpointEvaluations:
         with closing(self.connect()) as db, db:
             self._write_summary(db, self._summary_scope(watch), result)
 
+    def reserve_summary_draft(self, watch: dict, input_key: str) -> bool:
+        """Charge the first model call without owning the publication lease.
+
+        A draft cannot supersede a publisher, write a summary or prevent the
+        normal claim after a restart. Only the reservation survives a crash.
+        """
+        scope = json.dumps(self._summary_scope(watch))
+        with closing(self.connect()) as db, db:
+            return bool(
+                db.execute(
+                    "INSERT INTO eval_summary_execution "
+                    "(scope,input_key,generation,observed_at_ns,lease_until,"
+                    "budget_until,attempts,is_current) VALUES(?,?,'draft',0,0,?,1,0) "
+                    "ON CONFLICT(scope,input_key) DO NOTHING",
+                    (scope, input_key, time() + 240),
+                ).rowcount
+            )
+
+    def cancel_unstarted_draft(self, watch: dict, input_key: str) -> None:
+        """Release only the unconsumed reservation, never a real generation."""
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "DELETE FROM eval_summary_execution WHERE scope=? AND input_key=? "
+                "AND generation='draft' AND is_current=0 AND attempts=1 "
+                "AND next_retry_at=0",
+                (json.dumps(self._summary_scope(watch)), input_key),
+            )
+
+    def defer_summary_draft(
+        self, watch: dict, input_key: str, not_before: float
+    ) -> None:
+        """Honor a provider's backoff even if the monitor restarts."""
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "UPDATE eval_summary_execution SET next_retry_at=max(next_retry_at,?) "
+                "WHERE scope=? AND input_key=? AND generation='draft' AND is_current=0",
+                (not_before, json.dumps(self._summary_scope(watch)), input_key),
+            )
+
     def claim_summary(
         self, watch: dict, input_key: str, observed_at_ns: int
     ) -> CheckpointSummaryClaim | None:
@@ -788,13 +893,16 @@ class CheckpointEvaluations:
                 "SELECT * FROM eval_summary_execution WHERE scope=? AND input_key=?",
                 (scope, input_key),
             ).fetchone()
+            draft = previous is not None and previous["generation"] == "draft"
             if previous:
                 if (
                     previous["terminal"]
                     or max(previous["lease_until"], previous["next_retry_at"]) > now
                 ):
                     return None
-                if previous["attempts"] >= 2 or previous["budget_until"] <= now:
+                if not draft and (
+                    previous["attempts"] >= 2 or previous["budget_until"] <= now
+                ):
                     db.execute(
                         "UPDATE eval_summary_execution SET terminal=1 "
                         "WHERE scope=? AND input_key=?",
@@ -810,7 +918,9 @@ class CheckpointEvaluations:
                             },
                         )
                     return None
-            budget = previous["budget_until"] if previous else now + 240
+            # Waiting for the HTML publisher must not consume the final
+            # attempt's deadline. The draft already counts as attempt one.
+            budget = previous["budget_until"] if previous and not draft else now + 240
             db.execute(
                 "UPDATE eval_summary_execution SET is_current=0 "
                 "WHERE scope=? AND is_current=1",
@@ -823,17 +933,20 @@ class CheckpointEvaluations:
                 "VALUES(?,?,?,?,?,?,1) ON CONFLICT(scope,input_key) DO UPDATE SET "
                 "generation=excluded.generation,"
                 "observed_at_ns=excluded.observed_at_ns, "
+                "budget_until=excluded.budget_until,"
                 "lease_until=excluded.lease_until, is_current=1",
                 (
                     scope,
                     input_key,
                     generation,
                     observed_at_ns,
-                    min(now + 30, budget),
+                    # Adopting a draft skips reserve_summary_attempt. Allow
+                    # the same materialization window as a regular analysis.
+                    min(now + (205 if draft else 30), budget),
                     budget,
                 ),
             )
-        return CheckpointSummaryClaim(input_key, generation, budget)
+        return CheckpointSummaryClaim(input_key, generation, budget, draft)
 
     def reserve_summary_attempt(
         self, watch: dict, claim: CheckpointSummaryClaim, model_deadline_ms: int
@@ -883,6 +996,38 @@ class CheckpointEvaluations:
             ).rowcount
         return bool(updated)
 
+    @classmethod
+    def _reports_still_current(
+        cls, db: sqlite3.Connection, watch: dict, reports: list[dict]
+    ) -> bool:
+        """Fence late validation failures, new checkpoints and superseding attempts."""
+        scope = cls._summary_scope(watch)
+        steps = {
+            row["step"]
+            for row in db.execute(
+                "SELECT step FROM eval_watch_step WHERE owner=? AND conversation=? "
+                "AND project=? AND route=? AND training_run=? AND stage=?",
+                scope,
+            )
+        }
+        expected = {r["step"]: (r["attempt_id"], "completed") for r in reports}
+        if not steps <= expected.keys():
+            return False
+        # Completed receipts are immutable except presentation updates and
+        # explicit revocation. Alias counters are independent; use row order.
+        nodes = {scope[-1], *watch["config"].get("node_aliases", [])}
+        latest = {
+            row["step"]: (row["id"], row["status"])
+            for row in db.execute(
+                "SELECT id,step,node,status FROM eval_attempt WHERE owner=? "
+                "AND conversation=? AND project=? AND route=? AND training_run=? "
+                "AND kind='checkpoint' ORDER BY rowid",
+                scope[:-1],
+            )
+            if row["node"] in nodes
+        }
+        return latest == expected
+
     def finish_summary(
         self, watch: dict, claim: CheckpointSummaryClaim, result: dict
     ) -> bool:
@@ -896,5 +1041,12 @@ class CheckpointEvaluations:
                 (json.dumps(watch_scope), claim.input_key, claim.generation, time()),
             ).rowcount
             if updated:
+                if (
+                    not result.get("error")
+                    and result.get("reports")
+                    and watch["config"].get("managed")
+                    and not self._reports_still_current(db, watch, result["reports"])
+                ):
+                    return False
                 self._write_summary(db, watch_scope, result)
         return bool(updated)

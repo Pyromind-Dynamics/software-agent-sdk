@@ -886,8 +886,12 @@ async def test_checkpoint_tree_coalesces_polling_and_links_browsers_and_comparis
         },
         "envelope_timings_ms": {"submit_to_worker": 21000, "secret": 120},
         "platform_timings_ms": {
+            "created_to_start": 500,
+            "start_to_node_18": 1200,
             "node_18": 16500,
+            "node_18_to_10": 3400,
             "node_10": 14900,
+            "node_10_to_finish": 700,
             "private": 69,
             "task": True,
         },
@@ -1056,8 +1060,12 @@ async def test_checkpoint_tree_coalesces_polling_and_links_browsers_and_comparis
                 }
                 assert data["envelope_timings_ms"] == {"submit_to_worker": 21000}
                 assert data["platform_timings_ms"] == {
+                    "created_to_start": 500,
+                    "start_to_node_18": 1200,
                     "node_18": 16500,
+                    "node_18_to_10": 3400,
                     "node_10": 14900,
+                    "node_10_to_finish": 700,
                 }
         assert owners == ["Eval · Platform Submission", "Eval · Report Publication"]
     finally:
@@ -1116,6 +1124,39 @@ def test_execution_breakdown_is_numeric_and_scoped_to_one_verified_run():
         "worker_end_to_completion_observed": 20200,
     }
     assert "execution_breakdown_ms" not in event
+    studio = {
+        "task": 293000,
+        "created_to_start": 2000,
+        "start_to_node_18": 3000,
+        "node_18": 191000,
+        "node_18_to_10": 10000,
+        "node_10": 83000,
+        "node_10_to_finish": 6000,
+    }
+    data = {**receipt, "platform_timings_ms": {**studio, "private": 42}}
+    measured, *other_runs = checkpoint_progress_with_timings(
+        [event, *others], [{**row, "receipt": data}]
+    )
+    assert measured == {**first, "platform_timings_ms": studio}
+    assert other_runs == others
+    # Studio timestamps remain meaningful without a usable worker clock.
+    older = {
+        "task": 293000,
+        "node_18": 191000,
+        "node_18_to_10": 10000,
+        "node_10": 83000,
+    }
+    legacy = {"run_id": 8, "scoring_verified": True, "platform_timings_ms": older}
+    [only] = checkpoint_progress_with_timings([event], [{**row, "receipt": legacy}])
+    assert only == {**event, "platform_timings_ms": older}
+    for invalid in (
+        {"scoring_verified": False},
+        {"platform_timings_ms": {**studio, "task": True}},
+        {"platform_timings_ms": {**studio, "task": 292999}},
+        {"platform_timings_ms": {**studio, "node_18_to_10": 1}},
+    ):
+        bad = {**row, "receipt": {**legacy, **invalid}}
+        assert checkpoint_progress_with_timings([event], [bad]) == [event]
     for gap in (0, 5800, 20200, 20201, -1, "private", True):
         enriched = {
             **receipt,
@@ -1138,3 +1179,34 @@ def test_execution_breakdown_is_numeric_and_scoped_to_one_verified_run():
     ]:
         changed = {**row, "receipt": {**receipt, **patch}}
         assert checkpoint_progress_with_timings([event], [changed]) == [event]
+
+
+def test_summary_draft_never_blocks_publication_after_a_restart(tmp_path, monkeypatch):
+    from pyromind_runtime.infrastructure import sqlite_checkpoint_evaluations as sqlite
+
+    watch = {
+        "owner": "owner",
+        "conversation": "conversation",
+        "project": "project",
+        "route": "route",
+        "training_run": "run",
+        "config": {"node_id": "eval"},
+    }
+    first = sqlite.CheckpointEvaluations(tmp_path)
+    second = sqlite.CheckpointEvaluations(tmp_path)
+    now = 1000.0
+    monkeypatch.setattr(sqlite, "time", lambda: now)
+    current = first.claim_summary(watch, "prior", 1)
+    assert current
+    assert second.reserve_summary_draft(watch, "pending")
+    assert not first.reserve_summary_draft(watch, "pending")
+    assert first.finish_summary(watch, current, {"selected_step": 1})
+    now += 500
+    final = second.claim_summary(watch, "pending", 2)
+    assert final and final.draft_reserved
+    assert second.summary(watch) == {"selected_step": 1}
+    assert first.claim_summary(watch, "pending", 3) is None
+    assert second.reserve_summary_attempt(watch, final, 180_000) == 2
+    assert second.reserve_summary_attempt(watch, final, 5_000) is None
+    assert second.finish_summary(watch, final, {"selected_step": 2})
+    assert not first.reserve_summary_draft(watch, "pending")

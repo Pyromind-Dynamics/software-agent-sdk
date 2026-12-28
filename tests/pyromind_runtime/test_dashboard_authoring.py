@@ -203,6 +203,119 @@ async def test_presentation_feedback_repairs_before_publishing(authoring):
 
 
 @pytest.mark.parametrize(
+    ("arguments", "reason", "hint"),
+    [
+        (
+            {"html": "<body>private-content</body>"},
+            "missing document elements (html, head, script)",
+            "inline script",
+        ),
+        (
+            {"html": HTML.replace("pyromind.", "privateAlias.")},
+            "No direct pyromind SDK reference",
+            "pyromind.getContext()",
+        ),
+        (
+            {"html": HTML.replace("<head>", "<head>\n<link href='private.css'>")},
+            "forbidden link element on line 2",
+            "inline style",
+        ),
+        (
+            {"html": HTML.replace("<body>", "<body><form id='private'></form>")},
+            "forbidden form element",
+            "read-only controls",
+        ),
+        (
+            {"html": HTML.replace("<body>", "<body>\n<private-tag src='private.js'>")},
+            "non-local src from the element starting on line 2",
+            "Inline the resource",
+        ),
+        (
+            {
+                "html": HTML.replace(
+                    "<body>", "<body><a href='https://private.example'>"
+                )
+            },
+            "non-local href",
+            "same-document fragment",
+        ),
+        (
+            {"html": HTML, "metrics": [{"key": "private", "title": "private"}] * 2},
+            "Duplicate Train metric keys",
+            "remove repeated entries",
+        ),
+    ],
+)
+async def test_invalid_html_reports_only_the_repair_on_each_attempt(
+    authoring, arguments, reason, hint
+):
+    old = _existing_template(authoring)
+    rejected = []
+
+    async def execute(conversation_id, evidence, context, tool):
+        assert evidence["registration_attempts_remaining"] == 3 - len(rejected)
+        if rejected:
+            assert evidence["registration_feedback"] == rejected[-1]
+        rejected.append(await tool("register_dashboard", arguments))
+
+    authoring.execute.side_effect = execute
+    job = await authoring.service.request(
+        "c", authoring.query, context=authoring.context
+    )
+    result = await _settled(authoring, job)
+    assert result.status == "failed"
+    assert result.error_code == "registration_attempts_exhausted"
+    assert result.attempts == len(rejected) == 3
+    (issue,) = result.presentation_issues
+    assert issue.startswith("invalid_html:") and reason in issue and hint in issue
+    for response in rejected:
+        assert response["error_code"] == "invalid_presentation"
+        assert response["presentation_issues"] == [issue]
+        assert not response["accepted"]
+    for sensitive in ("private", "https://", "<body>", "<script>"):
+        assert sensitive not in json.dumps(rejected) + result.model_dump_json()
+    assert authoring.view.template == old
+    authoring.register.assert_not_awaited()
+    await authoring.service.stop()
+
+
+@pytest.mark.parametrize("unknown_error", [True, False])
+async def test_html_error_stays_private_and_repair_can_publish(
+    authoring, monkeypatch, unknown_error
+):
+    old = _existing_template(authoring)
+    feedback = []
+
+    def validate(scope, request):
+        if unknown_error and not feedback:
+            raise ValueError("private validation failure https://private.example")
+        return validated_template(scope, request)
+
+    monkeypatch.setattr(
+        "pyromind_runtime.application.dashboard_authoring.validated_template", validate
+    )
+
+    async def execute(conversation_id, evidence, context, tool):
+        assert authoring.view.template == old
+        page = HTML if feedback else HTML.replace("pyromind.", "privateAlias.")
+        feedback.append(await tool("register_dashboard", {"html": page}))
+
+    authoring.execute.side_effect = execute
+    job = await authoring.service.request(
+        "c", authoring.query, context=authoring.context
+    )
+    result = await _settled(authoring, job)
+    assert result.status == "succeeded" and result.attempts == 2
+    assert feedback[0]["presentation_issues"][0].startswith("invalid_html:")
+    if not unknown_error:
+        assert "pyromind.getContext()" in feedback[0]["presentation_issues"][0]
+    assert "private" not in json.dumps(feedback[0])
+    assert not result.presentation_issues
+    authoring.register.assert_awaited_once()
+    await authoring.service.stop()
+
+
+@pytest.mark.parametrize(
     "arguments", [{"html": BAD_HTML}, {"html": HTML, "run_id": "x"}]
 )
 async def test_invalid_presentation_keeps_old_template_with_three_attempts(

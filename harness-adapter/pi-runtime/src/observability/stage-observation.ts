@@ -39,6 +39,7 @@ const reportSteps = new Map<string, string>([
   ["analysis.lookup_reusable", "Find Reusable Analysis"],
   ["analysis.retry_wait", "Analysis Retry Wait"],
   ["analysis.publish_result", "Publish Analysis Results"],
+  ["checkpoint.draft", "Draft Checkpoint Analysis"],
   ["checkpoint.claim", "Reserve Checkpoint Comparison"],
   ["checkpoint.retry_wait", "Comparison Retry Wait"],
   ["checkpoint.publish", "Publish Checkpoint Comparison"],
@@ -293,7 +294,11 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
   });
   const timingScope = phases.every(phase => phase.outcomes.length > 0) ? "business"
     : phases.some(phase => phase.outcomes.length > 0) ? "partial" : "runner";
-  const label = reportLabel(phases[0].role, request.stage_id);
+  const base = reportLabel(phases[0].role, request.stage_id);
+  const isDraft = phases[0].role === "checkpoint_summary" &&
+    phases[0].steps.some(step => step.name === "checkpoint.draft") &&
+    !phases[0].steps.some(step => step.name === "checkpoint.publish");
+  const label = isDraft ? { ...base, name: stageName("eval", "Checkpoint Comparison Draft") } : base;
   const group = { ...groupInput, stage_kind: label.stage_kind, timing_scope: timingScope };
   const spanIds = [root.spanId, ...phases.map(phase => phase.spanId)];
   const idGenerator = new RandomIdGenerator();
@@ -471,6 +476,7 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
     if (phases[0].role === "checkpoint_summary" && isRecord(lastOutcome) && lastOutcome.outcome === "completed") {
       const result = phases[0].steps.findLast(step => step.name === "checkpoint.publish")?.output;
       if (isRecord(result) && result.outcome === "completed") {
+        if (typeof result.draft_used === "boolean") selection.draft_used = result.draft_used;
         for (const key of ["selected_step", "candidate_count", "failed_step_count"]) {
           const value = result[key];
           if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) selection[key] = value;
@@ -479,7 +485,7 @@ export async function exportStageReport(request: JsonObject): Promise<boolean> {
     }
     const summary = {
       ...selection,
-      report_type: phases[0].role === "checkpoint_summary" ? "checkpoint_only" : analysis ? "has_analysis" : "delivery_only",
+      report_type: isDraft ? "checkpoint_draft" : phases[0].role === "checkpoint_summary" ? "checkpoint_only" : analysis ? "has_analysis" : "delivery_only",
       outcome: isRecord(lastOutcome) ? lastOutcome.outcome : undefined,
       error_code: isRecord(lastOutcome) ? lastOutcome.error_code : undefined,
       sampled_job_count: phases.reduce((total, phase) => total + phase.outcomes.length, 0),
@@ -648,9 +654,9 @@ export class StageObservation {
   async tool(name: string, args: JsonObject, execute: () => Promise<JsonValue>): Promise<JsonValue> {
     if (this.closing) return stageToolPayload(await execute());
     this.toolCalls++;
-    const observation = observe(() => startObservation(toolLabel(this.stage, name, args).name, {
+    const observation = observe(() => startObservation(name, {
       input: tracePayload(args, this.secrets),
-      metadata: { tool_name: name },
+      metadata: { tool_name: name, stage_kind: this.stage, action: toolLabel(this.stage, name, args).name },
     }, { asType: "tool", parentSpanContext: this.root.otelSpan.spanContext(), startTime: new Date() }));
     if (!observation) return stageToolPayload(await execute());
     this.open.add(observation);

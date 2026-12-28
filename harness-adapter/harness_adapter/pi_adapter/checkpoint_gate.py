@@ -25,6 +25,14 @@ def _binding(row: dict) -> dict:
     return {key: value for key, value in row["config"].items() if key not in ignore}
 
 
+def preparation_failed(row: dict) -> bool:
+    """A failed model save or merge says nothing about the shared scorer."""
+    return row["receipt"].get("failure_category") in {
+        "checkpoint_save",
+        "model_preparation",
+    }
+
+
 def checkpoint_gate(
     rows: list[dict], current: dict, *, repair: bool = False
 ) -> ScriptGate:
@@ -52,12 +60,7 @@ def checkpoint_gate(
     latest: dict[str, dict] = {}
     for row in group:
         latest[row["checkpoint"]] = row
-    candidates = [
-        row
-        for row in latest.values()
-        if row["receipt"].get("failure_category")
-        not in {"checkpoint_save", "model_preparation"}
-    ]
+    candidates = [row for row in latest.values() if not preparation_failed(row)]
     if not candidates:
         return ScriptGate()
     leader = candidates[0]
@@ -165,9 +168,10 @@ def checkpoint_poll_interval(progress: list[dict], phase: str, now: float) -> fl
         ):
             active.append((scope, event["step"], age))
 
+    interval = 15.0
     for scope, step, age in active:
         if phase == "execution" and (*scope, step) in waiting:
-            return 7.5
+            interval = 7.5
         # First LoRA merge has no history. The initial 60–120s window only
         # controls polling, never declares a model or a Run ready.
         history = durations.get(scope)
@@ -177,6 +181,12 @@ def checkpoint_poll_interval(progress: list[dict], phase: str, now: float) -> fl
             estimate = 90
         else:
             continue
-        if abs(estimate - age) <= 30:
-            return 7.5
-    return 15.0
+        # Durations include discovery lag. Poll more often near the observed
+        # end only with a measured same-stage precedent. Keep the first
+        # speculative merge and overdue executions on the fallback cadence.
+        distance = abs(estimate - age)
+        if history and distance <= 15:
+            return 3.0
+        if distance <= 30:
+            interval = 7.5
+    return interval
