@@ -545,13 +545,50 @@ def test_resume_legacy_iteration_review_keeps_active_reward_separate(frozen_plan
         unapproved.iteration_bundle(request)
 
 
+@pytest.mark.parametrize("reader_revision", [False, True])
 async def test_same_round_reward_revision_rechecks_unsubmitted_training(
-    frozen_plan, tmp_path, monkeypatch
+    frozen_plan, tmp_path, monkeypatch, reader_revision
 ):
     store, owner, policy = frozen_plan
     scope = owner.conversation_id
+    body = _request().model_dump(mode="json")
+    plan = body["plan"]
+    plan["resources"].append(
+        {"id": "export", "name": "Export", "storage_path": "/workspace/train.jsonl"}
+    )
+    train = plan["tasks"][0]
+    train["inputs"].append({"name": "training_data", "resource_id": "export"})
+    train["training_data"] = {
+        "splits": {"train": "/workspace/train.jsonl"},
+        "train_fields": {"messages_field": "messages"},
+    }
+    data_file = tmp_path / "train.jsonl"
+    data_file.write_text('{"gt": "A"}\n')
+    media = tmp_path / "sample.jpg"
+    media.write_bytes(b"original")
+    if reader_revision:
+        train["validated_workflow_sha256"] = "a" * 64
+        plan["constraints"] = ["Keep development and test data separate"]
+        train["description"] = "Check a sample before training"
+        train["completion_conditions"] = [
+            {"kind": "check", "description": "Verify inputs"}
+        ]
+
+    def verify_inputs(spec):
+        return {
+            "splits": {
+                "train": {"sha256": hashlib.sha256(data_file.read_bytes()).hexdigest()}
+            },
+            "media_sha256": hashlib.sha256(media.read_bytes()).hexdigest(),
+        }
+
     initial = Preparations(store).set_plan(
-        owner, _request(), policy, 1, require_checkpoint_eval=True
+        owner,
+        SetPreparationPlan.model_validate(body) if reader_revision else _request(),
+        policy,
+        1,
+        require_checkpoint_eval=True,
+        training_verifier=verify_inputs,
     )
     original = store.activate(owner, initial.revision, "start", cluster="test")
     current = store.get(owner)
@@ -599,7 +636,7 @@ async def test_same_round_reward_revision_rechecks_unsubmitted_training(
     monkeypatch.setattr(
         runtime,
         "dataset_replay_reader",
-        AsyncMock(return_value=Mock(verify_training_data=Mock(return_value={}))),
+        AsyncMock(return_value=Mock(verify_training_data=verify_inputs)),
     )
     score = original.baseline.scoring.model_copy(
         update={
@@ -608,9 +645,10 @@ async def test_same_round_reward_revision_rechecks_unsubmitted_training(
             "reward_manifest_sha256": candidate.manifest_digest,
         }
     )
-    monkeypatch.setattr(
-        runtime, "_iteration_reward_score", AsyncMock(return_value=score)
-    )
+    if not reader_revision:
+        monkeypatch.setattr(
+            runtime, "_iteration_reward_score", AsyncMock(return_value=score)
+        )
     try:
         await runtime.create_conversation(
             SessionSpec(
@@ -636,8 +674,29 @@ async def test_same_round_reward_revision_rechecks_unsubmitted_training(
             state="needs_input",
             report_state="not_started",
         )
+        if reader_revision:
+            waiting = ExperimentExecutionView.model_validate(
+                {
+                    **waiting.model_dump(),
+                    "waiting_reason": "Reader failed preflight",
+                    "train_block": {
+                        "status": "required_check",
+                        "reason": "Reader failed preflight",
+                        "evidence": "Check a sample before training",
+                    },
+                }
+            )
         runtime._record_execution(product, waiting)
         snapshot = product.load_snapshot()
+        if reader_revision:
+            status = runtime._iteration_status(snapshot, original)
+            requirements = status["training_reader_revision_requirements"]
+            assert isinstance(requirements, dict)
+            assert requirements["reward_approval_id"] == "review"
+            sft = original.model_copy(update={"training_method": "sft"})
+            status = runtime._iteration_status(snapshot, sft)
+            assert "training_reader_revision_requirements" not in status
+            assert "reward_revision_requirements" not in status
         for changes in (
             {"state": "preparing"},
             {"state": "running"},
@@ -677,42 +736,87 @@ async def test_same_round_reward_revision_rechecks_unsubmitted_training(
                 execution=ref.model_copy(update={"attempt": 2}),
             )
         )
-        body = _request().model_dump(mode="json")
-        body.update(
-            entry_task_id="fixed",
-            reward_approval_id="updated",
-            baseline_score={
-                "run_id": str(uuid4()),
-                "task_id": "3248",
-                "output_dir": "/rescored",
-            },
-        )
-        plan = body["plan"]
-        plan["resources"].append(
-            {"id": "export", "name": "Export", "storage_path": "/workspace/train.jsonl"}
-        )
-        train = plan["tasks"][0]
+        body.update(entry_task_id="fixed", reward_approval_id="review")
         train["id"] = "fixed"
-        train["inputs"].append({"name": "training_data", "resource_id": "export"})
-        train["training_data"] = {
-            "splits": {"train": "/workspace/train.jsonl"},
-            "train_fields": {"assistant_response_field": "gt"},
-        }
+        if not reader_revision:
+            body.update(
+                reward_approval_id="updated",
+                baseline_score={
+                    "run_id": str(uuid4()),
+                    "task_id": "3248",
+                    "output_dir": "/rescored",
+                },
+            )
+        train["training_data"]["train_fields"] = {"assistant_response_field": "gt"}
 
         async def save():
             return await runtime.preparation_call(
                 scope, "set_iteration_plan", body, context
             )
 
-        with pytest.raises(ValueError, match="settle"):
+        with pytest.raises(
+            ValueError, match="reader fix" if reader_revision else "settle"
+        ):
             await save()
         body["revise_current_round"] = True
+        if reader_revision:
+            data = train["training_data"]
+            validation, source = train["inputs"]
+            source.update(name="source_batch", training_split="train")
+            validation.update(name="held_out", training_split="val")
+            for obj, key, value in (
+                (plan, "constraints", []),
+                (train, "description", "Train the model"),
+                (train, "completion_conditions", []),
+                (train, "validated_workflow_sha256", None),
+                (source, "training_split", "val"),
+                (validation, "training_split", "train"),
+                (source, "resource_id", "validation"),
+                (data, "train_fields", {"messages_field": "messages"}),
+                (data, "splits", {"train": "/workspace/other.jsonl"}),
+                (plan["resources"][0], "storage_path", "/workspace/other.jsonl"),
+            ):
+                old = obj[key]
+                obj[key] = value
+                with pytest.raises(ValueError, match="reader fix"):
+                    await save()
+                obj[key] = old
+            lookup.has_tasks_for_out_ids.assert_not_called()
+            train["inputs"].reverse()
+            data["splits"]["train"] = "/train.jsonl"
+            source.pop("training_split")  # Inferred from the unchanged train file.
         lookup.has_tasks_for_out_ids.side_effect = TimeoutError()
         with pytest.raises(ValueError, match="Could not verify"):
             await save()
         lookup.has_tasks_for_out_ids.side_effect = None
         lookup.has_tasks_for_out_ids.return_value = False
+        if reader_revision:
+            for file, key in ((data_file, "train"), (media, "media")):
+                original_bytes = file.read_bytes()
+                file.write_bytes(b"changed")
+                with pytest.raises(ValueError, match=f"{key} changed since approval"):
+                    await save()
+                assert store.get(owner).phase == "active"
+                file.write_bytes(original_bytes)
+            train["name"] = "Corrected reader"
+            train["description"] += " using the revised reader."
         draft = await save()
+        assert draft["approval_required"] is True
+        if reader_revision:
+            pending = store.get(owner)
+            no_checks = pending.model_copy(update={"training_data_checks": {}})
+            with pytest.raises(ValueError, match="train changed since approval"):
+                runtime._training_reader_revision(
+                    snapshot, original, waiting, no_checks
+                )
+            legacy = original.model_copy(update={"training_data_checks": {}})
+            assert runtime._training_reader_revision(snapshot, legacy, waiting, pending)
+            assert not runtime._training_reader_revision(
+                snapshot,
+                original,
+                waiting.model_copy(update={"train_block": None}),
+                store.get(owner),
+            )
         assert set(lookup.has_tasks_for_out_ids.await_args.args[0]) == expected
         assert store.project(owner) == original
         assert (
@@ -753,8 +857,15 @@ async def test_same_round_reward_revision_rechecks_unsubmitted_training(
         project = store.project(owner)
         assert project.project_id == original.project_id
         assert project.baseline.run_id == original.baseline.run_id
-        assert project.baseline.scoring.task_id == "3248"
-        assert project.reward_bundle == candidate
+        if reader_revision:
+            assert project.baseline == original.baseline
+            assert project.reward_bundle == original.reward_bundle
+            assert project.plan.tasks[0].training_data.train_fields == {
+                "assistant_response_field": "gt"
+            }
+        else:
+            assert project.baseline.scoring.task_id == "3248"
+            assert project.reward_bundle == candidate
         assert project.plan_history[-1].reward_bundle == original.reward_bundle
         activated = product.load_snapshot()
         assert waiting in (activated.experiment_executions or ())

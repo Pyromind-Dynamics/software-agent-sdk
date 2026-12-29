@@ -120,10 +120,17 @@ async def managed_reward(managed_project, eval_session, watch_request):
 
 
 @pytest.mark.parametrize(
-    "path_only,window", [(False, None), (True, None), (False, 8192), (True, 16384)]
+    "path_only,window,legacy_init",
+    [
+        (False, None, False),
+        (True, None, False),
+        (False, 8192, False),
+        (True, 16384, False),
+        (False, None, True),
+    ],
 )
 async def test_watch_inherits_init_and_rejects_changed_manifest(
-    managed_project, eval_session, monkeypatch, path_only, window
+    managed_project, eval_session, monkeypatch, path_only, window, legacy_init
 ):
     runtime, context, project, store = managed_project
     adapter, session, ledger, _ = eval_session
@@ -153,13 +160,15 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
         ),
     )
     runtime.get_project.return_value = project.model_copy(update={"baseline": baseline})
+    evaluation_config: JsonObject = {
+        "generation": {"temperature": 0, "max_tokens": 8, "workers": 2},
+    }
+    if not legacy_init:
+        evaluation_config["task_prompt"] = baseline.request.task_prompt
     definition = {
         "run_id": baseline.run_id,
         "dataset_config": mapping,
-        "evaluation_config": {
-            "task_prompt": "A or B",
-            "generation": {"temperature": 0, "max_tokens": 8, "workers": 2},
-        },
+        "evaluation_config": evaluation_config,
     }
     manifest = {
         **definition,
@@ -283,6 +292,11 @@ async def test_watch_inherits_init_and_rejects_changed_manifest(
     manifest["dataset_sha256"] = "b" * 64
     with pytest.raises(ValueError, match="Init evidence"):
         await adapter._checkpoint_eval(session, short)
+    manifest["dataset_sha256"] = baseline.request.dataset_sha256
+    for invalid_prompt in ("different prompt", "", None):
+        evaluation_config["task_prompt"] = invalid_prompt
+        with pytest.raises(ValueError, match="Init evidence"):
+            await adapter._checkpoint_eval(session, short)
 
 
 def _receipt(row):

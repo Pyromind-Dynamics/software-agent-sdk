@@ -35,7 +35,12 @@ def _batch_cases(labels, size):
             or len(labels) != size
             or any(label is None for label in labels)):
         raise ValueError("Expected one ground truth per completion")
-    return [{"gt": gt, "reference": gt, "sample": {"gt": gt}} for gt in labels]
+    # Keep the raw aliases even for structured labels. Only explicit objects add fields.
+    return [
+        {**(gt if isinstance(gt, dict) else {}),
+         "gt": gt, "reference": gt, "sample": {"gt": gt}}
+        for gt in labels
+    ]
 
 
 def _training_callback(score, contract=None):
@@ -67,6 +72,7 @@ def _training_callback(score, contract=None):
 
     return call
 """
+
 
 REWARD_FACTORY_SOURCE = (
     """\
@@ -132,6 +138,10 @@ def build_reward(entry, environment):
     score = getattr(module, name)
     # Older verified entries forward **kwargs to a narrower frozen callback.
     contract = vars(module).get("_SCORE") if path.endswith("/studio_entry.py") else None
+    # Frozen adapters hide the original signature behind (completions, *args, **kwargs).
+    if (inspect.isfunction(contract)
+            and contract.__qualname__ == "_training_callback.<locals>.call"):
+        contract = inspect.getclosurevars(contract).nonlocals.get("score", contract)
     invoke = _training_callback(score, contract)
     @wraps(score)
     def reward(*args, **kwargs):
@@ -208,6 +218,16 @@ def _factory_source(steps: int | None) -> str:
 
 
 _FACTORY_DIGEST = hashlib.sha256(REWARD_FACTORY_SOURCE.encode()).hexdigest()
+# The unversioned path can also contain a freshly staged worker.
+_FACTORY_VERSION = "v3"
+_REPLAY_FACTORIES = {
+    _FACTORY_VERSION: {_FACTORY_DIGEST},
+    "v2": {"813ea77778ebefddd118a88f8b4756b0978e6d4389c172ae200b0f546cc6e27a"},
+    "": {
+        _FACTORY_DIGEST,
+        "9cf857587036a59a3b6f89e99600c6ab3f1bd588923a83008303bfa9c9e0ec5e",
+    },
+}
 
 
 def _check_frozen_callback(script: Path, files: dict[str, str]) -> None:
@@ -279,12 +299,16 @@ def bind_replay_code_reward(config: dict[str, Any], assets: Mapping[str, str]) -
     entry = config["entry"]
     script = PurePosixPath(entry.rsplit(":", 1)[0])
     directory = script.parent.parent / "training-runtime"
-    worker = str(directory / REWARD_FACTORY_FILENAME)
-    if worker not in assets or str(script.with_name("manifest.json")) not in assets:
+    if str(script.with_name("manifest.json")) not in assets:
         return
-    if assets[worker] != _FACTORY_DIGEST or config.get("kwargs"):
-        raise ValueError("Frozen Reward adapter or parameters differ from the SDK")
-    config.update(_factory_config(entry, str(directory), {}))
+    for version, digests in _REPLAY_FACTORIES.items():
+        worker = directory / version / REWARD_FACTORY_FILENAME
+        if str(worker) not in assets:
+            continue
+        if assets[str(worker)] not in digests or config.get("kwargs"):
+            raise ValueError("Frozen Reward adapter or parameters differ from the SDK")
+        config.update(_factory_config(entry, str(worker.parent), {}))
+        return
 
 
 def frozen_task_prompt(
@@ -333,7 +357,16 @@ def bind_training_rewards(
                 raise ValueError(
                     "Use the original approved Reward entry for monitored GRPO"
                 )
-            worker.write_text(REWARD_FACTORY_SOURCE)
+            # Re-submission must not upgrade an already bound, archived worker.
+            declaration = (workflow.get("extra") or {}).get(
+                REPLAY_DECLARATION_KEY
+            ) or {}
+            pinned = declaration.get("assets", {}).get(str(worker))
+            digest = hashlib.sha256(worker.read_bytes()).hexdigest()
+            if (pinned is not None and digest != pinned) or not any(
+                digest in accepted for accepted in _REPLAY_FACTORIES.values()
+            ):
+                raise ValueError("Frozen Reward adapter digest changed")
             continue
         if (
             data.get("nodeType") != "RewardItemBuilderCustomNode"
@@ -354,7 +387,7 @@ def bind_training_rewards(
             "hybrid",
         } or script.name not in definition.get("files", {}):
             continue
-        directory = script.parent.parent / "training-runtime"
+        directory = script.parent.parent / "training-runtime" / _FACTORY_VERSION
         if zero_signal_steps is not None:
             directory = directory / f"guard-{zero_signal_steps}"
         manifest_digest = hashlib.sha256(manifest_bytes).hexdigest()

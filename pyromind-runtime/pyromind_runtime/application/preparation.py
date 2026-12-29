@@ -594,6 +594,7 @@ class Preparations:
         expected_revision: int,
         *,
         replaced_waiting_run_id: str | None = None,
+        approved_reader_inputs: dict[str, str] | None = None,
         verified_score: BaselineScore | None = None,
         verified_init: PreparationBaseline | None = None,
         training_verifier: Callable[[TrainingDataSpec], JsonObject] | None = None,
@@ -694,6 +695,8 @@ class Preparations:
                 "next_reward_approval_id": None,
             }
         )
+        if approved_reader_inputs:
+            updated.check_reader_inputs(request.entry_task_id, approved_reader_inputs)
         return self.store.save_iteration(owner, updated, expected_revision)
 
     @staticmethod

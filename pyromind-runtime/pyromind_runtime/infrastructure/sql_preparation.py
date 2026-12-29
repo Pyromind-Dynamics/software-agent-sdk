@@ -481,6 +481,7 @@ class SQLPreparationStore:
             state.plan_history[:-1] if previous is not None else state.plan_history
         )
         return ProjectView(
+            training_method=(previous or state).training_method,
             sft_init_task_id=state.sft_init_task_id,
             plan_extension_version=active_extension_version,
             plan_extensions=active_extensions,
@@ -704,6 +705,7 @@ class SQLPreparationStore:
                 .values(project_id=identity, document=activated.model_dump(mode="json"))
             )
             return ProjectView(
+                training_method=activated.training_method,
                 sft_init_task_id=activated.sft_init_task_id,
                 plan_history=view.plan_history,
                 training_data_checks=view.training_data_checks,

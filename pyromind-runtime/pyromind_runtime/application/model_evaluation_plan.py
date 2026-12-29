@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Callable, Mapping
 from pathlib import PurePosixPath
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
@@ -224,6 +225,36 @@ def _training_split(plan: ExperimentContext, item: PlanInput) -> str | None:
             f"but input {item.name} requires {requested}. Review the split binding."
         )
     return supplied or requested or TRAINING_SPLIT_INPUTS.get(item.output_name or "")
+
+
+def training_input_bindings(
+    plan: ExperimentContext,
+    train: ExperimentTask,
+    splits: Mapping[str, str],
+    resolve_output: Callable[[PlanInput], str | None] | None = None,
+) -> Counter[tuple[str | None, str]] | None:
+    """Compare delivered files and their uses across reader-only revisions."""
+    references = {r.id: r.reference for r in plan.resources}
+    by_path = {from_storage_api_path(path): role for role, path in splits.items()}
+    bindings: Counter[tuple[str | None, str]] = Counter()
+    for item in train.inputs:
+        if item.task_id:
+            path = resolve_output(item) if resolve_output else None
+        else:
+            path = references.get(item.resource_id or "")
+        if not path:
+            return None
+        if path.startswith("/"):
+            path = from_storage_api_path(path)
+        role = evaluation_role(item)
+        split = _training_split(plan, item)
+        if role == "model":
+            if split:
+                return None
+        else:
+            role = split or by_path.get(path) or role
+        bindings[role, path] += 1
+    return bindings
 
 
 def checkpoint_training_validation(

@@ -346,6 +346,18 @@ _TRAIN_BLOCK_GUIDANCE = (
 _TRAIN_BLOCK_STATUSES = get_args(TrainBlockStatus)
 
 
+def has_training_requirement(
+    plan: ExperimentContext, task: ExperimentTask, evidence: str
+) -> bool:
+    approved = (
+        plan.goal,
+        *plan.constraints,
+        task.description,
+        *(condition.description for condition in task.completion_conditions),
+    )
+    return any(evidence.strip() in text for text in approved)
+
+
 def validate_train_blocks(
     project: ProjectView, rows: list, snapshot: ConversationSnapshot
 ) -> None:
@@ -396,13 +408,7 @@ def validate_train_blocks(
             if not isinstance(action.get(field), str) or not action[field].strip():
                 raise ValueError(_TRAIN_BLOCK_GUIDANCE)
         if action["status"] == "required_check":
-            approved = (
-                project.plan.goal,
-                *project.plan.constraints,
-                task.description,
-                *(condition.description for condition in task.completion_conditions),
-            )
-            if not any(action["evidence"].strip() in text for text in approved):
+            if not has_training_requirement(project.plan, task, action["evidence"]):
                 raise ValueError(
                     "For an unsubmitted Train with required_check, set "
                     "evidence to the approved text alone without added quotes "

@@ -213,6 +213,18 @@ class IterationReward(ContractModel):
         return None
 
 
+def training_check_digests(check: JsonObject) -> dict[str, str]:
+    splits = check.get("splits")
+    digests: dict[str, str] = {}
+    if isinstance(splits, dict):
+        for name, row in splits.items():
+            if isinstance(row, dict) and isinstance(digest := row.get("sha256"), str):
+                digests[name] = digest
+    if isinstance(media := check.get("media_sha256"), str):
+        digests["media"] = media
+    return digests
+
+
 class ProjectPlanRevision(ContractModel):
     training_data_checks: dict[str, JsonObject] = Field(
         default_factory=dict, exclude_if=lambda v: not v
@@ -320,6 +332,15 @@ class PreparationState(ContractModel):
     reward_approval_id: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+
+    def check_reader_inputs(self, task_id: str, approved: dict[str, str]) -> None:
+        actual = training_check_digests(self.training_data_checks.get(task_id, {}))
+        for split, digest in approved.items():
+            if actual.get(split) != digest:
+                raise ValueError(
+                    f"Training {split} changed since approval. A reader fix must "
+                    "keep the approved data. Restore it or review a new data plan."
+                )
 
     def archive_active_plan(self) -> tuple[ProjectPlanRevision, ...]:
         if not self.project_id or self.plan is None or self.entry_task is None:
@@ -629,6 +650,9 @@ def deferred_training(previous: ExperimentContext, plan: ExperimentContext) -> b
 
 
 class ProjectView(ContractModel):
+    training_method: TrainingMethod | None = Field(
+        default=None, exclude=True, repr=False
+    )
     sft_init_task_id: str | None = Field(default=None, exclude=True, repr=False)
     # Internal evidence from this exact activated revision. Never include it in
     # the project API or ask an agent to transcribe it into a training script.
@@ -667,17 +691,7 @@ class ProjectView(ContractModel):
 
     def training_digests(self, task_id: str) -> dict[str, str]:
         check = self.training_data_checks.get(task_id, {})
-        splits = check.get("splits")
-        digests: dict[str, str] = {}
-        if isinstance(splits, dict):
-            for name, row in splits.items():
-                if isinstance(row, dict) and isinstance(
-                    digest := row.get("sha256"), str
-                ):
-                    digests[name] = digest
-        if isinstance(media := check.get("media_sha256"), str):
-            digests["media"] = media
-        return digests
+        return training_check_digests(check)
 
     def needs_dataset_studio(self, task: ExperimentTask) -> bool:
         """Keep the approved header intact for legacy preflight-only tasks."""

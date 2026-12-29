@@ -159,6 +159,7 @@ from pyromind_runtime.application.model_evaluation_plan import (
     requires_lora_merge,
     sdk_inference_paths,
     submission_paths,
+    training_input_bindings,
     uses_managed_checkpoint_eval,
     validate_evaluation_inputs,
     with_checkpoint_selection,
@@ -207,6 +208,7 @@ from pyromind_runtime.application.plan_execution import (
     dataset_studio_succeeded,
     delivery_rows,
     has_plan_report,
+    has_training_requirement,
     independent_plan_steps,
     merge_plan_task_update,
     model_evaluation_retry,
@@ -3132,7 +3134,22 @@ class ConversationRuntime:
             "next_action": action,
             "blocking_tasks": [run.task_id for run in blockers],
         }
-        if action == "check_training_inputs_and_receipts" and project.reward_bundle:
+        if (
+            action == "check_training_inputs_and_receipts"
+            and project.training_method == "rubric_rl"
+            and project.reward_bundle
+        ):
+            if cls._blocked_reader(project, blockers[0]):
+                status["training_reader_revision_requirements"] = {
+                    "revise_current_round": True,
+                    "training_method": "rubric_rl",
+                    "reward_approval_id": project.reward_bundle.approval_id,
+                    "entry_task_kind": "train_run",
+                    "inputs": "Keep Init, model, data, constraints and required "
+                    "checks. Change only "
+                    "reader fields, media mapping or collator. Use a fresh task ID.",
+                    "requires_confirmation": True,
+                }
             status["reward_revision_requirements"] = {
                 "revise_current_round": True,
                 "training_method": "rubric_rl",
@@ -3254,6 +3271,111 @@ class ConversationRuntime:
             to_storage_api_path(old["train"]) != to_storage_api_path(new["train"])
             and old.get("val") == new.get("val")
             and old.get("test") == new.get("test")
+        )
+
+    @staticmethod
+    def _blocked_reader(
+        project: ProjectView, run: ExperimentExecutionView
+    ) -> ExperimentTask | None:
+        if (
+            project.training_method != "rubric_rl"
+            or not project.reward_bundle
+            or project.sft_init_task_id
+            or run.blockers
+            or run.delivery_outputs
+            or run.task_id in project.superseded_task_ids
+            or not run.train_block
+            or run.train_block.status not in {"required_check", "check_failed"}
+            or run.train_block.reason != run.waiting_reason
+        ):
+            return None
+        return next(
+            (t for t in project.plan.tasks if t.id == run.task_id and t.training_data),
+            None,
+        )
+
+    def _training_reader_revision(
+        self,
+        snapshot: ConversationSnapshot,
+        project: ProjectView,
+        run: ExperimentExecutionView,
+        state: PreparationState,
+        request: SetIterationPlan | None = None,
+    ) -> bool:
+        # Check the proposal on save and its persisted bindings again on confirmation.
+        if request:
+            if (
+                not request.revise_current_round
+                or request.new_init
+                or request.baseline_score
+                or request.training_method not in (None, "rubric_rl")
+            ):
+                return False
+            plan, entry_id = request.plan, request.entry_task_id
+        elif state.plan and state.entry_task:
+            plan, entry_id = state.plan, state.entry_task.request_id
+        else:
+            return False
+        original = self._blocked_reader(project, run)
+        trains = [t for t in plan.tasks if t.kind == "train_run"]
+        if (
+            not original
+            or not project.reward_bundle
+            or (request or state).reward_approval_id
+            != project.reward_bundle.approval_id
+            or state.training_method != "rubric_rl"
+            or state.approved_reward != project.reward_bundle
+            or state.baseline != project.baseline
+            or len(trains) != 1
+            or trains[0].id != entry_id
+            or entry_id == original.id
+        ):
+            return False
+        entry = trains[0]
+        old = resolved_training_data(
+            project, original, snapshot.experiment_executions or ()
+        )
+        new = entry.training_data
+        if not old or not new or old.mounted_splits("/") != new.mounted_splits("/"):
+            return False
+        revised = old.model_copy(
+            update={
+                "train_fields": new.train_fields,
+                "message_media": new.message_media,
+                "collator_entry": new.collator_entry,
+            }
+        )
+        if (
+            revised == old
+            or revised != new.model_copy(update={"splits": old.splits})
+            or entry.grpo_zero_signal_steps != original.grpo_zero_signal_steps
+            or (
+                original.validated_workflow_sha256
+                and not entry.validated_workflow_sha256
+            )
+            or not set(project.plan.constraints).issubset(plan.constraints)
+            or any(
+                c not in entry.completion_conditions
+                for c in original.completion_conditions
+            )
+            or (
+                run.train_block
+                and run.train_block.status == "required_check"
+                and not has_training_requirement(plan, entry, run.train_block.evidence)
+            )
+        ):
+            return False
+
+        if request is None:
+            state.check_reader_inputs(entry.id, project.training_digests(original.id))
+        expected = training_input_bindings(
+            project.plan,
+            original,
+            old.splits,
+            lambda item: self._checkpoint_input_path(snapshot, project, item),
+        )
+        return expected is not None and expected == training_input_bindings(
+            plan, entry, new.splits
         )
 
     @classmethod
@@ -3399,9 +3521,13 @@ class ConversationRuntime:
             snapshot = store.load_snapshot()
             current = await self._plan_io(self._preparations.store.get, owner)
             waiting = self._waiting_training(snapshot, project)
+            reader_revision = waiting and self._training_reader_revision(
+                snapshot, project, waiting, current, request
+            )
             if (
                 waiting
                 and not self._training_data_revision(project, waiting, current, request)
+                and not reader_revision
                 and not (
                     request.revise_current_round
                     and not request.new_init
@@ -3423,13 +3549,34 @@ class ConversationRuntime:
                     )
                 )
             ):
-                if current.training_method == "sft" and not project.reward_bundle:
+                if project.training_method == "sft" and project.reward_bundle:
+                    raise ValueError(
+                        f"Training {waiting.task_id} is waiting. Check "
+                        "sdk_query(context) resolved_training_splits and receipts. "
+                        "The frozen Reward is for SFT evaluation only. Resolve the "
+                        "original checks before resuming this task."
+                    )
+                if project.training_method == "sft":
                     raise ValueError(
                         f"Training {waiting.task_id} is waiting. Check "
                         "sdk_query(context) resolved_training_splits and receipts. "
                         "Only a documented pre-submit check_failed allows replacing "
                         "the train file with revise_current_round=true, "
                         "a fresh train_run and fixed validation."
+                    )
+                if (
+                    self._blocked_reader(project, waiting)
+                    and project.reward_bundle
+                    and request.reward_approval_id == project.reward_bundle.approval_id
+                ):
+                    raise ValueError(
+                        f"Training {waiting.task_id} is waiting. For a reader fix, "
+                        "use revise_current_round=true and a fresh train_run. Keep "
+                        "Init, Reward, model, resolved splits and safeguards. "
+                        "Change only reader fields, media mapping or collator. "
+                        "If the graph was pinned, validate the revised graph first. "
+                        "See sdk_query(context).iteration."
+                        "training_reader_revision_requirements."
                     )
                 raise ValueError(
                     f"Training {waiting.task_id} is waiting. Check sdk_query(context) "
@@ -3506,6 +3653,9 @@ class ConversationRuntime:
                 policy,
                 context.preparation_revision,
                 replaced_waiting_run_id=waiting.run_id if waiting else None,
+                approved_reader_inputs=project.training_digests(waiting.task_id)
+                if waiting and reader_revision
+                else None,
                 verified_score=verified_score,
                 verified_init=verified_init,
                 training_verifier=reader.verify_training_data
@@ -3768,6 +3918,16 @@ class ConversationRuntime:
                                 not dataset
                                 and draft.training_method == "sft"
                                 and not self._failed_training_check(project, waiting)
+                            )
+                            or (
+                                not dataset
+                                and draft.training_method == "rubric_rl"
+                                and project.reward_bundle
+                                and draft.reward_approval_id
+                                == project.reward_bundle.approval_id
+                                and not self._training_reader_revision(
+                                    snapshot, project, waiting, draft
+                                )
                             )
                         ):
                             raise ValueError(

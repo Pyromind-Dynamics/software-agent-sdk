@@ -1,6 +1,7 @@
 import hashlib
 import json
 from dataclasses import replace
+from runpy import run_path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -371,7 +372,9 @@ async def test_only_reviewed_candidate_can_be_frozen(
         files = {
             "task_prompt.md": "read",
             "reward.py": (
-                "def studio_reward(completions, **kwargs): return []\n"
+                "def studio_reward(completions, cases, images):\n"
+                "    return [float(c == row['gt'] and image is not None)\n"
+                "            for c, row, image in zip(completions, cases, images)]\n"
                 "def parse_record(row): return row\n"
                 "def score_case(case,response): return 1.0"
             ),
@@ -807,6 +810,17 @@ async def test_only_reviewed_candidate_can_be_frozen(
         approved = review_state().approved_reward
         assert approved and approved.approval_result() == card.accepted_result
         frozen_dir = approved.snapshot.storage_ref
+        if judge_kind == "code":
+            entry = snapshots.path(f"{frozen_dir}/studio_entry.py", context)
+            score = run_path(str(entry))["studio_reward"]
+            raw = '{"value": 1}'
+            assert score([raw, "B"], ground_truth=[raw, "A"], images=[1, 2]) == [1, 0]
+            structured = {"target": "A", "unit": "kg"}
+            assert score([structured], ground_truth=[structured], images=[1]) == [1]
+            with pytest.raises(ValueError, match="one ground truth"):
+                score(["B"], ground_truth=[], images=[1])
+            with pytest.raises(ValueError, match="one score per completion"):
+                score(["B"], ground_truth=["B"], images=[])
         manifest = json.loads(
             snapshots.path(f"{frozen_dir}/manifest.json", context).read_text()
         )

@@ -746,7 +746,7 @@ def baseline_watch_samples(
         or manifest.get("evaluation_config") != config
         or manifest.get("dataset_config") != request.dataset_mapping
         or definition.get("dataset_config") != request.dataset_mapping
-        or config.get("task_prompt") != request.task_prompt
+        or config.get("task_prompt", request.task_prompt) != request.task_prompt
         or (
             baseline.evaluation_config_sha256 is not None
             and workflow_sha256(config) != baseline.evaluation_config_sha256

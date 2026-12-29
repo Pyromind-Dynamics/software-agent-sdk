@@ -30,7 +30,10 @@ from pyromind_common.platform.evaluation_core import (
     inference_command_template,
 )
 from pyromind_common.platform.preparation import LocalFiles, StagingDirectory
-from pyromind_common.platform.reward_worker import bind_training_rewards
+from pyromind_common.platform.reward_worker import (
+    bind_replay_code_reward,
+    bind_training_rewards,
+)
 from pyromind_common.platform.workflow_replay import render_workflow_template
 from pyromind_common.platform.workflows import (
     DebugBudget,
@@ -1873,6 +1876,64 @@ def test_sft_messages_rejects_mixed_arrow_content_before_submission(
     assert submit_workflow(direct_sdk, graph, out_id="signed-context").task_id == "111"
 
 
+def test_training_worker_adapts_structured_labels_without_rewriting_frozen_entry(
+    tmp_path,
+):
+    content = tmp_path / "content"
+    content.mkdir()
+    script = content / "studio_entry.py"
+    script.write_text(
+        "import json\n"
+        "def score(completions, cases):\n"
+        "    def matches(c, row):\n"
+        "        if 'accepted' in row: return c in row['accepted']\n"
+        "        raw = row['sample']['gt']\n"
+        "        assert row['reference'] == row['gt'] == raw\n"
+        "        if c == raw: return True\n"
+        "        return c in json.loads(raw)['accepted']\n"
+        "    return [float(matches(c, row)) for c, row in zip(completions, cases)]\n"
+        "def _training_callback(score):\n"
+        "    def call(completions, *args, **kwargs):\n"
+        "        return score(completions, kwargs['cases'])\n"
+        "    return call\n"
+        "_SCORE = _training_callback(score)\n"
+        "def studio_reward(completions, **kwargs):\n"
+        "    return _SCORE(completions, **kwargs)\n"
+    )
+    digest = hashlib.sha256(script.read_bytes()).hexdigest()
+    (content / "manifest.json").write_text(
+        json.dumps({"judge_kind": "code", "files": {script.name: digest}})
+    )
+    entry = f"{script}:studio_reward"
+    config = {"entry": entry}
+    graph = {
+        "nodes": [
+            {"data": {"nodeType": "RewardItemBuilderCustomNode", "config": config}}
+        ]
+    }
+    bind_training_rewards(graph)
+    path, name = config["entry"].rsplit(":", 1)
+    reward = runpy.run_path(path)[name](**json.loads(config["kwargs"]))
+    record = {"accepted": ["x", "y"]}
+    batch = ["0", "false", "y", "z"]
+    labels = ["0", "false", json.dumps(record), record]
+    assert reward(batch, ground_truth=labels) == [1, 1, 1, 0]
+    assert reward(["x"], gt=[json.dumps(record)]) == [1]
+    assert reward(["x"], cases=[record], ground_truth=["z"]) == [1]
+    text = '{"gt":"inner", "sample":{}, "reference":"inner"}'
+    assert reward([text], ground_truth=[text]) == [1]
+    assert hashlib.sha256(script.read_bytes()).hexdigest() == digest
+    replay = {"entry": entry}
+    bind_replay_code_reward(
+        replay,
+        {
+            path: hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+            str(content / "manifest.json"): "recorded",
+        },
+    )
+    assert replay == config
+
+
 @pytest.mark.parametrize("variadic", [False, True])
 def test_submit_adapts_legacy_frozen_grpo_reward(
     tmp_path, direct_sdk, studio_http, variadic
@@ -2030,10 +2091,14 @@ def test_submit_binds_frozen_judge_without_explicit_factory_preparation(
     case = {"images": [decoded], "sample_id": "original"}
     assert reward(["sample"], cases=[case]) == [1.0]
     assert case["images"][0] is decoded
-    Path(factory_file).write_text("raise RuntimeError('outdated worker')\n")
+    worker = Path(factory_file)
+    old_time = worker.stat().st_mtime_ns
     bind_training_rewards(request["workflow"])
-    refreshed = runpy.run_path(factory_file)[factory_name](**parameters)
-    assert refreshed(["sample"], images=[[decoded]]) == [1.0]
+    assert worker.stat().st_mtime_ns == old_time
+    worker.write_text("raise RuntimeError('outdated worker')\n")
+    with pytest.raises(ValueError, match="adapter digest changed"):
+        bind_training_rewards(request["workflow"])
+    assert "outdated worker" in worker.read_text()
 
 
 @pytest.mark.parametrize(
