@@ -1938,7 +1938,14 @@ class PiAdapter:
                         )
                     if self._checkpoint_eval_changed and any(
                         result.get(key) != row["receipt"].get(key)
-                        for key in ("phase", "task_status", "reason", "run_id", "error")
+                        for key in (
+                            "phase",
+                            "task_status",
+                            "reason",
+                            "run_id",
+                            "task_id",
+                            "error",
+                        )
                     ):
                         self._checkpoint_eval_changed(
                             session.session_id,

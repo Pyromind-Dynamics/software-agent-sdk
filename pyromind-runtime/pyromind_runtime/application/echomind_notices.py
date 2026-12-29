@@ -4,16 +4,69 @@ from collections.abc import Iterator
 from pathlib import PurePosixPath
 from urllib.parse import urlencode
 
+from pyromind_runtime.application.model_evaluation_plan import checkpoint_eval_tasks
+from pyromind_runtime.application.native_evaluation_delivery import (
+    checkpoint_submission_task,
+    current_evaluation_runs,
+    evaluation_task,
+    evaluation_training_runs,
+)
 from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
 from pyromind_runtime.application.project_observations import init_replay_comparison
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
 from pyromind_runtime.domain.versions import ArtifactVersion
 
 
 REPORT_HANDOFF_PREFIX = "report-handoff:"
 DEFERRED_PLAN_PREFIX = "requirement:deferred-plan:"
+
+
+def studio_task_label(run: ExperimentExecutionView) -> str | None:
+    if run.role_id != "main":
+        return None
+    kind = (run.stage_snapshot or {}).get("kind")
+    return {"train": "训练任务", "eval": "评测任务"}.get(str(kind))
+
+
+def evaluation_submissions(
+    project: ProjectView,
+    policy: PreparationPolicy | None,
+    snapshot: ConversationSnapshot,
+    tasks: set[str],
+    rows: list[dict],
+) -> Iterator[tuple[str, str, str | None]]:
+    """Use accepted Runs, never a Watch, preflight or a pending Job."""
+    bindings = checkpoint_eval_tasks(project, policy)
+    runs = current_evaluation_runs(project, snapshot)
+    latest = {
+        (row["training_run"], row["node"], row["kind"], row["checkpoint"]): row
+        for row in rows
+    }
+    for row in latest.values():
+        receipt = row["receipt"]
+        run_id = receipt.get("run_id")
+        if receipt.get("phase") != "submitted" or not run_id:
+            continue
+        node, source = row["node"], row["training_run"]
+        if row["kind"] == "checkpoint":
+            task = checkpoint_submission_task(
+                project, bindings, runs, node, source, row["config"].get("sample_data")
+            )
+            producer = runs.get(bindings[task.id]) if task else None
+            if not producer or producer.run_id != source:
+                continue
+            subject = f"第 {row['step']} 步模型的评测"
+        else:
+            task = evaluation_task(project, tasks, node)
+            if not task or source not in evaluation_training_runs(
+                project, task.id, runs
+            ):
+                continue
+            subject = "基模评测" if row["kind"] == "baseline" else "模型评测"
+        yield str(run_id), subject, receipt.get("task_id")
 
 
 def latest_origin(snapshot: ConversationSnapshot) -> str | None:

@@ -99,10 +99,12 @@ from pyromind_runtime.application.echomind_chat import EchoMindChat
 from pyromind_runtime.application.echomind_notices import (
     DEFERRED_PLAN_PREFIX,
     REPORT_HANDOFF_PREFIX,
+    evaluation_submissions,
     latest_origin,
     ready_plan_continuation,
     ready_report_messages,
     report_handoff_instruction,
+    studio_task_label,
     visible_chat_event,
     visible_chat_snapshot,
 )
@@ -7295,6 +7297,11 @@ class ConversationRuntime:
             previous.with_platform_binding(task_id, (task_id,)),
             binding_only=True,
         )
+        if correlation.type == "main" and correlation.task_kind in {
+            "workflow_run",
+            "evaluation",
+        }:
+            self._announce_plan_submission(store, previous, task_id)
 
     async def bind_plan_submission(
         self,
@@ -7392,6 +7399,8 @@ class ConversationRuntime:
         self._record_execution(
             store, run.model_copy(update={"platform_task_id": platform_task_id})
         )
+        if platform_task_id and not failed:
+            self._announce_plan_submission(store, run, platform_task_id)
         return platform_task_id
 
     def _record_execution(
@@ -16101,13 +16110,7 @@ class ConversationRuntime:
         context: RequestContext,
     ) -> bool:
         ledger = self.checkpoint_evaluations
-        if (
-            ledger is None
-            or not self._uses_checkpoint_eval(store)
-            or snapshot.automatic_turns_suspended
-            or snapshot.pending_inputs
-            or snapshot.pending_permissions
-        ):
+        if ledger is None or not self._uses_checkpoint_eval(store):
             return False
         project = await self.get_project(snapshot.conversation_id, context)
         if project is None or not project.cluster:
@@ -16119,11 +16122,30 @@ class ConversationRuntime:
             project.project_id,
             project.cluster,
         )
+        policy = store.preparation_policy()
+        tasks = model_evaluation_tasks(project, policy)
+        for run_id, subject, studio_id in evaluation_submissions(
+            project, policy, snapshot, tasks, rows
+        ):
+            detail = f"（Studio 任务 #{studio_id}）" if studio_id else ""
+            self._emit_project_task_notice(
+                store,
+                snapshot,
+                f"execution-notice:eval-run:{run_id}",
+                f"{subject}已提交，评测运行 #{run_id}{detail}。",
+                phase="submitted" if studio_id else "pending-id",
+            )
+        if (
+            snapshot.automatic_turns_suspended
+            or snapshot.pending_inputs
+            or snapshot.pending_permissions
+        ):
+            return False
         latest = {
             row["node"]: row for row in rows if row["kind"] in {"test", "baseline"}
         }
         queued = False
-        for task_id in model_evaluation_tasks(project, store.preparation_policy()):
+        for task_id in tasks:
             row = latest.get(task_id)
             run = self._plan_attempt(snapshot, project, task_id)
             valid_training = {
@@ -17829,7 +17851,7 @@ class ConversationRuntime:
             if self._shows_task_continuation(store, task):
                 self._emit_task_continuation_notice(
                     store,
-                    conversation_id,
+                    updated_snapshot,
                     task,
                     phase="paused" if blocked else "waiting",
                 )
@@ -18165,16 +18187,73 @@ class ConversationRuntime:
             if task is not None:
                 self.task_monitor.register(conversation_id, task)
 
+    def _announce_plan_submission(
+        self, store: FileProductStore, run: ExperimentExecutionView, task_id: str
+    ) -> None:
+        label = studio_task_label(run)
+        if not label:
+            return
+        snapshot = store.load_snapshot()
+        if any(
+            t.task_id == task_id and t.status in _TERMINAL_EXTERNAL_TASK_STATUSES
+            for t in snapshot.external_tasks
+        ):
+            return
+        self._emit_project_task_notice(
+            store,
+            snapshot,
+            f"execution-notice:studio:{task_id}",
+            f"Studio 已受理{label} #{task_id}（{run.task_name}）。",
+            phase="submitted",
+        )
+
+    def _emit_project_task_notice(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        message_id: str,
+        text: str,
+        *,
+        phase: str,
+    ) -> None:
+        # Eval can return its Run ID before Studio assigns a task ID.
+        if any(
+            isinstance(item, TimelineMessage)
+            and item.item_id == message_id
+            and (phase == "pending-id" or item.project_reply == text)
+            for item in snapshot.timeline
+        ):
+            return
+        event, _ = store.append(
+            ProductEvent(
+                event_id=f"{message_id}:{phase}",
+                conversation_id=snapshot.conversation_id,
+                type="message.completed",
+                payload={
+                    "message_id": message_id,
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": text}],
+                    "project_reply": text,
+                },
+            )
+        )
+        if event.seq > snapshot.through_seq:
+            self._publish(event)
+
     def _emit_task_continuation_notice(
         self,
         store: FileProductStore,
-        conversation_id: str,
+        snapshot: ConversationSnapshot,
         task: ExternalTaskState,
         *,
         phase: Literal["waiting", "started", "paused"],
     ) -> None:
         kind = task.correlation.task_kind if task.correlation else task.kind
         label = "评测任务" if kind == "evaluation" else "平台任务"
+        for run in snapshot.experiment_executions or ():
+            if task.task_id in (run.platform_task_id, *run.platform_task_ids):
+                label = studio_task_label(run) or label
+                break
         status = {
             "succeeded": "已完成",
             "failed": "失败",
@@ -18187,21 +18266,13 @@ class ConversationRuntime:
             "paused": "已收到平台结果，自动续跑当前处于暂停状态。",
         }[phase]
         text = f"{label} {task.task_id} {status}。{next_step}"
-        message_id = f"external-task:{task.task_id}:continuation"
-        event, _ = store.append(
-            ProductEvent(
-                event_id=f"{message_id}:{phase}",
-                conversation_id=conversation_id,
-                type="message.completed",
-                payload={
-                    "message_id": message_id,
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": text}],
-                    "project_reply": text,
-                },
-            )
+        self._emit_project_task_notice(
+            store,
+            snapshot,
+            f"external-task:{task.task_id}:continuation",
+            text,
+            phase=phase,
         )
-        self._publish(event)
 
     def _emit_task_completion_notice(
         self,
@@ -20253,6 +20324,7 @@ class ConversationRuntime:
                     and product_event.task_id
                     and product_event.task_id.startswith(REPORT_HANDOFF_PREFIX)
                     and product_event.payload.get("role") == "assistant"
+                    and not product_event.payload.get("intermediate")
                     and product_event.payload.get("project_reply")
                 ):
                     product_event = product_event.model_copy(
@@ -20359,7 +20431,7 @@ class ConversationRuntime:
                     )
                     if task is not None and self._shows_task_continuation(store, task):
                         self._emit_task_continuation_notice(
-                            store, persisted.conversation_id, task, phase="started"
+                            store, snapshot, task, phase="started"
                         )
                 if (
                     persisted.type == "status.changed"

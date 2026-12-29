@@ -152,7 +152,7 @@ test("an experiment can revisit its baseline and analyze new data across rounds"
     if (step === 3) return call(response, "handoff_to_platform", { objective: "Recheck baseline on split B" });
     if (step === 4) return call(response, "terminal", { command: "init-split-B" });
     if (step === 5) return call(response, "handoff_to_main", { summary: "Split B verified", artifacts: [report] });
-    if (step === 6) return call(response, "read", { path: report });
+    if (step === 6) return call(response, "read", { path: report }, "[[echomind:reply]]Checking the new split.");
     text(response, "[[echomind:reply]]Rare classes need more coverage.");
   });
   await f.restart();
@@ -173,6 +173,7 @@ test("an experiment can revisit its baseline and analyze new data across rounds"
   assert.match(f.turns[6], /Split B verified/);
   assert.match(f.turns[6], /rare_class_misses/);
   assert.doesNotMatch(f.turns[6], /PRIVATE_SDK_LOG|checkpoint receipt|baseline receipt/);
+  assert.equal(f.events.filter(e => e.kind === "message.completed" && e.payload.project_reply === "Checking the new split.").length, 1);
   assert.equal(f.events.filter(e => e.payload.project_reply === "Rare classes need more coverage.").length, 1);
 });
 

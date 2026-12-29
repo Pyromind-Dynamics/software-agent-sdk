@@ -166,22 +166,23 @@ export class PiEventNormalizer {
       ? (text) => text.replace(MARKDOWN_LINK_PATTERN, (_link, label: string, url: string) =>
           `${label}${this.storageUrls.get(signedUrlIdentity(url) ?? "") ?? url})`)
       : undefined);
-    // A marked explanation before handing over control is part of the public
-    // conversation. Never publish ordinary tool commentary or handoff arguments.
-    const transfer = source === "main" && message.role === "assistant" && message.stopReason === "toolUse"
-      && message.content.some(block => block.type === "toolCall" && block.name === "handoff_to_platform");
+    // Main can mark a public update before any tool, including a handoff.
+    // Unmarked commentary stays private even when the tool ends the turn.
+    const mainToolTurn = source === "main" && message.role === "assistant" && message.stopReason === "toolUse"
+      && message.content.some(block => block.type === "toolCall");
     let reply: string | undefined;
     if ((directReply || projectDialogue || callbackReply) && message.role === "assistant" &&
-      (transfer || (message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall")))) {
+      (mainToolTurn || (message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall")))) {
       const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n").trimStart();
       const marked = text.startsWith(PUBLIC_REPLY_HEADER);
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
       // Code spans can be identified safely once the complete reply is available.
       const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
-      if ((marked || (!transfer && source !== "platform" && !callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
+      if ((marked || (!mainToolTurn && source !== "platform" && !callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,
+      ...(mainToolTurn && reply ? { intermediate: true } : {}),
       ...((directReply || callbackReply) && reply !== undefined ? { preparation_reply: reply } : {}),
       ...(projectDialogue && message.role === "assistant" && (reply || this.streamedProjectReply)
         ? { project_reply: reply || null } : {}),

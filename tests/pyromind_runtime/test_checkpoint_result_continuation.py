@@ -1,11 +1,18 @@
+import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from pyromind_agent_server.api.execution_view import execution_event, execution_snapshot
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
-from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.events import HarnessEvent, ProductEvent
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.snapshot import TimelineMessage
+from pyromind_runtime.domain.task_correlation import (
+    ProjectTaskReference,
+    TaskCorrelation,
+)
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
@@ -18,25 +25,9 @@ from .test_preparation import (
 from .test_sdk_task_callbacks import sdk_project_runtime as sdk_project_runtime
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "checkpoint",
-        "test",
-        "baseline",
-        "failed",
-        "waiting",
-        "wrong_training",
-        "selection_completed",
-        "paused",
-        "busy",
-        "mismatched_inputs",
-    ],
-)
-async def test_checkpoint_result_resumes_its_existing_task_once(
-    sdk_project_runtime, tmp_path, monkeypatch, case
-):
-    runtime, context, original = sdk_project_runtime
+@pytest.fixture
+def train_eval_project(sdk_project_runtime, monkeypatch):
+    runtime, _, original = sdk_project_runtime
     project = _project(
         {
             **original.model_dump(),
@@ -76,6 +67,188 @@ async def test_checkpoint_result_resumes_its_existing_task_once(
         }
     )
     monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    return project
+
+
+async def test_public_progress_is_not_delivery_of_the_pending_report(
+    sdk_project_runtime,
+):
+    runtime, _, project = sdk_project_runtime
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    queue = runtime._active[scope].adapter.queues[scope]
+    for message_id, text in (
+        ("progress", "正在核对评测结果。"),
+        ("final", "报告已交付。"),
+    ):
+        queue.put_nowait(
+            HarnessEvent(
+                event_id=message_id,
+                session_id=scope,
+                run_id="delivery",
+                task_id="report-handoff:v8",
+                type="message.completed",
+                payload={
+                    "message_id": message_id,
+                    "role": "assistant",
+                    "project_reply": text,
+                    "intermediate": message_id == "progress",
+                },
+            )
+        )
+    async with asyncio.timeout(3):
+        while not any(
+            item.item_id == "final" for item in store.load_snapshot().timeline
+        ):
+            await asyncio.sleep(0.01)
+    progress, final = [
+        m
+        for m in execution_snapshot(store.load_snapshot()).timeline
+        if isinstance(m, TimelineMessage)
+    ]
+    assert progress.project_reply == "正在核对评测结果。"
+    assert not progress.execution_notice
+    assert final.execution_notice and final.execution_notice.target_id == "v8"
+
+
+async def test_studio_submission_and_completion_are_visible_once(
+    sdk_project_runtime, train_eval_project, monkeypatch
+):
+    runtime, _, _ = sdk_project_runtime
+    project = train_eval_project
+    monkeypatch.setattr(runtime._preparations.store, "project", lambda _: project)
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            command_allowlist=("enqueue_task",),
+        )
+    )
+    correlation = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="workflow_run",
+            execution=ProjectTaskReference(
+                project_id=project.project_id,
+                plan_sequence=project.plan_sequence,
+                task_id="train",
+                attempt=1,
+            ),
+        )
+    )
+    for status in ("Pending", "Running", "Running", "Succeeded", "Succeeded"):
+        await runtime.deliver_external_task_status(
+            scope,
+            task_id="42",
+            status=status,
+            correlation=correlation,
+            trusted_platform=True,
+        )
+    notices = [
+        execution_event(e).payload["project_reply"]
+        for e in store.replay()
+        if e.type == "message.completed"
+    ]
+    assert len(notices) == 2
+    assert notices[0] == "Studio 已受理训练任务 #42（train）。"
+    assert isinstance(notices[1], str) and notices[1].startswith("训练任务 42 已完成")
+    assert [
+        m.project_reply
+        for m in execution_snapshot(store.load_snapshot()).timeline
+        if isinstance(m, TimelineMessage)
+    ] == notices
+
+
+async def test_watch_reports_accepted_run_before_eval_is_queued(
+    sdk_project_runtime, train_eval_project, tmp_path, monkeypatch
+):
+    runtime, context, _ = sdk_project_runtime
+    project = train_eval_project
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    store.apply_configuration(
+        SessionPolicy(
+            preparation_policy=ECHOMIND_PRODUCT_PROFILE.preparation_policy,
+            tool_allowlist=("run_checkpoint_eval",),
+        )
+    )
+    monkeypatch.setattr(runtime, "reconcile_versions", AsyncMock(return_value=True))
+    train = runtime._ensure_plan_attempt(store, project, "train")
+    assert train is not None
+    ledger = CheckpointEvaluations(tmp_path)
+    runtime.checkpoint_evaluations = ledger
+
+    def register(source):
+        key, _ = ledger.register(
+            owner=context.user_id,
+            conversation=scope,
+            project=project.project_id,
+            route=project.cluster,
+            training_run=source,
+            node="eval",
+            checkpoint="/workspace/train/checkpoint-8",
+            step=8,
+            kind="checkpoint",
+            attempt=1,
+            config={
+                "training_run": source,
+                "node_id": "eval",
+                "sample_data": "/workspace/val.jsonl",
+            },
+        )
+        return key
+
+    async def refresh():
+        runtime.checkpoint_evaluation_changed(scope, None)
+        await runtime._checkpoint_rechecks[scope]
+        saved = store.load_snapshot()
+        assert not saved.experiment_queue
+        return [
+            m.project_reply
+            for m in execution_snapshot(saved).timeline
+            if isinstance(m, TimelineMessage)
+        ]
+
+    ledger.record(register("previous-training"), {"phase": "submitted", "run_id": 271})
+    key = register(train.run_id)
+    ledger.record(key, {"phase": "waiting_submission", "job_id": 10})
+    assert await refresh() == []
+    receipt = {"phase": "submitted", "run_id": 272, "task_status": "Pending"}
+    ledger.record(key, receipt)
+    assert await refresh() == ["第 8 步模型的评测已提交，评测运行 #272。"]
+    ledger.record(key, {**receipt, "task_id": "2459"})
+    expected = "第 8 步模型的评测已提交，评测运行 #272（Studio 任务 #2459）。"
+    assert await refresh() == [expected]
+    assert await refresh() == [expected]
+    events = [
+        execution_event(e) for e in store.replay() if e.type == "message.completed"
+    ]
+    assert len(events) == 2
+    assert events[0].payload["message_id"] == events[1].payload["message_id"]
+    assert events[1].payload["project_reply"] == expected
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "checkpoint",
+        "test",
+        "baseline",
+        "failed",
+        "waiting",
+        "wrong_training",
+        "selection_completed",
+        "paused",
+        "busy",
+        "mismatched_inputs",
+    ],
+)
+async def test_checkpoint_result_resumes_its_existing_task_once(
+    sdk_project_runtime, train_eval_project, tmp_path, monkeypatch, case
+):
+    runtime, context, _ = sdk_project_runtime
+    project = train_eval_project
     monkeypatch.setattr(runtime, "_schedule_notification_retry", Mock())
     store = runtime._store(project.conversation_id)
     store.apply_configuration(
@@ -144,6 +317,12 @@ async def test_checkpoint_result_resumes_its_existing_task_once(
     queued = await runtime._queue_checkpoint_result_continuations(
         store, snapshot, context
     )
+    if case == "waiting":
+        assert [
+            m.project_reply
+            for m in store.load_snapshot().timeline
+            if isinstance(m, TimelineMessage)
+        ] == ["模型评测已提交，评测运行 #272（Studio 任务 #2459）。"]
     if case in {
         "checkpoint",
         "waiting",

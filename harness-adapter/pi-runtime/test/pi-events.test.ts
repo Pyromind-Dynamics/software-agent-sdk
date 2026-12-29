@@ -209,6 +209,35 @@ test("project rounds publish the final answer without tool commentary or reasoni
   assert.equal(complete([answer], false), undefined);
 });
 
+test("only marked Main updates survive ordinary tool turns with the original message identity", () => {
+  const normalizer = new PiEventNormalizer("manager", "run");
+  const finish = (source: "main" | "platform" | undefined, text: string, reason = "toolUse", project = true) =>
+    normalizer.translate({ type: "message_end", message: {
+      role: "assistant", stopReason: reason, content: [
+        { type: "thinking", thinking: "private" }, { type: "text", text },
+        { type: "toolCall", id: "a", name: "write", arguments: { content: "private" } },
+      ], usage: { input: 1, output: 1, cacheRead: 0, cost: { total: 0 } },
+    } } as unknown as AgentSessionEvent, false, false, project, source)[0]!.payload;
+  const marked = "[[echomind:reply]]本轮从同一基座重新训练。";
+  const [begin] = normalizer.translate({ type: "message_start", message: {
+    role: "assistant", content: [],
+  } } as unknown as AgentSessionEvent, false, false, true, "main");
+  const [delta] = normalizer.translate({ type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: marked },
+  } as AgentSessionEvent, false, false, true, "main");
+  const completed = finish("main", marked);
+  assert.equal(completed.intermediate, true);
+  assert.equal(delta!.payload.project_reply_delta, "本轮从同一基座重新训练。");
+  assert.equal(completed.message_id, begin!.payload.message_id);
+  assert.equal(completed.project_reply, delta!.payload.project_reply_delta);
+
+  for (const payload of [
+    finish("main", "private"), finish("main", marked + "<analysis>private</analysis>"),
+    finish("main", marked, "aborted"), finish("main", marked, "error"),
+    finish("platform", marked), finish(undefined, marked), finish("main", marked, "toolUse", false),
+  ]) assert.ok(!payload.project_reply && !payload.preparation_reply);
+});
+
 test("a marked project reply streams safe fragments with the final message identity", () => {
   const normalizer = new PiEventNormalizer("manager", "run", [], new Map(), "stage-task");
   const start = () => normalizer.translate({ type: "message_start", message: { role: "assistant", content: [] } } as unknown as AgentSessionEvent, false, false, true)[0]!;
