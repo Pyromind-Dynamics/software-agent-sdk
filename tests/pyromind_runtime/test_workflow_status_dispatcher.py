@@ -371,7 +371,9 @@ async def test_only_trusted_platform_can_adopt_and_update_signed_sdk_tasks(tmp_p
         await dispatcher.dispatch(status="Succeeded", **arguments)
         assert store.load_snapshot().external_tasks == ()
 
-        await dispatcher.dispatch(status="Running", trusted_platform=True, **arguments)
+        await dispatcher.dispatch(
+            status="Running", trusted_platform=True, workflow_name="训练图", **arguments
+        )
         assert store.load_snapshot().external_tasks[0].status == "running"
 
         with pytest.raises(PermissionError, match="trusted platform"):
@@ -382,6 +384,7 @@ async def test_only_trusted_platform_can_adopt_and_update_signed_sdk_tasks(tmp_p
             status="Succeeded", trusted_platform=True, **arguments
         )
         assert store.load_snapshot().external_tasks[0].status == "succeeded"
+        assert store.load_snapshot().external_tasks[0].workflow_name == "训练图"
     finally:
         await runtime.close()
 

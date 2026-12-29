@@ -165,6 +165,9 @@ class StudioWorkflowNotifyHandler(MessageHandler):
                 "correlation": correlation,
             }
         )
+        name = event.workflow_name or message_data.get("workflow_name")
+        if isinstance(name, str) and name.strip():
+            routing["workflow_name"] = name.strip()
         result = await deliver_workflow_status(
             task_id=task_id,
             status=(
