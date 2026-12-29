@@ -77,6 +77,7 @@ test("relay sessions keep separate histories, callback permissions and terminal 
   t.after(() => rm(root, { recursive: true, force: true }));
   const params = {
     ...config, preparation_dialogue: true, project_memory: true, platform_sdk_enabled: true, sdk_local: true,
+    supervise_retries: true,
     terminal_environment: { PRIVATE_ENV: "executor-only" }, system_prompt: "EXECUTION_ONLY",
     tool_allowlist: ["read", "terminal", "evidence"],
     session_relay: { system_prompt: "ANALYSIS_ONLY", tool_allowlist: ["read", "terminal"], skill_allowlist: [] },
@@ -104,6 +105,7 @@ test("relay sessions keep separate histories, callback permissions and terminal 
       execute: async () => ({ content: [], details: {} }) },
   });
   const main = createMainSessionParams(params);
+  assert.equal(main.supervise_retries, true);
   const executor = await createPiSession(params, peer, options("handoff_to_main"));
   const analyst = await createPiSession(main, peer, options("handoff_to_platform"));
   const close = async ({ session }: typeof analyst) => {

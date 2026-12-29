@@ -65,8 +65,9 @@ def test_detect_dense_vision_model_from_mounted_config_only(tmp_path):
         ({"chat_template_kwargs": {"enable_thinking": True}}, "H20", 4096, 4),
     ],
 )
+@pytest.mark.parametrize("window", [None, 16384])
 def test_initial_request_workers_frozen_before_replay(
-    tmp_path, monkeypatch, generation, gpu, token_count, workers
+    tmp_path, monkeypatch, generation, gpu, token_count, workers, window
 ):
     from pyromind_common.platform import evaluation, evaluation_core
 
@@ -80,6 +81,7 @@ def test_initial_request_workers_frozen_before_replay(
         return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
 
     def measure(**kwargs):
+        assert kwargs["capacity"] == window
         batch = kwargs.get("init_batch")
         if batch is not None:
             assert generation is None and gpu == "NVIDIA-H20"
@@ -88,10 +90,16 @@ def test_initial_request_workers_frozen_before_replay(
                     [{"role": "user", "content": "Find defects"}], [(640, 640)]
                 )
             batch.max_tokens = token_count
+        return token_count - 1024
 
     monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
     monkeypatch.setattr(evaluation, "_small_dense_vision_model", lambda path: True)
     monkeypatch.setattr(evaluation_core, "check_token_budget", measure)
+    parser_env = (
+        {"TEST_REASONING_PARSER": "qwen3"}
+        if generation and "chat_template_kwargs" in generation and window
+        else None
+    )
     run = evaluation.stage_prediction_init(
         source_path="public_data/validation.jsonl",
         mapping={"user_prompt_field": "q", "media_field": "imgs"},
@@ -101,6 +109,8 @@ def test_initial_request_workers_frozen_before_replay(
         gpu_count=1,
         gpu_product=gpu,
         generation=generation,
+        reasoning_parser_env=parser_env,
+        **({"max_model_len": window} if window else {}),
     )
     folder = tmp_path / "public_data/init"
     inputs = folder / "inputs" / run["run_id"]
@@ -122,6 +132,18 @@ def test_initial_request_workers_frozen_before_replay(
         assert "require_reasoning" not in contents["generation"]
     assert json.loads((inputs / config.name).read_bytes()) == contents
     saved = json.loads((frozen / "evaluation-definition.json").read_bytes())
+    assert saved["measured_input_tokens"] == token_count - 1024
+    assert saved["inference"].get("max_model_len") == window
+    assert saved["inference"].get("reasoning_parser_env") == parser_env
+    graph = DslConverter().from_python(
+        Path(run["workflow_path"]).read_text(), name=run["name"]
+    )
+    serving = next(
+        node["data"]["config"]
+        for node in graph["nodes"]
+        if node["data"]["nodeType"] == "VLLMInference"
+    )
+    assert serving.get("environment") == parser_env
     assert saved["evaluation_config"] == contents
     declaration = json.loads(Path(run["replay_declaration_path"]).read_bytes())
     assert declaration["assets"][f"/workspace/{config.relative_to(tmp_path)}"] == (

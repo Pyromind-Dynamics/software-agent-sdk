@@ -41,7 +41,7 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
     throw new Error(method);
   });
   let runtime: PiAgentRuntime;
-  async function start(development: boolean) {
+  async function start(development: boolean, defer = false) {
     runtime = new PiAgentRuntime(f.peer);
     await runtime.handle("start", {
       ...f.config, tools: [], tool_allowlist: ["read", "terminal", "ask_user"], system_prompt: "PLATFORM_PRIVATE",
@@ -51,6 +51,7 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
       session_relay: { system_prompt: "MAIN_PRIVATE", tool_allowlist: ["read", "ask_user"], skill_allowlist: [] },
       preparation_dialogue: !development, project_dialogue: development, queue_user_messages: development,
       await_external_tasks: true, turn_settlement_enabled: development,
+      defer_automatic_turns: defer,
     });
     const { main, session: platform } = runtime as unknown as { main: AgentSession; session: AgentSession };
     const read = main.agent.state.tools.find(tool => tool.name === "read")!;
@@ -76,11 +77,15 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
     ...f, turns, jobs, pending, projectRuns, artifacts, reviews: () => reviews,
     get sessions() { return runtime as unknown as { main: AgentSession; session: AgentSession }; },
     busy: () => runtime.handle("session.has_pending_work", {}),
-    restart: async () => {
+    restart: async (defer = false) => {
       await runtime.handle("close", {});
       await new Promise<void>(done => setImmediate(done));
-      await start(true);
+      await start(true, defer);
     },
+    recover: (root: string, params: JsonObject) => runtime.handle("turn.recover", {
+      run_id: "recovery:1", recovery_id: "repair", root_run_id: root, previous_run_id: root,
+      project: true, ...params,
+    }),
     cancel: () => runtime.handle("cancel", {}),
     prompt: (id: string, value: string, immediate = false) => runtime.handle("prompt",
       { run_id: id, content: [{ type: "text", text: value }], immediate }),
@@ -295,6 +300,46 @@ test("an interrupted callback resumes on the receiving session and settles once"
   assert.match(f.turns[2], /MAIN_PRIVATE/);
   assert.equal(f.turns[2].split("Verified baseline receipt").length, 2);
   assert.doesNotMatch(f.turns[2], /Private callback/);
+  assert.equal((await callback() as JsonObject).completed, true);
+  assert.equal(f.turns.length, 3);
+});
+
+test("supervised recovery continues the original user turn in Main without replaying it", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step > 1) text(response, "[[echomind:reply]]Analysis resumed");
+  });
+  await f.prompt("request", "Inspect the baseline");
+  await eventually(() => f.turns.length === 1);
+  await f.restart(true);
+  assert.equal(await f.recover("request", {
+    commands: [{ command_id: "request", content: [{ type: "text", text: "Inspect the baseline" }] }],
+    user_recorded: true,
+  }), "accepted");
+  await eventually(() => f.events.some(e => e.runId === "recovery:1" && e.kind === "run.finished"));
+  assert.equal(f.turns.length, 2);
+  assert.match(f.turns[1], /MAIN_PRIVATE/);
+  assert.equal(f.turns[1].split("Inspect the baseline").length, 2);
+  assert.ok(f.events.some(e => e.payload.project_reply === "Analysis resumed"));
+});
+
+test("a deferred callback handoff waits for turn recovery and settles only once", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_main", { summary: "Verified result" });
+    if (step > 2) text(response, "[[echomind:reply]]Resumed once");
+  });
+  const task = "preparation-evidence:03";
+  const callback = () => f.notify(task, { kind: "preparation_evidence" }, "Private callback");
+  await callback();
+  await eventually(() => f.turns.length === 2);
+  const root = f.events.find(e => e.kind === "agent.started")!.runId;
+  await f.restart(true);
+  await new Promise<void>(done => setImmediate(done));
+  assert.equal(f.turns.length, 2);
+  assert.equal(await f.recover(root, { task_id: task, completed_operations: ["handoff_to_main"] }), "accepted");
+  await eventually(() => f.events.some(e => e.runId === "recovery:1" && e.kind === "run.finished"));
+  assert.match(f.turns[2], /MAIN_PRIVATE/);
+  assert.doesNotMatch(f.turns[2], /Private callback/);
+  assert.equal(f.turns[2].split("Verified result").length, 2);
   assert.equal((await callback() as JsonObject).completed, true);
   assert.equal(f.turns.length, 3);
 });

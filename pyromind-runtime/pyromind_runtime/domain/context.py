@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from pydantic import SecretStr
+
 from pyromind_runtime.domain.task_correlation import TaskOrigin
 
 
@@ -27,3 +29,4 @@ class RequestContext:
     execution_trace: ExecutionTrace | None = None
     preparation_revision: int | None = None
     plan_task_id: str | None = None
+    platform_access_key: SecretStr | None = None

@@ -789,12 +789,15 @@ def test_retry_stops_on_cluster_mismatch_and_rejects_incomplete_cluster(tmp_path
     [
         "success",
         "denied",
+        "denied_html",
+        "expired_403",
         "partial",
         "expired",
         "failed",
         "timeout_removed",
         "timeout_present",
         "incomplete_listing",
+        "recheck_failed",
         "unconfirmed",
         "accepted",
         "malformed",
@@ -825,6 +828,12 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch, caplog):
         if url.endswith("/file_list"):
             if calls:
                 checks.append(path)
+                if outcome == "recheck_failed":
+                    return httpx.Response(
+                        502,
+                        json={"detail": "gateway busy"},
+                        request=httpx.Request("POST", url),
+                    )
             data = {
                 "list": [
                     {
@@ -843,12 +852,33 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch, caplog):
             calls.append(path)
             if outcome in ("success", "timeout_removed", "incomplete_listing"):
                 paths.pop(path)
-            if outcome in ("timeout_removed", "timeout_present", "incomplete_listing"):
-                raise httpx.ReadTimeout("no reply")
+            if outcome in (
+                "timeout_removed",
+                "timeout_present",
+                "incomplete_listing",
+                "recheck_failed",
+            ):
+                raise httpx.ReadTimeout("no reply test-cookie token=hidden-token")
             if outcome == "expired":
-                data = {"isLoggedIn": False}
+                return httpx.Response(
+                    200,
+                    json={"success": False, "data": {"isLoggedIn": False}},
+                    request=httpx.Request("POST", url),
+                )
+            elif outcome == "expired_403":
+                return httpx.Response(
+                    403, json={"isLoggedIn": False}, request=httpx.Request("POST", url)
+                )
+            elif outcome == "denied_html":
+                return httpx.Response(
+                    403,
+                    text="<body>private-content</body>",
+                    request=httpx.Request("POST", url),
+                )
             elif outcome == "partial":
-                data = {"failed_files": ["bad"]}
+                data = {
+                    "failed_files": [{"path": "hidden-file", "reason": "file locked"}]
+                }
             elif outcome == "failed":
                 data = False
             elif outcome == "unconfirmed":
@@ -896,13 +926,52 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch, caplog):
         if outcome in ("success", "timeout_removed"):
             delete()
         else:
-            with pytest.raises(RuntimeError):
+            with pytest.raises(cleanup.StorageCleanupError) as failure:
                 delete()
+            message = str(failure.value)
+            assert "删除目录" in message
+            assert "test-cookie" not in message and "hidden-token" not in message
+            if outcome in ("timeout_present", "incomplete_listing", "recheck_failed"):
+                assert "未收到 HTTP 响应" in message
+                assert "ReadTimeout" in message and "no reply" in message
+            if outcome == "recheck_failed":
+                assert (
+                    "复查失败" in message
+                    and "HTTP 502" in message
+                    and "gateway busy" in message
+                )
+            if outcome == "incomplete_listing":
+                assert (
+                    "复查失败" in message
+                    and "HTTP 200" in message
+                    and "目录清单不完整" in message
+                )
+            if outcome in ("denied", "denied_html"):
+                assert "HTTP 403" in message and "权限不足" in message
+                assert "管理员" in message and "重新登录" not in message
+                assert "private-content" not in message
+            if outcome in ("expired", "expired_403"):
+                assert "重新登录" in message and "权限不足" not in message
+            if outcome == "partial":
+                assert "file locked" in message and "hidden-file" not in message
+            if outcome == "malformed":
+                assert "HTTP 200" in message and "JSONDecodeError" in message
+            if outcome == "accepted":
+                assert "HTTP 202" in message
     if outcome.startswith("timeout"):
         assert "error=ReadTimeout" in caplog.text
         assert "test-cookie" not in caplog.text
+        assert "hidden-token" not in caplog.text
     assert calls == ["/.pyromind-agent/c/out"]
-    if outcome in ("success", "denied", "partial", "expired", "failed"):
+    if outcome in (
+        "success",
+        "denied",
+        "denied_html",
+        "partial",
+        "expired",
+        "expired_403",
+        "failed",
+    ):
         assert checks == []
     else:
         assert checks == ["/.pyromind-agent/c"]
@@ -912,6 +981,106 @@ def test_owner_cookie_portal_cleanup(outcome, monkeypatch, caplog):
         assert calls == ["/.pyromind-agent/c/out"]
     assert "/.pyromind-agent/c/input/shared.jsonl" in paths
     assert "/workspace" in paths
+
+
+def test_cleanup_retry_distinguishes_missing_cookie_from_wrong_cluster():
+    from pyromind_agent_server.echomind_storage_cleanup import (
+        StorageCleanupError,
+        build_storage_deleter,
+    )
+
+    with pytest.raises(StorageCleanupError, match="重新登录"):
+        build_storage_deleter(
+            owner_user_id="u",
+            cluster="cn-east-1#pre2",
+            request=RequestContext(user_id="u"),
+        )
+    with pytest.raises(StorageCleanupError, match="权限不足") as denied:
+        build_storage_deleter(
+            owner_user_id="u",
+            cluster="cn-east-1#pre2",
+            request=RequestContext(
+                user_id="other", cookie="private-cookie", x_cluster="cn-east-1"
+            ),
+        )
+    assert "pre2" not in str(denied.value)
+    with pytest.raises(StorageCleanupError, match="切换.*cn-east-1#pre2") as failure:
+        build_storage_deleter(
+            owner_user_id="u",
+            cluster="cn-east-1#pre2",
+            request=RequestContext(
+                user_id="u", cookie="private-cookie", x_cluster="cn-east-1"
+            ),
+        )
+    assert "private-cookie" not in str(failure.value)
+
+
+@pytest.mark.parametrize("status", [200, 401, 403, 404, 503])
+def test_storage_failure_is_redacted_before_logging_and_persistence(
+    tmp_path, monkeypatch, caplog, status
+):
+    import httpx
+
+    from pyromind_agent_server.echomind_storage_cleanup import PlatformStorageDeleter
+    from pyromind_runtime.application.conversation_storage_cleanup import (
+        StorageCleanupItem,
+    )
+
+    def post(self, url, **kwargs):
+        assert url.endswith("/file_list")
+        return httpx.Response(
+            status,
+            request=httpx.Request("POST", url),
+            json={
+                "success": False,
+                "error_code": "OBJECT_FORBIDDEN",
+                "data": {
+                    "error": {
+                        "message": (
+                            "AccessDenied for hidden-session at "
+                            "https://files.example/a?token=x&sig=hidden-signature "
+                            "password=hidden-password "
+                            "Authorization: Bearer hidden-bearer"
+                        )
+                    }
+                },
+                "debug": "hidden-debug",
+            },
+        )
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    storage = PlatformStorageDeleter("cn-east-1", "sid=hidden-session; foo=bar")
+    store = SQLiteStorageCleanupStore(tmp_path / "cleanup.sqlite3")
+    store.create_or_resume(
+        conversation_id="c",
+        owner_user_id="owner",
+        profile_id=MANAGER_PROFILE,
+        cluster="cn-east-1",
+        items=(
+            StorageCleanupItem(
+                path="/.pyromind-agent/c",
+                kind="workspace",
+                action="delete",
+                status="pending",
+            ),
+        ),
+    )
+    local = Mock()
+    execute_storage_cleanup_job(store, "c", storage, local_cleaner=local)
+    local.assert_not_called()
+    saved = store.get("c")
+    assert saved is not None and saved.status == "failed"
+    for message in (saved.items[0].error, saved.to_public().error, caplog.text):
+        assert message is not None
+        assert "查询目录" in message and f"HTTP {status}" in message
+        assert "OBJECT_FORBIDDEN" in message
+        assert "AccessDenied" in message and "hidden-" not in message
+        if status == 401:
+            assert "重新登录" in message and "权限不足" not in message
+        elif status == 403:
+            assert "权限不足" in message and "重新登录" not in message
+        elif status == 404:
+            assert "集群不匹配" not in message and "重新登录" not in message
 
 
 def test_cleanup_reuses_only_verified_ancestors_and_one_client(
@@ -999,7 +1168,7 @@ def test_cached_sibling_is_rechecked_before_delete(monkeypatch):
             deleted.append(path)
             folders["/a"]["/a/c"] = "File"
             return {}
-        return {"list": [{"path": p, "type": t} for p, t in folders[path].items()]}
+        return 200, {"list": [{"path": p, "type": t} for p, t in folders[path].items()]}
 
     monkeypatch.setattr(storage, "_post", post)
     with storage.cleanup_session():
@@ -1025,7 +1194,7 @@ def test_storage_root_entries_are_literal_and_never_deletion_targets(
 
     def post(operation, *, path, **kwargs):
         if operation == "file_list":
-            return {
+            return 200, {
                 "list": [
                     {
                         "path": p.lstrip("/") if relative and path != "/" else p,
@@ -1074,7 +1243,7 @@ def test_nested_listing_must_have_unique_direct_children(monkeypatch, listing):
     def post(operation, *, path, **kwargs):
         assert operation == "file_list"
         paths = ["/.pyromind-agent"] if path == "/" else listing
-        return {"list": [{"path": p, "type": "Folder"} for p in paths]}
+        return 200, {"list": [{"path": p, "type": "Folder"} for p in paths]}
 
     monkeypatch.setattr(storage, "_post", post)
     with pytest.raises(ValueError):
@@ -1089,7 +1258,7 @@ def test_invalid_listing_cannot_authorize_deletion(bad, monkeypatch):
 
     def post(operation, *, path, **kwargs):
         assert operation == "file_list"
-        return {"list": [{"path": bad, "type": "Folder"}]}
+        return 200, {"list": [{"path": bad, "type": "Folder"}]}
 
     monkeypatch.setattr(storage, "_post", post)
     with pytest.raises(ValueError):
@@ -1118,7 +1287,7 @@ def test_confirmed_delete_finishes_without_relisting(root, kind, monkeypatch, tm
                 for p, t in tree.items()
                 if str(Path(p).parent) == path
             ]
-            return {"list": rows}
+            return 200, {"list": rows}
         assert operation == "delete" and path == root
         removed.append(path)
         # The portal can still display a folder after confirming deletion.

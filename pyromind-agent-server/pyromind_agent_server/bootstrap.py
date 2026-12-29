@@ -7,6 +7,7 @@ import re
 import secrets
 import sys
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -42,7 +43,10 @@ from pyromind_agent_server.echomind_resource_proposals import (
     inspect_runtime_resources,
     prepare_runtime_resources,
 )
-from pyromind_agent_server.echomind_runtime_access import build_runtime_credential_store
+from pyromind_agent_server.echomind_runtime_access import (
+    build_runtime_credential_store,
+    refresh_owner_access,
+)
 from pyromind_agent_server.echomind_runtime_factory import (
     GraphRuntimeCallbackService,
     build_echomind_runtime_scheduler,
@@ -610,11 +614,21 @@ async def start_product_runtime(app: FastAPI) -> None:
     runtime = ensure_product_runtime(app)
     if runtime is not None:
         adapter = runtime.adapters.get("pi")
+        root = runtime.conversation_root
+        credentials = build_runtime_credential_store(
+            root.parent / "projects", getattr(app.state, "config", None)
+        )
+
+        def access(context: RequestContext) -> RequestContext:
+            if credentials and context.user_id and context.user_id != "anonymous":
+                route = platform_cluster_route(context.x_cluster)
+                key = credentials.load_for_owner(context.user_id, route)
+                if key:
+                    return replace(context, platform_access_key=key)
+            return context
+
         if isinstance(adapter, PiAdapter) and adapter.sandbox_lifecycle:
-            root = Path(app.state.conversation_service.conversations_dir)
-            credentials = build_runtime_credential_store(
-                root.parent / "projects", getattr(app.state, "config", None)
-            )
+            adapter.sandbox_lifecycle.protect(runtime.retain_execution)
 
             def recovery_access(
                 conversation_id: str,
@@ -632,6 +646,13 @@ async def start_product_runtime(app: FastAPI) -> None:
             await adapter.sandbox_lifecycle.start(recovery_access)
         await runtime.recover_version_metadata()
         await runtime.start_execution_events()
+
+        def remember(context: RequestContext) -> None:
+            refresh_owner_access(
+                credentials, context, platform_cluster_route(context.x_cluster)
+            )
+
+        await runtime.start_turn_recovery(access, remember)
         stop = asyncio.Event()
         app.state.echomind_flywheel_stop = stop
         app.state.echomind_flywheel_task = asyncio.create_task(

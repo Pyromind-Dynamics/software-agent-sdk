@@ -48,7 +48,10 @@ from pyromind_common.platform.evaluation_jobs import (
     verified_run_identity,
     write_receipt,
 )
-from pyromind_common.platform.frozen_checkpoint import frozen_checkpoint_script
+from pyromind_common.platform.frozen_checkpoint import (
+    frozen_checkpoint_script,
+    previous_thinking_worker,
+)
 from pyromind_runtime.application.checkpoint_ready import (
     CheckpointMergeFailed,
     prepare_full_checkpoint_for_inference,
@@ -145,6 +148,9 @@ def test_frozen_checkpoint_reserves_context_for_inputs(environment, descriptor, 
         assert job.inference_params().get("max_model_len") == window
         assert job.request.sample_data == sample
         assert "max_model_len" not in job.request.model_dump()
+    explicit = CheckpointEvalRequest(**bound.model_dump(), max_model_len=32768)
+    assert create(explicit).inference_params()["max_model_len"] == 32768
+    assert explicit.sample_data == sample
 
 
 def test_optional_timing_lookup_skips_transport_retries_on_this_call_only(monkeypatch):
@@ -856,8 +862,13 @@ def test_local_test_context_retry_preserves_inputs_and_checks_runner(environment
     request, storage, create, client = environment
     original = request.model_dump()
     assert "max_model_len" not in original
-    with pytest.raises(ValueError, match="local tests"):
-        CheckpointEvalRequest(**original, max_model_len=16384)
+    explicit = CheckpointEvalRequest(**original, max_model_len=16384)
+    assert create(explicit).inference_params()["max_model_len"] == 16384
+    for other in ({"kind": "baseline"}, {"inference_mode": "external"}):
+        with pytest.raises(ValueError, match="local checkpoint or test"):
+            CheckpointEvalRequest.model_validate(
+                {**original, **other, "max_model_len": 16384}
+            )
     original["kind"] = "test"
     retry = {**original, "attempt": 2, "max_model_len": 16384}
     previous = {
@@ -3541,6 +3552,11 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
     assert retry.restore_script()
     worker: dict[str, Any] = {"__name__": "test_worker"}
     exec(retry.script.read_text(), worker)
+    if thinking:
+        legacy = previous_thinking_worker(retry.script.read_text())
+        assert legacy and "ambiguous thinking boundaries" not in legacy
+        checksum = hashlib.sha256(legacy.encode()).hexdigest()
+        assert retry._ensure_frozen_script(legacy, pinned=checksum) == legacy
     upload = tmp_path / "evaluations/uploads/sample-upload.json"
     upload.parent.mkdir(parents=True)
     upload.write_text(json.dumps(descriptor, sort_keys=True))
@@ -3569,18 +3585,28 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
         if thinking:
             assert payload["chat_template_kwargs"] == {"enable_thinking": True}
             assert "require_reasoning" not in payload
-            return {"choices": [{"message": {"content": "one", "reasoning": "why"}}]}
+            return {"choices": [{"message": {"content": generated}}]}
         return {"choices": [{"message": {"content": "one"}}]}
 
     worker["api"] = inference
     runner = worker["echomind_read_runner_config"](config)
+    if thinking:
+        generated = "one"
+        with pytest.raises(ValueError, match="nonempty reasoning"):
+            worker["run"](runner, binding, tmp_path)
+        assert len(requests) == 1
+        requests.clear()
+    generated = "why</think>one"
     worker["run"](runner, binding, tmp_path)
     metrics = json.loads((root / "metrics.json").read_text())
     assert metrics["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     assert [(req["temperature"], req["max_tokens"]) for req in requests] == [(0, 8)] * 2
     if thinking:
         rows = (root / "predictions.jsonl").read_text().splitlines()
-        assert all(json.loads(row)["reasoning"] == "why" for row in rows)
+        assert all(
+            (row["reasoning"], row["prediction"]) == ("why", "one")
+            for row in map(json.loads, rows)
+        )
     if uploaded:
         upload.write_text(json.dumps({**descriptor, "max_tokens": 1024}))
         with pytest.raises(ValueError, match="descriptor changed"):

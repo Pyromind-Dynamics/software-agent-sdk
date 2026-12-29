@@ -76,6 +76,7 @@ export class PiAgentRuntime {
   private readonly agentSandbox: AgentSandbox;
   private readonly outcome = new PiOutcomeNormalizer();
   private readonly finishedRuns = new Set<string>();
+  private deferAutomaticTurns = false;
   private activeRunId: string | undefined;
   private trainingDispatch?: string;
   private reportDispatch?: { runId: string; version: string; published: boolean };
@@ -136,6 +137,13 @@ export class PiAgentRuntime {
           sessionFile: session.sessionManager.getSessionFile(),
         }));
     }
+    if (method === "turn.probe") return this.activeRunId ?? null;
+    if (method === "turn.recover") return this.recoverTurn(params);
+    if (method === "turn.release") {
+      this.deferAutomaticTurns = false;
+      this.drainNotifications();
+      return true;
+    }
     if (method === "prompt.prepare") {
       const session = this.requireSession();
       parsePromptContent(params.content);
@@ -165,6 +173,7 @@ export class PiAgentRuntime {
       : false;
     // Attach applies the recovered policy before the first automatic schedule.
     this.executionSuspended = policy;
+    this.deferAutomaticTurns = params.defer_automatic_turns === true;
     this.queueUserMessages = params.queue_user_messages === true;
     this.waitForExternalTasks = params.await_external_tasks === true;
     const askUserTool = this.createAskUserTool(params.user_input);
@@ -288,6 +297,7 @@ export class PiAgentRuntime {
           const immediateId = this.immediateCommands.get(event.message);
           if (immediateId) this.pendingCommandIds.unshift(immediateId);
           this.latestUserCommandId = this.pendingCommandIds[0];
+          if (this.latestUserCommandId) session.sessionManager.appendCustomEntry("pyromind.command", { id: this.latestUserCommandId });
         }
       }
       if (relay && event.type === "agent_start") {
@@ -701,6 +711,166 @@ export class PiAgentRuntime {
     return false;
   }
 
+  private markTurn(runId: string, notification?: string): void {
+    // Either transcript can be the first one persisted, or own the last tool call.
+    const marker = { runId, notification };
+    this.requireSession().sessionManager.appendCustomEntry("pyromind.turn", marker);
+    this.main?.sessionManager.appendCustomEntry("pyromind.turn", marker);
+  }
+
+  private async recoverTurn(params: JsonObject): Promise<JsonValue> {
+    const platform = this.requireSession();
+    if (this.cancelling || this.executionSuspended || this.userInput.hasActive()) return "suspended";
+    if (this.normalizer || platform.isStreaming || this.main?.isStreaming) return "busy";
+    const rootId = requiredString(params, "root_run_id");
+    const runId = requiredString(params, "run_id");
+    const recoveryId = requiredString(params, "recovery_id");
+    const taskId = typeof params.task_id === "string" ? params.task_id : undefined;
+    const branch = platform.sessionManager.getBranch();
+    const history = (session: AgentSession, log: SessionEntry[]) => {
+      const start = log.findIndex(e => e.type === "custom" && e.customType === "pyromind.turn" &&
+        isObject(e.data) && e.data.runId === rootId);
+      return start < 0 ? [] : log.slice(start).map(entry => ({ entry, session }));
+    };
+    const entries = history(platform, branch);
+    if (this.main) {
+      entries.push(...history(this.main, this.main.sessionManager.getBranch()));
+      entries.sort((a, b) => a.entry.timestamp.localeCompare(b.entry.timestamp));
+    }
+    const transfer = this.relay?.pending;
+    if (transfer && transfer.runId !== rootId && transfer.runId !== params.previous_run_id) return "scope_changed";
+    const commands = Array.isArray(params.commands) ? params.commands.filter(isObject) : [];
+    const command = commands[0];
+    const open = Array.isArray(params.open_operations) ? params.open_operations : [];
+    const completed = Array.isArray(params.completed_operations) ? params.completed_operations : [];
+    const mayReplay = command && !params.user_recorded && commands.length === 1 && !completed.length && !open.length;
+    if (!entries.length) {
+      if (!mayReplay) return "history_missing";
+      this.deferAutomaticTurns = false;
+      await this.prompt({run_id: runId, content: command.content, root_run_id: rootId}, false);
+      return "accepted";
+    }
+    let session = platform;
+    const calls = new Map<string, { name: string; owner: AgentSession }>();
+    const results = new Set<string>();
+    const delivered = new Set<string>();
+    let finalText: string | undefined;
+    let hasPrompt = false;
+    for (const { entry, session: owner } of entries) {
+      if (entry.type === "custom" && entry.customType === "pyromind.command" &&
+          isObject(entry.data) && typeof entry.data.id === "string") delivered.add(entry.data.id);
+      if (entry.type === "custom_message") {
+        if (entry.customType === "pyromind.external_task" || entry.customType === "pyromind.handoff") {
+          hasPrompt = true;
+          session = owner;
+          finalText = undefined;
+        }
+        if (entry.customType === "completion-review") finalText = undefined;
+      }
+      if (entry.type === "custom" && entry.customType === "pyromind.turn" &&
+          isObject(entry.data) && entry.data.runId !== rootId) return "scope_changed";
+      if (entry.type !== "message") continue;
+      const message = entry.message;
+      if (message.role === "user") {
+        session = owner;
+        finalText = undefined;
+        hasPrompt = true;
+      }
+      if (message.role === "toolResult") results.add(message.toolCallId);
+      if (message.role === "assistant") {
+        session = owner;
+        finalText = message.stopReason === "stop" && !message.content.some(b => b.type === "toolCall")
+          ? message.content.flatMap(b => b.type === "text" ? [b.text] : []).join("\n").trim() : undefined;
+        for (const block of message.content) {
+          if (block.type === "toolCall") calls.set(block.id, { name: block.name, owner });
+        }
+      }
+    }
+    if (commands.slice(1).some(c => typeof c.command_id !== "string" || !delivered.has(c.command_id))) return "pending_input";
+    if (!hasPrompt) {
+      if (!mayReplay || calls.size || results.size || finalText) return "history_missing";
+      this.deferAutomaticTurns = false;
+      await this.prompt({run_id: runId, content: command.content, root_run_id: rootId}, false);
+      return "accepted";
+    }
+    // A partial native log must not turn an already submitted write into a new prompt.
+    const known = new Set<string>();
+    for (const id of calls.keys()) {
+      known.add(id);
+      known.add("turn:" + JSON.stringify([rootId, id]));
+      known.add("turn:" + JSON.stringify([params.previous_run_id, id]));
+    }
+    for (const key of [...open, ...completed]) {
+      if (typeof key !== "string" || !known.has(key)) return "submission_unknown";
+    }
+    const readonlyTools = new Set(["read", "grep", "find", "ls", "sdk_query", "sdk_describe", "get_echomind_status", "read_echomind_report"]);
+    const missing = [...calls].filter(([id]) => !results.has(id));
+    if (missing.some(([,call]) => !readonlyTools.has(call.name))) return "submission_unknown";
+    const marker = entries[0].entry;
+    const notification = marker?.type === "custom" && isObject(marker.data) && typeof marker.data.notification === "string"
+      ? marker.data.notification : undefined;
+    if (notification) this.pendingNotifications.splice(0, this.pendingNotifications.length, ...this.pendingNotifications.filter(n => n.runId !== notification));
+    if (notification === this.interruptedNotification?.id) this.interruptedNotification = undefined;
+    if (finalText && !missing.length && !this.interruptions.length) {
+      const last = entries.findLast(({ entry }) => entry.type === "message" && entry.message.role === "assistant")?.entry;
+      if (last?.type !== "message" || last.message.role !== "assistant") return "history_missing";
+      const owner = this.normalizer = new PiEventNormalizer(this.sessionId!, runId, this.pendingCommandIds, this.storageUrls, taskId);
+      owner.turnId = command ? rootId : undefined;
+      this.beginRun(runId);
+      for (const frame of owner.translate({type: "agent_start"})) this.peer.emit(frame);
+      if (params.last_reply !== finalText) {
+        for (const type of ["message_start","message_end"] as const) {
+          for (const frame of owner.translate({type, message:last.message}, false, params.preparation === true,
+            params.project === true || (session === this.main && !!taskId),
+            session === this.main ? "main" : this.relay ? "platform" : undefined))
+            this.peer.emit(frame);
+        }
+      }
+      if (transfer) this.relay?.cancel();
+      if (notification) platform.sessionManager.appendCustomEntry("pyromind.notification.finished", {
+        runId:notification, execution_run_id:runId, status:"completed",
+      });
+      this.finishRun(runId, {status:"completed"});
+      this.deferAutomaticTurns = false;
+      this.releaseRunNormalizer(runId);
+      return "accepted";
+    }
+    for (const [toolCallId, { name: toolName, owner }] of missing) {
+      owner.sessionManager.appendMessage({
+        role: "toolResult", toolCallId, toolName, timestamp: Date.now(), isError: true,
+        content: [{type:"text",text:"Read interrupted before completion. Repeat only if needed."}],
+      });
+    }
+    for (const owner of new Set(missing.map(([, call]) => call.owner))) {
+      owner.agent.state.messages = owner.sessionManager.buildSessionContext().messages;
+    }
+    const source = notification ? branch.find(e => e.type === "custom" && e.customType === "pyromind.notification" &&
+      isObject(e.data) && e.data.runId === notification) : undefined;
+    const info = source?.type === "custom" && isObject(source.data) && isObject(source.data.message)
+      && isObject(source.data.message.details) ? source.data.message.details : {};
+    const details: JsonObject = {
+      ...info, recovery_id: recoveryId, root_run_id: rootId, ...(taskId ? {task_id:taskId} : {}),
+    };
+    session.sessionManager.appendCustomEntry("pyromind.resume", {runId, recoveryId, rootId});
+    this.normalizer = new PiEventNormalizer(this.sessionId!,runId,this.pendingCommandIds,this.storageUrls, taskId, details.public_project_reply === true);
+    this.latestUserCommandId = command ? rootId : undefined;
+    this.normalizer.turnId = this.latestUserCommandId;
+    this.beginRun(runId);
+    this.deferAutomaticTurns = false;
+    if (transfer || this.interruptions.length) {
+      setImmediate(() => void this.resumeRelay(runId, platform, notification));
+      return "accepted";
+    }
+    setImmediate(() => void this.runNotification(runId, {
+      customType:"pyromind.recovery", display:false, details,
+      content: "Resume the interrupted turn from the last confirmed result in this conversation. " +
+        "Keep the original request and permissions. Reuse confirmed tools and receipts. " +
+        "Never repeat executed writes, submissions or queue entries. " +
+        "Finish the remaining work and answer the user in their language.",
+    }, notification ?? recoveryId, session));
+    return "accepted";
+  }
+
   private async prompt(params: JsonObject, forceSteer: boolean): Promise<JsonValue> {
     const session = this.main ?? this.requireSession();
     // Real-time admission: an ask_user wait may exist before the product
@@ -747,7 +917,10 @@ export class PiAgentRuntime {
       this.normalizer = new PiEventNormalizer(this.sessionId!, runId, this.pendingCommandIds, this.storageUrls);
       this.beginRun(runId);
       this.executionSuspended = false;
-      this.pendingCommandIds.push(runId);
+      this.deferAutomaticTurns = false;
+      const origin = typeof params.root_run_id === "string" ? params.root_run_id : runId;
+      this.markTurn(origin);
+      this.pendingCommandIds.push(origin);
       setImmediate(() => void this.runPrompt(runId, prompt, params.trace_context));
       return { accepted: true, steered: false };
     } finally {
@@ -904,7 +1077,7 @@ export class PiAgentRuntime {
       if (params.resume_interrupted !== true) return { accepted: true, duplicate: true };
       const settled = notificationSettled(session.sessionManager.getBranch(), runId);
       if (settled) return { accepted: true, duplicate: true, completed: true, settled_status: settled };
-      if (this.executionSuspended || session.isStreaming || this.normalizer || this.pendingNotifications.some(item => item.runId === runId)) return {accepted: true, duplicate: true, queued: true};
+      if (this.deferAutomaticTurns || this.executionSuspended || session.isStreaming || this.normalizer || this.pendingNotifications.some(item => item.runId === runId)) return {accepted: true, duplicate: true, queued: true};
       const recovery = recoveryMessage(runId, isObject(params.details) ? params.details : {});
       if (params.trace_context) this.notificationTraces.set(recovery, params.trace_context);
       this.startNotification(runId, recovery);
@@ -920,7 +1093,7 @@ export class PiAgentRuntime {
     if (params.trace_context) this.notificationTraces.set(message, params.trace_context);
     session.sessionManager.appendCustomEntry("pyromind.notification", { runId, message });
     this.notificationIds.add(runId);
-    if (this.executionSuspended || session.isStreaming || this.normalizer) {
+    if (this.deferAutomaticTurns || this.executionSuspended || session.isStreaming || this.normalizer) {
       this.pendingNotifications.push({ runId, message });
       return { accepted: true, queued: true };
     }
@@ -932,7 +1105,7 @@ export class PiAgentRuntime {
     const session = this.requireSession();
     const content = requiredString(params, "content");
     const details = isObject(params.details) ? params.details : {};
-    const triggerTurn = params.trigger_turn === true && !this.executionSuspended;
+    const triggerTurn = params.trigger_turn === true && !this.executionSuspended && !this.deferAutomaticTurns;
     await session.sendCustomMessage(
       {
         customType: "pyromind.context",
@@ -968,6 +1141,7 @@ export class PiAgentRuntime {
     if (message.details.origin === "user") this.relay?.supersedeDeferred();
     else if (typeof message.details.run_id === "string") this.relay?.supersedeDeferred(message.details.run_id);
     const executionRunId = `${runId}:${randomUUID()}`;
+    this.markTurn(executionRunId, runId);
     this.normalizer = new PiEventNormalizer(this.sessionId!, executionRunId, this.pendingCommandIds, this.storageUrls,
       typeof message.details.task_id === "string" ? message.details.task_id : undefined, message.details.public_project_reply === true);
     this.beginRun(executionRunId);
@@ -985,6 +1159,7 @@ export class PiAgentRuntime {
     runId: string,
     message: { customType: string; content: string; display: boolean; details: JsonObject },
     notificationId: string,
+    session = this.notificationSession(message.details),
   ): Promise<void> {
     if (this.cancelledRuns.has(runId) || this.finishedRuns.has(runId)) {
       this.pendingNotifications.unshift({ runId: notificationId, message });
@@ -1004,12 +1179,11 @@ export class PiAgentRuntime {
       }
     }
     try {
-      const session = this.notificationSession(message.details);
       // An Init callback may already have activated the plan while its
       // evidence notice waited in Pi's queue. Recheck the durable handoff.
       if ((message.customType === "pyromind.recovery" ||
           (message.details.kind === "preparation_evidence" && typeof message.details.task_id === "string")) &&
-          await this.canSettleTurn(runId, typeof message.details.task_id === "string" ? message.details.task_id : undefined)) {
+          await this.canSettleTurn(typeof message.details.root_run_id === "string" ? message.details.root_run_id : runId, typeof message.details.task_id === "string" ? message.details.task_id : undefined)) {
         outcome = { status: "completed" };
         this.finishRun(runId, outcome);
         return;
@@ -1147,6 +1321,7 @@ export class PiAgentRuntime {
   }
 
   private drainNotifications(): void {
+    if (this.deferAutomaticTurns) return;
     if (this.cancelling || this.executionSuspended || this.normalizer || this.session?.isStreaming || this.main?.isStreaming || !this.session) return;
     const pending = this.relay?.pending;
     if (pending || this.interruptions.length) {

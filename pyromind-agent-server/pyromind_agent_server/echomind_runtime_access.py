@@ -57,6 +57,24 @@ def refresh_runtime_access(
     route = platform_cluster_route(project.project.cluster)
     if context.x_cluster and platform_cluster_route(context.x_cluster) != route:
         return
+    refresh_owner_access(store, context, route, force=force)
+
+
+def refresh_owner_access(
+    store: RuntimeCredentialStore | None,
+    context: RequestContext,
+    route: str,
+    *,
+    force: bool = False,
+) -> None:
+    owner = context.user_id
+    if (
+        not store
+        or not owner
+        or owner == "anonymous"
+        or (context.x_cluster and platform_cluster_route(context.x_cluster) != route)
+    ):
+        return
     token = platform_request_token(context)
     if token is None:
         return
@@ -89,7 +107,6 @@ def refresh_runtime_access(
         )
     except (httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
         logger.warning(
-            "Could not refresh EchoMind runtime access for project %s (%s)",
-            project.project.project_id,
+            "Could not refresh EchoMind runtime access (%s)",
             type(exc).__name__,
         )

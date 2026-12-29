@@ -275,7 +275,18 @@ def _record_lock(files: PiSessionFiles) -> AsyncFileLock:
 def _credential_fingerprint(context: ToolExecutionContext) -> str:
     request = context.request_context
     env, cluster = _execution_target(context)
-    identity = (env, cluster, request.user_id, request.profile_id, _auth_token(request))
+    identity = (
+        env,
+        cluster,
+        request.user_id,
+        request.profile_id,
+        _auth_token(request)
+        or (
+            request.platform_access_key.get_secret_value()
+            if request.platform_access_key
+            else None
+        ),
+    )
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
 
@@ -418,6 +429,8 @@ def _resource_digest(files: Sequence[tuple[str, str]], workspace_path: str) -> s
 
 class SandboxExecutionManager:
     """Create, resume, and describe the sandbox backing one conversation."""
+
+    retain_execution: Callable[[str], bool] | None = None
 
     def __init__(
         self,
@@ -710,6 +723,8 @@ class SandboxExecutionManager:
         limit = asyncio.Semaphore(8)
 
         async def release(key: str) -> None:
+            if self.retain_execution and self.retain_execution(key):
+                return
             try:
                 async with limit:
                     await self._release(key, delete=True)
@@ -1587,6 +1602,14 @@ def resource_files(
 
 def _sandbox_client(context: ToolExecutionContext) -> SandboxClient:
     env, cluster = _execution_target(context)
+    if key := context.request_context.platform_access_key:
+        from pyromind_common.tools.utils.pyromind_api_client import (
+            get_pyromind_api_client,
+        )
+
+        return get_pyromind_api_client(
+            env=env, cluster=cluster, api_key=key.get_secret_value(), max_retries=0
+        ).sandboxes
     auth_token = _auth_token(context.request_context)
     if not auth_token:
         raise SandboxAuthorizationRequired(

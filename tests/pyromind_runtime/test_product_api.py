@@ -137,6 +137,53 @@ async def test_composed_app_mounts_product_router(tmp_path) -> None:
     assert response.status_code == 503
 
 
+@pytest.mark.parametrize("kind", ["development", "flywheel"])
+async def test_round_cleanup_only_exposes_safe_storage_errors(
+    tmp_path, kind, monkeypatch
+):
+    from pyromind_agent_server.echomind_storage_cleanup import StorageCleanupError
+
+    root = tmp_path / "conversations"
+    cid = uuid4().hex
+    directory = root / cid
+    directory.mkdir(parents=True)
+    (directory / ".agent-profile").write_text(
+        ECHOMIND_PRODUCT_PROFILE.conversation_marker or ""
+    )
+    FileProductStore(directory).create(
+        ConversationSnapshot(conversation_id=cid, capabilities=HarnessCapabilities()),
+        user_id="42",
+        profile_id="echomind",
+    )
+    runtime = ConversationRuntime(root, {"pi": FakeAdapter()})
+    reason = "Storage 删除目录失败（delete，HTTP 503）服务暂不可用"
+    monkeypatch.setattr(
+        runtime,
+        "manage_lifecycle",
+        AsyncMock(
+            side_effect=[
+                StorageCleanupError(reason),
+                RuntimeError("private diagnostic"),
+            ]
+        ),
+    )
+    app = _app(tmp_path, runtime)
+    app.include_router(create_product_router(ECHOMIND_PRODUCT_PROFILE))
+    url = f"/api/v2/echomind/conversations/{cid}/lifecycle/{kind}/1"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={
+            "x-pyromind-debug-user-id": "42",
+            "X-Cleanup-Confirmation": "confirmed",
+        },
+    ) as client:
+        response = await client.post(url)
+        assert response.status_code == 409 and response.json()["detail"] == reason
+        response = await client.post(url)
+        assert response.status_code == 409 and "private diagnostic" not in response.text
+
+
 async def test_delete_echomind_conversation_archives_its_projects(tmp_path) -> None:
     root = tmp_path / "sessions"
     engine = sa.create_engine(f"sqlite:///{tmp_path / 'experiments.sqlite3'}")

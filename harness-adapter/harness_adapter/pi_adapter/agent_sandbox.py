@@ -194,7 +194,7 @@ def _owner(context: ToolExecutionContext) -> str:
     if (
         not request.user_id.strip()
         or request.user_id == "anonymous"
-        or not _auth_token(request)
+        or not (_auth_token(request) or request.platform_access_key)
     ):
         raise SandboxAuthorizationRequired(
             "Agent sandbox requires a signed-in platform user"
@@ -345,6 +345,8 @@ def _prepare_sdk(workspace: AgentWorkspace, cluster: str, revision: str) -> str:
 
 
 class AgentSandboxExecutionManager:
+    retain_execution: Callable[[str], bool] | None = None
+
     def __init__(
         self,
         *,
@@ -566,7 +568,10 @@ class AgentSandboxExecutionManager:
         self, context: ToolExecutionContext, files: PiSessionFiles
     ) -> AgentWorkspace | None:
         """Passive storage access must never create, resume or adopt a sandbox."""
-        if self._closing or not _auth_token(context.request_context):
+        if self._closing or not (
+            _auth_token(context.request_context)
+            or context.request_context.platform_access_key
+        ):
             return None
         binding = self._bindings.get(context.conversation_id)
         if not binding or binding.fingerprint != _credential_fingerprint(context):
@@ -1013,6 +1018,8 @@ class AgentSandboxExecutionManager:
         limit = asyncio.Semaphore(8)
 
         async def release(key: str) -> None:
+            if self.retain_execution and self.retain_execution(key):
+                return
             files, client, attachment_id = self._managed[key]
             try:
                 if not files.sandbox_path.is_file():

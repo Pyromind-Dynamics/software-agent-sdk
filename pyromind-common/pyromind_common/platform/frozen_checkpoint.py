@@ -132,6 +132,11 @@ def frozen_checkpoint_script(
     if thinking:
         worker += "        row.update(answer)\n"
     worker += _LEGACY_RESULTS if legacy_diagnostics else _DIAGNOSTIC_RESULTS
+    if thinking and generation.get(
+        "require_reasoning",
+        (generation.get("chat_template_kwargs") or {}).get("enable_thinking"),
+    ):
+        worker = worker.replace(_PARALLEL_INFERENCE, _CHECK_FIRST_INFERENCE)
     worker += _PREDICTIONS
     if not legacy_diagnostics:
         worker += "            **diagnostic_metrics,\n"
@@ -148,6 +153,33 @@ def frozen_checkpoint_script(
             f"    main({json.dumps(binding, sort_keys=True)})\n",
         ]
     )
+
+
+_PARALLEL_INFERENCE = "zip(*executor.map(infer, range(len(samples))))"
+_CHECK_FIRST_INFERENCE = "zip(infer(0), *executor.map(infer, range(1, len(samples))))"
+
+
+def previous_thinking_worker(trusted: str) -> str | None:
+    """Reproduce pinned workers that required structured reasoning fields."""
+    start, marker, rest = trusted.partition("def _prediction_fields(")
+    before, content, rest = rest.partition('    content = message.get("content")')
+    body, required, rest = rest.partition(
+        '    required = generation.get("require_reasoning", thinking)'
+    )
+    _, final, end = rest.partition("    if not answer:\n")
+    if not (marker and content and required and final):
+        return None
+    start = start.replace(_CHECK_FIRST_INFERENCE, _PARALLEL_INFERENCE)
+    guard = """    if generation.get("require_reasoning", thinking) and not reasoning:
+        raise ValueError("assistant message has no nonempty reasoning")
+"""
+    strip = """    while answer.lower().startswith("<think>"):
+        end = answer.lower().find("</think>")
+        if end < 0:
+            raise ValueError("assistant message has unclosed thinking block")
+        answer = answer[end + len("</think>") :].lstrip()
+"""
+    return start + marker + before + guard + content + body + strip + final + end
 
 
 def previous_diagnostic_worker(trusted: str) -> str | None:

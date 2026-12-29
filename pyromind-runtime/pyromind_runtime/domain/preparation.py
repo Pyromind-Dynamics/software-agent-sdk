@@ -83,6 +83,12 @@ class ProjectReportLayouts(ContractModel):
 
 
 class PreparationBaseline(BaselineJob):
+    measured_input_tokens: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
+    measured_thinking: bool | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evaluation_config_sha256: str | None = Field(
         default=None, pattern=r"^[0-9a-f]{64}$", exclude_if=lambda value: value is None
     )

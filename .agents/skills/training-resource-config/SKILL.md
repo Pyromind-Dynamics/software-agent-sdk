@@ -39,10 +39,11 @@ Project 创建后，再衔接工作流生成与已获授权的执行流程。
 - 效果目标、时间/费用预算、验证和选模要求，以及用户明确固定的参数。
 
 信息不全时给出带依据的初始候选与待核验项，不强制全量画像，也不伪造峰值显存。
-模型、最终训练数据和读取配置确定后，挂载模型的图文训练须在提交前实测展开长度。
-纯文本任务可复用同配置的有效证据，用户要求精确测量或存在截断、兼容风险时再实测。
-实测可使用 `PYROMIND_TRAIN_PROCESSOR_PYTHON` 或具备所需依赖的沙箱默认 Python，
-从挂载的模型目录离线加载 processor，在 CPU 上核验图文长度。训练继续使用平台节点的运行环境。
+新建 SFT / GRPO 在确定长度前，用 sdk_local 对本轮实际训练和验证清单测量。清单尚未产出时先估算，产出后再测。传入挂载模型目录、训练读取字段及各划分的样本上限（如 `splits={train_path:0, val_path:0}`，0 为全部），不读独立测试集。
+`from pyromind_common.platform.token_budget import plan_token_budget`
+`print(plan_token_budget(stage=method, model=model_path, datasets=splits, fields=train_fields, reserve=output_tokens))`
+SFT 已含监督答案，reserve 传 0。GRPO 按任务选择回答长度作为 reserve。按 suggested 设置数据节点 max_seq_length，GRPO 同步设置 max_prompt_length、max_completion_length。建议值为输入预留约 15%，另加回答预算，结合模型上限和显存调整微批。
+无法加载处理器时按文本、模板及图片尺寸估算并继续，注明估算。实测超出模型上限时调整方案再测。复用同条件证据，保留用户指定值和已确认任务配置。
 只有显卡型号时不能默认独占整卡。LoRA 不等于所有显存都按可训练参数量计算。
 
 ## 联合选择与检查

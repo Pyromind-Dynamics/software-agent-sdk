@@ -20,7 +20,9 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
    When reusing Init, take its mounted path from `sdk_query(context).baseline_model_path`
    if present. Use [the model inspection helper](references/submission-context.md)
    in `sdk_local` to check identity and weights. Never require a specific template
-   filename. Submission checks the offline processor with actual vision inputs.
+   filename. Before sizing new SFT or GRPO workflows, follow
+   [training length planning](../training-resource-config/SKILL.md) on the actual
+   splits. Use the estimate if the offline processor is unavailable.
    Set ModelConfigBuilderNode.model_path directly to that /workspace/ directory.
    A registry ID or download edge cannot serve as the fixed base for merging.
    Call `validate_workflow_dsl` on the intended DSL. Keep the same `dsl_path`

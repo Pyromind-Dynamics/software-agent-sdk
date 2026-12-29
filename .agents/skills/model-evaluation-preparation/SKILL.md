@@ -24,12 +24,16 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
    `print(audit_image_splits(train, validation, media_root=root, media_field="images", prompt_fields=("prompt",)))`
    上例只适用两侧都有 images 路径数组和 prompt 列的情况。验证侧若为 media 对象数组且 url 是本地图片路径，显式加 `validation_media_field="media[].url"`。root 是用户指定的数据目录，先用 Path.resolve 核对两侧实际路径均在目录内，不扩大授权范围。即使是相对路径也要检查软链接终点。只含推理输入的 Init 文件可能没有标注、系统指令或使用旧挂载路径，优先检查同版带标注的验证清单。缺字段或路径越界时检查清单版本，不换根目录盲试。两侧有效文本不一致时先统一输入约定。按最终清单实际存在的输入列传 prompt_fields，只传训练和验证两个位置参数。独立核对 GT、覆盖与 ID，测试集隔离。
    函数按图片内容、顺序和提示词汇总划分内重复、跨集同输入行和各位置共图计数。检查失败时不能宣称无重叠。区分共享辅助图和完整输入重复，先排除不属于目标任务的辅助记录，再核对最终用于训练和验证的清单。
-4. 先确定评分方式。已有真值和明确的确定性评分规则时，直接按「训练前 Init」的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
+4. 新建 Init 先按回答需求选择输出预算（默认 1024），用 sdk_local 测量后再配置工作流。
+   `from pyromind_common.platform.token_budget import plan_token_budget`
+   `print(plan_token_budget(stage="Init", model=model, datasets={validation: limit}, fields=mapping, instruction=prompt, reserve=output_tokens))`
+   传挂载模型目录、实际列映射、指令和生成条数限制（0 为全部）。直接评分用 stage="Eval"，无指令传空串。按返回值中 `suggested` 的 `max_model_len` 设置上下文，已为长样本输入预留约 15% 并另加输出。缺包时按估算继续并注明。实测放不下时核对模型上限，调整方案再测。保留用户指定值和已冻结配置。
+   先确定评分方式。已有真值和明确的确定性评分规则时，直接按「训练前 Init」的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
    仅在用户只要预测、评分规则待定或需冻结 Reward 时，使用下列预测流程。用 sdk_local 暂存固定 JSONL，按实际列名映射唯一的 `id_field` 和输入。挂载模型使用 model_source={"type":"storage"}。提交后保留验证文件原路径和内容。
-   新建预测 Init 首选下列函数。用户未指定生成参数时，省略 generation。函数在原长样本检查中复用真实输入测量，满足下文条件时自动使用 8 路请求。无需单独遍历图片或重复加载 processor。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
+   新建预测 Init 使用下列函数。采用默认输出预算时省略 generation，保留自动并发选择。调整输出时传 generation={"max_tokens":output_tokens}。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
    Init 采用 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示)。所有任务均根据样本与用户目标选择、调整或生成布局，已有布局适合时直接复用。普通图文展示原图和文字对照，定位任务再使用叠加绘制。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
-   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count))`
+   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count, max_model_len=max_model_len))`
    `stage_prediction_init` 返回字典。只需打印一次，按键读取 `result["workflow_path"]`、`result["name"]` 和 `result["replay_declaration_path"]`。若路径已经打印，直接沿用这份工作流，无需重新暂存。
 5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。通过后在单独的 platform 终端执行下例，使用校验回执路径和上一步 replay_declaration_path。sdk_local 无凭证。初次提交前不探测空回执或 SDK 源码。
    `import os, json`
@@ -108,7 +112,7 @@ PY
 评测前按 [Eval 报告展示约定](../inference-evaluation/SKILL.md#平台-eval-报告展示) 选择布局。展示变更沿用已有预测。
 
 下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../inference-evaluation/references/rubric-authoring.md)选择评分器。示例演示区分大小写的文本精确匹配，按实际规则选择真值字段、评分项和大小写设置。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
-挂载模型处理图片时，在同一个进程中加载一次离线 processor，用真实输入模板同时核验训练长样本与验证输入长度。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。缺依赖时按用户授权补齐，用同一 Python 复测后继续。
+下例的 `max_model_len` 取自第 4 步选定的上下文长度，调整输出时同步设置 config 中的 generation.max_tokens。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
 `task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
 `images`；实际为结构化消息时将数据映射改为 `{"messages_field": "messages"}`。
@@ -153,7 +157,7 @@ options = EvaluationOptions.model_validate({
     "operation": "inference", "input_path": source_path, "model_path": model_path,
     "dataset_config_path": str((inputs / "dataset_config.json").relative_to(root)),
     "evaluation_config_path": str((inputs / "evaluation_config.json").relative_to(root)),
-    "gpu_product": gpu_product, "gpu_count": gpu_count,
+    "gpu_product": gpu_product, "gpu_count": gpu_count, "max_model_len": max_model_len,
 })
 staging = StagingDirectory.mounted(base / "runs" / str(run_id))
 staged = stage_evaluation(

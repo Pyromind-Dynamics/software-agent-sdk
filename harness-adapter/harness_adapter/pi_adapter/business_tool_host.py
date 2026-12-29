@@ -730,6 +730,29 @@ def with_sdk_auth_retry[T](
     raise AssertionError("unreachable")
 
 
+def _actor_client(context: ToolExecutionContext) -> PyroMindAPIClient:
+    actor = context.request_context
+    env, cluster = _execution_target(context)
+    if actor.platform_access_key:
+        from pyromind_common.tools.utils.pyromind_api_client import (
+            get_pyromind_api_client,
+        )
+
+        return get_pyromind_api_client(
+            env=env,
+            cluster=cluster,
+            api_key=actor.platform_access_key.get_secret_value(),
+            max_retries=0,
+        )
+    return create_workflow_api_client(
+        env=env,
+        cluster=cluster,
+        auth_token=_auth_token(actor),
+        headers=_forward_headers(actor, include_cookie=True),
+        cache_access_key=True,
+    )
+
+
 class PyromindBusinessToolHost:
     """Expose Pyromind business executors through Pi's JSONL bridge."""
 
@@ -876,16 +899,9 @@ class PyromindBusinessToolHost:
     def sdk_read(
         self, context: ToolExecutionContext, request: sdk_reads.Query
     ) -> tuple[str, dict[str, int]]:
-        env, cluster = _execution_target(context)
         actor = context.request_context
         started = time.monotonic()
-        with create_workflow_api_client(
-            env=env,
-            cluster=cluster,
-            auth_token=_auth_token(actor),
-            headers=_forward_headers(actor, include_cookie=True),
-            cache_access_key=True,
-        ) as client:
+        with _actor_client(context) as client:
             if client.studio.cluster != actor.x_cluster:
                 raise PermissionError("SDK read cluster mismatch")
             ready = time.monotonic()
@@ -903,18 +919,12 @@ class PyromindBusinessToolHost:
 
     async def sdk_environment(self, context: ToolExecutionContext) -> dict[str, str]:
         auth_token = _auth_token(context.request_context)
-        if auth_token is None:
-            return {}
         env, cluster = _execution_target(context)
+        if not (auth_token or context.request_context.platform_access_key):
+            return {}
 
         def resolve() -> dict[str, str]:
-            with create_workflow_api_client(
-                env=env,
-                cluster=cluster,
-                auth_token=auth_token,
-                headers=_forward_headers(context.request_context, include_cookie=True),
-                cache_access_key=True,
-            ) as client:
+            with _actor_client(context) as client:
                 configured_image = context.extra.get("sandbox_default_image")
                 default_image = (
                     configured_image.strip()

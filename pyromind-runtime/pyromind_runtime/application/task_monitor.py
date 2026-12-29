@@ -112,6 +112,9 @@ class TaskMonitor:
             self.store.postpone(claimed, self.clock() + self.interval, 0)
             return None
         if task.x_cluster is not None:
+            if context.platform_access_key and context.x_cluster != task.x_cluster:
+                self.store.postpone(claimed, self.clock() + self.interval, 0)
+                return None
             context = replace(context, x_cluster=task.x_cluster)
         route = context.x_cluster or ""
         slots = self._routes.setdefault(route, asyncio.Semaphore(2))

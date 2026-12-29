@@ -567,8 +567,6 @@ def _prediction_fields(
         None,
     )
     thinking = (generation.get("chat_template_kwargs") or {}).get("enable_thinking")
-    if generation.get("require_reasoning", thinking) and not reasoning:
-        raise ValueError("assistant message has no nonempty reasoning")
     content = message.get("content")
     if isinstance(content, list):
         values = []
@@ -583,11 +581,27 @@ def _prediction_fields(
                 values.append(text.strip())
         content = "\n".join(values)
     answer = content.strip() if isinstance(content, str) else ""
+    required = generation.get("require_reasoning", thinking)
+    # Qwen3.5 can supply the opening tag in the prompt, outside the response.
+    if (
+        thinking
+        and "</think>" in answer.lower()
+        and not answer.startswith(("{", "[", '"'))
+        and not answer.lower().startswith("<think>")
+    ):
+        answer = "<think>" + answer
     while answer.lower().startswith("<think>"):
         end = answer.lower().find("</think>")
         if end < 0:
             raise ValueError("assistant message has unclosed thinking block")
+        if thinking or required:
+            lower = answer.lower()
+            if lower.count("<think>") != 1 or lower.count("</think>") != 1:
+                raise ValueError("assistant message has ambiguous thinking boundaries")
+            reasoning = reasoning or answer[len("<think>") : end].strip()
         answer = answer[end + len("</think>") :].lstrip()
+    if required and not reasoning:
+        raise ValueError("assistant message has no nonempty reasoning")
     if not answer:
         raise ValueError("assistant message has no final answer")
     fields = {"prediction": answer}
@@ -768,7 +782,12 @@ def _evaluate_case(
             choices = response.get("choices")
             if not isinstance(choices, list) or not choices:
                 raise ValueError("response has no choices")
-            fields = _prediction_fields(choices[0].get("message"), generation)
+            try:
+                fields = _prediction_fields(choices[0].get("message"), generation)
+            except ValueError as exc:
+                if not generation.get("require_reasoning"):
+                    raise
+                return _error_result(case_id, sample, reference, None, media, exc)
             break
         except ContextLengthError as exc:
             raise ContextLengthError(f"Sample {case_id}: {exc}") from exc
@@ -2046,50 +2065,65 @@ def evaluate_inference(
     _write_jsonl(output / "processed.jsonl", list(reused.values()))
     write_progress()
     endpoint_url = _chat_completions_endpoint(endpoint)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [
-            pool.submit(
-                _evaluate_case,
-                index,
-                row,
-                dataset_file,
-                config,
-                evaluation,
-                builder,
-                endpoint_url,
-                model,
-                "",
-                generation,
-                record_request,
-                **({"generate_only": True} if generate_only else {}),
-            )
-            for index, row in pending
-        ]
-        for future in concurrent.futures.as_completed(futures):
-            try:
-                row = future.result()
-            except Exception:
-                pool.shutdown(wait=False, cancel_futures=True)
-                raise
-            if baseline:
-                row["passed"] = None
-                row["overall_score"] = None
-            completed[row["id"]] = row
-            for path in (checkpoint, output / "processed.jsonl"):
-                with path.open("a", encoding="utf-8") as stream:
-                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            write_progress()
-    results = [completed[key] for key in ids]
+
+    def evaluate(index: int, row: dict[str, Any]) -> dict[str, Any]:
+        return _evaluate_case(
+            index,
+            row,
+            dataset_file,
+            config,
+            evaluation,
+            builder,
+            endpoint_url,
+            model,
+            "",
+            generation,
+            record_request,
+            **({"generate_only": True} if generate_only else {}),
+        )
+
+    def save_result(row: dict[str, Any]) -> None:
+        if baseline:
+            row["passed"] = None
+            row["overall_score"] = None
+        completed[row["id"]] = row
+        for path in (checkpoint, output / "processed.jsonl"):
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        write_progress()
+
+    first_error = None
+    if require_reasoning and pending:
+        first = evaluate(*pending.pop(0))
+        save_result(first)
+        if not _has_reusable_prediction(first, True):
+            first_error = first["error"]
+            pending = []
+    if pending:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(evaluate, index, row) for index, row in pending]
+            for future in concurrent.futures.as_completed(futures):
+                try:
+                    save_result(future.result())
+                except Exception:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    raise
+    results = [completed[key] for key in ids if key in completed]
     usable = sum(
         _has_reusable_prediction(row, bool(require_reasoning)) for row in results
     )
-    if require_reasoning and usable != len(results):
+    if require_reasoning and usable != len(ids):
         error = (
-            f"Only {usable}/{len(results)} responses have both nonempty reasoning "
+            f"Only {usable}/{len(ids)} responses have both nonempty reasoning "
             "and a final answer. Check predictions.jsonl for failed samples."
         )
+        if first_error:
+            error += (
+                f" First pending sample failed: {first_error}. "
+                "Check enable_thinking, reasoning parser and max_tokens."
+            )
         _write_jsonl(output / "predictions.jsonl", results)
         _atomic_json(
             output / "report.json",
@@ -2098,9 +2132,10 @@ def evaluate_inference(
                 "status": "failed",
                 "error": error,
                 "metrics": {
-                    "total": len(results),
+                    "total": len(ids),
                     "successful_predictions": usable,
                     "failed_predictions": len(results) - usable,
+                    "skipped_predictions": len(ids) - len(results),
                 },
             },
         )

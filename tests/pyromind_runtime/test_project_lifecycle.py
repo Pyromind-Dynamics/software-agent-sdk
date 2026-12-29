@@ -173,6 +173,45 @@ def setup_project(flywheel):
     return runtime, service, pid, cid, context, fake, store
 
 
+async def test_cleanup_cluster_mismatch_is_visible_only_to_owner(flywheel):
+    import httpx
+
+    from pyromind_agent_server.api.router import create_product_router
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+    from pyromind_agent_server.service_context import ProductServiceContext
+
+    app = flywheel[0]
+    _, service, _, cid, _, storage, store = setup_project(flywheel)
+    app.state.conversation_service = ProductServiceContext(
+        conversations_dir=service.conversations_dir
+    )
+    (store.conversation_dir / ".agent-profile").write_text(
+        ECHOMIND_PRODUCT_PROFILE.conversation_marker or ""
+    )
+    app.include_router(create_product_router(ECHOMIND_PRODUCT_PROFILE))
+    url = f"/api/v2/echomind/conversations/{cid}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+        headers={"x-pyromind-debug-user-id": "42", "x-cluster": "cn-east-1#pre2"},
+    ) as client:
+        for method, route in (
+            ("GET", "/deletion/preview"),
+            ("DELETE", "?cleanup=storage"),
+            ("GET", "/lifecycle/development/1"),
+            ("POST", "/lifecycle/flywheel/1"),
+        ):
+            response = await client.request(method, url + route)
+            assert response.status_code == 409, response.text
+            assert "切换到项目所属集群「cn-east-1」" in response.json()["detail"]
+        response = await client.get(
+            url + "/deletion/preview", headers={"x-pyromind-debug-user-id": "other"}
+        )
+        assert response.status_code == 404 and "cn-east-1" not in response.text
+    assert not storage.calls
+    assert not store.is_workspace_archived(owner_user_id="42")
+
+
 async def test_flywheel_round_and_project_cleanup(flywheel):
     runtime, service, pid, cid, context, storage, store = setup_project(flywheel)
     runs = service.lifecycle.runs

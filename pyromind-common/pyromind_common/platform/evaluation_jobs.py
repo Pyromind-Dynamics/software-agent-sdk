@@ -76,6 +76,7 @@ from pyromind_common.platform.frozen_checkpoint import (
     previous_generation_worker,
     previous_label_worker,
     previous_media_worker,
+    previous_thinking_worker,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
@@ -254,6 +255,9 @@ class CheckpointEvalWatch(BaseModel):
     rubric: str = Field(min_length=1, max_length=24000)
     sample_data: str = Field(min_length=1, max_length=1000000)
     gpu_product: str = Field(min_length=1)
+    max_model_len: int | None = Field(
+        default=None, gt=0, exclude_if=lambda value: value is None
+    )
     gpu_count: int = Field(default=1, ge=1, le=8)
 
     @model_validator(mode="after")
@@ -296,7 +300,7 @@ class CheckpointEvalRequest(BaseModel):
         default=None,
         gt=0,
         exclude_if=lambda value: value is None,
-        description="Local independent tests only. Context capacity in tokens.",
+        description="Local checkpoint, watch or test context capacity in tokens.",
     )
     model_path: str | None = None
     openai_endpoint: str | None = None
@@ -327,9 +331,9 @@ class CheckpointEvalRequest(BaseModel):
     @model_validator(mode="after")
     def verify_model_paths(self):
         if self.max_model_len is not None and (
-            self.kind != "test" or self.inference_mode != "local"
+            self.kind == "baseline" or self.inference_mode != "local"
         ):
-            raise ValueError("max_model_len is only supported for local tests")
+            raise ValueError("max_model_len requires a local checkpoint or test")
         binding = self.frozen_reward
         if binding is not None:
             if (
@@ -541,20 +545,27 @@ def sample_envelope(sample_data: str) -> dict | str:
     return sample_data
 
 
-def _checkpoint_context_length(request: CheckpointEvalRequest) -> int | None:
-    if request.kind != "checkpoint" or not request.frozen_reward:
+DEFAULT_CHECKPOINT_WINDOW = 8192
+
+
+def checkpoint_context_length(
+    request: CheckpointEvalWatch | CheckpointEvalRequest,
+    *,
+    frozen: bool,
+    inherited_output: int | None = None,
+) -> int | None:
+    """Use identical runner defaults for Watch admission and actual submission."""
+    if request.max_model_len is not None or not frozen:
         return request.max_model_len
     descriptor = sample_envelope(request.sample_data)
-    if not isinstance(descriptor, dict):
-        return None
-    generation = descriptor.get("generation", {})
-    if not isinstance(generation, dict):
-        return None
-    output_tokens = generation.get("max_tokens", descriptor.get("max_tokens"))
-    # The platform's default window includes both multimodal input and output.
-    default_window = 8192
-    if type(output_tokens) is int and output_tokens >= default_window:
-        return default_window + output_tokens
+    # A path-only frozen Watch inherits the approved Init before its first Run.
+    output_tokens = inherited_output
+    if isinstance(descriptor, dict) and isinstance(
+        generation := descriptor.get("generation", {}), dict
+    ):
+        output_tokens = generation.get("max_tokens", descriptor.get("max_tokens"))
+    if type(output_tokens) is int and output_tokens >= DEFAULT_CHECKPOINT_WINDOW:
+        return DEFAULT_CHECKPOINT_WINDOW + output_tokens
     return None
 
 
@@ -1753,7 +1764,11 @@ class CheckpointEvaluation:
             }
         if self.request.kind == "checkpoint" or self.request.frozen_reward is not None:
             params["checkpoint_path"] = self.request.checkpoint
-        capacity = _checkpoint_context_length(self.request)
+        capacity = checkpoint_context_length(
+            self.request,
+            frozen=self.request.kind == "checkpoint"
+            and bool(self.request.frozen_reward),
+        )
         if capacity is not None:
             params["max_model_len"] = capacity
         return {
@@ -1845,6 +1860,9 @@ class CheckpointEvaluation:
                 for legacy in (False, True)
                 for media in (False, True)
                 for diagnostics in (False, True)
+            ]
+            trusted += [
+                old for script in trusted if (old := previous_thinking_worker(script))
             ]
             trusted += [
                 old for script in trusted if (old := previous_diagnostic_worker(script))

@@ -35,6 +35,7 @@ from pyromind_runtime.domain.commands import (
 )
 from pyromind_runtime.domain.echomind_chat import CHAT_PREFIX
 from pyromind_runtime.domain.errors import ProductRuntimeError
+from pyromind_runtime.domain.recovery import RecoveryAction, RecoveryView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.infrastructure.file_product_store import (
     CommandConflictError,
@@ -74,6 +75,22 @@ async def chat_snapshot(
         return await runtime.echomind_chat.snapshot(
             manager_id, request_context(request)
         )
+    except ProductRuntimeError as exc:
+        raise _product_error(exc) from exc
+    except (FileNotFoundError, PermissionError, ProductStoreError, ValueError) as exc:
+        raise _not_found(manager_id) from exc
+
+
+@router.post("/recovery")
+async def chat_recovery(
+    manager_id: str, action: RecoveryAction, request: Request
+) -> RecoveryView | None:
+    runtime = get_product_runtime(request)
+    try:
+        context = await runtime.echomind_chat.route(
+            manager_id, request_context(request)
+        )
+        return await runtime.control_recovery(CHAT_PREFIX + manager_id, action, context)
     except ProductRuntimeError as exc:
         raise _product_error(exc) from exc
     except (FileNotFoundError, PermissionError, ProductStoreError, ValueError) as exc:

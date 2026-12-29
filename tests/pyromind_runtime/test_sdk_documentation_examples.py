@@ -19,7 +19,13 @@ from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.studio import StudioClient
 from requests.adapters import HTTPAdapter
 
-from pyromind_common.platform import evaluation, preparation, progress, workflows
+from pyromind_common.platform import (
+    evaluation,
+    preparation,
+    progress,
+    token_budget,
+    workflows,
+)
 from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
 from pyromind_common.platform.scene_options import PipelineOptions
 from pyromind_runtime.application.plan_execution import independent_plan_steps
@@ -263,12 +269,24 @@ def test_init_template_stages_separate_inputs_once_locally(
     monkeypatch.setattr(preparation.StagingDirectory, "mounted", classmethod(mounted))
     stage = Mock(wraps=evaluation.stage_evaluation)
     monkeypatch.setattr(evaluation, "stage_evaluation", stage)
+    prompt = "Inspect the supplied sample."
+    budget = token_budget.plan_token_budget(
+        stage="Eval" if scored else "Init",
+        model="/workspace/models/confirmed-base",
+        datasets={source: 0},
+        fields={"user_prompt_field": "user_prompt", "media_field": "images"},
+        reserve=1024,
+        instruction="" if scored else prompt,
+        mount=str(tmp_path),
+    )
+    assert budget["source"] == "estimated"
     namespace: dict[str, Any] = {
+        "max_model_len": budget["suggested"]["max_model_len"],
         "scored": scored,
         "source_path": str(source),
         "model_path": "/workspace/models/confirmed-base",
         "model_source": {"type": "storage"},
-        "task_prompt": "Inspect the supplied sample.",
+        "task_prompt": prompt,
         "gpu_product": "NVIDIA-L40S",
         "gpu_count": 1,
     }
@@ -278,6 +296,7 @@ def test_init_template_stages_separate_inputs_once_locally(
     options = namespace["options"]
     assert isinstance(options, EvaluationOptions)
     assert options.input_path == str(source)
+    assert options.max_model_len == namespace["max_model_len"]
     assert options.gpu_product == namespace["gpu_product"]
     assert options.gpu_count == namespace["gpu_count"]
     assert (

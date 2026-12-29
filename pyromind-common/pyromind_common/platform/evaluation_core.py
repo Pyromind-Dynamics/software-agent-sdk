@@ -57,6 +57,15 @@ def _validate_report_ui_bundle(runtime_dir: Path) -> None:
         )
 
 
+_ReasoningParserEnv = Annotated[
+    dict[
+        Annotated[str, Field(pattern=r"^([A-Z][A-Z0-9_]*_)?REASONING_PARSER$")],
+        Annotated[str, Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$")],
+    ],
+    Field(min_length=1, max_length=1),
+]
+
+
 class InferenceOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     model_path: str = Field(
@@ -85,6 +94,7 @@ class InferenceOptions(BaseModel):
     gpu_count: int = Field(default=1, ge=1)
     port: int = Field(default=3000, ge=1, le=65535)
     max_model_len: int | None = Field(default=None, ge=1)
+    reasoning_parser_env: _ReasoningParserEnv | None = None
 
 
 class DatasetMapping(BaseModel):
@@ -548,7 +558,7 @@ def build_inference_dsl(
         else None
     )
     dataset = Path(to_agent_storage_path(definition["input_path"]))
-    check_token_budget(
+    measured = check_token_budget(
         stage="Init" if config.mode == "baseline_predictions" else "Eval",
         model=to_agent_storage_path(processor_model) if processor_model else "",
         datasets={dataset: config.generation.limit},
@@ -558,6 +568,8 @@ def build_inference_dsl(
         instruction=config.task_prompt or "",
         init_batch=init_batch,
     )
+    if measured is not None:
+        definition["measured_input_tokens"] = measured
     output = to_agent_storage_path(output_dir, field="output_dir")
     command = render_workflow_template(
         inference_command_template(definition, output_dir),
@@ -576,6 +588,11 @@ def build_inference_dsl(
         for key in ("port", "gpu_count", "gpu_product", "max_model_len")
         if options.get(key) is not None
     }
+    if parser_env := options.get("reasoning_parser_env"):
+        template = config.generation.chat_template_kwargs
+        if not template or not template.enable_thinking:
+            raise ValueError("reasoning_parser_env requires enable_thinking=true")
+        node_config["environment"] = parser_env
     preparation = ""
     if source.type == "checkpoint" and source.kind == "lora":
         base = to_agent_storage_path(
@@ -998,6 +1015,13 @@ class EvaluationOptions(BaseModel):
     gpu_count: int | None = Field(default=None, ge=1)
     port: int | None = Field(default=None, ge=1, le=65535)
     max_model_len: int | None = Field(default=None, ge=1)
+    reasoning_parser_env: _ReasoningParserEnv | None = Field(
+        default=None,
+        description=(
+            "Optional parser variable and parser name for a Studio launcher "
+            "with a verified environment mapping. Omit when unspecified."
+        ),
+    )
     source_manifest_path: str | None = Field(
         default=None,
         min_length=1,

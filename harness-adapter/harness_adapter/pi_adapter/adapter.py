@@ -127,7 +127,7 @@ from pyromind_common.platform.checkpoint_graph import (
     TRAIN_SUBMISSION_ENVIRONMENT,
     CheckpointProducer,
 )
-from pyromind_common.platform.credentials import WORB_API_KEY_ENV
+from pyromind_common.platform.credentials import WORB_API_KEY_ENV, redact_failure_text
 from pyromind_common.platform.evaluation_html import (
     EvaluationHtml,
     InvalidEvaluationHtml,
@@ -423,6 +423,7 @@ _MAX_WORKFLOW_DSL_BYTES = 2 * 1024 * 1024
 # Blocking SDK calls can synchronously wait for browser or asset callbacks
 # that themselves use asyncio.to_thread. Never occupy that same executor.
 _EVAL_SDK_IO = ThreadPoolExecutor(thread_name_prefix="eval-sdk")
+_WATCH_PROBE_TIMEOUT = 20
 
 
 async def _claim_eval_attempt(
@@ -564,6 +565,7 @@ class _PiSession:
     runner: PiRunnerProcess | None = None
     running: bool = False
     runner_restart_pending: bool = False
+    closing: bool = False
     sandbox_prewarm_started: bool = False
     gpu_probes: dict[tuple[bytes, str], asyncio.Task[JsonObject]] = field(
         default_factory=dict
@@ -1708,7 +1710,10 @@ class PiAdapter:
                 for role in session.config.get("delegated_roles") or ()
             )
             and (origin is None or origin.type == "main")
-            and _auth_token(session.context) is not None
+            and (
+                _auth_token(session.context) is not None
+                or session.context.platform_access_key is not None
+            )
             and self._tool_allowed(session, "terminal")
             and (
                 profile == "echomind"
@@ -3638,7 +3643,12 @@ class PiAdapter:
             else None,
             context.plan_task_id,
             context.preparation_revision,
-            _auth_token(context),
+            _auth_token(context)
+            or (
+                context.platform_access_key.get_secret_value()
+                if context.platform_access_key
+                else None
+            ),
         ]
         return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).digest()
 
@@ -3854,6 +3864,74 @@ class PiAdapter:
             ledger.record(row["id"], receipt)
         return {**receipt, "attempt_id": row["id"]}
 
+    async def _measure_checkpoint_tokens(
+        self, session: _PiSession, options: dict
+    ) -> int | str:
+        """Return a measured peak or a safe diagnostic, never an estimate."""
+        if self._terminal_backend != "sandbox":
+            return "no mounted sandbox for offline measurement"
+        step = "sandbox connection"
+        deadline = asyncio.timeout(_WATCH_PROBE_TIMEOUT)
+        try:
+            async with deadline:
+                workspace = await self._workspace(session)
+                if not isinstance(workspace, RemoteSandboxWorkspace):
+                    return "sandbox workspace unavailable"
+                step = "SDK interpreter"
+                python = await self._sandbox_for(session).sdk_python(
+                    self._control_tool_context(session), session.files
+                )
+                step = "input scan and processor"
+                remaining = (deadline.when() or 0) - asyncio.get_running_loop().time()
+                if remaining < 1:
+                    return "probe deadline reached before input scan"
+                argv = [
+                    python,
+                    "-I",
+                    "-c",
+                    "import json, sys\n"
+                    "from pyromind_common.platform import token_budget as tb\n"
+                    "report = tb.plan_token_budget(**json.loads(sys.argv[1]))\n"
+                    "print(json.dumps(report))",
+                    json.dumps({**options, "processor_timeout": max(1, remaining - 3)}),
+                ]
+                result = await asyncio.to_thread(
+                    workspace.execute_command, shlex.join(argv), timeout=remaining
+                )
+                tail = result.stderr.strip().rpartition("\n")[2]
+                if result.timeout_occurred or result.exit_code:
+                    failure = (
+                        "sandbox command timed out"
+                        if result.timeout_occurred
+                        else f"exit code {result.exit_code}"
+                    )
+                    tail = tail or result.stdout.strip().rpartition("\n")[2]
+                    detail = f"{step}: {failure}: {tail}"
+                else:
+                    step = "processor result"
+                    try:
+                        report = json.loads(result.stdout.strip().rpartition("\n")[2])
+                    except json.JSONDecodeError as exc:
+                        raise ValueError(f"invalid JSON ({exc}): {tail}") from exc
+                    peak = report.get("input_tokens")
+                    if (
+                        report.get("source") == "measured"
+                        and type(peak) is int
+                        and peak > 0
+                    ):
+                        return peak
+                    detail = str(report.get("warning") or "no measured input count")
+        except Exception as exc:
+            if deadline.expired():
+                return f"{step}: probe timed out after {_WATCH_PROBE_TIMEOUT}s"
+            detail = f"{step}: {type(exc).__name__}: {exc}"
+            if isinstance(exc, PlatformSDKSetupError) and exc.log_tail:
+                detail += " " + exc.log_tail.strip().rpartition("\n")[2]
+        safe = session.sdk_secrets.mask_secrets_in_output(
+            detail.partition(";base64,")[0]
+        )
+        return " ".join(redact_failure_text(safe).split())[:512]
+
     async def _checkpoint_eval(
         self,
         session: _PiSession,
@@ -3908,6 +3986,7 @@ class PiAdapter:
                         "report_html",
                         "gpu_product",
                         "gpu_count",
+                        "max_model_len",
                         "expected_cluster",
                     }
                 ):
@@ -3948,6 +4027,7 @@ class PiAdapter:
         route = self._require_bound_cluster(session, request.expected_cluster)
         project = str(session.config.get("resource_scope") or session.session_id)
         scoring_watch = None
+        managed = []
         if isinstance(request, (CheckpointEvalRetry, CheckpointEvalWatch)) or (
             isinstance(request, CheckpointEvalRequest)
             and request.operation == "submit"
@@ -4146,9 +4226,16 @@ class PiAdapter:
                 or not route
             ):
                 raise RuntimeError("Evaluation project Storage is unavailable")
+            token_warnings: list[str] = []
             stage = (
                 await self._configure_checkpoint_watch(
-                    session.session_id, session.context, request
+                    session.session_id,
+                    session.context,
+                    request,
+                    measure_tokens=None
+                    if managed
+                    else partial(self._measure_checkpoint_tokens, session),
+                    on_token_warning=token_warnings.append,
                 )
                 if self._configure_checkpoint_watch is not None
                 else None
@@ -4194,6 +4281,7 @@ class PiAdapter:
                 "checkpoint_directory": request.directory,
                 "managed": stage is not None,
                 **({"stage_id": stage} if stage else {}),
+                **({"token_warning": token_warnings[0]} if token_warnings else {}),
             }
         if (
             request.operation == "submit"
@@ -5594,7 +5682,7 @@ class PiAdapter:
         manager = self._sandbox_manager(files)
         if isinstance(manager, FixedActorExecutionManager):
             return None
-        if not _auth_token(context):
+        if not (_auth_token(context) or context.platform_access_key):
             raise ValueError(
                 "Sign in to verify training files in the conversation sandbox"
             )
@@ -5933,7 +6021,9 @@ class PiAdapter:
             raise
 
     def can_recover_on_read(self, context: RequestContext) -> bool:
-        return self._terminal_backend != "sandbox" or bool(_auth_token(context))
+        return self._terminal_backend != "sandbox" or bool(
+            _auth_token(context) or context.platform_access_key
+        )
 
     def refresh_execution_context(
         self, handle: SessionHandle, context: RequestContext
@@ -5949,6 +6039,7 @@ class PiAdapter:
                 session.context,
                 authorization=context.authorization,
                 cookie=context.cookie,
+                platform_access_key=None,
                 x_cluster=context.x_cluster or session.context.x_cluster,
             )
 
@@ -5966,7 +6057,11 @@ class PiAdapter:
         await self._register(session)
         try:
             await self._recover_inflight(session)
-            await self._start_runner(session, _api_key({}))
+            await self._start_runner(
+                session,
+                _api_key({}),
+                defer_automatic_turns=bool(recovery and recovery.defer_automatic_turns),
+            )
             if self._has_execution_workspace(session):
                 self._prewarm_sandbox(session)
             session.queue.put_nowait(_history_synced(conversation_id))
@@ -6739,6 +6834,7 @@ class PiAdapter:
             if session.eval_monitor is not None:
                 session.eval_monitor.cancel()
                 await asyncio.gather(session.eval_monitor, return_exceptions=True)
+            session.closing = True
             self._cancel_permissions(session, "Session closed")
             if session.runner is not None:
                 await session.runner.close()
@@ -6813,7 +6909,9 @@ class PiAdapter:
             raise FileNotFoundError(f"Pi conversation not found: {conversation_id}")
         return root
 
-    async def _start_runner(self, session: _PiSession, api_key: str) -> None:
+    async def _start_runner(
+        self, session: _PiSession, api_key: str, *, defer_automatic_turns: bool = False
+    ) -> None:
         runner: PiRunnerProcess
 
         async def on_request(method: str, params: dict[str, Any]) -> Any:
@@ -6997,6 +7095,10 @@ class PiAdapter:
                 and (preparation or queue_messages),
                 "turn_settlement_enabled": self._turn_settlement_provider is not None
                 and queue_messages,
+                "supervise_retries": session.config.get("profile_id")
+                in {"echomind", "echomind-chat"}
+                and os.getenv("ECHOMIND_TURN_RECOVERY", "1") != "0",
+                "defer_automatic_turns": defer_automatic_turns,
                 "execution_policy": {
                     "automatic_turns_suspended": bool(
                         recovery and recovery.automatic_turns_suspended
@@ -7070,7 +7172,9 @@ class PiAdapter:
             session.session_id,
         )
 
-    async def _ensure_runner(self, session: _PiSession) -> None:
+    async def _ensure_runner(
+        self, session: _PiSession, *, defer_automatic_turns: bool = False
+    ) -> None:
         if (
             session.runner is not None
             and session.runner.running
@@ -7082,7 +7186,72 @@ class PiAdapter:
             session.runner = None
             await runner.close()
         session.runner_restart_pending = False
-        await self._start_runner(session, _api_key(session.model_configuration))
+        await self._start_runner(
+            session,
+            _api_key(session.model_configuration),
+            defer_automatic_turns=defer_automatic_turns,
+        )
+
+    async def stop_recovery(self, handle: SessionHandle) -> None:
+        session = self._session(handle.session_id)
+        self._suspend_inputs(session)
+        if session.runner and session.runner.running:
+            await session.runner.request("run.suspend", {})
+
+    async def check_execution(self, handle: SessionHandle, run_id: str) -> bool:
+        session = self._session(handle.session_id)
+        runner = session.runner
+        if not runner or not runner.running:
+            return False
+        try:
+            async with asyncio.timeout(45):
+                return await runner.request("turn.probe", {}) == run_id
+        except TimeoutError:
+            if session.runner is runner:
+                await runner.terminate(reason="unexpected")
+            return runner.running
+
+    async def resume_scheduling(self, handle: SessionHandle) -> None:
+        session = self._session(handle.session_id)
+        if session.runner and session.runner.running:
+            await session.runner.request("turn.release", {})
+
+    async def resume_turn(
+        self,
+        handle: SessionHandle,
+        request: JsonObject,
+        context: RequestContext,
+        current: Callable[[], bool],
+    ) -> str:
+        session = self._session(handle.session_id)
+        async with session.message_lock:
+            if session.pending_user_inputs or session.pending_permission:
+                return "suspended"
+            session.context = context
+            if self._terminal_backend == "sandbox" and self._has_execution_workspace(
+                session
+            ):
+                old = session.files.load_sandbox() or {}
+                try:
+                    await self._workspace(session)
+                except (SandboxAuthorizationRequired, PermissionError):
+                    return "authorization"
+                except Exception:
+                    return "environment"
+                workspace = session.files.load_sandbox() or {}
+                if old.get("sandbox_id") != workspace.get("sandbox_id") and not (
+                    old.get("storage_path")
+                    and old.get("storage_path") == workspace.get("storage_path")
+                ):
+                    return "workspace_changed"
+            # A replacement runner must wait for turn.recover before draining
+            # persisted handoffs and notifications.
+            await self._ensure_runner(session, defer_automatic_turns=True)
+            assert session.runner
+            if not current():
+                return "suspended"
+            result = await session.runner.request("turn.recover", request)
+            return result if isinstance(result, str) else "unsupported"
 
     async def _prompt(
         self,
@@ -8990,6 +9159,24 @@ class PiAdapter:
             "snapshot_error": snapshot_error,
             "checkpoint_entry_id": payload.get("checkpoint_entry_id"),
         }
+        outcome = payload.get("outcome") or {}
+        if (
+            (session.closing and outcome.get("status") == "cancelled")
+            or frame.get("eventId") == f"{frame.get('runId')}:recovered"
+            or outcome.get("error_code") == "pi_runner_exited"
+        ):
+            normalized["recoverable"] = "runner_exit"
+        elif outcome.get("error_code") in {
+            "model_error",
+            "runner_error",
+            "model_empty_response",
+        } and re.search(
+            r"(?i)\b(429|50[0234])\b|timeout|timed out|rate limit|overloaded"
+            r"|connection (reset|closed)|fetch failed|ECONNRESET",
+            str(outcome.get("message") or ""),
+        ):
+            normalized["recoverable"] = "model_transient"
+
         for event in translate_runner_event(frame):
             if event.type == "status.changed":
                 normalized["status"] = event.payload["status"]

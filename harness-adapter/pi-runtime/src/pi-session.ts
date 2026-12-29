@@ -218,7 +218,7 @@ export function createMainSessionParams(params: JsonObject): JsonObject {
   for (const key of [
     "session_id", "workspace_root", "model", "terminal_backend", "resource_limits",
     "skills_directory", "skill_roots", "skill_root", "knowledge_root",
-    "preparation_dialogue", "project_dialogue", "user_input",
+    "preparation_dialogue", "project_dialogue", "user_input", "supervise_retries",
   ]) {
     if (params[key] !== undefined) shared[key] = params[key];
   }
@@ -299,7 +299,7 @@ export async function createPiSession(
       other_registered_behaviors: [...(enableDelegation ? ["subagent-host", "pi-subagents"] : []), ...(config.terminalBackend === "sandbox" ? ["sandbox-path-rewrite", "skill-context-rewrite"] : [])],
       hook_inventory: "project registrations; third-party handlers not enumerated",
       terminal_backend: config.terminalBackend,
-      retry: modelRetrySettings(),
+      retry: params.supervise_retries === true ? modelRetrySettings({PYROMIND_PI_MODEL_MAX_RETRIES: "0"}) : modelRetrySettings(),
       thinking_level: config.thinkingLevel,
     },
   });
@@ -554,7 +554,7 @@ export async function createPiSession(
       ...DEFAULT_COMPACTION_SETTINGS,
       reserveTokens: Math.max(DEFAULT_COMPACTION_SETTINGS.reserveTokens, model.contextWindow - contextBudget),
     },
-    retry: modelRetrySettings(),
+    retry: params.supervise_retries === true ? modelRetrySettings({PYROMIND_PI_MODEL_MAX_RETRIES: "0"}) : modelRetrySettings(),
     defaultThinkingLevel: config.thinkingLevel,
   });
   const agentDir = join(config.workspaceRoot, "pi", "agent");

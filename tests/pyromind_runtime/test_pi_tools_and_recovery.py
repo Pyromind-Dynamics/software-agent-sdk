@@ -52,6 +52,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.snapshot import WorkflowState
 from pyromind_runtime.ports.harness import (
+    AttachRecovery,
     ExternalTaskNotification,
     ForkSpec,
     ProductCheckpoint,
@@ -68,12 +69,16 @@ class _LifecycleFakeRunner:
         self.exit_handler = kwargs["exit_handler"]
         self.running = True
         self.pid = 7000 + len(self.instances)
+        self.requests: list[str] = []
         self.instances.append(self)
 
-    async def start(self, _config) -> None:
-        return None
+    async def start(self, config) -> None:
+        self.deferred = config["defer_automatic_turns"]
 
-    async def request(self, _method, _params):
+    async def request(self, method, _params):
+        self.requests.append(method)
+        if method == "turn.recover":
+            return "accepted"
         return {"accepted": True}
 
     async def close(self, *, reason: PlannedPiRunnerExitReason = "shutdown") -> None:
@@ -617,6 +622,50 @@ async def test_busy_unexpected_runner_exit_fails_original_run_once(
     assert completions[0].payload["error"]["code"] == "pi_runner_exited"
     await adapter.finalize_run(handle, completions[0], None)
     assert session.files.load_inflight() is None
+    await adapter.close(handle)
+
+
+@pytest.mark.parametrize("reattach", [False, True], ids=["runner-exit", "reattach"])
+async def test_recovery_defers_only_the_runner_awaiting_dispatch(
+    tmp_path, monkeypatch, reattach
+) -> None:
+    _LifecycleFakeRunner.instances.clear()
+    monkeypatch.setattr(pi_adapter_module, "PiRunnerProcess", _LifecycleFakeRunner)
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    context = RequestContext(user_id="42")
+    handle = await adapter.create_session(
+        SessionSpec(
+            conversation_id="recover",
+            user_id=context.user_id,
+            workspace_root=str(tmp_path / "recover"),
+            model_configuration={"model": "gpt-5"},
+        ),
+        context,
+    )
+    original = _LifecycleFakeRunner.instances[0]
+    assert not original.deferred
+    if reattach:
+        await adapter.close(handle)
+        handle = await adapter.attach_session(
+            handle.session_id,
+            context,
+            recovery=AttachRecovery(defer_automatic_turns=True),
+        )
+        await adapter.resume_scheduling(handle)
+    else:
+        original.running = False
+        await original.exit_handler(PiRunnerExit(returncode=-9, reason="unexpected"))
+        result = await adapter.resume_turn(handle, {}, context, lambda: True)
+        assert result == "accepted"
+
+    replacement = _LifecycleFakeRunner.instances[1]
+    assert replacement.deferred
+    assert replacement.requests == ["turn.release" if reattach else "turn.recover"]
+    session = adapter._session(handle.session_id)
+    session.runner_restart_pending = True
+    await adapter._ensure_runner(session)
+    assert not _LifecycleFakeRunner.instances[2].deferred
     await adapter.close(handle)
 
 

@@ -339,8 +339,20 @@ def test_gt_preview_samples_match_registered_trajectories(tmp_path, protocol):
     assert receipt["preview_references_sha256"] != receipt["references_sha256"]
 
 
+@pytest.mark.parametrize(
+    ("message", "reasoning"),
+    [
+        (
+            {"content": "<think>private</think>ok", "reasoning_content": "trace"},
+            "trace",
+        ),
+        ({"content": "<think>private</think>ok", "reasoning_content": "  "}, "private"),
+        ({"content": "private</think>ok"}, "private"),
+        ({"content": "ok"}, None),
+    ],
+)
 def test_checkpoint_inherits_verified_thinking_and_only_scores_final_text(
-    tmp_path, protocol
+    tmp_path, protocol, message, reasoning
 ):
     config = json.loads((tmp_path / "init.json").read_bytes())
     generation = config["generation"]
@@ -367,26 +379,32 @@ def test_checkpoint_inherits_verified_thinking_and_only_scores_final_text(
     binding.update(probe(tmp_path, source))
     worker: dict = {"__name__": "test"}
     exec(source, worker)
-    message = {"content": "<think>private</think>ok", "reasoning_content": "trace"}
+    requests = []
 
     def infer(base, route, timeout, retries, payload=None, retry_codes=None):
         if route == "/models":
             return {"data": [{"id": "default"}]}
         assert payload is not None
+        requests.append(payload)
         assert payload["chat_template_kwargs"] == {"enable_thinking": True}
         assert "require_reasoning" not in payload
         return {"choices": [{"message": message}]}
 
     worker["api"] = infer
     options = runner_config(binding, tmp_path)
+    if reasoning is None:
+        with pytest.raises(ValueError, match="reasoning"):
+            worker["run"](options, binding, tmp_path, False)
+        assert len(requests) == 1
+        assert not (tmp_path / "metrics.json").exists()
+        return
     worker["run"](options, binding, tmp_path, False)
     saved = (tmp_path / "predictions.jsonl").read_text().splitlines()
-    assert len(saved) == 6
-    assert json.loads(saved[0]) == {"id": "0", "prediction": "ok", "reasoning": "trace"}
+    assert len(requests) == 6
+    assert [json.loads(line) for line in saved] == [
+        {"id": str(i), "prediction": "ok", "reasoning": reasoning} for i in range(6)
+    ]
     assert json.loads((tmp_path / "metrics.json").read_bytes())["accuracy"] == 1
-    message["reasoning_content"] = "  "
-    with pytest.raises(ValueError, match="reasoning"):
-        worker["run"](options, binding, tmp_path, False)
 
 
 def test_gt_preflight_and_worker_use_same_protocol(tmp_path, protocol):
