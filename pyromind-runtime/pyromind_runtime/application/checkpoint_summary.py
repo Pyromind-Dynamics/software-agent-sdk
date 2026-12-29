@@ -17,6 +17,7 @@ from pyromind_common.platform.evaluation_jobs import (
 from pyromind_common.platform.frozen_checkpoint import (
     frozen_checkpoint_script,
     previous_diagnostic_worker,
+    previous_length_worker,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_runtime.application.project_observations import (
@@ -299,13 +300,13 @@ def _same_scoring_script(config: dict, reports: list[dict]) -> bool:
     if len(scripts) == 1:
         return True
     reward = config.get("frozen_reward")
-    if not config.get("managed") or not reward or len(scripts) > 3:
+    if not config.get("managed") or not reward:
         return False
     descriptor = sample_envelope(config.get("sample_data") or "")
     if not isinstance(descriptor, dict):
         return False
-    # Diagnostics are added after scoring. Mixed versions must all be reproducible
-    # from the same input descriptor and frozen Reward.
+    # Rebuild only known diagnostics and truncation guard variants from the
+    # same descriptor and frozen Reward. Neither changes the scoring function.
     try:
         expected = set()
         for legacy in (False, True):
@@ -313,9 +314,12 @@ def _same_scoring_script(config: dict, reports: list[dict]) -> bool:
                 reward, descriptor=descriptor, legacy_diagnostics=legacy
             )
             script = executable_evaluation_script(source, require_sample_loader=True)
-            expected.add(digest(script))
-            if previous := previous_diagnostic_worker(script):
-                expected.add(digest(previous))
+            for variant in (script, previous_length_worker(script)):
+                if variant is None:
+                    continue
+                expected.add(digest(variant))
+                if previous := previous_diagnostic_worker(variant):
+                    expected.add(digest(previous))
     except (OSError, SyntaxError, ValueError):
         return False
     return scripts <= expected

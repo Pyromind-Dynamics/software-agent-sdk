@@ -21,6 +21,7 @@ from pyromind_runtime.application.plan_task_update import (
 from pyromind_runtime.application.preparation import training_init_requirement
 from pyromind_runtime.application.preparation_baseline import (
     archived_init_receipt,
+    baseline_watch_samples,
     current_init_receipt,
     import_sdk_baseline,
     matches_validated_init,
@@ -1270,6 +1271,7 @@ def _review_init_files(
     data: bytes = b"",
     reasoning: str = "trace",
     drift: bool = False,
+    response_parser: dict[str, str] | None = None,
 ):
     checksum = hashlib.sha256(data).hexdigest() if data else "a" * 64
     generation = (
@@ -1277,6 +1279,8 @@ def _review_init_files(
         if data
         else {}
     )
+    if response_parser:
+        generation["response_parser"] = response_parser
     run_config = dict(
         run_id=run,
         dataset_config={"messages_field": "messages"},
@@ -1561,6 +1565,7 @@ async def test_sft_iteration_init_requires_new_verified_studio_result(
         data=data,
         reasoning=" " if change == "empty_reasoning" else "trace",
         drift=change == "generation_drift",
+        response_parser={"tag": "analysis"} if change is None else None,
     )
     revision = _restarted_plan(str(uuid4())).plan_history[0]
     previous = revision.baseline
@@ -1755,6 +1760,13 @@ async def test_sft_iteration_init_requires_new_verified_studio_result(
             current.baseline.task_id == "101"
             and current.baseline.evaluation_config_sha256
         )
+        watch = json.loads(baseline_watch_samples(current.baseline, storage))
+        assert watch["generation"]["response_parser"] == {"tag": "analysis"}
+        unsigned = current.baseline.model_copy(
+            update={"evaluation_config_sha256": None}
+        )
+        with pytest.raises(ValueError, match="verified Init"):
+            baseline_watch_samples(unsigned, storage)
         assert "workflow_run" in train["out_ids"]
         attempt = runtime._plan_attempt(product.load_snapshot(), current, "rerun")
         assert (

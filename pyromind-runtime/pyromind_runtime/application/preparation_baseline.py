@@ -84,7 +84,10 @@ def verify_baseline(
     ids = [row["id"] for row in rows]
     config = manifest.get("evaluation_config", {})
     generation = config.get("generation") or {}
-    if "chat_template_kwargs" in generation or "require_reasoning" in generation:
+    if any(
+        key in generation
+        for key in ("chat_template_kwargs", "require_reasoning", "response_parser")
+    ):
         options = GenerationOptions.model_validate(generation)
         if manifest.get("generation") != generation:
             raise ValueError("Thinking Init generation differs from the actual request")
@@ -751,6 +754,8 @@ def baseline_watch_samples(
     ):
         raise ValueError("Init evidence does not match the approved baseline")
     options = GenerationOptions.model_validate(config.get("generation", {}))
+    if options.response_parser and not baseline.evaluation_config_sha256:
+        raise ValueError("Response mapping requires a verified Init configuration")
     if options.limit:
         raise ValueError("Checkpoint selection needs a full baseline evaluation")
     return json.dumps(
@@ -765,6 +770,7 @@ def baseline_watch_samples(
                     "limit",
                     "chat_template_kwargs",
                     "require_reasoning",
+                    "response_parser",
                 }
             ),
         },

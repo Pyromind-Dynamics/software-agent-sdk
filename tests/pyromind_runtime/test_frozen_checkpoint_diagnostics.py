@@ -12,6 +12,7 @@ from pyromind_common.platform.frozen_checkpoint import (
     previous_descriptor_worker,
     previous_diagnostic_worker,
     previous_generation_worker,
+    previous_length_worker,
     previous_media_worker,
 )
 from pyromind_runtime.application.checkpoint_summary import checkpoint_comparison_error
@@ -141,7 +142,7 @@ def test_frozen_worker_keeps_pinned_script_and_upgrades_new_attempt(environment)
     assert work.script.read_text() == newest
 
 
-def test_managed_comparison_accepts_only_diagnostics_changes():
+def test_managed_comparison_accepts_only_known_frozen_worker_changes():
     binding = {"directory": "/frozen", "manifest_sha256": "a" * 64}
     descriptor = {
         "dataset_path": "/data/valid.jsonl",
@@ -211,3 +212,16 @@ def test_managed_comparison_accepts_only_diagnostics_changes():
     assert checkpoint_comparison_error(watch, [old, new]) is None
     assert checkpoint_comparison_error(watch, [prior, new]) is None
     assert checkpoint_comparison_error(watch, [old, prior, new]) is None
+
+    descriptor["generation"]["require_reasoning"] = True
+    watch["config"]["sample_data"] = json.dumps(descriptor)
+    current = executable_evaluation_script(
+        frozen_checkpoint_script(binding, descriptor=descriptor),
+        require_sample_loader=True,
+    )
+    previous = previous_length_worker(current)
+    assert previous is not None
+    guarded = report(180, digest(current))
+    before = report(150, digest(previous))
+    assert checkpoint_comparison_error(watch, [before, guarded]) is None
+    assert checkpoint_comparison_error(watch, [new, guarded])

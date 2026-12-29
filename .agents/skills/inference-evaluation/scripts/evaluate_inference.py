@@ -610,6 +610,145 @@ def _prediction_fields(
     return fields
 
 
+def _mapped_message(
+    message: dict[str, Any],
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Derive exactly one mapping from the assistant response, never the input."""
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        raise ValueError("Expected an assistant response")
+    if any(message.get(key) for key in ("tool_calls", "function_call", "refusal")):
+        raise ValueError("Expected a completed assistant answer")
+    tags = ("analysis", "reasoning", "thinking", "thought", "thoughts")
+    trace_names = (*tags, "chain_of_thought")
+    answer_names = (
+        "content",
+        "text",
+        "answer",
+        "final",
+        "final_answer",
+        "output",
+        "response",
+    )
+
+    def select(fields: dict[str, Any], names: tuple[str, ...]) -> list[str]:
+        return [
+            name + suffix
+            for name in names
+            for suffix in ("", "_text", "_content")
+            if isinstance(value := fields.get(name + suffix), str) and value.strip()
+        ]
+
+    content = message.get("content")
+    prefix = ""
+    source = message
+    if isinstance(content, (dict, list)) and select(
+        message, trace_names + answer_names
+    ):
+        raise ValueError("Ambiguous nested and top-level response fields")
+    if isinstance(content, dict):
+        source, prefix = content, "content."
+    elif isinstance(content, list):
+        source, prefix = {}, "content."
+        for block in content:
+            if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+                raise ValueError("Expected typed response blocks")
+            kind = block["type"]
+            if kind in source or (kind != "text" and kind in block and "text" in block):
+                raise ValueError("Ambiguous response blocks")
+            source[kind] = block.get(kind, block.get("text"))
+        if len(source) != 2:
+            raise ValueError("Expected two response blocks")
+
+    traces = select(source, trace_names)
+    answers = select(source, answer_names)
+    if len(answers) != 1 or len(traces) > 1:
+        raise ValueError("Missing or ambiguous assistant fields")
+    answer = source[answers[0]].strip()
+    if traces:
+        reasoning = source[traces[0]].strip()
+        rule = {
+            "reasoning_field": prefix + traces[0],
+            "answer_field": prefix + answers[0],
+        }
+    else:
+        tag = next((t for t in tags if answer.startswith(f"<{t}>")), None)
+        if not tag or prefix or answers != ["content"]:
+            raise ValueError("No explicit reasoning boundary")
+        reasoning, _, answer = answer[len(tag) + 2 :].partition(f"</{tag}>")
+        reasoning, answer = reasoning.strip(), answer.strip()
+        rule = {"tag": tag}
+    if not reasoning or not answer:
+        raise ValueError("Both reasoning and answer are required")
+    parts = (reasoning.lower(), answer.lower())
+    for tag in ("think", *tags):
+        if any(f"<{tag}>" in part or f"</{tag}>" in part for part in parts):
+            raise ValueError("Ambiguous reasoning boundaries")
+    return rule, {"reasoning": reasoning, "content": answer}
+
+
+def _response_fields(
+    choice: dict[str, Any], generation: dict[str, Any]
+) -> dict[str, str]:
+    if not isinstance(choice, dict):
+        raise ValueError("response has no assistant choice")
+    if generation.get("require_reasoning") and choice.get("finish_reason") == "length":
+        raise ValueError("Thinking output truncated (finish_reason=length)")
+    message = choice.get("message")
+    try:
+        return _prediction_fields(message, generation)
+    except ValueError:
+        parser = generation.get("response_parser")
+        if (
+            not parser
+            or not isinstance(message, dict)
+            or choice.get("finish_reason") not in (None, "stop", "eos")
+        ):
+            raise
+    rule, normalized = _mapped_message(message)
+    if rule != parser:
+        raise ValueError("Response format differs from the verified Init parser")
+    return _prediction_fields(normalized, generation)
+
+
+def _response_repair(
+    choice: dict[str, Any], generation: dict[str, Any]
+) -> dict[str, str] | str:
+    if generation.get("response_parser"):
+        return "already_repaired"
+    if choice.get("finish_reason") == "length":
+        return "truncated"
+    if choice.get("finish_reason") not in (None, "stop", "eos"):
+        return "unrecognized_or_missing"
+    try:
+        rule, _ = _mapped_message(choice.get("message", {}))
+        _response_fields(choice, {**generation, "response_parser": rule})
+    except ValueError:
+        return "unrecognized_or_missing"
+    return rule
+
+
+def _write_response_repair(
+    output: Path, run_id: str, failures: list[dict[str, str] | str]
+) -> str:
+    verified = [item for item in failures if isinstance(item, dict)]
+    blocked = next((item for item in failures if isinstance(item, str)), None)
+    if not blocked and any(item != verified[0] for item in verified[1:]):
+        blocked = "conflicting_formats"
+    path = output / "response_repair.json"
+    _atomic_json(
+        path,
+        {
+            "version": 1,
+            "run_id": run_id,
+            "status": "blocked" if blocked else "ready",
+            "reason": blocked or "verified_mapping",
+            "verified_samples": len(verified),
+            **({} if blocked else {"response_parser": verified[0]}),
+        },
+    )
+    return _file_digest(path)
+
+
 def _context_overflow(detail: str) -> bool:
     message = detail.lower()
     return any(
@@ -783,11 +922,18 @@ def _evaluate_case(
             if not isinstance(choices, list) or not choices:
                 raise ValueError("response has no choices")
             try:
-                fields = _prediction_fields(choices[0].get("message"), generation)
+                fields = _response_fields(choices[0], generation)
             except ValueError as exc:
                 if not generation.get("require_reasoning"):
                     raise
-                return _error_result(case_id, sample, reference, None, media, exc)
+                failed = _error_result(case_id, sample, reference, None, media, exc)
+                choice = choices[0]
+                if (
+                    isinstance(choice, dict)
+                    and evaluation_config.get("mode") == "baseline_predictions"
+                ):
+                    failed["response_repair"] = _response_repair(choice, generation)
+                return failed
             break
         except ContextLengthError as exc:
             raise ContextLengthError(f"Sample {case_id}: {exc}") from exc
@@ -1784,6 +1930,7 @@ def evaluate_inference(
     limit: int = 0,
     chat_template_kwargs: dict[str, bool] | None = None,
     require_reasoning: bool | None = None,
+    response_parser: dict[str, str] | None = None,
     business_scoring: dict[str, Any] | None = None,
     frozen_reward: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1812,6 +1959,14 @@ def evaluate_inference(
         require_reasoning = options.get("require_reasoning")
     if require_reasoning is None and chat_template_kwargs == {"enable_thinking": True}:
         require_reasoning = True
+    if response_parser is None:
+        response_parser = options.get("response_parser")
+    if response_parser is not None and (
+        not require_reasoning
+        or chat_template_kwargs != {"enable_thinking": True}
+        or response_parser != options.get("response_parser")
+    ):
+        raise ValueError("Response parser must match the frozen Thinking configuration")
     baseline = evaluation.get("mode") == "baseline_predictions"
     generate_only = baseline or frozen_reward is not None
     task_prompt = evaluation.get("task_prompt")
@@ -1961,6 +2116,8 @@ def evaluate_inference(
         generation["chat_template_kwargs"] = chat_template_kwargs
     if require_reasoning is not None:
         generation["require_reasoning"] = require_reasoning
+    if response_parser is not None:
+        generation["response_parser"] = response_parser
     manifest = {
         "schema_version": 1,
         "run_id": run_id,
@@ -2082,8 +2239,12 @@ def evaluate_inference(
             **({"generate_only": True} if generate_only else {}),
         )
 
+    failures: list[dict[str, str] | str] = []
+
     def save_result(row: dict[str, Any]) -> None:
         if baseline:
+            if "response_repair" in row:
+                failures.append(row.pop("response_repair"))
             row["passed"] = None
             row["overall_score"] = None
         completed[row["id"]] = row
@@ -2124,12 +2285,20 @@ def evaluate_inference(
                 f" First pending sample failed: {first_error}. "
                 "Check enable_thinking, reasoning parser and max_tokens."
             )
+        repair = {}
+        if failures:
+            if len(failures) != len(results) - usable:
+                failures.append("unrecognized_or_missing")
+            repair["response_repair_sha256"] = _write_response_repair(
+                output, run_id, failures
+            )
         _write_jsonl(output / "predictions.jsonl", results)
         _atomic_json(
             output / "report.json",
             {
                 "run_id": run_id,
                 "status": "failed",
+                **repair,
                 "error": error,
                 "metrics": {
                     "total": len(ids),

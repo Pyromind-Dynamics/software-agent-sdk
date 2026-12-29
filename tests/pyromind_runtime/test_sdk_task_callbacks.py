@@ -1,6 +1,7 @@
 """Route direct SDK tasks to conversations and Projects from trusted callbacks."""
 
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
@@ -401,6 +402,115 @@ async def test_monitor_wakes_main_on_failure_after_project_binds_a_workflow_rece
     assert notification.trigger_turn
     facts = json.loads(notification.hidden_text)
     assert facts["error_summary"] == "Missing field" and facts["retry_instruction"]
+
+
+@pytest.mark.parametrize("iteration", [False, True])
+async def test_thinking_init_failure_uses_only_its_scoped_repair_signal(
+    sdk_project_runtime, monkeypatch, iteration
+):
+    runtime, context, current = sdk_project_runtime
+    scope = current.conversation_id
+    store = runtime._store(scope)
+    policy = store.preparation_policy()
+    assert policy
+    store.apply_configuration(
+        SessionPolicy(
+            command_allowlist=("enqueue_task",),
+            preparation_policy=policy.model_copy(
+                update={"baseline_required_for": ("sft",)}
+            ),
+        )
+    )
+    project = None
+    ref = None
+    if iteration:
+        task = {"id": "bench", "stage_id": "entry", "kind": "bench", "name": "Init"}
+        project = ProjectView.model_validate(
+            {
+                **current.model_dump(),
+                "sft_init_task_id": "bench",
+                "plan": {
+                    "stages": [{"id": "entry", "kind": "init", "name": "Init"}],
+                    "tasks": [task],
+                },
+            }
+        )
+        (run,) = plan_executions(
+            project, [{**task, "attempt": 1, "business_status": "in_progress"}]
+        )
+        runtime._record_execution(store, run.with_platform_binding("4368", ("4368",)))
+        ref = ProjectTaskReference(
+            project_id=project.project_id,
+            plan_sequence=project.plan_sequence,
+            task_id="bench",
+            attempt=1,
+        )
+    monkeypatch.setattr(runtime, "get_project", AsyncMock(return_value=project))
+    address = store.issue_task_correlation(
+        TaskCorrelation(
+            conversation_id=scope,
+            task_kind="evaluation",
+            execution=ref,
+            cluster=current.cluster if project else context.x_cluster,
+        )
+    )
+    run_id = "d93fd29a-8d89-4d64-9b7a-69d3baf1ad1d"
+    folder = f"/.pyromind-agent/{scope}/public_data/init/runs/{run_id}"
+    failed = ExternalTaskState(
+        task_id="4368",
+        correlation=address,
+        kind="data_preparation",
+        output_dir=f"/workspace{folder}",
+        status="failed",
+        submitted_at="2026-12-28T00:00:00Z",
+        updated_at="2026-12-28T01:00:00Z",
+    )
+    storage = Mock(spec=EvaluationStorage)
+    runtime._evaluation_storage_factory = lambda _: storage
+
+    async def instruction(signal, *, stale=False):
+        raw = json.dumps(signal).encode()
+        report = {
+            "run_id": run_id,
+            "status": "failed",
+            "response_repair_sha256": "stale"
+            if stale
+            else hashlib.sha256(raw).hexdigest(),
+        }
+        storage.read.side_effect = [raw, json.dumps(report).encode()]
+        notification = await runtime._task_notification(
+            runtime._active[scope],
+            store,
+            failed,
+            status="failed",
+            error_summary=None,
+            auto_run=True,
+        )
+        return json.loads(notification.hidden_text)["retry_instruction"]
+
+    marker = {"version": 1, "run_id": run_id, "status": "ready", "reason": "private"}
+    ready = await instruction(marker)
+    storage.read.assert_any_call(folder + "/response_repair.json")
+    storage.read.assert_called_with(folder + "/report.json")
+    assert "private" not in ready
+    assert run_id in ready and "stage_init_response_repair" in ready
+    assert ("record_plan_task" in ready) == iteration
+    blocked = await instruction({**marker, "status": "blocked"})
+    assert "Do not retry" in blocked and "stage_init_response_repair" not in blocked
+    unrelated = await instruction({**marker, "run_id": "unrelated"})
+    assert "inspect_init_response_repair" not in unrelated
+    assert "inspect_init_response_repair" not in await instruction(marker, stale=True)
+    if not iteration:
+        raw = json.dumps(marker).encode()
+        report = {
+            "run_id": run_id,
+            "status": "failed",
+            "response_repair_sha256": hashlib.sha256(raw).hexdigest(),
+        }
+        storage.read.side_effect = [raw, json.dumps(report).encode()]
+        assert (
+            await runtime._init_response_repair(store, context, scope, folder) == ready
+        )
 
 
 async def test_failed_baseline_retry_is_projected_signed_and_dispatched_once(

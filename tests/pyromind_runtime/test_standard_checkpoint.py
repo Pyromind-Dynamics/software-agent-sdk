@@ -340,25 +340,38 @@ def test_gt_preview_samples_match_registered_trajectories(tmp_path, protocol):
 
 
 @pytest.mark.parametrize(
-    ("message", "reasoning"),
+    ("message", "reasoning", "parser"),
     [
         (
             {"content": "<think>private</think>ok", "reasoning_content": "trace"},
             "trace",
+            None,
         ),
-        ({"content": "<think>private</think>ok", "reasoning_content": "  "}, "private"),
-        ({"content": "private</think>ok"}, "private"),
-        ({"content": "ok"}, None),
+        (
+            {"content": "<think>private</think>ok", "reasoning_content": "  "},
+            "private",
+            None,
+        ),
+        ({"content": "private</think>ok"}, "private", None),
+        ({"content": "ok"}, None, None),
+        (
+            {"analysis_text": "trace", "output_text": "ok"},
+            "trace",
+            {"reasoning_field": "analysis_text", "answer_field": "output_text"},
+        ),
+        ({"content": "<reasoning>trace</reasoning>ok"}, None, {"tag": "analysis"}),
     ],
 )
 def test_checkpoint_inherits_verified_thinking_and_only_scores_final_text(
-    tmp_path, protocol, message, reasoning
+    tmp_path, protocol, message, reasoning, parser
 ):
     config = json.loads((tmp_path / "init.json").read_bytes())
     generation = config["generation"]
     generation.update(
         chat_template_kwargs={"enable_thinking": True}, require_reasoning=True
     )
+    if parser:
+        generation["response_parser"] = parser
     storage = Mock()
     storage.read.side_effect = lambda path: (tmp_path / path.lstrip("/")).read_bytes()
     baseline = {
@@ -372,6 +385,9 @@ def test_checkpoint_inherits_verified_thinking_and_only_scores_final_text(
     with pytest.raises(InvalidEvaluationScript, match="configuration"):
         prepare_protocol(*args)
     (tmp_path / "init.json").write_text(json.dumps(config))
+    if parser:
+        with pytest.raises(InvalidEvaluationScript, match="verified Init"):
+            prepare_protocol(*args[:-1], {**baseline, "evaluation_config_sha256": None})
     result = prepare_protocol(*args)
     assert result
     binding, _ = result
@@ -388,12 +404,20 @@ def test_checkpoint_inherits_verified_thinking_and_only_scores_final_text(
         requests.append(payload)
         assert payload["chat_template_kwargs"] == {"enable_thinking": True}
         assert "require_reasoning" not in payload
+        assert "response_parser" not in payload
         return {"choices": [{"message": message}]}
 
     worker["api"] = infer
     options = runner_config(binding, tmp_path)
+    if parser:
+        changed = {**options["generation"], "response_parser": {"tag": "thoughts"}}
+        with pytest.raises(ValueError, match="Checkpoint generation differs"):
+            worker["run"]({**options, "generation": changed}, binding, tmp_path, False)
+        assert not requests
     if reasoning is None:
-        with pytest.raises(ValueError, match="reasoning"):
+        with pytest.raises(
+            ValueError, match="verified Init parser" if parser else "reasoning"
+        ):
             worker["run"](options, binding, tmp_path, False)
         assert len(requests) == 1
         assert not (tmp_path / "metrics.json").exists()

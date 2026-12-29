@@ -13,6 +13,7 @@ from uuid import uuid4
 import pytest
 from pyromind_sdk.client.workflow import DslConverter
 
+from pyromind_common.platform import evaluation, evaluation_core
 from pyromind_common.platform.evaluation import bind_evaluation_replay, stage_evaluation
 from pyromind_common.platform.evaluation_core import (
     EvaluationOptions,
@@ -69,8 +70,6 @@ def test_detect_dense_vision_model_from_mounted_config_only(tmp_path):
 def test_initial_request_workers_frozen_before_replay(
     tmp_path, monkeypatch, generation, gpu, token_count, workers, window
 ):
-    from pyromind_common.platform import evaluation, evaluation_core
-
     (tmp_path / ".agents").symlink_to(Path(__file__).resolve().parents[3] / ".agents")
     monkeypatch.chdir(tmp_path)
     source = tmp_path / "public_data" / "validation.jsonl"
@@ -149,6 +148,131 @@ def test_initial_request_workers_frozen_before_replay(
     assert declaration["assets"][f"/workspace/{config.relative_to(tmp_path)}"] == (
         hashlib.sha256(config.read_bytes()).hexdigest()
     )
+
+
+def _fail_init(run, monkeypatch, message):
+    worker = runpy.run_path(str(run / "evaluate_inference.py"))
+    evaluate = worker["evaluate_inference"]
+    definition = json.loads((run / "evaluation-definition.json").read_bytes())
+    monkeypatch.setitem(
+        evaluate.__globals__,
+        "_call_api",
+        lambda *args: ({"choices": [{"message": message}]}, 0.01),
+    )
+    with pytest.raises(worker["NoUsablePredictions"]):
+        evaluate(
+            endpoint="http://unused",
+            model="default",
+            model_reference=definition["inference"]["model_path"],
+            dataset_path=definition["input_path"],
+            run_id=run.name,
+            output_dir=str(run),
+            dataset_config_json=(run / "dataset_config.json").read_text(),
+            evaluation_config_json=(run / "evaluation_config.json").read_text(),
+            **definition["evaluation_config"]["generation"],
+        )
+
+
+@pytest.fixture
+def failed_init(tmp_path, monkeypatch):
+    (tmp_path / ".agents").symlink_to(Path(__file__).resolve().parents[3] / ".agents")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(evaluation, "WORKSPACE_ROOT", "/")
+    monkeypatch.setattr(evaluation_core, "check_token_budget", lambda **kwargs: None)
+
+    def mounted(cls, path):
+        return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
+
+    monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
+    source = tmp_path / "public_data/validation.jsonl"
+    source.parent.mkdir()
+    source.write_text('{"id":"a","q":"one"}\n{"id":"b","q":"two"}\n')
+    staged = evaluation.stage_prediction_init(
+        source_path="public_data/validation.jsonl",
+        mapping={"user_prompt_field": "q"},
+        model_path="/workspace/models/small",
+        model_source={"type": "storage"},
+        task_prompt="Detect",
+        gpu_count=2,
+        gpu_product="H20",
+        generation={"chat_template_kwargs": {"enable_thinking": True}, "workers": 2},
+        max_model_len=4096,
+        report_html='<div data-eval="prediction"></div>',
+        report_reference_field="display_only",
+    )
+    run = tmp_path / "public_data/init/runs" / staged["run_id"]
+    _fail_init(run, monkeypatch, {"analysis_text": "private", "output_text": "ok"})
+    return run
+
+
+def test_repair_stages_only_verified_mapping_once(failed_init, monkeypatch):
+    run = failed_init
+    parser = {"reasoning_field": "analysis_text", "answer_field": "output_text"}
+    assert evaluation.inspect_init_response_repair(run_id=run.name) == {
+        "run_id": run.name,
+        "version": 1,
+        "status": "ready",
+        "reason": "verified_mapping",
+        "verified_samples": 1,
+        "response_parser": parser,
+    }
+    with pytest.raises(ValueError, match="exact verified"):
+        evaluation.stage_init_response_repair(
+            run_id=run.name, response_parser={"tag": "analysis"}
+        )
+    args = {"run_id": run.name, "response_parser": parser}
+    with monkeypatch.context() as temporary:
+
+        def unavailable(**kwargs):
+            raise OSError("unavailable")
+
+        temporary.setattr(evaluation, "stage_prediction_init", unavailable)
+        with pytest.raises(OSError, match="unavailable"):
+            evaluation.stage_init_response_repair(**args)
+    staged = evaluation.stage_init_response_repair(**args)
+    new = run.parent / staged["run_id"]
+    assert new != run and not (new / "predictions.partial.jsonl").exists()
+    expected = json.loads((run / "evaluation-definition.json").read_bytes())
+    expected["run_id"] = new.name
+    expected["evaluation_config"]["generation"]["response_parser"] = parser
+    assert json.loads((new / "evaluation-definition.json").read_bytes()) == expected
+    with pytest.raises(ValueError, match=new.name):
+        evaluation.stage_init_response_repair(**args)
+    _fail_init(new, monkeypatch, {"content": "unrecognized"})
+    assert evaluation.inspect_init_response_repair(run_id=new.name)["reason"] == (
+        "already_repaired"
+    )
+    with pytest.raises(ValueError, match="exact verified"):
+        evaluation.stage_init_response_repair(run_id=new.name, response_parser=parser)
+
+
+@pytest.mark.parametrize(
+    "change", ["run_id", "link", "digest", "dataset", "manifest", "coverage"]
+)
+def test_init_repair_rejects_redirected_or_changed_evidence(failed_init, change):
+    run = failed_init
+    run_id = run.name
+    evidence = run / "response_repair.json"
+    if change == "run_id":
+        run_id = "../runs/" + run.name
+    elif change == "link":
+        evidence.symlink_to(evidence.rename(run / "other.json"))
+    elif change == "digest":
+        evidence.write_bytes(evidence.read_bytes() + b" ")
+    elif change == "dataset":
+        Path("public_data/validation.jsonl").write_text("{}")
+    elif change == "coverage":
+        report = run / "report.json"
+        data = json.loads(report.read_bytes())
+        data["metrics"].update(failed_predictions=2, skipped_predictions=0)
+        report.write_text(json.dumps(data))
+    else:
+        path = run / "run_manifest.json"
+        manifest = json.loads(path.read_bytes())
+        manifest["model_reference"] = "/models/other"
+        path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="repair evidence"):
+        evaluation.inspect_init_response_repair(run_id=run_id)
 
 
 def test_prediction_init_resolves_only_conversation_local_public_manifests(tmp_path):

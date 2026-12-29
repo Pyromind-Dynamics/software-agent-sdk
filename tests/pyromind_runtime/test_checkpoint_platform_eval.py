@@ -50,6 +50,7 @@ from pyromind_common.platform.evaluation_jobs import (
 )
 from pyromind_common.platform.frozen_checkpoint import (
     frozen_checkpoint_script,
+    previous_length_worker,
     previous_thinking_worker,
 )
 from pyromind_runtime.application.checkpoint_ready import (
@@ -3528,31 +3529,39 @@ def test_frozen_eval_bundles_extensionless_images_only(frozen_eval, tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("uploaded", "thinking"), [(False, False), (True, False), (False, True)]
+    ("uploaded", "tag"),
+    [(False, None), (True, None), (False, "think"), (True, "analysis")],
 )
 def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
-    frozen_eval, environment, tmp_path, uploaded, thinking
+    frozen_eval, environment, tmp_path, uploaded, tag
 ):
     work, _, _, binding = frozen_eval
     _, _, create, _ = environment
     dataset = tmp_path / "valid.jsonl"
     descriptor = {"dataset_path": str(dataset), "temperature": 0, "max_tokens": 8}
-    if not uploaded:
+    if not uploaded or tag:
         descriptor = {
             "dataset": {"path": str(dataset)},
             "generation": {"temperature": 0, "max_tokens": 8},
         }
-    if thinking:
+    if tag:
         descriptor["generation"].update(
             chat_template_kwargs={"enable_thinking": True}, require_reasoning=True
         )
+    if tag == "analysis":
+        descriptor["generation"]["response_parser"] = {"tag": tag}
     retry = create(
         work.request.model_copy(update={"sample_data": json.dumps(descriptor)})
     )
     assert retry.restore_script()
     worker: dict[str, Any] = {"__name__": "test_worker"}
     exec(retry.script.read_text(), worker)
-    if thinking:
+    if tag == "think":
+        assert "_response_fields" not in worker
+        previous = previous_length_worker(retry.script.read_text())
+        assert previous and "finish_reason" not in previous
+        checksum = hashlib.sha256(previous.encode()).hexdigest()
+        assert retry._ensure_frozen_script(previous, pinned=checksum) == previous
         legacy = previous_thinking_worker(retry.script.read_text())
         assert legacy and "ambiguous thinking boundaries" not in legacy
         checksum = hashlib.sha256(legacy.encode()).hexdigest()
@@ -3582,33 +3591,48 @@ def test_frozen_eval_binds_uploaded_descriptor_to_dataset_and_generation(
         image = payload["messages"][1]["content"][0]["image_url"]["url"]
         assert image.startswith("data:image/png")
         requests.append(payload)
-        if thinking:
+        if tag:
             assert payload["chat_template_kwargs"] == {"enable_thinking": True}
             assert "require_reasoning" not in payload
-            return {"choices": [{"message": {"content": generated}}]}
+            assert "response_parser" not in payload
+            choice = {"message": {"content": generated}, "finish_reason": finish}
+            return {"choices": [choice]}
         return {"choices": [{"message": {"content": "one"}}]}
 
     worker["api"] = inference
     runner = worker["echomind_read_runner_config"](config)
-    if thinking:
+    finish = "stop"
+    if tag:
         generated = "one"
-        with pytest.raises(ValueError, match="nonempty reasoning"):
+        with pytest.raises(ValueError, match="reasoning"):
             worker["run"](runner, binding, tmp_path)
         assert len(requests) == 1
         requests.clear()
-    generated = "why</think>one"
+    generated = "<analysis>why</analysis>one" if tag == "analysis" else "why</think>one"
+    if tag:
+        finish = "length"
+        with pytest.raises(ValueError, match="truncated"):
+            worker["run"](runner, binding, tmp_path)
+        assert len(requests) == 1
+        assert not (root / "metrics.json").exists()
+        requests.clear()
+        finish = "stop"
     worker["run"](runner, binding, tmp_path)
     metrics = json.loads((root / "metrics.json").read_text())
     assert metrics["dataset_sha256"] == hashlib.sha256(dataset.read_bytes()).hexdigest()
     assert [(req["temperature"], req["max_tokens"]) for req in requests] == [(0, 8)] * 2
-    if thinking:
+    if tag:
         rows = (root / "predictions.jsonl").read_text().splitlines()
         assert all(
             (row["reasoning"], row["prediction"]) == ("why", "one")
             for row in map(json.loads, rows)
         )
     if uploaded:
-        upload.write_text(json.dumps({**descriptor, "max_tokens": 1024}))
+        if tag:
+            descriptor["generation"]["response_parser"] = {"tag": "thoughts"}
+        else:
+            descriptor["max_tokens"] = 1024
+        upload.write_text(json.dumps(descriptor))
         with pytest.raises(ValueError, match="descriptor changed"):
             worker["run"](runner, binding, tmp_path)
         assert len(requests) == 2
@@ -4829,7 +4853,14 @@ def test_frozen_preflight_has_no_inference_and_validates_all_cases(
             "media_field": "images",
         },
         "task_prompt": "Approved task",
-        "generation": {"temperature": 0, "max_tokens": 1024, "limit": 0},
+        "generation": {
+            "temperature": 0,
+            "max_tokens": 1024,
+            "limit": 0,
+            "chat_template_kwargs": {"enable_thinking": True},
+            "require_reasoning": True,
+            "response_parser": {"tag": "analysis"},
+        },
     }
     script = tmp_path / "probe.py"
     script.write_text(
