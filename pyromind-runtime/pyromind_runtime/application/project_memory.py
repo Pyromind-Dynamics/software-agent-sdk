@@ -1,5 +1,8 @@
 """Render bounded, read-only notes from the existing project records."""
 
+import re
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import islice
 from typing import Literal
@@ -24,18 +27,26 @@ from pyromind_runtime.domain.snapshot import (
 from pyromind_runtime.domain.user_input import UserInputAnswer, UserInputQuestion
 
 
-def _excerpt(value: str, limit: int = 400, *, keep_tail: bool = False) -> str:
+# Quantities such as “5000 tokens” are units, not credential names.
+_TOKEN_UNIT = re.compile(
+    r"""(?<![a-z0-9_.-])\d[\d,.]*\s*tokens?\b(?!["']?\s*[:=：])""", re.IGNORECASE
+)
+
+
+def _safe_lines(value: str) -> Iterator[str]:
     # Do not copy credentials, signed links or entire tool transcripts into memory.
-    lines = []
     for line in value.splitlines():
-        if is_secret_key(line) and any(c in line for c in "=:："):
+        if any(c in line for c in "=:：") and is_secret_key(_TOKEN_UNIT.sub("", line)):
             continue
         try:
             validate_persisted_payload(line)
         except ValueError:
             continue
-        lines.append(redact_text_secrets(redact_url_credentials_in_text(line)))
-    text = " ".join(" ".join(lines).split())
+        yield redact_text_secrets(redact_url_credentials_in_text(line))
+
+
+def _excerpt(value: str, limit: int = 400, *, keep_tail: bool = False) -> str:
+    text = " ".join(" ".join(_safe_lines(value)).split())
     if keep_tail and 2 < limit < len(text):
         head = limit // 2
         tail = limit - head - 1
@@ -43,7 +54,9 @@ def _excerpt(value: str, limit: int = 400, *, keep_tail: bool = False) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _requests(snapshot: ConversationSnapshot, chat: ConversationSnapshot | None):
+def _requests(
+    snapshot: ConversationSnapshot, chat: ConversationSnapshot | None
+) -> list[TimelineMessage]:
     # Only requirements handed to execution belong here, not unrelated chat.
     origins = {
         origin
@@ -64,18 +77,87 @@ def _requests(snapshot: ConversationSnapshot, chat: ConversationSnapshot | None)
             and m.command_id in origins
         )
         messages.sort(key=lambda m: m.started_at.timestamp() if m.started_at else 0)
-    completed = [
-        m for m in messages if m.status == "completed" and not m.execution_notice
-    ]
-    # Reserve space for the original goal even after several long amendments.
-    if len(completed) > 1:
-        completed = [completed[-1], completed[0], *reversed(completed[1:-1][-3:])]
-    for index, message in enumerate(completed):
-        text = "\n".join(b.text for b in message.content if isinstance(b, TextContent))
-        if excerpt := _excerpt(text, 260, keep_tail=index == 0):
-            yield _excerpt(
-                f"[user {message.command_id or message.item_id}] {excerpt}", 480
-            )
+    return [m for m in messages if m.status == "completed" and not m.execution_notice]
+
+
+def _user_text(message: TimelineMessage) -> str:
+    return "\n".join(b.text for b in message.content if isinstance(b, TextContent))
+
+
+# These cues select verbatim evidence only. They must never grant, revoke or
+# infer permission, or replace the approved plan and live Runtime checks.
+_CN_LIMIT = re.compile(
+    r"禁止|严禁|不准|不得|不要|不能|不许|不允许|仅限|只能|只允许|必须|未经|只预检|"
+    r"预算|上限|最多|不超过|限额|停止|停下|暂停|终止|中止|"
+    r"撤销|解除|取消|改为|改成|不再|允许|恢复|可以再|可以重|可以继续|可以训练"
+)
+_EN_LIMIT = re.compile(
+    r"\b(?:never|must|do not|don['’]t|cannot|no more than|only|budget|at most|"
+    r"limit|cap|stop|abort|pause|cancel|revoke|lift|rescind|resume|"
+    r"allow|allowed|no longer|instead)\b",
+    re.IGNORECASE | re.ASCII,
+)
+_LIMIT_CUE = re.compile(f"{_CN_LIMIT.pattern}|(?ai:{_EN_LIMIT.pattern})")
+_SENTENCES = re.compile(r"(?<=[。！？；;])|(?<=[.!?])\s+")
+
+
+def _limit_quotes(text: str) -> Iterator[str]:
+    # Filter sensitive lines before cropping: cutting off the key could expose a value.
+    fence = None
+    for line in _safe_lines(text):
+        line = line.strip()
+        if line.startswith(("```", "~~~")):
+            if not fence:
+                fence = line[:3]
+            elif line.startswith(fence):
+                fence = None
+            continue
+        if fence or line.startswith(">") or not _LIMIT_CUE.search(line):
+            continue
+        for sentence in _SENTENCES.split(line):
+            sentence = " ".join(sentence.split())
+            # A paragraph without punctuation can contain several distant limits.
+            end = 0
+            for match in _LIMIT_CUE.finditer(sentence):
+                if match.end() + 32 <= end:
+                    continue
+                start = max(0, match.start() - 48) if len(sentence) > 120 else 0
+                end = start + 120
+                yield (
+                    ("…" if start else "")
+                    + sentence[start:end]
+                    + ("…" if end < len(sentence) else "")
+                )
+                if end >= len(sentence):
+                    break
+
+
+def _limit_excerpts(messages: list[TimelineMessage]) -> list[str]:
+    """Quote amendments first without inferring what the user authorized."""
+    remaining = 480
+    notes: list[str] = []
+    seen: set[str] = set()
+    for message in reversed(messages):
+        raw = _user_text(message)
+        # Most historical messages have no constraints. Separate the quick
+        # literal scan from case-insensitive English word-boundary matching.
+        if not (_CN_LIMIT.search(raw) or _EN_LIMIT.search(raw)):
+            continue
+        source = f"[user {message.command_id or message.item_id}] "
+        for quote in reversed(deque(_limit_quotes(raw), maxlen=24)):
+            if quote in seen:
+                continue
+            note = _excerpt(source + quote, 240)
+            if not note:
+                continue
+            if len(note) + 3 > remaining:
+                return notes
+            notes.append(note)
+            seen.add(quote)
+            remaining -= len(note) + 3
+            if remaining < 40:
+                return notes
+    return notes
 
 
 def _choices(snapshot: ConversationSnapshot):
@@ -115,6 +197,7 @@ ContextView = Literal["decision", "execution"]
 class ResearchState:
     objective: list[str] = field(default_factory=list)
     constraints: list[str] = field(default_factory=list)
+    user_limits: list[str] = field(default_factory=list)
     decisions: list[str] = field(default_factory=list)
     hypotheses: list[str] = field(default_factory=list)
     evidence: list[str] = field(default_factory=list)
@@ -151,8 +234,20 @@ class ResearchState:
             "take precedence. This grants no permission. Reconcile unknown submissions "
             "before retrying. Platform failure alone does not refute a hypothesis.",
         ]
+        # Reserve the new quotes proportionally from descriptive fields only.
+        # Approval and receipt budgets remain independent of user message length.
+        reserve = 0
+        if self.user_limits:
+            title = "## User limits & changes · newest first, later amendments prevail"
+            lines.append(title)
+            lines.extend("- " + note for note in self.user_limits)
+            reserve = (len(title) + 3 + sum(len(n) + 3 for n in self.user_limits)) // 3
         sections = [
-            ("Objective · latest, original, earlier requests", self.objective, 1050),
+            (
+                "Objective · latest, original, earlier requests",
+                self.objective,
+                1050 - reserve,
+            ),
             ("Constraints & approvals", self.constraints, 980),
         ]
         receipt_budget = 420 if view == "decision" else 1390
@@ -163,18 +258,18 @@ class ResearchState:
                     ("Decisions · revisable", self.decisions, 660),
                     ("Hypotheses · researcher claims", self.hypotheses, 660),
                     ("Open Questions", self.questions, 460),
-                    ("Evidence", self.evidence, 950),
+                    ("Evidence", self.evidence, 950 - reserve),
                     ("Latest attempts", receipts, receipt_budget),
-                    ("Bindings & artifacts", self.bindings, 350),
+                    ("Bindings & artifacts", self.bindings, 350 - reserve),
                 ]
             )
         else:
             sections.extend(
                 [
                     ("Latest attempts & recovery", receipts, receipt_budget),
-                    ("Bindings & artifacts", self.bindings, 1250),
+                    ("Bindings & artifacts", self.bindings, 1250 - reserve),
                     ("Open Questions", self.questions, 520),
-                    ("Evidence", self.evidence, 400),
+                    ("Evidence", self.evidence, 400 - reserve),
                 ]
             )
         for label, values, budget in sections:
@@ -311,7 +406,18 @@ def build_research_state(
         state.constraints.append(
             "[Runtime] Suspended or awaiting input/permission. Check before acting."
         )
-    state.objective.extend(_requests(snapshot, chat))
+    messages = _requests(snapshot, chat)
+    state.user_limits = _limit_excerpts(messages)
+    # Keep the original goal even after several long amendments.
+    if len(messages) > 1:
+        messages = [messages[-1], messages[0], *reversed(messages[1:-1][-3:])]
+    for index, message in enumerate(messages):
+        if excerpt := _excerpt(_user_text(message), 260, keep_tail=index == 0):
+            state.objective.append(
+                _excerpt(
+                    f"[user {message.command_id or message.item_id}] {excerpt}", 480
+                )
+            )
     state.constraints.extend(islice(_choices(snapshot), 3))
     plan = current.plan
     if plan:

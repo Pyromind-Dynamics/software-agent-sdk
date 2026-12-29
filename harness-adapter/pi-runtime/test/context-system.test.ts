@@ -161,7 +161,8 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
   assert.equal(observations.at(-1).analysis.completed, 1);
   assert.deepEqual(views.slice(0, 2), ["execution", "decision"]);
   assert(idleSummary);
-  await session.prompt("NEW_FOREGROUND_TURN");
+  const settings = session.settingsManager.getCompactionSettings(session.model);
+  await session.prompt("NEW_FOREGROUND_TURN".padEnd(settings.keepRecentTokens * 4, "x"));
   assert(!names(mains.at(-1)).includes("training_analysis"));
   const projection = session.sessionManager.buildSessionProjection();
   const messages = projection.entries.flatMap(e => e.messages).filter(m => m.role !== "system");
@@ -173,7 +174,7 @@ test("one session searches, isolates evidence, refreshes state, folds and reuses
   await idleSummary.prepare(session);
   assert.equal(summaries.length, 1);
   assert.doesNotMatch(JSON.stringify(summaries), /NEW_FOREGROUND_TURN|CHILD_RAW_DATA/);
-  const preparation = { messagesToSummarize: [...messages], turnPrefixMessages: [], settings: { reserveTokens: 16384 } };
+  const preparation = { messagesToSummarize: [...messages], turnPrefixMessages: [], settings };
   await session.extensionRunner.emit({ type: "session_before_compact", reason: "threshold",
     signal: new AbortController().signal, preparation, branchEntries: session.sessionManager.getBranch() } as any);
   assert.match((preparation as any).previousSummary, /CANDIDATE/);

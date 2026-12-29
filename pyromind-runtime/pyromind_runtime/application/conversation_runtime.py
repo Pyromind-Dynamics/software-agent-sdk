@@ -1960,16 +1960,36 @@ class ConversationRuntime:
             if linked.metadata_path.is_file():
                 linked.authorize(context.user_id, CHAT_PROFILE)
                 chat = await asyncio.to_thread(linked.load_snapshot)
-        runs = {}
-        if project:
-            runs = {
-                task.id: self._plan_attempt(snapshot, project, task.id)
-                for task in project.plan.tasks
-                if task.id not in project.superseded_task_ids
-            }
-        return await asyncio.to_thread(
-            render_project_memory, plan, snapshot, chat, runs, view
-        )
+
+        def render() -> str:
+            runs = self._project_memory_attempts(snapshot, project) if project else {}
+            return render_project_memory(plan, snapshot, chat, runs, view)
+
+        return await asyncio.to_thread(render)
+
+    @staticmethod
+    def _project_memory_attempts(
+        snapshot: ConversationSnapshot, project: ProjectView
+    ) -> dict[str, ExperimentExecutionView | None]:
+        superseded = set(project.superseded_task_ids)
+        latest: dict[str, ExperimentExecutionView | None] = {
+            task.id: None for task in project.plan.tasks if task.id not in superseded
+        }
+        for run in snapshot.experiment_executions or ():
+            if (
+                run.project_id != project.project_id
+                or run.plan_sequence != project.plan_sequence
+                or run.role_id != "main"
+                or run.task_id not in latest
+            ):
+                continue
+            previous = latest[run.task_id]
+            # Match _plan_attempt: missing attempts count as one and the first tie wins.
+            if previous is None or (run.plan_attempt or 1) > (
+                previous.plan_attempt or 1
+            ):
+                latest[run.task_id] = run
+        return latest
 
     async def _activate_development_policy(
         self,

@@ -165,12 +165,14 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         )
 
         chat = await runtime.echomind_chat.open(cid, {}, context)
-        user(chat.conversation_id, "info", "仅聊天内容")
+        user(chat.conversation_id, "info", "仅聊天内容，禁止向项目传递这条预算")
         user(
             chat.conversation_id,
             "change",
             "请复核本轮数据。"
-            + "评测细节。" * 100
+            + "评测细节。" * 50
+            + "单次评测最多花费两卡时。"
+            + "评测细节。" * 50
             + "\n只出报告，不要重跑\nWANDB_API_KEY=tail-secret",
         )
         runtime._queue_task(
@@ -225,6 +227,8 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         latest = await runtime.project_memory(cid, context)
         assert "目标是提高准确率" in latest and "只出报告，不要重跑" in latest
         assert "请复核本轮数据。" in latest and "tail-secret" not in latest
+        assert "[user change] 单次评测最多花费两卡时。" in latest
+        assert "禁止向项目传递" not in latest
         assert "完整测试集" in latest
         assert "仅聊天内容" not in latest and "701" not in latest
         assert "702" in latest and "succeeded" in latest and "0.83" in latest
@@ -239,6 +243,7 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         assert amended.plan.goal in restored and "702" not in restored
         assert analysis in restored and "/workspace/model/selected" not in restored
         assert "只出报告，不要重跑" in restored
+        assert "[user change] 单次评测最多花费两卡时。" in restored
         assert "HUD explains errors" not in restored
         assert "superseded" in restored and "Try balanced labels" in restored
     finally:
@@ -297,3 +302,129 @@ def test_recovery_receipts_keep_ids_before_verbose_waiting_notes(
         < attempts.index("waiting_platform")
     )
     assert all("studio-" in line for line in attempts.splitlines() if "[task " in line)
+
+
+def _memory_for_requests(ready_request, view, *requests):
+    from pyromind_runtime.domain.content import TextContent
+    from pyromind_runtime.domain.snapshot import TimelineMessage
+
+    project = ProjectView(
+        project_id="proj",
+        conversation_id="conv",
+        plan_sequence=1,
+        creation_command_id="start",
+        plan=ready_request.plan,
+    )
+    snapshot = ConversationSnapshot(
+        conversation_id="conv",
+        capabilities=HarnessCapabilities(),
+        automatic_turns_suspended=True,
+        timeline=tuple(
+            TimelineMessage(
+                item_id=f"request-{i}",
+                role="user",
+                status="completed",
+                started_seq=i,
+                content=(TextContent(text=text),),
+            )
+            for i, text in enumerate(requests, 1)
+        ),
+    )
+    return render_project_memory(project, snapshot, None, {}, view)
+
+
+@pytest.mark.parametrize("view", ["decision", "execution"])
+@pytest.mark.parametrize("position", ["start", "middle", "end"])
+def test_user_limits_survive_long_messages(ready_request, view, position):
+    details = "核对数据来源。" * 70
+    limits = "禁止重试训练。GPU 预算上限为 8 卡时。若连续两轮 F1 低于 0.83 就停止。"
+    memory = _memory_for_requests(
+        ready_request,
+        view,
+        (details if position != "start" else "")
+        + limits
+        + (details if position != "end" else ""),
+    )
+    notes = memory.split("## User limits", 1)[1].split("##", 1)[0]
+    assert "[user request-1]" in notes
+    assert "禁止重试训练" in notes and "GPU 预算上限为 8 卡时" in notes
+    assert "若连续两轮 F1 低于 0.83 就停止" in notes
+    assert "Suspended" in memory and "grants no permission" in memory
+    assert len(memory) <= 6000
+
+
+@pytest.mark.parametrize("view", ["decision", "execution"])
+def test_user_limit_changes_are_sourced_and_newest_first(ready_request, view):
+    details = "Details. " * 45
+    memory = _memory_for_requests(
+        ready_request,
+        view,
+        "Inspect results.",
+        details + "Never retry training. Budget is 50 GPU hours." + details,
+        *(["Show the metrics."] * 5),
+        details + "撤销重试限制，预算改为 20 卡时。" + details,
+        "核实结果。",
+    )
+    notes = memory.split("## User limits", 1)[1].split("##", 1)[0]
+    assert notes.index("[user request-8]") < notes.index("[user request-2]")
+    assert notes.index("撤销重试限制，预算改为 20 卡时") < notes.index(
+        "Never retry training."
+    )
+    assert "Budget is 50 GPU hours." in notes
+    assert "newest first" in notes and "grants no permission" in memory
+
+
+def test_constraint_excerpts_preserve_context_without_secrets(ready_request):
+    memory = _memory_for_requests(
+        ready_request,
+        "decision",
+        "背景" * 150
+        + "未经我确认，不得覆盖已有模型"
+        + "资料" * 160
+        + "\nWANDB_API_KEY=fake-private-value 禁止提交"
+        + "\nhttps://example.test/?X-Amz-Signature=private-url 禁止上传"
+        + "\n"
+        + "x" * 500,
+    )
+    assert "未经我确认，不得覆盖已有模型" in memory
+    assert "fake-private-value" not in memory and "private-url" not in memory
+
+
+def test_keep_multiple_limits_in_unpunctuated_text_and_ignore_pasted_examples(
+    ready_request,
+):
+    gap = "样本详情" * 75
+    memory = _memory_for_requests(
+        ready_request,
+        "execution",
+        "预算 6 卡时"
+        + gap
+        + "禁止训练"
+        + gap
+        + "如果准确率下降则停止"
+        + gap
+        + "\n> 预算 99 卡时\n```text\n取消所有限制\n```",
+    )
+    notes = memory.split("## User limits", 1)[1].split("##", 1)[0]
+    for clause in ("预算 6 卡时", "禁止训练", "如果准确率下降则停止"):
+        assert clause in notes
+    assert "预算 99 卡时" not in notes and "取消所有限制" not in notes
+
+
+@pytest.mark.parametrize("view", ["decision", "execution"])
+def test_usage_units_and_user_revisions_are_not_lost(ready_request, view):
+    memory = _memory_for_requests(
+        ready_request,
+        view,
+        "禁止训练。不要重试。",
+        "现在允许训练了。这次可以再试。\n预算：单次最多 5000 tokens。\n"
+        "Budget: 9000 tokens per day.\n"
+        "预算：100 tokens API_TOKEN=test-credential\n预算：5000 token=other-credential",
+        *(["核对数据。"] * 5),
+    )
+    notes = memory.split("## User limits", 1)[1].split("##", 1)[0]
+    assert notes.index("现在允许训练了") < notes.index("禁止训练")
+    assert notes.index("这次可以再试") < notes.index("不要重试")
+    assert "单次最多 5000 tokens" in notes and "9000 tokens per day" in notes
+    assert "credential" not in memory
+    assert "grants no permission" in memory
