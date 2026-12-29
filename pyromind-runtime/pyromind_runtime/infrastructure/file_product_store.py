@@ -1340,6 +1340,35 @@ class FileProductStore:
         self._atomic_write(self.metadata_path, reconciled.model_dump_json())
         return reconciled
 
+    def with_workflow_names(
+        self, snapshot: ConversationSnapshot
+    ) -> ConversationSnapshot:
+        """Project verified Studio receipt names without rewriting archived turns."""
+        if not any(
+            t.correlation and t.correlation.signature for t in snapshot.external_tasks
+        ):
+            return snapshot
+        try:
+            receipts = self.load_workflow_execution_requests()
+        except (OSError, ValueError):
+            return snapshot
+        tasks = list(snapshot.external_tasks)
+        for i, task in enumerate(tasks):
+            receipt = receipts.get("sdk:" + task.task_id)
+            if (
+                receipt is None
+                or receipt.status != "submitted"
+                or receipt.task_id != task.task_id
+                or receipt.conversation_id != snapshot.conversation_id
+                or receipt.correlation != task.correlation
+                or receipt.summary.get("metadata_source") != "studio_task"
+            ):
+                continue
+            name = receipt.workflow.get("name")
+            if isinstance(name, str) and name.strip():
+                tasks[i] = task.model_copy(update={"workflow_name": name.strip()})
+        return snapshot.model_copy(update={"external_tasks": tuple(tasks)})
+
     def with_run_timings(self, snapshot: ConversationSnapshot) -> ConversationSnapshot:
         missing = frozenset(
             item.run_id

@@ -149,6 +149,10 @@ async def test_scoped_sdk_submission_archives_platform_graph_without_agent_bindi
     assert notifications == ["21"] * expected_notifications
     receipt = store.load_workflow_execution_requests()["sdk:21"]
     assert receipt.correlation == correlation
+    before = store.load_snapshot()
+    view = store.with_workflow_names(before)
+    assert view.external_tasks[0].workflow_name == platform_graph["name"]
+    assert store.load_snapshot() == before
     assert receipt.workflow == portable_sdk_workflow(platform_graph)
     assert receipt.summary["metadata_source"] == "studio_task"
     assert "injected-private-output" not in json.dumps(receipt.workflow)
