@@ -240,6 +240,9 @@ class UsageState(ContractModel):
 
 
 class ExternalTaskState(ContractModel):
+    workflow_name: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     correlation: TaskCorrelation | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

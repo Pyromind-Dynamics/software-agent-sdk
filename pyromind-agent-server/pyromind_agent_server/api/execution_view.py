@@ -1,16 +1,30 @@
 from __future__ import annotations
 
+import re
+
+from pyromind_runtime.application.preparation_baseline import validated_init_graphs
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.snapshot import (
     ConversationSnapshot,
+    ExternalTaskState,
     OperationActivity,
     TimelineMessage,
     TimelineOperation,
 )
 
 
-_WITHDRAWN_CHECKPOINT_NOTICE_PREFIX = "execution-notice:checkpoint-submission:"
+def _withdrawn_notice(message_id: object) -> bool:
+    # Keep historical Runtime messages in the event log, outside EchoMind chat.
+    return isinstance(message_id, str) and (
+        message_id.startswith(
+            ("execution-notice:checkpoint-submission:", "execution-notice:studio:")
+        )
+        or (
+            message_id.startswith("external-task:")
+            and message_id.endswith((":continuation", ":notice"))
+        )
+    )
 
 
 def _visible_activity(activity: OperationActivity) -> OperationActivity:
@@ -64,16 +78,41 @@ def _tool_summary(item: TimelineOperation) -> TimelineOperation:
     )
 
 
+def _workflow_display_name(
+    task: ExternalTaskState, snapshot: ConversationSnapshot
+) -> str | None:
+    # Unscoped SDK evaluations have no archived Studio receipt. A callback
+    # can carry the execution instance name rather than the workflow name.
+    name = task.workflow_name
+    if not name or not name.startswith(f"{task.task_id}-"):
+        return name
+    correlation = task.correlation
+    if (
+        not correlation
+        or not correlation.signature
+        or correlation.conversation_id != snapshot.conversation_id
+        or not task.run_id
+        or correlation.origin_run_id != task.run_id
+    ):
+        return name
+    graphs = validated_init_graphs(snapshot, origin_run_id=task.run_id)
+    for graph in graphs.values():
+        original = graph.get("name")
+        if not isinstance(original, str) or not original.strip():
+            continue
+        prefix = f"{task.task_id}-{original}"
+        if name.startswith(prefix) and re.fullmatch(
+            r"[a-z0-9]{5}", name[len(prefix) :]
+        ):
+            return original
+    return name
+
+
 def execution_snapshot(
     snapshot: ConversationSnapshot, *, compact_tools: bool = False
 ) -> ConversationSnapshot:
     timeline = []
-    # Older Runtime completion messages predate public reply markers.
-    workflow_notices = {
-        f"external-task:{task.task_id}:notice": task
-        for task in snapshot.external_tasks
-        if task.kind == "workflow_run"
-    }
+    submitted_names: dict[str, str] = {}
     for item in snapshot.timeline:
         if isinstance(item, TimelineOperation):
             item = item.model_copy(
@@ -84,12 +123,21 @@ def execution_snapshot(
                     else None,
                 }
             )
+            # Legacy tasks only have a name in the receipt, before compaction.
+            if (
+                item.name == "submit_workflow"
+                and item.status == "completed"
+                and isinstance(item.details, dict)
+            ):
+                task_id = item.details.get("task_id")
+                summary = item.details.get("summary")
+                name = summary.get("name") if isinstance(summary, dict) else None
+                if isinstance(task_id, str) and isinstance(name, str) and name.strip():
+                    submitted_names[task_id] = name.strip()
             if compact_tools:
                 item = _tool_summary(item)
         elif isinstance(item, TimelineMessage) and item.role != "user":
-            if item.role != "assistant" or item.item_id.startswith(
-                _WITHDRAWN_CHECKPOINT_NOTICE_PREFIX
-            ):
+            if item.role != "assistant" or _withdrawn_notice(item.item_id):
                 continue
             callback = (
                 _preparation_callback(item.task_id) and item.status == "completed"
@@ -97,19 +145,6 @@ def execution_snapshot(
             reply = item.project_reply or (
                 item.preparation_reply if not item.task_id or callback else None
             )
-            if (
-                not reply
-                and item.status == "completed"
-                and item.item_id in workflow_notices
-            ):
-                task = workflow_notices[item.item_id]
-                reply = task.workflow_completion_text()
-                if reply and any(
-                    run.platform_task_id == task.task_id
-                    or task.task_id in run.platform_task_ids
-                    for run in snapshot.experiment_executions or ()
-                ):
-                    item = item.model_copy(update={"project_reply": reply})
             if not reply:
                 continue
             item = item.model_copy(
@@ -133,7 +168,17 @@ def execution_snapshot(
         ):
             continue
         timeline.append(item)
-    return snapshot.model_copy(update={"timeline": tuple(timeline)})
+    tasks = []
+    for task in snapshot.external_tasks:
+        name = _workflow_display_name(task, snapshot) or submitted_names.get(
+            task.task_id
+        )
+        if name and name != task.workflow_name:
+            task = task.model_copy(update={"workflow_name": name})
+        tasks.append(task)
+    return snapshot.model_copy(
+        update={"timeline": tuple(timeline), "external_tasks": tuple(tasks)}
+    )
 
 
 def execution_event(event: ProductEvent) -> ProductEvent:
@@ -142,10 +187,7 @@ def execution_event(event: ProductEvent) -> ProductEvent:
         event.type in {"message.started", "message.completed"}
         and payload.get("role") != "user"
     ):
-        message_id = payload.get("message_id")
-        if isinstance(message_id, str) and message_id.startswith(
-            _WITHDRAWN_CHECKPOINT_NOTICE_PREFIX
-        ):
+        if _withdrawn_notice(payload.get("message_id")):
             return event.model_copy(update={"payload": {}})
         if (
             event.type == "message.delta"

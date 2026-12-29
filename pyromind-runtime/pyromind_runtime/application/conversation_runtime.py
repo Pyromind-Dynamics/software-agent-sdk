@@ -1282,6 +1282,7 @@ class ConversationRuntime:
                             or status in _TERMINAL_EXTERNAL_TASK_STATUSES
                         ):
                             error_summary = result.get("error_summary")
+                            name = result.get("name")
                             await self.deliver_external_task_status(
                                 conversation_id,
                                 task_id=task.task_id,
@@ -1291,6 +1292,7 @@ class ConversationRuntime:
                                 else None,
                                 correlation=task.correlation,
                                 trusted_platform=True,
+                                workflow_name=name if isinstance(name, str) else None,
                             )
                     except PermissionError:
                         # The remaining tasks use the same credentials.
@@ -2542,6 +2544,7 @@ class ConversationRuntime:
                     {
                         "task_id": task_id,
                         "kind": "workflow_run",
+                        **_workflow_name(accepted.get("name")),
                         "status": "pending" if terminal else status,
                         **wait_origin,
                         "resume_auto_run": bool(receipt.get("score")),
@@ -7826,6 +7829,7 @@ class ConversationRuntime:
                     {
                         "task_id": task_id,
                         "kind": "workflow_run",
+                        **_workflow_name(accepted.get("name")),
                         "status": "pending",
                         "correlation": correlation.model_dump(
                             mode="json", exclude_none=True
@@ -8187,6 +8191,7 @@ class ConversationRuntime:
                         "task_id": task_id,
                         "x_cluster": project.cluster,
                         "kind": correlation.external_task_kind,
+                        **_workflow_name(accepted.get("name")),
                         "status": "pending",
                         "run_id": correlation.origin_run_id,
                         "correlation": correlation.model_dump(
@@ -8591,6 +8596,7 @@ class ConversationRuntime:
                 {
                     "task_id": task_id,
                     "kind": kind,
+                    **_workflow_name(accepted.get("name")),
                     "status": "pending",
                     "run_id": correlation.origin_run_id,
                     "correlation": correlation.model_dump(
@@ -11477,16 +11483,6 @@ class ConversationRuntime:
             and (task.correlation is None or task.correlation.type == "main")
         )
 
-    def _shows_task_continuation(
-        self, store: FileProductStore, task: ExternalTaskState
-    ) -> bool:
-        return (
-            task.resume_auto_run
-            and task.status in _TERMINAL_EXTERNAL_TASK_STATUSES
-            and task.kind in PLATFORM_TASK_KINDS
-            and self._registry_only_update(store, task)
-        )
-
     async def _init_response_repair(
         self,
         store: FileProductStore,
@@ -13650,6 +13646,7 @@ class ConversationRuntime:
             {
                 "task_id": task_id,
                 "kind": "graph_await" if graph_run_id else correlation.task_kind,
+                **_workflow_name(effective.get("name")),
                 "correlation": correlation.model_dump(mode="json", exclude_none=True),
                 "run_id": graph_run_id or identity,
                 "graph_run_id": graph_run_id,
@@ -15650,6 +15647,8 @@ class ConversationRuntime:
             store = await self._authorized_store(conversation_id, context)
             snapshot = await self._load_saved_snapshot(conversation_id, store, context)
             snapshot = await asyncio.to_thread(store.with_run_timings, snapshot)
+            if snapshot.external_tasks and context.profile_id == MANAGER_PROFILE:
+                snapshot = await asyncio.to_thread(store.with_workflow_names, snapshot)
             if snapshot.context_usage is None:
                 adapter = self.adapters.get(store.harness_id())
                 if isinstance(adapter, SessionContextReader):
@@ -17504,6 +17503,7 @@ class ConversationRuntime:
         payload = {
             "task_id": task_id,
             "kind": "workflow_run",
+            **_workflow_name(request.workflow.get("name")),
             "run_id": request.request_id,
             "correlation": request.correlation.model_dump(
                 mode="json", exclude_none=True
@@ -17773,6 +17773,7 @@ class ConversationRuntime:
         error_summary: str | None = None,
         auto_run: bool = True,
         completion_result: JsonObject | None = None,
+        workflow_name: str | None = None,
         correlation: TaskCorrelation | None = None,
         trusted_platform: bool = False,
         callback_receipt: WorkflowCallbackReceipt | None = None,
@@ -17928,6 +17929,11 @@ class ConversationRuntime:
         blocked = notify and snapshot.automatic_turns_suspended
         notification_payload: dict[str, Any] = {
             **task.model_dump(mode="json"),
+            **(
+                _workflow_name(workflow_name)
+                if trusted_platform and not task.workflow_name
+                else {}
+            ),
             "status": normalized,
             "updated_at": datetime.now().astimezone().isoformat(),
             "resume_pending": (terminal or deferred or blocked)
@@ -17969,20 +17975,15 @@ class ConversationRuntime:
             ),
             task,
         )
-        if updated_snapshot.through_seq != before_seq and terminal:
-            if self._shows_task_continuation(store, task):
-                self._emit_task_continuation_notice(
-                    store,
-                    conversation_id,
-                    task,
-                    phase="paused" if blocked else "waiting",
-                )
-            elif not auto_run:
-                text = task.workflow_completion_text()
-                if text:
-                    self._emit_task_completion_notice(
-                        store, updated_snapshot, task_id, text
-                    )
+        # EchoMind renders the terminal state and error on the workflow card.
+        if (
+            updated_snapshot.through_seq != before_seq
+            and terminal
+            and not auto_run
+            and (text := task.workflow_completion_text())
+            and store.access_policy()["profile_id"] != MANAGER_PROFILE
+        ):
+            self._emit_task_completion_notice(store, updated_snapshot, task_id, text)
         if self._external_tasks is not None:
             try:
                 self._external_tasks.update_status(
@@ -18309,44 +18310,6 @@ class ConversationRuntime:
             if task is not None:
                 self.task_monitor.register(conversation_id, task)
 
-    def _emit_task_continuation_notice(
-        self,
-        store: FileProductStore,
-        conversation_id: str,
-        task: ExternalTaskState,
-        *,
-        phase: Literal["waiting", "started", "paused"],
-    ) -> None:
-        kind = task.correlation.task_kind if task.correlation else task.kind
-        label = "评测任务" if kind == "evaluation" else "平台任务"
-        status = {
-            "succeeded": "已完成",
-            "failed": "失败",
-            "terminated": "已终止",
-            "stopped": "已停止",
-        }[task.status]
-        next_step = {
-            "waiting": "已收到平台结果，等待 Main Agent 继续处理。",
-            "started": "Main Agent 已开始处理平台结果。",
-            "paused": "已收到平台结果，自动续跑当前处于暂停状态。",
-        }[phase]
-        text = f"{label} {task.task_id} {status}。{next_step}"
-        message_id = f"external-task:{task.task_id}:continuation"
-        event, _ = store.append(
-            ProductEvent(
-                event_id=f"{message_id}:{phase}",
-                conversation_id=conversation_id,
-                type="message.completed",
-                payload={
-                    "message_id": message_id,
-                    "role": "assistant",
-                    "content": [{"type": "text", "text": text}],
-                    "project_reply": text,
-                },
-            )
-        )
-        self._publish(event)
-
     def _emit_task_completion_notice(
         self,
         store: FileProductStore,
@@ -18426,6 +18389,7 @@ class ConversationRuntime:
             known = {
                 "run_id": existing.run_id,
                 "output_dir": existing.output_dir,
+                "workflow_name": existing.workflow_name,
                 "attempt": existing.attempt,
                 "max_attempts": existing.max_attempts,
             }
@@ -20492,23 +20456,6 @@ class ConversationRuntime:
                     persisted.type == "status.changed"
                     and persisted.payload.get("status") == "running"
                     and persisted.task_id
-                ):
-                    task = next(
-                        (
-                            task
-                            for task in snapshot.external_tasks
-                            if task.task_id == persisted.task_id
-                        ),
-                        None,
-                    )
-                    if task is not None and self._shows_task_continuation(store, task):
-                        self._emit_task_continuation_notice(
-                            store, persisted.conversation_id, task, phase="started"
-                        )
-                if (
-                    persisted.type == "status.changed"
-                    and persisted.payload.get("status") == "running"
-                    and persisted.task_id
                     and persisted.task_id.startswith("project-continue:")
                     and (active := self._active.get(handle.session_id)) is not None
                 ):
@@ -21191,6 +21138,14 @@ def _pollable_external_task(task: ExternalTaskState) -> bool:
         else task.kind
     )
     return kind in _STUDIO_TASK_KINDS and task.status in {"pending", "running"}
+
+
+def _workflow_name(value: object) -> dict[str, str]:
+    return (
+        {"workflow_name": value.strip()}
+        if isinstance(value, str) and value.strip()
+        else {}
+    )
 
 
 def _normalize_external_status(value: str) -> str:

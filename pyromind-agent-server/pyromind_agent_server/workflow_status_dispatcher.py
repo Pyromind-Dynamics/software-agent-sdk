@@ -51,6 +51,7 @@ class WorkflowStatusDispatcher:
         task_id: str,
         status: str,
         error_log: str | None = None,
+        workflow_name: str | None = None,
         conversation_id: str | None = None,
         auto_run: bool = True,
         from_workflow_debug: bool = False,  # noqa: ARG002
@@ -170,6 +171,7 @@ class WorkflowStatusDispatcher:
             task_id,
             status,
             error_log,
+            workflow_name,
             auto_run,
             correlation.model_dump_json() if correlation else None,
             trusted_platform,
@@ -182,6 +184,7 @@ class WorkflowStatusDispatcher:
                 task_id=task_id,
                 status=status,
                 error_summary=error_log,
+                workflow_name=workflow_name,
                 auto_run=auto_run,
                 correlation=correlation,
                 trusted_platform=trusted_platform,
