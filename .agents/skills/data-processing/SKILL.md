@@ -2,7 +2,7 @@
 name: data-processing
 description: >-
   Pyromind 数据处理统一入口。用于格式转换、DataFlow 内容处理、从源数据分析
-  标签分布、分析正式训练集的质量与适用性、PCB AVI/AOI 图片预打标、按已确认 Gap 合成文本或图片，以及数据自带镜像中的
+  标签分布、分析正式训练集的质量与适用性、图片预打标、按已确认 Gap 合成文本或图片，以及数据自带镜像中的
   环境编排处理。按所选范式执行预览、小样、人工确认、异步全量和报告校验。
 license: MIT
 ---
@@ -277,6 +277,7 @@ with PyroMindAPIClient(max_retries=0) as client:
 |---|---|---|
 | 无 LLM 的逐条格式转换、字段映射、简单过滤，以及输出记录的 SHA-256 精确去重 | format-conversion | references/paradigms/format-conversion/playbook.md |
 | 内容级清洗/抽样/生成/评分，用 DataFlow 算子或 LLM | llm-pipeline | references/paradigms/llm-pipeline/playbook.md |
+| 图片预打标供人工复核 | llm-pipeline，`model_profile="vision"`，`output_format` 和 `output_schema` 均为 `structured`。按任务定义候选字段，输出保留 `id` 和 `source_images`，可交给 label-studio | [视觉流水线](references/paradigms/llm-pipeline/vision/image-utils-api.md) |
 | PCB AVI/AOI 真点/假点预判、问题分类及区域定位 | llm-pipeline（PCB 预打标，默认 structured JSONL） | references/paradigms/llm-pipeline/playbook.md → cases/vision/pcb-inspection.md |
 | 分析源数据或正式训练集的分布、质量、合成偏差与训练适用性，按需提出 Gap | distribution-analysis | [分布分析](references/paradigms/distribution-analysis.md) |
 | 按已确认 Gap 合成文本或图片数据 | gap-driven-synthesis | references/paradigms/gap-driven-synthesis.md |

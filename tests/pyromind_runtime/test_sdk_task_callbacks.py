@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from pyromind_agent_server.api.router import _session_policy
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.credentials import materialize_runtime_environment
 from pyromind_common.platform.workflows import project_task_out_id
 from pyromind_runtime.application import conversation_runtime
@@ -18,15 +20,22 @@ from pyromind_runtime.application.plan_execution import (
     independent_plan_steps,
     plan_executions,
 )
+from pyromind_runtime.application.plan_task_update import PlanTaskUpdate
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.application.project_observations import (
     observation_report_details,
     project_observations,
 )
+from pyromind_runtime.domain.commands import UserMessageCommand
+from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_plans import PlanInput
-from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
+from pyromind_runtime.domain.preparation import (
+    PreparationPolicy,
+    ProjectView,
+    SetPreparationPlan,
+)
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ExternalTaskState
 from pyromind_runtime.domain.task_correlation import (
@@ -754,6 +763,183 @@ async def test_training_waits_for_baseline_execution_and_only_consumed_reports(
     assert notification.blocks_origin_turn is False
 
 
+async def test_prelabel_callbacks_resume_without_completing_the_dataset(
+    preparation_setup, tmp_path
+):
+    preparations, owner, _ = preparation_setup
+    profile = ECHOMIND_PRODUCT_PROFILE
+    owner = owner.model_copy(update={"profile_id": profile.profile_id})
+    preparations.initialize(owner)
+    policy = profile.preparation_policy
+    assert policy is not None
+    adapter = FakeAdapter()
+    scope = owner.conversation_id
+    root = tmp_path / "conversations"
+    runtime = ConversationRuntime(root, adapter, preparation_store=preparations)
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test-cluster"
+    )
+    await runtime.create_conversation(
+        SessionSpec(
+            conversation_id=scope,
+            user_id=owner.user_id,
+            profile_id=owner.profile_id,
+            workspace_root=str(root / scope),
+            preparation_policy=policy,
+            command_allowlist=profile.command_allowlist,
+            tool_allowlist=profile.tool_allowlist,
+            skill_allowlist=profile.skill_allowlist,
+            development_tool_allowlist=profile.development_tool_allowlist,
+            development_skill_allowlist=profile.development_skill_allowlist,
+            session_relay=profile.session_relay,
+        ),
+        context,
+    )
+    store = runtime._store(scope)
+
+    async def prelabel(task_id):
+        assert store.permits_tool("label_studio_project")
+        assert {"data-processing", "label-studio"} <= set(
+            store.access_policy()["skill_allowlist"]
+        )
+        env = await runtime.platform_sdk_context(scope, context)
+        address = correlation(store, env, "data_preparation")
+        assert address.execution is None
+        for status in ("Running", "Succeeded", "Succeeded"):
+            await runtime.deliver_external_task_status(
+                scope,
+                task_id=task_id,
+                status=status,
+                correlation=address,
+                trusted_platform=True,
+            )
+        notifications = [
+            n for _, n, _ in adapter.external_task_notifications if n.task_id == task_id
+        ]
+        assert len(notifications) == 1 and notifications[0].trigger_turn
+        assert notifications[0].correlation == address
+
+    try:
+        previous = SessionPolicy(
+            configuration_version=99,
+            preparation_policy=policy,
+            tool_allowlist=("read", "set_preparation_plan"),
+            skill_allowlist=("model-evaluation-preparation",),
+        )
+        assert await runtime.apply_session_configuration(scope, previous, context)
+        assert not store.permits_tool("label_studio_project")
+        assert await runtime.apply_session_configuration(
+            scope, _session_policy(profile), context
+        )
+        assert not store.permits_tool("record_plan_task")
+        await prelabel("prepare-preview")
+        assert not store.load_snapshot().experiment_executions
+        request = SetPreparationPlan.model_validate(
+            {
+                "entry_task_id": "export",
+                "plan": {
+                    "goal": "Review and export the dataset",
+                    "resources": [
+                        {
+                            "id": "src",
+                            "name": "Input",
+                            "storage_path": "/workspace/images",
+                        }
+                    ],
+                    "stages": [{"id": "ds", "kind": "dataset", "name": "Dataset"}],
+                    "tasks": [
+                        {
+                            "id": "export",
+                            "name": "Export reviewed labels",
+                            "stage_id": "ds",
+                            "kind": "clean_label",
+                            "inputs": [{"name": "source_batch", "resource_id": "src"}],
+                            "outputs": [{"name": "messages", "kind": "dataset"}],
+                        }
+                    ],
+                },
+            }
+        )
+        draft = Preparations(preparations).set_plan(owner, request, policy, 0)
+        project = preparations.activate(
+            owner, draft.revision, "create", cluster="test-cluster"
+        )
+        await runtime._activate_development_policy(scope, store, context)
+        runtime._ensure_plan_attempt(store, project, "export")
+        await prelabel("experiment-preview")
+        ledger = root / scope / PLAN_PATH
+        review = PlanTaskUpdate(
+            plan_sequence=project.plan_sequence,
+            task_id="export",
+            business_status="blocked",
+            next_action="Await manual review",
+            evidence_paths=("public_data/review.json",),
+        )
+        text, _ = await runtime.prepare_plan_task_update(scope, None, review, context)
+        ledger.write_text(text)
+        await runtime.platform_sdk_context(scope, context)
+        run = runtime._plan_attempt(store.load_snapshot(), project, "export")
+        assert run and run.state == "needs_input" and not run.platform_task_id
+        with pytest.raises(ValueError, match="successful platform receipt"):
+            await runtime.prepare_plan_task_update(
+                scope,
+                text,
+                review.model_copy(update={"business_status": "completed"}),
+                context,
+            )
+        command = UserMessageCommand(
+            command_id="review-complete",
+            immediate=True,
+            content=(TextContent(text="已复核，请导出这批标注"),),
+        )
+        await runtime.submit_command(scope, command, context)
+        adapter.emit(
+            scope,
+            "status.changed",
+            {"status": "running"},
+            event_id="review-running",
+            run_id=command.command_id,
+        )
+        async with asyncio.timeout(2):
+            while store.load_snapshot().active_run_id != command.command_id:
+                await asyncio.sleep(0.01)
+        resumed = PlanTaskUpdate(
+            plan_sequence=project.plan_sequence,
+            task_id="export",
+            business_status="in_progress",
+            next_action="Export reviewed labels",
+        )
+        text, patch = await runtime.prepare_plan_task_update(
+            scope, text, resumed, context
+        )
+        assert patch["evidence_paths"] == [
+            f"/workspace/.pyromind-agent/{scope}/public_data/review.json"
+        ]
+        ledger.write_text(text)
+        env = await runtime.platform_sdk_context(scope, context)
+        run = runtime._plan_attempt(store.load_snapshot(), project, "export")
+        assert run and run.state == "preparing" and run.plan_attempt == 1
+        (entry,) = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
+        assert entry["is_current_turn"] and entry["requires_dataset_studio"]
+        assert not entry["platform_task_ids"]
+        official = store.resolve_task_correlation(entry["out_ids"]["data_preparation"])
+        assert official.execution is not None and official.execution.task_id == "export"
+        await runtime.deliver_external_task_status(
+            scope,
+            task_id="final-export",
+            status="Succeeded",
+            correlation=official,
+            trusted_platform=True,
+        )
+        run = runtime._plan_attempt(
+            await runtime.get_snapshot(scope, context), project, "export"
+        )
+        assert run and run.platform_task_ids == ("final-export",)
+        assert run.state == "waiting_analysis"
+    finally:
+        await runtime.close()
+
+
 async def test_training_waits_for_successful_dataset_retry(
     sdk_project_runtime, monkeypatch
 ):
@@ -812,6 +998,15 @@ async def test_training_waits_for_successful_dataset_retry(
         assert run is not None
         runtime._record_execution(store, run.with_platform_binding(task_id, (task_id,)))
 
+    env = await runtime.platform_sdk_context(scope, context)
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="standalone-prelabel",
+        status="Succeeded",
+        correlation=correlation(store, env, "data_preparation"),
+        trusted_platform=True,
+    )
+    assert (await contexts())["sft"]["blocked_by"] == ["prelabel"]
     record_dataset("dataset-1", "failed")
     failed = runtime._plan_attempt(store.load_snapshot(), project, "prelabel")
     assert failed is not None

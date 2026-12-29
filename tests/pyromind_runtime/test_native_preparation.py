@@ -209,6 +209,13 @@ async def test_relay_survives_approved_project_start(
                 "set_preparation_plan" in tools[1] and "submit_workflow" not in tools[1]
             )
             assert {"handoff_to_main", "record_plan_task"} <= tools[3]
+            for turn in (0, 4):
+                assert "label_studio_project" not in tools[turn]
+                assert "dataset-labeling" in requests[turn]["messages"][0]["content"]
+            for turn in (1, 3):
+                assert {"label_studio_project", "validate_workflow_dsl"} <= tools[turn]
+                prompt = requests[turn]["messages"][0]["content"]
+                assert "data-processing" in prompt and "label-studio" in prompt
             assert "set_preparation_plan" not in tools[3]
             assert (
                 "handoff_to_platform" in tools[4] and "record_plan_task" not in tools[4]

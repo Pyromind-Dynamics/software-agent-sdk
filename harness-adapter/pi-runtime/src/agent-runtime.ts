@@ -418,7 +418,9 @@ export class PiAgentRuntime {
   }
 
   private notificationSession(details: unknown): AgentSession {
-    return this.main && isObject(details) && details.origin === "user" ? this.main : this.requireSession();
+    if (this.main && isObject(details) && (details.origin === "user" ||
+        (details.origin === "scheduler" && details.recipient === "dialogue"))) return this.main;
+    return this.requireSession();
   }
 
   private installInterruptionBoundary(session: AgentSession): void {

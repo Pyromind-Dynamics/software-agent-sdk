@@ -39,6 +39,14 @@ XML → 校验 → `label_studio_project(operation="update_config", ...)`，传�
 独立入口时，才使用 `label_studio_export_annotations` 别名。工具自动把标注结果转回
 PyroMind 格式并保存到用户 Storage，并按该项目建立时的绑定把控件读回字段。
 
+需要核验人工真值时，导出到独立版本目录，传 `include_review_evidence=True`，从
+`review_evidence_path` 读取每个样本的全部提交和完整控件值。`READY` 表示导入完成，
+`annotation_count` 是转换出的样本数。默认 `annotations.json` 只取最后一条标注和整图控件的首值。
+
+按 `sample_id` 与输入清单核对覆盖，检查提交来源、取消状态、必填控件和多次提交是否一致。
+仅有预测、空提交、来源不明和未解决的分歧留待复核。按任务口径保留明确的无目标判定和多选值。
+已确认的预测允许与人工结果相同，不能只凭 `ground_truth` 标记推断是否完成人审。
+
 导出之后要转训练格式时，走 data-processing 的 format-conversion 范式；训练
 schema 不在本 skill 内定义。
 

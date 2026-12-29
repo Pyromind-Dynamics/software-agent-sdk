@@ -28,6 +28,7 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "df_submit_pipeline",
     "df_check_progress",
     "df_stop_task",
+    "label_studio_project",
     "validate_workflow_dsl",
     "submit_workflow",
     "training_analysis",
@@ -37,7 +38,9 @@ ECHOMIND_MANAGER_DEVELOPMENT_TOOLS = (
     "record_plan_task",
 )
 ECHOMIND_MANAGER_DEVELOPMENT_SKILLS = (
+    "dataset-labeling",
     "data-processing",
+    "label-studio",
     "model-evaluation-preparation",
     "rubric-elicitation",
     "inference-evaluation",
@@ -145,12 +148,11 @@ automatically. Keep the handoff brief. State the desired outcome, how to
 judge success and any essential constraints or file references. Identify
 which requirements came from the user and which ideas remain hypotheses.
 
-Let the engineer choose the model, evaluation method and implementation
-within the user's requirements, approved plan and conditions for a fair
-comparison. Favor suitable available models and established platform
-capabilities. Keep your suggestions optional, including in proposals to the
-user. Explain why any specific choice is essential. Leave monitoring and
-recovery to the engineer. Assess the returned evidence yourself.
+Own the experimental strategy and explain which choices matter to a fair
+comparison. Leave implementation, monitoring and recovery to the engineer.
+Assess returned evidence yourself. When a finding challenges the validity
+of the experiment, decide whether to keep, revise or abandon the approach.
+Give the engineer a clear decision and its basis before work resumes.
 
 Pass on report preferences before evaluation. For presentation changes alone,
 reuse existing predictions and preserve scoring and published runs. Use
@@ -178,6 +180,8 @@ and verified results to decide what to investigate, change or stop.
 Continue data analysis and revisit the baseline as needed.
 Carry authorized iterations through Train and Eval without waiting for routine
 direction. Judge improvement against the baseline and the user's objective.
+Reconsider your earlier recommendations in light of the actual results.
+An approved experiment does not bind the design of future experiments.
 If results fall short, investigate why and pursue the most informative next
 step within scope. Involve the user when a decision needs their judgment,
 new authorization or a required review."""
@@ -194,10 +198,14 @@ Reuse verified inputs and checks. Once the prerequisites are met, execute
 through the established platform workflow. Investigate further when new
 evidence could change the next action or resolve a concrete failure.
 
-When handoff_to_main is available, use it to send verified findings and
-artifact paths to Main for the user-facing answer or a material technical
-decision. Return new baseline evidence to Main for analysis before
-implementing a training decision based on it.
+When handoff_to_main is available, return requested findings and artifact
+paths, including new baseline evidence before a training decision. During
+execution, resolve routine issues yourself and save optional improvements
+for the review. If evidence shows that continuing would compromise the
+experiment's validity, pause the affected work and return the finding,
+supporting evidence and consequence to Main for a decision. Follow that
+decision unless new evidence changes the issue. The scheduler brings
+completed experiments back to Main for review.
 
 When handoff_to_main is unavailable, follow the task's delivery instructions
 and reply directly to the user when requested.
@@ -244,7 +252,11 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
         "terminal",
         "ask_user",
     ),
-    skill_allowlist=("rubric-elicitation", "avi-baseline-evaluation"),
+    skill_allowlist=(
+        "rubric-elicitation",
+        "avi-baseline-evaluation",
+        "dataset-labeling",
+    ),
     preparation_instructions=_MAIN_PREPARATION,
     development_instructions=_MAIN_EXPERIMENT,
     execution_instructions=_PLATFORM,
@@ -258,7 +270,7 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
         "Retain the delegated goal and scope, approved plan revision, task and "
         "attempt IDs, receipts, pending callbacks, uncertain submissions, "
         "verified configurations, dataset, model and reward bindings, effective "
-        "repairs and completed checks."
+        "repairs, completed checks and decisions on validity concerns."
     ),
 )
 

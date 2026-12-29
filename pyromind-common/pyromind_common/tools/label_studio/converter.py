@@ -1362,7 +1362,7 @@ class LabelStudioToAVITrainConverter:
             binding.source: {} for binding in self._field_map.regions
         }
 
-        for result in latest.get("result", []):
+        for result in latest.get("result") or []:
             from_name = result.get("from_name", "")
             region_id = result.get("id", "")
             value = result.get("value", {})

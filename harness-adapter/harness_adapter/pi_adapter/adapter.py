@@ -9483,6 +9483,7 @@ class PiAdapter:
             session_id=session.session_id,
             adapter_session_ref=session.session_id,
             harness_id="pi",
+            has_dialogue_session=session.config.get("session_relay") is not None,
             adapter_delivers_delegated_results=bool(
                 session.config.get("delegated_roles")
             ),

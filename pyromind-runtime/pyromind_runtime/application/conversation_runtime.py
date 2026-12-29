@@ -696,6 +696,9 @@ class _ActiveConversation:
     sdk_dirty_seq: int = 0
     sdk_synced_seq: int = -1
     sdk_plan: tuple[str, int] | None = None
+    # Only a new completion can initiate a review. Opening a historical project
+    # also projects the entire plan, but must never start a new decision turn.
+    completed_plan_tasks: set[tuple[str, int | None, str]] = field(default_factory=set)
     sdk_sync_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     sdk_projection_at: float = 0.0
     training_lookups: dict[str, tuple[float, int]] = field(default_factory=dict)
@@ -4797,8 +4800,14 @@ class ConversationRuntime:
         ):
             return
         queue = snapshot.experiment_queue or ()
+        # Finish execution callbacks and any pending user input or report
+        # deliveries before reviewing a round against its latest evidence.
         for item in sorted(
-            queue, key=lambda entry: entry.get("kind") != "project_continue"
+            queue,
+            key=lambda entry: (
+                entry.get("kind") == "iteration_review",
+                entry.get("kind") != "project_continue",
+            ),
         ):
             kind = item.get("kind")
             if kind == "chat_message":
@@ -4808,6 +4817,7 @@ class ConversationRuntime:
                 "project_start",
                 "project_continue",
                 "report_handoff",
+                "iteration_review",
                 "requirement",
                 "preparation_review",
                 "preparation_evidence",
@@ -4852,9 +4862,14 @@ class ConversationRuntime:
                 if instruction is None:
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
                     continue
-            elif kind == "requirement" and task_id.startswith(DEFERRED_PLAN_PREFIX):
+            elif kind == "iteration_review" or (
+                kind == "requirement" and task_id.startswith(DEFERRED_PLAN_PREFIX)
+            ):
                 continuation = await self._deferred_plan_continuation(
-                    store, active.context
+                    store,
+                    active.context,
+                    review=kind == "iteration_review"
+                    and active.handle.has_dialogue_session,
                 )
                 if continuation is None or continuation[0] != task_id:
                     self._mark_task_dispatched(store, snapshot.conversation_id, task_id)
@@ -5078,6 +5093,7 @@ class ConversationRuntime:
                 snapshot,
                 ExternalTaskNotification(
                     correlation=correlation,
+                    recipient="dialogue" if kind == "iteration_review" else None,
                     origin="user" if item.get("origin") == "user" else "scheduler",
                     stage_kind=stage_kind if isinstance(stage_kind, str) else None,
                     task_id=task_id,
@@ -7591,6 +7607,22 @@ class ConversationRuntime:
         event, _ = store.append(event)
         if event.seq <= snapshot.through_seq:
             return
+        active = self._active.get(snapshot.conversation_id)
+        if (
+            active
+            and active.handle.has_dialogue_session
+            and run.role_id == "main"
+            and run.state == "succeeded"
+            and not run.preparation_run_id
+            and (
+                previous is None
+                or previous.state != "succeeded"
+                or (run.registered_report_ids and not previous.registered_report_ids)
+            )
+        ):
+            active.completed_plan_tasks.add(
+                (run.project_id, run.plan_sequence, run.run_id)
+            )
         self._publish(event)
 
         if self._development_lineage is not None:
@@ -11191,14 +11223,21 @@ class ConversationRuntime:
             self._schedule_notification_retry(snapshot.conversation_id)
 
     async def _deferred_plan_continuation(
-        self, store: FileProductStore, context: RequestContext
+        self,
+        store: FileProductStore,
+        context: RequestContext,
+        *,
+        review: bool = False,
+        completed: set[tuple[str, int | None, str]] | None = None,
     ) -> tuple[str, str] | None:
         if self._preparations is None or store.preparation_policy() is None:
             return None
         project = await self.get_project(store.plan_owner().conversation_id, context)
         if project is None:
             return None
-        continuation = ready_plan_continuation(store.load_snapshot(), project)
+        continuation = ready_plan_continuation(
+            store.load_snapshot(), project, review=review, fresh_completions=completed
+        )
         if continuation is None:
             return None
         state = await self._plan_io(
@@ -11208,6 +11247,8 @@ class ConversationRuntime:
         if state.phase != "active" or state.active_sequence != project.plan_sequence:
             return None
         task_id, instruction = continuation
+        if review and state.training_method:
+            instruction = f"Completed method: {state.training_method}. " + instruction
         reward = state.next_reward
         if not state.iteration_draft and state.iteration_reward_review:
             reward = state.iteration_reward_review.approved_reward
@@ -11222,7 +11263,15 @@ class ConversationRuntime:
     ) -> None:
         if "enqueue_task" not in (store.access_policy()["command_allowlist"] or ()):
             return
-        continuation = await self._deferred_plan_continuation(store, active.context)
+        review = active.handle.has_dialogue_session
+        if review and not active.completed_plan_tasks:
+            return
+        continuation = await self._deferred_plan_continuation(
+            store,
+            active.context,
+            review=review,
+            completed=active.completed_plan_tasks if review else None,
+        )
         if continuation is None:
             return
         task_id, instruction = continuation
@@ -11235,8 +11284,9 @@ class ConversationRuntime:
             store,
             active.handle.session_id,
             task_id,
-            "requirement",
-            instruction,
+            "iteration_review" if review else "requirement",
+            # Rebuild the evidence at dispatch, after read-only reports land.
+            "Review the completed experiment" if review else instruction,
             origin_turn_id=latest_origin(snapshot),
         )
         self._schedule_notification_retry(active.handle.session_id)

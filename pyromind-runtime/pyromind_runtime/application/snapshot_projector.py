@@ -450,7 +450,12 @@ class SnapshotProjector:
             and (
                 snapshot.task_origins
                 or event.task_id.startswith(
-                    ("project-start:", "project-continue:", "report-handoff:")
+                    (
+                        "project-start:",
+                        "project-continue:",
+                        "report-handoff:",
+                        "iteration-review:",
+                    )
                 )
             )
         ):

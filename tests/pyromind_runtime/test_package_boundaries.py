@@ -310,6 +310,10 @@ def test_main_prompt_keeps_research_and_user_decisions_across_phases(model):
     platform = " ".join(relay.execution_instructions.split())
     assert "When handoff_to_main is available" in platform
     assert "When handoff_to_main is unavailable" in platform
+    assert "experiment's validity" in platform and "supporting evidence" in platform
+    assert "unless new evidence" in platform
+    assert "keep, revise or abandon" in main
+    assert "Reconsider your earlier recommendations" in relay.development_instructions
     assert "reply directly to the user when requested" in platform
     assert "Main owns the user-facing technical answer" not in platform
     for summary in (
@@ -810,6 +814,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
         "df_submit_pipeline",
         "df_check_progress",
         "df_stop_task",
+        "label_studio_project",
         "validate_workflow_dsl",
         "submit_workflow",
         "training_analysis",
@@ -821,7 +826,9 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert set(ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()) == {
         "model-evaluation-preparation",
         "rubric-elicitation",
+        "dataset-labeling",
         "data-processing",
+        "label-studio",
         "inference-evaluation",
         "avi-baseline-evaluation",
         "frozen-reward-evaluation",
@@ -1046,6 +1053,14 @@ def test_session_relay_is_opt_in_and_keeps_business_tools_in_execution():
     assert "inference-evaluation" in (profile.development_skill_allowlist or ())
     assert "submit_workflow" not in (profile.tool_allowlist or ())
     assert "submit_workflow" in (profile.development_tool_allowlist or ())
+    assert "dataset-labeling" in relay.skill_allowlist
+    assert {"data-processing", "label-studio"}.isdisjoint(relay.skill_allowlist)
+    for skills in (profile.skill_allowlist, profile.development_skill_allowlist):
+        assert {"data-processing", "label-studio"} <= set(skills or ())
+    for tools in (profile.tool_allowlist, profile.development_tool_allowlist):
+        assert {t for t in tools or () if t.startswith("label_studio_")} == {
+            "label_studio_project"
+        }
 
 
 def test_early_resource_scope_only_enabled_by_manager_profile():

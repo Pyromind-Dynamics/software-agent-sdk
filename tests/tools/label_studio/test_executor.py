@@ -816,7 +816,8 @@ class TestExport:
         assert not obs.is_error
         assert obs.status == "EXPORTED"
         assert obs.annotation_count == 1
-        assert mock_up.called
+        assert obs.review_evidence_path is None
+        mock_up.assert_called_once()
         upload_path = mock_up.call_args[0][0]
         assert upload_path.endswith("/annotations.json")
         uploaded = json.loads(mock_up.call_args[0][1].decode("utf-8"))
@@ -826,6 +827,86 @@ class TestExport:
             "samples=1/3"
             in (mock_ls.update_project_description.call_args.kwargs["description"])
         )
+
+    def test_export_review_evidence_preserves_submissions_not_predictions(
+        self, executor: LabelStudioProjectExecutor, conversation: MagicMock
+    ) -> None:
+        state = ProjectState(
+            project_ref="abc",
+            project_id=42,
+            dataset_path="/batch.jsonl",
+            adapter="jsonl",
+            total_tasks=3,
+            config_version=2,
+        )
+        choices = {
+            "from_name": "labels",
+            "type": "choices",
+            "value": {"choices": ["A", "B"]},
+        }
+        mock_ls = _mock_ls_api(
+            export_data=[
+                {
+                    "id": 9,
+                    "data": {"sample_id": "s1", "image": "https://private/media"},
+                    "predictions": [{"result": [{"value": {"choices": ["model"]}}]}],
+                    "annotations": [
+                        {
+                            "id": 12,
+                            "completed_by": {"id": 7, "email": "private@example.org"},
+                            "was_cancelled": False,
+                            "parent_prediction": 8,
+                            "result": [choices],
+                        },
+                        {
+                            "id": 13,
+                            "completed_by": 6,
+                            "was_cancelled": False,
+                            "result": [{**choices, "value": {"choices": ["C"]}}],
+                        },
+                        {"id": 14, "was_cancelled": True, "result": None},
+                    ],
+                },
+                {"id": 10, "data": {"sample_id": "s2"}, "predictions": [4]},
+            ]
+        )
+        with (
+            patch.object(executor, "_load_state", return_value=state),
+            patch.object(executor, "_build_ls_api", return_value=mock_ls),
+            patch.object(executor, "_upload_to_storage") as upload,
+        ):
+            obs = executor(
+                _action(
+                    operation="export",
+                    project_ref="abc",
+                    output_path="/workspace/exports/v1",
+                    include_review_evidence=True,
+                ),
+                conversation,
+            )
+        mock_ls.export_annotations.assert_called_once_with(42)
+        assert not obs.is_error
+        assert obs.export_path == "/workspace/exports/v1/annotations.json"
+        assert obs.review_evidence_path == "/workspace/exports/v1/review_evidence.json"
+        assert obs.review_evidence_path in obs.text
+        first, second = upload.call_args_list
+        assert first.args[0] == "/exports/v1/annotations.json"
+        assert second.args[0] == "/exports/v1/review_evidence.json"
+        assert b"private" not in second.args[1] and b"model" not in second.args[1]
+        evidence = json.loads(second.args[1])
+        assert evidence["project_ref"] == "abc"
+        assert evidence["config_version"] == 2 and evidence["total_tasks"] == 3
+        reviewed, pending = evidence["tasks"]
+        assert reviewed["task_id"] == 9 and reviewed["sample_id"] == "s1"
+        first_review, other, skipped = reviewed["annotations"]
+        assert first_review["id"] == 12 and first_review["completed_by"] == 7
+        assert first_review["parent_prediction"] == 8
+        assert first_review["result"] == [choices]
+        assert other["completed_by"] == 6
+        assert other["result"][0]["value"]["choices"] == ["C"]
+        assert skipped["was_cancelled"] is True and skipped["result"] == []
+        assert skipped["completed_by"] is None
+        assert pending == {"task_id": 10, "sample_id": "s2", "annotations": []}
 
     def test_export_renews_the_export_ticket(
         self,
@@ -1630,6 +1711,101 @@ def _mock_media_signer(expires_in: int = 604800) -> MagicMock:
 
 def _task(task_id: int, **data: Any) -> dict[str, Any]:
     return {"id": task_id, "data": data}
+
+
+def test_prelabel_round_trip_is_bound_to_the_original_conversation(
+    executor, conversation, tmp_path, monkeypatch
+):
+    row = {
+        "id": "s1",
+        "source_images": {"inspection": "/workspace/images/input.jpg"},
+        "quality": "defect",
+    }
+    objects = {"/batch/processed.jsonl": json.dumps(row).encode()}
+    (tmp_path / "fields.json").write_text(
+        '{"images":[{"field":"defect_image","source":"source_images.inspection"}]}'
+    )
+
+    def download(*, storage_path, **_):
+        if storage_path not in objects:
+            raise StorageFileNotFoundError(storage_path)
+        return objects[storage_path]
+
+    def upload(path, content, _conversation):
+        objects[path] = content
+
+    api = _mock_ls_api()
+    monkeypatch.setattr(
+        "pyromind_common.tools.label_studio.executor.download_file_from_pyromind",
+        download,
+    )
+    monkeypatch.setattr(executor, "_upload_to_storage", upload)
+    monkeypatch.setattr(executor, "_build_ls_api", lambda _: api)
+    monkeypatch.setattr(executor, "_build_media_signer", lambda _: _mock_media_signer())
+    create = _action(
+        adapter="jsonl",
+        dataset_path="/workspace/batch/processed.jsonl",
+        label_config_path="label_config.xml",
+        field_map_path="fields.json",
+    )
+    project = executor(create, conversation)
+    assert not project.is_error, project.text
+    assert project.status == "READY" and project.open_url
+    assert executor(create, conversation).project_ref == project.project_ref
+    api.import_tasks.assert_called_once()
+    resumed = executor(
+        _action(operation="get", project_ref=project.project_ref), conversation
+    )
+    assert project.open_url in resumed.text
+    (task,) = api.import_tasks.call_args.kwargs["tasks"]
+    assert "annotations" not in task and task["data"]["sample_id"] == "s1"
+    prediction = task["predictions"][0]["result"][0]
+    assert prediction["value"]["choices"] == ["defect"]
+    correction = {**prediction, "value": {"choices": ["ok"]}}
+    api.export_annotations.return_value = [
+        {**task, "annotations": [{"id": 8, "completed_by": 7, "result": [correction]}]}
+    ]
+    export = _action(
+        operation="export",
+        project_ref=project.project_ref,
+        include_review_evidence=True,
+        output_path="/workspace/review/v1",
+    )
+    assert not executor(export, conversation).is_error
+    (sample,) = json.loads(objects["/review/v1/annotations.json"])
+    assert sample["sample_id"] == "s1" and sample["quality"] == "ok"
+    evidence = json.loads(objects["/review/v1/review_evidence.json"])
+    assert evidence["tasks"][0]["annotations"][0]["result"] == [correction]
+
+    conversation.id = "another-conversation"
+    for operation in ("get", "status", "update_config", "export", "refresh_media"):
+        denied = executor(
+            _action(
+                operation=operation,
+                project_ref=project.project_ref,
+                label_config_path="label_config.xml",
+            ),
+            conversation,
+        )
+        assert denied.is_error and "this conversation" in denied.text
+    api.export_annotations.assert_called_once()
+    other = executor(create, conversation)
+    assert not other.is_error and other.project_ref != project.project_ref
+    assert api.create_project.call_count == 2
+
+
+def test_existing_project_without_conversation_binding_keeps_explicit_access(
+    executor, conversation
+):
+    state = _ready_state()
+    persisted = state.model_dump_json(exclude_none=True).encode()
+    assert b"conversation_id" not in persisted
+    with patch(
+        "pyromind_common.tools.label_studio.executor.download_file_from_pyromind",
+        return_value=persisted,
+    ):
+        result = executor(_action(operation="get", project_ref="abc"), conversation)
+    assert result.project_id == state.project_id and not result.is_error
 
 
 def _refresh(

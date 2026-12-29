@@ -78,6 +78,7 @@ class ProjectState(BaseModel):
 
     project_ref: str
     project_id: int
+    conversation_id: str | None = None
     dataset_path: str
     adapter: str
     config_version: int = 1

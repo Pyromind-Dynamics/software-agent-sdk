@@ -135,7 +135,7 @@ test("EchoMind scopes notifications, retries and direct tool calls to the grante
   let active: string[] = [];
   const allowed = ["read", "terminal", "edit", "record_plan_task", "run_checkpoint_eval", "get_storage_url",
     "product_versions", "graph_repair_proposal", "propose_runtime_resources",
-    "training_analysis", "set_iteration_plan", "set_preparation_plan", "review_iteration_reward"];
+    "training_analysis", "set_iteration_plan", "set_preparation_plan", "review_iteration_reward", "label_studio_project"];
   const pi = {
     on: (name: string, handler: any) => handlers.set(name, handler),
     getAllTools: () => [...allowed, "subagent"].map(name => ({ name })),
@@ -150,12 +150,23 @@ test("EchoMind scopes notifications, retries and direct tool calls to the grante
   };
   notify("project_start", "dataset");
   assert(!active.includes("run_checkpoint_eval") && active.includes("record_plan_task"));
+  assert(active.includes("label_studio_project"));
   notify("project_continue", "train");
   assert(active.includes("run_checkpoint_eval") && active.includes("set_iteration_plan"));
+  assert(!active.includes("label_studio_project"));
   notify("workflow_run", "dataset");
-  assert(!active.includes("run_checkpoint_eval"));
+  assert(!active.includes("run_checkpoint_eval") && active.includes("label_studio_project"));
   notify("preparation_evidence");
   assert(active.includes("set_preparation_plan") && !active.includes("training_analysis"));
+  assert(active.includes("label_studio_project"));
+  notify("data_preparation", "dataset", "pyromind.recovery");
+  assert(active.includes("label_studio_project"));
+  notify("preparation_review", undefined, "pyromind.recovery");
+  assert(active.includes("label_studio_project"));
+  for (const stage of ["init", "eval"]) {
+    notify("evaluation", stage);
+    assert(!active.includes("label_studio_project"));
+  }
   notify("evaluation_failure");
   assert(active.includes("run_checkpoint_eval") && !active.includes("set_iteration_plan"));
   assert(active.includes("get_storage_url"));
@@ -184,7 +195,7 @@ test("a relay preserves restricted notices and keeps experiment operations avail
   const handlers = new Map<string, (...args: any[]) => any>();
   const relayTool = "handoff_to_main";
   const experiment = ["read", "terminal", "sdk_query", "validate_workflow_dsl", "get_available_gpu",
-    "submit_workflow", "set_iteration_plan", "run_checkpoint_eval", "training_analysis", relayTool];
+    "submit_workflow", "set_iteration_plan", "run_checkpoint_eval", "training_analysis", "label_studio_project", relayTool];
   const granted = [...experiment, "plan_validate"];
   let active: string[] = [];
   capabilityCeiling(granted, true, undefined, "focused", relayTool)({
@@ -200,6 +211,7 @@ test("a relay preserves restricted notices and keeps experiment operations avail
     assert(!active.includes(relayTool));
     assert.equal(call(relayTool).block, true);
     assert.equal(call("submit_workflow").block, true);
+    assert.equal(call("label_studio_project").block, true);
   }
   start("pyromind.handoff", { plan_preflight: true });
   assert.deepEqual(active, ["read", "sdk_query", "plan_validate"]);

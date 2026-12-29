@@ -74,6 +74,7 @@ class SessionHandle(ContractModel):
     harness_id: str = Field(default="pi", min_length=1)
     capabilities: HarnessCapabilities
     adapter_delivers_delegated_results: bool = False
+    has_dialogue_session: bool = Field(default=False, exclude_if=lambda v: not v)
 
 
 class ProductCheckpoint(ContractModel):
@@ -121,6 +122,10 @@ class RestoreWorkflowResult(ContractModel):
 
 
 class ExternalTaskNotification(ContractModel):
+    # Routing a scheduler decision to the dialogue session confers no user authority.
+    recipient: Literal["dialogue"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     origin: Literal["user", "scheduler"] | None = Field(
         default=None, exclude_if=lambda value: value is None
     )

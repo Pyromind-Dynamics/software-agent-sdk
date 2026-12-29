@@ -123,6 +123,7 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "sdk_query",
         "get_available_gpu",
         "run_checkpoint_eval",
+        "label_studio_project",
         "read",
         "inspect_inputs",
         "find",
@@ -139,6 +140,9 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
     }
     assert ECHOMIND_PRODUCT_PROFILE.skill_allowlist == (
         "model-evaluation-preparation",
+        "dataset-labeling",
+        "data-processing",
+        "label-studio",
         "training-resource-config",
         "rubric-elicitation",
         "avi-baseline-evaluation",

@@ -83,6 +83,9 @@ DEFAULT_PRODUCT_PROFILE = ConversationProfile(
 
 _PREPARATION_SKILLS = (
     "model-evaluation-preparation",
+    "dataset-labeling",
+    "data-processing",
+    "label-studio",
     "training-resource-config",
     "rubric-elicitation",
     "avi-baseline-evaluation",
@@ -104,6 +107,7 @@ _PREPARATION_TOOLS = (
     "sdk_query",
     "get_available_gpu",
     "run_checkpoint_eval",
+    "label_studio_project",
     "validate_workflow_dsl",
     "get_storage_url",
     "review_reward_cases",
@@ -133,7 +137,7 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=99,
+    configuration_version=101,
     replace_default_prompt=True,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,

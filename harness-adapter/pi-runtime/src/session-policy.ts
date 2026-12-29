@@ -22,8 +22,9 @@ const workflowTools = [
 const evaluationTools = [
   ...workflowTools, "get_project_reward", "run_checkpoint_eval", "training_analysis",
 ];
+const datasetTools = [...workflowTools, "get_project_reward", "label_studio_project"];
 const preparationTools = [
-  ...workflowTools, "set_preparation_plan", "review_reward_cases", "get_project_reward",
+  ...datasetTools, "set_preparation_plan", "review_reward_cases",
 ];
 
 const repairTools = [
@@ -39,7 +40,7 @@ const scopes = {
   report_handoff: readTools.filter(name => name !== "get_storage_url"),
   evaluation_failure: evaluationTools,
   preparation: preparationTools,
-  dataset: [...workflowTools, "set_iteration_plan", "get_project_reward", "df_submit_pipeline", "df_check_progress", "df_stop_task"],
+  dataset: [...datasetTools, "set_iteration_plan", "df_submit_pipeline", "df_check_progress", "df_stop_task"],
   train: [...evaluationTools, "set_iteration_plan", "review_iteration_reward"],
   init: [...evaluationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"],
   eval: [...evaluationTools, "df_submit_evaluation", "df_check_progress", "df_stop_task"],

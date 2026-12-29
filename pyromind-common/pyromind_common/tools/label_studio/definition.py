@@ -103,6 +103,14 @@ class LabelStudioProjectAction(Action):
             "project artifact directory."
         ),
     )
+    include_review_evidence: bool = Field(
+        default=False,
+        description=(
+            "For export, also write review_evidence.json with all submissions, "
+            "reviewer IDs, cancellation flags and full control values. Use this "
+            "to verify human labels against the input manifest."
+        ),
+    )
 
 
 class LabelStudioProjectObservation(Observation):
@@ -159,6 +167,11 @@ class LabelStudioProjectObservation(Observation):
     export_path: str | None = Field(
         default=None,
         description="User Storage path of exported annotations (`/workspace/...`).",
+    )
+    review_evidence_path: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Storage path of the optional review evidence for this export.",
     )
 
 

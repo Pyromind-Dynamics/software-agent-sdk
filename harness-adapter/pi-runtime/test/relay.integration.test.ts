@@ -16,7 +16,8 @@ function call(response: ServerResponse, name: string, args: object, publicText?:
   response.end("data: [DONE]\n\n");
 }
 
-async function pair(t: TestContext, next: (step: number, response: ServerResponse) => void) {
+async function pair(t: TestContext, next: (step: number, response: ServerResponse) => void,
+  businessTools: Record<string, (args: JsonObject) => string> = {}) {
   t.mock.method(process, "exit", () => undefined);
   const turns: string[] = [];
   let reviews = 0;
@@ -33,6 +34,10 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
   const projectRuns = new Set<string>();
   const artifacts = new Map<string, string>();
   t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+    if (method === "tool.execute") {
+      const result = businessTools[String(params.tool_name)](params.arguments as JsonObject);
+      return { is_error: false, content: [{ type: "text", text: result }] };
+    }
     if (method === "external_task.waiting") return { task_ids: [...pending] };
     if (method === "execution.can_settle_turn") return { can_settle: projectRuns.has(String(params.run_id)) };
     if (method === "input.request") return {
@@ -44,7 +49,9 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
   async function start(development: boolean, defer = false) {
     runtime = new PiAgentRuntime(f.peer);
     await runtime.handle("start", {
-      ...f.config, tools: [], tool_allowlist: ["read", "terminal", "ask_user"], system_prompt: "PLATFORM_PRIVATE",
+      ...f.config, system_prompt: "PLATFORM_PRIVATE",
+      tools: Object.keys(businessTools).map(name => ({ name, description: name, input_schema: { type: "object" } })),
+      tool_allowlist: ["read", "terminal", "ask_user", ...Object.keys(businessTools)],
       user_input: { enabled: true, tool: { input_schema: {
         type: "object", properties: { questions: { type: "array", items: { type: "object" } } },
       } } },
@@ -182,6 +189,113 @@ test("a delegated Init yields for Studio, returns to Main once, and survives pha
   assert.doesNotMatch(f.turns[7], /PRIVATE_SDK_LOG|Training done|Checkpoint done/);
   assert.equal(f.events.filter(e => e.kind === "agent.started").length, 5);
   assert.equal(f.reviews(), 2);
+});
+
+for (const phase of ["preparation", "project"] as const) {
+  test(`${phase} Dataset returns the review link and resumes the same project after human review`, async t => {
+    const url = "https://portal.example/label_studio/sso?target=/projects/42/data";
+    const link = `[Open review](${url})`;
+    const create = { operation: "create", adapter: "jsonl", dataset_path: "/workspace/prelabels/processed.jsonl",
+      label_config_path: "public_data/labels.xml" };
+    const review = { operation: "export", project_ref: "ref-42", include_review_evidence: true };
+    const operations: JsonObject[] = [];
+    const f = await pair(t, (step, response) => {
+      if (step === 1) return call(response, "handoff_to_platform", { objective: "Prelabel and open human review" });
+      if (step === 2) return call(response, "terminal", { command: "prelabel" });
+      if (step === 3) return call(response, "label_studio_project", create);
+      if (step === 4) return call(response, "handoff_to_main", { summary: `Review two samples at ${url}` });
+      if (step === 5) return text(response, "[[echomind:reply]]" + link);
+      if (step === 6) return call(response, "handoff_to_platform", { objective: "Check the reviewed labels" });
+      if (step === 7) return call(response, "label_studio_project", review);
+      if (step === 8) return call(response, "handoff_to_main", { summary: "One unresolved sample" });
+      text(response, "[[echomind:reply]]One unresolved sample");
+    }, { label_studio_project: args => {
+      operations.push(args);
+      return args.operation === "create" ? `project_ref=ref-42 open_url=${url}` : "PRIVATE_REVIEW_EVIDENCE";
+    } });
+    if (phase === "project") await f.restart();
+    await f.prompt("request", "Prepare labels for review");
+    await f.settled(1);
+    assert.deepEqual(operations, []);
+    f.pending.clear();
+    await f.notify("819", { kind: "data_preparation", public_project_reply: true,
+      ...(phase === "project" && { stage_kind: "dataset" }) }, "Prelabels ready.");
+    await f.settled(2);
+    assert.deepEqual(operations, [create]);
+    assert.ok(f.turns[4].includes(url));
+    const published = f.events.filter(e => e.taskId === "819" && e.payload.project_reply);
+    assert.deepEqual(published.map(e => e.payload.project_reply), [link]);
+    assert.equal(f.events.filter(e => e.payload.message_id === published[0].payload.message_id)
+      .map(e => e.payload.project_reply_delta).join(""), link);
+    if (phase === "project") await f.restart();
+    await f.prompt("review", "Review submitted. Sync the results.");
+    await f.settled(3);
+    assert.deepEqual(operations, [create, review]);
+    assert.deepEqual(f.jobs, ["prelabel"]);
+    assert.match(f.turns[6], /project_ref=ref-42/);
+    assert.match(f.turns[7], /PRIVATE_REVIEW_EVIDENCE/);
+    assert.doesNotMatch(f.turns[8], /PRIVATE_REVIEW_EVIDENCE|label_studio_project|PRIVATE_SDK_LOG/);
+    assert.ok(f.events.some(e => e.payload[`${phase}_reply`] === "One unresolved sample"));
+  });
+}
+
+test("a registered report stays read-only; the scheduler returns the completed round to Main exactly once", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return text(response, "[[echomind:reply]][Evaluation](#echomind-report=v9)");
+    if (step === 2) return call(response, "handoff_to_platform",
+      { objective: "Prepare a revised comparison for review" }, "[[echomind:reply]]The original hypothesis failed.");
+    return text(response, "[[echomind:reply]]Draft ready for confirmation.");
+  });
+  await f.restart();
+  await f.notify("report-handoff:v9", { kind: "report_handoff", status: "succeeded",
+    origin: "scheduler", stage_kind: "eval" }, "Publish the registered evaluation");
+  await f.settled(1);
+  assert.match(f.turns[0], /PLATFORM_PRIVATE/);
+  assert.doesNotMatch(f.turns[0], /handoff_to_main|handoff_to_platform/);
+  const review = () => f.notify("iteration-review:project:3", {
+    kind: "iteration_review", origin: "scheduler", recipient: "dialogue",
+  }, "Registered results: recall fell from 0.8 to 0.7");
+  await review();
+  await f.settled(2);
+  assert.match(f.turns[1], /MAIN_PRIVATE/);
+  assert.match(f.turns[1], /recall fell from 0.8 to 0.7/);
+  assert.doesNotMatch(f.turns[1], /PLATFORM_PRIVATE|Publish the registered evaluation/);
+  assert.match(f.turns[2], /PLATFORM_PRIVATE/);
+  assert.match(f.turns[2], /Prepare a revised comparison for review/);
+  assert.equal(f.events.filter(e => e.payload.project_reply === "The original hypothesis failed.").length, 1);
+  assert.equal(f.events.filter(e => e.kind === "message.completed" && e.payload.role === "user").length, 0);
+  await f.restart();
+  assert.equal((await review() as JsonObject).duplicate, true);
+  assert.equal(f.turns.length, 3);
+  assert.deepEqual(f.jobs, []);
+});
+
+test("a validity concern interrupts execution; Main can keep or replace the approach before work resumes", async t => {
+  for (const decision of ["Keep the approved method", "Revise the method for review"]) {
+    await t.test(decision, async t => {
+      const f = await pair(t, (step, response) => {
+        if (step === 1) return call(response, "handoff_to_main", {
+          summary: "The control and trial use different sampling units.",
+          artifacts: ["public_data/audit.json"],
+          question: "The scores may not be comparable. How should we proceed?",
+        });
+        if (step === 2) return call(response, "handoff_to_platform", { objective: decision });
+        return text(response, "[[echomind:reply]]Decision received.");
+      });
+      await f.restart();
+      await f.notify("check-inputs", { kind: "project_continue", stage_kind: "train" }, "Verify the inputs");
+      await f.settled(1);
+      assert.match(f.turns[0], /PLATFORM_PRIVATE/);
+      assert.match(f.turns[1], /MAIN_PRIVATE/);
+      assert.match(f.turns[1], /different sampling units/);
+      assert.match(f.turns[1], /audit.json/);
+      assert.match(f.turns[1], /may not be comparable/);
+      assert.match(f.turns[2], /PLATFORM_PRIVATE/);
+      assert.ok(f.turns[2].includes(decision));
+      assert.equal(f.turns.length, 3);
+      assert.deepEqual(f.jobs, []);
+    });
+  }
 });
 
 test("an experiment can revisit its baseline and analyze new data across rounds", async t => {

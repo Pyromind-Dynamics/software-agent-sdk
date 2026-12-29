@@ -40,6 +40,7 @@ from pyromind_common.tools.label_studio.field_map import (
 from pyromind_common.tools.label_studio.media_signer import PortalMediaSigner
 from pyromind_common.tools.label_studio.models import ProjectState
 from pyromind_common.tools.label_studio.paths import StorageInput, resolve_storage_input
+from pyromind_common.tools.label_studio.review import review_evidence
 from pyromind_common.tools.label_studio.skill_helpers import (
     WidenedConfig,
     extract_control_names,
@@ -96,11 +97,14 @@ def _project_ref(
     idempotency_key: str | None,
     field_map_hash: str = "",
     dataset_digest: str = "",
+    *,
+    conversation_id: str = "",
 ) -> str:
     """Derive a stable project ref so a retried create resumes, not duplicates.
 
     Every input that changes the imported task set is part of the seed, so the
-    same dataset, adapter, and label config always resolve to the same project.
+    same dataset, adapter, and label config resolve to the same project within
+    a conversation. Storage and the remote project namespace span conversations.
     ``cluster`` is part of the seed because Storage is replicated per cluster: the
     same path names different objects across clusters, and one shared
     Label Studio would otherwise adopt the other cluster's project by title.
@@ -126,6 +130,8 @@ def _project_ref(
             idempotency_key or "",
         )
     )
+    if conversation_id:
+        seed = f"{conversation_id}|{seed}"
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"pyromind-label-studio:{seed}"))
 
 
@@ -245,6 +251,7 @@ class LabelStudioProjectExecutor(
             action.idempotency_key,
             field_map_hash,
             hashlib.sha256(dataset_content).hexdigest() if dataset_content else "",
+            conversation_id=conversation.id if conversation else "",
         )
         artifact_dir = f"{PYROMIND_AGENT_STORAGE_ROOT}/label-studio/{project_ref}"
 
@@ -548,6 +555,7 @@ class LabelStudioProjectExecutor(
         state = ProjectState(
             project_ref=project_ref,
             project_id=raw_id,
+            conversation_id=conversation.id if conversation else None,
             dataset_path=dataset_path,
             adapter=action.adapter,
             status="IMPORTING",
@@ -688,6 +696,14 @@ class LabelStudioProjectExecutor(
         self._upload_to_storage(
             f"{output_path}/annotations.json", payload, conversation
         )
+        review_path = None
+        if action.include_review_evidence:
+            evidence = review_evidence(state, export_data)
+            path = f"{output_path}/review_evidence.json"
+            self._upload_to_storage(
+                path, json.dumps(evidence, ensure_ascii=False).encode(), conversation
+            )
+            review_path = to_agent_storage_path(path)
         # Best effort: the export is already stored, so a stale "last export" note in
         # the project description is not worth failing an otherwise good export.
         try:
@@ -709,6 +725,7 @@ class LabelStudioProjectExecutor(
                 f"samples={len(samples)}/{len(export_data)} "
                 "export_path="
                 f"{to_agent_storage_path(output_path)}/annotations.json"
+                + (f" review_evidence_path={review_path}" if review_path else "")
             ),
             operation="export",
             project_ref=state.project_ref,
@@ -717,6 +734,7 @@ class LabelStudioProjectExecutor(
             task_count=len(export_data),
             annotation_count=len(samples),
             export_path=(f"{to_agent_storage_path(output_path)}/annotations.json"),
+            review_evidence_path=review_path,
         )
 
     def _export_field_map(self, state: ProjectState) -> FieldMap | None:
@@ -1129,11 +1147,19 @@ class LabelStudioProjectExecutor(
         except StorageFileNotFoundError:
             return None
         try:
-            return ProjectState.model_validate_json(content.decode("utf-8"))
+            state = ProjectState.model_validate_json(content.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise ValueError(
                 f"Persisted state for {project_ref} is unreadable: {exc}"
             ) from exc
+        # Older projects have no conversation binding. Preserve explicit access
+        # to their original references without adopting them on a new create.
+        if state.project_ref != project_ref or state.conversation_id not in (
+            None,
+            conversation.id,
+        ):
+            raise ValueError("Label Studio project not found in this conversation")
+        return state
 
     def _state_to_observation(
         self,
@@ -1149,7 +1175,8 @@ class LabelStudioProjectExecutor(
                 f"Label Studio project {state.project_ref} "
                 f"(project_id={state.project_id}) operation={operation} "
                 f"status={state.status} config_version={state.config_version} "
-                f"tasks={state.imported_count}/{state.total_tasks}"
+                f"tasks={state.imported_count}/{state.total_tasks} "
+                f"open_url={self._open_url(state.project_id)}"
             )
             if state.last_error:
                 summary += f" last_error={state.last_error}"

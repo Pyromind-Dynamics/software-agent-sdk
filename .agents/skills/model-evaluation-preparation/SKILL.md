@@ -1,6 +1,6 @@
 ---
 name: model-evaluation-preparation
-description: 仅用于用户明确要求制定实验计划、执行训练或模型改进、开展基模 Init 或规划下一轮实验。新 SFT 请求先读「已有标注的 SFT 首次准备」六步，并行浅查数据目录，验证 Init 后再读规划细节。
+description: 仅用于用户明确要求制定实验计划、执行 Dataset 标注与复核、训练或模型改进、开展基模 Init 或规划下一轮实验。新 SFT 请求先读「已有标注的 SFT 首次准备」六步，并行浅查数据目录，验证 Init 后再读规划细节。
 ---
 
 # 实验准备
@@ -46,6 +46,15 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
    `receipt = json.loads((Path("/workspace/agent-runs") / os.environ["PYROMIND_PREPARATION_CONVERSATION_ID"] / "prepare-init.json").read_bytes())`
    `assert str(receipt["task_id"]) == str(task.task_id), "核对已提交的原任务，勿重投"`
 6. 在上面的同一条 platform 命令内核对 SDK 自动写入的回执。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定时按原 out_id 核对，禁止直接重投。收到已核验回调后核对预测和报告。有 `handoff_to_main` 时，先交回关键结果和文件路径供 Main 分析。否则按任务要求交付。技术路线确定后再按「可审阅计划」保存方案。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。按[基线评测流程](references/baseline-init.md)在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
+
+## Dataset 标注与复核
+
+Prepare 可单独处理无 GT 或缺标数据，无需先启动 Init 或创建训练计划。实验中的补标属于 `dataset` 阶段的 `clean_label`，只处理需要的部分。已有合格数据不要求重新打标。区分待复核的候选和正式训练导出。
+
+- 候选生成用 `data-processing`。用 `sandbox_sample.py` 验证预打标小样，保留稳定 ID、原始媒体及分组清单。独立预打标需要平台全量时使用 `json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["data_preparation"]`，省略训练导出脚本和 `dataset_sample_dir`。保存真实任务号和输出目录，成功后核对 `processed.jsonl`。正式 Dataset 的 task/attempt 回执留给最终导出。
+- 通过 `label-studio` 将 Storage 上的候选 JSONL 和 `source_images` 用字段绑定直接导入。按批次留存来源清单、`project_ref`、配置版本和产物路径。交付 `open_url` 后等待人工反馈。需人审才能继续的计划任务用 `record_plan_task` 记录 `blocked`、`next_action` 和 `evidence_paths`，等待期间不轮询。
+- 用户请求同步或已完成复核时，核对原项目并按[导出标注结果](../label-studio/references/operations.md#导出标注结果)获取复核证据。未决样本留在原项目。按约定范围核验、划分并另存可用标注，保持固定验证集隔离。已有合格文件可直接引用。
+- 恢复等待中的计划任务时，用 `record_plan_task` 将原 attempt 更新为 `in_progress`，重新读取当前任务上下文。需正式导出时用 `data-processing` 的正式 Dataset 流程校验小样、提交并核验产物，再登记完成。
 
 ## 信息是否足够
 

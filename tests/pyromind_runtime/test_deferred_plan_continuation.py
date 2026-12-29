@@ -7,6 +7,7 @@ from pyromind_runtime.application.conversation_runtime import ConversationRuntim
 from pyromind_runtime.application.echomind_notices import ready_plan_continuation
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.preparation import SetIterationPlan
 from pyromind_runtime.domain.snapshot import TaskRunProgress
@@ -262,6 +263,117 @@ async def test_continuation_uses_only_approved_iteration_reward(
     assert case.preparations.project(case.owner) == case.project
 
 
+async def test_completed_round_returns_to_dialogue_once_without_a_user_turn(
+    deferred_plan_case,
+    monkeypatch,
+):
+    case = deferred_plan_case
+    # A complete standalone plan has no placeholder for the next experiment.
+    plan = case.project.plan
+    project = case.project.model_copy(
+        update={
+            "plan": plan.model_copy(
+                update={"stages": tuple(s for s in plan.stages if s.enabled)}
+            ),
+            "route_evidence": "Test the sampling assumption",
+        }
+    )
+
+    async def current_project(*args):
+        return project
+
+    monkeypatch.setattr(case.runtime, "get_project", current_project)
+    queue = case.runtime._queue_deferred_plan_continuation
+    await queue(case.active, case.store)
+    assert not case.store.load_snapshot().experiment_queue
+    case.active.handle = case.active.handle.model_copy(
+        update={"has_dialogue_session": True}
+    )
+    # Re-projecting a completed historical conversation cannot initiate a turn.
+    await queue(case.active, case.store)
+    assert not case.store.load_snapshot().experiment_queue
+    last = case.runs[-1].model_copy(
+        update={
+            "metrics": {"recall": 0.75},
+            "report_input_paths": ("/workspace/results.json",),
+        }
+    )
+    case.runtime._record_execution(
+        case.store,
+        last.model_copy(update={"report_state": "registering"}),
+        invalidate_report=True,
+    )
+    await queue(case.active, case.store)
+    assert not case.store.load_snapshot().experiment_queue
+    case.runtime._record_execution(case.store, last)
+    await case.runtime._publish_artifacts(
+        case.owner.conversation_id, case.active.context
+    )
+    await queue(case.active, case.store)
+    (item,) = case.store.load_snapshot().experiment_queue
+    assert item["kind"] == "iteration_review"
+    assert "recall" not in item["instruction"]
+    # The durable queue owns delivery from here on, including after a restart.
+    case.active.completed_plan_tasks.clear()
+    case.store.append(
+        ProductEvent(
+            type="message.completed",
+            conversation_id=case.owner.conversation_id,
+            task_id="report-handoff:report-prepare_reader",
+            payload={
+                "message_id": "published",
+                "role": "assistant",
+                "project_reply": "Reader scored 75%",
+                "content": [{"type": "text", "text": "Reader scored 75%"}],
+            },
+        )
+    )
+    await case.runtime._dispatch_queued_tasks(case.active, case.store)
+    ((_, notice, _),) = case.adapter.external_task_notifications
+    assert notice.recipient == "dialogue"
+    assert notice.origin == "scheduler"
+    assert notice.visible_text is None
+    assert "Test the sampling assumption" in notice.hidden_text
+    assert (
+        "recall" in notice.hidden_text
+        and "/workspace/results.json" in notice.hidden_text
+    )
+    assert "report-prepare_reader" in notice.hidden_text
+    assert "Reader scored 75%" in notice.hidden_text
+    assert not case.store.load_snapshot().experiment_queue
+    case.store.append(
+        ProductEvent(
+            type="status.changed",
+            conversation_id=case.owner.conversation_id,
+            task_id=notice.task_id,
+            run_id="decision",
+            payload={"status": "idle"},
+        )
+    )
+    await queue(case.active, case.store)
+    assert not case.store.load_snapshot().experiment_queue
+    assert case.preparations.get(case.owner).phase == "active"
+
+
+@pytest.mark.parametrize("blocked", ["pending", "paused", "foreign", "new_attempt"])
+def test_dialogue_review_requires_complete_current_round(deferred_plan_case, blocked):
+    case = deferred_plan_case
+    snapshot = case.store.load_snapshot()
+    runs = list(case.runs)
+    if blocked == "pending":
+        runs.pop()
+    elif blocked == "paused":
+        snapshot = snapshot.model_copy(update={"automatic_turns_suspended": True})
+    elif blocked == "foreign":
+        runs[-1] = runs[-1].model_copy(update={"project_id": "other"})
+    else:
+        runs.append(
+            runs[-1].model_copy(update={"plan_attempt": 2, "state": "waiting_platform"})
+        )
+    snapshot = snapshot.model_copy(update={"experiment_executions": tuple(runs)})
+    assert ready_plan_continuation(snapshot, case.project, review=True) is None
+
+
 async def test_runtime_queues_once_after_last_report_and_dispatches_planning(
     deferred_plan_case,
 ):
@@ -291,10 +403,18 @@ async def test_runtime_queues_once_after_last_report_and_dispatches_planning(
 
 
 @pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize("dialogue", [False, True])
 async def test_pending_or_new_plan_discards_an_old_planning_notification(
-    deferred_plan_case, ready_request, confirm
+    deferred_plan_case, ready_request, confirm, dialogue
 ):
     case = deferred_plan_case
+    case.active.handle = case.active.handle.model_copy(
+        update={"has_dialogue_session": dialogue}
+    )
+    last = case.runs[-1]
+    case.runtime._record_execution(
+        case.store, last.model_copy(update={"run_id": "retry", "plan_attempt": 2})
+    )
     await case.runtime._queue_deferred_plan_continuation(case.active, case.store)
     assert case.store.load_snapshot().experiment_queue
     body = ready_request.model_dump(mode="json")
