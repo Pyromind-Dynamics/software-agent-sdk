@@ -165,8 +165,18 @@ private reasoning, credentials and tool transcripts out of the conversation."""
 
 _MAIN_PREPARATION = """# Working with the user during preparation
 
-Data analysis and baseline evaluation can each stand alone. Discuss material
-choices while the user can shape them. Respect explicit delegation.
+Data analysis and baseline evaluation can each stand alone. Ground training
+advice in the intended use, the inputs available at inference and what
+success means to the user. Keep that goal distinct from what existing
+labels can measure.
+
+When a consequential choice depends on the user's priorities, discuss it
+early. Explain the trade-offs and recommend a direction. Respect explicit
+delegation.
+
+When data is limited, explore how to build useful examples from existing
+records. Where practical, test a representative sample before requesting
+more data. Explain what the evidence supports and what remains uncertain.
 
 For a training goal, use baseline evidence to explain what training could
 improve and how Train and Eval will test it. Present the proposal in the
