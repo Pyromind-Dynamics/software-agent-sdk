@@ -22,7 +22,11 @@ from pyromind_common.platform.preparation import (
     StagingDirectory,
     prepare_pipeline,
 )
-from pyromind_common.platform.recipe import RecipeAsset, compose_recipe
+from pyromind_common.platform.recipe import (
+    RecipeAsset,
+    compose_recipe,
+    read_prepared_dataset_recipe,
+)
 from pyromind_common.platform.scene_options import PipelineOptions
 from pyromind_runtime.application.consolidation_evidence import (
     ConsolidationEvidence,
@@ -51,7 +55,10 @@ from pyromind_runtime.domain.versions import (
     SnapshotSource,
     VersionToolRequest,
 )
-from pyromind_runtime.domain.workflow_execution import DatasetRecipeReceipt
+from pyromind_runtime.domain.workflow_execution import (
+    DATASET_COMMAND_TEMPLATE_MAX_LENGTH,
+    DatasetRecipeReceipt,
+)
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
@@ -123,6 +130,62 @@ def sdk_recipe_factory(tmp_path, monkeypatch):
 @pytest.fixture
 def sdk_recipe_metadata(sdk_recipe_factory):
     return sdk_recipe_factory()
+
+
+async def test_restore_large_dataset_recipe_binds_successful_task_output(
+    sdk_project_runtime, version_runtime, sdk_recipe_metadata
+):
+    runtime, context, project = sdk_project_runtime
+    runtime.versions = version_runtime[0].versions
+    scope = project.conversation_id
+    store = runtime._store(scope)
+    workflow = sdk_recipe_metadata["workflow"]
+    _, config = dataflow_command_node(workflow)
+    # An embedded script occurs in both the declaration and its rendered command.
+    config["command"] = config["command"].replace(
+        "set -eu", "set -eu # " + "x" * 55_000
+    )
+    recipe = read_prepared_dataset_recipe(config["command"])
+    assert recipe is not None and len(recipe.command_template) > 55_000
+    env = await runtime.platform_sdk_context(scope, context)
+    address = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])[0]["out_ids"]
+    await runtime.deliver_external_task_status(
+        scope,
+        task_id="123",
+        status="Succeeded",
+        trusted_platform=True,
+        auto_run=False,
+        correlation=store.resolve_task_correlation(address["data_preparation"]),
+    )
+    assert store.load_snapshot().external_tasks[0].output_dir is None
+    reader = AsyncMock(return_value=materialize_runtime_environment(workflow))
+    archive = SdkWorkflowArchive(
+        reader, runtime.versions, runtime.register_external_task
+    )
+    runtime._sdk_workflow_archive = archive
+    await runtime.get_snapshot(scope, replace(context, cookie="session=owner"))
+    await asyncio.gather(*tuple(archive._workers.values()))
+    task = store.load_snapshot().external_tasks[0]
+    assert task.status == "succeeded" and task.output_dir == recipe.output_directory
+    saved = store.load_workflow_execution_requests()["sdk:123"]
+    assert saved.dataset_recipe and saved.dataset_recipe.command_template == (
+        recipe.command_template
+    )
+    assert not version_runtime[1].submissions
+
+
+def test_dataset_template_limit_is_checked_before_submission(sdk_recipe_metadata):
+    _, config = dataflow_command_node(sdk_recipe_metadata["workflow"])
+    template = sdk_recipe_metadata["dataset_recipe"]["command_template"]
+    pad = "x" * (DATASET_COMMAND_TEMPLATE_MAX_LENGTH - len(template))
+    command = config["command"].replace("set -eu", "set -eu" + pad)
+    recipe = read_prepared_dataset_recipe(command)
+    assert recipe is not None
+    DatasetRecipeReceipt.model_validate(recipe.model_dump())
+    with pytest.raises(ValueError, match="does not match"):
+        read_prepared_dataset_recipe(command + "x")
+    with pytest.raises(ValueError, match="template"):
+        read_prepared_dataset_recipe(command.replace(pad, pad + "x"))
 
 
 @pytest.mark.parametrize(

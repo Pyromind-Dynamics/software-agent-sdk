@@ -5,13 +5,12 @@ from typing import Literal
 from pydantic import Field
 
 from pyromind_common.platform.checkpoint_graph import CHECKPOINT_TRAINER_TYPES
+from pyromind_common.platform.recipe import DATASET_COMMAND_TEMPLATE_MAX_LENGTH
 from pyromind_common.platform.workflow_replay import ReplayBinding
 from pyromind_runtime.domain.base import ContractModel
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.task_correlation import TaskCorrelation
 
-
-DATASET_COMMAND_TEMPLATE_MAX_LENGTH = 20_000
 
 type BatchLabelSource = Literal["dataset", "collection"]
 

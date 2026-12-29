@@ -11,11 +11,14 @@ from pathlib import Path, PurePosixPath
 from string import Formatter
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from pyromind_common.platform.llm_config import LLM_CONFIG_RUNNER
 from pyromind_common.platform.paths import to_agent_storage_path
 from pyromind_common.platform.scene_options import BatchLabelSource
+
+
+DATASET_COMMAND_TEMPLATE_MAX_LENGTH = 64 * 1024
 
 
 class RecipeAsset(BaseModel):
@@ -28,7 +31,9 @@ class RecipeReceipt(BaseModel):
     schema_version: Literal[1] = 1
     source_path: str
     output_directory: str
-    command_template: str
+    command_template: str = Field(
+        min_length=1, max_length=DATASET_COMMAND_TEMPLATE_MAX_LENGTH
+    )
     assets: tuple[RecipeAsset, ...]
     batch_label_source: BatchLabelSource | None = None
     fixed_validation_path: str | None = None
@@ -174,7 +179,16 @@ def read_prepared_dataset_recipe(command: str) -> RecipeReceipt | None:
     try:
         receipt = RecipeReceipt.model_validate_json(metadata)
         rendered = _development_command(receipt)
-    except (AttributeError, IndexError, KeyError, ValueError):
+    except (AttributeError, IndexError, KeyError, ValueError) as exc:
+        if isinstance(exc, ValidationError) and any(
+            error["loc"] == ("command_template",) and error["type"] == "string_too_long"
+            for error in exc.errors(include_input=False)
+        ):
+            raise ValueError(
+                "Dataset command template exceeds "
+                f"{DATASET_COMMAND_TEMPLATE_MAX_LENGTH} characters. "
+                "Move embedded scripts into recipe assets."
+            ) from None
         raise ValueError("Invalid SDK Dataset recipe declaration") from None
     if (
         not newline

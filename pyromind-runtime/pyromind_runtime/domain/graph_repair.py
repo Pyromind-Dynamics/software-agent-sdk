@@ -2,6 +2,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from pyromind_common.platform.recipe import DATASET_COMMAND_TEMPLATE_MAX_LENGTH
 from pyromind_runtime.domain.base import ContractModel
 
 
@@ -11,7 +12,9 @@ GRAPH_REPAIR_PROPOSAL = "graph_repair_proposal"
 class RuntimeGraphRepairChanges(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
-    command_template: str | None = Field(default=None, min_length=1, max_length=20000)
+    command_template: str | None = Field(
+        default=None, min_length=1, max_length=DATASET_COMMAND_TEMPLATE_MAX_LENGTH
+    )
     workflow_bindings: dict[str, str] | None = None
     workflow_templates: dict[str, str] | None = None
     workflow_parameter_updates: dict[str, dict[str, JsonValue]] = Field(

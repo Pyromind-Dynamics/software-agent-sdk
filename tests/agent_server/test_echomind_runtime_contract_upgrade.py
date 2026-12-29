@@ -443,6 +443,25 @@ def test_graph_repair_changes_only_the_selected_stage(tmp_path: Path) -> None:
             },
         }
     )
+    long_command = "x" * 55000
+    repair = RuntimeGraphRepairProposal.model_validate(
+        {
+            **proposal.model_dump(),
+            "node_id": "dataset",
+            "runtime_config": {"command_template": long_command},
+        }
+    )
+    node = repair.repaired_node(previous)
+    assert node.config[node.executor]["command_template"] == long_command
+    with pytest.raises(ProjectLifecycleError, match="20000"):
+        repair.model_copy(update={"node_id": "train"}).repaired_node(previous)
+    with pytest.raises(ValueError, match="65536"):
+        RuntimeGraphRepairProposal.model_validate(
+            {
+                **repair.model_dump(),
+                "runtime_config": {"command_template": "x" * 65537},
+            }
+        )
     with pytest.raises(ProjectLifecycleError, match="different snapshot"):
         service.prepare_repair_debug(
             project=source,

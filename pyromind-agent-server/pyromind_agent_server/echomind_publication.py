@@ -1135,6 +1135,13 @@ def _repair_executor_config(
         raise ProjectLifecycleError(
             "Repair stage has no registered executor configuration"
         )
+    if (
+        node.executor != "dataset_runtime"
+        and len(changes.command_template or "") > 20000
+    ):
+        raise ProjectLifecycleError(
+            "Non-Dataset repair commands cannot exceed 20000 characters"
+        )
     updated = deepcopy(current)
     updated.update(
         changes.model_dump(exclude_none=True, exclude={"workflow_parameter_updates"})
