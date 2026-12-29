@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
-import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import { sensitive } from "./context-folding.js";
+import { isContextBoundary, type ContextMetrics } from "./context-system.js";
+import type { AgentMessage, StreamFn } from "@earendil-works/pi-agent-core";
 import {
-  DEFAULT_COMPACTION_SETTINGS, generateSummaryWithUsage,
+  DEFAULT_COMPACTION_SETTINGS, estimateTokens, generateSummaryWithUsage,
   type AgentSession, type ExtensionAPI, type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 
@@ -37,14 +39,24 @@ export function useSummary(event: SessionBeforeCompactEvent, candidate: SummaryC
 export class IdleSummary {
   private candidate?: SummaryCandidate;
   private active?: AbortController;
-  private lastBoundary?: string;
-  constructor(private readonly budget: number, private readonly apiKey: string,
-    private readonly instructions?: string) {}
+  constructor(
+    private readonly budget: number,
+    private readonly apiKey: string,
+    private readonly metrics: ContextMetrics,
+    private readonly stream: StreamFn,
+    private readonly secrets: string[],
+    private readonly instructions?: string,
+  ) {}
 
   install(pi: ExtensionAPI) {
+    pi.on("before_agent_start", () => this.cancel());
     pi.on("session_before_compact", (event) => {
       this.cancel();
-      if (this.candidate) useSummary(event, this.candidate);
+      const pending = this.candidate;
+      if (!pending) return;
+      this.candidate = undefined;
+      if (useSummary(event, pending)) this.metrics.summaries.reused++;
+      else this.metrics.summaries.rejected++;
     });
     pi.on("session_compact", () => { this.candidate = undefined; });
     pi.on("session_shutdown", () => this.cancel());
@@ -54,30 +66,64 @@ export class IdleSummary {
 
   async prepare(session: AgentSession) {
     const model = session.model;
-    if (this.active || this.candidate || !model ||
-        (session.getContextUsage()?.tokens ?? 0) < this.budget * 0.7) return;
+    if (this.active || !model) return;
+    const settings = session.settingsManager.getCompactionSettings(model);
+    const inputLimit = Math.min(this.budget, model.contextWindow - settings.reserveTokens);
+    if (!settings.enabled || inputLimit <= 0 || (session.getContextUsage()?.tokens ?? 0) < inputLimit * 0.8) return;
     const entries = session.sessionManager.buildSessionProjection().entries;
-    // Keep the newest user turn and all its tool responses in the foreground.
-    const cut = entries.findLastIndex(e => e.messages.some(m => m.role === "user"));
-    if (cut < 1) return;
-    const boundary = entries[cut].sourceEntry.id;
-    if (boundary === this.lastBoundary) return;
     const previous = entries.find(e => e.sourceEntry.type === "compaction" && e.messages.length)?.sourceEntry;
     const history = previous?.type === "compaction" ? previous.summary : undefined;
+    // Pi keeps a token-sized tail and can split its first turn. Leave that
+    // entire turn for Pi, including turns started by scheduler callbacks.
+    let tailTokens = 0;
+    const cut = entries.findLastIndex(({ messages }) => {
+      tailTokens += messages.reduce((n, m) => n + estimateTokens(m), 0);
+      return tailTokens >= settings.keepRecentTokens && messages.some(isContextBoundary);
+    });
+    if (cut < 1) return;
+    const boundary = entries[cut].sourceEntry.id;
     const messages: Preparation["messagesToSummarize"] = entries.slice(0, cut)
-      .filter(e => e.sourceEntry.type !== "compaction").flatMap(e => e.messages);
+      .filter(e => e.sourceEntry.type !== "compaction").flatMap(e => e.messages.filter(m => m.role !== "system"));
     if (messages.length < 4) return;
     const digest = prefixDigest(messages, history);
+    const pending = this.candidate;
+    if (pending && entries.some(e => e.sourceEntry.id === pending.boundary) &&
+        pending.count <= messages.length && prefixDigest(messages.slice(0, pending.count), history) === pending.digest) return;
+    if (pending) this.metrics.summaries.rejected++;
+    this.candidate = undefined;
     const controller = new AbortController();
     this.active = controller;
-    this.lastBoundary = boundary;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]);
+    const stats = this.metrics.summaries;
+    const overBudget = new Error("Idle summary exceeds the input budget");
+    // Measure Pi's actual request before sending it. This includes the previous
+    // summary, serialized messages, system prompt and the chosen summary template.
+    const boundedStream: StreamFn = (requestModel, context, options) => {
+      const tokens = context.messages.reduce((n, m) => n + estimateTokens(m), 0);
+      if (tokens > inputLimit) throw overBudget;
+      return this.stream(requestModel, context, options);
+    };
     try {
-      const result = await generateSummaryWithUsage(messages, model, DEFAULT_COMPACTION_SETTINGS.reserveTokens,
-        this.apiKey, undefined, AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]),
-        this.instructions, history, undefined, session.agent.streamFunction);
-      if (!controller.signal.aborted && result.text.trim()) {
-        this.candidate = { count: messages.length, digest, boundary, summary: result.text };
+      // Match foreground compaction. A large threshold reserve is not an output allowance.
+      const outputReserve = Math.min(settings.reserveTokens, DEFAULT_COMPACTION_SETTINGS.reserveTokens);
+      const result = await generateSummaryWithUsage(messages, model, outputReserve,
+        this.apiKey, undefined, signal,
+        this.instructions ?? "EchoMind handoff. Preserve goals, constraints, approvals, hypothesis status, exact task and attempt IDs, " +
+        "metrics, evidence references including snapshot paths, blockers and open questions. " +
+        "Never infer permission or failure of a research hypothesis from platform behavior. Omit secrets and raw logs.",
+        history, undefined, boundedStream);
+      this.metrics.count("idle", result.usage);
+      signal.throwIfAborted();
+      if (!result.text.trim() || sensitive(result.text, this.secrets)) {
+        stats.rejected++;
+        return;
       }
+      this.candidate = { count: messages.length, digest, boundary, summary: result.text };
+      stats.prepared++;
+    } catch (error) {
+      if (controller.signal.aborted) stats.cancelled++;
+      else if (error === overBudget) stats.rejected++;
+      else { stats.failed++; throw error; }
     } finally {
       this.active = undefined;
     }

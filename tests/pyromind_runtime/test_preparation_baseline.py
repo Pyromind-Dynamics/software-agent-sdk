@@ -1162,6 +1162,7 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
             rescored = await runtime.get_preparation(scope, ctx)
             assert rescored.baseline and rescored.baseline.scoring
             assert rescored.baseline.scoring.status == "completed"
+            assert rescored.baseline.scoring.mean_overall_score == 0.5
             (diff,) = rescored.baseline.scoring.differences
             assert (diff.case_id, diff.reviewed, diff.observed) == ("A", 0.75, 0.5)
             storage[prediction_file] = approved

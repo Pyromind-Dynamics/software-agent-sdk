@@ -29,6 +29,8 @@ import {
 } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import { AgentSandbox } from "./sandbox-agent.js";
+import { isPlanPreflight } from "./session-policy.js";
+import { projectedUsage } from "./project-context.js";
 import {
   createAskUserTool,
   InputWaitRegistry,
@@ -65,6 +67,7 @@ export class PiAgentRuntime {
   private terminalBackend: string | undefined;
   private hasDelegatedRoles = false;
   private queueUserMessages = false;
+  private localToolSearch = false;
   private turnSettlementEnabled = false;
   private userIntervention?: { existingTasks?: Set<string> };
   private normalizer: PiEventNormalizer | undefined;
@@ -211,9 +214,10 @@ export class PiAgentRuntime {
       onSubagentWake: (text) => this.subagentWakeTexts.add(text),
       currentUserCommandId: () => this.latestUserCommandId,
     };
-    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary } =
+    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary, localToolSearch } =
       await createPiSession(params, this.peer, { ...options, relayTool: relay?.tool("platform") });
     this.idleSummary = idleSummary;
+    this.localToolSearch = localToolSearch;
     this.recorder = recorder;
     this.execution = execution;
     this.subagents = subagents;
@@ -252,7 +256,11 @@ export class PiAgentRuntime {
     const publicUpdates = Array.isArray(params.tools) && params.tools.some(tool => isObject(tool) && tool.name === "publish_echomind_update");
     const observe = (session: AgentSession, source: ObservationRecorder) => session.subscribe((event) => {
       // Let the assistant summarize the draft. A completion review cannot confirm it.
-      if (event.type === "agent_start") awaitingPlanConfirmation = false;
+      if (event.type === "agent_start") {
+        awaitingPlanConfirmation = false;
+        // Only Platform owns the pre-summary. A new Main turn preempts it too.
+        if (session === this.main) this.idleSummary?.cancel();
+      }
       if (event.type === "tool_execution_end" && !event.isError &&
           (event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan")) {
         const details = isObject(event.result) ? event.result.details : undefined;
@@ -334,7 +342,7 @@ export class PiAgentRuntime {
           // The session can still point to the preceding assistant during message_end.
           const total = event.type === "message_end" && event.message.role === "assistant"
             ? event.message.usage.totalTokens : 0;
-          const usage = session.getContextUsage();
+          const usage = projectedUsage(session, source);
           if (usage) translated.payload.context_usage = {
             context_window: usage.contextWindow,
             tokens: translated.kind === "context_compaction.updated" ? null : total > 0 ? total : usage.tokens,
@@ -540,12 +548,14 @@ export class PiAgentRuntime {
     session.agent.finishTurn = async (turn, signal) => {
       const decision = await finishTurn?.(turn, signal) ?? undefined;
       if (decision?.action === "end" || signal?.aborted) return decision;
-      if (!await this.waitingForExternalTask(signal)) return decision;
+      const pending = await this.externalTaskWait(signal);
+      if (!pending) return decision;
       if (this.userIntervention && session.agent.peekQueuedMessages().some(message => message.role === "user")) {
         this.userIntervention = {};
         return decision;
       }
-      if (!this.cancelling && !this.executionSuspended && !signal?.aborted) {
+      if (!pending.queued && !this.cancelling && !this.executionSuspended && !signal?.aborted &&
+          !this.interruptions.length && !this.relay?.pending && !session.agent.peekQueuedMessages().length) {
         void this.idleSummary?.prepare(session).catch(() => this.recorder?.gap("idle_summary_failed"));
       }
       return { action: "end" };
@@ -804,8 +814,10 @@ export class PiAgentRuntime {
       if (typeof key !== "string" || !known.has(key)) return "submission_unknown";
     }
     const readonlyTools = new Set(["read", "grep", "find", "ls", "sdk_query", "sdk_describe", "get_echomind_status", "read_echomind_report"]);
+    // A session-local catalog lookup can be repeated under the restored grant.
     const missing = [...calls].filter(([id]) => !results.has(id));
-    if (missing.some(([,call]) => !readonlyTools.has(call.name))) return "submission_unknown";
+    if (missing.some(([, call]) => !readonlyTools.has(call.name) &&
+        !(this.localToolSearch && call.owner === platform && call.name === "tool_search"))) return "submission_unknown";
     const marker = entries[0].entry;
     const notification = marker?.type === "custom" && isObject(marker.data) && typeof marker.data.notification === "string"
       ? marker.data.notification : undefined;
@@ -848,8 +860,13 @@ export class PiAgentRuntime {
       isObject(e.data) && e.data.runId === notification) : undefined;
     const info = source?.type === "custom" && isObject(source.data) && isObject(source.data.message)
       && isObject(source.data.message.details) ? source.data.message.details : {};
+    // A delivered user follow-up can also narrow a turn to preflight. Keep
+    // notification scopes intact and never duplicate prompt text in metadata.
+    const planPreflight = !notification && commands.some(c =>
+      Array.isArray(c.content) && isPlanPreflight(parsePromptContent(c.content).text));
     const details: JsonObject = {
       ...info, recovery_id: recoveryId, root_run_id: rootId, ...(taskId ? {task_id:taskId} : {}),
+      ...(planPreflight && { plan_preflight: true }),
     };
     session.sessionManager.appendCustomEntry("pyromind.resume", {runId, recoveryId, rootId});
     this.normalizer = new PiEventNormalizer(this.sessionId!,runId,this.pendingCommandIds,this.storageUrls, taskId, details.public_project_reply === true);

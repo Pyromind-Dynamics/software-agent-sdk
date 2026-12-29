@@ -4,6 +4,7 @@ import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { createMainSessionParams, createPiSession, modelRetrySettings } from "../src/pi-session.js";
+import { ToolSnapshots } from "../src/tool-output.js";
 import { AgentSandbox } from "../src/sandbox-agent.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { fixture, frame, text } from "./fixtures/no-spin.js";
@@ -28,6 +29,30 @@ test("native compaction uses the session's own retention instructions", async t 
       assert.equal(guidance.includes("Keep hypotheses"), hint === "Keep hypotheses");
     } finally { session.dispose(); }
   }
+});
+
+test("platform idle compaction honors its own instructions and retains a recent relay handoff", async t => {
+  const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Summary."));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const params = {
+    ...config, project_dialogue: true, await_external_tasks: true, tool_allowlist: ["read"],
+    session_relay: { system_prompt: "Explore", tool_allowlist: ["read"], skill_allowlist: [],
+      compaction_instructions: "Keep hypotheses", execution_compaction_instructions: "Keep receipts" },
+  };
+  const { session, idleSummary } = await createPiSession(params, peer);
+  t.after(() => session.dispose());
+  assert.ok(idleSummary);
+  const log = session.sessionManager;
+  for (let i = 0; i < 4; i++) log.appendMessage({ role: "user", content: "Earlier input " + i, timestamp: i });
+  const keep = session.settingsManager.getCompactionKeepRecentTokens(session.model);
+  log.appendCustomMessageEntry("pyromind.handoff", "Recent delegation".padEnd(keep * 4), false);
+  t.mock.method(session, "getContextUsage", () => ({ tokens: 85_000, contextWindow: 128_000, percent: 66 }));
+  await idleSummary.prepare(session);
+  assert.equal(requests.length, 1);
+  const prompt = JSON.stringify(requests[0].messages);
+  assert.match(prompt, /Keep receipts/);
+  assert.match(prompt, /Earlier input 3/);
+  assert.doesNotMatch(prompt, /Keep hypotheses|Recent delegation|EchoMind handoff/);
 });
 
 test("a split turn updates the previous summary without losing recent tool receipts", async t => {
@@ -83,8 +108,13 @@ test("relay sessions keep separate histories, callback permissions and terminal 
     session_relay: { system_prompt: "ANALYSIS_ONLY", tool_allowlist: ["read", "terminal"], skill_allowlist: [] },
   };
   const calls: string[] = [];
-  t.mock.method(peer, "request", async (method: string) => {
+  const views: string[] = [];
+  t.mock.method(peer, "request", async (method: string, args: { view: string }) => {
     calls.push(method);
+    if (method === "project.memory") {
+      views.push(args.view);
+      return "PRIVATE_MEMORY_" + args.view;
+    }
     if (method === "permission.check") return { allow: true };
     if (method === "sandbox.ensure") return {
       sandbox_type: "agent", sandbox_id: "test", base_url: "https://example.invalid",
@@ -123,6 +153,25 @@ test("relay sessions keep separate histories, callback permissions and terminal 
     assert.equal(result.details.resultCategory, "success");
     assert.deepEqual(calls, ["permission.check", "sandbox.ensure"]);
     assert.match(executor.session.getToolDefinition("terminal")!.description, /prepare-init/);
+    const snapshot = await new ToolSnapshots(root).save("Private platform output");
+    const read = (side: typeof analyst) => side.session.getToolDefinition("read")!.execute(
+      "lookup", { path: snapshot }, undefined, undefined, side.session.extensionRunner.createContext());
+    assert.match(JSON.stringify(await read(executor)), /Private platform output/);
+    await assert.rejects(read(analyst), /Cannot read tool output/);
+    for (const [customType, details, expected] of [
+      ["pyromind.handoff", {}, "execution"],
+      ["pyromind.handoff", { plan_preflight: true }, "decision"],
+      ["pyromind.context_delta", {}, "execution"],
+      ["pyromind.recovery", { plan_preflight: true }, "decision"],
+    ] as const) {
+      const current = "DELEGATION_" + views.length;
+      await executor.session.sendCustomMessage({ customType, display: false, content: current, details }, { triggerTurn: true });
+      const input = JSON.stringify(requests.at(-1).messages);
+      assert.equal(views.at(-1), expected);
+      assert(input.includes("PRIVATE_MEMORY_" + expected));
+      assert(input.indexOf("PRIVATE_MEMORY_") < input.indexOf(current));
+    }
+    assert.deepEqual(views, ["execution", "decision", "execution", "decision"]);
     for (const details of [{ kind: "preparation_evidence" }, { kind: "workflow_run", stage_kind: "train" },
       { kind: "evaluation", stage_kind: "eval" }]) {
       await executor.session.sendCustomMessage({
@@ -131,13 +180,16 @@ test("relay sessions keep separate histories, callback permissions and terminal 
       assert.deepEqual(executor.session.getActiveToolNames().sort(), ["handoff_to_main", "read", "terminal"]);
       assert.doesNotMatch(JSON.stringify(requests.at(-1)), /ANALYSIS_ONLY|User data/);
     }
+    assert.equal(views.length, 7);
+    assert.doesNotMatch(JSON.stringify(executor.session.sessionManager.getEntries()), /PRIVATE_MEMORY_/);
   } finally { await close(executor); await close(analyst); }
+  calls.length = 0;
   const restored = await createPiSession(main, peer, options("handoff_to_platform"));
   try {
     await restored.session.prompt("Continue");
     const resumed = JSON.stringify(requests.at(-1).messages);
     assert.match(resumed, /User data/);
-    assert.doesNotMatch(resumed, /Private callback/);
+    assert.doesNotMatch(resumed, /Private callback|PRIVATE_MEMORY_|DELEGATION_/);
     assert.ok(!calls.includes("project.memory"));
   } finally { await close(restored); }
 });

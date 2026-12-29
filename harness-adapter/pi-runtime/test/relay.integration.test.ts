@@ -96,6 +96,46 @@ async function pair(t: TestContext, next: (step: number, response: ServerRespons
   };
 }
 
+test("Main delivers a reply when old assistants retained after compaction lack usage", async t => {
+  const f = await pair(t, (_, response) => text(response, "[[echomind:reply]]Still active."));
+  const log = f.sessions.main.sessionManager;
+  const tail = log.appendMessage({
+    role: "assistant", content: [{ type: "text", text: "Legacy turn" }], stopReason: "stop", timestamp: 1,
+  } as import("@earendil-works/pi-ai").AssistantMessage);
+  log.appendCompaction("Earlier context", tail, 100_000);
+  await f.prompt("continue", "Continue.");
+  await f.settled(1);
+  assert.ok(f.events.some(e => e.kind === "message.completed" && e.payload.preparation_reply === "Still active."));
+  assert.equal((f.events.find(e => e.kind === "run.finished")?.payload.outcome as JsonObject).status, "completed");
+});
+
+test("a user turn in Main cancels Platform's pending idle summary", async t => {
+  let background: ServerResponse | undefined;
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Run baseline" });
+    if (step === 2) return call(response, "terminal", { command: "init" });
+    if (step === 3) { background = response; return; }
+    text(response, "[[echomind:reply]]No further training.");
+  });
+  const platform = f.sessions.session;
+  for (let i = 0; i < 4; i++) {
+    platform.sessionManager.appendMessage({ role: "user", content: "Private execution " + i, timestamp: i });
+  }
+  const keep = platform.settingsManager.getCompactionKeepRecentTokens(platform.model);
+  platform.sessionManager.appendCustomMessageEntry("pyromind.handoff", "Recent delegation".padEnd(4 * keep), false);
+  t.mock.method(platform, "getContextUsage", () => ({ tokens: 85_000, contextWindow: 128_000, percent: 66 }));
+  await f.prompt("request", "Study the baseline");
+  await f.settled(1);
+  await eventually(() => !!background);
+  assert.match(f.turns[2], /Private execution 3/);
+  assert.doesNotMatch(f.turns[2], /Recent delegation|PRIVATE_SDK_LOG/);
+  await f.prompt("limit", "No further training.");
+  await f.settled(2);
+  await eventually(() => !!background?.destroyed);
+  assert.doesNotMatch(f.turns[3], /Private execution|PRIVATE_SDK_LOG/);
+  assert.deepEqual(f.jobs, ["init"]);
+});
+
 test("a delegated Init yields for Studio, returns to Main once, and survives phase restart", async t => {
   const f = await pair(t, (step, response) => {
     if (step === 1) return call(response, "handoff_to_platform", { objective: "Run baseline" }, "[[echomind:reply]]Compare recall.");

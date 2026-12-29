@@ -137,9 +137,13 @@ def verify_baseline(
             measured = definition.get("measured_input_tokens")
             if type(measured) is int and measured > 0:
                 peak = measured
+    mean = report.get("mean_overall_score")
     return baseline.model_copy(
         update={
             "status": "completed",
+            "mean_overall_score": mean
+            if type(mean) in (float, int) and math.isfinite(mean)
+            else None,
             "measured_input_tokens": peak,
             "measured_thinking": template.get("enable_thinking") if peak else None,
             "predictions_sha256": digest,
@@ -477,7 +481,11 @@ def verify_baseline_score(
                 )
             )
     return score.model_copy(
-        update={"status": "completed", "differences": tuple(differences)}
+        update={
+            "status": "completed",
+            "differences": tuple(differences),
+            "mean_overall_score": statistics.mean(scores.values()) if scores else None,
+        }
     )
 
 
@@ -893,6 +901,7 @@ def verify_iteration_init(
         status="completed",
         reward_directory=reward.snapshot.storage_ref,
         reward_manifest_sha256=reward.manifest_digest,
+        mean_overall_score=metrics["mean_overall_score"],
         metrics_sha256=hashlib.sha256(metrics_bytes).hexdigest(),
     )
     # Keep large validation splits in Storage rather than in every plan revision.
@@ -1205,7 +1214,12 @@ def import_init_receipt(
         if score_task == task_id or reward.cluster != cluster:
             raise ValueError("Rescoring awaits its own successful Studio callback")
         score = receipt_score(score_receipt, baseline, reward, conversation_id)
-        if baseline.scoring == score.model_copy(update={"status": "completed"}):
+        if baseline.scoring and baseline.scoring == score.model_copy(
+            update={
+                "status": "completed",
+                "mean_overall_score": baseline.scoring.mean_overall_score,
+            }
+        ):
             return state
         score = verify_baseline_score(baseline, score, storage)
         state = state.model_copy(

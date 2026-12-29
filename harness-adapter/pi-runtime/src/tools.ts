@@ -38,6 +38,7 @@ import {
   type ResourceLimitsConfig,
 } from "./workspace-sandbox.js";
 import {
+  privatePiDirectory,
   WorkspaceAccessPolicy,
   type WorkspacePathOperation,
 } from "./workspace-policy.js";
@@ -47,6 +48,9 @@ import { createTerminalTool, type TerminalEnvironmentProvider } from "./terminal
 import { platformSdkNetworkDomains, platformSdkReadRoots } from "./sdk-environment.js";
 import { bounded } from "./terminal-channel.js";
 
+// Capture the short host temp path before Platform selects its conversation
+// directory. Main must not initialize bridge sockets under Platform's logs.
+const runtimeTmp = join(tmpdir(), "pi-terminal");
 const OMITTED_IMAGE_TEXT = "[Image omitted: Pi only accepts inline base64 image data.]";
 const SANDBOX_READ_PATH_SCOPE =
   "Use /workspace/<path> for user Storage and public_data/<path> for conversation files. Storage is writable. Configured skill directories and knowledge are read-only; .agents/skills/ and knowledge/ address their configured resource directories.";
@@ -120,20 +124,18 @@ export async function createTools(
     return createSandboxTools(peer, workspaceRoot, businessTools, options);
   }
   const { skillsDirectory } = options;
-  const verificationRoot = join(workspaceRoot, "pi", "genome-verification");
-  await mkdir(verificationRoot, { recursive: true });
+  const verificationRoot = await privatePiDirectory(workspaceRoot, "genome-verification");
   const policy = await WorkspaceAccessPolicy.create({
     workspaceRoot,
+    workspaceOnly: options.workspaceOnly,
     readOnlyRoots: [...skillRoots.map((root) => root.path), verificationRoot],
     skillsDirectory,
     knowledgeRoot,
   });
-  // Keep this binding explicit: the sandbox switches the process temp directory
-  // to the conversation-scoped terminal output directory after initialization.
-  const { terminalTempRoot: terminalOutputTemp } = policy;
-  // Keep the runtime temp path short: the sandbox's Unix bridge sockets must
-  // stay under the 108-char sun_path limit even with long conversation ids.
-  const runtimeTmp = join(tmpdir(), "pi-terminal");
+  // Native overflow uses the process tmpdir. After Main attaches, stage logs
+  // outside both terminals' roots until outputPreview copies each to its owner.
+  const terminalOutputTemp = options.workspaceOnly
+    ? await privatePiDirectory(policy.workspaceRoot, "relay-staging") : policy.terminalTempRoot;
   mkdirSync(runtimeTmp, { recursive: true, mode: 0o700 });
   process.env.TMPDIR = runtimeTmp;
   process.env.TMP = runtimeTmp;
@@ -602,7 +604,7 @@ function preparePlanArguments(args: unknown): unknown {
   const plan = isRecord(decoded.plan) ? { ...decoded.plan } : {};
   for (const key of [
     "goal", "constraints", "resources", "stages", "stage_executions", "tasks",
-    "edges", "conclusions", "next_steps", "blockers", "status",
+    "edges", "conclusions", "hypotheses", "open_questions", "next_steps", "blockers", "status",
   ]) {
     if (!(key in outer)) continue;
     if (key in plan) return decoded;
@@ -695,8 +697,7 @@ export async function safePath(
   const skills = (typeof skillRoots === "string"
     ? [{ name: "skill", path: skillRoots }]
     : skillRoots);
-  const verificationRoot = join(workspaceRoot, "pi", "genome-verification");
-  await mkdir(verificationRoot, { recursive: true });
+  const verificationRoot = await privatePiDirectory(workspaceRoot, "genome-verification");
   const policy = await WorkspaceAccessPolicy.create({
     workspaceRoot,
     readOnlyRoots: skills.map((root) => root.path),

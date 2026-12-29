@@ -25,6 +25,7 @@ from pyromind_runtime.domain.commands import (
 )
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
+from pyromind_runtime.domain.experiment_plans import ResearchHypothesis
 from pyromind_runtime.domain.preparation import (
     BaselineInputs,
     BaselineScore,
@@ -250,7 +251,13 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
     store, owner, policy = preparation_setup
     context = RequestContext(user_id=owner.user_id, profile_id=owner.profile_id)
     if encoded_plan:
-        plan = ready_request.plan.model_copy(update={"goal": "x" * (1024 * 1024)})
+        plan = ready_request.plan.model_copy(
+            update={
+                "goal": "x" * (1024 * 1024),
+                "hypotheses": (ResearchHypothesis(claim="Imbalanced labels"),),
+                "open_questions": ("Is recall stable?",),
+            }
+        )
         ready_request = ready_request.model_copy(update={"plan": plan})
     captured = []
     request_started, release = asyncio.Event(), asyncio.Event()
@@ -273,6 +280,9 @@ async def test_single_plan_tool_after_question_and_stale_model_request(
             await release.wait()
             arguments = ready_request.model_dump(mode="json")
             if encoded_plan:
+                # A provider may serialize the plan and lift optional fields.
+                for key in ("hypotheses", "open_questions"):
+                    arguments[key] = arguments["plan"].pop(key)
                 arguments["plan"] = json.dumps(arguments["plan"])
             return stream("set_preparation_plan", arguments, "plan-first")
         if concurrent_edit and len(captured) == 3:

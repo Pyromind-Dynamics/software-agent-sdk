@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { copyFile, lstat, mkdir, open, realpath, writeFile } from "node:fs/promises";
+import { copyFile, lstat, open, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -11,21 +11,21 @@ import { createRetrievalTools } from "./retrieval-tools.js";
 import { SandboxReadMirror } from "./sandbox-paths.js";
 import { redactSignedUrls } from "./subagent-display.js";
 import type { ExecutionAccess } from "./workflow-execution.js";
+import { privatePiDirectory } from "./workspace-policy.js";
 
+// Keep virtual paths stable in transcripts. Resolve them against the current
+// session's own directory, even for an exact reference supplied by the model.
+export type OutputWorkspace = string | { workspaceRoot: string; workspaceOnly: boolean };
 const DIRECTORY = "pi/terminal-output";
 const OUTPUT = /^pi\/terminal-output\/(?:pi-bash-[0-9a-f]{16}\.log|business-tool-[0-9a-f]{64}\.txt)$/;
 const MAX_BYTES = 6 * 1024;
 const MAX_LINES = 80;
 const HALF = { maxBytes: MAX_BYTES / 2, maxLines: MAX_LINES / 2 };
 
-async function outputDirectory(workspace: string) {
-  const root = join(await realpath(workspace), DIRECTORY);
-  const parent = dirname(root);
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  if (await realpath(parent) !== parent) throw new Error("Invalid session directory");
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  if (await realpath(root) !== root) throw new Error("Invalid tool output directory");
-  return root;
+async function outputDirectory(workspace: OutputWorkspace) {
+  const { workspaceRoot, workspaceOnly } = typeof workspace === "string"
+    ? { workspaceRoot: workspace, workspaceOnly: false } : workspace;
+  return privatePiDirectory(workspaceRoot, workspaceOnly ? "main-terminal-output" : "terminal-output");
 }
 
 // Page the log without buffering the whole file. A single long JSON line can
@@ -64,9 +64,10 @@ async function readPage(file: string, offset: number, limit: number, signal?: Ab
 // Only these exact session-local files are readable on the runner. Regular
 // paths continue through the existing sandbox or local workspace policy.
 export function withOutputReads(
-  tool: AgentTool, workspace: string, access: ExecutionAccess, aliases?: ReadonlyMap<string, string>,
+  tool: AgentTool, workspace: OutputWorkspace, access: ExecutionAccess, aliases?: ReadonlyMap<string, string>,
 ): AgentTool {
   if (tool.name !== "read" && tool.name !== "grep") return tool;
+  const checked = new Map<string, string>();
   return { ...tool, async execute(id, args, signal, update) {
     const path = isRecord(args) && typeof args.path === "string" ? args.path : "";
     const target = aliases?.get(path) ?? path;
@@ -74,7 +75,15 @@ export function withOutputReads(
     try {
       const root = await outputDirectory(workspace);
       const file = join(root, basename(target));
-      if (!(await lstat(file)).isFile()) throw new Error("Invalid output");
+      const info = await lstat(file, { bigint: true });
+      if (!info.isFile()) throw new Error("Invalid output");
+      const version = info.ino + ":" + info.ctimeNs;
+      if (basename(file).startsWith("business-tool-") && checked.get(target) !== version) {
+        const digest = createHash("sha256");
+        for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
+        if (basename(file) !== "business-tool-" + digest.digest("hex") + ".txt") throw new Error("Changed snapshot");
+        checked.set(target, version);
+      }
       if (tool.name === "read") {
         const { offset = 1, limit = MAX_LINES } = args as { offset?: number; limit?: number };
         const text = await readPage(file, offset, limit, signal);
@@ -110,16 +119,43 @@ function receipt(text: string) {
   } catch { return ""; }
 }
 
+function outputPath(text: string) {
+  return DIRECTORY + "/business-tool-" + createHash("sha256").update(text).digest("hex") + ".txt";
+}
+
 async function saveText(root: string, text: string) {
-  const hash = createHash("sha256").update(text).digest("hex");
-  const name = "business-tool-" + hash + ".txt";
-  const path = join(root, name);
+  const ref = outputPath(text);
+  const path = join(root, basename(ref));
   try {
     await writeFile(path, text, { flag: "wx", mode: 0o600 });
   } catch (error) {
     if (!isRecord(error) || error.code !== "EEXIST" || !(await lstat(path)).isFile()) throw error;
   }
-  return DIRECTORY + "/" + name;
+  return ref;
+}
+
+// Only reuse a verified snapshot while its file identity and change time match.
+export class ToolSnapshots {
+  private readonly verified = new Map<string, string>();
+
+  constructor(private readonly workspace: OutputWorkspace) {}
+
+  async save(text: string): Promise<string> {
+    const root = await outputDirectory(this.workspace);
+    const path = outputPath(text);
+    const file = join(root, basename(path));
+    const cached = this.verified.get(path);
+    if (!cached) await saveText(root, text);
+    const info = await lstat(file, { bigint: true });
+    const version = info.ino + ":" + info.ctimeNs;
+    if (cached !== version) {
+      if (!info.isFile() || Number(info.size) !== Buffer.byteLength(text) || await readFile(file, "utf8") !== text) {
+        throw new Error("Tool snapshot does not match the returned text");
+      }
+      this.verified.set(path, version);
+    }
+    return path;
+  }
 }
 
 // Pi already streams large terminal results to a private temp file. Do not
@@ -158,7 +194,7 @@ function modelReference(text: string, aliases: Map<string, string>) {
 }
 
 export function outputPreview(
-  workspace: string, secrets: string[], customTools: string[], aliases?: Map<string, string>,
+  workspace: OutputWorkspace, secrets: string[], customTools: string[], aliases?: Map<string, string>,
 ): ExtensionFactory {
   const eligible = new Set(["terminal", "grep", "find", "ls", "inspect_inputs", ...customTools]);
   // Explicit file reads are already paged. Keep download links intact and out of spill files.

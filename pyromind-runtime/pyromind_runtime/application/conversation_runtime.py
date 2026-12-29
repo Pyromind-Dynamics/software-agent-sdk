@@ -270,6 +270,7 @@ from pyromind_runtime.application.preparation_baseline import (
 )
 from pyromind_runtime.application.project_assets import project_assets
 from pyromind_runtime.application.project_memory import (
+    ContextView,
     active_plan_status,
     render_project_memory,
 )
@@ -1938,7 +1939,11 @@ class ConversationRuntime:
         return await self._plan_io(self._preparations.store.get, owner)
 
     async def project_memory(
-        self, conversation_id: str, context: RequestContext
+        self,
+        conversation_id: str,
+        context: RequestContext,
+        *,
+        view: ContextView = "decision",
     ) -> str:
         """Use existing records, including the approved plan while a draft waits."""
         if context.profile_id != MANAGER_PROFILE:
@@ -1958,14 +1963,36 @@ class ConversationRuntime:
             if linked.metadata_path.is_file():
                 linked.authorize(context.user_id, CHAT_PROFILE)
                 chat = await asyncio.to_thread(linked.load_snapshot)
-        runs = {}
-        if project:
-            runs = {
-                task.id: self._plan_attempt(snapshot, project, task.id)
-                for task in project.plan.tasks
-                if task.id not in project.superseded_task_ids
-            }
-        return render_project_memory(plan, snapshot, chat, runs)
+
+        def render() -> str:
+            runs = self._project_memory_attempts(snapshot, project) if project else {}
+            return render_project_memory(plan, snapshot, chat, runs, view)
+
+        return await asyncio.to_thread(render)
+
+    @staticmethod
+    def _project_memory_attempts(
+        snapshot: ConversationSnapshot, project: ProjectView
+    ) -> dict[str, ExperimentExecutionView | None]:
+        superseded = set(project.superseded_task_ids)
+        latest: dict[str, ExperimentExecutionView | None] = {
+            task.id: None for task in project.plan.tasks if task.id not in superseded
+        }
+        for run in snapshot.experiment_executions or ():
+            if (
+                run.project_id != project.project_id
+                or run.plan_sequence != project.plan_sequence
+                or run.role_id != "main"
+                or run.task_id not in latest
+            ):
+                continue
+            previous = latest[run.task_id]
+            # Match _plan_attempt: missing attempts count as one and the first tie wins.
+            if previous is None or (run.plan_attempt or 1) > (
+                previous.plan_attempt or 1
+            ):
+                latest[run.task_id] = run
+        return latest
 
     async def _activate_development_policy(
         self,
@@ -3852,10 +3879,22 @@ class ConversationRuntime:
         entry = preparation.entry_task
         if not preparation.policy.allowed_roles:
             entry = entry.model_copy(update={"role_id": "main"})
+        task = next((t for t in project.plan.tasks if t.id == entry.request_id), None)
         data: JsonObject = {
-            "plan": project.plan.model_dump(mode="json"),
+            "project_id": project.project_id,
+            "plan_sequence": project.plan_sequence,
+            "goal": project.plan.goal,
+            "constraints": list(project.plan.constraints),
             "entry_task": entry.model_dump(mode="json"),
         }
+        if task:
+            resources = {item.resource_id for item in task.inputs}
+            data["task"] = task.model_dump(mode="json")
+            data["resources"] = [
+                r.model_dump(mode="json")
+                for r in project.plan.resources
+                if r.id in resources
+            ]
         if baseline := project.baseline:
             evidence = baseline.model_dump(mode="json", exclude={"sample_ids"})
             if baseline.sample_ids:
@@ -3871,7 +3910,7 @@ class ConversationRuntime:
             data["route_evidence"] = project.route_evidence
         if project.reward_bundle:
             data["reward_studio_entry"] = project.reward_bundle.studio_entry
-            data["reward_bundle"] = project.reward_bundle.model_dump(mode="json")
+            data["reward_approval_id"] = project.reward_bundle.approval_id
         if not preparation.policy.allowed_roles:
             self._record_execution(
                 store,
@@ -3902,8 +3941,7 @@ class ConversationRuntime:
             "project_start",
             f"The Project is active. {active_plan_status(project)} "
             f"{action} within the current scope. "
-            f"{plan_evidence_instruction(project)}"
-            "Reuse existing submissions on recovery.\n"
+            f"{plan_evidence_instruction(project, entry.request_id)}\n"
             + json.dumps(data, ensure_ascii=False),
             origin_turn_id=origin_turn_id,
             stage_kind=next(
@@ -10949,11 +10987,8 @@ class ConversationRuntime:
                 command,
                 "project_continue",
                 "Execute the approved task with its verified inputs. "
-                "Check existing receipts before submitting. "
-                "Record outputs and evidence for the report agent. "
-                f"Execute attempt {attempt}. "
-                "Continue independently of report delivery. "
-                f"{plan_evidence_instruction(project)}\n"
+                f"Execute attempt {attempt} independently of report delivery. "
+                f"{plan_evidence_instruction(project, task.id)}\n"
                 + json.dumps(
                     {"task": task.model_dump(mode="json"), "inputs": inputs},
                     ensure_ascii=False,
@@ -11086,9 +11121,7 @@ class ConversationRuntime:
             next_id,
             "project_continue",
             "Continue the already confirmed Project with this task only. "
-            "Use its inputs and accepted scope. Check existing platform receipts "
-            "before submitting. "
-            f"{plan_evidence_instruction(project)}"
+            f"{plan_evidence_instruction(project, task.id)}"
             "Pause if additional authorization is required.\n"
             + json.dumps(payload, ensure_ascii=False),
             origin_turn_id=self._project_start_origin(project, snapshot),
@@ -11577,26 +11610,11 @@ class ConversationRuntime:
             )
         elif status in {"failed", "stopped", "terminated"} and not blocks_origin_turn:
             facts["retry_instruction"] = (
-                "The scheduler can dispatch a pending next attempt of this failed "
-                "task. Use record_plan_task when available to increment attempt "
-                "with business_status=in_progress. It clears prior platform IDs and "
-                "outputs for the new attempt. Record the repair in next_action. "
-                "Keep the failed attempt's history and use a new out_id. "
-                "For a failed combined Dataset platform workflow, use any local "
-                "export only to verify the repair. Prepare a replacement Dataset "
-                "attempt and wait for platform success before starting dependent work. "
-                "Validate and submit the corrected attempt in this turn without "
-                "another user approval. Record the attempt before the next "
-                "terminal call so its task association reflects the ledger. "
-                "Do not wait for a scheduled turn or treat stale association "
-                "metadata as a submission permission decision. "
-                "If the fix requires rerunning a previously successful upstream task, "
-                "keep its task receipt and record why the output cannot be reused. "
-                "Describe the corrected inputs and get any new scope or resource "
-                "approval required by the plan. Use the supported business_status "
-                "values pending, in_progress, blocked, completed, or failed, and "
-                "record the attempt number in attempt. Report the action actually "
-                "queued, submitted, or still needed from the user."
+                "Honor cancellation. Verify the failed attempt and its inputs. "
+                "For an authorized repair, record the next attempt as in_progress "
+                "before resubmission with a new out_id. Reuse successful upstream "
+                "work. Dataset repairs still require Studio success. Pause if scope "
+                "or resources need approval."
             )
         elif (
             auto_run

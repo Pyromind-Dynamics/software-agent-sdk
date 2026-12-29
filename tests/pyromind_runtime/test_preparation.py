@@ -684,6 +684,9 @@ async def test_runtime_snapshot_restore_and_project_notification(
         assert notification.kind == "project_start"
         assert "The user approved" not in notification.hidden_text
         assert "The Project is active." in notification.hidden_text
+        assert "runtime.tasks" not in notification.hidden_text
+        assert "entry_task" in notification.hidden_text
+        assert '"plan":' not in notification.hidden_text
         assert "workflowPLAN.json" in notification.hidden_text
         assert (
             "held-out" in notification.hidden_text

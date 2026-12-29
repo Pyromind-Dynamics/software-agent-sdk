@@ -48,7 +48,9 @@ def test_evaluator_field_whitelist_keeps_operator_fields_separate():
         if line.startswith("| `field_equals` |")
     )
 
-    assert "字段白名单逐项检查" in skill_text
+    submission = "references/evaluation-submission.md"
+    assert f"]({submission})" in skill_text
+    assert "字段白名单逐项检查" in (SKILL_ROOT / submission).read_text()
     assert "`prediction_path`" in field_equals_row
     assert "`reference_path`" in field_equals_row
     assert "`case_sensitive`" in field_equals_row

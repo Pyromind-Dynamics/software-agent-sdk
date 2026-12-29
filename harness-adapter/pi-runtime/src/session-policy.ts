@@ -1,7 +1,9 @@
 import { realpathSync } from "node:fs";
 import { basename, isAbsolute, resolve } from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { getCurrentTools, getToolStateChanges, toToolDeclaration } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExecutionCatalog } from "./context-system.js";
 import type { ObservationRecorder } from "./observability/recorder.js";
 import { isRecord } from "./protocol.js";
 import { inside } from "./workspace-policy.js";
@@ -82,13 +84,19 @@ export function capabilityCeiling(
   allowed: string[] | undefined, echomind = false, recorder?: ObservationRecorder,
   catalog: "legacy" | "shadow" | "focused" = "legacy",
   relayTool?: string,
+  search?: ExecutionCatalog,
 ) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
     const ceiling = new Set(allowed);
+    search?.install(pi);
     let active = ceiling;
     let scope: keyof typeof scopes | undefined;
-    const activate = (next?: keyof typeof scopes, trigger?: unknown) => {
+    const canPreview = (echomind || catalog === "focused") && ceiling.has("plan_validate") &&
+      (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan"));
+    let initialUser = false;
+    let steered = false;
+    const activate = (next?: keyof typeof scopes, trigger?: unknown, within?: Set<string>) => {
       scope = next;
       active = scope ? new Set(scopes[scope].filter(name => ceiling.has(name))) : new Set(ceiling);
       // A read-only delivery or restricted repair cannot transfer control
@@ -112,7 +120,11 @@ export function capabilityCeiling(
         }
       }
       const available = pi.getAllTools().map(tool => tool.name).filter(name => ceiling.has(name));
-      const enabled = available.filter(name => active.has(name));
+      if (search && !frozenScope(scope) && ceiling.has("tool_search")) active.add("tool_search");
+      if (within) active = new Set([...active].filter(name => within.has(name)));
+      const eligible = available.filter(name => active.has(name));
+      const enabled = search && active.has("tool_search") ? search.reset(eligible) : eligible;
+      if (search && !active.has("tool_search")) search.reset([]);
       pi.setActiveTools(enabled);
       return { available: available.length, enabled: enabled.length };
     };
@@ -120,18 +132,54 @@ export function capabilityCeiling(
     pi.on("before_agent_start", event => {
       const external = echomind && event.messageType === "custom" &&
         (event.message.customType === "pyromind.external_task" || event.message.customType === "pyromind.recovery");
-      const preview = (echomind || catalog === "focused") && ceiling.has("plan_validate") &&
-        (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan")) &&
-        (event.messageType === "user"
-          ? isPlanPreflight(event.prompt ?? "")
-          : event.messageType === "custom" && event.message.customType === "pyromind.handoff" &&
-            isRecord(event.message.details) && event.message.details.plan_preflight === true);
       const details = external ? event.message.details : undefined;
+      initialUser = event?.messageType === "user";
+      steered = false;
+      const preview = canPreview && (
+        (event.messageType === "user" && isPlanPreflight(event.prompt ?? "")) ||
+        (event.messageType === "custom" && ["pyromind.handoff", "pyromind.recovery"].includes(event.message.customType) &&
+          isRecord(event.message.details) && event.message.details.plan_preflight === true)
+      );
       const counts = activate(preview ? "plan_preflight" : notificationScope(details),
         isRecord(details) ? details.kind : undefined);
       if (echomind) recorder?.toolScope(scope ?? "conversation", counts, catalog);
+      const hint = search?.hint();
+      if (hint) return { systemPrompt: event.systemPrompt + "\n" + hint };
+    });
+    // Steer and follow-up messages arrive without another before_agent_start.
+    // Drop temporary definitions without widening the current scheduler grant.
+    if (echomind) pi.on("message_start", ({ message }) => {
+      if (message.role !== "user") return;
+      if (initialUser) { initialUser = false; return; }
+      steered = true;
+      const prompt = typeof message.content === "string" ? message.content :
+        message.content.map(b => b.type === "text" ? b.text : "").join("\n");
+      if (canPreview && isPlanPreflight(prompt)) {
+        const counts = activate("plan_preflight", undefined, scope ? active : undefined);
+        recorder?.toolScope("plan_preflight", counts, catalog);
+      } else if (search && active.has("tool_search")) {
+        const names = pi.getAllTools().map(t => t.name).filter(name => active.has(name));
+        pi.setActiveTools(search.reset(names));
+      }
+    });
+    // Pi declares tools just before delivering queued messages. Mirror a change
+    // made at message_start on this request only, before the SDK catches up.
+    if (echomind) pi.on("context_with_system", ({ messages }) => {
+      if (!steered) return;
+      const names = new Set(pi.getActiveTools());
+      const tools = pi.getAllTools().filter(t => names.has(t.name)).map(toToolDeclaration);
+      const delta = getToolStateChanges(getCurrentTools(messages), tools);
+      if (!delta.toolsAdded.length && !delta.toolsRemoved.length) return;
+      const projected = messages.slice();
+      const index = messages.findLastIndex(m => m.role === "user");
+      projected.splice(index < 0 ? messages.length : index, 0,
+        { role: "system", content: "", timestamp: 0, ...delta });
+      return { messages: projected };
     });
     pi.on("tool_call", event => {
+      if (event.toolName === "inspect_inputs" && event.input?.analysis !== undefined &&
+          frozenScope(scope)) return { block: true, reason: "Only direct evidence reads in this scope." };
+      if (search?.hidden(event.toolName)) return { block: true, reason: "Load the tool with tool_search first." };
       if (event.toolName === "sdk_query" && active.has("studio_task_status") &&
           event.input.operation === "get_task") return { block: true, reason: "Use studio_task_status with one bound task reference." };
       if (event.toolName === "run_checkpoint_eval" && active.has("eval_inspect") &&

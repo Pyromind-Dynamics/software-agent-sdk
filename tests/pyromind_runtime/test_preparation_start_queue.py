@@ -316,6 +316,11 @@ async def test_project_start_summarizes_baseline_ids_only_in_agent_context(
         in notice.hidden_text
     )
     payload = json.loads(notice.hidden_text.rsplit("\n", 1)[1])
+    assert "plan" not in payload
+    assert payload["task"]["id"] == request.entry_task_id
+    assert [r["id"] for r in payload["resources"]] == ["data"]
+    assert payload["route_evidence"] == request.route_evidence
+    assert payload["plan_sequence"] == result["revision"]
     evidence = payload["completed_preparation_baseline"]
     assert "sample_ids" not in evidence
     assert evidence["sample_count"] == len(ids)

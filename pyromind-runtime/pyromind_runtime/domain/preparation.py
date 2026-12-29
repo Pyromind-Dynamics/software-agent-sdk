@@ -46,6 +46,9 @@ class BaselineInputs(ContractModel):
 
 
 class BaselineJob(ContractModel):
+    mean_overall_score: float | None = Field(
+        default=None, allow_inf_nan=False, exclude_if=lambda value: value is None
+    )
     run_id: str
     output_dir: str
     status: Literal["preparing", "submitted", "completed", "failed"] = "preparing"

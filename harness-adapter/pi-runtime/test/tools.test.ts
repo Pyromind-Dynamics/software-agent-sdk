@@ -17,6 +17,7 @@ import {
   safePath,
   type SandboxTools,
 } from "../src/tools.js";
+import { outputPreview, withOutputReads } from "../src/tool-output.js";
 import { WorkspaceAccessPolicy } from "../src/workspace-policy.js";
 import { AgentSandbox } from "../src/sandbox-agent.js";
 import { isRecord } from "../src/protocol.js";
@@ -475,6 +476,70 @@ async function workspaceLayout(prefix = "pi-tools-") {
     knowledge: join(canonicalRoot, "knowledge"),
   };
 }
+
+test("relay staging and private logs cannot be redirected into shared data", async t => {
+  const { root, workspace } = await workspaceLayout();
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const create = () => createTools({} as JsonlRpcPeer, workspace, "os-sandbox", [], undefined, undefined, [],
+    { workspaceOnly: true });
+  for (const name of ["main-terminal-output", "relay-staging", "pi"]) {
+    const target = name === "pi" ? join(workspace, name) : join(workspace, "pi", name);
+    await rm(target, { recursive: true, force: true });
+    await symlink(join(workspace, "public_data"), target);
+    await assert.rejects(create(), /PI_WORKSPACE_INVALID/);
+    assert.ok(!existsSync(join(workspace, "public_data/genome-verification")));
+    await rm(target);
+  }
+});
+
+test("after Main attaches, each OS terminal can only read back its own native long output", {
+  skip: process.platform === "darwin"
+    ? !existsSync("/usr/bin/sandbox-exec") : !SandboxManager.checkDependencies(),
+}, async t => {
+  const { root, workspace } = await workspaceLayout();
+  const previous = { TMPDIR: process.env.TMPDIR, TMP: process.env.TMP, TEMP: process.env.TEMP };
+  t.after(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+    await rm(root, { recursive: true, force: true });
+  });
+  async function side(workspaceOnly: boolean) {
+    const owner = { workspaceRoot: workspace, workspaceOnly };
+    const tools = await createTools({} as JsonlRpcPeer, workspace, "os-sandbox", [], undefined, undefined, [], owner);
+    const terminal = tools.find(tool => tool.name === "terminal")!;
+    const read = withOutputReads(tools.find(tool => tool.name === "read")!, owner, {} as any);
+    const hooks: Record<string, any> = {};
+    outputPreview(owner, [], [])({ on(name: string, handler: unknown) { hooks[name] = handler; } } as any);
+    return {
+      read: (path: string) => read.execute("read", { path, offset: 1, limit: 1 }),
+      canOpen: async (path: string) => {
+        const result = await terminal.execute("check", { command: `cat '${path}' >/dev/null` });
+        return result.details.exitCode === 0;
+      },
+      spill: async (marker: string) => {
+        const result = await terminal.execute("spill", { command: `printf '${marker}\\n%070000d\\n' 0` });
+        assert.equal(result.details.resultCategory, "success");
+        assert.ok(result.details.fullOutputPath.startsWith(join(workspace, "pi/relay-staging/")));
+        const preview = await hooks.tool_result({ ...result, toolName: "terminal" });
+        const path = /Full output: (\S+) /.exec(preview.content[0].text)?.[1];
+        assert.ok(path);
+        return path;
+      },
+    };
+  }
+  const platform = await side(false);
+  const main = await side(true);
+  for (const [name, owner, other] of [["Platform", platform, main], ["Main", main, platform]] as const) {
+    const path = await owner.spill(name);
+    assert.match(JSON.stringify((await owner.read(path)).content), new RegExp(name));
+    await assert.rejects(other.read(path), /Cannot read tool output/);
+    const realPath = name === "Main" ? path.replace("terminal-output", "main-terminal-output") : path;
+    assert.equal(await owner.canOpen(realPath), true);
+    assert.equal(await other.canOpen(realPath), false);
+    assert.equal(await owner.canOpen(path.replace("terminal-output", "relay-staging")), false);
+  }
+});
 
 test("skills directory grants recursive read access independently of skill discovery", async (context) => {
   const { root, workspace, skill, knowledge } = await workspaceLayout();

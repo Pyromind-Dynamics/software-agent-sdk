@@ -1,13 +1,33 @@
-import { lstat, realpath } from "node:fs/promises";
+import { lstat, mkdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, relative, resolve, sep } from "node:path";
 
 export type WorkspacePathOperation = "read" | "write";
 
 export interface WorkspacePolicyInput {
   workspaceRoot: string;
+  workspaceOnly?: boolean;
   readOnlyRoots: string[];
   skillsDirectory?: string;
   knowledgeRoot?: string;
+}
+
+// Relay sessions share public_data, never the other side's tool outputs.
+export async function privatePiDirectory(
+  workspace: string,
+  name: "terminal-output" | "main-terminal-output" | "relay-staging" | "genome-verification",
+  create = true,
+) {
+  const parent = resolve(await realpath(workspace), "pi");
+  const directory = resolve(parent, name);
+  // Validate the parent before creating a child. Reject links even when they
+  // point back inside the workspace (e.g. into the shared public_data tree).
+  for (const path of [parent, directory]) {
+    if (create) await mkdir(path, { recursive: true, mode: 0o700 });
+    if (await canonicalDirectory(path, name, true) !== path) {
+      throw new Error("PI_WORKSPACE_INVALID: invalid private session directory");
+    }
+  }
+  return directory;
 }
 
 /**
@@ -36,10 +56,8 @@ export class WorkspaceAccessPolicy {
       "public_data",
       true,
     );
-    const terminalTemp = await canonicalDirectory(
-      resolve(workspace, "pi", "terminal-output"),
-      "terminal-output",
-      true,
+    const terminalTemp = await privatePiDirectory(
+      workspace, input.workspaceOnly ? "main-terminal-output" : "terminal-output", !!input.workspaceOnly,
     );
     if (!inside(publicData, workspace) || !inside(terminalTemp, workspace)) {
       throw new Error(

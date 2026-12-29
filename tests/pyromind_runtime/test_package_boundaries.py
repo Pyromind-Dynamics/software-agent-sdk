@@ -473,11 +473,16 @@ def test_pi_sandbox_initializes_before_using_conversation_temp_path() -> None:
     ).read_text(encoding="utf-8")
 
     terminal_tmp_declaration = tools_source.index(
-        "const { terminalTempRoot: terminalOutputTemp } = policy"
+        "const terminalOutputTemp = options.workspaceOnly"
     )
     sandbox_initialization = tools_source.index("await createWorkspaceBashOperations(")
+    temp_selection = tools_source[terminal_tmp_declaration:sandbox_initialization]
+    assert '"relay-staging"' in temp_selection
+    assert "policy.terminalTempRoot" in temp_selection
+    sandbox_tmpdir = tools_source.index("process.env.TMPDIR = runtimeTmp")
     conversation_tmpdir = tools_source.index("process.env.TMPDIR = terminalOutputTemp")
-    assert terminal_tmp_declaration < sandbox_initialization < conversation_tmpdir
+    assert terminal_tmp_declaration < sandbox_tmpdir < sandbox_initialization
+    assert sandbox_initialization < conversation_tmpdir
 
 
 def test_internal_workflow_lifecycle_events_never_enter_public_protocol() -> None:
