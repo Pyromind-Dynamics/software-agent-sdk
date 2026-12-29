@@ -104,6 +104,7 @@ def test_deployment_contract(stage: str, namespace: str) -> None:
         "LLM_MODEL",
         "LLM_BASE_URL",
         "OPENAI_API_KEY",
+        "PYROMIND_WANDB_BASE_URL",
         "DF_API_BASE_URL",
         "DF_MODEL_NAME",
         "DF_API_KEY",

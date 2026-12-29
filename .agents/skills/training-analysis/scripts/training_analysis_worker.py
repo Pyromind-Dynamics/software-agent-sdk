@@ -351,13 +351,14 @@ def _operation(
             target.get("data_source") or payload.get("data_source") or "wandb"
         ),
     }
+    headers = payload.get("headers") or {}
+    service = train_analysis.TrainingAnalysisService(
+        cookie=str(headers.get("cookie") or "")
+    )
     entity_project = f"{entity}/{project}"
     if operation == "probe":
-        return train_analysis.TrainingAnalysisService().probe(
-            **common, entity_project=entity_project, run_id=run_id
-        )
+        return service.probe(**common, entity_project=entity_project, run_id=run_id)
     if operation == "analyze":
-        service = train_analysis.TrainingAnalysisService()
         analyze = getattr(service, "analyze", None) or getattr(service, "analyze_run")
         result = analyze(
             **common,
@@ -376,7 +377,7 @@ def _operation(
         )
     if operation == "report":
         output = str(payload.get("output_path") or "")
-        message = train_analysis.TrainingAnalysisService().report(
+        message = service.report(
             **common,
             entity_project=entity_project,
             run_id=run_id,
