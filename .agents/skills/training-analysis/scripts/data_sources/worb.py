@@ -13,6 +13,8 @@ from analysis_helpers import TRAINING_STEP_KEYS
 from pyromind_common.tools.utils.training_source import (
     PYROMIND_WANDB_BASE_URL,
     worb_history_point,
+    worb_project_entity,
+    worb_read_headers,
     worb_run_api_url,
     worb_run_lookup_url,
 )
@@ -32,16 +34,21 @@ def _check_run_access(response: httpx.Response) -> None:
 
 
 class WorbDataSource(WandbDataSource):
+    def __init__(self, cookie: str = "") -> None:
+        super().__init__()
+        self._headers = worb_read_headers(cookie)
+
     def connect(self, creds: dict[str, str]) -> None:
-        key = creds.get("WANDB_API_KEY", "")
-        if not key:
-            raise ValueError("PyroMind W&B credential missing from the training task")
-        self._auth = httpx.BasicAuth("api", key)
+        _ = creds  # WORB console reads never use training credentials.
+        if not self._headers:
+            raise PermissionError(
+                "WORB requires a PyroMind login session. Sign in again."
+            )
 
     def _client(self) -> httpx.Client:
         return httpx.Client(
             base_url=PYROMIND_WANDB_BASE_URL,
-            auth=self._auth,
+            headers=self._headers,
             event_hooks={"response": [_check_run_access]},
             follow_redirects=False,
             timeout=float(os.environ.get("WANDB_API_TIMEOUT", "60")),
@@ -51,9 +58,8 @@ class WorbDataSource(WandbDataSource):
         if fallback:
             return fallback, project
         with self._client() as client:
-            response = client.post("/graphql", json={"query": "{ viewer { entity } }"})
-            response.raise_for_status()
-            return response.json()["data"]["viewer"]["entity"], project
+            projects = client.get("/api/projects").raise_for_status().json()
+            return worb_project_entity(projects, project), project
 
     @staticmethod
     def _run_url(client: httpx.Client, project_path: str, run_id: str) -> str:

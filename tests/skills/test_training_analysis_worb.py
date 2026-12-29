@@ -1,13 +1,14 @@
-import base64
 import importlib
 import io
 import json
+import runpy
 from functools import partial
 from pathlib import Path
 
 import httpx
 import pytest
 
+from pyromind_common.tools.utils import training_source
 from pyromind_common.tools.utils.training_source import (
     PYROMIND_WANDB_BASE_URL,
     WANDB_BUILDER_NODE_TYPE,
@@ -17,7 +18,25 @@ from pyromind_common.tools.utils.training_source import (
 SCRIPTS = (
     Path(__file__).resolve().parents[2] / ".agents/skills/training-analysis/scripts"
 )
+SESSION = {"cookie": "other=private; auth_token=portal-session"}
 UUID = "d24fec2b-2399-40ea-9593-c497aaaca244"
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_worb_configures_log_lookup_and_redirect_together(monkeypatch, configured):
+    base = "https://worb-cn-east-1.pyromind-asia.cn"
+    if configured:
+        base = "https://pre-worb-cn-east-1.pyromind-asia.cn"
+        monkeypatch.setenv("PYROMIND_WANDB_BASE_URL", base + "/")
+    else:
+        monkeypatch.delenv("PYROMIND_WANDB_BASE_URL", raising=False)
+    source = runpy.run_path(training_source.__file__)
+    url = f"{base}/owner/project/runs/test"
+    assert source["RUN_URL_RE"].fullmatch(url)
+    assert source["worb_run_lookup_url"]("owner", "project", "test") == url
+    assert (
+        source["worb_run_api_url"](f"{base}/runs/{UUID}") == f"{base}/api/runs/{UUID}"
+    )
 
 
 @pytest.fixture
@@ -95,10 +114,8 @@ def test_bound_worb_worker_resolves_probes_analyzes_and_reports(
 
     def handle(request):
         assert str(request.url).startswith(PYROMIND_WANDB_BASE_URL + "/")
-        assert (
-            request.headers["authorization"]
-            == "Basic " + base64.b64encode(b"api:private-fixture").decode()
-        )
+        assert request.headers["cookie"] == "auth_token=portal-session"
+        assert "authorization" not in request.headers
         visited.append(request.url.path)
         if request.url.path == "/owner/private/runs/test-run":
             return httpx.Response(302, headers={"Location": f"/runs/{UUID}"})
@@ -131,18 +148,23 @@ def test_bound_worb_worker_resolves_probes_analyzes_and_reports(
     )
     monkeypatch.setenv("WANDB_API_KEY", "unrelated-public-key")
     creds = tmp_path / "creds.json"
-    target = worker._resolve_from_task({"task_id": "42"}, creds)
+    target = worker._resolve_from_task({"task_id": "42", "headers": SESSION}, creds)
+    assert "portal-session" not in creds.read_text() and "portal-session" not in str(
+        target
+    )
     assert target["env"]["WANDB_BASE_URL"] == PYROMIND_WANDB_BASE_URL
     assert not visited
     assert "private-fixture" not in str(target)
-    probe = worker._operation({"operation": "probe"}, target, creds)
+    probe = worker._operation({"operation": "probe", "headers": SESSION}, target, creds)
     assert probe["run_summary_keys"] == ["loss"]
     assert probe["sample_metric_keys"] == ["global_step", "loss"]
-    service = worker.train_analysis.TrainingAnalysisService()
+    service = worker.train_analysis.TrainingAnalysisService(cookie=SESSION["cookie"])
     project = service.probe(creds_file=creds, entity_project="owner/private")
     assert project["has_step_history"]
     analysis = worker._operation(
-        {"operation": "analyze", "include_history": True}, target, creds
+        {"operation": "analyze", "include_history": True, "headers": SESSION},
+        target,
+        creds,
     )
     assert analysis["config"] == {"lr": 0.01}
     assert [
@@ -152,24 +174,29 @@ def test_bound_worb_worker_resolves_probes_analyzes_and_reports(
     assert analysis["metric_stats"]["final"] == 0.25
     report = tmp_path / "report.md"
     worker._operation(
-        {"operation": "report", "output_path": str(report)}, target, creds
+        {"operation": "report", "output_path": str(report), "headers": SESSION},
+        target,
+        creds,
     )
-    assert "0.25" in report.read_text()
+    assert "0.25" in report.read_text() and "portal-session" not in report.read_text()
     assert run_path + "/history" in visited
 
 
-def test_private_builder_requires_own_credentials_and_trusted_redirect(
+def test_private_builder_requires_session_and_trusted_redirect(
     worker, mixed_workflow, monkeypatch, tmp_path
 ):
     monkeypatch.setenv("WANDB_API_KEY", "unrelated-cloud-key")
     monkeypatch.setattr(
         worker.train_analysis.PlatformClient, "node_output", lambda *args: {}
     )
-    service = worker.train_analysis.TrainingAnalysisService()
+    service = worker.train_analysis.TrainingAnalysisService(cookie=SESSION["cookie"])
     creds = tmp_path / "creds.json"
-    target = worker._resolve_from_task({"task_id": "42"}, creds)
+    target = worker._resolve_from_task({"task_id": "42", "headers": SESSION}, creds)
+    assert "portal-session" not in creds.read_text() and "portal-session" not in str(
+        target
+    )
     assert json.loads(creds.read_text())["WANDB_API_KEY"] == ""
-    with pytest.raises(ValueError, match="credential missing"):
+    with pytest.raises(PermissionError, match="login session"):
         worker._operation({"operation": "probe"}, target, creds)
 
     calls = []
@@ -198,6 +225,35 @@ def test_private_builder_requires_own_credentials_and_trusted_redirect(
     mixed_workflow["edges"] = []
     with pytest.raises(worker.train_analysis.WandbAnalysisError, match="bound"):
         service.resolve_target(task_id="42")
+
+
+def test_managed_short_reference_uses_only_session_projects(
+    worker, mixed_workflow, monkeypatch, tmp_path
+):
+    mixed_workflow["nodes"][1]["data"]["config"]["wandb_project"] = "private"
+    monkeypatch.setattr(
+        worker.train_analysis.PlatformClient,
+        "node_log",
+        lambda *args: "wandb: setting up run short",
+    )
+
+    def projects(request):
+        assert request.url.path == "/api/projects"
+        assert request.headers["cookie"] == "auth_token=portal-session"
+        assert "authorization" not in request.headers
+        return httpx.Response(200, json=[{"Name": "private", "Entity": "owner"}])
+
+    monkeypatch.setattr(
+        httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(projects))
+    )
+    target = worker._resolve_from_task(
+        {"task_id": "42", "headers": SESSION}, tmp_path / "creds.json"
+    )
+    assert (target["entity"], target["project"], target["run_id"]) == (
+        "owner",
+        "private",
+        "short",
+    )
 
 
 def test_legacy_builder_keeps_wandb_sdk_in_mixed_graph(
@@ -233,7 +289,7 @@ def test_denied_worb_access_returns_actionable_error_without_run_url(
         httpx, "Client", partial(httpx.Client, transport=httpx.MockTransport(denied))
     )
     monkeypatch.chdir(tmp_path)
-    payload = json.dumps({"operation": operation, "task_id": "42"})
+    payload = json.dumps({"operation": operation, "task_id": "42", "headers": SESSION})
     monkeypatch.setattr(worker.sys, "stdin", io.StringIO(payload))
     assert worker.main() == 2
     response = json.loads(capsys.readouterr().out)
@@ -241,4 +297,5 @@ def test_denied_worb_access_returns_actionable_error_without_run_url(
     assert response["error_code"] == "training_credentials_unavailable"
     assert f"HTTP {status}" in response["error_message"]
     assert "verified Eval" in response["error_message"]
+    assert "portal-session" not in str(response)
     assert "private" not in str(response) and "test-run" not in str(response)

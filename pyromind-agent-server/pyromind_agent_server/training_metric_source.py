@@ -30,6 +30,8 @@ from pyromind_common.tools.utils.training_source import (
     wandb_environment,
     wandb_run_reference,
     worb_history_point,
+    worb_project_entity,
+    worb_read_headers,
     worb_run_api_url,
     worb_run_lookup_url,
 )
@@ -83,6 +85,20 @@ async def bounded_json(
     budget: ReadBudget | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
+    value = await _bounded_json_value(client, method, url, budget=budget, **kwargs)
+    if not isinstance(value, dict):
+        raise ObservationUnavailableError("Invalid observation response")
+    return value
+
+
+async def _bounded_json_value(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    *,
+    budget: ReadBudget | None = None,
+    **kwargs: Any,
+) -> Any:
     budget = budget or ReadBudget()
     async with client.stream(method, url, **kwargs) as response:
         if response.status_code in {401, 403}:
@@ -96,10 +112,7 @@ async def bounded_json(
                     "Observation response exceeded its byte budget"
                 )
             content.extend(chunk)
-        value = json.loads(content)
-        if not isinstance(value, dict):
-            raise ObservationUnavailableError("Invalid observation response")
-        return value
+        return json.loads(content)
 
 
 def find_nodes(payload: dict[str, Any]) -> list[dict[str, Any]]:
@@ -138,13 +151,13 @@ async def bounded_lines(
 async def worb_scalars(
     client: httpx.AsyncClient,
     url: str,
-    auth: tuple[str, str],
+    headers: dict[str, str],
     params: dict[str, str],
     keys: set[str],
     budget: ReadBudget,
 ) -> AsyncGenerator[tuple[str, int, float, float]]:
     async with client.stream(
-        "GET", url, auth=auth, params=params, follow_redirects=False
+        "GET", url, headers=headers, params=params, follow_redirects=False
     ) as response:
         response.raise_for_status()
         async for line in bounded_lines(response, budget):
@@ -688,7 +701,7 @@ class PlatformTrainingMetricSource:
                     checkpoint_read = asyncio.create_task(refresh_checkpoint())
                 try:
                     log_page = await self._log_page(
-                        client, base, headers, binding, state
+                        client, base, headers, binding, state, nodes
                     )
                 except (ObservationUnavailableError, httpx.HTTPError):
                     if page := await checkpoint_page():
@@ -755,7 +768,18 @@ class PlatformTrainingMetricSource:
         headers: dict[str, str],
         binding: RunBinding,
         state: TrainingLogState,
+        nodes: list[dict[str, Any]] | None,
     ) -> dict[str, Any]:
+        async def raw_log() -> dict[str, Any]:
+            return await bounded_json(
+                client,
+                "GET",
+                base + "internal/logs/node/raw",
+                headers=headers,
+                params={"nodeId": state.node, "taskId": binding.task_id},
+                budget=ReadBudget(8 * MAX_BYTES),
+            )
+
         if state.scroll_supported:
             counts = (500, 125) if state.timestamp else (2000, 500, 125)
             for count in counts:
@@ -778,6 +802,26 @@ class PlatformTrainingMetricSource:
                         # A cursorless scroll can return empty for existing logs.
                         # Bootstrap from the bounded raw log and use its cursor.
                         break
+                    # Archived jobs sometimes return a cursorless notice instead
+                    # of the original W&B run link. Keep the scroll if raw fails.
+                    if (
+                        binding.is_terminal
+                        and nodes
+                        and not state.timestamp
+                        and not state.wandb
+                        and any(node_type(n) == WANDB_BUILDER_NODE_TYPE for n in nodes)
+                        and not scroll_timestamp(payload)
+                        and not wandb_run_reference(log_text(payload))
+                    ):
+                        try:
+                            state.wandb = wandb_run_reference(log_text(await raw_log()))
+                        except (
+                            ObservationForbiddenError,
+                            ObservationUnavailableError,
+                            httpx.HTTPError,
+                            ValueError,
+                        ):
+                            pass
                     if isinstance(entries, list) and len(entries) > count:
                         state.rows.gap = True
                     return payload
@@ -789,14 +833,7 @@ class PlatformTrainingMetricSource:
                         raise
                     state.scroll_supported = False
                     break
-        return await bounded_json(
-            client,
-            "GET",
-            base + "internal/logs/node/raw",
-            headers=headers,
-            params={"nodeId": state.node, "taskId": binding.task_id},
-            budget=ReadBudget(8 * MAX_BYTES),
-        )
+        return await raw_log()
 
     async def _wandb_page(
         self,
@@ -816,6 +853,7 @@ class PlatformTrainingMetricSource:
         builder = wandb_builder_for_training(nodes, workflow, state.node)
         if not builder and any("WandbConfigBuilderNode" in node_type(n) for n in nodes):
             return None
+        managed = builder is not None and node_type(builder) == WANDB_BUILDER_NODE_TYPE
         credentials: dict[str, str] = {}
         for node in nodes:
             if node is not builder and node_id(node) != state.node:
@@ -827,7 +865,7 @@ class PlatformTrainingMetricSource:
                     config = {k: v for k, v in config.items() if k != "wandb_api_key"}
                 credentials.update(wandb_environment(config))
         try:
-            if not credentials.get("WANDB_API_KEY") and builder:
+            if not managed and not credentials.get("WANDB_API_KEY") and builder:
                 output = await bounded_json(
                     client,
                     "GET",
@@ -838,33 +876,40 @@ class PlatformTrainingMetricSource:
                 data = output.get("data", output)
                 if isinstance(data, dict):
                     credentials.update(wandb_environment(data))
-            key = credentials.get("WANDB_API_KEY")
+            key = credentials.get("WANDB_API_KEY", "")
             entity = ref[0] or credentials.get("WANDB_ENTITY", "")
             project = ref[1] or credentials.get("WANDB_PROJECT", "")
-            if not key or not project:
+            if not project or (not managed and not key):
                 return None
-            managed = (
-                builder is not None and node_type(builder) == WANDB_BUILDER_NODE_TYPE
-            )
-            if managed and not entity:
-                if not state.worb_viewer:
-                    viewer = await bounded_json(
+            session = worb_read_headers(headers.get("cookie")) if managed else {}
+            if managed:
+                if not session:
+                    return None
+                if not entity and not state.worb_viewer:
+                    projects = await _bounded_json_value(
                         client,
                         "GET",
-                        PYROMIND_WANDB_BASE_URL + "/api/v1/viewer",
-                        auth=("api", key),
+                        PYROMIND_WANDB_BASE_URL + "/api/projects",
+                        headers=session,
                         follow_redirects=False,
                     )
-                    if isinstance(viewer.get("entity"), str):
-                        state.worb_viewer = viewer["entity"]
-                entity = state.worb_viewer
+                    state.worb_viewer = worb_project_entity(projects, project)
+                entity = entity or state.worb_viewer
             if not entity:
                 return None
             if previous_source and previous_source != f"{entity}/{project}/{ref[2]}":
                 start = 0
             if managed:
                 return await self._worb_history(
-                    client, state, entity, project, ref[2], key, metrics, start, count
+                    client,
+                    state,
+                    entity,
+                    project,
+                    ref[2],
+                    session,
+                    metrics,
+                    start,
+                    count,
                 )
             return await self._history(
                 client,
@@ -894,18 +939,17 @@ class PlatformTrainingMetricSource:
         entity: str,
         project: str,
         run: str,
-        api_key: str,
+        headers: dict[str, str],
         metrics: tuple[MetricConfig, ...],
         start: int,
         count: int,
     ) -> SourcePage:
         source_run = f"{entity}/{project}/{run}"
-        auth = ("api", api_key)
         if not state.worb_run or state.worb_run[0] != source_run:
             async with client.stream(
                 "GET",
                 worb_run_lookup_url(entity, project, run),
-                auth=auth,
+                headers=headers,
                 follow_redirects=False,
             ) as response:
                 if response.status_code != 302:
@@ -916,6 +960,22 @@ class PlatformTrainingMetricSource:
         keys = {m.key for m in metrics}
         keys.update(m.axis_key for m in metrics if m.axis_key)
         keys.discard("step")
+        # Keep the dashboard's flat metric names for both trainer and W&B logs.
+        aliases = {
+            f"train/{k}": k for k in keys if "/" not in k and not k.startswith("eval_")
+        }
+        if "eval_loss" in keys:
+            aliases["eval/loss"] = "eval_loss"
+        if any(m.axis_key == "step" for m in metrics):
+            aliases.update(
+                {
+                    "train/global_step": "step",
+                    "trainer/global_step": "step",
+                    "global_step": "step",
+                }
+            )
+        aliases = {k: v for k, v in aliases.items() if k not in keys}
+        keys.update(aliases)
         if any("," in key for key in keys) or not keys:
             raise ObservationUnavailableError("Unsupported W&B metric selection")
         params = {"keys": ",".join(sorted(keys))}
@@ -925,7 +985,7 @@ class PlatformTrainingMetricSource:
         async for key, index, step, value in worb_scalars(
             client,
             url,
-            auth,
+            headers,
             {**params, "xMin": str(start), "xMax": str(end - 1)},
             keys,
             budget,
@@ -937,10 +997,16 @@ class PlatformTrainingMetricSource:
             # WORB coalesces an absent training step to the log index.
             if index != step:
                 row["step"] = step
+        for row in rows.values():
+            for key, metric in aliases.items():
+                if key in row:
+                    row.setdefault(metric, row[key])
 
         # Line count is not a high-water mark: uploads can omit scalar rows.
         async with aclosing(
-            worb_scalars(client, url, auth, {**params, "xMin": str(end)}, keys, budget)
+            worb_scalars(
+                client, url, headers, {**params, "xMin": str(end)}, keys, budget
+            )
         ) as future:
             later = await anext(future, None)
         if later is not None and later[1] < end:

@@ -165,6 +165,8 @@ def test_structured_log_progress_is_independent_of_metric_rows(
     [
         (401, None),
         (200, "PyroMindWandbConfigBuilderNode"),
+        (401, "PyroMindWandbConfigBuilderNode"),
+        (None, "PyroMindWandbConfigBuilderNode"),
         (302, "PyroMindWandbConfigBuilderNode"),
         (200, "WandbConfigBuilderNode"),
     ],
@@ -173,7 +175,10 @@ async def test_long_studio_logs_scroll_and_keep_points_when_wandb_is_empty_or_de
     monkeypatch, history_status, builder_type
 ):
     monkeypatch.delenv("PYROMIND_OBSERVATIONS_WANDB_URL", raising=False)
-    context = RequestContext(user_id="fixture", cookie="fixture-cookie")
+    context = RequestContext(
+        user_id="fixture",
+        cookie="other=value" if history_status is None else "auth_token=fixture-cookie",
+    )
     binding = RunBinding(
         project_node_id="train",
         run_id="project:train:1",
@@ -218,8 +223,14 @@ async def test_long_studio_logs_scroll_and_keep_points_when_wandb_is_empty_or_de
             entries.append({"t": "2026-11-23T10:00:45Z", "m": ""})
             return httpx.Response(200, json={"entries": entries})
         if managed:
-            assert request.url.host == "worb-cn-east-1.pyromind-asia.cn"
-            assert "cookie" not in request.headers
+            assert (
+                request.url.host
+                == httpx.URL(training_metric_source.PYROMIND_WANDB_BASE_URL).host
+            )
+            assert request.headers["cookie"] == "auth_token=fixture-cookie"
+            assert "authorization" not in request.headers
+            if history_status == 401:
+                return httpx.Response(401)
             if path == "/owner/train/runs/test":
                 location = "/runs/00000000-0000-4000-a000-000000000001"
                 if history_status == 302:
@@ -229,6 +240,7 @@ async def test_long_studio_logs_scroll_and_keep_points_when_wandb_is_empty_or_de
             return httpx.Response(200, content=b"")
         assert request.url.host == "api.wandb.ai"
         assert path == "/graphql"
+        assert history_status is not None
         return httpx.Response(
             history_status,
             json={
@@ -263,7 +275,9 @@ async def test_long_studio_logs_scroll_and_keep_points_when_wandb_is_empty_or_de
     assert second.points[0].source_point_id == first.points[0].source_point_id
     assert cursors == ["", "", "2026-11-23T10:00:07Z"]
     assert calls.count("/graphql") == int(not managed)
-    assert calls.count("/owner/train/runs/test") == int(managed)
+    assert calls.count("/owner/train/runs/test") == int(
+        managed and history_status is not None
+    )
     assert sum(path.endswith("/task_workflow_result") for path in calls) == 1
 
 
@@ -589,24 +603,29 @@ async def test_slow_progress_read_does_not_hide_primary_metrics(
     assert page.progress == TrainingProgress(current_step=20, source="task_log")
 
 
-@pytest.mark.parametrize("full_url", [True, False])
-async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
+@pytest.mark.parametrize(
+    ("full_url", "archived"), [(True, False), (False, False), (True, True)]
+)
+async def test_managed_wandb_reads_bound_run_with_portal_session(
     monkeypatch,
     full_url,
+    archived,
 ):
     binding = RunBinding(
         project_node_id="train",
         run_id="project:train:1",
         task_id="1274",
         platform_node_id="11",
-        business_status="running",
+        business_status="completed" if archived else "running",
     )
     metrics = (
         MetricConfig(key="loss", title="loss", axis="training_step", axis_key="step"),
     )
-    context = RequestContext(user_id="owner", cookie="private-platform-session")
+    context = RequestContext(
+        user_id="owner", cookie="other=unrelated; auth_token=private-platform-session"
+    )
     native_client = httpx.AsyncClient
-    base = "https://worb-cn-east-1.pyromind-asia.cn"
+    base = training_metric_source.PYROMIND_WANDB_BASE_URL
     run = "/runs/00000000-0000-4000-a000-000000000001"
     lookup = []
     rows = [(0, 15, 3.0), (2, 23, 1.5)]
@@ -616,13 +635,14 @@ async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
 
     def route(request):
         if str(request.url).startswith(base + "/"):
-            assert request.headers["authorization"] == "Basic YXBpOnRlYW0="
+            assert request.headers["cookie"] == "auth_token=private-platform-session"
             assert (
-                "cookie" not in request.headers and "x-cluster" not in request.headers
+                "authorization" not in request.headers
+                and "x-cluster" not in request.headers
             )
-            if request.url.path == "/api/v1/viewer":
+            if request.url.path == "/api/projects":
                 viewer_calls.append(1)
-                return httpx.Response(200, json={"entity": "entity"})
+                return httpx.Response(200, json=[{"Entity": "entity", "Name": "proj"}])
             if request.url.path == "/entity/proj/runs/run1":
                 lookup.append(1)
                 return httpx.Response(302, headers={"location": run})
@@ -630,18 +650,23 @@ async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
             if not available:
                 return httpx.Response(503)
             params = request.url.params
-            assert params["keys"] == "loss" and "maxPoints" not in params
+            assert {"loss", "train/loss", "train/global_step"} <= set(
+                params["keys"].split(",")
+            )
+            assert "maxPoints" not in params
             start, end = int(params["xMin"]), int(params.get("xMax", 100))
             return httpx.Response(
                 200,
                 content="\n".join(
-                    json.dumps(dict(k="loss", i=i, s=s, v=v))
+                    json.dumps(
+                        dict(k="train/loss" if full_url else "loss", i=i, s=s, v=v)
+                    )
                     for i, s, v in rows
                     if start <= i <= end
                 ),
             )
         assert request.url.host not in {"evil.example", "api.wandb.ai"}
-        assert request.headers["cookie"] == "private-platform-session"
+        assert request.headers["cookie"] == context.cookie
         path = request.url.path
         if path.endswith("/task_workflow_result"):
             return httpx.Response(
@@ -686,7 +711,11 @@ async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
                 200,
                 json={"data": {"wandb_config": "WANDB_API_KEY: team\n"}},
             )
-        assert path.endswith("/internal/logs/scroll")
+        if archived and path.endswith("/internal/logs/scroll"):
+            return httpx.Response(200, json={"entries": [{"m": "Archived log"}]})
+        assert path.endswith(
+            "/internal/logs/node/raw" if archived else "/internal/logs/scroll"
+        )
         reference = (
             f"{base}/entity/proj/runs/run1"
             if full_url
@@ -704,6 +733,7 @@ async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
     )
     source = PlatformTrainingMetricSource()
     first = await source.read(binding, metrics, 0, 2, context)
+    assert first.source_run_id == "entity/proj/run1"
     assert [(p.log_step, p.training_step, p.value) for p in first.points] == [
         (0, 15, 3.0)
     ]
@@ -722,7 +752,7 @@ async def test_managed_wandb_resolves_auto_fill_and_reads_bound_run(
     assert [p.value for p in third.points] == [1.2]
     assert third.points[0].source_point_id == second.points[0].source_point_id
     assert lookup == [1]
-    assert output_calls
+    assert not output_calls
     assert len(viewer_calls) == int(not full_url)
     available = False
     with pytest.raises(ObservationUnavailableError):

@@ -1,15 +1,24 @@
 """Shared, side-effect-free W&B location and credential extraction."""
 
 import math
+import os
 import re
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
+from pyromind_common.platform.auth import (
+    PYROMIND_AUTH_COOKIE_NAME,
+    parse_auth_token_from_cookie_header,
+)
+
 
 WANDB_BUILDER_NODE_TYPE = "PyroMindWandbConfigBuilderNode"
 WANDB_BUILDER_NODE_TYPES = (WANDB_BUILDER_NODE_TYPE, "WandbConfigBuilderNode")
-PYROMIND_WANDB_BASE_URL = "https://worb-cn-east-1.pyromind-asia.cn"
+PYROMIND_WANDB_BASE_URL = (
+    os.getenv("PYROMIND_WANDB_BASE_URL", "").strip().rstrip("/")
+    or "https://worb-cn-east-1.pyromind-asia.cn"
+)
 RUN_URL_RE = re.compile(
     rf"(?:https://wandb\.ai|{re.escape(PYROMIND_WANDB_BASE_URL)})"
     r"/([^/\s]+)/([^/\s]+)/runs/([\w-]+)"
@@ -80,6 +89,28 @@ def wandb_builder_for_training(
             if node_id(node) in sources or str(node.get("id")) in sources
         ]
     return builders[0] if len(builders) == 1 else None
+
+
+def worb_read_headers(cookie: str | None) -> dict[str, str]:
+    """Only forward the portal session to the configured WORB instance."""
+    token = parse_auth_token_from_cookie_header(cookie)
+    if not token or not PYROMIND_WANDB_BASE_URL.startswith("https://"):
+        return {}
+    return {"Cookie": f"{PYROMIND_AUTH_COOKIE_NAME}={token}"}
+
+
+def worb_project_entity(projects: object, project: str) -> str:
+    """Resolve a short run reference within the signed-in user's projects."""
+    if not isinstance(projects, list):
+        return ""
+    owners = {
+        row["Entity"]
+        for row in projects
+        if isinstance(row, dict)
+        and row.get("Name") == project
+        and isinstance(row.get("Entity"), str)
+    }
+    return owners.pop() if len(owners) == 1 else ""
 
 
 def worb_run_lookup_url(entity: str, project: str, run: str) -> str:

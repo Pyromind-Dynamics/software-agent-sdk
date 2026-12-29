@@ -287,9 +287,9 @@ def _load_creds(path: Path | None = None) -> dict[str, str]:
     return {}
 
 
-def _training_source(name: str, builder_type: str) -> Any:
+def _training_source(name: str, builder_type: str, cookie: str = "") -> Any:
     if name == "wandb" and builder_type == WANDB_BUILDER_NODE_TYPE:
-        return WorbDataSource()
+        return WorbDataSource(cookie)
     return create_data_source(name)
 
 
@@ -445,6 +445,9 @@ def _parse_run_url(run_url: str) -> tuple[str, str, str]:
 class TrainingAnalysisService:
     """Reusable training-analysis business service shared by CLI and worker."""
 
+    def __init__(self, *, cookie: str = "") -> None:
+        self._cookie = cookie
+
     def _source(
         self,
         creds_file: str | Path | None,
@@ -452,7 +455,9 @@ class TrainingAnalysisService:
     ) -> tuple[Any, dict[str, str]]:
         creds = _load_creds(Path(creds_file) if creds_file else None)
         name = data_source or creds.get("data_source") or "wandb"
-        return _training_source(name, creds.get("wandb_builder_type", "")), creds
+        return _training_source(
+            name, creds.get("wandb_builder_type", ""), self._cookie
+        ), creds
 
     def resolve_target(
         self,
@@ -530,19 +535,27 @@ class TrainingAnalysisService:
                 "未能从平台节点自动识别数据源类型,请用 --data-source 指定"
                 "(如 --data-source wandb)"
             )
-        source = _training_source(source_name, builder_type)
-        creds = (
-            source.extract_creds(credential_nodes, client=client, task_id=task_id) or {}
-        )
-        effective_api_key = api_key or creds.get("WANDB_API_KEY", "")
-        if builder_type == WANDB_BUILDER_NODE_TYPE:
+        source = _training_source(source_name, builder_type, cookie)
+        managed = isinstance(source, WorbDataSource)
+        if managed:
+            # Read the project from the graph without fetching the training key.
+            creds = source.extract_creds(credential_nodes) or {}
+            creds.pop("WANDB_API_KEY", None)
             creds.update(
                 wandb_builder_type=builder_type, WANDB_BASE_URL=PYROMIND_WANDB_BASE_URL
             )
         else:
-            effective_api_key = effective_api_key or os.environ.get("WANDB_API_KEY", "")
-        if effective_api_key:
-            creds["WANDB_API_KEY"] = effective_api_key
+            creds = (
+                source.extract_creds(credential_nodes, client=client, task_id=task_id)
+                or {}
+            )
+            effective_api_key = (
+                api_key
+                or creds.get("WANDB_API_KEY")
+                or os.environ.get("WANDB_API_KEY", "")
+            )
+            if effective_api_key:
+                creds["WANDB_API_KEY"] = effective_api_key
 
         run_id = run_url_id
         run_entity = run_url_entity
@@ -568,7 +581,10 @@ class TrainingAnalysisService:
                 break
         project = run_project or creds.get("WANDB_PROJECT")
         resolved_entity = creds.get("WANDB_ENTITY") or run_entity or entity
-        if effective_api_key and project:
+        if managed and project and not resolved_entity:
+            source.connect(creds)
+            resolved_entity, project = source.resolve_entity(project)
+        elif not managed and creds.get("WANDB_API_KEY") and project:
             try:
                 source.connect(creds)
                 resolved_entity, project = source.resolve_entity(
@@ -924,7 +940,7 @@ def cmd_resolve_target(args: argparse.Namespace) -> int:
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
-    result = TrainingAnalysisService().probe(
+    result = TrainingAnalysisService(cookie=args.cookie).probe(
         creds_file=args.creds_file,
         data_source=args.data_source,
         entity_project=args.entity_project,
@@ -935,7 +951,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
 
 
 def cmd_analyze_run(args: argparse.Namespace) -> int:
-    result = TrainingAnalysisService().analyze(
+    result = TrainingAnalysisService(cookie=args.cookie).analyze(
         creds_file=args.creds_file,
         data_source=args.data_source,
         entity_project=args.entity_project,
@@ -948,7 +964,7 @@ def cmd_analyze_run(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    output = TrainingAnalysisService().report(
+    output = TrainingAnalysisService(cookie=args.cookie).report(
         creds_file=args.creds_file,
         data_source=args.data_source,
         entity_project=args.entity_project,

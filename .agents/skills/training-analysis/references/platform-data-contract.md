@@ -13,19 +13,16 @@
 2. **训练节点日志提取 run id**: 训练节点(节点类型含 `Train`,如
    `ModelTrainSFTNode`)→ `internal/logs/node/raw?nodeId={node_id}&taskId={task_id}`
    → stdout 中 `wandb: setting up run <run_id>`(或 `View run at` 行中的 url)。
-3. **PyroMindWandbConfigBuilderNode 输出接口**: config 未含已解析凭证时查
-   `internal/output/node/raw?node_code={node_id}&task_id={task_id}`,输出文本含
-   `wandb_config:` 块。平台执行时已按执行账号填充真实 Key，查询使用此输出，
-   不要求用户重新提供 Key；解析出的真实 Key 不回显或写入报告与固化工作流。
+3. **查询凭据**：平台 WORB 用当前用户的登录态读取训练曲线。训练上报仍用平台填充的 Key。历史公有云 W&B 工作流沿用原凭据。
 4. **用户 run URL**：从 `/{entity}/{project}/runs/{run_id}` 提取 run 标识。新节点对应 [上海 WORB](https://worb-cn-east-1.pyromind-asia.cn/)，历史公有云链接使用 `wandb.ai`。
 5. **DSL 匹配**: `wandb_project`(project 名)+ `wandb_name`(display_name)过滤。
 6. **时间窗口**: 按任务执行时间匹配最近 finished runs。
 
-entity 由 wandb API `viewer()` 推断(如 `pengtao-shi-pyromind`),或 `--entity` 指定。
+WORB 优先使用日志中的完整运行链接。只有短 ID 时，从当前用户可见的项目中匹配归属。
 
 ## 上海 WORB 曲线
 
-`PyroMindWandbConfigBuilderNode` 的训练分析和 Project 面板使用 `https://worb-cn-east-1.pyromind-asia.cn`。按已知 run 链接定位已有记录，再从 `/api/runs/{uuid}/history` 分步读取指标。查询所用实例由工作流节点类型确定。
+`PyroMindWandbConfigBuilderNode` 的训练分析和 Project 面板使用服务配置的 WORB 地址。按已知 run 链接定位已有记录，再从 `/api/runs/{uuid}/history` 分步读取指标。查询所用实例由工作流节点类型确定。
 
 ## 平台 API 端点
 

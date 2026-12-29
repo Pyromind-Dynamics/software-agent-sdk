@@ -90,6 +90,11 @@ spec:
                             secretKeyRef:
                                 key: OPENAI_API_KEY
                                 name: software-agent-sdk-secret
+                      - name: PYROMIND_WANDB_BASE_URL
+                        valueFrom:
+                            secretKeyRef:
+                                name: software-agent-sdk-secret
+                                key: PYROMIND_WANDB_BASE_URL
                       - name: DF_API_BASE_URL
                         valueFrom:
                             secretKeyRef:
