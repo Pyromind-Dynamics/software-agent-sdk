@@ -9,6 +9,7 @@ from uuid import uuid4
 import pytest
 from pyromind_sdk.client.sandbox import SandboxClient
 from pyromind_sdk.exec_stream import SandboxExecStreamError
+from pyromind_sdk.rift.errors import RiftUnavailable
 from pyromind_sdk.rift.ws_client import RiftWsClient
 
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
@@ -250,27 +251,49 @@ async def test_agent_rpc_routes_output_and_cancellation_only_to_bound_instance(
 
 
 @pytest.mark.parametrize(
-    ("error", "code", "reason"),
+    ("error", "code", "reason", "retry_rift"),
     [
-        (ConnectionResetError("wire-secret"), "connection_lost", "connection_reset"),
+        (
+            ConnectionResetError("wire-secret"),
+            "connection_lost",
+            "connection_reset",
+            False,
+        ),
         (
             SandboxExecStreamError(
                 "exec stream closed by server before any exit event wire-secret", "4003"
             ),
             "preparation_failed",
-            "unsupported_type",
+            "handshake",
+            True,
+        ),
+        (
+            SandboxExecStreamError(
+                "exec stream closed by server before any exit event wire-secret", "4004"
+            ),
+            "preparation_failed",
+            "sandbox_unavailable",
+            False,
+        ),
+        (
+            SandboxExecStreamError(
+                "exec stream closed by server before any exit event wire-secret", "1006"
+            ),
+            "connection_lost",
+            "socket_closed",
+            False,
         ),
     ],
 )
 async def test_agent_diagnostic_correlates_sandbox_and_execution(
-    agent_session, monkeypatch, caplog, error, code, reason
+    agent_session, monkeypatch, caplog, error, code, reason, retry_rift
 ):
     adapter, session = agent_session
     sdk = Mock(spec=SandboxClient)
     sdk.exec_command_stream.side_effect = error
-    workspace = AgentWorkspace(
-        "/workspace", Mock(spec=RiftWsClient, sandbox_id="sb-chat"), sdk=sdk
-    )
+    client = Mock(spec=RiftWsClient, sandbox_id="sb-chat")
+    client.open_exec.side_effect = RiftUnavailable("wire-secret")
+    workspace = AgentWorkspace("/workspace", client, sdk=sdk)
     monkeypatch.setattr(
         adapter._agent_sandbox, "workspace", AsyncMock(return_value=workspace)
     )
@@ -296,6 +319,11 @@ async def test_agent_diagnostic_correlates_sandbox_and_execution(
     for secret in ("wire-secret", "private-command"):
         assert secret not in str(result) + caplog.text
     sdk.exec_command_stream.assert_called_once()
+    if retry_rift:
+        client.open_exec.assert_awaited_once()
+        assert result["channel"] == "rift"
+    else:
+        client.open_exec.assert_not_awaited()
 
 
 async def test_agent_timeout_preserves_unconfirmed_status(agent_session, monkeypatch):

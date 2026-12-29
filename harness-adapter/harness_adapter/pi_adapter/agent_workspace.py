@@ -35,6 +35,8 @@ from harness_adapter.pi_adapter.sandbox_workspace import (
 from pyromind_common.sdk.workspace.models import CommandResult
 
 
+_MIDDLEWARE_CLOSE = "exec stream closed by server before any exit"
+
 _TRANSFER = """\
 import shutil, sys, tempfile
 from pathlib import Path
@@ -141,7 +143,7 @@ class _CommandStream:
             if isinstance(cause, WSServerHandshakeError) and not self.output_bytes:
                 self.channel = "middleware"
                 return self.failure("handshake", AgentCommandRejected)
-            if str(error).startswith("exec stream closed by server before any exit"):
+            if str(error).startswith(_MIDDLEWARE_CLOSE):
                 self.channel = "middleware"
                 code = (
                     int(error.code)
@@ -320,7 +322,18 @@ class AgentWorkspace(RemoteSandboxWorkspace):
                     argv = ["/usr/bin/env", "PYTHONDONTWRITEBYTECODE=1", *argv]
                     env = None
                 if not env and stdin is None:
-                    return await self._stream(stream, argv, cwd, timeout, on_data)
+                    try:
+                        return await self._stream(stream, argv, cwd, timeout, on_data)
+                    except SandboxExecStreamError as error:
+                        # Middleware rejects agent sandboxes before reading the
+                        # command. Only that rejection is safe to send via Rift.
+                        if (
+                            error.code != "4003"
+                            or not str(error).startswith(_MIDDLEWARE_CLOSE)
+                            or error.__cause__ is not None
+                            or stream.output_bytes
+                        ):
+                            raise
                 # exec_command_stream has no env or stdin. Keep credentials and
                 # binary uploads in Rift frames, never in the process arguments.
                 stream.channel = "rift"

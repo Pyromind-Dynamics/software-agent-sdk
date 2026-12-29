@@ -52,6 +52,20 @@ def _processor_pythons() -> Iterator[str]:
             yield python
 
 
+def _processor_error(stderr: str, returncode: int) -> str:
+    # Only the caller has the SDK. The separate processor interpreter needs
+    # neither platform packages nor access to the host application.
+    last = stderr.strip().rsplit("\n", 1)[-1]
+    kind = last.partition(":")[0]
+    if not kind.isidentifier() or not kind.endswith(("Error", "Exception")):
+        return f"offline processor exited with code {returncode}"
+    try:
+        from pyromind_sdk.log_redaction import redact_text
+    except ImportError:
+        return kind
+    return redact_text(last)[:512]
+
+
 @dataclass
 class InitImageBatch:
     """Evidence for sizing a new batch without a second pass over its images."""
@@ -152,6 +166,7 @@ def check_token_budget(
     ):
         unmeasured(f"model directory unavailable under {root}")
         return
+    failures = []
     for python in _processor_pythons():
         try:
             result = subprocess.run(
@@ -162,25 +177,26 @@ def check_token_budget(
                 timeout=90,
                 env={**os.environ, "HF_HUB_OFFLINE": "1", "CUDA_VISIBLE_DEVICES": ""},
             )
-        except OSError:
+        except OSError as exc:
+            failures.append(f"{python}: {type(exc).__name__} (errno={exc.errno})")
             continue
         except subprocess.TimeoutExpired:
-            unmeasured("processor timed out")
-            return
-        if not result.returncode:
-            break
-        reason = result.stderr.strip().split("\n")[-1].partition(":")[0]
-        if reason in {"ModuleNotFoundError", "ImportError"}:
+            failures.append(f"{python}: processor timed out after 90s")
             continue
-        error = reason if reason.isidentifier() else result.returncode
-        unmeasured(f"offline processor failed ({error})")
-        return
+        if result.returncode:
+            error = _processor_error(result.stderr, result.returncode)
+            failures.append(f"{python}: {error}")
+            continue
+        measurements = json.loads(result.stdout)
+        if require_measurement and not measurements:
+            failures.append(f"{python}: processor returned no measurements")
+            continue
+        # A completed measurement is authoritative, even when over budget.
+        break
     else:
-        unmeasured("no Python with usable processor dependencies")
+        reason = "no Python with usable processor dependencies"
+        unmeasured(reason + (". " + " | ".join(failures) if failures else ""))
         return
-    measurements = json.loads(result.stdout)
-    if require_measurement and not measurements:
-        unmeasured("processor returned no measurements")
     for path, line, tokens, model_limit in measurements:
         limit = capacity or model_limit
         logging.info(
@@ -373,16 +389,22 @@ def _samples(
             yield name, line, messages, vision
 
 
-def _measure(spec: dict) -> list:
+def _measure(spec: dict, progress: dict | None = None) -> list:
     # Run only in the processor interpreter. No model weights or remote code.
+    if progress is None:
+        progress = {}
+    progress["step"] = "import transformers"
     hf = import_module("transformers")
+    progress["step"] = "import torch"
     import_module("torch")  # return_tensors="pt" requires it even for text-only rows.
     model = Path(spec["model"])
     options = {"local_files_only": True, "trust_remote_code": False}
     processors = {}
     results = []
     for name, line, messages, vision in spec.get("samples", _samples(spec)):
+        progress["sample"] = f"{Path(name).name}:{line}"
         if vision not in processors:
+            progress["step"] = "load AutoProcessor" if vision else "load AutoTokenizer"
             loader = hf.AutoProcessor if vision else hf.AutoTokenizer
             processors[vision] = loader.from_pretrained(model, **options)
         processor = processors[vision]
@@ -390,6 +412,7 @@ def _measure(spec: dict) -> list:
             for msg in messages:
                 if isinstance(msg["content"], list):
                     msg["content"] = "".join(part["text"] for part in msg["content"])
+        progress["step"] = "apply_chat_template"
         encoded = processor.apply_chat_template(
             messages,
             tokenize=True,
@@ -410,5 +433,23 @@ def _measure(spec: dict) -> list:
     return results
 
 
+def _main() -> None:
+    progress: dict[str, str] = {}
+    try:
+        measurements = _measure(json.load(sys.stdin), progress)
+    except Exception as exc:
+        step = progress.get("step", "read inputs")
+        sample = progress.get("sample", "")
+        # Template exceptions can interpolate entire prompts and training labels.
+        # Only dependency and loader failures include their first diagnostic line.
+        reason = ""
+        if step.startswith(("import ", "load ")):
+            cause = exc.__cause__ or exc
+            reason = str(cause).partition("\n")[0]
+        message = f"{type(exc).__name__}: {step} {sample} {reason}"
+        raise SystemExit(message) from None
+    print(json.dumps(measurements))
+
+
 if __name__ == "__main__":
-    print(json.dumps(_measure(json.load(sys.stdin))))
+    _main()

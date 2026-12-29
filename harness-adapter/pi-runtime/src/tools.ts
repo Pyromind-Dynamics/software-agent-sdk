@@ -66,6 +66,8 @@ export interface SkillRootConfig {
 }
 
 export interface CreateToolsOptions {
+  /** Workspace access without platform execution or plan editing. */
+  workspaceOnly?: boolean;
   toolContext?: () => JsonObject;
   terminalEnvironment?: Record<string, string>;
   platformSdkEnvironment?: TerminalEnvironmentProvider;
@@ -98,6 +100,10 @@ export interface SandboxTools {
   main: SandboxToolLane;
   workflow: SandboxToolLane;
   createLane(owner: string, workspacePath?: string): SandboxToolLane;
+}
+
+function requirePlanAccess(options: CreateToolsOptions) {
+  if (options.workspaceOnly) throw new Error("The execution plan is read-only in this session.");
 }
 
 export async function createTools(
@@ -135,6 +141,7 @@ export async function createTools(
   const read = createCodingReadTool(workspaceRoot);
   const writeWorkspaceFile = async (path: string, content: string): Promise<void> => {
     if (isWorkflowPlan(path)) {
+      requirePlanAccess(options);
       content = await resolvePlanWrite(content, () => readFile(path), (original, patch) =>
         peer.request("workflow.plan_write.validate", { content: original, ...(patch && { task_update: patch }) }));
     }
@@ -192,11 +199,14 @@ export async function createTools(
   const terminalOptions = {
     operations: terminalOperations,
     exposeSessionEnvironment: false,
-    spawnHook: ({ command }: { command: string }) => ({
-      command,
-      cwd: workspaceRoot,
-      env: { ...safeShellEnvironment(), ...options.terminalEnvironment },
-    }),
+    spawnHook: ({ command }: { command: string }) => {
+      if (writesProjectPlan(command)) requirePlanAccess(options);
+      return {
+        command,
+        cwd: workspaceRoot,
+        env: { ...safeShellEnvironment(), ...options.terminalEnvironment },
+      };
+    },
   };
   const terminal = createTerminalTool(workspaceRoot, {
     ...terminalOptions,
@@ -321,8 +331,8 @@ async function createSandboxTools(
     });
     return { tools, access, terminal };
   };
-  const main = createLane("main");
-  const workflow = createLane("workflow");
+  const main = createLane(options.workspaceOnly ? "analysis" : "main");
+  const workflow = createLane(options.workspaceOnly ? "analysis-workflow" : "workflow");
   options.onExecutionReady?.(workflow.access);
   options.onSandboxToolsReady?.({ main, workflow, createLane });
   return [...main.tools, ...businessTools.map((config) => businessTool(peer, config, undefined, options.toolContext))];
@@ -340,7 +350,10 @@ function createSandboxLaneTools(
   const fileTool = (create: (fileOperations: ReturnType<typeof createSandboxFileOperations>) => AgentTool): AgentTool => {
     const operations = (signal?: AbortSignal) => createSandboxFileOperations(
       fileClient, options.readMirror, signal,
-      (content, patch) => peer.request("workflow.plan_write.validate", { content, ...(patch && { task_update: patch }) }, signal),
+      (content, patch) => {
+        requirePlanAccess(options);
+        return peer.request("workflow.plan_write.validate", { content, ...(patch && { task_update: patch }) }, signal);
+      },
     );
     return {
       ...create(operations()),
@@ -357,6 +370,7 @@ function createSandboxLaneTools(
     exposeSessionEnvironment: false,
     spawnHook: ({ command }) => {
       if (writesProjectPlan(command)) {
+        requirePlanAccess(options);
         throw new Error(
           "Command was blocked before execution. Prepare Init uses only prepare-init.json. " +
           `Only active Project tasks use the conversation read/write/edit tools for ${PROJECT_PLAN_PATH}. ` +
@@ -370,11 +384,12 @@ function createSandboxLaneTools(
       };
     },
   });
-  terminal.description +=
+  if (!options.workspaceOnly) terminal.description +=
     " Execute tasks and platform submissions here. Track Prepare Init only through the SDK receipt in prepare-init.json. " +
     "For active Project tasks, record submission receipts in the plan ledger with conversation write/edit using the plan task ID. " +
-    "Commands and scripts must not modify that ledger. If recording a returned task ID fails, retry the ledger update without resubmitting the job. " +
-    "Search for this conversation's scripts, configs, and outputs under public_data/ " +
+    "Commands and scripts must not modify that ledger. If recording a returned task ID fails, retry the ledger update without resubmitting the job.";
+  terminal.description +=
+    " Search for this conversation's scripts, configs, and outputs under public_data/ " +
     "or use an exact path from this conversation's recorded artifacts. " +
     "Never search the shared agent directory or another conversation's workspace for examples, settings, or credentials. " +
     "For external inputs, search only the dataset or project directory specified for this task. " +

@@ -131,6 +131,32 @@ def test_fresh_database_has_only_current_storage(migration_database):
     assert_compact_schema(engine)
 
 
+def test_startup_preserves_reviewed_plan_and_legacy_draft(
+    migration_database, ready_request
+):
+    engine, config = migration_database
+    command.upgrade(config, "0010_project_name")
+    store = SQLPreparationStore(engine)
+    owner = PlanOwner(user_id="42", profile_id="prepared", conversation_id="chat")
+    store.initialize(owner)
+    state = store.save(
+        owner, PreparationState(phase="ready", plan=ready_request.plan), 0
+    )
+    command.upgrade(config, "0011_preparation_draft")
+    table = sa.Table("experiment_preparations", sa.MetaData(), autoload_with=engine)
+    table.c.working_draft.type = sa.JSON()
+    draft = {"document": {"goal": "unreviewed"}}
+    with engine.begin() as conn:
+        assert conn.scalar(sa.select(table.c.working_draft)) is None
+        conn.execute(table.update().values(working_draft=draft))
+
+    command.upgrade(config, "head")
+    assert store.get(owner) == state
+    store.save(owner, state, state.revision)
+    with engine.connect() as conn:
+        assert conn.scalar(sa.select(table.c.working_draft)) == draft
+
+
 def test_retirement_preserves_projects_preparation_and_supports_retry(
     migration_database, ready_request
 ):

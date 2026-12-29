@@ -70,7 +70,7 @@ worker 校验包摘要后调用 `reward.py`。
 - 按计划保留所有 checkpoint，用 [training-analysis](../training-analysis/SKILL.md) 核验本轮保存的 step 和产物。
 - 每个 checkpoint 单独提交一次 Studio `operation="inference"`，即使只保存了一个也要执行。每次用独立的 `run_id` 和 staging，`model_path` 指向该 step，`model_source.type="checkpoint"`，`kind` 取 `full` 或 `lora`。LoRA 同时指定本轮 `base_model`。所有候选使用同一验证集、生成配置和冻结 Reward。
 - Train 成功后按 step 核对 Studio 回执、验证集样本和 Reward 摘要，结果收齐后才按验证集指标选模。缺少绑定或结果时修正对应任务，禁止用训练预测、`operation="score"` 或终端算分代替候选评测。已有预测重评分仅用于基线或独立校准。
-- 将所有候选的评测绑定到同一选模任务、同一 attempt。收齐结果后更新 `public_data/workflowPLAN.json`，用 `platform_task_id` 指向胜出模型的评测任务，在 `verified_outputs` 里按计划的模型输出名（如 `selected_model`）填写该 checkpoint 路径，`evidence_paths` 列出各候选的指标、预测和选模依据，最后将 `business_status` 设为 `completed`。阶段报告 Agent 负责生成和登记选模报告。Main Agent 不填写报告输出或调用 `product_versions` 登记报告。等待选模报告就绪后再做独立测试。
+- 将所有候选的评测绑定到同一选模任务、同一 attempt。收齐结果后更新 `public_data/workflowPLAN.json`，用 `platform_task_id` 指向胜出模型的评测任务，在 `verified_outputs` 里按计划的模型输出名（如 `selected_model`）填写该 checkpoint 路径，`evidence_paths` 列出各候选的指标、预测和选模依据，最后将 `business_status` 设为 `completed`。阶段报告 Agent 负责生成和登记选模报告。执行选模时不填写报告输出或调用 `product_versions` 登记报告。等待选模报告就绪后再做独立测试。
 - 历史计划中已批准的独立测试用 `operation="inference"`，传 `selection_run_id`。从已授权 Project 的版本、
   训练产物和选模报告取得证据，构造 `evaluation_core.ValidationSelection` 作为准备函数的
   `selection`；其 train/validation/test 为 `FrozenDataset(path=..., sha256=...)`，

@@ -1,4 +1,4 @@
-"""Exercise a single real Pi session with deterministic model and Studio responses."""
+"""Exercise single and paired Pi sessions with simulated model and Studio responses."""
 
 import asyncio
 import json
@@ -31,6 +31,7 @@ from pyromind_runtime.domain.observations import MetricPoint, SourcePage
 from pyromind_runtime.domain.pipeline import PipelineRun
 from pyromind_runtime.domain.preparation import PreparationPolicy, SetPreparationPlan
 from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.snapshot import TimelineMessage
 from pyromind_runtime.domain.versions import SaveVersion, VersionToolRequest
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
@@ -62,6 +63,7 @@ _GATEWAY_MODEL = "deepseek/deepseek-v4.1-flash-1017"
     ids=["user", "queue", "gpt", "deepseek-control", "deepseek"],
 )
 @pytest.mark.parametrize("state_format", ["task_records", "tasks"])
+@pytest.mark.parametrize("paired", [False, True], ids=["single", "paired"])
 async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
     preparation_setup,
     tmp_path,
@@ -70,15 +72,16 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
     state_format,
     model_id,
     legacy_control,
+    paired,
 ):
     preparation, owner, _ = preparation_setup
     scope = owner.conversation_id
-    context = RequestContext(
-        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
-    )
     profile = ECHOMIND_PRODUCT_PROFILE
     if not legacy_control:
         profile = profile.for_model(model_id)
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=profile.profile_id, x_cluster="test"
+    )
     assert profile.skill_allowlist and profile.development_skill_allowlist
     assert profile.development_product_instructions
     root = tmp_path / "conversations"
@@ -266,6 +269,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
         None,
     ]
     requests = []
+    delegations = []
     analysis_requests = []
     presentation_requests = []
     reviewed = asyncio.Event()
@@ -276,39 +280,32 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
     async def respond(http_request):
         body = await http_request.json()
         system = body["messages"][0]["content"]
-        # Report handoffs are separate Main Agent turns in this same session.
-        handoff = "A stage report was validated" in str(body["messages"][-1]["content"])
+        latest = str(body["messages"][-1]["content"])
         analyzing = "Summarize the candidate evaluation" in system
         names = {tool["function"]["name"] for tool in body.get("tools", [])}
-        content = None
+        if "handoff_to_platform" in names:
+            assert {"set_preparation_plan", "submit_workflow"}.isdisjoint(names)
+            delegations.append(latest)
+            return stream(
+                "handoff_to_platform",
+                {"objective": "Act on the latest user request."},
+                f"delegate-{len(delegations)}",
+            )
         if names == {"inspect_dashboard", "register_dashboard"}:
             presentation_requests.append(body)
-            content = "展示暂未登记，不影响业务执行。"
-        elif handoff:
-            content = "[[echomind:reply]]阶段报告已完成。"
-        elif analyzing:
+            return stream(text="展示暂未登记，不影响业务执行。")
+        if "A stage report was validated" in latest:
+            assert {"handoff_to_main", "write", "submit_workflow"}.isdisjoint(names)
+            link = re.search(r"#echomind-report=v\d+", latest)
+            assert link
+            return stream(text=f"[[echomind:reply]][阶段报告]({link[0]})已完成。")
+        if analyzing:
             assert reviewed.is_set()
             assert not body.get("tools")
             analysis_requests.append(body)
-            content = json.dumps({"summary": "评估已完成", "findings": []})
-        if content is not None:
-            chunks = [
-                {
-                    "choices": [
-                        {
-                            "index": 0,
-                            "delta": {"content": content},
-                            "finish_reason": None,
-                        }
-                    ]
-                },
-                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-            ]
-            return web.Response(
-                text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
-                + "data: [DONE]\n\n",
-                content_type="text/event-stream",
-            )
+            return stream(text=json.dumps({"summary": "评估已完成", "findings": []}))
+        if not names:
+            return stream(text='{"continue":false,"next_action":""}')
         requests.append(body)
         if len(requests) == 1:
             return stream(
@@ -441,9 +438,10 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             assert profile.preparation_policy is not None
             await runtime.create_conversation(
                 SessionSpec(
+                    session_relay=profile.session_relay if paired else None,
                     conversation_id=scope,
                     user_id=owner.user_id,
-                    profile_id=owner.profile_id,
+                    profile_id=profile.profile_id,
                     workspace_root=str(root / scope),
                     # A persisted legacy plan owns its Init and must still execute it.
                     preparation_policy=PreparationPolicy.model_validate(
@@ -498,6 +496,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                 )
             )
             assert prepared.preparation
+            assert "Review the dataset." in json.dumps(requests[0]["messages"])
             preparation_prompt = requests[0]["messages"][0]["content"]
             assert profile.instructions in preparation_prompt
             assert profile.development_product_instructions not in preparation_prompt
@@ -732,6 +731,7 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
                 }
             for model_request in requests:
                 names = {tool["function"]["name"] for tool in model_request["tools"]}
+                assert ("handoff_to_main" in names) == paired
                 assert {"find", "grep", "terminal"} <= names
                 assert {"inspect_workflow_task", "ls", "bash"}.isdisjoint(names)
             assert all(e.payload.get("category") != "subagent" for e in events)
@@ -768,12 +768,26 @@ async def test_main_runs_plans_and_evaluation_starts_only_its_report_runner(
             ]
             assert "Check sample coverage" not in json.dumps(requests[-1])
             finish_review.set()
-            await wait_for(
+            snapshot = await wait_for(
                 lambda s: (
                     not s.experiment_queue
                     and "Check sample coverage" in json.dumps(requests[-1])
                 )
             )
+            if paired:
+                prepare, review, follow_up_text = delegations
+                assert "Review the dataset." in prepare
+                assert "Review the reports" in review
+                assert "Check sample coverage" in follow_up_text
+            else:
+                assert not delegations
+            assert [
+                item.project_reply
+                for item in snapshot.timeline
+                if isinstance(item, TimelineMessage)
+                and item.task_id == f"report-handoff:{artifact_id}"
+                and item.project_reply
+            ] == [f"[阶段报告](#echomind-report={artifact_id})已完成。"]
     finally:
         finish_plan_turn.set()
         finish_review.set()
@@ -926,6 +940,7 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
         await runtime.submit_command(scope, queued, context)
         queue = store.load_snapshot().experiment_queue
         assert queue and queue[0]["task_id"] == "requirement:durable"
+        assert queue[0]["origin"] == "user"
     finally:
         await runtime.close()
 
@@ -940,6 +955,7 @@ async def test_retire_roles_after_running_stage_and_recover_queued_requirement(
         assert [
             notice.task_id for _, notice, _ in restored.external_task_notifications
         ] == ["requirement:durable"]
+        assert restored.external_task_notifications[0][1].origin == "user"
         assert not (await runtime.get_snapshot(scope, context)).experiment_queue
     finally:
         await runtime.close()

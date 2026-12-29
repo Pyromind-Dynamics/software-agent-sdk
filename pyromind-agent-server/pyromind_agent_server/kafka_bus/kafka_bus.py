@@ -18,12 +18,12 @@ from datetime import datetime
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from aiokafka.structs import TopicPartition
-from pyromind_common.sdk.logger import get_logger
-from pyromind_common.sdk.utils import env_util
 
 from pyromind_agent_server.kafka_bus.kafka_handler import MessageHandler
 from pyromind_agent_server.kafka_bus.kafka_topic import KafkaTopic
 from pyromind_agent_server.kafka_bus.message_event import MessageEvent
+from pyromind_common.sdk.logger import get_logger
+from pyromind_common.sdk.utils import env_util
 
 
 logger = get_logger(__name__)
@@ -219,17 +219,20 @@ class KafkaMessageBus:
             )
             self._consumer_tasks.append(task)
             return True
-        except Exception as e:
+        except (Exception, asyncio.CancelledError) as e:
+            # Shutdown can cancel bootstrap before the consumer is registered.
+            try:
+                await consumer.stop()
+            except Exception:
+                logger.warning("[MessageBus] 关闭未启动的 Consumer 失败", exc_info=True)
+            if isinstance(e, asyncio.CancelledError):
+                raise
             logger.error(
                 "[MessageBus] Consumer 启动失败: topic=%s, group=%s, error=%s",
                 topic,
                 group_id,
                 e,
             )
-            try:
-                await consumer.stop()
-            except Exception:
-                pass
             return False
 
     async def _consume_loop(

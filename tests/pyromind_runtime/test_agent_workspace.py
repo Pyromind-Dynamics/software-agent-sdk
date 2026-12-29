@@ -40,6 +40,8 @@ _SANDBOX_ID = "sb-123456789abc"
 @asynccontextmanager
 async def _workspace(
     handler: Callable[[web.WebSocketResponse], Awaitable[None]],
+    *,
+    middleware: Callable[[web.Request], Awaitable[web.WebSocketResponse]] | None = None,
 ) -> AsyncIterator[AgentWorkspace]:
     async def execute(request: web.Request) -> web.WebSocketResponse:
         assert request.query["sandbox_id"] == _SANDBOX_ID
@@ -61,7 +63,7 @@ async def _workspace(
                     "token": "test-ticket",
                     "expires_in": 3600,
                     "api_base_url": f"http://{request.host}/api/v1",
-                    "rift_gateway": request.host,
+                    "rift_gateway": request.host if middleware is None else "",
                 }
             }
         )
@@ -85,6 +87,8 @@ async def _workspace(
     app.router.add_post("/api/v1/auth/token", exchange)
     app.router.add_get(f"/api/v1/sandboxes/{_SANDBOX_ID}", detail)
     app.router.add_get("/v1/exec", execute)
+    if middleware is not None:
+        app.router.add_get(f"/api/v1/sandboxes/{_SANDBOX_ID}/exec-stream", middleware)
     async with TestServer(app) as server:
         cfg = load_rift_config(str(server.make_url("/")), use_env_override=False)
         client = RiftWsClient(cfg, "test-cred", _SANDBOX_ID)
@@ -204,6 +208,55 @@ async def test_local_terminal_uses_sdk_rift_and_streams_before_exit():
             stream.assert_called_once()
             assert stream.call_args.kwargs["use_rift"] is True
             assert stream.call_args.kwargs["timeout"] == 3600
+
+
+@pytest.mark.parametrize("partial", [False, True])
+async def test_sdk_middleware_4003_uses_bound_rift_only_before_output(partial):
+    calls = []
+    output = asyncio.Queue[bytes]()
+
+    async def reject(request: web.Request) -> web.WebSocketResponse:
+        socket = web.WebSocketResponse()
+        await socket.prepare(request)
+        assert (await socket.receive_json())["type"] == "auth"
+        calls.append("middleware")
+        if partial:
+            await socket.receive_json()
+            await socket.send_bytes(b"\x01partial")
+        await socket.close(code=4003, message=b"Exec stream only for custom type")
+        return socket
+
+    async def execute(socket: web.WebSocketResponse) -> None:
+        request = await socket.receive_json()
+        calls.append("rift")
+        assert request["cwd"] == "/workspace/.pyromind-agent/a/sub"
+        assert request["argv"] == [
+            "/usr/bin/env",
+            "PYTHONDONTWRITEBYTECODE=1",
+            "/bin/bash",
+            "-c",
+            "run",
+        ]
+        await socket.send_bytes(b"\x01result")
+        await socket.send_json({"type": "exit", "code": 7})
+
+    async with _workspace(execute, middleware=reject) as workspace, asyncio.timeout(8):
+        command = workspace.execute_stream(
+            "run", "sub", {"PYTHONDONTWRITEBYTECODE": "1"}, 5, output.put
+        )
+        if partial:
+            with pytest.raises(
+                agent_workspace.AgentConnectionLost, match="unconfirmed"
+            ):
+                await command
+            assert calls == ["middleware"]
+            assert output.get_nowait() == b"partial"
+        else:
+            assert await command == 7
+            assert calls == ["middleware", "rift"]
+            assert output.get_nowait() == b"result"
+            assert workspace.connected
+        assert output.empty()
 
 
 async def test_agent_rift_cancel_returns_while_sdk_waits_for_exit() -> None:

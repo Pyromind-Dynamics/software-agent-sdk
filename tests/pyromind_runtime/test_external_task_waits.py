@@ -1,17 +1,20 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock
 
 import pytest
 
 from harness_adapter.pi_adapter.adapter import PiAdapter, _PiSession
 from harness_adapter.pi_adapter.persistence import PiSessionFiles
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.domain.commands import CancelCommand, UserMessageCommand
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
+from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
-from pyromind_runtime.ports.harness import SessionSpec
+from pyromind_runtime.ports.harness import ExternalTaskNotification, SessionSpec
 
 from .fake_adapter import FakeAdapter
 
@@ -213,6 +216,90 @@ async def test_prepare_waits_for_external_tasks_without_queuing_user_messages(
         assert config["project_dialogue"] is False
     finally:
         await adapter.close(handle)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+async def test_session_relay_preserves_mode_and_origin_across_activation(
+    tmp_path, monkeypatch, paired
+):
+    runner = AsyncMock()
+    monkeypatch.setenv("LLM_API_KEY", "local-test-key")
+    monkeypatch.setattr(
+        "harness_adapter.pi_adapter.adapter.PiRunnerProcess", lambda **_: runner
+    )
+    adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
+    profile = ECHOMIND_PRODUCT_PROFILE
+    relay = profile.session_relay
+    assert relay
+    context = RequestContext(user_id="42", profile_id=profile.profile_id)
+    spec = SessionSpec(
+        conversation_id="paired" if paired else "legacy",
+        user_id=context.user_id,
+        workspace_root=str(tmp_path / ("paired" if paired else "legacy")),
+        profile_id=profile.profile_id,
+        product_instructions=profile.instructions,
+        tool_allowlist=profile.tool_allowlist,
+        command_allowlist=profile.command_allowlist,
+        session_relay=relay if paired else None,
+        extra={"session_relay": {"tool_allowlist": ["submit_workflow"]}},
+    )
+    handle = await adapter.create_session(spec, context)
+    try:
+        preparation = runner.start.await_args.args[0]
+        assert ("session_relay" in preparation) == paired
+        if paired:
+            main = preparation["session_relay"]
+            assert main["tool_allowlist"] == list(relay.tool_allowlist)
+            assert relay.preparation_instructions in main["system_prompt"]
+            assert relay.execution_instructions in preparation["system_prompt"]
+            assert "terminal_environment" not in main
+            assert "platform_sdk_enabled" not in main
+        await adapter.update_session_policy(
+            handle,
+            SessionPolicy(
+                product_instructions=profile.development_product_instructions,
+                tool_allowlist=profile.development_tool_allowlist,
+                skill_allowlist=profile.development_skill_allowlist,
+                session_relay=relay,
+            ),
+            context,
+        )
+    finally:
+        await adapter.close(handle)
+
+    handle = await adapter.attach_session(spec.conversation_id, context)
+    try:
+        active = runner.start.await_args.args[0]
+        assert ("session_relay" in active) == paired
+        if paired:
+            prompt = active["session_relay"]["system_prompt"]
+            assert relay.development_instructions in prompt
+            assert relay.preparation_instructions not in prompt
+        await adapter.notify_external_task(
+            handle,
+            ExternalTaskNotification(
+                task_id="requirement:feedback",
+                kind="requirement",
+                origin="user",
+                status="succeeded",
+                hidden_text="Please reconsider recall.",
+            ),
+            context,
+        )
+        assert runner.request.await_args.args[1]["details"]["origin"] == "user"
+    finally:
+        await adapter.close(handle)
+
+    # After release the UI still reports the user-facing session's context.
+    files = PiSessionFiles(tmp_path / spec.conversation_id)
+    config = files.load_session()
+    config["model"] = {"context_window": 1000}
+    files.save_session(config)
+    for filename, tokens in (("main-session.jsonl", 23), ("session.jsonl", 117)):
+        message = {"role": "assistant", "usage": {"totalTokens": tokens}}
+        (files.directory / filename).write_text(json.dumps({"message": message}))
+    usage = await adapter.session_context_usage(spec.conversation_id)
+    assert usage and usage.tokens == (23 if paired else 117)
 
 
 async def test_adapter_wait_query_uses_its_own_session_context(tmp_path):

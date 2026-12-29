@@ -5,12 +5,15 @@ import hashlib
 import json
 from dataclasses import replace
 
+import httpx
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from harness_adapter.pi_adapter import PiAdapter
 from harness_adapter.pi_adapter.business_tools import execute_validation_tool
+from pyromind_agent_server.api.router import create_product_router
+from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.sdk.workspace.local import LocalWorkspace
 from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
@@ -37,10 +40,13 @@ from .test_preparation import (
     preparation_setup as preparation_setup,
     ready_request as ready_request,
 )
+from .test_product_api import _app
 from .test_workflow_execution import FakeSubmission
 
 
-def stream(tool=None, arguments=None, call="call"):
+def stream(
+    tool=None, arguments=None, call="call", *, text="Plan submitted for review."
+):
     delta = (
         {
             "tool_calls": [
@@ -53,7 +59,7 @@ def stream(tool=None, arguments=None, call="call"):
             ]
         }
         if tool
-        else {"content": "Plan submitted for review."}
+        else {"content": text}
     )
     chunks = [
         {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
@@ -72,6 +78,162 @@ def stream(tool=None, arguments=None, call="call"):
         + "data: [DONE]\n\n",
         content_type="text/event-stream",
     )
+
+
+async def test_relay_survives_approved_project_start(
+    preparation_setup, tmp_path, monkeypatch
+):
+    store, _, _ = preparation_setup
+    monkeypatch.setenv("LLM_API_KEY", "local-test-key")
+    requests = []
+    plan = {
+        "entry_task_id": "inspect",
+        "plan": {
+            "goal": "Inspect training inputs",
+            "resources": [
+                {
+                    "id": "source",
+                    "name": "Source",
+                    "storage_path": "/workspace/source.jsonl",
+                }
+            ],
+            "stages": [{"id": "data", "kind": "dataset", "name": "Data"}],
+            "tasks": [
+                {
+                    "id": "inspect",
+                    "kind": "distribution_analysis",
+                    "name": "Distribution",
+                    "stage_id": "data",
+                    "inputs": [{"name": "train_data", "resource_id": "source"}],
+                    "outputs": [{"name": "distribution_stats", "kind": "annotation"}],
+                }
+            ],
+        },
+    }
+
+    async def respond(request):
+        body = await request.json()
+        if not body.get("tools"):
+            return stream(text='{"continue":false,"next_action":""}')
+        requests.append(body)
+        match len(requests):
+            case 1:
+                return stream(
+                    "handoff_to_platform", {"objective": "Plan the audit"}, "delegate"
+                )
+            case 2:
+                return stream("set_preparation_plan", plan, "plan")
+            case 3:
+                return stream(text="[[echomind:reply]]Review the data audit.")
+            case 4:
+                return stream(
+                    "handoff_to_main", {"summary": "Two incompatible schemas"}, "return"
+                )
+            case _:
+                return stream(text="[[echomind:reply]]The input schemas differ.")
+
+    root = tmp_path / "conversations"
+    adapter = PiAdapter(root, terminal_backend="os-sandbox")
+    runtime = ConversationRuntime(root, adapter, preparation_store=store)
+    adapter.set_preparation_handler(
+        runtime.preparation_call, runtime.preparation_revision
+    )
+    adapter.set_plan_validation_handler(
+        runtime.validate_plan_content,
+        task_update=runtime.prepare_plan_task_update,
+        assets=runtime.get_project_assets,
+        patch=runtime.patch_workflow_plan,
+    )
+    adapter.set_external_wait_provider(runtime.pending_external_tasks)
+    adapter.set_turn_settlement_provider(runtime.can_settle_turn)
+    api = _app(tmp_path, runtime)
+    profile = ECHOMIND_PRODUCT_PROFILE
+    api.include_router(create_product_router(profile))
+    llm = web.Application()
+    llm.router.add_post("/v1/chat/completions", respond)
+    try:
+        async with (
+            TestServer(llm) as server,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=api),
+                base_url="http://test",
+                headers={"x-pyromind-debug-user-id": "42", "x-cluster": "test"},
+            ) as client,
+        ):
+            created = await client.post(
+                profile.route_prefix,
+                json={
+                    "llm": {"model": "mock", "base_url": str(server.make_url("/v1"))},
+                    "message": "Audit the input distribution.",
+                },
+            )
+            assert created.status_code == 201, created.text
+            cid = created.json()["conversation_id"]
+            resource = f"{profile.route_prefix}/{cid}"
+
+            async def settled(turns):
+                async with asyncio.timeout(20):
+                    while True:
+                        snapshot = (await client.get(f"{resource}/snapshot")).json()
+                        if len(requests) >= turns and snapshot["status"] != "running":
+                            return snapshot
+                        await asyncio.sleep(0.03)
+
+            ready = await settled(3)
+            assert ready["preparation"]["phase"] == "ready"
+            assert "Review the data audit." in json.dumps(ready["timeline"])
+            assert ready.get("project") is None
+            assert len(requests) == 3
+            assert await runtime._release(cid, reason="test-reload")
+            approved = await client.post(
+                f"{resource}/commands",
+                json={
+                    "type": "create_project",
+                    "command_id": "approve",
+                    "expected_preparation_revision": ready["preparation"]["revision"],
+                },
+            )
+            assert approved.status_code == 202, approved.text
+            completed = await settled(5)
+            assert "The input schemas differ." in json.dumps(completed["timeline"])
+            assert len(requests) == 5
+            tools = [
+                {tool["function"]["name"] for tool in req["tools"]} for req in requests
+            ]
+            assert (
+                "handoff_to_platform" in tools[0]
+                and "set_preparation_plan" not in tools[0]
+            )
+            assert (
+                "set_preparation_plan" in tools[1] and "submit_workflow" not in tools[1]
+            )
+            assert {"handoff_to_main", "record_plan_task"} <= tools[3]
+            assert "set_preparation_plan" not in tools[3]
+            assert (
+                "handoff_to_platform" in tools[4] and "record_plan_task" not in tools[4]
+            )
+            assert "Plan the audit" in json.dumps(requests[3]["messages"])
+            assert profile.session_relay
+            relay = profile.session_relay
+            prepare = requests[0]["messages"][0]["content"]
+            experiment = requests[4]["messages"][0]["content"]
+            assert relay.system_prompt in prepare and relay.system_prompt in experiment
+            assert relay.preparation_instructions in prepare
+            assert relay.development_instructions not in prepare
+            assert relay.development_instructions in experiment
+            assert relay.preparation_instructions not in experiment
+            for turn in (1, 3):
+                platform = requests[turn]["messages"][0]["content"]
+                assert relay.execution_instructions in platform
+                assert relay.system_prompt not in platform
+            main = json.dumps(requests[4]["messages"])
+            assert (
+                "Audit the input distribution" in main
+                and "Two incompatible schemas" in main
+            )
+            assert "distribution_stats" not in main
+    finally:
+        await runtime.close()
 
 
 @pytest.mark.parametrize(

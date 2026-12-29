@@ -1,9 +1,11 @@
 import asyncio
+import json
 from dataclasses import replace
 
 import pytest
 
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.commands import CreateProjectCommand
@@ -267,6 +269,60 @@ async def test_adopted_baseline_notification_is_consumed_after_plan_saved(
     assert store.permits_tool("set_preparation_plan")
     assert not store.permits_tool("ask_user")
     assert not store.permits_tool("write")
+
+
+@pytest.mark.parametrize("inline_ids", [True, False])
+async def test_project_start_summarizes_baseline_ids_only_in_agent_context(
+    queued_preparation, inline_ids
+):
+    runtime, preparation, owner, context, request = queued_preparation
+    scope = owner.conversation_id
+    state = preparation.get(owner)
+    ids = tuple(f"example-{i}" for i in range(1000))
+    digest = sample_ids_digest([{"id": item} for item in ids])
+    baseline = state.baseline.model_copy(
+        update={"sample_ids": ids}
+        if inline_ids
+        else {"sample_count": len(ids), "sample_ids_sha256": digest}
+    )
+    saved = preparation.save(
+        owner, state.model_copy(update={"baseline": baseline}), state.revision
+    )
+    result = await runtime.preparation_call(
+        scope,
+        "set_preparation_plan",
+        request.model_dump(mode="json"),
+        replace(context, preparation_revision=saved.revision),
+    )
+    runtime._store(scope).append(
+        ProductEvent(
+            conversation_id=scope,
+            type="status.changed",
+            run_id="baseline-callback",
+            payload={"status": "finished"},
+        )
+    )
+    await runtime.submit_command(
+        scope,
+        CreateProjectCommand(
+            command_id="create", expected_preparation_revision=result["revision"]
+        ),
+        context,
+    )
+    ((_, notice, _),) = runtime._active[scope].adapter.external_task_notifications
+    assert notice.kind == "project_start"
+    assert (
+        f"Start confirmation is complete for plan {result['revision']}."
+        in notice.hidden_text
+    )
+    payload = json.loads(notice.hidden_text.rsplit("\n", 1)[1])
+    evidence = payload["completed_preparation_baseline"]
+    assert "sample_ids" not in evidence
+    assert evidence["sample_count"] == len(ids)
+    assert evidence["sample_ids_sha256"] == digest
+    assert evidence["manifest_path"] == "/workspace/init/baseline-1/run_manifest.json"
+    assert evidence["request"]["dataset_sha256"] == baseline.request.dataset_sha256
+    assert preparation.project(owner).baseline == baseline
 
 
 async def test_plan_tool_returns_while_notification_dispatch_holds_lock(

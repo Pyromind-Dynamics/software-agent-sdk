@@ -973,6 +973,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                     "predictions": f"/workspace{out}/predictions.jsonl",
                 }
                 assert view.baseline is not None
+                assert evidence["sample_count"] == view.baseline.total_samples
+                assert "sample_ids" not in evidence
                 assert evidence["max_tokens"] == view.baseline.request.max_tokens
                 assert (
                     evidence["task_prompt_sha256"]

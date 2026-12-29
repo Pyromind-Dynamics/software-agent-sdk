@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -238,10 +239,11 @@ async def test_create_consumer_success_starts_consume_loop(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_consumer_failure_stops_consumer(monkeypatch):
+@pytest.mark.parametrize("error", [RuntimeError("boom"), asyncio.CancelledError()])
+async def test_create_consumer_failure_stops_consumer(monkeypatch, error):
     bus = KafkaMessageBus()
     consumer = AsyncMock()
-    consumer.start.side_effect = RuntimeError("boom")
+    consumer.start.side_effect = error
 
     monkeypatch.setattr(
         "pyromind_agent_server.kafka_bus.kafka_bus.env_util.get_kafka_brokers",
@@ -252,9 +254,12 @@ async def test_create_consumer_failure_stops_consumer(monkeypatch):
         lambda *args, **kwargs: consumer,
     )
 
-    ok = await bus._create_consumer("workflow_monitor_topic", "group-1")
-
-    assert ok is False
+    if isinstance(error, asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await bus._create_consumer("workflow_monitor_topic", "group-1")
+    else:
+        ok = await bus._create_consumer("workflow_monitor_topic", "group-1")
+        assert ok is False
     consumer.stop.assert_awaited_once()
     assert bus._consumers == []
 

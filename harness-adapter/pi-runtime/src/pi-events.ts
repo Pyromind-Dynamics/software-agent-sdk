@@ -36,7 +36,7 @@ export class PiEventNormalizer {
   private streamedProjectReply = false;
   private readonly publishedArguments = new Map<string, string>();
 
-  translate(event: AgentSessionEvent, publicUpdates = false, preparation = false, projectDialogue = false): RunnerEvent[] {
+  translate(event: AgentSessionEvent, publicUpdates = false, preparation = false, projectDialogue = false, source?: "main" | "platform"): RunnerEvent[] {
     const directReply = preparation && !!this.turnId && !this.taskId;
     const projectReply = projectDialogue || this.projectCallback;
     switch (event.type) {
@@ -85,7 +85,7 @@ export class PiEventNormalizer {
       case "message_end": {
         // A preparation callback can finish the user's request without a new user turn.
         const callbackReply = preparation && !!this.taskId && /^(?:preparation-evidence|preparation-review):/.test(this.taskId);
-        return this.endMessage(event.message, directReply, projectReply, callbackReply);
+        return this.endMessage(event.message, directReply, projectReply, callbackReply, source);
       }
       case "tool_execution_start":
         this.toolArguments.set(event.toolCallId, { args: sanitizeJson(event.args), turnId: this.turnId });
@@ -157,7 +157,7 @@ export class PiEventNormalizer {
     return [this.make("message.started", { message_id: this.messageId, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content: messageContent(message) })];
   }
 
-  private endMessage(message: AgentMessage, directReply: boolean, projectDialogue: boolean, callbackReply: boolean): RunnerEvent[] {
+  private endMessage(message: AgentMessage, directReply: boolean, projectDialogue: boolean, callbackReply: boolean, source?: "main" | "platform"): RunnerEvent[] {
     if (message.role !== "user" && message.role !== "assistant") return [];
     const id = this.messageRole === message.role && this.messageId ? this.messageId : randomUUID();
     this.messageId = undefined;
@@ -166,16 +166,19 @@ export class PiEventNormalizer {
       ? (text) => text.replace(MARKDOWN_LINK_PATTERN, (_link, label: string, url: string) =>
           `${label}${this.storageUrls.get(signedUrlIdentity(url) ?? "") ?? url})`)
       : undefined);
-    // A final answer contains no tool calls. Intermediate tool commentary stays internal.
+    // A marked explanation before handing over control is part of the public
+    // conversation. Never publish ordinary tool commentary or handoff arguments.
+    const transfer = source === "main" && message.role === "assistant" && message.stopReason === "toolUse"
+      && message.content.some(block => block.type === "toolCall" && block.name === "handoff_to_platform");
     let reply: string | undefined;
-    if ((directReply || projectDialogue || callbackReply) && message.role === "assistant" && message.stopReason === "stop"
-      && !message.content.some(block => block.type === "toolCall")) {
+    if ((directReply || projectDialogue || callbackReply) && message.role === "assistant" &&
+      (transfer || (message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall")))) {
       const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n").trimStart();
       const marked = text.startsWith(PUBLIC_REPLY_HEADER);
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
       // Code spans can be identified safely once the complete reply is available.
       const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
-      if ((marked || (!callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
+      if ((marked || (!transfer && source !== "platform" && !callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,

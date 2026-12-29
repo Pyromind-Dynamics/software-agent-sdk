@@ -8,10 +8,12 @@ from pyromind_agent_server.agent_profiles.echomind_manager import (
     DEEPSEEK_PROMPTS,
     ECHOMIND_MANAGER_PROFILE,
     ECHOMIND_PREPARATION_PROMPT,
+    ECHOMIND_SESSION_RELAY,
 )
 from pyromind_agent_server.agent_profiles.spec import ModelPrompts
 from pyromind_runtime.application.product_instructions import DATA_FLYWHEEL_INSTRUCTIONS
 from pyromind_runtime.domain.preparation import PreparationPolicy
+from pyromind_runtime.domain.session_policy import SessionRelay
 from pyromind_runtime.domain.task_correlation import WORKFLOW_FAILURE_DIAGNOSIS_ROLE
 from pyromind_runtime.ports.harness import DelegatedRole
 
@@ -36,15 +38,20 @@ class ConversationProfile:
     preparation_policy: PreparationPolicy | None = None
     execution_only: bool = False
     model_prompts: ModelPrompts | None = None
+    session_relay: SessionRelay | None = None
 
     def for_model(self, model_id: str | None) -> ConversationProfile:
         prompts = self.model_prompts
         if prompts is None or not model_id or not prompts.model_ids.fullmatch(model_id):
             return self
+        relay = self.session_relay
+        if relay is not None and prompts.relay_prompt:
+            relay = relay.model_copy(update={"system_prompt": prompts.relay_prompt})
         return replace(
             self,
             instructions=prompts.preparation,
             development_product_instructions=prompts.execution,
+            session_relay=relay,
         )
 
 
@@ -126,10 +133,11 @@ _PREPARATION_POLICY = _load_preparation_policy()
 
 
 ECHOMIND_PRODUCT_PROFILE = ConversationProfile(
-    configuration_version=94,
+    configuration_version=99,
     replace_default_prompt=True,
     create_project_on_open=True,
     model_prompts=DEEPSEEK_PROMPTS,
+    session_relay=ECHOMIND_SESSION_RELAY,
     route_prefix="/api/v2/echomind/conversations",
     execution_only=True,
     profile_id=ECHOMIND_MANAGER_PROFILE.name,

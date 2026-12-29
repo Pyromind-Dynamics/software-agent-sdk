@@ -33,7 +33,7 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 ## EchoMind 平台评测
 
-Prepare 由 Main Agent 按下文提交 Studio Init 并登记回执。EchoMind 项目每轮训练保存的**每个 checkpoint 都必须独立走平台 Eval**，只有一个也要评测。新建计划和新一轮计划均按下列步骤登记托管 Watch，所有 step 共用计划中的同一个选模任务。
+Prepare 和实验阶段都支持数据分析与基模评测。按下文提交 Studio Init 并登记回执。EchoMind 项目每轮训练保存的**每个 checkpoint 都必须独立走平台 Eval**，只有一个也要评测。新建计划和新一轮计划均按下列步骤登记托管 Watch，所有 step 共用计划中的同一个选模任务。
 
 有 Prepare 基线时，各 checkpoint 使用基模 Init 的固定验证清单、输入映射和任务指令。已绑定 Frozen Reward 时，用 `get_project_reward` 核对版本，Watch 自动绑定已批准的 Reward，不额外传 `frozen_reward`，不自行改写评分器。只有已批准、保留 Studio 选模任务的历史计划依照[原有回执](../frozen-reward-evaluation/SKILL.md#历史-studio-计划)执行。
 

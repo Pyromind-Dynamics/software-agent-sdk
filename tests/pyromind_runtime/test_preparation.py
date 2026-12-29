@@ -859,6 +859,8 @@ async def test_http_prepare_create_and_cross_profile_denial(
             identity = response.json()["conversation_id"]
             pid = response.json()["project_identity"]["project_id"]
             assert adapter.created_specs[0].resource_scope == pid
+            assert adapter.created_specs[0].session_relay == profile.session_relay
+            assert "session_relay" not in response.json()
             ctx = RequestContext(
                 user_id="42", profile_id=profile.profile_id, x_cluster="west"
             )
@@ -987,6 +989,10 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                 assert (
                     files.load_session()["product_instructions"]
                     == selected.instructions
+                )
+                assert selected.session_relay is not None
+                assert files.load_session()["session_relay"] == (
+                    selected.session_relay.model_dump(mode="json")
                 )
                 saved = FileProductStore(root / conversation_id)
                 assert saved.configuration_version() == profile.configuration_version

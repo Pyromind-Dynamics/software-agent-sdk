@@ -283,6 +283,7 @@ async def test_runtime_queues_once_after_last_report_and_dispatches_planning(
     await case.runtime._dispatch_queued_tasks(case.active, case.store)
     assert len(case.adapter.external_task_notifications) == 1
     notification = case.adapter.external_task_notifications[0][1]
+    assert notification.origin == "scheduler"
     assert "set_iteration_plan" in notification.hidden_text
     assert not case.store.load_snapshot().experiment_queue
     assert case.preparations.get(case.owner).phase == "active"

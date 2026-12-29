@@ -9,6 +9,7 @@ class ModelPrompts:
     model_ids: Pattern[str]
     preparation: str
     execution: str
+    relay_prompt: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -7,6 +7,7 @@ from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.preparation import SetPreparationPlan
 from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisJob,
     StageAnalysisMetric,
@@ -80,7 +81,19 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
             await runtime.project_memory(cid, replace(context, user_id="other"))
 
         service = Preparations(db)
-        first = service.set_plan(owner, ready_request, policy, 0)
+        proposal = ready_request.model_dump(mode="json")
+        proposal["plan"].update(
+            hypotheses=[{"claim": "Longer context may improve recall."}],
+            open_questions=["How does latency change?"],
+        )
+        first = service.set_plan(
+            owner, SetPreparationPlan.model_validate(proposal), policy, 0
+        )
+        awaiting = await runtime.project_memory(cid, context)
+        assert (
+            "Unapproved draft" in awaiting
+            and "confirmation is complete" not in awaiting
+        )
         project = db.activate(owner, first.revision, "approve")
         run = ExperimentExecutionView(
             project_id=project.project_id,
@@ -97,6 +110,10 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         )
         runtime._record_execution(product, run)
         previous = await runtime.project_memory(cid, context)
+        activation = f"Start confirmation is complete for plan {project.plan_sequence}."
+        assert activation in previous and "Unapproved draft" not in previous
+        assert "Hypothesis (untested) · Longer context may improve recall." in previous
+        assert "Open question · How does latency change?" in previous
         assert "701" in previous and "failed" in previous
         assert ready_request.plan.constraints[0] in previous
         assert "/workspace/eval.jsonl" in previous
@@ -178,6 +195,7 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         )
         draft = service.set_iteration_plan(owner, amended, policy, first.revision)
         latest = await runtime.project_memory(cid, context)
+        assert activation in latest
         assert "目标是提高准确率" in latest and "只出报告，不要重跑" in latest
         assert "完整测试集" in latest
         assert "仅聊天内容" not in latest and "701" not in latest
@@ -186,10 +204,15 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         assert analysis in latest
         assert first.plan is not None
         assert first.plan.goal in latest and amended.plan.goal not in latest
-        db.activate(owner, draft.revision, "confirm")
+        updated = db.activate(owner, draft.revision, "confirm")
         await runtime.close()
         runtime = ConversationRuntime(root, FakeAdapter(), preparation_store=db)
         restored = await runtime.project_memory(cid, context)
+        assert activation not in restored
+        assert (
+            f"Start confirmation is complete for plan {updated.plan_sequence}."
+            in restored
+        )
         assert amended.plan.goal in restored and "702" not in restored
         assert analysis in restored and "/workspace/model/selected" not in restored
         assert "只出报告，不要重跑" in restored

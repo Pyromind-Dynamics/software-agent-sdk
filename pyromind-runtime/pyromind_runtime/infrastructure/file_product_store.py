@@ -158,8 +158,14 @@ class CommandConflictError(ProductStoreError):
 LEGACY_HARNESS_ID = "openhands"
 
 
+class _LegacyPreparationPolicy(PreparationPolicy):
+    """Keep this retired flag on disk without exposing it in the API."""
+
+    require_baseline_analysis: bool = Field(strict=True)
+
+
 class _Metadata(ContractModel):
-    preparation_policy: PreparationPolicy | None = None
+    preparation_policy: _LegacyPreparationPolicy | PreparationPolicy | None = None
     delegated_roles: tuple[str, ...] | None = None
     configuration_version: int = 0
     conversation_id: str
@@ -177,6 +183,14 @@ class _Metadata(ContractModel):
     capabilities: HarnessCapabilities
     last_sequence: int = Field(default=0, ge=0)
     workspace_archived: bool = Field(default=False, exclude_if=lambda value: not value)
+
+    def current_preparation_policy(self) -> PreparationPolicy | None:
+        policy = self.preparation_policy
+        if isinstance(policy, _LegacyPreparationPolicy):
+            return PreparationPolicy.model_validate(
+                policy.model_dump(exclude={"require_baseline_analysis"})
+            )
+        return policy
 
     def development_policy(self) -> SessionPolicy:
         return SessionPolicy(
@@ -597,7 +611,7 @@ class FileProductStore:
     def access_policy(self) -> dict:
         metadata = self._load_metadata()
         return {
-            "preparation_policy": metadata.preparation_policy,
+            "preparation_policy": metadata.current_preparation_policy(),
             "delegated_roles": metadata.delegated_roles,
             "profile_id": metadata.profile_id,
             "tool_allowlist": metadata.tool_allowlist,
@@ -606,7 +620,7 @@ class FileProductStore:
         }
 
     def preparation_policy(self) -> PreparationPolicy | None:
-        return self._load_metadata().preparation_policy
+        return self._load_metadata().current_preparation_policy()
 
     def configuration_version(self) -> int:
         return self._load_metadata().configuration_version

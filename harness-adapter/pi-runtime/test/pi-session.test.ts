@@ -2,9 +2,143 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtemp, mkdir, writeFile, rm, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { createPiSession, modelRetrySettings } from "../src/pi-session.js";
+import { Type } from "typebox";
+import { createMainSessionParams, createPiSession, modelRetrySettings } from "../src/pi-session.js";
+import { AgentSandbox } from "../src/sandbox-agent.js";
 import type { JsonlRpcPeer } from "../src/rpc-peer.js";
 import { fixture, frame, text } from "./fixtures/no-spin.js";
+
+test("native compaction uses the session's own retention instructions", async t => {
+  const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Summary."));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const params = {
+    ...config, preparation_dialogue: true, tool_allowlist: ["read"],
+    session_relay: { system_prompt: "Explore", tool_allowlist: ["read"], skill_allowlist: [],
+      compaction_instructions: "Keep hypotheses", execution_compaction_instructions: "Keep receipts" },
+  };
+  for (const [input, hint] of [[params, "Keep receipts"], [createMainSessionParams(params), "Keep hypotheses"]] as const) {
+    const { session } = await createPiSession(input, peer);
+    try {
+      for (const content of ["Early findings", "Latest evidence. ".repeat(8_000)]) {
+        session.sessionManager.appendMessage({ role: "user", content, timestamp: Date.now() });
+      }
+      await session.compact();
+      const guidance = requests.at(-1).messages[0].content;
+      assert.equal(guidance.includes("Keep receipts"), hint === "Keep receipts");
+      assert.equal(guidance.includes("Keep hypotheses"), hint === "Keep hypotheses");
+    } finally { session.dispose(); }
+  }
+});
+
+test("a split turn updates the previous summary without losing recent tool receipts", async t => {
+  const stale = "Waiting for the draft to start.";
+  const active = "Plan activated. Continue the approved work.";
+  const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, active));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const { session } = await createPiSession({
+    ...config, tool_allowlist: ["evidence"], project_memory: true,
+    session_relay: { execution_compaction_instructions: "Keep the current decision." },
+  }, peer);
+  t.mock.method(peer, "request", async (method: string) => {
+    assert.equal(method, "project.memory");
+    return "Active plan from current records";
+  });
+  try {
+    const log = session.sessionManager;
+    log.appendMessage({ role: "user", content: "Prepare a draft.", timestamp: 1 });
+    const start = log.appendCustomMessageEntry("pyromind.external_task", active, false, { kind: "project_start" });
+    log.appendCompaction(stale, start, 100000);
+    const tail = log.appendMessage({
+      role: "assistant", content: [
+        { type: "text", text: "Recent work. ".repeat(8000) },
+        { type: "toolCall", id: "recent", name: "evidence", arguments: {} },
+      ], stopReason: "toolUse", timestamp: 2,
+    } as import("@earendil-works/pi-ai").AssistantMessage);
+    log.appendMessage({ role: "toolResult", toolCallId: "recent", toolName: "evidence",
+      content: [{ type: "text", text: "VALIDATED_RECEIPT" }], isError: false, timestamp: 3 });
+    const result = await session.compact();
+    assert.equal(result.firstKeptEntryId, tail);
+    assert.equal(requests.length, 1);
+    const input = JSON.stringify(requests[0].messages);
+    assert.ok(input.includes(stale) && input.includes(active));
+    assert.ok(!input.includes("VALIDATED_RECEIPT"));
+    assert.ok(!result.summary.includes(stale));
+    await session.prompt("Continue.");
+    const messages = JSON.stringify(requests.at(-1).messages);
+    assert.ok(messages.includes(active) && !messages.includes(stale));
+    assert.ok(messages.indexOf("Active plan from current records") > messages.indexOf(active));
+    assert.ok(messages.includes("VALIDATED_RECEIPT"));
+    assert.ok(!JSON.stringify(log.getEntries()).includes("Active plan from current records"));
+  } finally { session.dispose(); }
+});
+
+test("relay sessions keep separate histories, callback permissions and terminal credentials", async t => {
+  const { config, peer, requests, root } = await fixture(t, (_, response) => text(response, "Ready."));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const params = {
+    ...config, preparation_dialogue: true, project_memory: true, platform_sdk_enabled: true, sdk_local: true,
+    terminal_environment: { PRIVATE_ENV: "executor-only" }, system_prompt: "EXECUTION_ONLY",
+    tool_allowlist: ["read", "terminal", "evidence"],
+    session_relay: { system_prompt: "ANALYSIS_ONLY", tool_allowlist: ["read", "terminal"], skill_allowlist: [] },
+  };
+  const calls: string[] = [];
+  t.mock.method(peer, "request", async (method: string) => {
+    calls.push(method);
+    if (method === "permission.check") return { allow: true };
+    if (method === "sandbox.ensure") return {
+      sandbox_type: "agent", sandbox_id: "test", base_url: "https://example.invalid",
+      workspace_path: "/workspace/test", storage_path: "/workspace",
+    };
+    throw new Error(method);
+  });
+  const agentSandbox = new AgentSandbox({
+    async request(method, args) {
+      assert.equal(method, "sandbox.exec");
+      assert.doesNotMatch(JSON.stringify(args.env), /PRIVATE_ENV|PYROMIND_API_KEY/);
+      return { exit_code: 0 };
+    },
+  });
+  const options = (name: string) => ({
+    agentSandbox, completionReviewAllowed: async () => false,
+    relayTool: { name, label: name, description: name, parameters: Type.Object({}),
+      execute: async () => ({ content: [], details: {} }) },
+  });
+  const main = createMainSessionParams(params);
+  const executor = await createPiSession(params, peer, options("handoff_to_main"));
+  const analyst = await createPiSession(main, peer, options("handoff_to_platform"));
+  const close = async ({ session }: typeof analyst) => {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    session.dispose();
+  };
+  try {
+    assert.notEqual(analyst.session.sessionManager.getSessionFile(), executor.session.sessionManager.getSessionFile());
+    await analyst.session.prompt("User data");
+    assert.deepEqual(analyst.session.getActiveToolNames().sort(), ["handoff_to_platform", "read", "terminal"]);
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /EXECUTION_ONLY|sdk_local|platform submissions|prepare-init/);
+    const terminal = analyst.session.getToolDefinition("terminal")!;
+    const result = await terminal.execute("check", { command: "python3 analysis.py" }, undefined, undefined,
+      analyst.session.extensionRunner.createContext());
+    assert.equal(result.details.resultCategory, "success");
+    assert.deepEqual(calls, ["permission.check", "sandbox.ensure"]);
+    assert.match(executor.session.getToolDefinition("terminal")!.description, /prepare-init/);
+    for (const details of [{ kind: "preparation_evidence" }, { kind: "workflow_run", stage_kind: "train" },
+      { kind: "evaluation", stage_kind: "eval" }]) {
+      await executor.session.sendCustomMessage({
+        customType: "pyromind.external_task", display: false, content: "Private callback", details,
+      }, { triggerTurn: true });
+      assert.deepEqual(executor.session.getActiveToolNames().sort(), ["handoff_to_main", "read", "terminal"]);
+      assert.doesNotMatch(JSON.stringify(requests.at(-1)), /ANALYSIS_ONLY|User data/);
+    }
+  } finally { await close(executor); await close(analyst); }
+  const restored = await createPiSession(main, peer, options("handoff_to_platform"));
+  try {
+    await restored.session.prompt("Continue");
+    const resumed = JSON.stringify(requests.at(-1).messages);
+    assert.match(resumed, /User data/);
+    assert.doesNotMatch(resumed, /Private callback/);
+    assert.ok(!calls.includes("project.memory"));
+  } finally { await close(restored); }
+});
 
 for (const [window, configured, threshold] of [
   [1_000_000, undefined, 100_000],

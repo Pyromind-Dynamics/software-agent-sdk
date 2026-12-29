@@ -952,6 +952,10 @@ async def test_preparation_requirement_survives_restart_and_guards_creation(
         }
         invalidated = preparation.get(owner)
         assert invalidated.review_pending and invalidated.revision == plan.revision + 1
+        queued = restored_adapter.external_task_notifications[0][1]
+        assert queued.origin == "user"
+        assert queued.visible_text == "Update the review dataset"
+        assert "call set_preparation_plan before ending" not in queued.hidden_text
         assert "including when the saved plan is unchanged" in (
             restored_adapter.external_task_notifications[0][1].hidden_text
         )

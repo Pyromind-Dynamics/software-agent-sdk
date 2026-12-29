@@ -15,11 +15,13 @@ from pyromind_runtime.domain.commands import (
 )
 from pyromind_runtime.domain.content import TextContent
 from pyromind_runtime.domain.events import ProductEvent, ProductEventType
+from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.session_policy import SessionPolicy
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, ConversationSummary
 from pyromind_runtime.infrastructure.file_product_store import (
     CommandConflictError,
     FileProductStore,
+    ProductStoreCorruptionError,
 )
 
 
@@ -448,6 +450,29 @@ def test_input_command_intent_survives_completion_and_reload(tmp_path: Path) -> 
     assert FileProductStore(store.conversation_dir).load_input_command_receipts() == {
         "answer": (completed, "input-1")
     }
+
+
+def test_retired_analysis_flag_is_only_preserved_in_storage(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    metadata = json.loads(store.metadata_path.read_text())
+    policy = PreparationPolicy.model_validate(
+        {"workflow_nodes": [{"id": "measure", "name": "Measure"}]}
+    )
+    saved = {**policy.model_dump(mode="json"), "require_baseline_analysis": True}
+    metadata["preparation_policy"] = saved
+    store.metadata_path.write_text(json.dumps(metadata))
+    assert (
+        store.preparation_policy()
+        == store.access_policy()["preparation_policy"]
+        == policy
+    )
+    store.append(_status_event("resume", "running"))
+    assert json.loads(store.metadata_path.read_text())["preparation_policy"] == saved
+
+    saved["unknown_policy"] = True
+    store.metadata_path.write_text(json.dumps(metadata))
+    with pytest.raises(ProductStoreCorruptionError):
+        store.preparation_policy()
 
 
 def test_missing_harness_metadata_preserves_legacy_ownership(tmp_path: Path) -> None:

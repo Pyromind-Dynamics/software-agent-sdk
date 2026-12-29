@@ -290,6 +290,47 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
 
 
 @pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
+def test_main_prompt_keeps_research_and_user_decisions_across_phases(model):
+    from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
+
+    profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
+    relay = profile.session_relay
+    assert relay is not None
+    main = " ".join(relay.system_prompt.split())
+    assert "actual predictions" in main and "failure cases" in main
+    assert "rescore compatible predictions" in main
+    assert "fresh predictions" in main and "same evaluation protocol" in main
+    assert "handoff_to_platform" in main and "handoff_to_main" not in main
+    assert "set_preparation_plan" not in main and "set_iteration_plan" not in main
+    assert "permission_guidance" not in main
+    assert main.count("[[echomind:reply]]") == 1
+    assert "separate confirmation in the UI" in relay.preparation_instructions
+    assert "authorized iterations" in relay.development_instructions
+    assert "unapproved draft" in relay.execution_instructions
+    platform = " ".join(relay.execution_instructions.split())
+    assert "When handoff_to_main is available" in platform
+    assert "When handoff_to_main is unavailable" in platform
+    assert "reply directly to the user when requested" in platform
+    assert "Main owns the user-facing technical answer" not in platform
+    for summary in (
+        relay.compaction_instructions,
+        relay.execution_compaction_instructions,
+    ):
+        assert "superseded status" in summary and "next action" in summary
+        assert "requirements from hypotheses" in summary
+    assert "uncertain submissions" in relay.execution_compaction_instructions
+    assert "completed checks" in relay.execution_compaction_instructions
+    for stage in (relay.preparation_instructions, relay.development_instructions):
+        assert "Train and Eval" in stage
+        assert "data analysis" in stage.lower() and "baseline" in stage
+    for prompt in (profile.instructions, profile.development_product_instructions):
+        assert prompt and "permission_guidance" not in prompt
+        assert "handoff_to_platform" not in prompt
+        assert "handoff_to_main" not in prompt
+        assert "# Engineering judgment" not in prompt
+
+
+@pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
 def test_echomind_research_prompt_preserves_user_priority_and_profile_scope(model):
     from pyromind_agent_server.profiles import (
         DEFAULT_PRODUCT_PROFILE,
@@ -964,6 +1005,42 @@ def test_preparation_exposes_only_review_state_and_catalog():
         assert (
             not {"policy", "facts", "missing", "evidence"} & state.model_dump().keys()
         )
+
+
+def test_session_relay_is_opt_in_and_keeps_business_tools_in_execution():
+    from pyromind_agent_server.profiles import (
+        DEFAULT_PRODUCT_PROFILE,
+        ECHOMIND_PRODUCT_PROFILE,
+    )
+
+    assert DEFAULT_PRODUCT_PROFILE.session_relay is None
+    profile = ECHOMIND_PRODUCT_PROFILE
+    relay = profile.session_relay
+    assert relay is not None
+    assert set(relay.tool_allowlist) == {
+        "read",
+        "inspect_inputs",
+        "find",
+        "grep",
+        "write",
+        "edit",
+        "terminal",
+        "ask_user",
+    }
+    for allowed in (profile.tool_allowlist, profile.development_tool_allowlist):
+        assert allowed and set(relay.tool_allowlist).issubset(allowed)
+    assert set(relay.skill_allowlist).issubset(profile.skill_allowlist or ())
+    assert set(relay.skill_allowlist).issubset(
+        profile.development_skill_allowlist or ()
+    )
+    assert "handoff_to_platform" in relay.system_prompt
+    assert "handoff_to_main" in relay.execution_instructions
+    assert "handoff_to_main" not in relay.system_prompt
+    assert "handoff_to_platform" not in profile.instructions
+    assert "inference-evaluation" in (profile.skill_allowlist or ())
+    assert "inference-evaluation" in (profile.development_skill_allowlist or ())
+    assert "submit_workflow" not in (profile.tool_allowlist or ())
+    assert "submit_workflow" in (profile.development_tool_allowlist or ())
 
 
 def test_early_resource_scope_only_enabled_by_manager_profile():

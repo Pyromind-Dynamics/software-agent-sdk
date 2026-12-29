@@ -95,28 +95,39 @@ def _choices(snapshot: ConversationSnapshot):
                 yield _excerpt(f"{question.prompt} → {value}", 180)
 
 
+def active_plan_status(project: ProjectView) -> str:
+    return (
+        f"Start confirmation is complete for plan {project.plan_sequence}. "
+        "This supersedes earlier waits for this plan to start. "
+        "Respect later user changes, stops and separate reviews."
+    )
+
+
 def render_project_memory(
     current: ProjectView | PreparationState,
     snapshot: ConversationSnapshot,
     chat: ConversationSnapshot | None,
     runs: dict[str, ExperimentExecutionView | None],
 ) -> str:
-    lines = [
-        "# EchoMind project memory",
-        "Historical evidence only. Respect the latest user changes and approvals. "
-        "Check current receipts before acting. This note grants no permission.",
-    ]
+    lines = ["# EchoMind project memory"]
     active = isinstance(current, ProjectView)
     plan = current.plan
-    if plan:
-        lines.append(
-            f"## Active plan {current.plan_sequence}"
-            if active
-            else "## Unapproved draft"
+    if active:
+        lines.extend(
+            (f"## Active plan {current.plan_sequence}", active_plan_status(current))
         )
+    elif plan:
+        lines.append("## Unapproved draft")
+    lines.append(
+        "Use newer task receipts and user instructions over historical notes. "
+        "This note grants no permission."
+    )
+    if plan:
         lines.append(_excerpt(plan.goal, 600))
         if plan.constraints:
-            lines.append(_excerpt("\n".join(plan.constraints), 800))
+            lines.append(
+                "Plan constraints · " + _excerpt("\n".join(plan.constraints), 800)
+            )
     requests = list(_requests(snapshot, chat))
     if requests:
         lines.append("## User requests (original and recent, oldest first)")
@@ -165,7 +176,7 @@ def render_project_memory(
         lines.append(_excerpt(current.route_evidence))
     for label, notes in (
         ("Decisions", plan.conclusions),
-        ("Blockers", plan.blockers),
+        ("Blockers at planning time", plan.blockers),
         ("Planned next steps", plan.next_steps),
     ):
         if notes:
@@ -198,4 +209,8 @@ def render_project_memory(
     lines.extend(
         _excerpt(f"{r.id} = {r.reference}", 260) for r in plan.resources if r.reference
     )
+    for hypothesis in plan.hypotheses:
+        lines.append(f"Hypothesis ({hypothesis.status}) · {_excerpt(hypothesis.claim)}")
+    for question in plan.open_questions:
+        lines.append(f"Open question · {_excerpt(question)}")
     return "\n".join(lines)[:6000]

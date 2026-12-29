@@ -87,7 +87,7 @@ Loss 的数值或恰好为整数不能证明它是错误样本计数；未取得
 Gap，再进入 [合成范式](../data-processing/references/paradigms/gap-driven-synthesis.md)
 选择合成方法、试跑和复核。
 loss 只能提示问题，不能证明某个类别缺样，也不能直接据此决定扩增数量。
-主会话在 Train 成功回调后核验模型产物，将 task ID、模型和 checkpoint 的 Storage 路径记入计划。使用已确认的模型产物和评测集执行获批的 Eval。按需交付训练指标与报告，记录缺失的指标。
+在 Train 成功回调后核验模型产物，将 task ID、模型和 checkpoint 的 Storage 路径记入计划。使用已确认的模型产物和评测集执行获批的 Eval。按需交付训练指标与报告，记录缺失的指标。
 
 EchoMind 的训练完成回调按上文逐 checkpoint 核对。其他独立 Studio 任务用计划指定的模型和评测集，评测失败时在同一模型上排查。独立评分可复用匹配的已有预测；验证集变化后需要在新数据上推理，不能把旧预测重评说成新验证集评测。
 仅计划明确要求时，在验证集选模后用所选 checkpoint 做独立 test。测试结果不参与选模。LoRA 合并所选 step。

@@ -1,4 +1,6 @@
 import json
+import subprocess
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -339,6 +341,88 @@ def test_default_python_after_missing_processor(tmp_path, monkeypatch, caplog):
         ["/usr/bin/python3", "-I"],
     ]
     assert "python=/usr/bin/python3" in caplog.text
+
+
+def test_processor_tries_usable_environment_but_never_retries_overflow(
+    tmp_path, monkeypatch
+):
+    candidates = ["missing", "slow", "broken", "working", "unused"]
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: candidates)
+    run = Mock(
+        side_effect=[
+            FileNotFoundError(),
+            subprocess.TimeoutExpired("slow", 90),
+            SimpleNamespace(returncode=1, stderr="RuntimeError: missing operator"),
+            SimpleNamespace(returncode=0, stdout='[["data",1,4097,8192]]'),
+        ]
+    )
+    monkeypatch.setattr(token_budget.subprocess, "run", run)
+    with pytest.raises(ValueError, match="input_tokens=4097"):
+        token_budget.check_token_budget(
+            stage="GRPO",
+            model=str(tmp_path),
+            mount=str(tmp_path),
+            fields={},
+            datasets={},
+            capacity=4096,
+        )
+    assert [call.args[0][0] for call in run.call_args_list] == candidates[:-1]
+
+
+def test_failed_processors_return_safe_actionable_diagnostics(tmp_path, monkeypatch):
+    Image.new("RGB", (4, 3)).save(tmp_path / "img.png")
+    data = tmp_path / "val.jsonl"
+    data.write_text(json.dumps({"q": "private prompt", "photos": ["img.png"]}))
+    monkeypatch.setattr(token_budget, "_processor_pythons", lambda: ("a", "b"))
+    monkeypatch.setattr(
+        token_budget.subprocess,
+        "run",
+        Mock(
+            side_effect=[
+                SimpleNamespace(
+                    returncode=1,
+                    stderr=(
+                        "private traceback\nRuntimeError: load AutoProcessor "
+                        "val.jsonl:1 operator not found Authorization: Bearer PRIVATE"
+                    ),
+                ),
+                SimpleNamespace(returncode=1, stderr="ModuleNotFoundError: no torch"),
+            ]
+        ),
+    )
+    with pytest.raises(ValueError) as failure:
+        token_budget.check_token_budget(
+            stage="Init",
+            model=str(tmp_path),
+            mount=str(tmp_path),
+            fields={"media_field": "photos", "user_prompt_field": "q"},
+            datasets={data: 0},
+            capacity=8192,
+        )
+    message = str(failure.value)
+    assert (
+        "a: RuntimeError: load AutoProcessor val.jsonl:1 operator not found" in message
+    )
+    assert "b: ModuleNotFoundError: no torch" in message
+    assert "private" not in message.lower()
+
+
+def test_template_error_identifies_sample_without_echoing_values(monkeypatch):
+    hf = Mock()
+    processor = hf.AutoProcessor.from_pretrained.return_value
+    processor.apply_chat_template.side_effect = ValueError("private prompt")
+    monkeypatch.setattr(token_budget, "import_module", lambda _: hf)
+    request = {
+        "model": "/model",
+        "stage": "Eval",
+        "samples": [
+            ["/data/val.jsonl", 37, [], True],
+        ],
+    }
+    monkeypatch.setattr(token_budget.sys, "stdin", StringIO(json.dumps(request)))
+    with pytest.raises(SystemExit) as failure:
+        token_budget._main()
+    assert str(failure.value).strip() == "ValueError: apply_chat_template val.jsonl:37"
 
 
 def test_missing_model_before_processor_check(tmp_path, monkeypatch, caplog):

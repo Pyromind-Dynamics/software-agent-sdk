@@ -68,9 +68,20 @@ function notificationScope(details: unknown): keyof typeof scopes | undefined {
   }
 }
 
+export function isPlanPreflight(prompt: string) {
+  return /(?:^|[。！？；\n])\s*(?:请|帮我|请帮我)?(?:仅|只|单独)?(?:预检|校验|验证)(?:一下|这份|当前|训练|准备|迭代|实验|项目|的|该|这个)*计划|^\s*(?:plan_validate\b|(?:only )?(?:validate|preflight) (?:the )?plan\b)/i.test(prompt) &&
+    !/(?:然后|再|并|通过后).{0,8}(?:保存|启动|提交|执行)|(?:and|then) (?:save|start|submit)/i.test(prompt);
+}
+
+function frozenScope(scope?: keyof typeof scopes) {
+  return scope === "report_handoff" || scope === "echomind_resource_repair" ||
+    scope === "echomind_debug_repair" || scope === "plan_preflight";
+}
+
 export function capabilityCeiling(
   allowed: string[] | undefined, echomind = false, recorder?: ObservationRecorder,
   catalog: "legacy" | "shadow" | "focused" = "legacy",
+  relayTool?: string,
 ) {
   return (pi: ExtensionAPI) => {
     if (!allowed) return;
@@ -80,11 +91,12 @@ export function capabilityCeiling(
     const activate = (next?: keyof typeof scopes, trigger?: unknown) => {
       scope = next;
       active = scope ? new Set(scopes[scope].filter(name => ceiling.has(name))) : new Set(ceiling);
+      // A read-only delivery or restricted repair cannot transfer control
+      // into an unrestricted turn. Normal execution can return its findings.
+      if (relayTool && ceiling.has(relayTool) && !frozenScope(scope)) active.add(relayTool);
       if (echomind || catalog === "focused") {
-        const frozen = scope === "report_handoff" || scope === "echomind_resource_repair" ||
-          scope === "echomind_debug_repair" || scope === "plan_preflight";
         if (scope !== "plan_preflight") active.delete("plan_validate");
-        if (frozen && active.has("product_versions") && ceiling.has("artifact_read")) {
+        if (frozenScope(scope) && active.has("product_versions") && ceiling.has("artifact_read")) {
           active.delete("product_versions");
           active.add("artifact_read");
         } else active.delete("artifact_read");
@@ -110,9 +122,10 @@ export function capabilityCeiling(
         (event.message.customType === "pyromind.external_task" || event.message.customType === "pyromind.recovery");
       const preview = (echomind || catalog === "focused") && ceiling.has("plan_validate") &&
         (ceiling.has("set_preparation_plan") || ceiling.has("set_iteration_plan")) &&
-        event.messageType === "user" &&
-        /(?:^|[。！？；\n])\s*(?:请|帮我|请帮我)?(?:仅|只|单独)?(?:预检|校验|验证)(?:一下|这份|当前|训练|准备|迭代|实验|项目|的|该|这个)*计划|^\s*(?:plan_validate\b|(?:only )?(?:validate|preflight) (?:the )?plan\b)/i.test(event.prompt ?? "") &&
-        !/(?:然后|再|并|通过后).{0,8}(?:保存|启动|提交|执行)|(?:and|then) (?:save|start|submit)/i.test(event.prompt);
+        (event.messageType === "user"
+          ? isPlanPreflight(event.prompt ?? "")
+          : event.messageType === "custom" && event.message.customType === "pyromind.handoff" &&
+            isRecord(event.message.details) && event.message.details.plan_preflight === true);
       const details = external ? event.message.details : undefined;
       const counts = activate(preview ? "plan_preflight" : notificationScope(details),
         isRecord(details) ? details.kind : undefined);
@@ -125,8 +138,7 @@ export function capabilityCeiling(
           event.input.operation === "inspect") return { block: true, reason: "Use eval_inspect with one attempt_id or run_id." };
       // product_versions also has write operations. Only frozen evidence reads
       // belong in the handoff and proposal turns.
-      if ((scope === "plan_preflight" || scope === "report_handoff" || scope === "echomind_resource_repair" ||
-          scope === "echomind_debug_repair") && event.toolName === "product_versions" &&
+      if (frozenScope(scope) && event.toolName === "product_versions" &&
           (!("action" in event.input) || event.input.action !== "read")) {
         return { block: true, reason: "Only product_versions(action=read) is available for frozen evidence." };
       }

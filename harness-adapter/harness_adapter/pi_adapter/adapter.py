@@ -247,7 +247,7 @@ from pyromind_runtime.domain.project_storage import StorageProxyConfig
 from pyromind_runtime.domain.reward_bundle import (
     GET_PROJECT_REWARD,
 )
-from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.session_policy import SessionPolicy, SessionRelay
 from pyromind_runtime.domain.snapshot import (
     ContextUsage,
     ConversationSnapshot,
@@ -5990,12 +5990,17 @@ class PiAdapter:
             files = PiSessionFiles(self._safe_conversation_dir(conversation_id))
             if files.directory.is_symlink() or files.session_path.is_symlink():
                 return None
-            config = files.load_session().get("model")
+            saved = files.load_session()
+            config = saved.get("model")
             window = config.get("context_window") if isinstance(config, dict) else None
             if type(window) is not int or window < 1:
                 return None
             tokens = None
-            log = files.session_log_path
+            log = (
+                files.directory / "main-session.jsonl"
+                if saved.get("session_relay")
+                else files.session_log_path
+            )
             if log.is_file() and not log.is_symlink():
                 with log.open("rb") as stream:
                     offset = max(0, stream.seek(0, 2) - 262144)
@@ -6057,6 +6062,10 @@ class PiAdapter:
             "tool_allowlist": policy.tool_allowlist,
             "skill_allowlist": policy.skill_allowlist,
         }
+        # Refresh existing paired sessions only. A single history has no
+        # corresponding dialogue transcript to resume after a policy update.
+        if config.get("session_relay") is not None and policy.session_relay:
+            updated["session_relay"] = policy.session_relay.model_dump(mode="json")
         for name in (
             "resource_scope",
             "product_instructions",
@@ -6713,7 +6722,8 @@ class PiAdapter:
     async def has_pending_session_work(self, handle: SessionHandle) -> bool:
         session = self._sessions.get(handle.session_id)
         if not handle.adapter_delivers_delegated_results and not (
-            session and self._queues_messages(session)
+            session
+            and (self._queues_messages(session) or session.config.get("session_relay"))
         ):
             return False
         runner = session.runner if session else None
@@ -6945,9 +6955,37 @@ class PiAdapter:
             "set_preparation_plan" in (tool_allowlist or ())
         )
         queue_messages = self._queues_messages(session)
+        relay_config = None
+        if session.config.get("session_relay") is not None:
+            relay = SessionRelay.model_validate(session.config["session_relay"])
+            system_prompt += "\n\n" + relay.execution_instructions
+            dialogue = [
+                relay.system_prompt,
+                relay.development_instructions
+                if queue_messages
+                else relay.preparation_instructions,
+            ]
+            if self._terminal_backend == "sandbox":
+                root = SandboxSettings.from_extra(session.extra).mount_path.rstrip("/")
+                dialogue.append(
+                    f"Storage root: {root}\nConversation root: "
+                    f"{root}{PYROMIND_AGENT_STORAGE_ROOT}/{session.session_id}\n"
+                    "Relative paths including public_data/ resolve under this "
+                    "conversation root. Use absolute paths for mounted data."
+                )
+            relay_config = {
+                "system_prompt": "\n\n".join(dialogue),
+                "tool_allowlist": list(relay.tool_allowlist),
+                "skill_allowlist": list(relay.skill_allowlist),
+                "compaction_instructions": relay.compaction_instructions,
+                "execution_compaction_instructions": (
+                    relay.execution_compaction_instructions
+                ),
+            }
         await runner.start(
             {
                 "session_id": session.session_id,
+                **({"session_relay": relay_config} if relay_config else {}),
                 "preparation_dialogue": preparation,
                 "project_dialogue": session.config.get("profile_id") == "echomind"
                 and queue_messages,
@@ -9365,6 +9403,11 @@ def _session_config(spec: SessionSpec) -> dict[str, Any]:
     return {
         "session_id": spec.conversation_id,
         **({"resource_scope": spec.resource_scope} if spec.resource_scope else {}),
+        **(
+            {"session_relay": spec.session_relay.model_dump(mode="json")}
+            if spec.session_relay
+            else {}
+        ),
         "product_instructions": spec.product_instructions,
         "replace_default_prompt": spec.replace_default_prompt,
         "profile_id": spec.profile_id,

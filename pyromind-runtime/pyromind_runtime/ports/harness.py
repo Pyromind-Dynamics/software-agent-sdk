@@ -13,7 +13,7 @@ from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ExecutionResource, HarnessEvent
 from pyromind_runtime.domain.preparation import PreparationPolicy
 from pyromind_runtime.domain.project_storage import StorageProxyConfig
-from pyromind_runtime.domain.session_policy import SessionPolicy
+from pyromind_runtime.domain.session_policy import SessionPolicy, SessionRelay
 from pyromind_runtime.domain.snapshot import (
     ContextUsage,
     OperationActivity,
@@ -65,6 +65,7 @@ class SessionSpec(ContractModel):
     command_allowlist: tuple[str, ...] | None = None
     delegated_roles: tuple[DelegatedRole, ...] | None = None
     preparation_policy: PreparationPolicy | None = None
+    session_relay: SessionRelay | None = None
 
 
 class SessionHandle(ContractModel):
@@ -119,6 +120,9 @@ class RestoreWorkflowResult(ContractModel):
 
 
 class ExternalTaskNotification(ContractModel):
+    origin: Literal["user", "scheduler"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     stage_kind: str | None = Field(default=None, exclude_if=lambda value: value is None)
     correlation: TaskCorrelation | None = None
     task_id: str = Field(min_length=1)

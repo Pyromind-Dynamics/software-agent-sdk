@@ -180,6 +180,35 @@ test("EchoMind scopes notifications, retries and direct tool calls to the grante
   assert.deepEqual(active, allowed);
 });
 
+test("a relay preserves restricted notices and keeps experiment operations available for new outcomes", () => {
+  const handlers = new Map<string, (...args: any[]) => any>();
+  const relayTool = "handoff_to_main";
+  const experiment = ["read", "terminal", "sdk_query", "validate_workflow_dsl", "get_available_gpu",
+    "submit_workflow", "set_iteration_plan", "run_checkpoint_eval", "training_analysis", relayTool];
+  const granted = [...experiment, "plan_validate"];
+  let active: string[] = [];
+  capabilityCeiling(granted, true, undefined, "focused", relayTool)({
+    on: (name: string, handler: any) => handlers.set(name, handler),
+    getAllTools: () => granted.map(name => ({ name })),
+    setActiveTools: (names: string[]) => { active = names; },
+  } as unknown as ExtensionAPI);
+  const start = (customType: string, details: object) =>
+    handlers.get("before_agent_start")!({ messageType: "custom", message: { customType, details } });
+  const call = (toolName: string) => handlers.get("tool_call")!({ toolName, input: {} });
+  for (const kind of ["report_handoff", "echomind_resource_repair", "echomind_debug_repair"]) {
+    start("pyromind.recovery", { kind });
+    assert(!active.includes(relayTool));
+    assert.equal(call(relayTool).block, true);
+    assert.equal(call("submit_workflow").block, true);
+  }
+  start("pyromind.handoff", { plan_preflight: true });
+  assert.deepEqual(active, ["read", "sdk_query", "plan_validate"]);
+  assert.equal(call(relayTool).block, true);
+  start("pyromind.handoff", {});
+  assert.deepEqual(active, experiment);
+  for (const name of experiment) assert.equal(call(name), undefined);
+});
+
 test("focused reads replace only the granted operation in the current turn", () => {
   const handlers = new Map<string, (...args: any[]) => any>();
   let active: string[] = [];

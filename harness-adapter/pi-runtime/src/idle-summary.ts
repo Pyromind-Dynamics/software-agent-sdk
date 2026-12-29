@@ -38,7 +38,8 @@ export class IdleSummary {
   private candidate?: SummaryCandidate;
   private active?: AbortController;
   private lastBoundary?: string;
-  constructor(private readonly budget: number, private readonly apiKey: string) {}
+  constructor(private readonly budget: number, private readonly apiKey: string,
+    private readonly instructions?: string) {}
 
   install(pi: ExtensionAPI) {
     pi.on("session_before_compact", (event) => {
@@ -73,7 +74,7 @@ export class IdleSummary {
     try {
       const result = await generateSummaryWithUsage(messages, model, DEFAULT_COMPACTION_SETTINGS.reserveTokens,
         this.apiKey, undefined, AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]),
-        undefined, history, undefined, session.agent.streamFunction);
+        this.instructions, history, undefined, session.agent.streamFunction);
       if (!controller.signal.aborted && result.text.trim()) {
         this.candidate = { count: messages.length, digest, boundary, summary: result.text };
       }

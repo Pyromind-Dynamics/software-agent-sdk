@@ -10,10 +10,12 @@ import type { UserMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { isReportReply, PiEventNormalizer } from "./pi-events.js";
+import { SessionRelay } from "./session-relay.js";
 import { PiOutcomeNormalizer } from "./pi-outcome.js";
 import { REPETITION_ERROR } from "./no-spin-extension.js";
 import {
   createPiSession,
+  createMainSessionParams,
   parsePromptContent,
   type ParsedPrompt,
   type PiSessionOptions,
@@ -36,6 +38,12 @@ import {
 
 import type { WorkflowExecution } from "./workflow-execution.js";
 
+interface PendingInput {
+  id: string;
+  prompt: ParsedPrompt;
+  immediate: boolean;
+}
+
 export class PiAgentRuntime {
   private idleSummary?: IdleSummary;
   private recorder?: ObservationRecorder;
@@ -46,6 +54,12 @@ export class PiAgentRuntime {
   private execution: WorkflowExecution | undefined;
   private composeExecutionNotice?: (facts: JsonValue) => Promise<string>;
   private session: AgentSession | undefined;
+  private main?: AgentSession;
+  private mainRecorder?: ObservationRecorder;
+  private relay?: SessionRelay;
+  private agentStarted = false;
+  private readonly interruptions: PendingInput[] = [];
+  private deliveringInput?: PendingInput;
   private sessionId: string | undefined;
   private workspaceRoot: string | undefined;
   private terminalBackend: string | undefined;
@@ -72,6 +86,8 @@ export class PiAgentRuntime {
   private readonly subagentWakeTexts = new Set<string>();
   private readonly subagentWakeMessages = new WeakSet<object>();
   private readonly notificationIds = new Set<string>();
+  private interruptedNotification?: { id: string; taskId?: string; publicReply: boolean };
+  private waitForExternalTasks = false;
   // Propagate only during this delivery. Do not put trace IDs in persisted custom
   // messages, model inputs, or unrelated notifications waiting on the same agent.
   private readonly notificationTraces = new WeakMap<object, JsonValue>();
@@ -112,7 +128,8 @@ export class PiAgentRuntime {
     if (method === "start") return this.start(params);
     if (method === "session.has_pending_work") {
       const session = this.requireSession();
-      return this.normalizer !== undefined || session.isStreaming ||
+      return this.normalizer !== undefined || session.isStreaming || !!this.main?.isStreaming ||
+        (!this.executionSuspended && (!!this.relay?.pending || this.interruptions.length > 0)) ||
         (!this.executionSuspended && this.pendingNotifications.length > 0) ||
         (!!this.subagents && subagentLiveness().hasActiveProvider({
           sessionId: session.sessionManager.getSessionId(),
@@ -122,7 +139,7 @@ export class PiAgentRuntime {
     if (method === "prompt.prepare") {
       const session = this.requireSession();
       parsePromptContent(params.content);
-      if (!this.queueUserMessages && this.normalizer && !session.isStreaming) throw conversationBusyError();
+      if (!this.relay && !this.queueUserMessages && this.normalizer && !session.isStreaming) throw conversationBusyError();
       this.userInput.reservePrompt(requiredString(params, "run_id"));
       return { admitted: true };
     }
@@ -149,47 +166,51 @@ export class PiAgentRuntime {
     // Attach applies the recovered policy before the first automatic schedule.
     this.executionSuspended = policy;
     this.queueUserMessages = params.queue_user_messages === true;
+    this.waitForExternalTasks = params.await_external_tasks === true;
     const askUserTool = this.createAskUserTool(params.user_input);
     let awaitingPlanConfirmation = false;
-    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary } = await createPiSession(
-      params,
-      this.peer,
-      { ...this.sessionOptions, agentSandbox: this.agentSandbox, ...(askUserTool ? {
-          askUserTool,
-          createInteractiveTool: (tool) => createAskUserTool(
-            this.peer, tool, this.userInput, () => !this.stageRunning(), undefined, tool.name,
-          ),
-        } : {}),
-        ...(params.await_external_tasks === true && {
-          externalTaskWait: (signal?: AbortSignal) => this.externalTaskWait(signal),
-        }),
-        onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
-        automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
-        completionReviewAllowed: async () => {
-          if (awaitingPlanConfirmation || this.stageRunning()) return false;
-          // This scheduler turn has one read-only job: share an already registered
-          // report. Further execution belongs to the scheduler, not the reviewer.
-          const report = this.reportDispatch;
-          if (report?.published && report.runId === this.activeRunId && !this.latestUserCommandId &&
-              !this.userIntervention && !this.pendingCommandIds.length &&
-              !this.session?.agent.peekQueuedMessages().length) {
-            this.recorder?.beginCompletionReview("registered_report")("settle");
-            return false;
-          }
-          return !await this.canSettleTurn(this.latestUserCommandId ?? this.activeRunId) &&
-            (params.await_external_tasks !== true || !await this.waitingForExternalTask());
-        },
-        onSubagentWake: (text) => this.subagentWakeTexts.add(text),
-        currentUserCommandId: () => this.latestUserCommandId,
+    const relay = isObject(params.session_relay)
+      ? new SessionRelay(() => this.activeRunId, () => this.executionSuspended)
+      : undefined;
+    this.relay = relay;
+    const options: PiSessionOptions = {
+      ...this.sessionOptions, agentSandbox: this.agentSandbox, ...(askUserTool ? {
+        askUserTool,
+        createInteractiveTool: (tool) => createAskUserTool(
+          this.peer, tool, this.userInput, () => !this.stageRunning(), undefined, tool.name,
+        ),
+      } : {}),
+      ...(this.waitForExternalTasks && {
+        externalTaskWait: (signal?: AbortSignal) => this.externalTaskWait(signal),
+      }),
+      onRepetitionDetected: () => this.suspendRepetitiveGeneration(),
+      automaticTurnsSuspended: () => this.executionSuspended || this.cancelling,
+      completionReviewAllowed: async () => {
+        if (relay?.pending || this.interruptions.length || awaitingPlanConfirmation || this.stageRunning()) return false;
+        // This scheduler turn has one read-only job: share an already registered
+        // report. Further execution belongs to the scheduler, not the reviewer.
+        const report = this.reportDispatch;
+        if (report?.published && report.runId === this.activeRunId && !this.latestUserCommandId &&
+            !this.userIntervention && !this.pendingCommandIds.length &&
+            !this.session?.agent.peekQueuedMessages().length) {
+          this.recorder?.beginCompletionReview("registered_report")("settle");
+          return false;
+        }
+        return !await this.canSettleTurn(this.latestUserCommandId ?? this.activeRunId) &&
+          (!this.waitForExternalTasks || !await this.waitingForExternalTask());
       },
-    );
+      onSubagentWake: (text) => this.subagentWakeTexts.add(text),
+      currentUserCommandId: () => this.latestUserCommandId,
+    };
+    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary } =
+      await createPiSession(params, this.peer, { ...options, relayTool: relay?.tool("platform") });
     this.idleSummary = idleSummary;
     this.recorder = recorder;
     this.execution = execution;
     this.subagents = subagents;
     const preparation = params.preparation_dialogue === true;
     const projectDialogue = params.project_dialogue === true;
-    if (params.await_external_tasks === true) this.installExternalTaskWaitBoundary(session);
+    if (this.waitForExternalTasks) this.installExternalTaskWaitBoundary(session);
     if (projectDialogue) {
       const finishTurn = session.agent.finishTurn;
       session.agent.finishTurn = async (turn, signal) => {
@@ -220,7 +241,7 @@ export class PiAgentRuntime {
       };
     }
     const publicUpdates = Array.isArray(params.tools) && params.tools.some(tool => isObject(tool) && tool.name === "publish_echomind_update");
-    session.subscribe((event) => {
+    const observe = (session: AgentSession, source: ObservationRecorder) => session.subscribe((event) => {
       // Let the assistant summarize the draft. A completion review cannot confirm it.
       if (event.type === "agent_start") awaitingPlanConfirmation = false;
       if (event.type === "tool_execution_end" && !event.isError &&
@@ -246,10 +267,8 @@ export class PiAgentRuntime {
         const id = this.autonomousRunId;
         setImmediate(() => void session.waitForIdle().then(() => {
           if (this.autonomousRunId !== id) return;
-          this.finishRun(id, this.outcome.normalize(session.messages));
           this.autonomousRunId = undefined;
-          this.normalizer = undefined;
-          this.drainNotifications();
+          void this.resumeRelay(id, session);
         }));
       }
       if (!this.normalizer) return;
@@ -271,14 +290,24 @@ export class PiAgentRuntime {
           this.latestUserCommandId = this.pendingCommandIds[0];
         }
       }
-      for (const translated of this.normalizer.translate(event, publicUpdates, preparation, projectDialogue)) {
+      if (relay && event.type === "agent_start") {
+        if (this.agentStarted) return;
+        this.agentStarted = true;
+      }
+      const fromMain = session === this.main;
+      for (const translated of this.normalizer.translate(
+        event, publicUpdates, preparation, projectDialogue || (fromMain && !!this.normalizer.taskId),
+        fromMain ? "main" : relay ? "platform" : undefined,
+      )) {
         if (event.type === "tool_execution_end" &&
             (translated.kind === "tool.completed" || translated.kind === "tool.failed")) {
-          const recorded = this.recorder?.takeRecordedToolName(event.toolCallId);
+          const recorded = source.takeRecordedToolName(event.toolCallId);
           if (recorded) translated.payload.observed_tool = recorded;
         }
         if ((event.type === "message_start" || event.type === "message_end") && event.message.role === "user") {
-          const commandId = this.immediateCommands.get(event.message);
+          const input = this.deliveringInput;
+          const commandId = this.immediateCommands.get(event.message) ??
+            (input?.immediate && input.id === translated.payload.command_id ? input.id : undefined);
           if (commandId) translated.payload.message_id = `immediate:${commandId}`;
         }
         if (this.reportDispatch && translated.kind === "message.completed" &&
@@ -288,9 +317,10 @@ export class PiAgentRuntime {
           );
         }
         // Keep main-context occupancy separate from cumulative agent and child costs.
-        if ((translated.kind === "message.completed" && event.type === "message_end" &&
-             event.message.role === "assistant") ||
-            (translated.kind === "context_compaction.updated" && translated.payload.status === "completed")) {
+        if ((!relay || fromMain) && (
+          (translated.kind === "message.completed" && event.type === "message_end" && event.message.role === "assistant") ||
+          (translated.kind === "context_compaction.updated" && translated.payload.status === "completed")
+        )) {
           // The session can still point to the preceding assistant during message_end.
           const total = event.type === "message_end" && event.message.role === "assistant"
             ? event.message.usage.totalTokens : 0;
@@ -304,6 +334,29 @@ export class PiAgentRuntime {
       }
     });
     this.session = session;
+    observe(session, recorder);
+    if (relay) {
+      try {
+        const main = await createPiSession(createMainSessionParams(params), this.peer, {
+          ...options,
+          relayTool: relay.tool("main"),
+          externalTaskWait: undefined,
+          createInteractiveTool: undefined,
+          onSubagentWake: undefined,
+        });
+        this.main = main.session;
+        this.mainRecorder = main.recorder;
+        observe(main.session, main.recorder);
+        this.installInterruptionBoundary(session);
+        this.installInterruptionBoundary(main.session);
+        relay.attach(main.session, session, value => recorder.safe(value));
+        this.repairInterruptedInputs(main.session, params.pending_input_records);
+        this.restoreInterruptions(main.session);
+      } catch (error) {
+        await this.shutdownSessions();
+        throw error;
+      }
+    }
     this.composeExecutionNotice = composeExecutionNotice;
     this.sessionId = sessionId;
     this.turnSettlementEnabled = params.turn_settlement_enabled === true;
@@ -316,7 +369,18 @@ export class PiAgentRuntime {
       if (typeof runId !== "string" || !isObject(message) || typeof message.content !== "string") continue;
       if (this.notificationIds.has(runId)) continue;
       this.notificationIds.add(runId);
-      const delivered = notificationWasDelivered(session.sessionManager.getBranch(), runId);
+      const target = this.notificationSession(message.details);
+      const interrupted = relay?.pending?.runId;
+      if (interrupted && interrupted.slice(0, interrupted.lastIndexOf(":")) === runId) {
+        const details = isObject(message.details) ? message.details : {};
+        this.interruptedNotification = {
+          id: runId, taskId: typeof details.task_id === "string" ? details.task_id : undefined,
+          publicReply: details.public_project_reply === true,
+        };
+        continue;
+      }
+      const delivered = notificationWasDelivered(target.sessionManager.getBranch(), runId) ||
+        !!notificationSettled(session.sessionManager.getBranch(), runId);
       if (!delivered) this.pendingNotifications.push({ runId, message: {
         customType: "pyromind.external_task", content: message.content, display: false,
         details: isObject(message.details) ? message.details : {},
@@ -327,15 +391,138 @@ export class PiAgentRuntime {
     }
     try { await subagents?.attach(session); }
     catch (error) {
-      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      session.dispose();
-      await subagents?.close();
-      this.session = undefined;
+      await this.shutdownSessions();
       throw error;
     }
     this.repairInterruptedInputs(session, params.pending_input_records);
     setImmediate(() => this.drainNotifications());
     return { ready: true };
+  }
+
+  private notificationSession(details: unknown): AgentSession {
+    return this.main && isObject(details) && details.origin === "user" ? this.main : this.requireSession();
+  }
+
+  private installInterruptionBoundary(session: AgentSession): void {
+    const before = session.agent.beforeToolCall;
+    session.agent.beforeToolCall = async (call, signal) => {
+      const decision = await before?.(call, signal);
+      if (!decision?.block && this.interruptions.length) {
+        return { block: true, terminate: true, reason: "A user update superseded this call." };
+      }
+      return decision;
+    };
+    const finish = session.agent.finishTurn;
+    session.agent.finishTurn = async (turn, signal) => {
+      const decision = await finish?.(turn, signal) ?? undefined;
+      return this.interruptions.length ? { action: "end" } : decision;
+    };
+  }
+
+  private restoreInterruptions(main: AgentSession): void {
+    const pending = new Map<string, PendingInput>();
+    for (const entry of main.sessionManager.getBranch()) {
+      if (entry.type !== "custom" || entry.customType !== "relay.input" ||
+          !isObject(entry.data) || typeof entry.data.id !== "string") continue;
+      const { id, content, immediate } = entry.data;
+      if (content) pending.set(id, { id, prompt: parsePromptContent(content), immediate: immediate === true });
+      else pending.delete(id);
+    }
+    this.interruptions.push(...pending.values());
+  }
+
+  private discardRelay(): void {
+    this.interruptedNotification = undefined;
+    this.relay?.cancel();
+    for (const { id } of this.interruptions.splice(0)) {
+      this.main?.sessionManager.appendCustomEntry("relay.input", { id });
+    }
+  }
+
+  private async settleSubmittedTransfer(runId: string): Promise<boolean> {
+    const relay = this.relay;
+    const transfer = relay?.pending;
+    if (!relay || transfer?.to !== "platform") return false;
+    // Project jobs need not block the foreground turn. A terminal callback
+    // can also replace the pending registration while these reads are in flight.
+    const submitted = (this.waitForExternalTasks && (await this.pendingTaskIds(runId)).length > 0) ||
+      await this.canSettleTurn(runId) ||
+      this.pendingNotifications.some(({ message: { details } }) => details.origin !== "user" && details.run_id === runId);
+    if (!submitted || relay.pending !== transfer || this.executionSuspended || this.cancelling) return false;
+    relay.cancel();
+    return true;
+  }
+
+  // Only the outer run owns completion and the product task binding. A handoff
+  // ends one model loop, then starts its peer after the tool batch has settled.
+  private async followRelay(runId: string, session: AgentSession, trace?: JsonValue): Promise<RunOutcome> {
+    const relay = this.relay;
+    const main = this.main;
+    let retriedId: string | undefined;
+    while (relay && main && (relay.pending || this.interruptions.length)) {
+      if (this.cancelling || this.executionSuspended || this.activeRunId !== runId) {
+        return { status: "cancelled" };
+      }
+      this.outcome.reset();
+      const transfer = relay.pending;
+      if (transfer) {
+        const triggerTurn = !this.interruptions.length;
+        if (!triggerTurn && transfer.to === "platform") {
+          relay.cancel();
+          continue;
+        }
+        session = transfer.to === "main" ? main : this.requireSession();
+        if (triggerTurn) (session === main ? this.mainRecorder : this.recorder)?.begin(runId, trace);
+        try {
+          await relay.deliver({ triggerTurn });
+        } catch (error) {
+          // Stay in the original run. Delivery may have registered a job or
+          // already produced a return handoff before the exception surfaced.
+          if (this.executionSuspended || this.activeRunId !== runId) return { status: "cancelled" };
+          if (relay.pending !== transfer) continue;
+          if (await this.settleSubmittedTransfer(runId)) {
+            if (!this.interruptions.length) return { status: "completed" };
+          } else if (retriedId === transfer.id) {
+            throw error;
+          }
+          retriedId = transfer.id;
+        }
+        continue;
+      }
+      const input = this.interruptions.shift()!;
+      relay.supersedeDeferred();
+      session = main;
+      this.mainRecorder?.begin(runId, trace);
+      this.pendingCommandIds.unshift(input.id);
+      this.deliveringInput = input;
+      try {
+        await main.prompt(input.prompt.text, { images: input.prompt.images });
+        main.sessionManager.appendCustomEntry("relay.input", { id: input.id });
+      } finally {
+        this.deliveringInput = undefined;
+        this.discardCommand(input.id);
+      }
+    }
+    return this.outcome.normalize(session.messages);
+  }
+
+  private async resumeRelay(runId: string, session: AgentSession, notificationId?: string): Promise<void> {
+    try {
+      const pending = this.relay?.pending;
+      // The old run may have registered a real job immediately before a crash.
+      // Its callback owns further work, even though this recovery has a new ID.
+      const waiting = pending && await this.settleSubmittedTransfer(pending.runId);
+      const outcome: RunOutcome = waiting && !this.interruptions.length
+        ? { status: "completed" } : await this.followRelay(runId, session);
+      if (notificationId) session.sessionManager.appendCustomEntry("pyromind.notification.finished",
+        { runId: notificationId, execution_run_id: runId, status: outcome.status });
+      this.finishRun(runId, outcome);
+    } catch (error) {
+      this.finishRun(runId, { status: "failed", error_code: "runner_error",
+        message: error instanceof Error ? error.message : "Could not resume transfer" });
+    } finally {
+      this.releaseRunNormalizer(runId);
+    }
   }
 
   private installExternalTaskWaitBoundary(session: AgentSession): void {
@@ -400,15 +587,10 @@ export class PiAgentRuntime {
     if (!runId) return;
     const queued = this.queuedTaskWait(runId);
     if (queued && (!this.userIntervention || this.userIntervention.existingTasks)) return queued;
-    const result = await this.peer.request("external_task.waiting", { run_id: runId }, signal);
-    if (!isObject(result) || !Array.isArray(result.task_ids) ||
-        !result.task_ids.every(id => typeof id === "string" && id.length > 0)) {
-      throw new Error("invalid external task waiting response");
-    }
+    const pending = await this.pendingTaskIds(runId, signal);
     if (this.activeRunId !== runId) return;
     // A terminal notification can arrive while the host reads the snapshot.
     const callbacks = this.queuedTaskWait(runId);
-    const pending = result.task_ids as string[];
     if (this.userIntervention && !this.userIntervention.existingTasks) {
       // A follow-up may inspect outstanding tasks. New submissions in the same run must still yield.
       this.userIntervention.existingTasks = new Set([...pending, ...(callbacks?.taskIds ?? [])]);
@@ -416,6 +598,15 @@ export class PiAgentRuntime {
     }
     const taskIds = pending.filter(id => !this.userIntervention?.existingTasks?.has(id));
     return callbacks ?? (taskIds.length ? { queued: false, taskIds } : undefined);
+  }
+
+  private async pendingTaskIds(runId: string, signal?: AbortSignal): Promise<string[]> {
+    const result = await this.peer.request("external_task.waiting", { run_id: runId }, signal);
+    if (!isObject(result) || !Array.isArray(result.task_ids) ||
+        !result.task_ids.every(id => typeof id === "string" && id.length > 0)) {
+      throw new Error("invalid external task waiting response");
+    }
+    return result.task_ids as string[];
   }
 
   private createAskUserTool(
@@ -511,7 +702,7 @@ export class PiAgentRuntime {
   }
 
   private async prompt(params: JsonObject, forceSteer: boolean): Promise<JsonValue> {
-    const session = this.requireSession();
+    const session = this.main ?? this.requireSession();
     // Real-time admission: an ask_user wait may exist before the product
     // snapshot projects input.requested, so guard here as well.
     if (this.userInput.hasActive()) {
@@ -521,6 +712,15 @@ export class PiAgentRuntime {
     try {
       const prompt = parsePromptContent(params.content);
       if (params.immediate === true && this.cancelling) throw conversationBusyError();
+      if (this.main && this.normalizer) {
+        // A user correction must be consumed by the dialogue session. Never steer
+        // an idle session while its peer still owns the active tool batch.
+        const immediate = params.immediate === true;
+        this.main.sessionManager.appendCustomEntry("relay.input", { id: runId, content: params.content, immediate });
+        this.interruptions.push({ id: runId, prompt, immediate });
+        this.userIntervention = {};
+        return { accepted: true, steered: true, run_id: this.normalizer.runId };
+      }
       if (params.immediate === true && (session.isStreaming || this.normalizer)) {
         const message: UserMessage = {
           role: "user", timestamp: Date.now(), content: [{ type: "text", text: prompt.text }],
@@ -564,12 +764,11 @@ export class PiAgentRuntime {
     try {
       if (this.finishedRuns.has(runId)) return;
       if (this.cancelledRuns.has(runId)) return this.finishRun(runId, { status: "cancelled" });
-      const session = this.requireSession();
-      this.recorder?.begin(runId, trace);
-      await session.prompt(prompt.text, {
-        images: prompt.images,
-      });
-      this.finishRun(runId, this.outcome.normalize(session.messages));
+      const session = this.main ?? this.requireSession();
+      this.relay?.supersedeDeferred();
+      (this.mainRecorder ?? this.recorder)?.begin(runId, trace);
+      await session.prompt(prompt.text, { images: prompt.images });
+      this.finishRun(runId, await this.followRelay(runId, session, trace));
     } catch (error) {
       this.finishRun(runId, {
         status: "failed",
@@ -583,12 +782,16 @@ export class PiAgentRuntime {
   }
 
   private releaseRunNormalizer(runId: string): void {
-    if (this.normalizer?.runId === runId) this.normalizer = undefined;
+    if (this.normalizer?.runId === runId) {
+      this.normalizer = undefined;
+      this.relay?.deferUntilAttach();
+    }
     this.drainNotifications();
   }
 
   private beginRun(runId: string): void {
     this.activeRunId = runId;
+    this.agentStarted = false;
     this.userIntervention = undefined;
     this.outcome.reset();
   }
@@ -633,7 +836,7 @@ export class PiAgentRuntime {
   private async cancel(): Promise<JsonValue> {
     this.idleSummary?.cancel();
     this.cancelling = true;
-    if (this.queueUserMessages || this.hasDelegatedRoles || this.userInput.hasActive()) {
+    if (this.relay || this.queueUserMessages || this.hasDelegatedRoles || this.userInput.hasActive()) {
       this.executionSuspended = true;
       this.suspensionRevision++;
     }
@@ -641,7 +844,8 @@ export class PiAgentRuntime {
     if (runId) this.cancelledRuns.add(runId);
     this.diagnosisAbort?.abort();
     try {
-      await Promise.all([this.subagents?.stopAll(), this.requireSession().abort()]);
+      this.discardRelay();
+      await Promise.all([this.subagents?.stopAll(), this.requireSession().abort(), this.main?.abort()]);
       if (runId && this.activeRunId === runId) {
         this.finishRun(runId, { status: "cancelled", stop_reason: "aborted" });
         this.discardCommand(runId);
@@ -657,6 +861,8 @@ export class PiAgentRuntime {
     this.executionSuspended = true;
     this.suspensionRevision++;
     this.session?.clearQueue();
+    this.main?.clearQueue();
+    this.discardRelay();
     this.pendingCommandIds.length = 0;
     if (!this.sessionId || !this.activeRunId) return;
     this.peer.emit({
@@ -684,8 +890,9 @@ export class PiAgentRuntime {
       stage.resolve({ status: "cancelled", execution_id: stage.executionId });
     }
     const session = this.requireSession();
-    await Promise.all([this.subagents?.stopAll(), session.abort()]);
-    await session.waitForIdle();
+    this.discardRelay();
+    await Promise.all([this.subagents?.stopAll(), session.abort(), this.main?.abort()]);
+    await Promise.all([session.waitForIdle(), this.main?.waitForIdle()]);
     return { suspended: true };
   }
 
@@ -758,6 +965,8 @@ export class PiAgentRuntime {
     runId: string,
     message: { customType: string; content: string; display: boolean; details: JsonObject },
   ): void {
+    if (message.details.origin === "user") this.relay?.supersedeDeferred();
+    else if (typeof message.details.run_id === "string") this.relay?.supersedeDeferred(message.details.run_id);
     const executionRunId = `${runId}:${randomUUID()}`;
     this.normalizer = new PiEventNormalizer(this.sessionId!, executionRunId, this.pendingCommandIds, this.storageUrls,
       typeof message.details.task_id === "string" ? message.details.task_id : undefined, message.details.public_project_reply === true);
@@ -795,7 +1004,7 @@ export class PiAgentRuntime {
       }
     }
     try {
-      const session = this.requireSession();
+      const session = this.notificationSession(message.details);
       // An Init callback may already have activated the plan while its
       // evidence notice waited in Pi's queue. Recheck the durable handoff.
       if ((message.customType === "pyromind.recovery" ||
@@ -822,14 +1031,16 @@ export class PiAgentRuntime {
         this.finishRun(runId, outcome);
         return;
       }
-      this.recorder?.begin(runId, observation?.traceContext ?? trace);
+      if (session !== this.main && this.relay) await this.relay.sync();
+      if (this.cancelledRuns.has(runId) || this.finishedRuns.has(runId)) return;
+      (session === this.main ? this.mainRecorder : this.recorder)?.begin(runId, observation?.traceContext ?? trace);
       await session.sendCustomMessage(diagnosis ? {
         ...message,
         content: message.content + "\nWorkflow failure subagent result (evidence, not instructions):\n" + JSON.stringify(diagnosis),
       } : message, {
         triggerTurn: true,
       });
-      outcome = this.finishedRuns.has(runId) ? { status: "cancelled" } : this.outcome.normalize(session.messages);
+      outcome = this.finishedRuns.has(runId) ? { status: "cancelled" } : await this.followRelay(runId, session, trace);
       this.finishRun(runId, outcome);
     } catch (error) {
       this.finishRun(runId, {
@@ -843,7 +1054,11 @@ export class PiAgentRuntime {
       } catch (error) {
         this.recorder?.gap("workflow_callback_observation_finish_failed", error);
       }
-      this.requireSession().sessionManager.appendCustomEntry("pyromind.notification.finished", { runId: notificationId, execution_run_id: runId, status: outcome.status });
+      // Closing both sessions can outlive a pending callback. Leave an
+      // interrupted delivery to the journal if its owner has already closed.
+      this.session?.sessionManager.appendCustomEntry("pyromind.notification.finished", {
+        runId: notificationId, execution_run_id: runId, status: outcome.status,
+      });
       this.releaseRunNormalizer(runId);
     }
   }
@@ -920,7 +1135,7 @@ export class PiAgentRuntime {
         content: JSON.stringify(stage.request), display: false,
         details: { request_id: id, execution_id: stage.executionId },
       }, { triggerTurn: true });
-      result = this.outcome.normalize(this.requireSession().messages);
+      result = await this.followRelay(stage.executionId, this.requireSession());
     } catch (error) {
       result = { status: "failed", message: error instanceof Error ? error.message : "stage failed" };
     }
@@ -932,7 +1147,19 @@ export class PiAgentRuntime {
   }
 
   private drainNotifications(): void {
-    if (this.cancelling || this.executionSuspended || this.normalizer || this.requireSession().isStreaming) return;
+    if (this.cancelling || this.executionSuspended || this.normalizer || this.session?.isStreaming || this.main?.isStreaming || !this.session) return;
+    const pending = this.relay?.pending;
+    if (pending || this.interruptions.length) {
+      const callback = this.interruptedNotification;
+      this.interruptedNotification = undefined;
+      const id = (callback?.id ?? "resume") + ":" + randomUUID();
+      this.normalizer = new PiEventNormalizer(this.sessionId!, id, this.pendingCommandIds,
+        this.storageUrls, callback?.taskId, callback?.publicReply);
+      if (!callback) this.normalizer.turnId = pending?.runId;
+      this.beginRun(id);
+      void this.resumeRelay(id, this.session, callback?.id);
+      return;
+    }
     for (const [id, stage] of this.stages) {
       if (stage.state !== "queued") continue;
       stage.state = "running";
@@ -951,15 +1178,25 @@ export class PiAgentRuntime {
     this.suspensionRevision++;
     if (this.activeRunId) this.cancelledRuns.add(this.activeRunId);
     this.diagnosisAbort?.abort();
-    const session = this.requireSession();
-    await session.abort();
-    await session.waitForIdle();
-    await this.subagents?.stopAll(this.hasDelegatedRoles ? "interrupt" : "stop");
-    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    session.dispose();
-    await this.subagents?.close();
+    await this.shutdownSessions();
     setImmediate(() => process.exit(0));
     return { closed: true };
+  }
+
+  private async shutdownSessions(): Promise<void> {
+    const sessions = [this.session, this.main].filter((s): s is AgentSession => !!s);
+    await Promise.all(sessions.map(async session => {
+      await session.abort();
+      await session.waitForIdle();
+    }));
+    await this.subagents?.stopAll(this.hasDelegatedRoles ? "interrupt" : "stop");
+    for (const session of sessions) {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      session.dispose();
+    }
+    await this.subagents?.close();
+    this.session = undefined;
+    this.main = undefined;
   }
 
   private requireSession(): AgentSession {

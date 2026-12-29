@@ -1,0 +1,428 @@
+import assert from "node:assert/strict";
+import { rm } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
+import test, { type TestContext } from "node:test";
+import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import { PiAgentRuntime } from "../src/agent-runtime.js";
+import type { JsonObject } from "../src/protocol.js";
+import { eventually, fixture, frame, text } from "./fixtures/no-spin.js";
+
+function call(response: ServerResponse, name: string, args: object, publicText?: string) {
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  frame(response, { role: "assistant", content: publicText, tool_calls: [{
+    index: 0, id: name, type: "function", function: { name, arguments: JSON.stringify(args) },
+  }] });
+  frame(response, {}, "tool_calls");
+  response.end("data: [DONE]\n\n");
+}
+
+async function pair(t: TestContext, next: (step: number, response: ServerResponse) => void) {
+  t.mock.method(process, "exit", () => undefined);
+  const turns: string[] = [];
+  let reviews = 0;
+  const f = await fixture(t, (body, response) => {
+    if (JSON.stringify(body.messages[0]).includes("Review whether the assistant")) {
+      reviews++;
+      return text(response, '{"continue":false,"next_action":""}');
+    }
+    turns.push(JSON.stringify(body));
+    next(turns.length, response);
+  });
+  const jobs: string[] = [];
+  const pending = new Set<string>();
+  const projectRuns = new Set<string>();
+  const artifacts = new Map<string, string>();
+  t.mock.method(f.peer, "request", async (method: string, params: JsonObject) => {
+    if (method === "external_task.waiting") return { task_ids: [...pending] };
+    if (method === "execution.can_settle_turn") return { can_settle: projectRuns.has(String(params.run_id)) };
+    if (method === "input.request") return {
+      status: "answered", answers: [{ question_id: "measure", option_id: "recall" }],
+    };
+    throw new Error(method);
+  });
+  let runtime: PiAgentRuntime;
+  async function start(development: boolean) {
+    runtime = new PiAgentRuntime(f.peer);
+    await runtime.handle("start", {
+      ...f.config, tools: [], tool_allowlist: ["read", "terminal", "ask_user"], system_prompt: "PLATFORM_PRIVATE",
+      user_input: { enabled: true, tool: { input_schema: {
+        type: "object", properties: { questions: { type: "array", items: { type: "object" } } },
+      } } },
+      session_relay: { system_prompt: "MAIN_PRIVATE", tool_allowlist: ["read", "ask_user"], skill_allowlist: [] },
+      preparation_dialogue: !development, project_dialogue: development, queue_user_messages: development,
+      await_external_tasks: true, turn_settlement_enabled: development,
+    });
+    const { main, session: platform } = runtime as unknown as { main: AgentSession; session: AgentSession };
+    const read = main.agent.state.tools.find(tool => tool.name === "read")!;
+    t.mock.method(read, "execute", async (_id: string, args: { path: string }) => {
+      const content = artifacts.get(args.path);
+      if (!content) throw new Error("Missing test artifact " + args.path);
+      return { content: [{ type: "text", text: content }], details: {} };
+    });
+    const terminal = platform.agent.state.tools.find(tool => tool.name === "terminal")!;
+    t.mock.method(terminal, "execute", async (_id: string, args: { command: string }) => {
+      jobs.push(args.command);
+      pending.add(args.command);
+      return { content: [{ type: "text", text: "PRIVATE_SDK_LOG" }], details: {} };
+    });
+  }
+  t.after(async () => {
+    await runtime.handle("close", {});
+    await new Promise<void>(done => setImmediate(done));
+    await rm(f.root, { recursive: true, force: true });
+  });
+  await start(false);
+  return {
+    ...f, turns, jobs, pending, projectRuns, artifacts, reviews: () => reviews,
+    get sessions() { return runtime as unknown as { main: AgentSession; session: AgentSession }; },
+    busy: () => runtime.handle("session.has_pending_work", {}),
+    restart: async () => {
+      await runtime.handle("close", {});
+      await new Promise<void>(done => setImmediate(done));
+      await start(true);
+    },
+    cancel: () => runtime.handle("cancel", {}),
+    prompt: (id: string, value: string, immediate = false) => runtime.handle("prompt",
+      { run_id: id, content: [{ type: "text", text: value }], immediate }),
+    notify: (id: string, details: JsonObject, content: string) => runtime.handle("notify",
+      { run_id: "callback:" + id + ":succeeded", content, resume_interrupted: true,
+        details: { task_id: id, resume_interrupted: true, ...details } }),
+    settled: (n: number) => eventually(() => f.events.filter(e => e.kind === "run.finished").length === n),
+  };
+}
+
+test("a delegated Init yields for Studio, returns to Main once, and survives phase restart", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Run baseline" }, "[[echomind:reply]]Compare recall.");
+    if (step === 2) return call(response, "terminal", { command: "init" });
+    if (step === 3) return call(response, "handoff_to_main", { summary: "Recall 0.7", artifacts: ["results/report.json"] });
+    if (step === 4) return text(response, "[[echomind:reply]]Review the missed samples.");
+    if (step === 5) return call(response, "terminal", { command: "train" });
+    if (step === 6) return call(response, "terminal", { command: "eval" });
+    if (step === 7) return call(response, "handoff_to_main", { summary: "Recall 0.9" });
+    text(response, "[[echomind:reply]]Recall improved.");
+  });
+  await f.prompt("request", "Study difficult samples.");
+  await f.settled(1);
+  assert.deepEqual(f.jobs, ["init"]);
+  assert.equal(f.reviews(), 0);
+  assert.match(f.turns[0], /MAIN_PRIVATE/);
+  assert.doesNotMatch(f.turns[0], /PLATFORM_PRIVATE|handoff_to_main/);
+  assert.match(f.turns[1], /Study difficult samples/);
+  assert.doesNotMatch(f.turns[1], /MAIN_PRIVATE/);
+  assert.ok(f.events.some(e => e.payload.preparation_reply === "Compare recall."));
+  f.pending.clear();
+  const init = () => f.notify("preparation-evidence:01", {kind: "preparation_evidence"}, "Init verified.");
+  await init();
+  await f.settled(2);
+  assert.match(f.turns[2], /Init verified/);
+  assert.match(f.turns[3], /results\/report.json/);
+  assert.doesNotMatch(f.turns[3], /PRIVATE_SDK_LOG|Init verified/);
+  assert.equal(f.reviews(), 1);
+  await f.restart();
+  await init();
+  await f.notify("start", {kind: "project_start", stage_kind: "train"}, "Start approved plan");
+  await f.settled(3);
+  assert.match(f.turns[4], /PRIVATE_SDK_LOG/);
+  f.pending.clear();
+  await f.notify("train", {kind: "workflow_run", stage_kind: "train"}, "Training done");
+  await f.settled(4);
+  f.pending.clear();
+  await f.notify("eval", {kind: "evaluation", stage_kind: "eval"}, "Checkpoint done");
+  await f.settled(5);
+  assert.deepEqual(f.jobs, ["init", "train", "eval"]);
+  assert.equal(f.turns.length, 8);
+  assert.match(f.turns[7], /Recall 0.7/);
+  assert.match(f.turns[7], /Recall 0.9/);
+  assert.doesNotMatch(f.turns[7], /PRIVATE_SDK_LOG|Training done|Checkpoint done/);
+  assert.equal(f.events.filter(e => e.kind === "agent.started").length, 5);
+  assert.equal(f.reviews(), 2);
+});
+
+test("an experiment can revisit its baseline and analyze new data across rounds", async t => {
+  const report = "public_data/round-two.jsonl";
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_main", { summary: "Round one recall 0.80" });
+    if (step === 2) return text(response, "[[echomind:reply]]Review rare classes.");
+    if (step === 3) return call(response, "handoff_to_platform", { objective: "Recheck baseline on split B" });
+    if (step === 4) return call(response, "terminal", { command: "init-split-B" });
+    if (step === 5) return call(response, "handoff_to_main", { summary: "Split B verified", artifacts: [report] });
+    if (step === 6) return call(response, "read", { path: report });
+    text(response, "[[echomind:reply]]Rare classes need more coverage.");
+  });
+  await f.restart();
+  await f.notify("round-1", { kind: "evaluation", stage_kind: "eval" }, "First checkpoint receipt");
+  await f.settled(1);
+  await f.restart();
+  await f.notify("requirement:round-2", { kind: "requirement", origin: "user" }, "Reassess the base model.");
+  await f.settled(2);
+  assert.deepEqual(f.jobs, ["init-split-B"]);
+  assert.match(f.turns[3], /First checkpoint receipt/);
+  assert.match(f.turns[3], /Reassess the base model/);
+  f.pending.clear();
+  f.artifacts.set(report, '{"rare_class_misses":7}');
+  await f.notify("round-2", { kind: "evaluation", stage_kind: "init" }, "Second baseline receipt");
+  await f.settled(3);
+  assert.equal(f.turns.length, 7);
+  assert.match(f.turns[6], /Round one recall 0.80/);
+  assert.match(f.turns[6], /Split B verified/);
+  assert.match(f.turns[6], /rare_class_misses/);
+  assert.doesNotMatch(f.turns[6], /PRIVATE_SDK_LOG|checkpoint receipt|baseline receipt/);
+  assert.equal(f.events.filter(e => e.payload.project_reply === "Rare classes need more coverage.").length, 1);
+});
+
+test("an immediate correction preempts a stale platform call, queued user requirements reach Main", async t => {
+  let delayed: ServerResponse | undefined;
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Evaluate" });
+    if (step === 2) { delayed = response; return; }
+    text(response, "[[echomind:reply]]Understood");
+  });
+  await f.prompt("request", "Check accuracy");
+  await eventually(() => !!delayed);
+  await f.prompt("adjust", "Do not run inference", true);
+  call(delayed!, "terminal", { command: "stale" });
+  await f.settled(1);
+  assert.deepEqual(f.jobs, []);
+  assert.deepEqual(f.events.filter(e => e.payload.message_id === "immediate:adjust").map(e => e.kind),
+    ["message.started", "message.completed"]);
+  assert.match(f.turns[2], /Do not run inference/);
+  assert.match(f.turns[2], /MAIN_PRIVATE/);
+  await f.notify("requirement:more", {kind: "requirement", origin: "user"}, "Review recall");
+  await f.settled(2);
+  assert.match(f.turns[3], /MAIN_PRIVATE/);
+  await f.notify("requirement:extension", {kind: "requirement", origin: "scheduler"}, "Plan extended");
+  await f.settled(3);
+  assert.match(f.turns[4], /PLATFORM_PRIVATE/);
+  assert.match(f.turns[4], /Review recall/);
+});
+
+test("both sessions resume ask_user and distinguish proposed options from selected answers", async t => {
+  const questions = [{ id: "measure", prompt: "Optimize which metric?", options: [
+    { id: "recall", label: "Selected metric" }, { id: "cost", label: "Alternative metric" },
+  ] }];
+  const f = await pair(t, (step, response) => {
+    if (step === 1 || step === 3) return call(response, "ask_user", { questions });
+    if (step === 2) return call(response, "handoff_to_platform", { objective: "Inspect predictions" });
+    if (step === 4) return call(response, "handoff_to_main", { summary: "Measured recall" });
+    text(response, "[[echomind:reply]]Done");
+  });
+  await f.prompt("input", "Check metrics");
+  await f.settled(1);
+  assert.equal(f.turns.length, 5);
+  assert.match(f.turns[1], /MAIN_PRIVATE/);
+  assert.match(f.turns[2], /Selected metric/);
+  const content = JSON.parse(f.turns[2]).messages.at(-1).content;
+  const changes = JSON.parse((typeof content === "string" ? content : content[0].text).split("\n")[1]);
+  const question = changes.find(item => item.type === "toolCall");
+  const answer = changes.find(item => item.type === "toolResult");
+  assert.deepEqual(question.arguments.questions, questions);
+  assert.equal(question.id, answer.toolCallId);
+  assert.match(answer.content[0].text, /Selected metric/);
+  assert.doesNotMatch(answer.content[0].text, /Alternative metric/);
+  assert.match(f.turns[3], /PLATFORM_PRIVATE/);
+  assert.match(f.turns[4], /Measured recall/);
+  assert.equal(f.reviews(), 1);
+});
+
+test("Main tool history reaches Platform once on delegation and on phase restart, never in reverse", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "read", { path: "public_data/source" });
+    if (step === 2) return call(response, "handoff_to_platform", { objective: "Run baseline" });
+    if (step === 3) return call(response, "terminal", { command: "init" });
+    if (step === 4) return call(response, "handoff_to_main", { summary: "Baseline ready" });
+    if (step === 5) return call(response, "read", { path: "public_data/audit" });
+    if (step === 6) return text(response, "[[echomind:reply]]Plan ready.");
+    if (step === 7) return call(response, "handoff_to_main", { summary: "Check split" });
+    if (step === 8) return call(response, "read", { path: "public_data/split" });
+    if (step === 9) return call(response, "handoff_to_platform", { objective: "Continue experiment" });
+    if (step === 10) return call(response, "handoff_to_main", { summary: "Split verified" });
+    text(response, "[[echomind:reply]]Done.");
+  });
+  const schema = "SOURCE_SCHEMA\n" + "row\n".repeat(1500) + "END_OF_SCHEMA";
+  const credential = String((f.config.model as JsonObject).api_key);
+  f.artifacts.set("public_data/source", schema + "\n" + credential);
+  f.artifacts.set("public_data/audit", "AUDIT_RESULT");
+  f.artifacts.set("public_data/split", "SPLIT_RESULT");
+  await f.prompt("request", "Inspect the data and train.");
+  await f.settled(1);
+  assert.match(f.turns[2], /public_data\/source.*SOURCE_SCHEMA.*END_OF_SCHEMA/);
+  assert.equal(f.turns[2].includes(credential), false);
+  f.pending.clear();
+  await f.notify("baseline", { kind: "preparation_evidence" }, "PRIVATE_BASELINE_CALLBACK");
+  await f.settled(2);
+  await f.restart();
+  await f.notify("approval", { kind: "project_start", stage_kind: "train" }, "PRIVATE_START_CALLBACK");
+  await f.settled(3);
+  assert.equal(f.turns.length, 11);
+  assert.match(f.turns[6], /AUDIT_RESULT.*PRIVATE_START_CALLBACK/);
+  for (const value of ["SOURCE_SCHEMA", "AUDIT_RESULT", "SPLIT_RESULT"]) {
+    assert.equal(f.turns[9].split(value).length, 2, value);
+  }
+  assert.match(f.turns[10], /Baseline ready.*Split verified/);
+  assert.doesNotMatch(f.turns[10], /PRIVATE_SDK_LOG|PRIVATE_BASELINE_CALLBACK|PRIVATE_START_CALLBACK/);
+  assert.deepEqual(f.jobs, ["init"]);
+});
+
+test("cancellation stops an active Platform loop without replaying the goal on attach", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Inspect data" });
+    if (step !== 2) text(response, "[[echomind:reply]]New request");
+  });
+  await f.prompt("cancelled", "Inspect my data");
+  await eventually(() => f.turns.length === 2);
+  await f.cancel();
+  await f.settled(1);
+  await f.restart();
+  await f.prompt("other", "What can we learn?");
+  await f.settled(2);
+  assert.equal(f.turns.length, 3);
+  assert.match(f.turns[2], /MAIN_PRIVATE/);
+  assert.equal((f.events.find(e => e.kind === "run.finished")?.payload.outcome as JsonObject).status, "cancelled");
+});
+
+test("an interrupted callback resumes on the receiving session and settles once", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_main", { summary: "Verified baseline receipt" });
+    if (step !== 2) text(response, "[[echomind:reply]]Recovered analysis");
+  });
+  const callback = () => f.notify("preparation-evidence:02", {kind: "preparation_evidence"}, "Private callback");
+  await callback();
+  await eventually(() => f.turns.length === 2);
+  await f.restart();
+  await eventually(() => f.events.some(e => e.payload.project_reply === "Recovered analysis"));
+  await f.settled(2);
+  assert.match(f.turns[2], /MAIN_PRIVATE/);
+  assert.equal(f.turns[2].split("Verified baseline receipt").length, 2);
+  assert.doesNotMatch(f.turns[2], /Private callback/);
+  assert.equal((await callback() as JsonObject).completed, true);
+  assert.equal(f.turns.length, 3);
+});
+
+test("a transient delivery failure recovers in the same run before draining an unrelated callback", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Inspect the baseline" });
+    text(response, "[[echomind:reply]]Verified");
+  });
+  const notify = () => f.notify("other", { kind: "evaluation", run_id: "earlier" }, "Other evaluation done");
+  t.mock.method(f.sessions.session, "sendCustomMessage", async () => {
+    await notify();
+    throw new Error("Delivery interrupted");
+  }, { times: 1 });
+  await f.prompt("first", "Check baseline");
+  await f.settled(2);
+  const [first, second] = f.events.filter(e => e.kind === "run.finished");
+  assert.equal((first.payload.outcome as JsonObject).status, "completed");
+  assert.equal(first.runId, "first");
+  assert.equal(second.taskId, "other");
+  assert.match(f.turns[1], /Inspect the baseline/);
+  assert.doesNotMatch(f.turns[1], /Other evaluation done/);
+  assert.match(f.turns[2], /Other evaluation done/);
+  assert.equal((await notify() as JsonObject).settled_status, "completed");
+  assert.equal(await f.busy(), false);
+});
+
+for (const receipt of ["running", "callback"]) {
+  test(`lost delivery acknowledgement after submission defers to the project's ${receipt} receipt`, async t => {
+    const f = await pair(t, (step, response) => {
+      if (step === 1) return call(response, "handoff_to_platform", { objective: "Train once" });
+      if (step === 2) return call(response, "terminal", { command: "train" });
+      text(response, "[[echomind:reply]]Training finished");
+    });
+    await f.restart();
+    const { session } = f.sessions;
+    const send = session.sendCustomMessage.bind(session);
+    const callback = () => f.notify("train", {
+      kind: "workflow_run", run_id: "first", blocks_origin_turn: false,
+    }, "Training succeeded");
+    t.mock.method(session, "sendCustomMessage", async (...args: Parameters<typeof send>) => {
+      await send(...args);
+      f.pending.clear();
+      if (receipt === "running") f.projectRuns.add("first");
+      else await callback();
+      throw new Error("Acknowledgement lost");
+    }, { times: 1 });
+    await f.prompt("first", "Run the experiment");
+    if (receipt === "running") {
+      await f.settled(1);
+      await callback();
+    }
+    await f.settled(2);
+    assert.equal((f.events.find(e => e.kind === "run.finished")!.payload.outcome as JsonObject).status, "completed");
+    assert.deepEqual(f.jobs, ["train"]);
+    assert.equal(f.turns.length, 3);
+    assert.match(f.turns[2], /Training succeeded/);
+    assert.equal(await f.busy(), false);
+  });
+}
+
+test("a failed return transfer preserves the findings and a concurrent user correction", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_main", { summary: "Verified result" });
+    text(response, "[[echomind:reply]]Understood");
+  });
+  t.mock.method(f.sessions.main, "sendCustomMessage", async () => {
+    await f.prompt("correction", "Only summarize", true);
+    throw new Error("Interrupted");
+  }, { times: 1 });
+  const notify = () => f.notify("baseline", { kind: "preparation_evidence" }, "Baseline complete");
+  await notify();
+  await f.settled(1);
+  assert.equal((await notify() as JsonObject).settled_status, "completed");
+  assert.equal(f.turns.length, 2);
+  assert.match(f.turns[1], /MAIN_PRIVATE/);
+  assert.match(f.turns[1], /Verified result/);
+  assert.match(f.turns[1], /Only summarize/);
+  assert.equal(f.events.filter(e => e.kind === "message.completed" && e.payload.message_id === "immediate:correction").length, 1);
+  assert.equal(await f.busy(), false);
+});
+
+test("repeated delivery failures leave the runner idle and do not strand a queued callback", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Analyze metrics" });
+    text(response, "[[echomind:reply]]Done");
+  });
+  const { session } = f.sessions;
+  const send = session.sendCustomMessage.bind(session);
+  let attempts = 0;
+  t.mock.method(session, "sendCustomMessage", async (...args: Parameters<typeof send>) => {
+    if (args[0].customType !== "pyromind.handoff") return send(...args);
+    if (++attempts === 1) {
+      await send(args[0], { triggerTurn: false });
+      await f.notify("eval", { kind: "evaluation", run_id: "other" }, "Queued result");
+    }
+    throw new Error("Unavailable");
+  });
+  await f.prompt("first", "Check metrics");
+  await f.settled(2);
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.events.filter(e => e.kind === "run.finished").map(e => (e.payload.outcome as JsonObject).status),
+    ["failed", "completed"]);
+  assert.match(f.turns[1], /Queued result/);
+  assert.equal(await f.busy(), false);
+  await f.restart();
+  await f.settled(3);
+  assert.match(f.turns[2], /Resume the interrupted handoff/);
+  assert.equal(f.turns[2].split("Analyze metrics").length, 2);
+  assert.equal(await f.busy(), false);
+});
+
+test("an existing Studio registration takes precedence over an interrupted transfer", async t => {
+  const f = await pair(t, (step, response) => {
+    if (step === 1) return call(response, "handoff_to_platform", { objective: "Run baseline" });
+    if (step === 3) return call(response, "handoff_to_main", { summary: "Existing baseline verified" });
+    if (step !== 2) text(response, "[[echomind:reply]]Verified");
+  });
+  await f.prompt("first", "Compare predictions");
+  await eventually(() => f.turns.length === 2);
+  f.pending.add("existing");
+  await f.restart();
+  await f.settled(2);
+  assert.equal(f.turns.length, 2);
+  f.pending.clear();
+  await f.notify("existing", { kind: "evaluation", stage_kind: "init" }, "Finished existing job");
+  await f.settled(3);
+  assert.match(f.turns[2], /Finished existing job/);
+  assert.match(f.turns[3], /Existing baseline verified/);
+  assert.deepEqual(f.jobs, []);
+});

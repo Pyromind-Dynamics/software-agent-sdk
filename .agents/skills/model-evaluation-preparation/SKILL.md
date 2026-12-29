@@ -41,7 +41,7 @@ description: 仅用于用户明确要求制定实验计划、执行训练或模�
    `from pathlib import Path`
    `receipt = json.loads((Path("/workspace/agent-runs") / os.environ["PYROMIND_PREPARATION_CONVERSATION_ID"] / "prepare-init.json").read_bytes())`
    `assert str(receipt["task_id"]) == str(task.task_id), "核对已提交的原任务，勿重投"`
-6. 在上面的同一条 platform 命令内核对 SDK 自动写入的回执。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定时按原 out_id 核对，禁止直接重投。收到已核验回调后读本地结果和「可审阅计划」段落。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。按下文约定在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
+6. 在上面的同一条 platform 命令内核对 SDK 自动写入的回执。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定时按原 out_id 核对，禁止直接重投。收到已核验回调后核对预测和报告，交付关键结果与文件路径。技术路线确定后，按「可审阅计划」保存方案。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。按下文约定在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
 
 ## 信息是否足够
 
@@ -77,7 +77,7 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 选取有稳定 ID、覆盖典型和边界表现的代表样本，保留来源。按 Init 执行器要求将样本映射到输入清单；当前 inference-evaluation 使用 JSONL。有图像时核对媒体引用和角色。准备数据时一并核实输出挂载点的剩余空间。空间不足时保留现有文件，报告可用容量和受阻步骤。已挂载且可读的媒体优先直接引用绝对路径，仅生成新清单，避免为转换字段逐张复制。通过终端脚本生成 JSONL 时用 `print(json.dumps(row, ensure_ascii=False), file=out)` 逐行写入，避免嵌套命令的换行转义破坏 Python 字符串。出现模板图与待检图等配对素材时，先按样本 ID 对照原始标注、正式输入和两侧数据转换规则，核实模型实际接收单图还是图组，避免把辅助图当作独立待检样本。有独立测试集时保留其用途。图像在独立列表、对话只含 <image> 占位时，映射 user_prompt_field 与 media_field；messages_field 用于已包含实际媒体的结构化消息。只将用户指令和输入媒体送给基模，参考答案留给评分端。
 
-训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。由 Main Agent 按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
+训练计划以本会话已完成的基模 Init 为依据。当前输入、指令、基模足以推理即可提交；待定的评分标准使用 baseline_predictions 留存预测，基于本会话结果再决策。按 [inference-evaluation](../inference-evaluation/SKILL.md) 走 `pyromind_common.platform.evaluation.stage_evaluation` → `validate_workflow_dsl` → `pyromind_common.platform.workflows.submit_validated_workflow`，在 Studio 创建 Init 任务并核对 SDK 回执。已提交的历史任务继续核对原回执。AVI 质检另读 [AVI 基线口径](../avi-baseline-evaluation/SKILL.md)。核对基模标识、来源和权重；历史训练、合并模型或 checkpoint 只用于用户明确指定的对照。使用中心仓模型时按标识 clone。
 
 用户未指定基模时，合并本轮集群缓存和中心仓候选。用 local 执行 `find /workspace/models/ -name config.json -print`。
 中心仓优先调用 `sdk_query(operation="get_node_info", names=["CloneAndCacheModel"])`，读取 `nodes.CloneAndCacheModel.input.required.model[1].enum`。
@@ -208,7 +208,7 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 
 用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
 
-只有用户明确要求先 SFT 再 RL 时，首次计划在可执行的 SFT 与选模阶段之外，必须在 plan.stages 加入一个无任务的占位 `{"id":"rl_after_sft","kind":"train","name":"RL 奖励校准与训练","enabled":false,"placeholder":true}`。不要把它作为入口，不给它添加任务或资源。选模及报告均成功后，运行时才会通知 Main 规划奖励校准。只提到可能尝试 RL、只要求评估是否适合 RL 或只要求 SFT 时，省略此占位。首次计划明确传 `training_method="sft"`。后续 RL 写入 plan.next_steps，待选点和奖励审批完成后另起迭代。不要把后续 RL 作为当前训练方式。用已核实的标准答案选 SFT checkpoint 时，在本轮计划里明确标签来源、匹配规则、指标和选优方向，登记完整参数的 GT Watch。不得让当前选点依赖选点后才审核的 Reward。若用户明确要求 SFT 也使用冻结奖励，先完成奖励审核和基线重评。
+只有用户明确要求先 SFT 再 RL 时，首次计划在可执行的 SFT 与选模阶段之外，必须在 plan.stages 加入一个无任务的占位 `{"id":"rl_after_sft","kind":"train","name":"RL 奖励校准与训练","enabled":false,"placeholder":true}`。不要把它作为入口，不给它添加任务或资源。选模及报告均成功后，运行时才会发出奖励校准的规划通知。只提到可能尝试 RL、只要求评估是否适合 RL 或只要求 SFT 时，省略此占位。首次计划明确传 `training_method="sft"`。后续 RL 写入 plan.next_steps，待选点和奖励审批完成后另起迭代。不要把后续 RL 作为当前训练方式。用已核实的标准答案选 SFT checkpoint 时，在本轮计划里明确标签来源、匹配规则、指标和选优方向，登记完整参数的 GT Watch。不得让当前选点依赖选点后才审核的 Reward。若用户明确要求 SFT 也使用冻结奖励，先完成奖励审核和基线重评。
 首次训练准备在本会话 Init 核验通过且路线确定后，用 set_preparation_plan 提交 training_method 和 route_evidence。默认省略 baseline_run_id，系统绑定本会话已完成的 Init。显式指定时只复制核验回执或 sdk_query(context) 中的 baseline_run_id，不填占位符或任务编号。规则 RL 复用已确认的完整确定性奖励。本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
 已有完整基模预测时，提交 rubric_rl 训练计划前核对基线重评分已完成，且 `reward_manifest_sha256` 与批准版本一致。缺少匹配分数时按[冻结和计划](../rubric-elicitation/SKILL.md#冻结和计划)复用原预测重评分，等回执核验通过再提交计划。
 
@@ -249,7 +249,7 @@ SFT 提交前发现绑定的训练文件与目标不符时，用 record_plan_tas
 预测型 Init（baseline_predictions）在未映射系统字段时会把 task_prompt 注入 system 消息。SFT 使用分列数据时，先核对 system_prompt_field。若缺失，另存训练清单，逐行补入同一系统指令并核对其余字段、顺序和总数不变。计划中训练资源和 splits.train 均指向核验后的新文件，train_fields 增加 system_prompt_field。保留原文件与固定验证清单，已有等效系统消息时不重复添加。
 普通 SFT 若要写训练步数或保存间隔，在保存计划前用实际训练行数、每卡微批、梯度累积和数据并行度核算。可在已有的 sdk_local 数据检查中使用 [训练资源配置](../training-resource-config/SKILL.md) 的 estimate_sft_schedule。训练条数、图像数、优化器更新步数分开记录。选模覆盖与算力允许时把保存点均匀分布在训练中，避免只在结束时评测。不要改动用户给定的保存间隔。
 goal、resources、stages、tasks、edges 和 constraints 放在 plan 对象内，entry_task_id 与 plan 同级。
-首次准备信息足够后调用 set_preparation_plan。训练任务先确认本会话已核验 Init，仍有 training_init 提示时按其 next_action 继续。提交计划时先填顶层 `entry_task_id`（第一项可执行任务的 ID），再填 `plan`。无需保存 Checklist、
+首次准备的技术路线和输入确定后调用 set_preparation_plan。训练任务先确认本会话已核验 Init，仍有 training_init 提示时按其 next_action 继续。提交计划时先填顶层 `entry_task_id`（第一项可执行任务的 ID），再填 `plan`。无需保存 Checklist、
 证据 ID、ready 标记或版本号。只规划用户需要的后续业务阶段。
 
 [节点目录](workflow-nodes.json) 是可选节点、任务类型的唯一来源。用 read 读取 `.agents/skills/model-evaluation-preparation/workflow-nodes.json`。文件顶层是对象，遍历其中的 `workflow_nodes` 数组查看阶段和任务。
@@ -319,10 +319,10 @@ Train 声明处理后的文件，待上游产物就绪后在训练提交前校�
 
 ### 计划与执行
 
-计划写明目标、真实输入、已确认约束、任务目的与交付物；训练读取字段供数据校验使用，其余节点构造器、DSL 参数等实现细节留到执行时决定。
-根据当前阶段需要的证据推进。已有路线、评分标准和资源估算时，将剩余接口、容量和环境不确定性列为执行检查，继续提交计划；仅为解决具体错误或会改变路线的问题补查文件，不把完整训练环境实测变成规划前置条件。
+计划写明目标、真实输入与交付物。用 `plan.constraints` 记录用户要求和已确认的约束，任务 `description` 说明目的和必要执行条件。训练读取字段供数据校验使用，其余实现细节留到执行时决定。
+技术假设可写入 `plan.hypotheses`（每项用 `claim` 描述），待解问题写入 `plan.open_questions`，实验中要观测的指标和调整依据写入 `plan.next_steps`。仅将确实阻止推进的问题列为 `blockers`。
+复用已核验的结果。路线、评分标准和资源估算已足够时提交计划，只有影响下一步决策或解决实际错误时才补查。
 entry_task_id 选择首先执行的任务，它必须通过 resource_id 引用有实际位置的资源。
-重要信息放入 constraints 或任务 description，不再复制另一份 facts。
 
 资源 ID 由计划命名。中心仓模型用 model_registry_id，Storage 资源用 storage_path。下游通过引用绑定同一资源或上游产物。
 

@@ -264,7 +264,10 @@ from pyromind_runtime.application.preparation_baseline import (
     verify_sft_init,
 )
 from pyromind_runtime.application.project_assets import project_assets
-from pyromind_runtime.application.project_memory import render_project_memory
+from pyromind_runtime.application.project_memory import (
+    active_plan_status,
+    render_project_memory,
+)
 from pyromind_runtime.application.project_observations import (
     attribution_task_source,
     baseline_evaluation_metrics,
@@ -608,7 +611,7 @@ _PREPARATION_REVIEW_INSTRUCTION = (
 )
 _PREPARATION_INIT_INSTRUCTION = (
     "Continue the current training request at its missing Prepare Init prerequisite. "
-    "As Main Agent, build and validate the baseline workflow and submit it as a "
+    "Build and validate the baseline workflow and submit it as a "
     "Studio task using the inference-evaluation skill. Check for an existing "
     "receipt in this conversation and resume it when present. Use the user's "
     "requested model and evaluation data. When references and scoring rules "
@@ -617,8 +620,8 @@ _PREPARATION_INIT_INSTRUCTION = (
     "so submit_validated_workflow saves the receipt to "
     "/workspace/agent-runs/<conversation_id>/prepare-init.json. "
     "Verify the receipt before returning. If missing, repair it from the accepted "
-    "task instead of resubmitting. After the verified baseline returns, "
-    "save the plan, summarize it briefly and wait for UI confirmation."
+    "task instead of resubmitting. Return verified results for Main Agent analysis "
+    "before choosing a training approach."
 )
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
@@ -2760,6 +2763,7 @@ class ConversationRuntime:
         request = baseline.request
         evidence: dict[str, Any] = {
             "baseline_run_id": baseline.run_id,
+            "purpose": baseline.purpose,
             "task_id": baseline.task_id,
             "init_files": {
                 "predictions": f"{output}/predictions.jsonl",
@@ -2792,7 +2796,7 @@ class ConversationRuntime:
             ),
             "output_dir": baseline.output_dir,
             "baseline_dataset_sha256": baseline.request.dataset_sha256,
-            "sample_count": baseline.sample_count,
+            "sample_count": baseline.total_samples or None,
             "failed_samples": baseline.failed_samples,
             "predictions_sha256": baseline.predictions_sha256,
         }
@@ -2811,32 +2815,16 @@ class ConversationRuntime:
             "stop requests. Do not poll Studio, rerun inference, plan or start "
             "training."
             if report_only
-            else "Verified preparation evidence is available. Continue the "
-            "user's current request using these artifacts and the session’s "
-            "preparation instructions. "
-            "Honor a later change of scope or stop request. "
-            "The Init below is verified. Use baseline_dataset_path directly. "
-            "Omit baseline_run_id in set_preparation_plan to bind this Init. "
-            "Keep the frozen file byte-identical. Never rerun an export that "
-            "writes it. Map existing answer fields by name, with GT separate. "
-            "Use init_files for one local read of predictions and report. "
-            "Reuse input_columns and max_tokens below, without rereading "
-            "dataset_config.json or evaluation_config.json. For any extra comparison, "
-            "read evaluation_config.task_prompt directly from init_files.manifest. "
-            "Never transcribe digest constants into scripts. The fallback need "
-            "not equal a concatenation of mapped system and user messages. "
-            "Do not re-query Studio, inspect SDK signatures or repeat passed checks. "
-            "Before planning SFT, match the actual Init system message. "
-            "For baseline_predictions without a mapped system field, the "
-            "runner injects task_prompt as system. Check the training reader "
-            "and prepare a matching train file before binding it. "
-            "For ordinary unpacked SFT, calculate any update count before saving "
-            "the plan: ceil(actual train rows / (batch_size * grad_accum * "
-            "data_parallel)) per epoch. Use the same estimate in the plan and "
-            "reply, respecting max_steps. Do not claim estimated saves as real. "
+            else "Verified preparation evidence is available for analysis. "
+            "Respect the latest user constraints. Use init_files for predictions, "
+            "report and manifest. Reuse the verified input_columns, max_tokens "
+            "and baseline_dataset_path. Preserve the fixed dataset byte-for-byte. "
+            "Recheck Studio, SDK details or passed checks only when a change, "
+            "missing evidence or error affects the decision. "
+            "For SFT, match the training reader to the actual Init messages "
+            "before saving the plan. Keep ground truth separate from inputs. "
             "If preparing a plan, save it for UI confirmation and stop "
-            "after a brief summary. "
-            "Only the user can start the saved plan."
+            "after a brief summary. Only the user can start the saved plan."
         )
         self._queue_task(
             store,
@@ -3817,10 +3805,18 @@ class ConversationRuntime:
             "plan": project.plan.model_dump(mode="json"),
             "entry_task": entry.model_dump(mode="json"),
         }
-        if project.baseline:
-            data["completed_preparation_baseline"] = project.baseline.model_dump(
-                mode="json"
+        if baseline := project.baseline:
+            evidence = baseline.model_dump(mode="json", exclude={"sample_ids"})
+            if baseline.sample_ids:
+                evidence["sample_count"] = baseline.total_samples
+                evidence["sample_ids_sha256"] = (
+                    baseline.sample_ids_sha256
+                    or sample_ids_digest([{"id": item} for item in baseline.sample_ids])
+                )
+            evidence["manifest_path"] = from_storage_api_path(
+                baseline.output_dir.rstrip("/") + "/run_manifest.json"
             )
+            data["completed_preparation_baseline"] = evidence
             data["route_evidence"] = project.route_evidence
         if project.reward_bundle:
             data["reward_studio_entry"] = project.reward_bundle.studio_entry
@@ -3853,7 +3849,7 @@ class ConversationRuntime:
             conversation_id,
             task_id,
             "project_start",
-            "The Project is active. "
+            f"The Project is active. {active_plan_status(project)} "
             f"{action} within the current scope. "
             f"{plan_evidence_instruction(project)}"
             "Reuse existing submissions on recovery.\n"
@@ -3897,6 +3893,7 @@ class ConversationRuntime:
                     "requirement",
                     instruction,
                     origin_turn_id=origin_turn_id,
+                    user_request=True,
                 )
                 receipt = store.complete_command(
                     receipt.model_copy(
@@ -4077,12 +4074,15 @@ class ConversationRuntime:
         *,
         origin_turn_id: str | None = None,
         stage_kind: str | None = None,
+        user_request: bool = False,
     ) -> ProductEvent:
         payload: JsonObject = {
             "task_id": task_id,
             "kind": kind,
             "instruction": instruction,
         }
+        if user_request:
+            payload["origin"] = "user"
         if stage_kind:
             payload["stage_kind"] = stage_kind
         if origin_turn_id is not None:
@@ -4722,6 +4722,7 @@ class ConversationRuntime:
             task_id = str(item["task_id"])
             command_id = task_id.removeprefix("requirement:")
             instruction = str(item["instruction"])
+            user_text = None
             baseline_task = None
             # Older queued notices attributed all plan choices to the user.
             if kind == "project_start":
@@ -4861,7 +4862,15 @@ class ConversationRuntime:
                 )
                 state = await self._plan_io(self._preparations.store.get, owner)
                 if state.plan is not None:
-                    instruction += "\n\n" + _PREPARATION_REVIEW_INSTRUCTION
+                    # Keep the user's request separate from the draft state. The
+                    # explicit review action still targets the plan editor.
+                    user_text = instruction
+                    instruction += (
+                        "\n\nSystem reminder: The draft needs review against this "
+                        "request, including when the saved plan is unchanged. "
+                        "Resolve material decisions before updating it for UI "
+                        "confirmation."
+                    )
             # Only scheduler metadata may select the model's stage tools.
             stage_kind = item.get("stage_kind") if kind == "project_start" else None
             if kind == "report_handoff":
@@ -4972,10 +4981,12 @@ class ConversationRuntime:
                 snapshot,
                 ExternalTaskNotification(
                     correlation=correlation,
+                    origin="user" if item.get("origin") == "user" else "scheduler",
                     stage_kind=stage_kind if isinstance(stage_kind, str) else None,
                     task_id=task_id,
                     kind=str(kind),
                     status="failed" if kind == "evaluation_failure" else "succeeded",
+                    visible_text=user_text,
                     hidden_text=instruction,
                     resume_interrupted=True,
                 ),
@@ -16099,7 +16110,12 @@ class ConversationRuntime:
                 return receipt
             task_id = "requirement:" + command.command_id
             self._queue_task(
-                store, conversation_id, task_id, "requirement", instruction
+                store,
+                conversation_id,
+                task_id,
+                "requirement",
+                instruction,
+                user_request=True,
             )
             if isinstance(command, UserMessageCommand):
                 message, _ = store.append(
