@@ -16,9 +16,13 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 本轮以新的 Init 阶段 bench 为入口且未绑定历史阶段结果时，先查 sdk_query(operation="context") 中该任务的 attempt、platform_task_ids 和 project_task_out_id_args。已有平台任务或运行目录已有 iteration-init.json 时先核对原任务，unconfirmed 也禁止重投。
 
-1. 使用本轮批准的基模和原验证集，固定样本 ID、输入映射和提示词。按[实验准备](../model-evaluation-preparation/SKILL.md)第 4 步用 stage_prediction_init 新建完整预测。要求 Thinking 时传 `generation={"chat_template_kwargs":{"enable_thinking":True},"require_reasoning":True,"limit":0}`，同时保留其他约定的解码参数。每条响应必须有非空 reasoning 或 reasoning_content 及独立最终答案。使用内置工作流，不要复用自定义推理脚本。
+1. 使用本轮批准的基模和原验证集，固定样本 ID、输入映射和提示词。按[实验准备](../model-evaluation-preparation/SKILL.md)第 4 步用 stage_prediction_init 新建完整预测。要求 Thinking 时传 `generation={"chat_template_kwargs":{"enable_thinking":True},"require_reasoning":True,"limit":0}`，同时保留其他约定的解码参数。使用内置工作流，不要复用自定义推理脚本。
 2. validate_workflow_dsl 校验后，在新的 platform 终端从 pyromind_common.platform.workflows 导入 project_task_out_id 和 submit_validated_workflow。用 `out_id=project_task_out_id(**execution["project_task_out_id_args"])` 提交校验回执和 replay_declaration_path，其中 execution 为上一步查询到的当前任务，task_kind 必须为 evaluation。不要使用首次准备的全局地址或 RL 的 new_init。
 3. 等待平台成功回调及全量预测核验后再启动训练。后续托管 checkpoint Eval 沿用 Init 的验证集、输入和生成参数，用同一份评分器对 Init 与 checkpoint 的最终答案打分，推理过程不参与评分。
+
+Thinking 会先校验首条待推理样本。内置评测优先读取 `reasoning` 或 `reasoning_content`，也能从 `<think>思考</think>答案` 或模板已预填起始标签的 `思考</think>答案` 分离出两部分。每条预测的 reasoning 和最终答案都必须非空。不要把普通答案充当思考。仅在已确认 Studio 启动器支持时向 stage_prediction_init 传入 `reasoning_parser_env`（一组解析器环境变量名和解析器名）。默认省略，启动日志中 parser 为空不影响尝试内置解析。
+
+若旧工作流已终态失败，核实没有运行中或待确认的提交，修复后按原授权用 record_plan_task 将当前 Init 的 attempt 加一并设为 in_progress。重新查询 context，确认新 attempt 的 evaluation 关联且未绑定任务，用最新内置脚本暂存新 run 并校验。保留旧回执。首条仍失败时核对失败原因、模型模板和输出长度，不放宽验收或重复提交。
 
 ## 已激活项目更换 RL 基线
 

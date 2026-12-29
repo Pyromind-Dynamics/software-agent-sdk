@@ -595,10 +595,14 @@ def run(config, binding, mount, probe):
 
         ready = time.monotonic()
         with ThreadPoolExecutor(max_workers=io_workers) as media:
+            pairs = enumerate(samples)
+            checked = []
+            if binding["generation"].get("require_reasoning"):
+                checked.append(infer(next(pairs)))
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                results = executor.map(infer, enumerate(samples))
+                results = executor.map(infer, pairs)
                 answers, responses, pending, durations, attempts, limited = zip(
-                    *filter(None, results)
+                    *checked, *filter(None, results)
                 )
             # Rethrow the original write error before scoring a partial dataset.
             prepared = [future.result() for future in pending]

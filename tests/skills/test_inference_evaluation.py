@@ -213,6 +213,75 @@ def test_thinking_scores_only_the_final_answer(
     )
 
 
+def test_thinking_first_sample_stops_batch_and_reuses_success(
+    evaluation_module, evaluation_inputs, monkeypatch
+):
+    dataset = Path(evaluation_inputs["dataset_path"])
+    dataset.write_text('{"id":"a","prompt":"one"}\n{"id":"b","prompt":"two"}\n')
+    evaluation_inputs.update(
+        evaluation_config_json=json.dumps(
+            {
+                "mode": "baseline_predictions",
+                "task_prompt": "inspect",
+                "generation": {"chat_template_kwargs": {"enable_thinking": True}},
+            }
+        ),
+        max_retries=3,
+    )
+    replies = iter(
+        [
+            {"content": "only answer"},
+            {"content": "first</think>\none"},
+            {"content": [{"type": "text", "text": "<think>second</think>two"}]},
+        ]
+    )
+    calls = []
+
+    def serve(endpoint, payload, *args):
+        calls.append(payload["messages"][-1]["content"])
+        return {"choices": [{"message": next(replies)}]}, 0.1
+
+    monkeypatch.setattr(evaluation_module, "_call_api", serve)
+    with pytest.raises(
+        evaluation_module.NoUsablePredictions, match="nonempty reasoning"
+    ):
+        evaluation_module.evaluate_inference(**evaluation_inputs)
+    output = Path(evaluation_inputs["output_dir"])
+    report = json.loads((output / "report.json").read_text())
+    assert report["status"] == "failed"
+    assert report["metrics"]["skipped_predictions"] == 1
+    assert len(calls) == 1
+    result = evaluation_module.evaluate_inference(**evaluation_inputs)
+    assert result["metrics"]["successful_predictions"] == 2
+    assert calls[0] == calls[1] != calls[2] and len(calls) == 3
+    rows = (output / "predictions.jsonl").read_text().splitlines()
+    assert [(r["reasoning"], r["prediction"]) for r in map(json.loads, rows)] == [
+        ("first", "one"),
+        ("second", "two"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "<think>  </think>answer",
+        "<think>unfinished",
+        "unfinished</think>",
+        "draft</think>extra</think>answer",
+        '{"key":"literal </think> in JSON"}',
+    ],
+)
+def test_thinking_rejects_missing_or_ambiguous_parts(evaluation_module, content):
+    with pytest.raises(ValueError):
+        evaluation_module._prediction_fields(
+            {"content": content}, {"chat_template_kwargs": {"enable_thinking": True}}
+        )
+    literal = '{"key":"literal </think> in JSON"}'
+    assert evaluation_module._prediction_fields({"content": literal}, {}) == {
+        "prediction": literal
+    }
+
+
 def test_thinking_baseline_requires_full_coverage_and_retries_only_missing_cases(
     evaluation_module, evaluation_inputs, monkeypatch
 ):

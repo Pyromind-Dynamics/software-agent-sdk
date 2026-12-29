@@ -234,6 +234,7 @@ def stage_prediction_init(
     gpu_count: int,
     generation: dict[str, Any] | None = None,
     max_model_len: int | None = None,
+    reasoning_parser_env: dict[str, str] | None = None,
     report_html: str | None = None,
     report_reference_field: str | None = None,
 ) -> dict[str, str]:
@@ -267,6 +268,7 @@ def stage_prediction_init(
             "gpu_product": gpu_product,
             "gpu_count": gpu_count,
             "max_model_len": max_model_len,
+            "reasoning_parser_env": reasoning_parser_env,
             "dataset_config_path": str(
                 (inputs / "dataset_config.json").relative_to(root)
             ),

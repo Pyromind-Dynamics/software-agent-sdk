@@ -76,6 +76,7 @@ from pyromind_common.platform.frozen_checkpoint import (
     previous_generation_worker,
     previous_label_worker,
     previous_media_worker,
+    previous_thinking_worker,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
@@ -1859,6 +1860,9 @@ class CheckpointEvaluation:
                 for legacy in (False, True)
                 for media in (False, True)
                 for diagnostics in (False, True)
+            ]
+            trusted += [
+                old for script in trusted if (old := previous_thinking_worker(script))
             ]
             trusted += [
                 old for script in trusted if (old := previous_diagnostic_worker(script))
