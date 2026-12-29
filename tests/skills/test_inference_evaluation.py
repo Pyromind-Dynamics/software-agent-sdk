@@ -282,6 +282,202 @@ def test_thinking_rejects_missing_or_ambiguous_parts(evaluation_module, content)
     }
 
 
+@pytest.mark.parametrize(
+    "message, parser",
+    [
+        (
+            {"analysis_text": "trace", "output_text": "answer"},
+            {"reasoning_field": "analysis_text", "answer_field": "output_text"},
+        ),
+        (
+            {"content": {"thought": "trace", "final_answer": "answer"}},
+            {
+                "reasoning_field": "content.thought",
+                "answer_field": "content.final_answer",
+            },
+        ),
+        (
+            {
+                "content": [
+                    {"type": "thinking", "thinking": "trace"},
+                    {"type": "text", "text": "answer"},
+                ]
+            },
+            {"reasoning_field": "content.thinking", "answer_field": "content.text"},
+        ),
+        ({"content": "<analysis>trace</analysis>answer"}, {"tag": "analysis"}),
+    ],
+)
+def test_thinking_repair_maps_only_the_verified_format(
+    evaluation_module, message, parser
+):
+    options = {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "require_reasoning": True,
+    }
+    choice = {"message": message, "finish_reason": "stop"}
+    assert evaluation_module._response_repair(choice, options) == parser
+    config = GenerationOptions.model_validate({**options, "response_parser": parser})
+    generation = config.model_dump()
+    assert generation["response_parser"] == parser
+    fields = evaluation_module._response_fields
+    assert fields(choice, generation) == {"reasoning": "trace", "prediction": "answer"}
+    with pytest.raises(ValueError):
+        fields({**choice, "finish_reason": "content_filter"}, generation)
+    assert fields(
+        {"message": {"reasoning": "native", "content": "ok"}}, generation
+    ) == {
+        "reasoning": "native",
+        "prediction": "ok",
+    }
+    changed = {"message": {"analysis": "a", "output": "b"}}
+    with pytest.raises(ValueError, match="verified Init parser"):
+        fields(changed, generation)
+    assert evaluation_module._response_repair(changed, generation) == "already_repaired"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"content": "answer", "metadata": "not reasoning"},
+        {"content": "<analysis>unfinished"},
+        {"content": "<analysis>draft</analysis>"},
+        {"analysis": "draft", "output": "one", "answer": "two"},
+        {"content": "answer", "analysis": "draft", "thinking": "another"},
+        {"analysis": "draft", "content": {"thought": "other", "final": "answer"}},
+        {"analysis": "draft", "answer": "answer", "tool_calls": [{"id": "x"}]},
+        {
+            "content": [
+                {"type": "thinking", "thinking": "draft", "text": "other"},
+                {"type": "text", "text": "answer"},
+            ]
+        },
+        {"reasoning": "draft", "reference": "label"},
+        {"role": "user", "analysis": "draft", "output": "answer"},
+    ],
+)
+def test_missing_or_ambiguous_content_cannot_be_repaired(evaluation_module, message):
+    options = {
+        "chat_template_kwargs": {"enable_thinking": True},
+        "require_reasoning": True,
+    }
+    result = evaluation_module._response_repair({"message": message}, options)
+    assert result == "unrecognized_or_missing"
+
+
+@pytest.mark.parametrize(
+    "parser",
+    [
+        {"reasoning_field": "analysis", "answer_field": "reference"},
+        {"reasoning_field": "content.analysis", "answer_field": "text"},
+        {"tag": "analysis", "answer_field": "answer"},
+        {"tag": "analysis", "script": "extract()"},
+    ],
+)
+def test_thinking_repair_disallows_untrusted_rules(parser):
+    with pytest.raises(ValueError):
+        GenerationOptions.model_validate(
+            {
+                "chat_template_kwargs": {"enable_thinking": True},
+                "response_parser": parser,
+            }
+        )
+
+
+def test_conflicting_repair_candidates_block_retry(evaluation_module, tmp_path):
+    evaluation_module._write_response_repair(
+        tmp_path, "run", [{"tag": "analysis"}, {"tag": "thinking"}]
+    )
+    evidence = json.loads((tmp_path / "response_repair.json").read_text())
+    assert evidence["status"] == "blocked"
+    assert evidence["reason"] == "conflicting_formats"
+    assert "response_parser" not in evidence
+
+
+def test_init_repair_persists_only_mapping_and_rechecks_real_response(
+    evaluation_module, evaluation_inputs, monkeypatch, tmp_path
+):
+    dataset = Path(evaluation_inputs["dataset_path"])
+    dataset.write_text('{"id":"a","prompt":"one"}\n{"id":"b","prompt":"two"}\n')
+    config = {
+        "mode": "baseline_predictions",
+        "task_prompt": "inspect",
+        "generation": {
+            "chat_template_kwargs": {"enable_thinking": True},
+            "require_reasoning": True,
+        },
+    }
+    output = Path(evaluation_inputs["output_dir"])
+    choices = iter(
+        [
+            {
+                "message": {
+                    "analysis_text": "private",
+                    "output_text": "initial",
+                    "token": "secret",
+                }
+            },
+            {"message": {"analysis_text": "trace", "output_text": "fresh"}},
+            {"message": {"reasoning": "second", "content": "native"}},
+            {
+                "message": {"analysis_text": "private", "output_text": "partial"},
+                "finish_reason": "length",
+            },
+        ]
+    )
+
+    def serve(endpoint, payload, *args):
+        assert "response_parser" not in payload
+        return {"choices": [next(choices)]}, 0.1
+
+    def run(path, configuration):
+        return evaluation_module.evaluate_inference(
+            **{
+                **evaluation_inputs,
+                "run_id": path.name,
+                "output_dir": str(path),
+                "evaluation_config_json": json.dumps(configuration),
+            }
+        )
+
+    monkeypatch.setattr(evaluation_module, "_call_api", serve)
+    with pytest.raises(evaluation_module.NoUsablePredictions):
+        run(output, config)
+    raw = (output / "response_repair.json").read_bytes()
+    report = json.loads((output / "report.json").read_bytes())
+    assert report["response_repair_sha256"] == hashlib.sha256(raw).hexdigest()
+    evidence = json.loads(raw)
+    assert evidence == {
+        "version": 1,
+        "run_id": output.name,
+        "status": "ready",
+        "verified_samples": 1,
+        "reason": "verified_mapping",
+        "response_parser": {
+            "reasoning_field": "analysis_text",
+            "answer_field": "output_text",
+        },
+    }
+    assert report["metrics"]["skipped_predictions"] == 1
+    retry = tmp_path / "retry"
+    generation = {
+        **config["generation"],
+        "response_parser": evidence["response_parser"],
+    }
+    assert run(retry, {**config, "generation": generation})["status"] == "succeeded"
+    predictions = (retry / "predictions.jsonl").read_text().splitlines()
+    assert [json.loads(line)["prediction"] for line in predictions] == [
+        "fresh",
+        "native",
+    ]
+    assert not (retry / "response_repair.json").exists()
+    with pytest.raises(evaluation_module.NoUsablePredictions, match="truncated"):
+        run(tmp_path / "truncated", config)
+    blocked = json.loads((tmp_path / "truncated/response_repair.json").read_bytes())
+    assert blocked["status"] == "blocked" and blocked["reason"] == "truncated"
+    assert "response_parser" not in blocked
+
+
 def test_thinking_baseline_requires_full_coverage_and_retries_only_missing_cases(
     evaluation_module, evaluation_inputs, monkeypatch
 ):

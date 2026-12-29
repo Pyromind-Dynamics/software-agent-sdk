@@ -41,7 +41,7 @@ from pyromind_common.platform.evaluation_jobs import (
     sample_ids_digest,
 )
 from pyromind_common.platform.recipe import dataset_submission_filename
-from pyromind_common.platform.workflow_paths import iteration_inference
+from pyromind_common.platform.workflow_paths import init_inference, iteration_inference
 from pyromind_common.platform.workflow_replay import workflow_sha256
 from pyromind_runtime.application.baseline_reports import (
     BaselineDocument,
@@ -2460,9 +2460,27 @@ class ConversationRuntime:
                 storage,
                 receipt,
             )
-        except EvaluationStorageMissingError:
+        except (EvaluationStorageMissingError, ValueError) as exc:
             # Studio may accept a validated graph before the worker writes its outputs.
             # Track it through the platform monitor, including while the UI is closed.
+            repair = None
+            if isinstance(exc, ValueError):
+                # A failed Thinking probe already wrote a terminal report. Keep
+                # ordinary verification failures on their original error path.
+                if (
+                    receipt.get("score")
+                    or state.approved_reward
+                    or not isinstance(receipt.get("output_dir"), str)
+                    or not graphs
+                    or not self._external_task_query
+                    or not self._accepted_workflow_reader
+                ):
+                    raise
+                repair = await self._init_response_repair(
+                    store, context, owner.conversation_id, receipt["output_dir"]
+                )
+                if not repair:
+                    raise
             pending = receipt.get("score") if state.approved_reward else receipt
             if not isinstance(pending, dict):
                 return state
@@ -2474,16 +2492,31 @@ class ConversationRuntime:
                 or self.resolve_external_task_owner(task_id)
                 not in (None, owner.conversation_id)
             ):
+                if repair:
+                    raise
                 return state
             detail = await self._external_task_query.query(task_id, context)
             status = _normalize_external_status(str(detail.get("status")))
+            if repair and status != "failed":
+                raise
             if status == "succeeded":
                 return state
             accepted = await self._accepted_workflow_reader(task_id, context)
             if not matches_validated_init(accepted, graphs) or detail.get(
                 "name"
             ) != accepted.get("name"):
+                if repair:
+                    raise
                 return state
+            if repair:
+                init = init_inference(accepted.get("nodes"), owner.conversation_id)
+                if (
+                    not init
+                    or init.run_id != receipt.get("run_id")
+                    or to_storage_api_path(init.output_dir)
+                    != to_storage_api_path(receipt["output_dir"])
+                ):
+                    raise
             terminal = status in _TERMINAL_EXTERNAL_TASK_STATUSES
             known = next(
                 (t for t in snapshot.external_tasks if t.task_id == task_id),
@@ -2535,11 +2568,14 @@ class ConversationRuntime:
                     store,
                     f"preparation-init-failed:{task_id}",
                     f"Studio Init task {task_id} ended with status {status}. "
-                    "Inspect its existing receipt and logs. Preserve the failed "
-                    "attempt and correct recoverable problems within the user's "
-                    "authorized scope. Stage a new Init attempt when needed and "
-                    "continue the current request. Honor later scope changes and "
-                    "stop requests; ask only for missing decisions or new scope.",
+                    + (
+                        repair
+                        or "Inspect its existing receipt and logs. Preserve the failed "
+                        "attempt and correct recoverable problems within the user's "
+                        "authorized scope. Stage a new Init attempt when needed and "
+                        "continue the current request. Honor later scope changes and "
+                        "stop requests; ask only for missing decisions or new scope."
+                    ),
                 )
             if state.baseline and state.approved_reward and receipt.get("score"):
                 score = receipt_score(
@@ -11302,6 +11338,96 @@ class ConversationRuntime:
             and self._registry_only_update(store, task)
         )
 
+    async def _init_response_repair(
+        self,
+        store: FileProductStore,
+        context: RequestContext,
+        conversation_id: str,
+        output_dir: str | None,
+        task: ExternalTaskState | None = None,
+    ) -> str | None:
+        if not self._evaluation_storage_factory:
+            return None
+        try:
+            async with asyncio.timeout(2):
+                if not output_dir and task:
+                    receipt = store.load_workflow_execution_requests().get(
+                        "sdk:" + task.task_id
+                    )
+                    if receipt and receipt.correlation == task.correlation:
+                        output_dir = receipt.evaluation_output_dir
+                    if not output_dir and self._accepted_workflow_reader:
+                        graph = await self._accepted_workflow_reader(
+                            task.task_id, context
+                        )
+                        init = init_inference(graph.get("nodes"), conversation_id)
+                        output_dir = init.output_dir if init else None
+                if not output_dir:
+                    return None
+                directory = PurePosixPath(to_storage_api_path(output_dir))
+                run_id = str(UUID(directory.name))
+                if str(directory) != (
+                    f"/.pyromind-agent/{conversation_id}/public_data/init/runs/{run_id}"
+                ):
+                    return None
+                storage = self._evaluation_storage_factory(context)
+
+                def read(name: str) -> bytes:
+                    path = str(directory / name)
+                    if isinstance(storage, BoundedStorageReader):
+                        return storage.read_bounded(path, 65536)
+                    return storage.read(path)
+
+                raw = await asyncio.to_thread(read, "response_repair.json")
+                marker = json.loads(raw)
+                report = json.loads(await asyncio.to_thread(read, "report.json"))
+        except (
+            EvaluationStorageMissingError,
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+        ):
+            return None
+        if (
+            not isinstance(report, dict)
+            or report.get("run_id") != run_id
+            or report.get("status") != "failed"
+            or report.get("response_repair_sha256") != hashlib.sha256(raw).hexdigest()
+            or not isinstance(marker, dict)
+            or type(marker.get("version")) is not int
+            or marker.get("version") != 1
+            or marker.get("run_id") != run_id
+            or marker.get("status") not in ("ready", "blocked")
+        ):
+            return None
+        instruction = (
+            "Follow inference-evaluation for this failed Thinking Init. In sdk_local "
+            "use pyromind_common.platform.evaluation."
+            f"inspect_init_response_repair(run_id='{run_id}'). "
+            "Never expose raw responses or change answers or scoring. "
+        )
+        if marker["status"] == "blocked":
+            return instruction + "Report the blocker. Do not retry this run."
+        retry = (
+            "Record the next Init attempt with record_plan_task "
+            "(business_status=in_progress, increment attempt) and refresh "
+            "sdk_query(context) for its evaluation out_id. "
+            if task and task.correlation and task.correlation.execution
+            else "Use the Prepare Init submission route and register the new receipt. "
+        )
+        return (
+            instruction
+            + "Verify the failed receipt, proposed rule and any prior submissions. "
+            "Proceed only if ready and within authorized scope. Stop on cancellation, "
+            "missing reasoning or answer, truncation, prior repair failure, other "
+            "errors or active/unconfirmed submissions. "
+            "Use stage_init_response_repair(run_id=..., response_parser=...) "
+            "and validate the new workflow. "
+            + retry
+            + "Submit at most one corrected attempt. Preserve the old receipt."
+        )
+
     async def _task_notification(
         self,
         active: _ActiveConversation,
@@ -11395,7 +11521,39 @@ class ConversationRuntime:
                 "platform task, include its task ID. If you need the user's input, "
                 "explain the result and the blocker in the input request."
             )
+        repair = None
         if (
+            auto_run
+            and status == "failed"
+            and stage_kind == "init"
+            and ref
+            and self._preparations
+            and task.correlation
+            and task.correlation.type == "main"
+            and task.correlation.task_kind == "evaluation"
+            and store.verify_task_correlation(task.correlation)
+        ):
+            project = await self.get_project(active.handle.session_id, active.context)
+            if (
+                project
+                and project.sft_init_task_id == ref.task_id
+                and task.correlation.cluster == project.cluster
+                and project.project_id == ref.project_id
+                and project.plan_sequence == ref.plan_sequence
+                and (run := self._plan_attempt(snapshot, project, ref.task_id))
+                and (run.plan_attempt or 1) == ref.attempt
+                and run.platform_task_id == task.task_id
+            ):
+                repair = await self._init_response_repair(
+                    store,
+                    active.context,
+                    active.handle.session_id,
+                    task.output_dir,
+                    task,
+                )
+        if repair:
+            facts["retry_instruction"] = repair
+        elif (
             status in {"failed", "stopped", "terminated"}
             and not blocks_origin_turn
             and _workflow_has_training_node(store, task)
@@ -11443,7 +11601,15 @@ class ConversationRuntime:
             and self._preparations is not None
             and await self.get_project(active.handle.session_id, active.context) is None
         ):
-            facts["retry_instruction"] = (
+            if store.verify_task_correlation(task.correlation):
+                repair = await self._init_response_repair(
+                    store,
+                    active.context,
+                    active.handle.session_id,
+                    task.output_dir,
+                    task,
+                )
+            facts["retry_instruction"] = repair or (
                 "Inspect the failed Prepare Init task and its node logs. If a "
                 "verified fix is available, reuse the authorized model, samples, "
                 "settings and resource limits, stage a fresh Init, validate the "

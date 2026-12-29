@@ -75,6 +75,7 @@ from pyromind_common.platform.frozen_checkpoint import (
     previous_diagnostic_worker,
     previous_generation_worker,
     previous_label_worker,
+    previous_length_worker,
     previous_media_worker,
     previous_thinking_worker,
 )
@@ -1863,6 +1864,9 @@ class CheckpointEvaluation:
             ]
             trusted += [
                 old for script in trusted if (old := previous_thinking_worker(script))
+            ]
+            trusted += [
+                old for script in trusted if (old := previous_length_worker(script))
             ]
             trusted += [
                 old for script in trusted if (old := previous_diagnostic_worker(script))

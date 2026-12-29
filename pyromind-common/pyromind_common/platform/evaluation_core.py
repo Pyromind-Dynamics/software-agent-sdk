@@ -190,6 +190,47 @@ class ChatTemplateKwargs(BaseModel):
     enable_thinking: bool
 
 
+class ResponseParser(BaseModel):
+    """A verified pair of assistant fields or a single leading reasoning tag."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    reasoning_field: str | None = Field(
+        default=None,
+        pattern=(
+            r"^(content\.)?(analysis|reasoning|thinking|thought|thoughts|"
+            r"chain_of_thought)(_(text|content))?$"
+        ),
+        exclude_if=lambda value: value is None,
+    )
+    answer_field: str | None = Field(
+        default=None,
+        pattern=(
+            r"^(content\.)?(content|text|answer|final|final_answer|output|"
+            r"response)(_(text|content))?$"
+        ),
+        exclude_if=lambda value: value is None,
+    )
+    tag: Literal["analysis", "reasoning", "thinking", "thought", "thoughts"] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
+    )
+
+    @model_validator(mode="after")
+    def one_mapping(self) -> ResponseParser:
+        if self.tag is not None:
+            if self.model_fields_set != {"tag"}:
+                raise ValueError("A reasoning tag cannot override assistant fields")
+        elif (
+            not self.reasoning_field
+            or not self.answer_field
+            or (
+                self.reasoning_field.startswith("content.")
+                != self.answer_field.startswith("content.")
+            )
+        ):
+            raise ValueError("Select reasoning and answer from the same container")
+        return self
+
+
 class GenerationOptions(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
     workers: int = Field(default=4, ge=1, le=64)
@@ -204,9 +245,18 @@ class GenerationOptions(BaseModel):
     require_reasoning: bool | None = Field(
         default=None, strict=True, exclude_if=lambda value: value is None
     )
+    response_parser: ResponseParser | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def thinking_settings(self):
+        if self.response_parser and (
+            not self.chat_template_kwargs
+            or not self.chat_template_kwargs.enable_thinking
+            or self.require_reasoning is False
+        ):
+            raise ValueError("Response repair requires strict Thinking evaluation")
         if self.chat_template_kwargs is None:
             return self
         thinking = self.chat_template_kwargs.enable_thinking

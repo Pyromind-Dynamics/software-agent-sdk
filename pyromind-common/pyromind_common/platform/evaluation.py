@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
 import httpx
+from filelock import FileLock
 
 from pyromind_common.platform.credentials import (
     dataflow_environment,
@@ -31,6 +32,7 @@ from pyromind_common.platform.evaluation_core import (
     GenerationOptions,
     InferenceOptions,
     PredictionEvaluationOptions,
+    ResponseParser,
     ValidationSelection,
     _validate_report_ui_bundle,
     build_inference_dsl,
@@ -45,7 +47,7 @@ from pyromind_common.platform.evaluation_core import (
     storage_path,
 )
 from pyromind_common.platform.evaluation_html import validate_report_fragment
-from pyromind_common.platform.paths import to_agent_storage_path
+from pyromind_common.platform.paths import WORKSPACE_ROOT, to_agent_storage_path
 from pyromind_common.platform.preparation import (
     LocalFiles,
     StagedWorkflow,
@@ -53,7 +55,7 @@ from pyromind_common.platform.preparation import (
 )
 from pyromind_common.platform.scene_core import validate_pipeline_topology
 from pyromind_common.platform.token_budget import InitImageBatch
-from pyromind_common.platform.workflow_replay import bind_node_replay
+from pyromind_common.platform.workflow_replay import bind_node_replay, workflow_sha256
 from pyromind_common.platform.workflows import (
     matches_iteration_baseline,
     prepare_workflow,
@@ -234,6 +236,9 @@ def stage_prediction_init(
     gpu_count: int,
     generation: dict[str, Any] | None = None,
     max_model_len: int | None = None,
+    port: int | None = None,
+    cpu: int | None = None,
+    memory: int | None = None,
     reasoning_parser_env: dict[str, str] | None = None,
     report_html: str | None = None,
     report_reference_field: str | None = None,
@@ -268,6 +273,9 @@ def stage_prediction_init(
             "gpu_product": gpu_product,
             "gpu_count": gpu_count,
             "max_model_len": max_model_len,
+            "port": port,
+            "cpu": cpu,
+            "memory": memory,
             "reasoning_parser_env": reasoning_parser_env,
             "dataset_config_path": str(
                 (inputs / "dataset_config.json").relative_to(root)
@@ -314,6 +322,180 @@ def stage_prediction_init(
         "workflow_path": str(staged.workflow_path.relative_to(root)),
         "replay_declaration_path": str(staged.replay_declaration_path),
     }
+
+
+def _repair_file(path: Path) -> Path:
+    if path.resolve(strict=True) != path or not path.is_file():
+        raise ValueError("Init repair files must not be redirected")
+    return path
+
+
+def _repair_proposal(run: Path) -> dict[str, Any]:
+    report = json.loads(_repair_file(run / "report.json").read_bytes())
+    raw = _repair_file(run / "response_repair.json").read_bytes()
+    if (
+        report["run_id"] != run.name
+        or report["status"] != "failed"
+        or report["response_repair_sha256"] != hashlib.sha256(raw).hexdigest()
+    ):
+        raise ValueError("Missing or changed Init repair evidence")
+    evidence = json.loads(raw)
+    metrics = report["metrics"]
+    failed = metrics["failed_predictions"]
+    verified = evidence["verified_samples"]
+    counts = [metrics["successful_predictions"], failed, metrics["skipped_predictions"]]
+    if (
+        type(evidence["version"]) is not int
+        or evidence["version"] != 1
+        or evidence["run_id"] != run.name
+        or any(
+            type(n) is not int or n < 0 for n in [*counts, verified, metrics["total"]]
+        )
+        or sum(counts) != metrics["total"]
+        or not failed
+        or verified > failed
+    ):
+        raise ValueError("Invalid Init repair coverage")
+    proposal = {
+        key: evidence[key]
+        for key in ("version", "run_id", "status", "reason", "verified_samples")
+    }
+    if evidence["status"] == "ready":
+        if evidence["reason"] != "verified_mapping" or verified != failed:
+            raise ValueError("Unverified Init response mapping")
+        parser = ResponseParser.model_validate(evidence["response_parser"])
+        proposal["response_parser"] = parser.model_dump(exclude_none=True)
+    elif evidence["status"] != "blocked" or evidence["reason"] not in {
+        "truncated",
+        "unrecognized_or_missing",
+        "conflicting_formats",
+        "already_repaired",
+    }:
+        raise ValueError("Unknown Init repair status")
+    return proposal
+
+
+def _init_repair(run_id: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    if not isinstance(run_id, str) or str(UUID(run_id)) != run_id:
+        raise ValueError("Expected a canonical Init run UUID")
+    root = Path.cwd()
+    run = root / "public_data" / "init" / "runs" / run_id
+    if run.resolve(strict=True) != run:
+        raise ValueError("Unexpected Init directory redirection")
+    proposal = _repair_proposal(run)
+    definition_bytes = _repair_file(run / "evaluation-definition.json").read_bytes()
+    definition = json.loads(definition_bytes)
+    replay = json.loads(_repair_file(run / "replay-declaration.json").read_bytes())
+    asset = StagingDirectory.mounted(run).storage + "/evaluation-definition.json"
+    manifest = json.loads(_repair_file(run / "run_manifest.json").read_bytes())
+    mapping = json.loads(_repair_file(run / "dataset_config.json").read_bytes())
+    config = json.loads(_repair_file(run / "evaluation_config.json").read_bytes())
+    generation = EvaluationConfig.model_validate(config).generation
+    inference = definition["inference"]
+    if (
+        replay["assets"][asset] != hashlib.sha256(definition_bytes).hexdigest()
+        or definition["run_id"] != run_id
+        or manifest["run_id"] != run_id
+        or definition.get("test_source")
+        or definition.get("frozen_reward")
+        or config["mode"] != "baseline_predictions"
+        or not generation.chat_template_kwargs
+        or not generation.chat_template_kwargs.enable_thinking
+        or not generation.require_reasoning
+        or (generation.response_parser is not None and proposal["status"] != "blocked")
+        or generation.limit
+        or definition["evaluation_config"] != config
+        or manifest["evaluation_config"] != config
+        or manifest["evaluation_config_sha256"] != workflow_sha256(config)
+        or manifest["generation"] != config["generation"]
+        or definition["dataset_config"] != mapping
+        or manifest["dataset_config"] != mapping
+        or manifest["model_reference"] != inference["model_path"]
+        or manifest["model"] != inference["served_model_name"]
+        or manifest["dataset_sha256"] != config["baseline_dataset_sha256"]
+        or not isinstance(definition["input_path"], str)
+    ):
+        raise ValueError("Init repair requires the original failed Thinking run")
+    source = Path(WORKSPACE_ROOT) / storage_path(definition["input_path"]).lstrip("/")
+    files = {**manifest["media_sha256"], str(source): manifest["dataset_sha256"]}
+    for filename, digest in files.items():
+        path = Path(filename)
+        relative = path.relative_to(WORKSPACE_ROOT)
+        if ".." in relative.parts or (
+            relative.parts[0] == ".pyromind-agent"
+            and not path.is_relative_to(root / "public_data")
+        ):
+            raise ValueError("Init data is outside this workspace")
+        with _repair_file(path).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise ValueError("Init validation inputs changed")
+    return proposal, definition, source
+
+
+def _verified_init_repair(run_id: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    try:
+        return _init_repair(run_id)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, RuntimeError):
+        raise ValueError("Invalid or changed Init response repair evidence") from None
+
+
+def inspect_init_response_repair(*, run_id: str) -> dict[str, Any]:
+    """Return the verified mapping or blocked reason, never the model response."""
+    proposal, _, _ = _verified_init_repair(run_id)
+    return proposal
+
+
+def stage_init_response_repair(
+    *, run_id: str, response_parser: dict[str, str]
+) -> dict[str, str]:
+    """Stage one fresh Init with only the verified response mapping changed."""
+    proposal, definition, source = _verified_init_repair(run_id)
+    if proposal["status"] != "ready" or proposal["response_parser"] != response_parser:
+        raise ValueError("Use the exact verified response parser of a repairable Init")
+    base = Path.cwd() / "public_data" / "init"
+    inputs = base / "inputs"
+    if inputs.resolve() != inputs:
+        raise ValueError("Unexpected Init input directory redirection")
+    marker = base / "runs" / run_id / "response_repair_run_id"
+    lock = marker.with_suffix(".lock")
+    if marker.is_symlink() or lock.is_symlink():
+        raise ValueError("Unexpected Init repair claim redirection")
+    with FileLock(str(lock)):
+        if marker.exists():
+            prior = UUID(_repair_file(marker).read_text(encoding="ascii"))
+            raise ValueError(
+                f"Init repair already staged as {prior}. Check its Studio task "
+                "and iteration-init.json before continuing."
+            )
+        staged = _stage_repaired_init(definition, source, proposal["response_parser"])
+        with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as claim:
+            claim.write(staged["run_id"].encode("ascii"))
+        Path(claim.name).replace(marker)
+    return staged
+
+
+def _stage_repaired_init(
+    definition: dict[str, Any], source: Path, parser: dict[str, str]
+) -> dict[str, str]:
+    config = definition["evaluation_config"]
+    inference = definition["inference"]
+    return stage_prediction_init(
+        source_path=str(source),
+        mapping=definition["dataset_config"],
+        model_path=inference["model_path"],
+        model_source=config["model_source"],
+        task_prompt=config["task_prompt"],
+        gpu_product=inference["gpu_product"],
+        gpu_count=inference["gpu_count"],
+        max_model_len=inference.get("max_model_len"),
+        reasoning_parser_env=inference.get("reasoning_parser_env"),
+        port=inference["port"],
+        cpu=definition["cpu"],
+        memory=definition["memory"],
+        report_html=definition.get("report_html"),
+        report_reference_field=definition.get("report_reference_field"),
+        generation={**config["generation"], "response_parser": parser},
+    )
 
 
 def stage_iteration_score(*, approval_id: str) -> dict[str, str]:

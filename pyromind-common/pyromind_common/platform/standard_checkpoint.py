@@ -145,6 +145,12 @@ def prepare_protocol(
         raise EvaluationStorageUnavailableError(
             "Approved Init generation is not readable"
         )
+    if generation.get("response_parser") and not baseline.get(
+        "evaluation_config_sha256"
+    ):
+        raise InvalidEvaluationScript(
+            "Response mapping requires a verified Init configuration"
+        )
     options, *_ = echomind_checkpoint_options(
         {"generation": generation}, identity["expected_sample_count"]
     )
@@ -252,7 +258,7 @@ def standard_checkpoint_script(binding: dict, adapter: str) -> str:
     source = "\n\n".join(
         [
             _HEADER,
-            *inference_helpers(prediction_fields=True),
+            *inference_helpers(response_fields=True),
             writer,
             _ADAPTER
             + textwrap.indent(adapter.strip(), "    ")
@@ -576,9 +582,7 @@ def run(config, binding, mount, probe):
             response = api(
                 base, "/chat/completions", timeout, retries, payload, retry_codes
             )
-            answer = _prediction_fields(
-                response["choices"][0]["message"], binding["generation"]
-            )
+            answer = _response_fields(response["choices"][0], binding["generation"])
             received = time.monotonic()
             # Never queue an entire dataset of base64 strings behind a slow mount.
             slots.acquire()

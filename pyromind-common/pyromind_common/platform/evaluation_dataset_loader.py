@@ -58,6 +58,7 @@ def echomind_checkpoint_options(config, sample_count, approved=None):
         generation = config[key]
     request, controls = echomind_split_generation(generation)
     request.pop("require_reasoning", None)
+    request.pop("response_parser", None)
     workers = controls.get("workers", 4)
     timeout = controls.get("timeout_seconds", 240)
     retries = controls.get("max_retries", 3)

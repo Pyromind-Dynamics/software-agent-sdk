@@ -6,6 +6,7 @@ import ast
 import hashlib
 import json
 
+from pyromind_common.platform.evaluation_core import GenerationOptions
 from pyromind_common.platform.paths import platform_skills_root
 
 
@@ -20,7 +21,10 @@ _PREVIEW_INDEX = (
 
 
 def inference_helpers(
-    *, legacy: bool = False, prediction_fields: bool = False
+    *,
+    legacy: bool = False,
+    prediction_fields: bool = False,
+    response_fields: bool = False,
 ) -> list[str]:
     scripts = platform_skills_root() / "inference-evaluation/scripts"
     inference = (scripts / "evaluate_inference.py").read_text(encoding="utf-8")
@@ -40,8 +44,10 @@ def inference_helpers(
     }
     if not legacy:
         helpers.add("_context_overflow")
-    if prediction_fields:
+    if prediction_fields or response_fields:
         helpers.add("_prediction_fields")
+    if response_fields:
+        helpers.update({"_mapped_message", "_response_fields"})
     lines = inference.splitlines(keepends=True)
     definitions = [
         "".join(lines[node.lineno - 1 : node.end_lineno])
@@ -106,7 +112,16 @@ def frozen_checkpoint_script(
     thinking = isinstance(generation, dict) and bool(
         generation.keys() & {"chat_template_kwargs", "require_reasoning"}
     )
-    definitions = inference_helpers(legacy=legacy, prediction_fields=thinking)
+    strict = thinking and generation.get(
+        "require_reasoning",
+        (generation.get("chat_template_kwargs") or {}).get("enable_thinking"),
+    )
+    mapped = isinstance(generation, dict) and "response_parser" in generation
+    if mapped:
+        GenerationOptions.model_validate(generation)
+    definitions = inference_helpers(
+        legacy=legacy, prediction_fields=thinking, response_fields=mapped
+    )
     media = "" if legacy_media else _STORAGE_IMAGE_HEADER
     worker = _WORKER
     if not legacy_diagnostics:
@@ -125,17 +140,21 @@ def frozen_checkpoint_script(
     if envelope_sha256:
         worker += _UPLOADED_ENVELOPE.format(checksum=json.dumps(envelope_sha256))
     worker += _SCORING
+    if mapped:
+        worker += '    params.pop("response_parser")\n'
     worker += _THINKING_OPTIONS if thinking else _LEGACY_OPTIONS
     worker += _INFERENCE
-    worker += _THINKING_ANSWER if thinking else _LEGACY_ANSWER
+    if mapped:
+        worker += _MAPPED_ANSWER
+    else:
+        if strict:
+            worker += _CHECK_THINKING_LENGTH
+        worker += _THINKING_ANSWER if thinking else _LEGACY_ANSWER
     worker += _SCORE
     if thinking:
         worker += "        row.update(answer)\n"
     worker += _LEGACY_RESULTS if legacy_diagnostics else _DIAGNOSTIC_RESULTS
-    if thinking and generation.get(
-        "require_reasoning",
-        (generation.get("chat_template_kwargs") or {}).get("enable_thinking"),
-    ):
+    if strict:
         worker = worker.replace(_PARALLEL_INFERENCE, _CHECK_FIRST_INFERENCE)
     worker += _PREDICTIONS
     if not legacy_diagnostics:
@@ -159,8 +178,18 @@ _PARALLEL_INFERENCE = "zip(*executor.map(infer, range(len(samples))))"
 _CHECK_FIRST_INFERENCE = "zip(infer(0), *executor.map(infer, range(1, len(samples))))"
 
 
+def previous_length_worker(trusted: str) -> str | None:
+    """Rebuild pinned Thinking workers that did not reject truncated answers."""
+    if _CHECK_THINKING_LENGTH not in trusted:
+        return None
+    return trusted.replace(_CHECK_THINKING_LENGTH, "", 1)
+
+
 def previous_thinking_worker(trusted: str) -> str | None:
     """Reproduce pinned workers that required structured reasoning fields."""
+    if _MAPPED_ANSWER in trusted:
+        return None
+    trusted = previous_length_worker(trusted) or trusted
     start, marker, rest = trusted.partition("def _prediction_fields(")
     before, content, rest = rest.partition('    content = message.get("content")')
     body, required, rest = rest.partition(
@@ -542,8 +571,19 @@ _LEGACY_ANSWER = r"""        prediction = response["choices"][0]["message"]["con
             raise ValueError("Platform inference produced no text")
 """
 
+_CHECK_THINKING_LENGTH = (
+    '        if response["choices"][0].get("finish_reason") == "length":\n'
+    '            raise ValueError("Thinking output truncated (finish_reason=length)")\n'
+)
+
 _THINKING_ANSWER = r"""        answer = _prediction_fields(
             response["choices"][0]["message"], sample_data["generation"]
+        )
+        prediction = answer["prediction"]
+"""
+
+_MAPPED_ANSWER = r"""        answer = _response_fields(
+            response["choices"][0], sample_data["generation"]
         )
         prediction = answer["prediction"]
 """
@@ -729,6 +769,7 @@ def probe(descriptor, binding, expected):
             raise ValueError("Frozen sample IDs changed")
         params, controls = echomind_split_generation(descriptor.get("generation", {}))
         params.pop("require_reasoning", None)
+        params.pop("response_parser", None)
         if controls.get("limit") or params.keys() - {
             "temperature", "max_tokens", "chat_template_kwargs"
         }:
