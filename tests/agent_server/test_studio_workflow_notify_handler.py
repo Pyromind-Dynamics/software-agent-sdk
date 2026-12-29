@@ -241,6 +241,7 @@ async def test_non_terminal_notifications_dispatch_for_signed_sdk_or_published_g
 
     async def fake_deliver(**kwargs: Any) -> WorkflowCallbackResult:
         assert kwargs["trusted_platform"] is True
+        assert kwargs["workflow_name"] == "SFT 训练"
         statuses.append(kwargs["status"])
         return WorkflowCallbackResult(
             outcome="delivered_async",
@@ -258,6 +259,7 @@ async def test_non_terminal_notifications_dispatch_for_signed_sdk_or_published_g
     await StudioWorkflowNotifyHandler().handle(
         MessageEvent(
             event_type=TrainingTaskEventType.TRAINING_TASK_STATUS_CHANGED,
+            workflow_name="SFT 训练",
             data={
                 "task_id": "task-1",
                 "status": status,

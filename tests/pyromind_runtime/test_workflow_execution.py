@@ -16,12 +16,18 @@ from pyromind_runtime.application.checkpoint_summary import (
     checkpoint_submission_blocker,
 )
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.commands import (
     UserMessageCommand,
 )
 from pyromind_runtime.domain.content import JsonObject, TextContent
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import HarnessEvent, ProductEvent
+from pyromind_runtime.domain.snapshot import (
+    ConversationSnapshot,
+    ExternalTaskState,
+    TimelineOperation,
+)
 from pyromind_runtime.domain.storage_paths import resolve_conversation_storage_path
 from pyromind_runtime.domain.task_correlation import TaskCorrelation, TaskOrigin
 from pyromind_runtime.infrastructure.file_product_store import FileProductStore
@@ -75,7 +81,9 @@ def test_conversation_storage_path_rejects_non_conversation_paths(path):
         resolve_conversation_storage_path("conversation-1", path, field="workflow_path")
 
 
-async def _runtime(tmp_path, *, training: bool = True, harness_id: str = "pi"):
+async def _runtime(
+    tmp_path, *, training: bool = True, harness_id: str = "pi", profile_id=None
+):
     adapter = FakeAdapter(harness_id)
     submission = FakeSubmission(training=training)
     runtime = ConversationRuntime(
@@ -84,11 +92,14 @@ async def _runtime(tmp_path, *, training: bool = True, harness_id: str = "pi"):
         default_harness_id=harness_id,
         workflow_submission=submission,
     )
-    context = RequestContext(user_id="42", cookie="auth_token=ephemeral")
+    context = RequestContext(
+        user_id="42", cookie="auth_token=ephemeral", profile_id=profile_id
+    )
     await runtime.create_conversation(
         SessionSpec(
             conversation_id="workflow-conversation",
             user_id="42",
+            profile_id=profile_id,
             workspace_root=str(tmp_path / "workflow-conversation"),
         ),
         context,
@@ -290,6 +301,8 @@ async def test_workflow_submits_directly_once_and_resumes_followup(
     assert len(adapter.external_task_notifications) == 1
     submitted = adapter.external_task_notifications[0][1]
     assert submitted.task_id == "task-123"
+    snapshot = await runtime.get_snapshot(conversation_id, context)
+    assert snapshot.external_tasks[0].workflow_name == "sft"
     assert submitted.trigger_turn is False
     assert submitted.visible_text is None
     reference = json.loads(submitted.hidden_text.split(": ", 1)[1])
@@ -525,10 +538,11 @@ async def test_callback_arriving_during_create_waits_for_task_registration(tmp_p
         ),
     ],
 )
-async def test_default_workflow_callback_reports_without_starting_a_turn(
-    tmp_path, status, reason, expected
+@pytest.mark.parametrize("profile_id", [None, "echomind"])
+async def test_workflow_callback_reports_without_starting_a_turn(
+    tmp_path, status, reason, expected, profile_id
 ):
-    runtime, adapter, _, context = await _runtime(tmp_path)
+    runtime, adapter, _, context = await _runtime(tmp_path, profile_id=profile_id)
     try:
         conversation_id = "workflow-conversation"
         await runtime.prepare_workflow_execution(conversation_id, "/train.py", context)
@@ -546,43 +560,26 @@ async def test_default_workflow_callback_reports_without_starting_a_turn(
             if event.type == "message.completed"
             and event.payload.get("message_id") == "external-task:task-123:notice"
         ]
-        (notice,) = notices
-        assert execution_event(notice).payload["content"] == [
-            {"type": "text", "text": expected}
-        ]
         snapshot = store.load_snapshot()
-        (message,) = (
-            item
-            for item in snapshot.timeline
-            if item.kind == "message" and item.item_id == notice.payload["message_id"]
+        view = execution_snapshot(snapshot)
+        (task,) = view.external_tasks
+        assert task.status == status.lower()
+        assert task.error_summary == reason
+        assert not any(
+            item.item_id == "external-task:task-123:notice" for item in view.timeline
         )
-        legacy = snapshot.model_copy(
-            update={
-                "timeline": (
-                    message.model_copy(
-                        update={
-                            "preparation_reply": None,
-                            "content": (TextContent(text="old notice"),),
-                        }
-                    ),
-                )
-            }
-        )
-        for history in (snapshot, legacy):
-            assert any(
-                item.kind == "message" and item.content == (TextContent(text=expected),)
-                for item in execution_snapshot(history).timeline
-            )
+        if profile_id == "echomind":
+            assert not notices
+        else:
+            (notice,) = notices
+            assert notice.payload["preparation_reply"] == expected
+            assert execution_event(notice).payload == {}
     finally:
         await runtime.close()
 
 
-@pytest.mark.parametrize(
-    ("status", "label"), [("Failed", "失败"), ("Succeeded", "已完成")]
-)
-async def test_project_evaluation_callback_updates_one_public_continuation_message(
-    tmp_path, status, label
-):
+@pytest.mark.parametrize("status", ["Failed", "Succeeded", "Terminated", "Stopped"])
+async def test_project_evaluation_resumes_without_runtime_chat_notice(tmp_path, status):
     conversation_id = "evaluation-project"
     adapter = FakeAdapter("pi")
     runtime = ConversationRuntime(tmp_path, {"pi": adapter}, default_harness_id="pi")
@@ -632,11 +629,7 @@ async def test_project_evaluation_callback_updates_one_public_continuation_messa
 
     try:
         await deliver()
-        (waiting,) = notices()
-        prefix = f"评测任务 {task_id} {label}。"
-        assert execution_event(waiting).payload["project_reply"] == (
-            prefix + "已收到平台结果，等待 Main Agent 继续处理。"
-        )
+        assert not notices()
         assert adapter.external_task_notifications[-1][1].trigger_turn
         adapter.queues[conversation_id].put_nowait(
             HarnessEvent(
@@ -649,19 +642,60 @@ async def test_project_evaluation_callback_updates_one_public_continuation_messa
             )
         )
         async with asyncio.timeout(2):
-            while len(notices()) == 1:
+            while not any(
+                event.run_id == "continuation-run" and event.type == "status.changed"
+                for event in store.replay()
+            ):
                 await asyncio.sleep(0.01)
         await deliver()
-        _, started = notices()
-        expected = prefix + "Main Agent 已开始处理平台结果。"
-        assert execution_event(started).payload["project_reply"] == expected
-        (message,) = [
-            item
-            for item in execution_snapshot(store.load_snapshot()).timeline
-            if item.kind == "message" and item.item_id == message_id
-        ]
-        assert message.content == (TextContent(text=expected),)
+        assert not notices()
+        (task,) = execution_snapshot(store.load_snapshot()).external_tasks
+        assert task.status == status.lower()
         assert len(adapter.external_task_notifications) == 1
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "notice_id",
+    [
+        "external-task:4472:continuation",
+        "external-task:4472:notice",
+        "execution-notice:studio:4472",
+    ],
+)
+async def test_legacy_platform_status_is_hidden_without_filtering_real_replies(
+    tmp_path, notice_id
+):
+    runtime, _, _, _ = await _runtime(tmp_path, profile_id="echomind")
+    conversation_id = "workflow-conversation"
+    store = FileProductStore(tmp_path / conversation_id)
+    text = "评测任务 4472 已完成。Main Agent 已开始处理平台结果。"
+    try:
+        for message_id in (notice_id, "agent-response"):
+            event, snapshot = store.append(
+                ProductEvent(
+                    event_id=message_id,
+                    conversation_id=conversation_id,
+                    type="message.completed",
+                    payload={
+                        "message_id": message_id,
+                        "role": "assistant",
+                        "project_reply": text,
+                        "content": [{"type": "text", "text": text}],
+                    },
+                )
+            )
+            public = execution_event(event)
+            assert public.seq == event.seq
+            if message_id == "agent-response":
+                assert public.payload["project_reply"] == text
+            else:
+                assert public.payload == {}
+            assert event in store.replay()
+        assert [item.item_id for item in execution_snapshot(snapshot).timeline] == [
+            "agent-response"
+        ]
     finally:
         await runtime.close()
 
@@ -874,3 +908,87 @@ async def test_pi_manager_can_propose_runtime_resources_for_review(tmp_path, ins
             context.request_context,
         )
     ]
+
+
+async def test_compact_snapshot_recovers_legacy_name_by_platform_id(tmp_path):
+    runtime, _, _, context = await _runtime(tmp_path)
+    try:
+        scope = "workflow-conversation"
+        runtime.register_external_task(scope, {"kind": "workflow_run", "task_id": "42"})
+        snapshot = await runtime.get_snapshot(scope, context)
+        receipts = tuple(
+            TimelineOperation(
+                name="submit_workflow",
+                item_id=key,
+                started_seq=i,
+                status="completed",
+                details={"task_id": key, "summary": {"name": "流程" + key}},
+            )
+            for i, key in enumerate(("42", "55"), 1)
+        )
+        legacy = snapshot.model_copy(update={"timeline": receipts})
+        result = execution_snapshot(legacy, compact_tools=True)
+        assert result.external_tasks[0].workflow_name == "流程42"
+        assert legacy.external_tasks[0].workflow_name is None
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("compact", [True, False])
+def test_evaluation_uses_only_the_matching_validated_workflow_name(compact):
+    original = "agent-evaluation-2a24f96f"
+    instance = f"4472-{original}g8jwh"
+    task = ExternalTaskState(
+        task_id="4472",
+        kind="data_preparation",
+        status="succeeded",
+        run_id="submit",
+        correlation=TaskCorrelation(
+            conversation_id="c",
+            task_kind="evaluation",
+            origin_run_id="submit",
+            signature="a" * 64,
+        ),
+        workflow_name=instance,
+        submitted_at="2026-12-29T17:06:57+08:00",
+        updated_at="2026-12-29T17:07:25+08:00",
+    )
+
+    def validation(key, name, run="submit", valid=True):
+        return TimelineOperation(
+            name="validate_workflow_dsl",
+            run_id=run,
+            item_id=key,
+            started_seq=1,
+            status="completed",
+            details={
+                "valid": valid,
+                "workflow_id": key,
+                "raw_response": {"data": {"workflow": {"id": key, "name": name}}},
+            },
+        )
+
+    snapshot = ConversationSnapshot(
+        conversation_id="c",
+        capabilities=HarnessCapabilities(),
+        external_tasks=(task,),
+        timeline=(
+            validation("other", original, run="other"),
+            validation("failed", original, valid=False),
+            validation("unrelated", "different-workflow"),
+        ),
+    )
+    assert execution_snapshot(snapshot, compact_tools=compact).external_tasks == (task,)
+    snapshot = snapshot.model_copy(
+        update={"timeline": (*snapshot.timeline, validation("match", original))}
+    )
+    result = execution_snapshot(snapshot, compact_tools=compact)
+    assert result.external_tasks[0].workflow_name == original
+    assert result.external_tasks[0].task_id == "4472"
+    assert snapshot.external_tasks[0].workflow_name == instance
+    for name in ("4472-real-name", original, "4472-" + original + "-retry"):
+        named = task.model_copy(update={"workflow_name": name})
+        view = snapshot.model_copy(update={"external_tasks": (named,)})
+        assert execution_snapshot(view, compact_tools=compact).external_tasks == (
+            named,
+        )

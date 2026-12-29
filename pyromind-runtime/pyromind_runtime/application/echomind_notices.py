@@ -14,7 +14,6 @@ from pyromind_runtime.application.native_evaluation_delivery import (
 from pyromind_runtime.application.plan_execution import CHECKPOINT_SELECTION_PENDING
 from pyromind_runtime.application.project_observations import init_replay_comparison
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.preparation import PreparationPolicy, ProjectView
 from pyromind_runtime.domain.snapshot import ConversationSnapshot, TimelineMessage
 from pyromind_runtime.domain.versions import ArtifactVersion
@@ -22,13 +21,6 @@ from pyromind_runtime.domain.versions import ArtifactVersion
 
 REPORT_HANDOFF_PREFIX = "report-handoff:"
 DEFERRED_PLAN_PREFIX = "requirement:deferred-plan:"
-
-
-def studio_task_label(run: ExperimentExecutionView) -> str | None:
-    if run.role_id != "main":
-        return None
-    kind = (run.stage_snapshot or {}).get("kind")
-    return {"train": "训练任务", "eval": "评测任务"}.get(str(kind))
 
 
 def evaluation_submissions(

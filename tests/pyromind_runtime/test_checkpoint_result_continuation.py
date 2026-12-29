@@ -111,7 +111,7 @@ async def test_public_progress_is_not_delivery_of_the_pending_report(
     assert final.execution_notice and final.execution_notice.target_id == "v8"
 
 
-async def test_studio_submission_and_completion_are_visible_once(
+async def test_studio_submission_and_completion_update_one_task_without_chat_notices(
     sdk_project_runtime, train_eval_project, monkeypatch
 ):
     runtime, _, _ = sdk_project_runtime
@@ -145,19 +145,10 @@ async def test_studio_submission_and_completion_are_visible_once(
             correlation=correlation,
             trusted_platform=True,
         )
-    notices = [
-        execution_event(e).payload["project_reply"]
-        for e in store.replay()
-        if e.type == "message.completed"
-    ]
-    assert len(notices) == 2
-    assert notices[0] == "Studio 已受理训练任务 #42（train）。"
-    assert isinstance(notices[1], str) and notices[1].startswith("训练任务 42 已完成")
-    assert [
-        m.project_reply
-        for m in execution_snapshot(store.load_snapshot()).timeline
-        if isinstance(m, TimelineMessage)
-    ] == notices
+    assert not any(e.type == "message.completed" for e in store.replay())
+    view = execution_snapshot(store.load_snapshot())
+    assert [(t.task_id, t.status) for t in view.external_tasks] == [("42", "succeeded")]
+    assert not any(isinstance(m, TimelineMessage) for m in view.timeline)
 
 
 async def test_watch_reports_accepted_run_before_eval_is_queued(
