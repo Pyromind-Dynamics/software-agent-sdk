@@ -27,6 +27,7 @@ import {
 } from "./protocol.js";
 import type { JsonlRpcPeer } from "./rpc-peer.js";
 import { AgentSandbox } from "./sandbox-agent.js";
+import { isPlanPreview } from "./session-policy.js";
 import {
   createAskUserTool,
   InputWaitRegistry,
@@ -51,6 +52,7 @@ export class PiAgentRuntime {
   private terminalBackend: string | undefined;
   private hasDelegatedRoles = false;
   private queueUserMessages = false;
+  private localToolSearch = false;
   private turnSettlementEnabled = false;
   private userIntervention?: { existingTasks?: Set<string> };
   private normalizer: PiEventNormalizer | undefined;
@@ -160,7 +162,7 @@ export class PiAgentRuntime {
     this.queueUserMessages = params.queue_user_messages === true;
     const askUserTool = this.createAskUserTool(params.user_input);
     let awaitingPlanConfirmation = false;
-    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary } = await createPiSession(
+    const { session, sessionId, execution, subagents, recorder, composeExecutionNotice, idleSummary, localToolSearch } = await createPiSession(
       params,
       this.peer,
       { ...this.sessionOptions, agentSandbox: this.agentSandbox, ...(askUserTool ? {
@@ -193,6 +195,7 @@ export class PiAgentRuntime {
       },
     );
     this.idleSummary = idleSummary;
+    this.localToolSearch = localToolSearch;
     this.recorder = recorder;
     this.execution = execution;
     this.subagents = subagents;
@@ -353,12 +356,14 @@ export class PiAgentRuntime {
     session.agent.finishTurn = async (turn, signal) => {
       const decision = await finishTurn?.(turn, signal) ?? undefined;
       if (decision?.action === "end" || signal?.aborted) return decision;
-      if (!await this.waitingForExternalTask(signal)) return decision;
+      const pending = await this.externalTaskWait(signal);
+      if (!pending) return decision;
       if (this.userIntervention && session.agent.peekQueuedMessages().some(message => message.role === "user")) {
         this.userIntervention = {};
         return decision;
       }
-      if (!this.cancelling && !this.executionSuspended && !signal?.aborted) {
+      if (!pending.queued && !this.cancelling && !this.executionSuspended && !signal?.aborted &&
+          !session.agent.peekQueuedMessages().length) {
         void this.idleSummary?.prepare(session).catch(() => this.recorder?.gap("idle_summary_failed"));
       }
       return { action: "end" };
@@ -590,6 +595,8 @@ export class PiAgentRuntime {
       if (typeof key !== "string" || !known.has(key)) return "submission_unknown";
     }
     const readonlyTools = new Set(["read", "grep", "find", "ls", "sdk_query", "sdk_describe", "get_echomind_status", "read_echomind_report"]);
+    // A session-local catalog lookup can be repeated under the restored grant.
+    if (this.localToolSearch) readonlyTools.add("tool_search");
     const missing = [...calls].filter(([id]) => !results.has(id));
     if (missing.some(([,name]) => !readonlyTools.has(name))) return "submission_unknown";
     const marker = entries.find(e => e.type === "custom" && e.customType === "pyromind.turn");
@@ -628,8 +635,13 @@ export class PiAgentRuntime {
       isObject(e.data) && e.data.runId === notification) : undefined;
     const info = source?.type === "custom" && isObject(source.data) && isObject(source.data.message)
       && isObject(source.data.message.details) ? source.data.message.details : {};
+    // A delivered user follow-up can also narrow a turn to preflight. Keep
+    // notification scopes intact and never duplicate prompt text in metadata.
+    const planPreflight = !notification && commands.some(c =>
+      Array.isArray(c.content) && isPlanPreview(parsePromptContent(c.content).text));
     const details: JsonObject = {
       ...info, recovery_id: recoveryId, root_run_id: rootId, ...(taskId ? {task_id:taskId} : {}),
+      ...(planPreflight && { plan_preflight: true }),
     };
     session.sessionManager.appendCustomEntry("pyromind.resume", {runId, recoveryId, rootId});
     this.normalizer = new PiEventNormalizer(this.sessionId!,runId,this.pendingCommandIds,this.storageUrls, taskId, details.public_project_reply === true);

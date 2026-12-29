@@ -1,12 +1,21 @@
 from dataclasses import replace
+from functools import partial
 
 import pytest
 
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import Preparations
+from pyromind_runtime.application.project_memory import render_project_memory
+from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
+from pyromind_runtime.domain.experiment_plans import (
+    ExperimentContext,
+    ResearchHypothesis,
+)
+from pyromind_runtime.domain.preparation import ProjectView
+from pyromind_runtime.domain.snapshot import ConversationSnapshot
 from pyromind_runtime.domain.stage_analysis import (
     StageAnalysisJob,
     StageAnalysisMetric,
@@ -66,21 +75,38 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
             runtime.preparation_call,
             runtime.preparation_revision,
             project_memory=runtime.project_memory,
+            execution_memory=partial(runtime.project_memory, view="execution"),
         )
         session.session_id = cid
         session.context = context
-        with pytest.raises(PermissionError):
-            await adapter._runner_request(session, "project.memory", {})
+        for view in ("decision", "execution"):
+            with pytest.raises(PermissionError):
+                await adapter._runner_request(session, "project.memory", {"view": view})
         session.config.update(
             profile_id="echomind", tool_allowlist=["set_preparation_plan"]
         )
         initial = await adapter._runner_request(session, "project.memory", {})
         assert "目标是提高准确率" in initial and "not-a-real-secret" not in initial
-        with pytest.raises(PermissionError):
-            await runtime.project_memory(cid, replace(context, user_id="other"))
+        for view in ("decision", "execution"):
+            session.context = replace(context, user_id="other")
+            with pytest.raises(PermissionError):
+                await adapter._runner_request(session, "project.memory", {"view": view})
+            session.context = context
 
         service = Preparations(db)
-        first = service.set_plan(owner, ready_request, policy, 0)
+        tested = ResearchHypothesis(
+            claim="HUD explains errors", status="refuted", evidence=("sample-32",)
+        )
+        plan = ready_request.plan.model_copy(
+            update={
+                "hypotheses": (tested,),
+                "open_questions": ("How often do labels conflict?",),
+                "conclusions": ("Try balanced labels",),
+            }
+        )
+        first = service.set_plan(
+            owner, ready_request.model_copy(update={"plan": plan}), policy, 0
+        )
         project = db.activate(owner, first.revision, "approve")
         run = ExperimentExecutionView(
             project_id=project.project_id,
@@ -98,6 +124,19 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         runtime._record_execution(product, run)
         previous = await runtime.project_memory(cid, context)
         assert "701" in previous and "failed" in previous
+        assert "Decision Context" in previous and "refuted" in previous
+        assert "sample-32" in previous and "HUD explains errors" in previous
+        assert "How often do labels conflict?" in previous
+        assert "Try balanced labels" in previous
+        execution = await adapter._runner_request(
+            session, "project.memory", {"view": "execution"}
+        )
+        assert (
+            "Execution Context" in execution and "HUD explains errors" not in execution
+        )
+        assert "701" in execution and "try1" in execution and "attempt 1" in execution
+        with pytest.raises(ValueError, match="Unknown project context"):
+            await adapter._runner_request(session, "project.memory", {"view": "raw"})
         assert ready_request.plan.constraints[0] in previous
         assert "/workspace/eval.jsonl" in previous
 
@@ -127,7 +166,13 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
 
         chat = await runtime.echomind_chat.open(cid, {}, context)
         user(chat.conversation_id, "info", "仅聊天内容")
-        user(chat.conversation_id, "change", "只出报告，不要重跑")
+        user(
+            chat.conversation_id,
+            "change",
+            "请复核本轮数据。"
+            + "评测细节。" * 100
+            + "\n只出报告，不要重跑\nWANDB_API_KEY=tail-secret",
+        )
         runtime._queue_task(
             product,
             cid,
@@ -179,6 +224,7 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         draft = service.set_iteration_plan(owner, amended, policy, first.revision)
         latest = await runtime.project_memory(cid, context)
         assert "目标是提高准确率" in latest and "只出报告，不要重跑" in latest
+        assert "请复核本轮数据。" in latest and "tail-secret" not in latest
         assert "完整测试集" in latest
         assert "仅聊天内容" not in latest and "701" not in latest
         assert "702" in latest and "succeeded" in latest and "0.83" in latest
@@ -193,5 +239,61 @@ async def test_memory_follows_confirmed_plan_user_changes_and_latest_attempt(
         assert amended.plan.goal in restored and "702" not in restored
         assert analysis in restored and "/workspace/model/selected" not in restored
         assert "只出报告，不要重跑" in restored
+        assert "HUD explains errors" not in restored
+        assert "superseded" in restored and "Try balanced labels" in restored
     finally:
         await runtime.close()
+
+
+def test_research_claims_require_references_and_legacy_plans_stay_readable():
+    with pytest.raises(ValueError, match="needs evidence"):
+        ResearchHypothesis(claim="Better recall", status="supported")
+    plan = ExperimentContext.model_validate({"goal": "Improve recall"})
+    assert "hypotheses" not in plan.model_dump(mode="json")
+    assert "open_questions" not in plan.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(("view", "budget"), [("decision", 420), ("execution", 1390)])
+def test_recovery_receipts_keep_ids_before_verbose_waiting_notes(
+    ready_request, view, budget
+):
+    project = ProjectView(
+        project_id="proj",
+        conversation_id="conv",
+        plan_sequence=1,
+        creation_command_id="start",
+        plan=ready_request.plan,
+    )
+    snapshot = ConversationSnapshot(
+        conversation_id="conv", capabilities=HarnessCapabilities()
+    )
+    states = ["queued"] * 9 + ["waiting_platform", "needs_input", "failed"]
+    runs: dict[str, ExperimentExecutionView | None] = {
+        f"task-{i}": ExperimentExecutionView(
+            project_id="proj",
+            run_id=f"proj:task-{i}:1",
+            task_id=f"task-{i}",
+            task_name="Evaluate",
+            platform_task_id=f"studio-{i}",
+            platform_task_ids=("secondary-" + "x" * 350,) if i == 11 else (),
+            role_id="main",
+            state=state,
+            report_state="not_started",
+            waiting_reason="Waiting for review. " * 30,
+        )
+        for i, state in enumerate(states)
+    }
+    memory = render_project_memory(project, snapshot, None, runs, view)
+    attempts = (
+        memory.split("## Latest attempts", 1)[1].split("\n", 1)[1].split("##", 1)[0]
+    )
+    assert len(attempts) <= budget
+    assert "secondary-" not in attempts
+    for i in (11, 10, 9):
+        assert f"proj:task-{i}:1" in attempts and f"studio-{i}" in attempts
+    assert (
+        attempts.index("failed")
+        < attempts.index("needs_input")
+        < attempts.index("waiting_platform")
+    )
+    assert all("studio-" in line for line in attempts.splitlines() if "[task " in line)

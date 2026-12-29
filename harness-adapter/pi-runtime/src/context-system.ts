@@ -1,0 +1,136 @@
+import type { Usage } from "@earendil-works/pi-ai";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+// Per Pi session. Never share usage, loaded definitions or evidence across projects.
+export function contextSettings(echo: boolean, waits: boolean, env: NodeJS.ProcessEnv = process.env) {
+  return {
+    progressive: echo && env.PYROMIND_PI_PROGRESSIVE_TOOLS !== "0",
+    analysis: echo && env.PYROMIND_PI_EVIDENCE_ANALYSIS !== "0",
+    idle: waits && (env.PYROMIND_PI_IDLE_SUMMARY === "1" ||
+      (echo && env.PYROMIND_PI_IDLE_SUMMARY === undefined)),
+  };
+}
+
+function counters() {
+  return { calls: 0, input: 0, output: 0, cache_read: 0, cache_write: 0, reported_cost: 0 };
+}
+
+export class ContextMetrics {
+  readonly usage = { main: counters(), analysis: counters(), idle: counters(), compaction: counters() };
+  readonly searches = { calls: 0, misses: 0, loaded: 0 };
+  readonly analysis = { completed: 0, failed: 0, source_chars: 0 };
+  readonly summaries = { prepared: 0, reused: 0, rejected: 0, cancelled: 0, failed: 0 };
+  private compactions = 0;
+  private firstCompaction?: number;
+  private started?: number;
+  private foregroundMs = 0;
+  private lastInput?: number;
+  private inputDelta?: number;
+
+  constructor(readonly budget: number) {}
+
+  count(kind: keyof ContextMetrics["usage"], usage?: Usage) {
+    const row = this.usage[kind];
+    row.calls++;
+    if (!usage) return;
+    row.input += usage.input;
+    row.output += usage.output;
+    row.cache_read += usage.cacheRead;
+    row.cache_write += usage.cacheWrite;
+    row.reported_cost += usage.cost?.total ?? 0;
+  }
+
+  install(pi: ExtensionAPI) {
+    pi.on("message_end", ({ message }) => {
+      if (message.role !== "assistant") return;
+      this.count("main", message.usage);
+      const row = message.usage;
+      const input = row.input + row.cacheRead + row.cacheWrite;
+      this.inputDelta = this.lastInput === undefined ? undefined : input - this.lastInput;
+      this.lastInput = input;
+    });
+    pi.on("session_before_compact", () => { this.started = performance.now(); });
+    pi.on("session_compact", ({ compactionEntry }) => {
+      this.compactions++;
+      this.firstCompaction ??= this.usage.main.calls;
+      if (this.started !== undefined) this.foregroundMs += Math.round(performance.now() - this.started);
+      this.started = undefined;
+      this.count("compaction", compactionEntry.usage);
+    });
+  }
+
+  snapshot(tokens?: number | null) {
+    return structuredClone({
+      last_input_tokens: this.lastInput, last_input_delta_tokens: this.inputDelta,
+      budget_tokens: this.budget, last_context_tokens: tokens ?? undefined,
+      usage_since_attach: this.usage, searches: this.searches, analysis: this.analysis,
+      idle_summary: this.summaries, compactions: this.compactions,
+      first_compaction_step: this.firstCompaction, foreground_compaction_ms: this.foregroundMs,
+    });
+  }
+}
+
+// Only delay tools that can also be recovered by name. Keep primary operations,
+// active task protocols, approval and recovery tools in the immediate set.
+const optional: Record<string, string> = {
+  sdk_describe: "SDK schema API 接口参数",
+  get_storage_url: "download link 下载链接",
+  get_available_gpu: "GPU resources 资源 显卡",
+  training_analysis: "training metrics 训练曲线 指标",
+  get_project_reward: "reward binding 奖励绑定",
+  review_iteration_reward: "reward review 奖励审核",
+  df_check_progress: "progress 数据处理进度",
+  df_stop_task: "stop 停止任务",
+  set_iteration_plan: "iteration plan 下一轮实验计划",
+};
+
+// This is a view over the current capability ceiling. A search cannot register
+// tools, perform RPCs, or expose a definition from a different task or phase.
+export class ExecutionCatalog {
+  private available = new Set<string>();
+  private loaded = new Set<string>();
+
+  constructor(private readonly metrics: ContextMetrics) {}
+
+  reset(available: string[]) {
+    this.available = new Set(available.filter(name => Object.hasOwn(optional, name)));
+    this.loaded.clear();
+    return available.filter(name => name === "tool_search" ? this.available.size > 0 : !this.available.has(name));
+  }
+
+  hidden(name: string) { return this.available.has(name) && !this.loaded.has(name); }
+
+  install(pi: ExtensionAPI) {
+    pi.registerTool({
+      name: "tool_search", label: "Find project tools",
+      description: "Load optional project tools by name or keyword for this task. Use * to list available names. Call tools separately after loading.",
+      parameters: Type.Object({ query: Type.String({ minLength: 1, maxLength: 240 }) }),
+      execute: async (_id, { query }) => {
+        const stats = this.metrics.searches;
+        const names = [...this.available];
+        const q = query.trim().toLowerCase();
+        const terms = q.split(/[\s,，]+/).filter(Boolean);
+        const found = names.includes(q) ? [q] : names.filter(name =>
+          terms.some(t => (name + " " + optional[name]).toLowerCase().includes(t)));
+        const matches = q === "*" ? [] : found.slice(0, 4);
+        const add = matches.filter(name => !this.loaded.has(name));
+        if (add.length) {
+          pi.setActiveTools([...new Set([...pi.getActiveTools(), ...add])]);
+          for (const name of add) this.loaded.add(name);
+        }
+        stats.calls++;
+        stats.loaded += add.length;
+        if (!matches.length && q !== "*") stats.misses++;
+        const details = matches.length ? { available_now: matches } : { searchable: names };
+        return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+      },
+    });
+  }
+
+  hint() {
+    return this.available.size
+      ? "Use tool_search before calling these optional tools: " + [...this.available].join(", ") + "."
+      : "";
+  }
+}
