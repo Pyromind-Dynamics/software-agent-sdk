@@ -230,7 +230,7 @@ export class SessionRelay {
       name: "handoff_to_" + to,
       label: forward ? "Delegate execution" : "Return findings",
       description: forward
-        ? "Transfer an outcome and material constraints to the persistent platform engineer. Your conversation, tool calls and results are synchronized automatically. The engineer owns implementation, validation, monitoring and recovery within the authorized scope."
+        ? "Request managed models or GPU jobs for training and evaluation. Specify the goal and constraints. Context is shared automatically."
         : "Return verified execution results and key findings to the main engineer, with supporting artifact paths and any decision needed. Omit logs, tool transcripts, platform instructions and routine progress.",
       parameters: {
         type: "object", additionalProperties: false, required: [field],

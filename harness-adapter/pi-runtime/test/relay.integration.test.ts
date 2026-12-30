@@ -160,6 +160,9 @@ test("a delegated Init yields for Studio, returns to Main once, and survives pha
   assert.equal(f.reviews(), 0);
   assert.match(f.turns[0], /MAIN_PRIVATE/);
   assert.doesNotMatch(f.turns[0], /PLATFORM_PRIVATE|handoff_to_main/);
+  const handoff = f.sessions.main.getToolDefinition("handoff_to_platform")!;
+  assert.match(handoff.description, /managed models.*GPU jobs.*training and evaluation/);
+  assert.doesNotMatch(handoff.description, /engineer|owns implementation/i);
   assert.match(f.turns[1], /Study difficult samples/);
   assert.doesNotMatch(f.turns[1], /MAIN_PRIVATE/);
   assert.ok(f.events.some(e => e.payload.preparation_reply === "Compare recall."));

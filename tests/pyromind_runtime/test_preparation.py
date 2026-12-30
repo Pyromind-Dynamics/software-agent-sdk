@@ -911,12 +911,16 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
     root = tmp_path / "conversations"
     profile = ECHOMIND_PRODUCT_PROFILE
     search_tools = {"find", "grep"}
+    assert profile.session_relay is not None
     old = replace(
         profile,
         route_prefix="/v42",
         configuration_version=42,
         replace_default_prompt=False,
         model_prompts=None,
+        session_relay=profile.session_relay.model_copy(
+            update={"system_prompt": "Legacy instructions for handoff_to_platform."}
+        ),
         skill_allowlist=tuple(
             skill
             for skill in profile.skill_allowlist or ()
@@ -967,13 +971,15 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
                 assert response.status_code == 201, response.text
                 conversation_id = response.json()["conversation_id"]
                 files = PiSessionFiles(root / conversation_id)
+                initial = version.for_model(model)
+                session = files.load_session()
                 assert (
-                    files.load_session()["replace_default_prompt"]
-                    == version.replace_default_prompt
+                    session["replace_default_prompt"] == version.replace_default_prompt
                 )
-                assert (
-                    files.load_session()["product_instructions"]
-                    == version.for_model(model).instructions
+                assert session["product_instructions"] == initial.instructions
+                assert initial.session_relay is not None
+                assert session["session_relay"] == initial.session_relay.model_dump(
+                    mode="json"
                 )
                 status = await client.get(
                     f"{version.route_prefix}/{conversation_id}/snapshot"

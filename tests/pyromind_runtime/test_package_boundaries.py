@@ -290,30 +290,45 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
 
 
 @pytest.mark.parametrize("model", ["gpt-6.2-sol", "deepseek/deepseek-v4-flash"])
-def test_main_prompt_keeps_research_and_user_decisions_across_phases(model):
+def test_main_prompt_keeps_autonomy_and_approval_scope_across_phases(model):
     from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 
     profile = ECHOMIND_PRODUCT_PROFILE.for_model(model)
     relay = profile.session_relay
     assert relay is not None
+    assert ECHOMIND_PRODUCT_PROFILE.session_relay is not None
+    assert relay.system_prompt == ECHOMIND_PRODUCT_PROFILE.session_relay.system_prompt
     main = " ".join(relay.system_prompt.split())
-    assert "actual predictions" in main and "failure cases" in main
-    assert "rescore compatible predictions" in main
-    assert "fresh predictions" in main and "same evaluation protocol" in main
-    assert "handoff_to_platform" in main and "handoff_to_main" not in main
-    assert "set_preparation_plan" not in main and "set_iteration_plan" not in main
+    assert main.startswith("You are EchoMind, a senior algorithm engineer.")
+    assert "Autonomy and persistence" in main and "Coding Style" in main
+    assert "complete work that is already authorized" in main
+    assert "Make reasonable, reversible assumptions" in main
+    assert "Advice and planning alone do not authorize execution" in main
+    assert "Keep human decisions with the user" in main
     assert "permission_guidance" not in main
     assert main.count("[[echomind:reply]]") == 1
-    assert "separate confirmation in the UI" in relay.preparation_instructions
-    assert "authorized iterations" in relay.development_instructions
+    assert "separate confirmation" in relay.preparation_instructions
+    assert "only to the active plan" in relay.development_instructions
+    for stage in (relay.preparation_instructions, relay.development_instructions):
+        prompt = f"{main} {stage}".lower()
+        for detail in (
+            "platform",
+            "handoff",
+            "set_preparation_plan",
+            "set_iteration_plan",
+            "train and eval",
+            "baseline evaluation",
+            "engineering judgment",
+            "move forward once",
+            "system_reminder",
+        ):
+            assert detail not in prompt
     assert "unapproved draft" in relay.execution_instructions
     platform = " ".join(relay.execution_instructions.split())
     assert "When handoff_to_main is available" in platform
     assert "When handoff_to_main is unavailable" in platform
     assert "experiment's validity" in platform and "supporting evidence" in platform
     assert "unless new evidence" in platform
-    assert "keep, revise or abandon" in main
-    assert "Reconsider your earlier recommendations" in relay.development_instructions
     assert "reply directly to the user when requested" in platform
     assert "Main owns the user-facing technical answer" not in platform
     for summary in (
@@ -324,9 +339,6 @@ def test_main_prompt_keeps_research_and_user_decisions_across_phases(model):
         assert "requirements from hypotheses" in summary
     assert "uncertain submissions" in relay.execution_compaction_instructions
     assert "completed checks" in relay.execution_compaction_instructions
-    for stage in (relay.preparation_instructions, relay.development_instructions):
-        assert "Train and Eval" in stage
-        assert "data analysis" in stage.lower() and "baseline" in stage
     for prompt in (profile.instructions, profile.development_product_instructions):
         assert prompt and "permission_guidance" not in prompt
         assert "handoff_to_platform" not in prompt
@@ -1045,7 +1057,7 @@ def test_session_relay_is_opt_in_and_keeps_business_tools_in_execution():
     assert set(relay.skill_allowlist).issubset(
         profile.development_skill_allowlist or ()
     )
-    assert "handoff_to_platform" in relay.system_prompt
+    assert "handoff_to_platform" not in relay.system_prompt
     assert "handoff_to_main" in relay.execution_instructions
     assert "handoff_to_main" not in relay.system_prompt
     assert "handoff_to_platform" not in profile.instructions
