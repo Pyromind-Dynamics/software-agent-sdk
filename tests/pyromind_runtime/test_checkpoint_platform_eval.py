@@ -2282,6 +2282,56 @@ def test_lost_job_response_waits_for_exact_absence_before_retry(environment, exi
         api.create_run.assert_called_once_with(32)
 
 
+def test_tls_eof_rechecks_exact_job_before_one_bounded_retry(environment):
+    request, _, create, client = environment
+    api = client.evaluations
+    error = PyroMindAPIError("transport", status_code=None)
+    error.__context__ = SSLError("unexpected EOF")
+    api.create_job.side_effect = error
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    first = create(request).submit(client, "pass")
+    assert first["submission_failure"]["error"] == "SSLError"
+    assert "delivery" not in first["submission_failure"]
+    with patch("time.time", return_value=100):
+        pending = create(request).submit(client, None)
+    assert pending["job_missing_since"] == 100
+    api.list_jobs.assert_called_with(out_id=first["out_id"])
+    with patch("time.time", return_value=189):
+        create(request).submit(client, None)
+    api.create_job.assert_called_once()
+    api.list_jobs.return_value = {"items": []}
+    with patch("time.time", return_value=200):
+        create(request).submit(client, None)
+    api.create_job.assert_called_once()
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    for timestamp in (210, 220, 320, 430):
+        with patch("time.time", return_value=timestamp):
+            result = create(request).submit(client, None)
+    assert result["phase"] == "failed"
+    assert api.create_job.call_count == 2
+    assert api.create_job.call_args_list[0] == api.create_job.call_args_list[1]
+    api.create_run.assert_not_called()
+
+
+def test_tls_eof_adopts_late_job_without_posting_again(environment):
+    request, _, create, client = environment
+    api = client.evaluations
+    error = PyroMindAPIError("transport", status_code=None)
+    error.__context__ = SSLError("unexpected EOF")
+    api.create_job.side_effect = error
+    work = create(request)
+    first = work.submit(client, "pass")
+    api.list_jobs.return_value = {"items": [], "total": 0}
+    work.submit(client, None)
+    api.list_jobs.return_value = {
+        "items": [{"out_id": first["out_id"], "name": work.job_name, "id": 81}],
+        "total": 1,
+    }
+    assert create(request).submit(client, None)["run_id"] == 8
+    api.create_job.assert_called_once()
+    api.create_run.assert_called_once_with(81)
+
+
 def test_missing_job_retry_is_bounded_and_never_repeats_a_run(environment):
     request, _, create, client = environment
     api = client.evaluations
