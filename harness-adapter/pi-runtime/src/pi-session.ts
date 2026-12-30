@@ -694,7 +694,7 @@ export async function createPiSession(
         memory: params.project_memory === true, incremental: echomind, metrics,
         restored: () => restoreMemory,
         revision: () => preparationRevision,
-        folding: echomind && visible?.includes("read") ? new ContextFolding(config.workspaceRoot, secrets) : undefined,
+        folding: echomind && visible?.includes("read") ? new ContextFolding(config.workspaceRoot, secrets, undefined, outputAliases) : undefined,
         peer, recorder,
       })] : []),
       (pi) => {

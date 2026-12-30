@@ -85,7 +85,7 @@ test("preserve errors, receipts, active sources, media, secrets, ambiguous calls
 
 test("shadow is read-only, expansion is opt-in and missing storage fails open", async t => {
   const root = await workspace(t);
-  assert.deepEqual(foldingSettings({}), { mode: "read", keep: 10, minChars: 8192 });
+  assert.deepEqual(foldingSettings({}), { mode: "stage", keep: 10, minChars: 8192 });
   assert.equal(foldingSettings({ PYROMIND_PI_CONTEXT_KEEP_ROUNDS: "-1" }).mode, "off");
   const history = [...round("a", "old"), ...round("b", "logs", "terminal"), ...recent];
   for (const mode of ["shadow", "off"] as const) {
@@ -284,4 +284,67 @@ test("append bounded evidence updates after complete batches and refresh sensiti
   handlers.get("session_compact")!({});
   assert.equal((await render())[0].content, memory);
   assert(!history.some(m => m.role === "custom"));
+});
+
+test("only a successful stage handoff ages prior evidence and preserves the last two batches", async t => {
+  const root = await workspace(t);
+  const folder = new ContextFolding(root, [], foldingSettings({}));
+  const term = (id: string, sdk: boolean, value = body) => {
+    const pair = round(id, "", "terminal", value);
+    Object.assign(pair[1], { details: { resultCategory: "success", exitCode: 0, sdk_requested: sdk } });
+    return pair;
+  };
+  const prior = [
+    ...term("inspect", false), ...term("sdk", true), ...term("receipt", false, body + " run_id=123"),
+    ...round("evidence", "old.txt"), ...round("one", "one"), ...round("two", "two"),
+  ];
+  const handoff = (kind: string, status: string): AgentMessage => ({
+    role: "custom", customType: "pyromind.external_task", display: false, content: "event",
+    details: { task_id: "x", kind, status }, timestamp: 0,
+  });
+  for (const event of [handoff("project_start", "failed"), handoff("workflow_run", "succeeded")]) {
+    assert.equal((await folder.project([...prior, event])).stats.folded, 0);
+  }
+  const input = [...prior, handoff("project_start", "succeeded")];
+  const result = await folder.project(input);
+  assert.equal(result.stats.stage_folded, 2);
+  assert.equal(result.stats.pending_chars, 0);
+  assert.deepEqual(result.messages.slice(2, 7), prior.slice(2, 7));
+  assert.deepEqual(result.messages.slice(8), input.slice(8));
+  assert.deepEqual((await folder.project(input)).messages, result.messages);
+  const legacy = new ContextFolding(root, [], { mode: "read", minChars: 0, keep: 10 });
+  assert.deepEqual((await legacy.project(input)).messages, input);
+});
+
+test("batch small results aging out after a handoff without rewriting a stable prefix", async t => {
+  const folder = new ContextFolding(await workspace(t), [], foldingSettings({}));
+  const boundary: AgentMessage = {
+    role: "custom", customType: "pyromind.external_task", display: false, content: "event",
+    details: { task_id: "x", kind: "report_handoff", status: "succeeded" }, timestamp: 0,
+  };
+  const before = [...round("early", "early.txt"), ...round("late", "late.txt"), ...round("last", "last.txt"), boundary];
+  const first = await folder.project(before);
+  assert.equal(first.stats.stage_folded, 1);
+  const next = [...before, ...recent];
+  const later = await folder.project(next);
+  assert.deepEqual(later.messages.slice(0, before.length), first.messages);
+  assert.ok(later.stats.pending_chars > 0 && later.stats.pending_chars < 8192);
+  assert.equal((await folder.project(next, true)).stats.stage_folded, 3);
+});
+
+test("folded snapshots use exact short names shared with session reads", async t => {
+  const root = await workspace(t);
+  const aliases = new Map<string, string>();
+  const folder = new ContextFolding(root, [], { mode: "stage", keep: 10, minChars: 0 }, aliases);
+  const history = [...round("old", "source.txt"), ...recent];
+  const result = (await folder.project(history)).messages[1];
+  assert.ok(result.role === "toolResult" && result.content[0].type === "text");
+  const path = result.content[0].text.match(/read (pi\/terminal-output\/result-[a-f0-9]{16}\.txt) for snapshot/)![1];
+  const canonical = aliases.get(path)!;
+  assert.match(canonical, /business-tool-[a-f0-9]{64}\.txt$/);
+  const reader = withOutputReads({ name: "read" } as any, root, {} as any, aliases);
+  assert.equal((await reader.execute("fetch", { path })).content[0].text, body);
+  assert.equal((await folder.project([...history, ...round("fetch", path)])).stats.retrieved, 1);
+  await writeFile(join(root, canonical), "corrupt");
+  await assert.rejects(reader.execute("again", { path }), /Cannot read tool output/);
 });

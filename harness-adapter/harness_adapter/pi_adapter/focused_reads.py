@@ -85,6 +85,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         plan["description"] = (
             "Required: entry_task_id (enabled first task from plan.tasks), plan. "
             "For Train, wait for verified Init before calling this tool. "
+            "Bind each Train file to a Train input resource covering its path "
+            "or to a Dataset output with matching training_split. "
             "Omitting baseline_run_id never starts Init. "
             "For SFT then RL set training_method=sft and plan one SFT and one "
             "Eval after Init. Put later RL in plan.next_steps. "
@@ -213,6 +215,16 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     "Use plan={} for an entry-only fix."
                 ),
             },
+        }
+        # An entry-only correction uses plan={}. Require complete sections
+        # for fresh drafts, without weakening plan_validate or the nested types.
+        definitions = schema["$defs"]
+        context = definitions["ExperimentContext"].copy()
+        required = context.pop("required")
+        schema["$defs"] = {**definitions, "ExperimentContext": context}
+        schema["if"] = {"required": ["repair_id"]}
+        schema["else"] = {
+            "properties": {"plan": {"type": "object", "required": required}}
         }
         schema["required"] = ["plan"]
     return specs + additions
