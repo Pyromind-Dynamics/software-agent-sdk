@@ -91,12 +91,17 @@ export class ExecutionCatalog {
   private available = new Set<string>();
   private loaded = new Set<string>();
 
-  constructor(private readonly metrics: ContextMetrics) {}
+  constructor(
+    private readonly metrics: ContextMetrics,
+    private readonly preload = process.env.PYROMIND_PI_PRELOAD_TOOLS !== "0",
+  ) {}
 
   reset(available: string[]) {
-    this.available = new Set(available.filter(name => Object.hasOwn(optional, name)));
+    const eligible = this.preload ? [...available].sort() : available;
+    this.available = new Set(eligible.filter(name => Object.hasOwn(optional, name) &&
+      !(this.preload && (name === "get_available_gpu" || name === "get_project_reward"))));
     this.loaded.clear();
-    return available.filter(name => name === "tool_search" ? this.available.size > 0 : !this.available.has(name));
+    return eligible.filter(name => name === "tool_search" ? this.available.size > 0 : !this.available.has(name));
   }
 
   hidden(name: string) { return this.available.has(name) && !this.loaded.has(name); }
@@ -118,7 +123,8 @@ export class ExecutionCatalog {
         const matches = q === "*" ? [] : [...new Set([...found.slice(0, 4), ...active.slice(0, 4)])];
         const add = matches.filter(name => this.available.has(name) && !this.loaded.has(name));
         if (add.length) {
-          pi.setActiveTools([...new Set([...pi.getActiveTools(), ...add])]);
+          const next = [...new Set([...pi.getActiveTools(), ...add])];
+          pi.setActiveTools(this.preload ? next.sort() : next);
           for (const name of add) this.loaded.add(name);
         }
         stats.calls++;
@@ -131,6 +137,9 @@ export class ExecutionCatalog {
   }
 
   hint() {
+    if (this.preload && this.available.size) {
+      return "For optional tools not already enabled, call tool_search by name or keyword. Use * to list candidates.";
+    }
     return this.available.size
       ? "Use tool_search before calling these optional tools: " + [...this.available].join(", ") + "."
       : "";

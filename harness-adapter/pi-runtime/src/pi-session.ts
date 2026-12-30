@@ -691,7 +691,7 @@ export async function createPiSession(
         });
       },
       ...(echomind || params.project_memory === true ? [projectContext({
-        memory: params.project_memory === true, metrics,
+        memory: params.project_memory === true, incremental: echomind, metrics,
         restored: () => restoreMemory,
         revision: () => preparationRevision,
         folding: echomind && visible?.includes("read") ? new ContextFolding(config.workspaceRoot, secrets) : undefined,

@@ -119,7 +119,7 @@ function receipt(text: string) {
   } catch { return ""; }
 }
 
-function outputPath(text: string) {
+export function outputPath(text: string) {
   return DIRECTORY + "/business-tool-" + createHash("sha256").update(text).digest("hex") + ".txt";
 }
 

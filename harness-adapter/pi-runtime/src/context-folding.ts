@@ -3,7 +3,7 @@ import type { ToolCall } from "@earendil-works/pi-ai";
 import { redact } from "./observability/recorder.js";
 import { isRecord } from "./protocol.js";
 import { redactSignedUrls } from "./subagent-display.js";
-import { ToolSnapshots } from "./tool-output.js";
+import { outputPath, ToolSnapshots } from "./tool-output.js";
 
 const expanded = new Set(["read", "terminal", "sdk_query", "sdk_describe", "inspect_inputs", "grep", "find", "ls"]);
 const protectedFields = /\b(?:\w*(?:task|run|attempt|approval|submission|receipt|artifact)_id(?:s)?|out_id|receipt|approval_required|next_action|verified_outputs|error_code|error|traceback|exception|failed|failure|out of memory|permission denied|command exited with code [1-9])\b|任务编号|提交失败|报错|未授权/i;
@@ -15,10 +15,13 @@ export type FoldingMode = "off" | "shadow" | "read" | "all";
 
 export function foldingSettings(env: NodeJS.ProcessEnv = process.env) {
   const mode = env.PYROMIND_PI_CONTEXT_FOLDING ?? "read";
+  const minChars = Number(env.PYROMIND_PI_CONTEXT_FOLD_MIN_CHARS ?? 8192);
   const keep = Number(env.PYROMIND_PI_CONTEXT_KEEP_ROUNDS ?? 10);
   if ((mode !== "off" && mode !== "shadow" && mode !== "read" && mode !== "all") ||
-      !Number.isSafeInteger(keep) || keep < 1) return { mode: "off" as const, keep: 10 };
-  return { mode: mode as FoldingMode, keep };
+      !Number.isSafeInteger(keep) || keep < 1 || !Number.isSafeInteger(minChars) || minChars < 0) {
+    return { mode: "off" as const, keep: 10, minChars: 0 };
+  }
+  return { mode: mode as FoldingMode, keep, minChars };
 }
 
 export function sensitive(text: string, secrets: string[]) {
@@ -54,10 +57,10 @@ export class ContextFolding {
     private readonly settings = foldingSettings(),
   ) { this.snapshots = new ToolSnapshots(workspace); }
 
-  async project(history: AgentMessage[]) {
-    const { mode, keep } = this.settings;
+  async project(history: AgentMessage[], pressure = false) {
+    const { mode, keep, minChars } = this.settings;
     const stats = {
-      mode, keep, candidates: 0, folded: 0, saved_chars: 0, shadow_chars: 0,
+      mode, keep, min_chars: minChars, pressure, pending_chars: 0, candidates: 0, folded: 0, saved_chars: 0, shadow_chars: 0,
       unavailable: 0, duplicate_reads: 0, unique_folded: this.folded.size, retrieved: this.retrieved.size,
     };
     if (mode === "off") return { messages: history, stats };
@@ -89,7 +92,7 @@ export class ContextFolding {
     stats.retrieved = this.retrieved.size;
     if (starts.length <= keep) return { messages: history, stats };
     const cut = starts[starts.length - keep];
-    // Deduplicate only eligible historical reads. Never replace active paths,
+    // Deduplicate only eligible historical reads. Keep active raw results,
     // and never use a path alone as proof that two reads saw the same version.
     const versions = new Map<string, string>();
     const recent = JSON.stringify(history.slice(cut));
@@ -97,6 +100,7 @@ export class ContextFolding {
       (path.length >= 4 && recent.includes(path));
     const messages = history.slice();
     const saved = new Map<string, string>();
+    const candidates = [];
     for (let i = 0; i < cut; i++) {
       const message = history[i];
       if (message.role !== "toolResult" || message.content.length !== 1 ||
@@ -108,7 +112,9 @@ export class ContextFolding {
       const path = sourcePath(binding.call);
       if (message.toolName === "read" && (!path || path.startsWith("pi/terminal-output/"))) continue;
       const text = message.content[0].text;
-      if (path && (referenced(path) || (rules.test(path) && i >= turn))) continue;
+      const retained = minChars > 0 && this.folded.has(message.toolCallId) &&
+        this.folded.get(message.toolCallId) === outputPath(text);
+      if (path && ((!retained && referenced(path)) || (rules.test(path) && i >= turn))) continue;
       if (text.length <= limit || protectedResult(message, text) ||
           sensitive(text, this.secrets)) continue;
       const length = Array.from(text).length;
@@ -118,6 +124,14 @@ export class ContextFolding {
         stats.shadow_chars += length - limit;
         continue;
       }
+      if (!retained) stats.pending_chars += length - limit;
+      candidates.push({ i, message, binding, length, text, retained });
+    }
+    // Only newly eligible content counts toward the batch. Never unfold a
+    // verified snapshot merely because the next batch is still too small.
+    const flush = pressure || stats.pending_chars >= minChars;
+    for (const { i, message, binding, length, text, retained } of candidates) {
+      if (!retained && !flush) continue;
       try {
         const ref = saved.get(text) ?? await this.snapshots.save(text);
         saved.set(text, ref);
@@ -130,6 +144,7 @@ export class ContextFolding {
         if (duplicate) stats.duplicate_reads++;
         messages[i] = { ...message, content: [{ type: "text", text: replacement }] };
         this.folded.set(message.toolCallId, ref);
+        if (!retained) stats.pending_chars -= length - limit;
         stats.folded++;
         stats.saved_chars += length - Array.from(replacement).length;
       } catch {
