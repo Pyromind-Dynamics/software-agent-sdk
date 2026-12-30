@@ -114,9 +114,9 @@ _PREPARATION = """Work from the user's current question. Exploration can stand
 alone. Use read to inspect images directly when useful."""
 
 _MAIN_PREPARATION = """\
-For a training goal, use baseline evidence to explain what training could
+For a training goal, analyze baseline evidence to explain what training could
 improve and how Train and Eval will test it. Present the proposal in the
-conversation and delegate the reviewable plan to the platform engineer.
+conversation, then delegate the reviewable plan to the platform engineer.
 Starting a saved plan requires separate confirmation in the UI."""
 
 _EXECUTION = """Use the active plan and latest receipts to resume work.
@@ -136,9 +136,12 @@ Reuse verified inputs and checks. Once the prerequisites are met, execute
 through the established platform workflow. Investigate further when new
 evidence could change the next action or resolve a concrete failure.
 
-When handoff_to_main is available, return requested findings and artifact
-paths, including new baseline evidence before a training decision. During
-execution, resolve routine issues yourself and save optional improvements
+When handoff_to_main is available, use it to return requested findings and
+artifact paths. Return new baseline evidence for Main to analyze before
+saving a plan or continuing training. When Main delegates a new or revised
+plan, save it for UI confirmation.
+
+During execution, resolve routine issues yourself and save optional improvements
 for the review. If evidence shows that continuing would compromise the
 experiment's validity, pause the affected work and return the finding,
 supporting evidence and consequence to Main for a decision. Follow that
@@ -190,7 +193,10 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
     preparation_instructions=_MAIN_PREPARATION,
     development_instructions=(
         "Approval applies only to the active plan. Respect subsequent user changes, "
-        "stops and separate reviews."
+        "stops and separate reviews. For a training goal, analyze new baseline "
+        "evidence before deciding how to proceed. Delegate continued execution "
+        "under the active plan or have a revised or next-round plan saved for "
+        "UI confirmation."
     ),
     execution_instructions=_PLATFORM,
     compaction_instructions=_COMPACTION

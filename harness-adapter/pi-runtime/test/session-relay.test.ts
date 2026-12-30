@@ -144,7 +144,7 @@ test("a concurrent user turn can consume findings without waking Main twice", as
 test("a plan preview follows the user's request, not the delegation text or a stale turn", async () => {
   const { main, platform, relay } = pair();
   main.manager.appendMessage({ role: "user", content: "只预检计划", timestamp: 0 });
-  await relay.tool("main").execute("preview", { objective: "inspect" });
+  await relay.tool("main").execute("preview", {});
   await relay.deliver();
   const last = () => platform.manager.getBranch().findLast(e => e.type === "custom_message")!;
   assert.equal(last().details?.plan_preflight, true);
@@ -158,7 +158,8 @@ test("handoff ends a mixed batch, returns evidence without echoing platform hist
   const { main, platform, relay } = pair();
   const forward = relay.tool("main");
   assert.equal(forward.executionMode, "sequential");
-  await forward.execute("fwd", { objective: "test", references: ["analysis.csv"] });
+  main.manager.appendMessage({ role: "user", content: "Check analysis.csv", timestamp: 0 });
+  await forward.execute("fwd", {});
   assert.equal((await main.session.agent.beforeToolCall!({} as never))?.block, true);
   assert.deepEqual(await main.session.agent.finishTurn!({} as never), { action: "end" });
   platform.onTurn = async () => {
@@ -167,15 +168,29 @@ test("handoff ends a mixed batch, returns evidence without echoing platform hist
     await relay.tool("platform").execute("back", { summary: "ready", artifacts: ["report.json"], question: "continue?" });
   };
   await relay.deliver();
-  assert.match(platform.messages[0].content, /analysis.csv/);
+  assert.match(platform.messages[0].content, /Check analysis\.csv/);
+  assert.doesNotMatch(platform.messages[0].content, /"references"|"objective"/);
   assert.equal(relay.pending?.to, "main");
   await relay.deliver();
   assert.match(main.messages[0].content, /ready.*report.json.*continue/);
   assert.doesNotMatch(main.messages[0].content, /private workflow/);
   await forward.execute("next", { objective: "follow up" });
   await relay.deliver();
-  assert.doesNotMatch(platform.messages[1].content, /ready|report.json|continue/);
+  assert.match(platform.messages[1].content, /"objective":"follow up"/);
+  assert.doesNotMatch(platform.messages[1].content, /analysis\.csv|ready|report.json|continue/);
   relay.cancel();
+  assert.equal(relay.pending, undefined);
+});
+
+test("a blank objective can transfer control but a return needs a summary", async () => {
+  const { main, platform, relay } = pair();
+  main.manager.appendMessage({ role: "user", content: "Check the split", timestamp: 0 });
+  await relay.tool("main").execute("out", { objective: "  " });
+  await relay.deliver();
+  assert.equal(platform.messages[0].triggered, true);
+  assert.match(platform.messages[0].content, /Check the split/);
+  assert.doesNotMatch(platform.messages[0].content, /"objective"/);
+  await assert.rejects(relay.tool("platform").execute("back", {}), /Missing summary/);
   assert.equal(relay.pending, undefined);
 });
 

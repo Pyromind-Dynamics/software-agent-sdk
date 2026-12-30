@@ -225,19 +225,21 @@ export class SessionRelay {
     const forward = from === "main";
     const to = forward ? "platform" : "main";
     const field = forward ? "objective" : "summary";
-    const files = forward ? "references" : "artifacts";
     return {
       name: "handoff_to_" + to,
       label: forward ? "Delegate execution" : "Return findings",
       description: forward
-        ? "Request managed models or GPU jobs for training and evaluation. Specify the goal and constraints. Context is shared automatically."
+        ? "Transfer control to the platform agent. Conversation context is shared automatically."
         : "Return verified execution results and key findings to the main engineer, with supporting artifact paths and any decision needed. Omit logs, tool transcripts, platform instructions and routine progress.",
       parameters: {
-        type: "object", additionalProperties: false, required: [field],
-        properties: {
-          [field]: { type: "string", minLength: 1 },
-          [files]: { type: "array", items: { type: "string" } },
-          ...(!forward && { question: { type: "string" } }),
+        type: "object", additionalProperties: false,
+        ...(!forward && { required: ["summary"] }),
+        properties: forward ? {
+          objective: { type: "string", description: "Optional additional context for the delegated task." },
+        } : {
+          summary: { type: "string", minLength: 1 },
+          artifacts: { type: "array", items: { type: "string" } },
+          question: { type: "string" },
         },
       } as TSchema,
       executionMode: "sequential",
@@ -248,12 +250,16 @@ export class SessionRelay {
         // A restored turn runs under a fresh runner ID. Keep the initiating
         // notification binding across return transfers and further restarts.
         const runId = this.delivering?.runId ?? activeRun;
-        if (!isRecord(args) || typeof args[field] !== "string" || !args[field].trim()) throw new Error("Missing " + field);
-        const payload = serialize({
-          [field]: prose(args[field]),
-          ...(Array.isArray(args[files]) && { [files]: args[files].filter(v => typeof v === "string") }),
+        if (!isRecord(args)) throw new Error("Invalid handoff arguments");
+        const value = args[field];
+        if (value !== undefined && typeof value !== "string") throw new Error("Invalid " + field);
+        const message = prose(value ?? "");
+        if (!forward && !message) throw new Error("Missing summary");
+        const payload = message ? serialize({
+          [field]: message,
+          ...(!forward && Array.isArray(args.artifacts) && { artifacts: args.artifacts.filter(v => typeof v === "string") }),
           ...(!forward && typeof args.question === "string" && { question: prose(args.question) }),
-        }, this.sanitize);
+        }, this.sanitize) : "";
         const intent: Transfer = { id: randomUUID(), runId, from, to, payload };
         this.sessions.platform.sessionManager.appendCustomEntry(JOURNAL, intent);
         this.current = intent;
@@ -294,7 +300,7 @@ export class SessionRelay {
     const content = received
       ? "Resume the interrupted handoff already in this conversation. Reconcile existing receipts and artifacts before continuing. Do not repeat a submission."
       : (update?.content ?? "") + (intent.from === "main" ? "Main delegated this outcome" : "Platform findings") +
-        " (no change to user authorization):\n" + intent.payload;
+        " (no change to user authorization)" + (intent.payload ? ":\n" + intent.payload : ".");
     this.delivering = intent;
     try {
       await target.sendCustomMessage({

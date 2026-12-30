@@ -642,6 +642,10 @@ _PREPARATION_INIT_INSTRUCTION = (
     "task instead of resubmitting. Return verified results for Main Agent analysis "
     "before choosing a training approach."
 )
+_BASELINE_HANDOFF = (
+    "When handoff_to_main is available, use it to return the verified baseline "
+    "findings and artifact paths to Main for analysis before any training decision."
+)
 
 _EXTERNAL_TASK_POLL_INTERVAL = 30
 _SLOW_PLAN_PROJECTION_SECONDS = 1
@@ -2994,9 +2998,7 @@ class ConversationRuntime:
         task_id = f"preparation-evidence:{job.run_id}"
         if any(event.event_id == f"queued:{task_id}" for event in store.replay()):
             return
-        # Pass the verified bindings with the callback. The planner may need to
-        # inspect the predictions, but need not reconstruct sibling config paths
-        # or fetch them again to discover the input columns and token limit.
+        # Keep the verified bindings with the evidence for analysis and later reuse.
         output = from_storage_api_path(baseline.output_dir.rstrip("/"))
         request = baseline.request
         evidence: dict[str, Any] = {
@@ -3055,42 +3057,9 @@ class ConversationRuntime:
             if report_only
             else "Verified preparation evidence is available for analysis. "
             "Respect the latest user constraints. Use init_files for predictions, "
-            "report and manifest. Reuse the verified input_columns, max_tokens "
-            "and baseline_dataset_path. Preserve the fixed dataset byte-for-byte. "
-            "Recheck Studio, SDK details or passed checks only when a change, "
-            "missing evidence or error affects the decision. "
-            "For SFT, match the training reader to the actual Init messages "
-            "before saving the plan. Keep ground truth separate from inputs. "
-            "If preparing a plan, save it for UI confirmation and stop "
-            "after a brief summary. Only the user can start the saved plan."
+            "report and manifest. Preserve the fixed dataset byte-for-byte. "
+            + _BASELINE_HANDOFF
         )
-        # The first draft can start before a training method is recorded.
-        # Give locations, not a route decision or a prefilled plan.
-        access = store.access_policy()
-        if (
-            not report_only
-            and not baseline.scoring
-            and not state.plan_history
-            and state.training_method in (None, "sft")
-            and access["profile_id"] == MANAGER_PROFILE
-            and {"read", "set_preparation_plan"} <= set(access["tool_allowlist"] or ())
-            and {"model-evaluation-preparation", "training-resource-config"}
-            <= set(access["skill_allowlist"] or ())
-        ):
-            instruction += (
-                " For an initial SFT draft, batch independent read calls with "
-                "the Init inspection. For guidance still needed, read directly "
-                "under .agents/skills/model-evaluation-preparation/ (SKILL.md "
-                "planning section, references/plan.md, workflow-nodes.json) and "
-                ".agents/skills/training-resource-config/ (SKILL.md, "
-                "references/decision-rules.md). For unresolved fields read "
-                "knowledge/nodes/<Node>/<Node>.md in that batch, e.g. "
-                "TrainingConfigBuilderNode, DatasetConfigBuilderNode or "
-                "DatasetConfigBuilderVisionNode for images. Search only if "
-                "these paths do not resolve the question. Defer wiring details "
-                "to execution unless they affect the plan. Keep required bindings "
-                "and evidence, stating each decision once."
-            )
         self._queue_task(
             store,
             scope.conversation_id,
@@ -11913,7 +11882,24 @@ class ConversationRuntime:
                 "subagent before deciding on a repair or retry. If diagnosis failed, "
                 "report the blocker or retry the same read-only diagnosis via subagent."
             )
-        if auto_run and status in _TERMINAL_EXTERNAL_TASK_STATUSES:
+        # SFT Init is a plan stage. A new RL baseline or rescore uses
+        # the signed evaluation address before the next plan exists.
+        if (
+            auto_run
+            and status == "succeeded"
+            and active.handle.has_dialogue_session
+            and (
+                stage_kind == "init"
+                or (
+                    self._signed_init_candidate(store, task, active.context)
+                    and store.permits_tool("set_iteration_plan")
+                )
+            )
+        ):
+            facts["reporting_instruction"] = (
+                "Verify the Init receipt and outputs. " + _BASELINE_HANDOFF
+            )
+        elif auto_run and status in _TERMINAL_EXTERNAL_TASK_STATUSES:
             facts["reporting_instruction"] = (
                 "Tell the user what you verified and what happened next in a public "
                 "reply starting with [[echomind:reply]]. If you submitted a new "

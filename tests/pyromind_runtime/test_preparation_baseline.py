@@ -187,7 +187,7 @@ async def test_training_init_is_reported_before_a_train_draft_without_side_effec
 @pytest.mark.parametrize(
     "mode", ["first", "sft", "report", "rl", "restart", "restricted", "no_read"]
 )
-async def test_first_sft_plan_batches_only_authorized_references(tmp_path, mode):
+async def test_verified_init_returns_evidence_before_planning(tmp_path, mode):
     profile = ECHOMIND_PRODUCT_PROFILE
     context = RequestContext(
         user_id="42", profile_id=profile.profile_id, x_cluster="test"
@@ -229,12 +229,15 @@ async def test_first_sft_plan_batches_only_authorized_references(tmp_path, mode)
         (queued,) = [e for e in product.replay() if e.type == "task.queued"]
         text, body = str(queued.payload["instruction"]).rsplit("\n", 1)
         assert json.loads(body)["task_id"] == baseline.task_id
-        assert ("batch independent read calls" in text) == (mode in {"first", "sft"})
-        if mode in {"first", "sft"}:
-            assert "UI confirmation" in text
-            assert "references/plan.md" in text and "workflow-nodes.json" in text
-            assert "references/decision-rules.md" in text
-            assert "DatasetConfigBuilderVisionNode" in text
+        assert "save" not in text.lower()
+        assert "set_preparation_plan" not in text
+        assert ".agents/skills" not in text
+        assert "system_reminder" not in text
+        if report:
+            assert "evaluation only" in text and "handoff_to_main" not in text
+        else:
+            assert "handoff_to_main" in text and "artifact paths" in text
+            assert "before any training decision" in text
     finally:
         await runtime.close()
 
@@ -1061,9 +1064,8 @@ async def test_project_inherits_verified_sdk_init_without_resubmitting(
                         "reference_field",
                     }
                 }
-                assert (
-                    "save it for UI confirmation and stop" in notification.hidden_text
-                )
+                assert "handoff_to_main" in notification.hidden_text
+                assert "UI confirmation" not in notification.hidden_text
             assert not active.adapter.sent
 
         await verify_continuation([] if method == "rule_rl" else [run_id])
@@ -1696,6 +1698,7 @@ async def test_sft_iteration_init_requires_new_verified_studio_result(
                 workspace_root=str(tmp_path / scope),
                 preparation_policy=policy,
                 tool_allowlist=("run_checkpoint_eval", "terminal", "sdk_query"),
+                command_allowlist=("enqueue_task",),
             ),
             context,
         )
@@ -1792,9 +1795,23 @@ async def test_sft_iteration_init_requires_new_verified_studio_result(
                 correlation=correlation.model_dump(mode="json"),
             ),
         )
+        active = runtime._active[scope]
+        active.handle = active.handle.model_copy(update={"has_dialogue_session": True})
         await runtime.deliver_external_task_status(
             scope, task_id="101", status="Succeeded", trusted_platform=True
         )
+        if change is None:
+            assert isinstance(active.adapter, FakeAdapter)
+            (notice,) = [
+                n
+                for _, n, _ in active.adapter.external_task_notifications
+                if n.task_id == "101" and n.trigger_turn
+            ]
+            assert notice.stage_kind == "init"
+            instruction = json.loads(notice.hidden_text)["reporting_instruction"]
+            assert "Verify the Init receipt" in instruction
+            assert "handoff_to_main" in instruction
+            assert "set_iteration_plan" not in instruction
         env = await runtime.platform_sdk_context(scope, context)
         init, train = json.loads(env["PYROMIND_PROJECT_EXECUTIONS"])
         if change == "old_attempt":
@@ -1894,6 +1911,7 @@ async def signed_init_callback(preparation_setup, tmp_path, request):
                 preparation_policy=_single_main_policy(policy).model_copy(
                     update={"baseline_required_for": ("measure",)}
                 ),
+                development_tool_allowlist=("set_iteration_plan",),
                 command_allowlist=("enqueue_task",),
             ),
             context,
@@ -2210,7 +2228,8 @@ async def test_signed_init_dispatches_only_verified_evidence(
     ]
     assert digest in notifications[-1].hidden_text
     assert "Respect the latest user constraints" in notifications[-1].hidden_text
-    assert "Only the user can start the saved plan" in notifications[-1].hidden_text
+    assert "handoff_to_main" in notifications[-1].hidden_text
+    assert "save it" not in notifications[-1].hidden_text
     assert not product.load_snapshot().external_tasks[0].resume_pending
     assert not product.load_snapshot().experiment_queue
     assert not any(":continuation:" in e.event_id for e in product.replay())
@@ -2263,6 +2282,33 @@ async def test_signed_score_resumes_without_a_runtime_chat_notice(
         (f"preparation-evidence:{score.run_id}", True),
     ]
     assert not any(":continuation:" in e.event_id for e in product.replay())
+
+
+@pytest.mark.parametrize("mode", ["baseline", "legacy", "dataset", "failed"])
+async def test_iteration_baseline_handoff_before_plan_submission(
+    signed_init_callback, mode
+):
+    runtime, owner, adapter, deliver, receipt, _ = signed_init_callback
+    product = runtime._store(owner.conversation_id)
+    product.activate_development_policy()
+    active = runtime._active[owner.conversation_id]
+    active.handle = active.handle.model_copy(
+        update={"has_dialogue_session": mode != "legacy"}
+    )
+    # A new iteration baseline has no plan task or Prepare receipt.
+    receipt.clear()
+    async with active.notification_resume_lock:
+        await deliver(
+            status="failed" if mode == "failed" else "succeeded",
+            kind="data_preparation" if mode == "dataset" else "evaluation",
+        )
+        await runtime._resume_notifications(active, product)
+    ((_, notice, _),) = adapter.external_task_notifications
+    assert notice.trigger_turn and notice.stage_kind is None
+    instruction = json.loads(notice.hidden_text)["reporting_instruction"]
+    assert ("handoff_to_main" in instruction) == (mode == "baseline")
+    assert ("[[echomind:reply]]" in instruction) == (mode != "baseline")
+    assert "set_iteration_plan" not in instruction
 
 
 @pytest.mark.parametrize(

@@ -161,8 +161,11 @@ test("a delegated Init yields for Studio, returns to Main once, and survives pha
   assert.match(f.turns[0], /MAIN_PRIVATE/);
   assert.doesNotMatch(f.turns[0], /PLATFORM_PRIVATE|handoff_to_main/);
   const handoff = f.sessions.main.getToolDefinition("handoff_to_platform")!;
-  assert.match(handoff.description, /managed models.*GPU jobs.*training and evaluation/);
-  assert.doesNotMatch(handoff.description, /engineer|owns implementation/i);
+  assert.match(handoff.description, /Transfer control.*context is shared automatically/);
+  assert.doesNotMatch(handoff.description, /GPU jobs|constraints|engineer|owns implementation/i);
+  const back = f.sessions.session.getToolDefinition("handoff_to_main")!;
+  assert.deepEqual(back.parameters.required, ["summary"]);
+  assert.deepEqual(Object.keys(back.parameters.properties).sort(), ["artifacts", "question", "summary"]);
   assert.match(f.turns[1], /Study difficult samples/);
   assert.doesNotMatch(f.turns[1], /MAIN_PRIVATE/);
   assert.ok(f.events.some(e => e.payload.preparation_reply === "Compare recall."));
@@ -388,17 +391,17 @@ test("both sessions resume ask_user and distinguish proposed options from select
   assert.equal(f.reviews(), 1);
 });
 
-test("Main tool history reaches Platform once on delegation and on phase restart, never in reverse", async t => {
+test("empty handoffs share Main tool history once in both phases, never in reverse", async t => {
   const f = await pair(t, (step, response) => {
     if (step === 1) return call(response, "read", { path: "public_data/source" });
-    if (step === 2) return call(response, "handoff_to_platform", { objective: "Run baseline" });
+    if (step === 2) return call(response, "handoff_to_platform", {});
     if (step === 3) return call(response, "terminal", { command: "init" });
     if (step === 4) return call(response, "handoff_to_main", { summary: "Baseline ready" });
     if (step === 5) return call(response, "read", { path: "public_data/audit" });
     if (step === 6) return text(response, "[[echomind:reply]]Plan ready.");
     if (step === 7) return call(response, "handoff_to_main", { summary: "Check split" });
     if (step === 8) return call(response, "read", { path: "public_data/split" });
-    if (step === 9) return call(response, "handoff_to_platform", { objective: "Continue experiment" });
+    if (step === 9) return call(response, "handoff_to_platform", {});
     if (step === 10) return call(response, "handoff_to_main", { summary: "Split verified" });
     text(response, "[[echomind:reply]]Done.");
   });
@@ -418,6 +421,12 @@ test("Main tool history reaches Platform once on delegation and on phase restart
   await f.notify("approval", { kind: "project_start", stage_kind: "train" }, "PRIVATE_START_CALLBACK");
   await f.settled(3);
   assert.equal(f.turns.length, 11);
+  for (const turn of [2, 9]) {
+    const content = JSON.parse(f.turns[turn]).messages.at(-1).content;
+    const handoff = typeof content === "string" ? content : content[0].text;
+    assert.match(handoff, /Main's conversation updates/);
+    assert.doesNotMatch(handoff, /"objective"|"references"|\n\{\}$/);
+  }
   assert.match(f.turns[6], /AUDIT_RESULT.*PRIVATE_START_CALLBACK/);
   for (const value of ["SOURCE_SCHEMA", "AUDIT_RESULT", "SPLIT_RESULT"]) {
     assert.equal(f.turns[9].split(value).length, 2, value);

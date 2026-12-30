@@ -81,8 +81,9 @@ def stream(
     )
 
 
+@pytest.mark.parametrize("handoff", [{}, {"objective": "Plan the audit"}])
 async def test_relay_survives_approved_project_start(
-    preparation_setup, tmp_path, monkeypatch
+    preparation_setup, tmp_path, monkeypatch, handoff
 ):
     store, _, _ = preparation_setup
     monkeypatch.setenv("LLM_API_KEY", "local-test-key")
@@ -119,9 +120,7 @@ async def test_relay_survives_approved_project_start(
         requests.append(body)
         match len(requests):
             case 1:
-                return stream(
-                    "handoff_to_platform", {"objective": "Plan the audit"}, "delegate"
-                )
+                return stream("handoff_to_platform", handoff, "delegate")
             case 2:
                 return stream("set_preparation_plan", plan, "plan")
             case 3:
@@ -211,6 +210,18 @@ async def test_relay_survives_approved_project_start(
             assert {"handoff_to_main", "record_plan_task"} <= tools[3]
             for turn in (0, 4):
                 assert "label_studio_project" not in tools[turn]
+                delegate = next(
+                    tool["function"]
+                    for tool in requests[turn]["tools"]
+                    if tool["function"]["name"] == "handoff_to_platform"
+                )
+                assert delegate["description"] == (
+                    "Transfer control to the platform agent. "
+                    "Conversation context is shared automatically."
+                )
+                schema = delegate["parameters"]
+                assert set(schema["properties"]) == {"objective"}
+                assert not schema.get("required")
                 messages = requests[turn]["messages"]
                 prompt = messages[0]["content"]
                 assert "dataset-labeling" in prompt
@@ -219,6 +230,9 @@ async def test_relay_survives_approved_project_start(
                 assert "system_reminder" not in json.dumps(messages)
             for turn in (1, 3):
                 assert {"label_studio_project", "validate_workflow_dsl"} <= tools[turn]
+                history = json.dumps(requests[turn]["messages"])
+                assert "Audit the input distribution." in history
+                assert ("Plan the audit" in history) == bool(handoff)
                 prompt = requests[turn]["messages"][0]["content"]
                 assert "data-processing" in prompt and "label-studio" in prompt
                 assert "model-evaluation-preparation" in prompt
@@ -232,7 +246,6 @@ async def test_relay_survives_approved_project_start(
             assert (
                 "handoff_to_platform" in tools[4] and "record_plan_task" not in tools[4]
             )
-            assert "Plan the audit" in json.dumps(requests[3]["messages"])
             assert profile.session_relay
             relay = profile.session_relay
             prepare = requests[0]["messages"][0]["content"]

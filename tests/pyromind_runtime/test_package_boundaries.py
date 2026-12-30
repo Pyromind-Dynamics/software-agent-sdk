@@ -308,12 +308,16 @@ def test_main_prompt_keeps_autonomy_and_approval_scope_across_phases(model):
     assert "permission_guidance" not in main
     assert main.count("[[echomind:reply]]") == 1
     preparation = " ".join(relay.preparation_instructions.split())
+    assert "analyze baseline evidence" in preparation
     assert "delegate the reviewable plan to the platform engineer" in preparation
     assert (
         "Starting a saved plan requires separate confirmation in the UI" in preparation
     )
     assert "ask_user" not in preparation
     assert "only to the active plan" in relay.development_instructions
+    assert "analyze new baseline evidence" in relay.development_instructions
+    assert "under the active plan" in relay.development_instructions
+    assert "next-round plan saved for UI confirmation" in relay.development_instructions
     for detail in ("platform", "train and eval"):
         assert detail not in main.lower()
         assert preparation.lower().count(detail) == 1
@@ -333,6 +337,8 @@ def test_main_prompt_keeps_autonomy_and_approval_scope_across_phases(model):
     assert "unapproved draft" in relay.execution_instructions
     platform = " ".join(relay.execution_instructions.split())
     assert "When handoff_to_main is available" in platform
+    assert "Return new baseline evidence for Main to analyze" in platform
+    assert "When Main delegates a new or revised plan, save it" in platform
     assert "When handoff_to_main is unavailable" in platform
     assert "experiment's validity" in platform and "supporting evidence" in platform
     assert "unless new evidence" in platform
