@@ -179,7 +179,6 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
         "ask_user",
     ),
     skill_allowlist=(
-        "rubric-elicitation",
         "avi-baseline-evaluation",
         "dataset-labeling",
     ),

@@ -214,6 +214,7 @@ async def test_relay_survives_approved_project_start(
                 messages = requests[turn]["messages"]
                 prompt = messages[0]["content"]
                 assert "dataset-labeling" in prompt
+                assert "rubric-elicitation" not in prompt
                 assert "handoff_to_platform" not in prompt
                 assert "platform engineer" not in prompt.lower()
                 assert "system_reminder" not in json.dumps(messages)
@@ -221,6 +222,7 @@ async def test_relay_survives_approved_project_start(
                 assert {"label_studio_project", "validate_workflow_dsl"} <= tools[turn]
                 prompt = requests[turn]["messages"][0]["content"]
                 assert "data-processing" in prompt and "label-studio" in prompt
+                assert "rubric-elicitation" in prompt
             assert "set_preparation_plan" not in tools[3]
             assert (
                 "handoff_to_platform" in tools[4] and "record_plan_task" not in tools[4]

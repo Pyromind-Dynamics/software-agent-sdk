@@ -1066,9 +1066,10 @@ def test_session_relay_is_opt_in_and_keeps_business_tools_in_execution():
     assert "submit_workflow" not in (profile.tool_allowlist or ())
     assert "submit_workflow" in (profile.development_tool_allowlist or ())
     assert "dataset-labeling" in relay.skill_allowlist
-    assert {"data-processing", "label-studio"}.isdisjoint(relay.skill_allowlist)
+    platform_skills = {"data-processing", "label-studio", "rubric-elicitation"}
+    assert platform_skills.isdisjoint(relay.skill_allowlist)
     for skills in (profile.skill_allowlist, profile.development_skill_allowlist):
-        assert {"data-processing", "label-studio"} <= set(skills or ())
+        assert platform_skills <= set(skills or ())
     for tools in (profile.tool_allowlist, profile.development_tool_allowlist):
         assert {t for t in tools or () if t.startswith("label_studio_")} == {
             "label_studio_project"
