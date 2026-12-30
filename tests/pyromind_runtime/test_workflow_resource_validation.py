@@ -1,5 +1,6 @@
 import httpx
 import pytest
+from pydantic import SecretStr
 
 from harness_adapter.workflow_validation import (
     ResourceValidatedWorkflowDslExecutor,
@@ -219,7 +220,10 @@ def test_base_workflow_validator_checks_structure_only(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
+@pytest.mark.parametrize("access_key", [None, SecretStr("recovery-key")])
+async def test_pi_validation_uses_new_resource_checker(
+    tmp_path, monkeypatch, access_key
+):
     from harness_adapter.pi_adapter.business_tools import (
         execute_validation_tool,
         validation_tool_spec,
@@ -232,6 +236,9 @@ async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
 
     def post(url, **kwargs):
         calls.append(url)
+        assert kwargs["headers"].get("authorization") == (
+            "Bearer recovery-key" if access_key else None
+        )
         return (
             _valid_response() if url.endswith("/dsl/validate") else _resource_response()
         )
@@ -240,8 +247,9 @@ async def test_pi_validation_uses_new_resource_checker(tmp_path, monkeypatch):
     result = await execute_validation_tool(
         LocalWorkspace(working_dir=tmp_path),
         {"dsl_path": "workflow.py"},
-        RequestContext(user_id="42"),
+        RequestContext(user_id="42", platform_access_key=access_key),
     )
+    assert "recovery-key" not in str(result)
     assert result["is_error"] and result["details"]["valid"] is False
     assert result["details"]["available_resources"][0]["max_gpu_count"] == 4
     assert {"dsl_structure", "resources"} <= result["details"]["timings_ms"].keys()

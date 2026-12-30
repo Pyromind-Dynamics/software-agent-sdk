@@ -96,6 +96,9 @@ async def execute_validation_tool(
         )
         if value
     }
+    if context.platform_access_key and not (context.cookie or context.authorization):
+        key = context.platform_access_key.get_secret_value()
+        headers["authorization"] = f"Bearer {key}"
     executor = ResourceValidatedWorkflowDslExecutor(headers=headers)
     conversation = SimpleNamespace(
         workspace=workspace,
