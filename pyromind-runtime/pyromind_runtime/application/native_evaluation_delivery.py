@@ -220,7 +220,15 @@ def watched_checkpoint_models(
             row["config"].get(k) == row[k]
             for k in ("training_run", "step", "checkpoint")
         )
-        and isinstance(model := row["config"].get("model_path"), str)
+        and isinstance(
+            model := row["receipt"].get(
+                "recovered_model_path", row["config"].get("model_path")
+            )
+            if row["status"] == "failed"
+            and row["receipt"].get("failure_category") == "model_preparation"
+            else row["config"].get("model_path"),
+            str,
+        )
     }
 
 

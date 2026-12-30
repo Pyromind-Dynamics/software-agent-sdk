@@ -15,6 +15,7 @@ from pyromind_common.platform.evaluation_jobs import (
     rank_checkpoint_reports,
 )
 from pyromind_common.platform.inspection import workflow_execution_state
+from pyromind_common.platform.workflows import deferred_run_submission
 from pyromind_runtime.ports.checkpoint_evaluations import (
     CheckpointPreparationFailure,
     CheckpointSummaryClaim,
@@ -127,6 +128,7 @@ class CheckpointEvaluations:
         kind: str,
         attempt: int,
         config: dict,
+        recovered_model: str | None = None,
     ) -> tuple[str, str]:
         if preparation_failure and (
             kind != "checkpoint" or step is None or attempt != 1
@@ -140,6 +142,44 @@ class CheckpointEvaluations:
         payload = json.dumps(config, sort_keys=True, ensure_ascii=False)
         with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if recovered_model is not None:
+                original = db.execute(
+                    f"SELECT * FROM eval_attempt WHERE {keys} "
+                    "AND checkpoint=? AND attempt=1 AND owner=?",
+                    (*scope, checkpoint, owner),
+                ).fetchone()
+                failed = json.loads(original["receipt"]) if original else {}
+                model = config.get("model_path")
+                if (
+                    not original
+                    or original["status"] != "failed"
+                    or kind != "checkpoint"
+                    or attempt != 2
+                    or original["step"] != step
+                    or failed.get("failure_category") != "model_preparation"
+                    or has_submission_evidence(failed)
+                    or not model
+                    or model != recovered_model
+                    or model == checkpoint
+                    or failed.get("recovered_model_path", model) != model
+                    or json.loads(original["config"])
+                    != {**config, "model_path": checkpoint, "attempt": 1}
+                ):
+                    raise ValueError("Recovery does not match the failed preparation")
+                if "recovered_model_path" not in failed:
+                    failed["recovered_model_path"] = model
+                    db.execute(
+                        "UPDATE eval_attempt SET receipt=? WHERE id=?",
+                        (json.dumps(failed, ensure_ascii=False), original["id"]),
+                    )
+                self._progress(
+                    db,
+                    (owner, conversation, project, route, training_run, node),
+                    "merge",
+                    step,
+                    attempt,
+                    "completed",
+                )
             row = db.execute(
                 f"SELECT * FROM eval_attempt WHERE {keys} "
                 "AND checkpoint=? AND attempt=?",
@@ -506,16 +546,26 @@ class CheckpointEvaluations:
                     or has_submission_evidence(json.loads(previous["receipt"]))
                 ):
                     return
-            if phase == "failed" and not receipt.get("run_id"):
-                # Older failure callbacks omit the Run ID. Keep its identity for
-                # inspection and explicit repair without inheriting success flags.
+            if phase == "failed" and (
+                not receipt.get("run_id") or not receipt.get("task_id")
+            ):
+                # An incomplete callback cannot revoke evidence of an accepted
+                # Studio task and thereby authorize a second Run.
                 existing = db.execute(
-                    "SELECT json_extract(receipt, '$.run_id') "
+                    "SELECT json_extract(receipt, '$.run_id') AS run_id, "
+                    "json_extract(receipt, '$.task_id') AS task_id "
                     "FROM eval_attempt WHERE id=?",
                     (key,),
                 ).fetchone()
-                if existing and existing[0]:
-                    receipt = {**receipt, "run_id": existing[0]}
+                if existing:
+                    receipt = {
+                        **receipt,
+                        **{
+                            field: existing[field]
+                            for field in ("run_id", "task_id")
+                            if existing[field] and not receipt.get(field)
+                        },
+                    }
             change = db.execute(
                 "UPDATE eval_attempt SET receipt=?, status=?, "
                 "workflow_id=coalesce(?,workflow_id), "
@@ -552,6 +602,51 @@ class CheckpointEvaluations:
 
             if change.rowcount:
                 self._receipt_progress(db, key, receipt)
+
+                if claim and claim[0] == key and phase == "failed":
+                    self._queue_run_successor(db, key, receipt)
+
+    @classmethod
+    def _queue_run_successor(
+        cls, db: sqlite3.Connection, key: str, receipt: dict
+    ) -> None:
+        """Keep the rejected Run and enqueue its successor in the same transaction."""
+        row = db.execute(
+            "SELECT * FROM eval_attempt WHERE id=? AND kind='checkpoint' "
+            "AND step IS NOT NULL AND workflow_id IS NULL",
+            (key,),
+        ).fetchone()
+        if not row:
+            return
+        pending = deferred_run_submission(receipt, row["attempt"])
+        if pending is None:
+            return
+        config = json.loads(row["config"])
+        if config.get("attempt") != row["attempt"]:
+            return
+        config["attempt"] += 1
+        successor = uuid4().hex
+        created = db.execute(
+            "INSERT INTO eval_attempt (id, owner, conversation, project, route, "
+            "training_run, node, checkpoint, step, kind, attempt, worker, "
+            "config, receipt) "
+            "SELECT ?, owner, conversation, project, route, training_run, node, "
+            "checkpoint, step, kind, attempt+1, worker, ?, ? FROM eval_attempt a "
+            "WHERE a.id=? AND NOT EXISTS (SELECT 1 FROM eval_attempt b "
+            "WHERE (b.conversation,b.project,b.route,b.training_run, "
+            "b.node,b.kind,b.checkpoint) "
+            "= (a.conversation,a.project,a.route,a.training_run, "
+            "a.node,a.kind,a.checkpoint) "
+            "AND b.attempt>a.attempt)",
+            (
+                successor,
+                json.dumps(config, sort_keys=True, ensure_ascii=False),
+                json.dumps(pending),
+                key,
+            ),
+        )
+        if created.rowcount:
+            cls._receipt_progress(db, successor, pending)
 
     def attempts(
         self, owner: str, conversation: str, project: str, route: str

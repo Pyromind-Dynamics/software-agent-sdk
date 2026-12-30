@@ -83,6 +83,11 @@ from pyromind_common.platform.frozen_checkpoint import (
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.workflow_replay import workflow_sha256
+from pyromind_common.platform.workflows import (
+    SubmissionCapacityError,
+    evaluation_capacity_rejected,
+    submit_workflow_request,
+)
 from pyromind_runtime.ports.storage import (
     EvaluationStorage,
     EvaluationStorageAuthenticationError,
@@ -185,12 +190,26 @@ def evaluation_sdk_failure(error: PyroMindAPIError | TokenError, stage: str) -> 
     return detail
 
 
-def _schedule_connect_retry(state: dict, failure: dict) -> None:
+def _record_submission_failure(
+    state: dict, error: PyroMindAPIError, stage: str
+) -> dict:
+    failure = evaluation_sdk_failure(error, stage)
     state["submission_failure"] = failure
-    if failure.get("delivery") == "not_sent":
+    if isinstance(error, SubmissionCapacityError):
+        # Keep the existing receipt format, including the original SDK error type.
+        failure.update(delivery="capacity_rejected", error=error.original_error)
+        if error.retry:
+            state["capacity_retries"] = error.retry["retries"]
+            state["submission_retry_at"] = error.retry["retry_at"]
+        else:
+            state.update(
+                phase="failed", error="Evaluation submission quota retries exhausted"
+            )
+    elif failure.get("delivery") == "not_sent":
         count = state.get("connect_failures", 0) + 1
         state["connect_failures"] = count
         state["submission_retry_at"] = time.time() + (5, 15, 60, 300)[min(count - 1, 3)]
+    return failure
 
 
 def _available_gpu_products(client: PyroMindAPIClient) -> list[str]:
@@ -400,20 +419,6 @@ class CheckpointEvalRequest(BaseModel):
 
 def digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
-
-
-def evaluation_capacity_rejected(receipt: dict) -> bool:
-    """A terminal quota rejection with no accepted Studio task is safe to retry."""
-    return (
-        receipt.get("phase") == "failed"
-        and str(receipt.get("task_status")).lower() == "error"
-        and receipt.get("live") is False
-        and not receipt.get("task_id")
-        and str(receipt.get("error", ""))
-        .lstrip()
-        .casefold()
-        .startswith("instance quota exceeded:")
-    )
 
 
 def is_checkpoint_tokenizer_load_error(error: str) -> bool:
@@ -2114,18 +2119,23 @@ class CheckpointEvaluation:
         with FileLock(str(self.receipt) + ".lock"):
             state = self.read()
             if state.get("run_id") or (
-                state.get("phase") == "failed" and state.get("job_retried")
+                state.get("phase") == "failed"
+                and (
+                    state.get("job_retried")
+                    or state.get("submission_failure", {}).get("delivery")
+                    == "capacity_rejected"
+                )
             ):
                 return state
             placeholder_path = f"{self.storage_root}/{self.key}/report.html"
             failure = state.get("submission_failure", {})
-            unsent = failure.get("delivery") == "not_sent"
-            if unsent and state.get("submission_retry_at", 0) > time.time():
+            retryable = failure.get("delivery") in {"not_sent", "capacity_rejected"}
+            if retryable and state.get("submission_retry_at", 0) > time.time():
                 return state
             out_id = "echomind-eval-" + self.key
             if state.get("phase") == "creating_job":
                 if (
-                    unsent
+                    retryable
                     and failure.get("stage") == "create_job"
                     and state.get("out_id") == out_id
                 ):
@@ -2163,6 +2173,7 @@ class CheckpointEvaluation:
                     state.pop("submission_failure", None)
                     state.pop("job_missing_since", None)
                     state.pop("connect_failures", None)
+                    state.pop("capacity_retries", None)
                     state.pop("submission_retry_at", None)
                     state.update(job_id=job_id, phase="job_created")
                     write_receipt(self.receipt, state)
@@ -2173,7 +2184,7 @@ class CheckpointEvaluation:
                 if len(runs) == 1 and page.get("total", 1) == 1:
                     recovered_run = runs[0]
                 elif not (
-                    unsent
+                    retryable
                     and failure.get("stage") == "create_run"
                     and not runs
                     and page.get("total") == 0
@@ -2354,11 +2365,11 @@ class CheckpointEvaluation:
                             "The dataset changed during Eval submission recovery"
                         )
                     state = {
-                        **(
-                            {"connect_failures": state["connect_failures"]}
-                            if state.get("connect_failures")
-                            else {}
-                        ),
+                        **{
+                            k: state[k]
+                            for k in ("connect_failures", "capacity_retries")
+                            if k in state
+                        },
                         "phase": "creating_job",
                         **({"job_retried": True} if state.get("job_retried") else {}),
                         "out_id": out_id,
@@ -2374,20 +2385,22 @@ class CheckpointEvaluation:
 
                     write_receipt(self.receipt, state)
                     try:
-                        job = api.create_job(
-                            EvaluationJobCreateRequest(
-                                name=self.job_name,
-                                out_id=out_id,
-                                display_type="custom_html",
-                                workflow_name="builtin/custom_html",
-                                script_source="custom",
-                                script_name=self.script.name,
-                                script_content=content,
-                                sample_data=self.request.sample_data,
-                                html_template_name="report.html",
-                                html_template=placeholder,
-                                extra_params=params,
-                            )
+                        job_request = EvaluationJobCreateRequest(
+                            name=self.job_name,
+                            out_id=out_id,
+                            display_type="custom_html",
+                            workflow_name="builtin/custom_html",
+                            script_source="custom",
+                            script_name=self.script.name,
+                            script_content=content,
+                            sample_data=self.request.sample_data,
+                            html_template_name="report.html",
+                            html_template=placeholder,
+                            extra_params=params,
+                        )
+                        job = submit_workflow_request(
+                            lambda: api.create_job(job_request),
+                            deferred_retries=state.get("capacity_retries", 0),
                         )
                     except TokenError as error:
                         # The SDK only enters token exchange before the POST or
@@ -2396,12 +2409,12 @@ class CheckpointEvaluation:
                         write_receipt(self.receipt, state)
                         return {**state, **evaluation_sdk_failure(error, "create_job")}
                     except PyroMindAPIError as error:
-                        failure = evaluation_sdk_failure(error, "create_job")
-                        _schedule_connect_retry(state, failure)
+                        failure = _record_submission_failure(state, error, "create_job")
                         write_receipt(self.receipt, state)
-                        return {**state, **failure}
+                        return {**failure, **state}
                     mark("create_job")
                     state.pop("connect_failures", None)
+                    state.pop("capacity_retries", None)
                     state.update(job_id=job["id"], phase="job_created")
                     write_receipt(self.receipt, state)
                 # Consume the previous proof before dispatch. A crash after
@@ -2411,7 +2424,10 @@ class CheckpointEvaluation:
                 state["phase"] = "creating_run"
                 write_receipt(self.receipt, state)
                 try:
-                    run = api.create_run(state["job_id"])
+                    run = submit_workflow_request(
+                        lambda: api.create_run(state["job_id"]),
+                        deferred_retries=state.get("capacity_retries", 0),
+                    )
                     mark("create_run")
                     state["submission_timings_ms"] = timings
                 except TokenError as error:
@@ -2419,13 +2435,13 @@ class CheckpointEvaluation:
                     write_receipt(self.receipt, state)
                     return {**state, **evaluation_sdk_failure(error, "create_run")}
                 except PyroMindAPIError as error:
-                    failure = evaluation_sdk_failure(error, "create_run")
-                    _schedule_connect_retry(state, failure)
+                    failure = _record_submission_failure(state, error, "create_run")
                     write_receipt(self.receipt, state)
-                    return {**state, **failure}
+                    return {**failure, **state}
             state.pop("submission_failure", None)
             state.pop("submission_retry_at", None)
             state.pop("connect_failures", None)
+            state.pop("capacity_retries", None)
             state.update(
                 run_id=run["id"],
                 workflow_id=run.get("workflow_id"),

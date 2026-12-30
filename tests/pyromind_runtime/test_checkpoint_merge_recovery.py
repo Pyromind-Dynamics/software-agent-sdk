@@ -5,13 +5,18 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pyromind_sdk.client.base import PyroMindAPIError
 
+from harness_adapter import checkpoint_merge
 from harness_adapter.checkpoint_merge import (
     prepare_checkpoint_adapter,
     refresh_checkpoint_adapters,
 )
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
 from pyromind_common.platform.evaluation_jobs import digest
+from pyromind_runtime.application.native_evaluation_delivery import (
+    watched_checkpoint_models,
+)
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
@@ -110,6 +115,11 @@ def merge_scan(tmp_path):
 
     yield SimpleNamespace(
         scan=scan,
+        watch=watch,
+        ledger=ledger,
+        scope=scope,
+        client=client,
+        context=context,
         files=files,
         output=output,
         task=task,
@@ -121,7 +131,8 @@ def merge_scan(tmp_path):
         merged=merged,
         rows=lambda: ledger.attempts(**scope),
     )
-    client.studio.create.assert_not_called()
+    if client.studio.create.side_effect is None:
+        client.studio.create.assert_not_called()
 
 
 def test_successful_merge_overlaps_all_reads_and_still_validates(merge_scan):
@@ -214,7 +225,6 @@ def test_different_task_status_is_not_proof_of_success(merge_scan):
 def test_merge_requires_all_shards_and_rereads_incomplete_output(
     merge_scan, monkeypatch
 ):
-    from harness_adapter import checkpoint_merge
 
     case = merge_scan
     observed = case.task.completed_at + timedelta(seconds=3)
@@ -337,3 +347,214 @@ def test_launch_overlaps_base_config_and_schema_before_creating_task(
     client.studio.create.assert_called_once()
     task = client.studio.create.call_args.args[0]
     assert task.workflow["nodes"][0]["data"]["config"]["model_type"] == "qwen3vl"
+
+
+@pytest.mark.parametrize("status", [400, 429])
+def test_merge_rejection_waits_and_reuses_identity(
+    merge_scan, checkpoint_merge_node_schema, monkeypatch, status
+):
+    case = merge_scan
+    case.receipt.unlink()
+    case.files["/base/config.json"] = b'{"model_type":"qwen3_vl"}'
+    case.studio.get_node_info.return_value = checkpoint_merge_node_schema
+    error = PyroMindAPIError(
+        "rejected",
+        status,
+        {
+            "detail": {
+                "error": {
+                    "message": (
+                        "Instance quota exceeded: studio allows 10 "
+                        "instances, already have 10"
+                    )
+                    if status == 400
+                    else "throttled",
+                    "metadata": "private",
+                }
+            }
+        },
+    )
+    case.studio.create.side_effect = [error, error, case.task]
+    now = 1000
+    from pyromind_common.platform import workflows
+
+    monkeypatch.setattr(checkpoint_merge, "time", lambda: now)
+    monkeypatch.setattr(workflows.time, "time", lambda: now)
+    monkeypatch.setattr(workflows, "sleep", pytest.fail)
+    for delay in (30, 60):
+        case.scan()
+        state = json.loads(case.receipt.read_text())
+        assert state["retry_at"] == now + delay
+        assert "private" not in case.receipt.read_text()
+        now += delay - 1
+        case.scan()
+        assert not case.rows()
+        assert json.loads(case.receipt.read_text()) == state
+        now += 1
+    case.scan()
+    case.scan()
+    case.scan()
+    assert case.studio.create.call_count == 3
+    assert len({call.args[0].name for call in case.studio.create.call_args_list}) == 1
+    (row,) = case.rows()
+    assert (row["attempt"], row["status"]) == (1, "waiting")
+
+
+def test_legacy_rejection_requires_absent_task_and_preserves_failure(
+    merge_scan, checkpoint_merge_node_schema
+):
+    case = merge_scan
+    case.receipt.unlink()
+    case.files["/base/config.json"] = b'{"model_type":"qwen3_vl"}'
+    case.studio.get_node_info.return_value = checkpoint_merge_node_schema
+    case.studio.create.side_effect = [
+        PyroMindAPIError("invalid", 400, {"detail": "invalid model"}),
+        case.task,
+    ]
+    case.scan()
+    case.scan()
+    (first,) = case.rows()
+    assert first["status"] == "failed"
+    assert case.studio.create.call_count == 1
+    args = (case.client, case.context, case.receipt.parent, "training", first)
+    page = SimpleNamespace(items=[case.task], next_cursor=None)
+    case.studio.list_tasks_by_out_id.return_value = page
+    assert not checkpoint_merge.reopen_rejected_merge(*args)
+    page.items.clear()
+    assert checkpoint_merge.reopen_rejected_merge(*args)
+    assert not checkpoint_merge.reopen_rejected_merge(*args)
+    case.scan()
+    case.scan()
+    case.scan()
+    old, new = case.rows()
+    assert old["receipt"].pop("recovered_model_path") == "/workspace" + case.merged
+    assert old == first
+    assert watched_checkpoint_models(case.watch, case.rows(), {10}) == {
+        (first["checkpoint"], "/workspace" + case.merged, 10)
+    }
+    assert not watched_checkpoint_models(case.watch, case.rows(), set())
+    assert (
+        first["checkpoint"],
+        "/workspace" + case.merged,
+        10,
+    ) not in watched_checkpoint_models(case.watch, [first, new], {10})
+    progress = case.ledger.progress(**case.scope)
+    assert [(x["attempt"], x["status"]) for x in progress] == [
+        (1, "failed"),
+        (2, "completed"),
+    ]
+    assert (new["attempt"], new["config"]["attempt"], new["status"]) == (
+        2,
+        2,
+        "waiting",
+    )
+    assert case.studio.create.call_count == 2
+
+
+@pytest.mark.parametrize("code", [403, 422, 429, 503])
+def test_merge_no_duplicate_after_exhaustion_or_ambiguous_response(
+    merge_scan, checkpoint_merge_node_schema, code
+):
+    case = merge_scan
+    case.receipt.write_text('{"retries":12}')
+    case.files["/base/config.json"] = b'{"model_type":"qwen3_vl"}'
+    case.studio.get_node_info.return_value = checkpoint_merge_node_schema
+    case.studio.create.side_effect = PyroMindAPIError("rejected", code)
+    case.studio.list.return_value = []
+    case.scan()
+    case.scan()
+    case.studio.create.assert_called_once()
+    state = json.loads(case.receipt.read_text())
+    if code == 503:
+        assert state["creating"] and not case.rows()
+    else:
+        assert state["failed"] and case.rows()[0]["status"] == "failed"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {},
+        {"live": True},
+        {"task_id": 8},
+        {"workflow_id": "accepted"},
+        {"error": "Unknown response"},
+    ],
+)
+def test_only_confirmed_run_quota_queues_a_bounded_successor(
+    merge_scan, change, monkeypatch
+):
+    from pyromind_common.platform import workflows
+    from pyromind_runtime.ports.checkpoint_evaluations import current_eval_claim
+
+    case = merge_scan
+    case.scan()
+    ledger = case.ledger
+    now = 1000
+    monkeypatch.setattr(workflows.time, "time", lambda: now)
+    for attempt, delay in enumerate([30, 60, 120, None], 1):
+        row = case.rows()[-1]
+        assert row["attempt"] == attempt
+        submitted = {"phase": "submitted", "run_id": attempt, "script_sha256": "a" * 64}
+        ledger.record(row["id"], submitted)
+        claim = ledger.claim_attempt(row["id"], submitted)
+        assert claim
+        token = current_eval_claim.set((row["id"], claim))
+        try:
+            failure = {
+                **submitted,
+                "phase": "failed",
+                "live": False,
+                "task_status": "Error",
+                "error": "Instance quota exceeded: studio busy",
+                **change,
+            }
+            ledger.record(row["id"], failure)
+            ledger.record(row["id"], failure)
+        finally:
+            current_eval_claim.reset(token)
+            ledger.release_attempt(row["id"], claim)
+        rows = case.rows()
+        assert rows[attempt - 1]["receipt"] == failure
+        if change or delay is None:
+            assert len(rows) == attempt
+            return
+        assert len(rows) == attempt + 1
+        successor = rows[-1]
+        assert successor["worker"] == row["worker"]
+        assert successor["config"] == {**row["config"], "attempt": attempt + 1}
+        assert successor["status"] == "waiting"
+        assert successor["receipt"]["submission_retry_at"] == now + delay
+        now += delay
+
+
+def test_incomplete_quota_callback_cannot_forget_accepted_task(merge_scan):
+    from pyromind_runtime.ports.checkpoint_evaluations import current_eval_claim
+
+    case = merge_scan
+    case.scan()
+    (row,) = case.rows()
+    ledger = case.ledger
+    key = row["id"]
+    submitted = {"phase": "submitted", "run_id": 1, "task_id": 42}
+    ledger.record(key, submitted)
+    claim = ledger.claim_attempt(key, submitted)
+    assert claim
+    token = current_eval_claim.set((key, claim))
+    try:
+        ledger.record(
+            key,
+            {
+                "phase": "failed",
+                "run_id": 1,
+                "script_sha256": "a" * 64,
+                "live": False,
+                "task_status": "Error",
+                "error": "Instance quota exceeded: studio busy",
+            },
+        )
+    finally:
+        current_eval_claim.reset(token)
+        ledger.release_attempt(key, claim)
+    (failed,) = case.rows()
+    assert failed["receipt"]["task_id"] == 42

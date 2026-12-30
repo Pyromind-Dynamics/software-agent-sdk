@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, time
 from uuid import NAMESPACE_URL, uuid5
 
 from filelock import FileLock
@@ -18,10 +18,15 @@ from pyromind_sdk.client.workflow import DslConverter, validate_workflow
 
 from pyromind_common.platform.checkpoint_graph import CheckpointProducer
 from pyromind_common.platform.evaluation_core import lora_merge_model_type
-from pyromind_common.platform.evaluation_jobs import digest, write_receipt
+from pyromind_common.platform.evaluation_jobs import (
+    digest,
+    has_submission_evidence,
+    write_receipt,
+)
 from pyromind_common.platform.inspection import workflow_execution_state
 from pyromind_common.platform.paths import to_storage_api_path
 from pyromind_common.platform.workflows import (
+    SubmissionCapacityError,
     create_studio_task,
     sdk_request_logging,
     studio_task_request,
@@ -105,13 +110,29 @@ def refresh_checkpoint_adapters(
     lookup = cache(client.studio.get_task)
     parallel = getattr(storage, "parallel_evaluation_io", False) is True
     ready_to_scan: set[int] = set()
+    recovered_steps: dict[int, str] = {}
     probes: dict[int, _MergeProbe] = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
         for step in sorted(steps):
             checkpoint = f"{watch['directory'].rstrip('/')}/checkpoint-{step}"
             key = _merge_key(context, training_task, checkpoint, 1)
             before = perf_counter()
-            poll = _poll_merge(receipt_directory / f"{key}.json", lookup)
+            receipt = receipt_directory / f"{key}.json"
+            poll = _poll_merge(receipt, lookup)
+            if recovered := poll.get("recovered_attempt"):
+                ledger.mark_progress(
+                    watch,
+                    "merge",
+                    step,
+                    attempt=recovered,
+                    status="failed" if poll.get("failed") else "running",
+                    reason="model_preparation" if poll.get("failed") else "model_merge",
+                )
+                if poll.get("failed"):
+                    continue
+                recovered_steps[step] = _model_path(checkpoint, key)
+            if poll.get("retry_at", 0) > time():
+                continue
             if poll.get("status") in {"pending", "running"}:
                 continue
             ready_to_scan.add(step)
@@ -145,6 +166,7 @@ def refresh_checkpoint_adapters(
             storage,
             producer=producer,
             steps=ready_to_scan,
+            recovered_steps=recovered_steps,
             read_ahead={step: probe.inputs for step, probe in probes.items()},
             prepare_adapter=lambda checkpoint, step: prepare_checkpoint_adapter(
                 client,
@@ -211,7 +233,11 @@ def _poll_merge(receipt: Path, lookup: Callable[[str], TrainingTaskResponse]) ->
         state = json.loads(receipt.read_bytes())
         task_id = state.get("task_id")
         if not task_id or state.get("ready") or state.get("failed"):
-            return {}
+            return {
+                k: state[k]
+                for k in ("retry_at", "recovered_attempt", "failed")
+                if k in state
+            }
         current = _merge_status(state, task_id, lookup(task_id))
         if current["status"] == "succeeded" and "succeeded_observed_at" not in current:
             current["succeeded_observed_at"] = datetime.now(UTC).isoformat()
@@ -225,6 +251,39 @@ def _poll_merge(receipt: Path, lookup: Callable[[str], TrainingTaskResponse]) ->
 
 def _model_path(checkpoint: str, key: str) -> str:
     return f"{checkpoint}/merged-model-{key[:12]}"
+
+
+def reopen_rejected_merge(
+    client: PyroMindAPIClient,
+    context: RequestContext,
+    receipt_directory: Path,
+    training_task: str,
+    row: dict,
+) -> bool:
+    """Explicitly requeue one legacy rejection after checking Studio by out_id."""
+    if (
+        row["kind"] != "checkpoint"
+        or row["attempt"] != 1
+        or row["status"] != "failed"
+        or has_submission_evidence(row["receipt"])
+        or row["receipt"].get("failure_category") != "model_preparation"
+        or row["receipt"].get("error") != "Studio rejected LoRA merge (HTTP 400)"
+        or row["config"]["model_path"] != row["checkpoint"]
+    ):
+        return False
+    key = _merge_key(context, training_task, row["checkpoint"], 1)
+    receipt = receipt_directory / f"{key}.json"
+    with FileLock(str(receipt) + ".lock"):
+        if not receipt.exists() or json.loads(receipt.read_bytes()) != {
+            "failed": True,
+            "status_code": 400,
+        }:
+            return False
+        page = client.studio.list_tasks_by_out_id(f"echomind-lora-merge-{key[:24]}")
+        if page.items or page.next_cursor:
+            return False
+        write_receipt(receipt, {"recovered_attempt": row["attempt"] + 1})
+        return True
 
 
 def prepare_checkpoint_adapter(
@@ -259,12 +318,15 @@ def prepare_checkpoint_adapter(
         task_id = state.get("task_id")
         if state.get("failed"):
             raise CheckpointMergeFailed("LoRA model preparation failed in Studio")
+        if not task_id and state.get("retry_at", 0) > time():
+            return None
         if not task_id and state.get("creating"):
             matches = [task for task in client.studio.list() if task.name == name]
             if len(matches) != 1:
                 return None
             task_id = matches[0].task_id
-            write_receipt(receipt, {"task_id": task_id})
+            state.pop("creating", None)
+            write_receipt(receipt, {**state, "task_id": task_id})
         if not task_id:
             if producer.base_model is None:
                 raise ValueError("LoRA merge requires the verified training base model")
@@ -300,23 +362,34 @@ def prepare_checkpoint_adapter(
             valid, _ = validate_workflow(workflow, node_info=node_info)
             if not valid:
                 raise CheckpointMergeFailed("LoRA merge workflow schema is invalid")
-            write_receipt(receipt, {"creating": True})
+            history = {
+                k: state[k]
+                for k in ("retries", "recovered_attempt", "reason")
+                if k in state
+            }
+            write_receipt(receipt, {**history, "creating": True})
             try:
                 with sdk_request_logging():
                     request = studio_task_request(
                         name=name, workflow=workflow, out_id=name
                     )
-                    task = create_studio_task(client, request)
+                    task = create_studio_task(
+                        client, request, deferred_retries=state.get("retries", 0)
+                    )
             except PyroMindAPIError as error:
+                if isinstance(error, SubmissionCapacityError) and error.retry:
+                    write_receipt(receipt, {**history, **error.retry})
+                    return None
                 if error.status_code is not None and 400 <= error.status_code < 500:
                     write_receipt(
-                        receipt, {"failed": True, "status_code": error.status_code}
+                        receipt,
+                        {**history, "failed": True, "status_code": error.status_code},
                     )
                     raise CheckpointMergeFailed(
                         f"Studio rejected LoRA merge (HTTP {error.status_code})"
                     ) from None
                 return None
-            write_receipt(receipt, {"task_id": task.task_id})
+            write_receipt(receipt, {**history, "task_id": task.task_id})
             return None
 
         task = (lookup or client.studio.get_task)(task_id)
