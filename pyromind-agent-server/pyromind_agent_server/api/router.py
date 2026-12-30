@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from pyromind_agent_server.api.execution_view import execution_event, execution_snapshot
+from pyromind_agent_server.api.model_probe import probe_connection
 from pyromind_agent_server.api.schemas import (
     CreateConversationRequest,
     ForkConversationRequest,
@@ -35,6 +36,7 @@ from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_common.platform.evaluation_html import InvalidEvaluationHtml
 from pyromind_common.platform.llm_gateways import (
     TOKEN_PLAN_URL,
+    gateway_key,
     gateway_keys,
     normalize_gateway_url,
 )
@@ -390,6 +392,41 @@ def create_product_router(
                 "gateways": urls,
                 "requires_api_key": [item for item in urls if item not in keys],
             }
+
+        @router.get("/{conversation_id}/model-settings")
+        async def conversation_model_settings(conversation_id: str, request: Request):
+            context = context_for(request)
+            try:
+                saved = await get_product_runtime(request).session_model(
+                    conversation_id, context
+                )
+                if saved is None:
+                    raise _not_found(conversation_id)
+            except (OSError, ProductStoreError, ValueError, KeyError) as exc:
+                raise _not_found(conversation_id) from exc
+            try:
+                # Historical addresses may contain credentials or query parameters.
+                url = normalize_gateway_url(saved.base_url)
+            except ValueError:
+                url = None
+            configured = False
+            if url:
+                try:
+                    await asyncio.to_thread(
+                        gateway_key, url, saved.key_ref, context.user_id
+                    )
+                    configured = True
+                except (ValueError, OSError):
+                    pass
+            return {
+                "model": saved.model,
+                "base_url": url,
+                "api_key_configured": configured,
+            }
+
+        @router.post("/model-settings/test")
+        async def check_model_connection(body: ModelSelection, request: Request):
+            return await probe_connection(body, context_for(request).user_id)
 
         @router.put("/model-settings")
         async def prepare_model_settings(body: ModelSelection, request: Request):

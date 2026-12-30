@@ -2585,6 +2585,7 @@ name = "pyromind-agent-server"
 version = "0.1.0"
 source = { editable = "pyromind-agent-server" }
 dependencies = [
+    { name = "aiohttp" },
     { name = "aiokafka" },
     { name = "alembic" },
     { name = "fastapi" },
@@ -2602,6 +2603,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", specifier = ">=3.13.3" },
     { name = "aiokafka", specifier = ">=0.12,<1" },
     { name = "alembic", specifier = ">=1.13,<2" },
     { name = "fastapi", specifier = ">=0.104" },
