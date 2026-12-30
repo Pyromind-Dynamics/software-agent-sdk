@@ -3,62 +3,23 @@ import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import type { InlineExtension } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "./protocol.js";
 
-/**
- * Stops tool calls that keep returning the same answer.
- *
- * A repeat only counts when both the arguments and the observation are
- * identical: the same question already produced the same answer, so asking it
- * again cannot add information. Work that changes state between calls (a poll,
- * a re-run after an edit) produces a different observation and is left alone.
- */
-
-/** Appended to the second identical result, before any call is blocked. */
-const REPEATED_RESULT_NOTICE =
-  "[no new information: this call returned the same result as the identical " +
-  "previous call, so repeating it cannot add anything. Change approach and " +
-  "continue the remaining authorized work.]";
-
+const REPEATED_RESULT_NOTICE = "[no new information: identical call and result]";
 const REPEATED_RESULT_NOTICE_AT = 2;
 const REPEATED_CALL_BLOCK_AT = 3;
-
-// A corrected request may have very different arguments but still fail at the
-// same boundary. Coach on the second failure, never reject a changed request.
-function recoveryHint(tool: string, operation: unknown): string | undefined {
-  switch (tool) {
-    case "studio_task_status":
-      return "Check the bound ID or wait for the original callback. Do not resubmit.";
-    case "eval_inspect":
-      return "Copy one Eval attempt_id or run_id from checkpoint_status.";
-    case "plan_validate":
-    case "set_preparation_plan":
-    case "set_iteration_plan":
-      return "Two plan calls failed. Reconcile both errors before retrying. Check plan nesting, entry_task_id, stage kinds and the fixed Init binding against the latest context. Reuse current evidence and change only the failing inputs.";
-    case "sdk_query":
-      if (operation === "get_task" || operation === "inspect_workflow_task")
-        return "Two task lookups failed. Reuse the callback or check bound Studio task IDs in context. Do not guess IDs or resubmit.";
-      break;
-    case "run_checkpoint_eval":
-      if (operation === "inspect")
-        return "Two inspections failed. Use an existing attempt_id from checkpoint_status. Do not substitute a task ID or training_run.";
-  }
-  return undefined;
-}
-
-/**
- * Polling tools report the same state until an external task moves on, so an
- * unchanged answer is expected rather than a stalled search.
- */
-const UNGUARDED_TOOLS = new Set(["df_check_progress"]);
-
 const BLOCK_REASON =
-  "Blocked: this exact call already returned the same result " +
-  `${REPEATED_CALL_BLOCK_AT} times, so it cannot produce new information. ` +
-  "Use the existing result, change approach or repair the inputs, then continue " +
-  "the authorized task. Report a blocker only when further progress is unavailable.";
-
+  `Blocked: this exact call already returned the same result ${REPEATED_CALL_BLOCK_AT} times.`;
 const INVALID_ARGUMENTS_BLOCK_REASON =
-  "Blocked: this exact call already failed argument validation. Correct the " +
-  "missing or invalid fields before retrying.";
+  "Blocked: this exact call already failed argument validation. Correct the missing or invalid fields.";
+
+const STATUS_READS = new Set([
+  "get_task", "inspect_workflow_task", "checkpoint_status", "list_tasks_by_out_id", "list_jobs",
+]);
+
+function isPolling(tool: string, { operation }: Record<string, unknown>): boolean {
+  return tool === "df_check_progress" || tool === "studio_task_status" || tool === "eval_inspect" ||
+    (tool === "run_checkpoint_eval" && operation === "inspect") ||
+    (tool === "sdk_query" && typeof operation === "string" && STATUS_READS.has(operation));
+}
 
 interface CallOutcome {
   digest: string;
@@ -118,41 +79,33 @@ function isArgumentError(
 
 export function createNoProgressGuardExtension(
   recorder?: ObservationRecorder,
-  echomind = false,
 ): InlineExtension {
   return (pi) => {
     const outcomes = new Map<string, CallOutcome>();
     const blockedCalls = new Set<string>();
     const invalidCalls = new Set<string>();
-    let priorFailure: string | undefined;
-    if (echomind) pi.on("agent_start", () => {
+    pi.on("agent_start", () => {
       // A callback or user request can introduce new receipts even when the
       // tool arguments have not changed since the preceding run.
       outcomes.clear();
       blockedCalls.clear();
       invalidCalls.clear();
-      priorFailure = undefined;
     });
 
     pi.on("tool_call", (event) => {
       const key = callKey(event.toolName, event.input);
-      const unguarded = UNGUARDED_TOOLS.has(event.toolName);
+      const polling = isPolling(event.toolName, event.input);
       const outcome = outcomes.get(key);
-      const plan = event.toolName === "set_preparation_plan" || event.toolName === "set_iteration_plan" || event.toolName === "plan_validate";
-      const limit = echomind && plan && outcome?.failed ? 2 : REPEATED_CALL_BLOCK_AT;
       const invoke = () => {
-        if (unguarded) return undefined;
         if (invalidCalls.has(key)) {
           blockedCalls.add(event.toolCallId);
           return { block: true, reason: INVALID_ARGUMENTS_BLOCK_REASON };
         }
-        if (outcome === undefined || outcome.repeats < limit) {
+        if (outcome === undefined || outcome.repeats < REPEATED_CALL_BLOCK_AT) {
           return undefined;
         }
         blockedCalls.add(event.toolCallId);
-        return { block: true, reason: limit === 2
-          ? "This plan already failed twice with the same result. Correct the reported issue or obtain new evidence before resubmitting."
-          : BLOCK_REASON };
+        return { block: true, reason: BLOCK_REASON };
       };
       return recorder
         ? recorder.hook(
@@ -161,9 +114,9 @@ export function createNoProgressGuardExtension(
             {
               tool_name: event.toolName,
               tool_call_id: event.toolCallId,
-              unguarded,
+              polling,
               prior_repeats: outcomes.get(key)?.repeats ?? 0,
-              block_at: limit,
+              block_at: REPEATED_CALL_BLOCK_AT,
             },
             event.toolCallId,
             invoke,
@@ -179,7 +132,7 @@ export function createNoProgressGuardExtension(
         ["studio_task_status", "eval_inspect", "artifact_read", "plan_validate"].includes(event.toolName);
       const digest = digestObservation(snapshot ? event.content.map(block => block.type === "text"
         ? { ...block, text: block.text.replace(/"observed_at":"[^"]+",/, "") } : block) : event.content);
-      const unguarded = UNGUARDED_TOOLS.has(event.toolName);
+      const polling = isPolling(event.toolName, event.input);
       const details = isRecord(event.details) ? event.details : undefined;
       const failed = event.isError || details?.resultCategory === "failure";
       const prior = outcomes.get(key);
@@ -187,17 +140,13 @@ export function createNoProgressGuardExtension(
       const retryable = failed && details?.retryable === true;
       const workspaceChanged = !failed && details?.workspace_changed === true;
       const invalid = details?.invalid_arguments === true || isArgumentError(failed, event.content);
-      const addNotice = !blockedCalls.has(event.toolCallId) && !unguarded &&
-        !retryable && !workspaceChanged && !invalid && priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT;
-      const failure = echomind && failed && !retryable && !blockedCalls.has(event.toolCallId)
-        ? recoveryHint(event.toolName, event.input.operation) : undefined;
-      const operation = event.toolName + ":" + String(event.input.operation ?? "");
-      const hint = failure && priorFailure === operation ? failure : undefined;
-      priorFailure = failure ? operation : undefined;
-      const notice = hint ?? (addNotice ? REPEATED_RESULT_NOTICE : undefined);
+      // Identical successful status reads are normal while the platform is busy.
+      const skip = retryable || (polling && !failed && !invalid);
+      const notice = !blockedCalls.has(event.toolCallId) && !skip && !workspaceChanged && !invalid &&
+        priorRepeats + 1 === REPEATED_RESULT_NOTICE_AT ? REPEATED_RESULT_NOTICE : undefined;
       const invoke = () => {
         const blocked = blockedCalls.delete(event.toolCallId);
-        if (retryable) {
+        if (skip) {
           outcomes.delete(key);
           invalidCalls.delete(key);
           return undefined;
@@ -208,7 +157,7 @@ export function createNoProgressGuardExtension(
           return undefined;
         }
         if (invalid) invalidCalls.add(key);
-        else if (!unguarded) outcomes.set(key, { digest, repeats: priorRepeats + 1, failed });
+        else outcomes.set(key, { digest, repeats: priorRepeats + 1, failed });
         if (!notice) return undefined;
         return {
           content: [
@@ -224,7 +173,7 @@ export function createNoProgressGuardExtension(
             {
               tool_name: event.toolName,
               tool_call_id: event.toolCallId,
-              unguarded,
+              polling,
               retryable_failure: retryable,
               workspace_changed: workspaceChanged,
               blocked_before: blockedCalls.has(event.toolCallId),

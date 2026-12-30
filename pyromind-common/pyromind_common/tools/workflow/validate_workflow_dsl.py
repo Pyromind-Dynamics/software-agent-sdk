@@ -68,8 +68,8 @@ _ISSUE_DETAIL_DESCRIPTION = (
 )
 
 _NON_RETRYABLE_TRANSPORT_GUIDANCE = (
-    "retryable=false. Stop after this call: do not call validate_workflow_dsl "
-    "again and do not use terminal commands to probe credentials."
+    "retryable=false for this request. "
+    "Do not use terminal commands to probe credentials."
 )
 
 
@@ -249,7 +249,7 @@ class ValidateWorkflowDslObservation(Observation):
 TOOL_DESCRIPTION = """Validate a Python workflow DSL file without starting a task.
 Use the default workflow.py or pass dsl_path and the workflow name. Check valid
 even when the call succeeds. Fix the indicated DSL line, variable or parameter
-and validate again after editing. For transport failures, stop when retryable=false
+and validate again after editing. Avoid repeating the request when retryable=false
 and do not use terminal commands to probe credentials.
 For an explicitly requested debug run set test_mode=true. Validation consumes no
 debug attempts. For SDK submission pass validated_workflow_path unchanged to

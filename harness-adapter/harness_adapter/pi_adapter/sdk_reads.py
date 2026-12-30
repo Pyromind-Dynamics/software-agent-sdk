@@ -228,18 +228,14 @@ def describe(request: Describe) -> dict[str, Any]:
 def read_failure(
     phase: str, operation: str, exc: Exception, *, managed_eval: bool = False
 ) -> tuple[str, str]:
-    """Use fixed hints: exceptions may contain private arguments or credentials."""
+    """Return safe diagnostics without exposing arguments or credentials."""
     if phase == "arguments":
         return "invalid_arguments", (
             "Check the operation. Use task_id for task reads and the original "
             "signed out_id for receipt reads. Omit empty or unrelated fields."
         )
     if phase == "task":
-        return "unbound_task", (
-            "task_id is not bound. Check sdk_query(operation='context'). "
-            "For Init wait for a verified baseline_task_id or the callback. "
-            "For Eval use checkpoint_status."
-        )
+        return "unbound_task", "task_id is not bound to this execution context."
     if (
         phase == "scope"
         and operation in {"list_tasks_by_out_id", "list_jobs"}
@@ -264,22 +260,19 @@ def read_failure(
     if isinstance(exc, PermissionError) or phase == "binding":
         return (
             "access_denied",
-            "Check the active identity, cluster and attempt before another read.",
+            "The current identity, cluster or attempt does not allow this read.",
         )
     if phase == "ledger":
         return (
             "ledger_unavailable",
-            "The local receipt store could not be read. Preserve the original attempt.",
+            "The local receipt store could not be read.",
         )
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return (
             "transport",
-            "Check connectivity. Retry only the same read after backoff.",
+            "Connection failed or timed out.",
         )
-    return (
-        phase,
-        "Check the current context and platform before retrying this read.",
-    )
+    return phase, "Platform read failed."
 
 
 def _receipt_result(items: list) -> dict[str, Any]:

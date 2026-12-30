@@ -982,6 +982,12 @@ def test_execution_capabilities_are_profile_owned_and_cannot_be_model_supplied()
         )
 
 
+def test_repeat_detection_does_not_encode_profile_or_planning_policy():
+    guard = (ROOT / "harness-adapter/pi-runtime/src/no-progress-guard.ts").read_text()
+    for name in ("echomind", "pyromind", "set_preparation_plan", "set_iteration_plan"):
+        assert name not in guard.lower()
+
+
 def test_shared_execution_rules_do_not_dispatch_on_agent_or_role_names():
     names = {"echomind", "pyromind", "avi", "pcb", "init", "dataset", "train", "eval"}
     for filename in (
