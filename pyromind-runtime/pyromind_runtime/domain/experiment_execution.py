@@ -25,14 +25,7 @@ TrainBlockStatus = Literal[
 class TrainBlock(ContractModel):
     status: TrainBlockStatus
     reason: str = Field(pattern=r"\S")
-    evidence: str = Field(
-        pattern=r"\S",
-        description=(
-            "For required_check copy only the exact approved goal, constraint, "
-            "task description or completion requirement. No added quotes, "
-            "prefixes or commentary. Put the explanation in reason."
-        ),
-    )
+    evidence: str = Field(pattern=r"\S")
 
 
 class DelegatedTask(ContractModel):
@@ -145,6 +138,20 @@ class ExperimentExecutionView(ContractModel):
         default=None, exclude_if=lambda value: value is None
     )
 
+    @property
+    def awaiting_resolution(self) -> bool:
+        return self.state == "needs_input" or (
+            self.train_block is not None
+            and self.state in {"preparing", "submission_uncertain"}
+        )
+
+    @property
+    def can_resume_after_repair(self) -> bool:
+        return self.awaiting_resolution and (
+            self.train_block is None
+            or self.train_block.status not in {"user_decision", "submission_uncertain"}
+        )
+
     def with_platform_binding(
         self, platform_task_id: str | None, platform_task_ids: tuple[str, ...]
     ) -> ExperimentExecutionView:
@@ -157,13 +164,15 @@ class ExperimentExecutionView(ContractModel):
         if (
             primary
             and self.role_id == "main"
-            and self.state == "needs_input"
+            and self.awaiting_resolution
             and self.report_state == "not_started"
             and not self.delivery_error
             and not known
             and not self.platform_task_ids
         ):
-            update.update(state="waiting_platform", waiting_reason=None)
+            update.update(
+                state="waiting_platform", waiting_reason=None, train_block=None
+            )
         return self.model_copy(update=update)
 
     @property

@@ -3513,7 +3513,7 @@ class ConversationRuntime:
         run = active[0]
         if (
             run.role_id != "main"
-            or run.state != "needs_input"
+            or not run.awaiting_resolution
             or run.report_state != "not_started"
             or run.platform_task_id
             or run.platform_task_ids
@@ -4546,6 +4546,7 @@ class ConversationRuntime:
                 for task in project.plan.tasks
             )
             or run.state not in {"queued", "preparing"}
+            or run.train_block is not None
             or run.blockers
             or run.platform_task_id
             or run.platform_task_ids
@@ -5252,7 +5253,7 @@ class ConversationRuntime:
                     # verify prerequisites before accepting an unsubmitted block.
                     first_train_turn = (
                         attempt is not None
-                        and attempt.state == "needs_input"
+                        and attempt.can_resume_after_repair
                         and not attempt.blockers
                         and self._uses_checkpoint_eval(store)
                         and plan_task in checkpoint_eval_tasks(project, policy).values()
@@ -6032,9 +6033,9 @@ class ConversationRuntime:
                     and execution == submission_target
                     and not blocked_by
                 )
-                waiting_for_input = (
+                submission_on_hold = (
                     current is not None
-                    and current.state == "needs_input"
+                    and current.state in {"needs_input", "submission_uncertain"}
                     and not resumed_unsubmitted
                 )
                 contexts: JsonObject = {}
@@ -6059,7 +6060,7 @@ class ConversationRuntime:
                     "task_id": execution.task_id,
                     "attempt": execution.attempt,
                     "is_current_turn": execution == submission_target
-                    and not waiting_for_input,
+                    and not submission_on_hold,
                     "platform_task_ids": identities,
                     "out_ids": contexts,
                 }
@@ -7317,7 +7318,7 @@ class ConversationRuntime:
             or not read_graph
             or not cluster
             or cluster != context.x_cluster
-            or run.state not in {"preparing", "needs_input"}
+            or run.state not in {"preparing", "needs_input", "submission_uncertain"}
             or run.platform_task_id
             or run.platform_task_ids
             or run.task_id in project.superseded_task_ids
@@ -16682,7 +16683,7 @@ class ConversationRuntime:
         )
         pending_blocker_recovery = any(
             run.role_id == "main"
-            and run.state == "needs_input"
+            and run.awaiting_resolution
             and run.waiting_reason
             not in (None, INVALID_PLAN_STATUS, UNSUBMITTED_TURN_PAUSED_REASON)
             and run.blockers in ((), (UNSUBMITTED_TURN_PAUSED,))
@@ -16820,7 +16821,7 @@ class ConversationRuntime:
         run = resumable_plan_execution(
             project, snapshot, task_ids=set(bindings.values())
         )
-        if run is None or run.state != "needs_input" or run.blockers:
+        if run is None or not run.can_resume_after_repair or run.blockers:
             return False
         retry = (
             self._continuation_id(project, run.task_id, run.plan_attempt or 1)

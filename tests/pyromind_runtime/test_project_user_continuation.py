@@ -20,6 +20,7 @@ from pyromind_runtime.application.plan_execution import (
     DATASET_STUDIO_REOPENED,
     PLAN_PATH,
     UNSUBMITTED_TURN_PAUSED,
+    accepts_pending_retry,
     delivery_rows,
     pause_unsubmitted_plan_execution,
     plan_evidence_instruction,
@@ -2476,7 +2477,7 @@ async def test_train_recheck_is_bound_to_the_unsubmitted_attempt(stopped_project
     assert not current.platform_task_id
 
 
-async def test_train_rejects_invented_prerequisites_when_writing_ledger(
+async def test_train_block_resolution_distinguishes_user_decisions_and_receipts(
     stopped_project,
 ):
     case = stopped_project
@@ -2495,25 +2496,48 @@ async def test_train_rejects_invented_prerequisites_when_writing_ledger(
     for invalid in (
         None,
         "Need labels",
-        action,
+        {**action, "reason": ""},
         {**action, "status": "diagnostic_unavailable"},
         {**action, "status": "check_failed", "evidence": " "},
     ):
         with pytest.raises(ValueError, match="unsubmitted Train"):
             await validate(invalid)
-    await validate({**action, "evidence": "Check that the answer is not truncated."})
-    for status in (
-        "check_failed",
-        "user_decision",
-        "submission_uncertain",
-        "platform_error",
+    snapshot = case.store.load_snapshot()
+    for status, state in (
+        ("check_failed", "preparing"),
+        ("required_check", "preparing"),
+        ("user_decision", "needs_input"),
+        ("submission_uncertain", "submission_uncertain"),
+        ("platform_error", "preparing"),
     ):
-        observed = {**action, "status": status, "evidence": "observed failure details"}
+        observed = {
+            **action,
+            "status": status,
+            "evidence": "Observed label truncation.",
+        }
         await validate(observed)
         (run,) = plan_executions(case.project, [{**case.row, "next_action": observed}])
-        assert run.state == "needs_input"
+        assert run.state == state
         assert run.waiting_reason == reason
         assert run.train_block and run.train_block.model_dump() == observed
+        assert run.can_resume_after_repair == (state == "preparing")
+        current = snapshot.model_copy(update={"experiment_executions": (run,)})
+        assert pause_unsubmitted_plan_execution(run, current) == run
+        assert resumable_plan_execution(case.project, current) == run
+        assert not accepts_pending_retry(
+            run,
+            run.model_copy(update={"plan_attempt": (run.plan_attempt or 1) + 1}),
+            {},
+        )
+        bound = run.with_platform_binding("123", ("123",))
+        assert bound.state == "waiting_platform"
+        assert bound.train_block is None and bound.waiting_reason is None
+        replay = plan_executions(
+            case.project,
+            [{**case.row, "next_action": observed}],
+            registered=[bound],
+        )
+        assert list(replay) == [bound]
 
 
 @pytest.mark.parametrize("mode", ["error", "wrong_directory", "changed", "stale"])

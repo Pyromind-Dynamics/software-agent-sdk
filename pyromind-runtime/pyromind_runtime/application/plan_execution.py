@@ -235,7 +235,7 @@ def resumable_plan_execution(
                 and turn.status == "paused"
             )
             or (
-                run.state == "needs_input"
+                run.awaiting_resolution
                 and (not run.blockers or run.blockers == (UNSUBMITTED_TURN_PAUSED,))
             )
         )
@@ -254,6 +254,7 @@ def pause_unsubmitted_plan_execution(
     if (
         run.role_id != "main"
         or run.state != "preparing"
+        or run.train_block is not None
         or run.platform_task_id
         or run.platform_task_ids
         or run.preparation_run_id
@@ -332,17 +333,6 @@ def _plan_run_id(
     return first if all(run.run_id == first for run in runs) else None
 
 
-_TRAIN_BLOCK_GUIDANCE = (
-    "For an unsubmitted Train, blocked requires next_action as an object with "
-    "status, reason (specific corrective action) and evidence. Use check_failed "
-    "for an observed violation, platform_error for a concrete platform or Watch "
-    "error, submission_uncertain for an unresolved receipt, user_decision for "
-    "a real user choice, or required_check with evidence quoting the exact "
-    "approved requirement. An unavailable optional diagnostic is not a failed "
-    "check. Keep in_progress, verify the actual requirement using available "
-    "evidence and continue this attempt. Never bypass a required check or "
-    "resubmit an uncertain job."
-)
 _TRAIN_BLOCK_STATUSES = get_args(TrainBlockStatus)
 
 
@@ -387,28 +377,12 @@ def validate_train_blocks(
             )
         ):
             continue
-        if (
-            not isinstance(action, dict)
-            or action.get("status") not in _TRAIN_BLOCK_STATUSES
-        ):
-            raise ValueError(_TRAIN_BLOCK_GUIDANCE)
-        for field in ("reason", "evidence"):
-            if not isinstance(action.get(field), str) or not action[field].strip():
-                raise ValueError(_TRAIN_BLOCK_GUIDANCE)
-        if action["status"] == "required_check":
-            approved = (
-                project.plan.goal,
-                *project.plan.constraints,
-                task.description,
-                *(condition.description for condition in task.completion_conditions),
-            )
-            if not any(action["evidence"].strip() in text for text in approved):
-                raise ValueError(
-                    "For an unsubmitted Train with required_check, set "
-                    "evidence to the approved text alone without added quotes "
-                    "or explanations. Put the explanation in reason. If no "
-                    "approved requirement applies, keep in_progress."
-                )
+        try:
+            TrainBlock.model_validate(action)
+        except ValueError:
+            raise ValueError(
+                "An unsubmitted Train block requires status, reason and evidence."
+            ) from None
 
 
 def plan_executions(
@@ -454,19 +428,20 @@ def plan_executions(
         if not stage.enabled or stage.placeholder:
             continue
         action = row.get("next_action")
+        block = action if status == "blocked" and isinstance(action, dict) else {}
+        train_blocked = (
+            stage.kind == "train" and block.get("status") in _TRAIN_BLOCK_STATUSES
+        )
+        # A delayed receipt supersedes a block recorded before the task was bound.
         if (
-            status == "blocked"
-            and isinstance(action, dict)
-            and action.get("status") == "blocked_before_submission"
-            and not (row.get("platform_task_id") or row.get("actual_platform_task_id"))
-        ):
+            train_blocked or block.get("status") == "blocked_before_submission"
+        ) and not (row.get("platform_task_id") or row.get("actual_platform_task_id")):
             submitted = next(
                 (
                     run
                     for run in history.get(task.id, ())
                     if run.run_id == run_id
                     and run.plan_sequence == project.plan_sequence
-                    and run.state == "waiting_platform"
                     and run.platform_task_id
                 ),
                 None,
@@ -475,24 +450,22 @@ def plan_executions(
                 yield submitted
                 continue
         train_block = None
-        if (
-            status == "blocked"
-            and stage.kind == "train"
-            and isinstance(action, dict)
-            and action.get("status") in _TRAIN_BLOCK_STATUSES
-        ):
-            # Keep the UI reason readable without losing the validated evidence
-            # required by the same-round revision check. Older rows may lack it.
+        if train_blocked:
+            # Older ledgers may only have a human-readable reason.
+            action = block.get("reason")
             if all(
-                isinstance(action.get(k), str) and action[k].strip()
+                isinstance(block.get(k), str) and block[k].strip()
                 for k in ("reason", "evidence")
             ):
                 train_block = TrainBlock(
-                    status=action["status"],
-                    reason=action["reason"],
-                    evidence=action["evidence"],
+                    status=block["status"],
+                    reason=block["reason"],
+                    evidence=block["evidence"],
                 )
-            action = action.get("reason")
+                if train_block.status == "submission_uncertain":
+                    state = "submission_uncertain"
+                elif train_block.status != "user_decision":
+                    state = "preparing"
         run = ExperimentExecutionView(
             run_id=run_id,
             project_id=project.project_id,
@@ -1933,6 +1906,8 @@ def accepts_pending_retry(
         return False
     jobs = _platform_task_ids(previous)
     if not jobs:
+        if previous.train_block is not None:
+            return False
         return previous.state in {"preparing", "failed", "cancelled"} or (
             previous.state == "needs_input"
             and UNSUBMITTED_TURN_PAUSED in previous.blockers

@@ -141,14 +141,8 @@ def test_unsubmitted_train_block_carries_validated_evidence(project, snapshot, e
     )
     required = {**action, "status": "required_check", "evidence": requirement}
     assert record(required)[1]["next_action"] == required
-    with pytest.raises(ValueError, match="approved text alone"):
-        record({**required, "evidence": f'Plan: "{requirement}" Preview missing.'})
-    assert (
-        "exact approved"
-        in PlanTaskUpdate.model_json_schema()["$defs"]["TrainBlock"]["properties"][
-            "evidence"
-        ]["description"]
-    )
+    contextual = {**required, "evidence": f'Plan: "{requirement}" Preview missing.'}
+    assert record(contextual)[1]["next_action"] == contextual
 
     text, receipt = record(action)
     assert receipt["next_action"] == action
@@ -158,7 +152,7 @@ def test_unsubmitted_train_block_carries_validated_evidence(project, snapshot, e
     assert run.waiting_reason == action["reason"]
     restored = ExperimentExecutionView.model_validate_json(run.model_dump_json())
     assert restored.train_block and restored.train_block.model_dump() == action
-    for bad in ({"status": "unknown"}, {"evidence": " "}, {"status": "required_check"}):
+    for bad in ({"status": "unknown"}, {"evidence": " "}, {"reason": ""}):
         with pytest.raises(ValueError):
             record({**action, **bad})
 
