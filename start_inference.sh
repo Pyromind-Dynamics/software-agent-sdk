@@ -90,8 +90,8 @@ fi
 # LiteLLM requires a provider prefix (e.g. openai/) for custom OpenAI-compatible endpoints.
 export LLM_MODEL="${LLM_MODEL:-gpt-6.2-sol}"
 # export LLM_BASE_URL="${LLM_BASE_URL:-https://token-plan-cn-east-1.pyromind-asia.cn/v1}"
-export LLM_BASE_URL="https://sub2api.xsclymj.com/v1"
-# export LLM_BASE_URL="https://api.aivr.cc/v1"
+# export LLM_BASE_URL="https://sub2api.xsclymj.com/v1"
+export LLM_BASE_URL="https://api.aivr.cc/v1"
 # export LLM_BASE_URL="https://openrouter.ai/api/v1"
 export OPENAI_API_KEY="${OPENAI_API_KEY:-}"
 
