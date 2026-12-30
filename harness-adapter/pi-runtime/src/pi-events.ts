@@ -33,7 +33,7 @@ export class PiEventNormalizer {
 
   private publicHeader: string | null = "";
   private pendingTag = "";
-  private streamedProjectReply = false;
+  private streamedReply?: "preparation" | "project";
   private readonly publishedArguments = new Map<string, string>();
 
   translate(event: AgentSessionEvent, publicUpdates = false, preparation = false, projectDialogue = false, source?: "main" | "platform"): RunnerEvent[] {
@@ -74,10 +74,12 @@ export class PiEventNormalizer {
         const visible = publicUpdates || directReply || projectReply ? this.publicReplyDelta(text) : "";
         const payload: JsonObject = { message_id: this.messageId, text };
         if (visible) {
-          if (directReply) payload.preparation_reply_delta = visible;
-          else if (projectReply) {
+          if (directReply) {
+            payload.preparation_reply_delta = visible;
+            this.streamedReply = "preparation";
+          } else if (projectReply) {
             payload.project_reply_delta = visible;
-            this.streamedProjectReply = true;
+            this.streamedReply = "project";
           } else payload.public_delta = visible;
         }
         return [this.make("message.delta", payload)];
@@ -148,7 +150,7 @@ export class PiEventNormalizer {
     if (message.role !== "user" && message.role !== "assistant") return [];
     this.publicHeader = "";
     this.pendingTag = "";
-    this.streamedProjectReply = false;
+    this.streamedReply = undefined;
     this.publishedArguments.clear();
     this.messageId = randomUUID();
     this.messageRole = message.role;
@@ -166,28 +168,29 @@ export class PiEventNormalizer {
       ? (text) => text.replace(MARKDOWN_LINK_PATTERN, (_link, label: string, url: string) =>
           `${label}${this.storageUrls.get(signedUrlIdentity(url) ?? "") ?? url})`)
       : undefined);
-    // Main can mark a public update before any tool, including a handoff.
-    // Unmarked commentary stays private even when the tool ends the turn.
-    const mainToolTurn = source === "main" && message.role === "assistant" && message.stopReason === "toolUse"
+    // Only the paired agents can opt into public commentary alongside a tool call.
+    const relayToolTurn = source !== undefined && message.role === "assistant" && message.stopReason === "toolUse"
       && message.content.some(block => block.type === "toolCall");
     let reply: string | undefined;
     if ((directReply || projectDialogue || callbackReply) && message.role === "assistant" &&
-      (mainToolTurn || (message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall")))) {
+      (relayToolTurn || (message.stopReason === "stop" && !message.content.some(block => block.type === "toolCall")))) {
       const text = content.flatMap(block => isRecord(block) && typeof block.text === "string" ? [block.text] : []).join("\n").trimStart();
       const marked = text.startsWith(PUBLIC_REPLY_HEADER);
       const body = marked ? text.slice(PUBLIC_REPLY_HEADER.length) : text;
       // Code spans can be identified safely once the complete reply is available.
       const prose = marked ? body.replace(INLINE_CODE_SPAN, " ") : body;
-      if ((marked || (!mainToolTurn && source !== "platform" && !callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
+      if ((marked || (!relayToolTurn && source !== "platform" && !callbackReply && !this.projectCallback)) && !REASONING_TAG.test(prose)) reply = body.trim();
     }
     const events = [this.make("message.completed", {
       message_id: id, role: message.role, ...(this.commandId ? { command_id: this.commandId } : {}), content,
-      ...(mainToolTurn && reply ? { intermediate: true } : {}),
-      ...((directReply || callbackReply) && reply !== undefined ? { preparation_reply: reply } : {}),
-      ...(projectDialogue && message.role === "assistant" && (reply || this.streamedProjectReply)
+      ...(relayToolTurn && reply ? { intermediate: true } : {}),
+      ...((directReply || callbackReply) && (reply !== undefined || this.streamedReply === "preparation")
+        ? { preparation_reply: reply ?? "" } : {}),
+      ...(projectDialogue && message.role === "assistant" && (reply || this.streamedReply === "project")
         ? { project_reply: reply || null } : {}),
     })];
     this.commandId = undefined;
+    this.streamedReply = undefined;
     if (message.role === "assistant") {
       events.push(this.make("usage.updated", usagePayload(message.usage)));
     }

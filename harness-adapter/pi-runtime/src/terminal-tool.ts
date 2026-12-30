@@ -58,7 +58,13 @@ export function createTerminalTool(
     description: "Optional seconds. Omit for routine commands. For two minutes use 120. Sandbox maximum is 3600.",
   }));
   const knownSecrets = new Set<string>();
-  const parameters = Type.Object({ ...native.parameters.properties, timeout, mode });
+  const properties = {
+    ...native.parameters.properties, timeout,
+    activity_title: Type.Optional(Type.String({
+      description: "Describe the purpose in the user's language with a short verb phrase. Omit commands, paths and secrets.",
+    })),
+  };
+  const parameters = Type.Object({ ...properties, mode });
   const terminal: AgentTool<typeof parameters, TerminalToolDetails> = {
     ...native,
     name: "terminal",
@@ -67,16 +73,20 @@ export function createTerminalTool(
       "Prefer counts, summaries and representative samples over file lists or per-row logs. " +
       "Long output is previewed with a file for read (offset/limit) or grep. " +
       "Run scripts directly to preserve their exit status.",
-    parameters: options.interpreterProvider ? parameters : { ...parameters, properties: { ...native.parameters.properties, timeout } } as typeof parameters,
+    parameters: options.interpreterProvider ? parameters : { ...parameters, properties } as typeof parameters,
     prepareArguments(raw: unknown) {
+      if (isRecord(raw) && "activity_title" in raw) {
+        const { activity_title: _, ...args } = raw;
+        raw = args;
+      }
       // Some providers wrap an SDK tool call a second time. Only flatten a
       // single exact envelope. Schema, routing and approval still run on it.
       if (!options.interpreterProvider || !isRecord(raw) || Object.keys(raw).length !== 2 ||
           raw.mode !== "functions.terminal" || !isRecord(raw.parameters)) return raw as Static<typeof parameters>;
-      const args = raw.parameters;
+      const { activity_title: _, ...args } = raw.parameters;
       return (typeof args.command === "string" && args.mode === "sdk_local" &&
         Object.keys(args).every(key => key === "command" || key === "mode" || key === "timeout")
-        ? { ...args } : raw) as Static<typeof parameters>;
+        ? args : raw) as Static<typeof parameters>;
     },
     async execute(callId, params, signal, onUpdate) {
       let commandCwd = cwd;

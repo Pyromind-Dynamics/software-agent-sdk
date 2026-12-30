@@ -13,6 +13,18 @@ import {
 import { ToolCoordinator } from "../src/tool-coordinator.js";
 import { isRecord } from "../src/protocol.js";
 
+test("terminal activity titles stay on the original call and out of execution arguments", () => {
+  for (const interpreterProvider of [undefined, async () => ({})]) {
+    const tool = createTerminalTool(".", { operations: createLocalBashOperations(), interpreterProvider });
+    assert.equal(tool.parameters.properties.activity_title.type, "string");
+    assert.ok(!tool.parameters.required?.includes("activity_title"));
+    const raw = { command: "pwd", activity_title: "检查工作目录" };
+    assert.deepEqual(tool.prepareArguments!(raw), { command: "pwd" });
+    assert.equal(raw.activity_title, "检查工作目录");
+    assert.deepEqual(tool.prepareArguments!({ ...raw, activity_title: 42 }), { command: "pwd" });
+  }
+});
+
 test("only an exact nested offline SDK terminal call is unwrapped before validation", () => {
   const plain = { operations: createLocalBashOperations() };
   const tool = createTerminalTool(".", { ...plain, interpreterProvider: async () => ({}) });
@@ -20,6 +32,8 @@ test("only an exact nested offline SDK terminal call is unwrapped before validat
   const wrapped = { mode: "functions.terminal", parameters: args };
   assert.deepEqual(tool.prepareArguments!(wrapped), args);
   assert.notEqual(tool.prepareArguments!(wrapped), args);
+  assert.deepEqual(tool.prepareArguments!({ ...wrapped, activity_title: "检查依赖" }), args);
+  assert.deepEqual(tool.prepareArguments!({ ...wrapped, parameters: { ...args, activity_title: "检查依赖" } }), args);
   assert.equal(createTerminalTool(".", plain).prepareArguments!(wrapped), wrapped);
   for (const raw of [
     args, { ...wrapped, mode: "functions.read" }, { ...wrapped, command: "different" },

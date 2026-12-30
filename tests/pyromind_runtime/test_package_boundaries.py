@@ -254,6 +254,7 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
     assert execution
     for prompt in (profile.instructions, execution):
         assert prompt.count("[[echomind:reply]]") == 1
+        assert prompt.count("## Intermediate commentary") == 1
         assert "Keep human decisions with the user" in prompt
         assert "tasks[].inputs" not in prompt
         assert "workflowPLAN.json" not in prompt
@@ -307,6 +308,7 @@ def test_main_prompt_keeps_autonomy_and_approval_scope_across_phases(model):
     assert "Keep human decisions with the user" in main
     assert "permission_guidance" not in main
     assert main.count("[[echomind:reply]]") == 1
+    assert main.count("## Intermediate commentary") == 1
     preparation = " ".join(relay.preparation_instructions.split())
     assert "analyze baseline evidence" in preparation
     assert "delegate the reviewable plan to the platform engineer" in preparation

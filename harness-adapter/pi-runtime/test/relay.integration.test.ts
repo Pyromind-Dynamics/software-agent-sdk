@@ -146,11 +146,11 @@ test("a user turn in Main cancels Platform's pending idle summary", async t => {
 test("a delegated Init yields for Studio, returns to Main once, and survives phase restart", async t => {
   const f = await pair(t, (step, response) => {
     if (step === 1) return call(response, "handoff_to_platform", { objective: "Run baseline" }, "[[echomind:reply]]Compare recall.");
-    if (step === 2) return call(response, "terminal", { command: "init" });
+    if (step === 2) return call(response, "terminal", { command: "init" }, "[[echomind:reply]]Checking the inputs.");
     if (step === 3) return call(response, "handoff_to_main", { summary: "Recall 0.7", artifacts: ["results/report.json"] });
     if (step === 4) return text(response, "[[echomind:reply]]Review the missed samples.");
     if (step === 5) return call(response, "terminal", { command: "train" });
-    if (step === 6) return call(response, "terminal", { command: "eval" });
+    if (step === 6) return call(response, "terminal", { command: "eval" }, "[[echomind:reply]]Comparing the new results.");
     if (step === 7) return call(response, "handoff_to_main", { summary: "Recall 0.9" });
     text(response, "[[echomind:reply]]Recall improved.");
   });
@@ -168,7 +168,10 @@ test("a delegated Init yields for Studio, returns to Main once, and survives pha
   assert.deepEqual(Object.keys(back.parameters.properties).sort(), ["artifacts", "question", "summary"]);
   assert.match(f.turns[1], /Study difficult samples/);
   assert.doesNotMatch(f.turns[1], /MAIN_PRIVATE/);
-  assert.ok(f.events.some(e => e.payload.preparation_reply === "Compare recall."));
+  const updates = () => f.events.filter(e => e.kind === "message.completed" && e.payload.intermediate);
+  assert.deepEqual(updates().map(e => e.payload.preparation_reply), ["Compare recall.", "Checking the inputs."]);
+  assert.ok(f.events.indexOf(updates()[1]) < f.events.findIndex(e =>
+    e.kind === "tool.started" && e.payload.tool_name === "terminal"));
   f.pending.clear();
   const init = () => f.notify("preparation-evidence:01", {kind: "preparation_evidence"}, "Init verified.");
   await init();
@@ -189,6 +192,8 @@ test("a delegated Init yields for Studio, returns to Main once, and survives pha
   await f.notify("eval", {kind: "evaluation", stage_kind: "eval"}, "Checkpoint done");
   await f.settled(5);
   assert.deepEqual(f.jobs, ["init", "train", "eval"]);
+  assert.deepEqual(updates().map(e => e.payload.project_reply).filter(Boolean), ["Comparing the new results."]);
+  assert.equal(f.events.filter(e => e.payload.project_reply === "Recall improved.").length, 1);
   assert.equal(f.turns.length, 8);
   assert.match(f.turns[7], /Recall 0.7/);
   assert.match(f.turns[7], /Recall 0.9/);
