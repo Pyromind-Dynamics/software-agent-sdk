@@ -168,6 +168,7 @@ from pyromind_common.platform.inspection import (
     inspect_workflow_task,
     workflow_execution_state,
 )
+from pyromind_common.platform.llm_gateways import gateway_key
 from pyromind_common.sdk.conversation.secret_registry import SecretRegistry
 from pyromind_common.sdk.secret import StaticSecret
 from pyromind_common.sdk.utils.redact import (
@@ -284,6 +285,7 @@ from pyromind_runtime.ports.harness import (
     RestoreWorkflowResult,
     RestoreWorkflowSpec,
     SessionHandle,
+    SessionModel,
     SessionSpec,
     StageAnalysisModelError,
 )
@@ -596,6 +598,7 @@ class _PiSession:
     runner: PiRunnerProcess | None = None
     running: bool = False
     runner_restart_pending: bool = False
+    runner_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closing: bool = False
     sandbox_prewarm_started: bool = False
     gpu_probes: dict[tuple[bytes, str], asyncio.Task[JsonObject]] = field(
@@ -3156,8 +3159,22 @@ class PiAdapter:
                 return
             if not draft.task.cancelled():
                 candidate = draft.task.result()
+        # Keep the evidence identity stable for successful comparisons. Only a
+        # failed provider call may take a fresh lease after an explicit switch.
+        revision = session.config.get("model_revision")
+        claim_key = observation_key
+        if (
+            revision
+            and previous
+            and previous.get("error") == "provider"
+            and previous.get("summary_input_key") == observation_key
+        ):
+            if previous.get("model_revision") == revision:
+                record_reuse()
+                return
+            claim_key = digest(json.dumps([observation_key, revision]))
         claim = await asyncio.to_thread(
-            ledger.claim_summary, watch, observation_key, observed_at_ns
+            ledger.claim_summary, watch, claim_key, observed_at_ns
         )
         if claim is None:
             record_reuse()
@@ -3332,6 +3349,7 @@ class PiAdapter:
             if receipt is None:
                 receipt = {
                     "error": failure_code,
+                    "model_revision": revision,
                     "reports": reports,
                     "attempt_ids": attempt_ids,
                 }
@@ -6139,7 +6157,7 @@ class PiAdapter:
         await self._register(session)
         try:
             await self._recover_inflight(session)
-            await self._start_runner(session, _api_key({}))
+            await self._start_runner(session, _api_key(session.model_configuration))
             if self._has_execution_workspace(session):
                 self._prewarm_sandbox(session)
             session.queue.put_nowait(_history_synced(conversation_id))
@@ -6194,6 +6212,26 @@ class PiAdapter:
             return await asyncio.to_thread(read)
         except (OSError, ValueError, AttributeError, RuntimeError):
             return None
+
+    def session_model(self, conversation_id: str) -> SessionModel:
+        files = PiSessionFiles(self._safe_conversation_dir(conversation_id))
+        config = files.load_session()
+        model = config["model"]
+        return SessionModel(
+            model=(
+                model["id"]
+                if model.get("base_url") or model.get("provider") in (None, "openai")
+                else f"{model['provider']}/{model['id']}"
+            ),
+            base_url=model.get("base_url") or "",
+            managed=_uses_gateway_keys(config),
+            key_ref=config.get("key_ref"),
+            key_owner=config.get("key_owner"),
+            model_revision=config.get("model_revision"),
+            api=model.get("api"),
+            thinking_level=model.get("thinking_level"),
+            context_window=model.get("context_window"),
+        )
 
     async def session_model_id(self, conversation_id: str) -> str | None:
         session = self._sessions.get(conversation_id)
@@ -6978,6 +7016,8 @@ class PiAdapter:
         return root
 
     async def _start_runner(self, session: _PiSession, api_key: str) -> None:
+        if session.config.get("managed_gateway"):
+            session.model_configuration["api_key"] = api_key
         runner: PiRunnerProcess
 
         async def on_request(method: str, params: dict[str, Any]) -> Any:
@@ -7213,18 +7253,19 @@ class PiAdapter:
         )
 
     async def _ensure_runner(self, session: _PiSession) -> None:
-        if (
-            session.runner is not None
-            and session.runner.running
-            and not session.runner_restart_pending
-        ):
-            return
-        if session.runner is not None:
-            runner = session.runner
-            session.runner = None
-            await runner.close()
-        session.runner_restart_pending = False
-        await self._start_runner(session, _api_key(session.model_configuration))
+        async with session.runner_lock:
+            if (
+                session.runner is not None
+                and session.runner.running
+                and not session.runner_restart_pending
+            ):
+                return
+            if session.runner is not None:
+                runner = session.runner
+                session.runner = None
+                await runner.close()
+            session.runner_restart_pending = False
+            await self._start_runner(session, _api_key(session.model_configuration))
 
     async def stop_recovery(self, handle: SessionHandle) -> None:
         session = self._session(handle.session_id)
@@ -9626,26 +9667,50 @@ def _mask_sdk_output(secrets: SecretRegistry, value: Any) -> Any:
     return value
 
 
-def _session_config(spec: SessionSpec) -> dict[str, Any]:
-    model = str(
-        spec.model_configuration.get("model") or os.getenv("LLM_MODEL") or "gpt-4o"
-    )
-    base_url = spec.model_configuration.get("base_url") or os.getenv("LLM_BASE_URL")
+def _model_config(configuration: JsonObject) -> dict[str, Any]:
+    model = str(configuration.get("model") or os.getenv("LLM_MODEL") or "gpt-4o")
+    base_url = configuration.get("base_url")
+    if not configuration.get("managed_gateway"):
+        base_url = base_url or os.getenv("LLM_BASE_URL")
     provider, model_id = _resolve_model(
         model, base_url if isinstance(base_url, str) else None
     )
     api = _resolve_api(
-        spec.model_configuration.get("api"),
+        configuration.get("api"),
         base_url if isinstance(base_url, str) else None,
     )
     context_window = _resolve_context_window(
-        spec.model_configuration.get("context_window"),
+        configuration.get("context_window"),
         model_id,
         base_url if isinstance(base_url, str) else None,
     )
-    thinking_level = spec.model_configuration.get("thinking_level")
+    thinking_level = configuration.get("thinking_level")
+    return {
+        "provider": provider,
+        "id": model_id,
+        **({"base_url": base_url} if isinstance(base_url, str) and base_url else {}),
+        **({"api": api} if api is not None else {}),
+        **(
+            {"thinking_level": thinking_level}
+            if isinstance(thinking_level, str)
+            else {}
+        ),
+        **({"context_window": context_window} if context_window else {}),
+    }
+
+
+def _session_config(spec: SessionSpec) -> dict[str, Any]:
     return {
         "session_id": spec.conversation_id,
+        **(
+            {
+                "managed_gateway": True,
+                "key_ref": spec.model_configuration.get("key_ref"),
+                "key_owner": spec.model_configuration.get("key_owner"),
+            }
+            if spec.model_configuration.get("managed_gateway")
+            else {}
+        ),
         **({"resource_scope": spec.resource_scope} if spec.resource_scope else {}),
         "product_instructions": spec.product_instructions,
         "replace_default_prompt": spec.replace_default_prompt,
@@ -9659,20 +9724,7 @@ def _session_config(spec: SessionSpec) -> dict[str, Any]:
         if spec.delegated_roles is not None
         else None,
         "protocol_version": PROTOCOL_VERSION,
-        "model": {
-            "provider": provider,
-            "id": model_id,
-            **(
-                {"base_url": base_url} if isinstance(base_url, str) and base_url else {}
-            ),
-            **({"api": api} if api is not None else {}),
-            **(
-                {"thinking_level": thinking_level}
-                if isinstance(thinking_level, str)
-                else {}
-            ),
-            **({"context_window": context_window} if context_window else {}),
-        },
+        "model": _model_config(spec.model_configuration),
         **(
             {"resource_limits": spec.resource_limits.model_dump(mode="json")}
             if spec.resource_limits is not None
@@ -9716,6 +9768,15 @@ def _safe_session_extra(extra: dict[str, Any]) -> dict[str, Any]:
     return safe
 
 
+def _uses_gateway_keys(config: dict[str, Any]) -> bool:
+    # Older EchoMind snapshots only know the URL. When a server gateway is
+    # configured, never send its current key to a different historical URL.
+    return config.get("managed_gateway") is True or (
+        config.get("profile_id") in {"echomind", "echomind-chat"}
+        and bool(os.getenv("LLM_BASE_URL") or os.getenv("ECHOMIND_LLM_GATEWAYS_FILE"))
+    )
+
+
 def _restored_model_configuration(
     config: dict[str, Any],
     *,
@@ -9731,8 +9792,14 @@ def _restored_model_configuration(
         "context_window": model.get("context_window"),
         "thinking_level": model.get("thinking_level"),
     }
+    if _uses_gateway_keys(config):
+        configuration.update(
+            managed_gateway=True,
+            key_ref=config.get("key_ref"),
+            key_owner=config.get("key_owner"),
+        )
     if require_api_key:
-        configuration["api_key"] = _api_key({})
+        configuration["api_key"] = _api_key(configuration)
     return configuration
 
 
@@ -9843,6 +9910,12 @@ def _is_workflow_mutation(
 
 
 def _api_key(configuration: dict[str, Any]) -> str:
+    if configuration.get("managed_gateway") is True:
+        return gateway_key(
+            str(configuration.get("base_url") or "https://api.openai.com/v1"),
+            configuration.get("key_ref"),
+            configuration.get("key_owner"),
+        )
     value = (
         configuration.get("api_key")
         or os.getenv("LLM_API_KEY")

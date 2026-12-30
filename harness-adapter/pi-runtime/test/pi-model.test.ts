@@ -256,3 +256,31 @@ test("DeepSeek routes retain the selected endpoint, model identity and modalitie
     assert.deepEqual(model.input, config.modelId.includes("v4.1") ? ["text", "image"] : ["text"]);
   }
 });
+
+test("Token Plan DeepSeek uses reasoning_effort without the native thinking flag", async () => {
+  const baseUrl = "https://token-plan-cn-east-1.pyromind-asia.cn/v1";
+  const modelId = "deepseek/deepseek-flash";
+  for (const thinkingLevel of [undefined, "off"] as const) {
+    const { modelRuntime, model } = await createPiModelRuntime({
+      provider: "openai", modelId, apiKey: "test-key", baseUrl, thinkingLevel,
+    });
+    let body: Record<string, unknown> | undefined;
+    const answer = await modelRuntime.streamSimple(model, {
+      messages: [{ role: "user", content: "Hello", timestamp: 1 }],
+    }, {
+      maxRetries: 0,
+      fetch: async (url, init) => {
+        assert.equal(String(url), baseUrl + "/chat/completions");
+        body = JSON.parse(String(init?.body));
+        return new Response('data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    }).result();
+    assert.equal(answer.stopReason, "stop", answer.errorMessage);
+    assert.equal(body?.model, modelId);
+    assert.equal(body?.thinking, undefined);
+    assert.equal(body?.reasoning_effort, thinkingLevel === "off" ? undefined : "high");
+    assert.equal(body?.max_tokens, 256_000);
+  }
+});
