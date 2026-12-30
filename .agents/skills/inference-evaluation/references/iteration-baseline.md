@@ -10,7 +10,7 @@
 
 ## 已激活项目更换 RL 基线
 
-仅当用户明确要求新 Init，且本轮 Reward 已审核通过时，走以下流程。原预测重评分仍按 rubric-elicitation 操作。不要用 workflow_run、run_checkpoint_eval 或独立 test 替代新 Init。
+仅当用户明确要求新 Init，且本轮 Reward 已审核通过时，走以下流程。复用已有预测见[原 Init 预测重评分](reward-rescoring.md)。不要用 workflow_run、run_checkpoint_eval 或独立 test 替代新 Init。
 
 1. 先调用 sdk_query(operation="iteration_baseline") 读取已批准的 Reward 和预测文件元数据。工具不可用时，在 platform 终端读取 json.loads(os.environ["PYROMIND_ITERATION_BASELINE"])。核对文件时用 local，离线调用暂存函数用 sdk_local。核对 approval_id、frozen_reward、模型、完整验证集和解码参数。沿用已有合规的暂存定义，或用 stage_evaluation 生成 mode=agent_rubric、generation.limit=0 的完整推理，传入绑定的 frozen_reward。使用已合并的模型，内置 VLLMInference 和 evaluate_inference.py 两个节点。每个新 run 使用 public_data/init/runs/<UUID> 独立目录。不要修改旧 Init、复用旧样本清单或改用测试集。
 2. validate_workflow_dsl 校验后，在下一次 platform 终端调用重新读取 PYROMIND_ITERATION_BASELINE 绑定。确认 validated_workflow_path 的文件名摘要位于 binding["new_init"]["validated_graphs"]。使用 submit_validated_workflow(client, validated_workflow_path, out_id=binding["new_init"]["out_id"])。不要附带其他任务或额外节点。遇到旧版 SDK 的路由错误，检查当前 SDK 和绑定，禁止手工改环境绕过。

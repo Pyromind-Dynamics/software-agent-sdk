@@ -123,6 +123,15 @@ const guidance = new Map([
   ["avi-baseline-evaluation/SKILL.md", "Load Baseline Evaluation Guide"],
   ["data-processing/SKILL.md", "Load Data Processing Guide"],
 ]);
+const rewardGuidance = new Set([
+  "model-evaluation-preparation/references/reward-review.md",
+  "model-evaluation-preparation/references/reward-freeze.md",
+  "model-evaluation-preparation/scripts/review_cards.py",
+  "inference-evaluation/references/reward-interface.md",
+  "inference-evaluation/references/reward-rescoring.md",
+  "inference-evaluation/references/visual-judge.md",
+  "inference-evaluation/references/visual_reward.py",
+]);
 const nodeReferences = new Map([
   ["TrainingConfigBuilderNode", "Read Training Configuration Schema"],
   ["LoraConfigBuilderNode", "Read LoRA Configuration Schema"],
@@ -228,6 +237,7 @@ export function toolLabel(stage: Stage, name: string, raw: unknown): EchoMindLab
       break;
     case "read": {
       const skill = /(?:^|\/)\.agents\/skills\/(.+)$/.exec(path);
+      if (skill && rewardGuidance.has(skill[1])) return label("reward", "Load Scoring Guidance");
       const guide = skill && guidance.get(skill[1]);
       if (guide) return label(stage, guide);
       const node = /(?:^|\/)knowledge\/nodes\/([^/]+)\//.exec(path);
@@ -240,7 +250,6 @@ export function toolLabel(stage: Stage, name: string, raw: unknown): EchoMindLab
         if (path.endsWith("/report.json")) return label("init", "Read Baseline Report");
       }
       if (/\/SKILL\.md$/.test(path)) {
-        if (path.includes("/rubric-elicitation/")) return label("reward", "Load Scoring Guidance");
         if (path.includes("/inference-evaluation/")) return label(stage === "preparation" ? "init" : stage, "Load Evaluation Guidance");
         if (path.includes("/training-analysis/")) return label("train", "Load Training Analysis Guidance");
         if (path.includes("/generate-workflow-dsl/")) return label(stage, "Load Workflow Schema");

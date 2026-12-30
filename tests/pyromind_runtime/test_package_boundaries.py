@@ -282,7 +282,7 @@ def test_project_prompts_keep_evidence_and_reply_contracts_across_phases(model):
         in (skills / "stage-dashboard/SKILL.md").read_text()
     )
     assert "ask_user" in (profile.tool_allowlist or ())
-    assert "rubric-elicitation" in (profile.skill_allowlist or ())
+    assert "rubric-elicitation" not in (profile.skill_allowlist or ())
     assert "prepare-init.json" in planning
     assert "list_tasks_by_out_id(out_id)" in planning
     assert "prepare-init.json" not in profile.instructions
@@ -307,16 +307,23 @@ def test_main_prompt_keeps_autonomy_and_approval_scope_across_phases(model):
     assert "Keep human decisions with the user" in main
     assert "permission_guidance" not in main
     assert main.count("[[echomind:reply]]") == 1
-    assert "separate confirmation" in relay.preparation_instructions
+    preparation = " ".join(relay.preparation_instructions.split())
+    assert "delegate the reviewable plan to the platform engineer" in preparation
+    assert (
+        "Starting a saved plan requires separate confirmation in the UI" in preparation
+    )
+    assert "ask_user" not in preparation
     assert "only to the active plan" in relay.development_instructions
+    for detail in ("platform", "train and eval"):
+        assert detail not in main.lower()
+        assert preparation.lower().count(detail) == 1
+        assert detail not in relay.development_instructions.lower()
     for stage in (relay.preparation_instructions, relay.development_instructions):
         prompt = f"{main} {stage}".lower()
         for detail in (
-            "platform",
             "handoff",
             "set_preparation_plan",
             "set_iteration_plan",
-            "train and eval",
             "baseline evaluation",
             "engineering judgment",
             "move forward once",
@@ -384,10 +391,11 @@ def test_echomind_loads_domain_guidance_on_demand(model):
         assert "load relevant skills on demand" in prompt
         assert "dataflow_environment" not in prompt
         assert "For visual scoring" not in prompt
+        assert "rubric-elicitation" not in skills
+        assert "rubric-elicitation" not in prompt
         for name in (
             "model-evaluation-preparation",
             "inference-evaluation",
-            "rubric-elicitation",
         ):
             assert name in skills
             assert name not in prompt
@@ -753,8 +761,21 @@ def test_preparation_policy_is_trusted_profile_configuration():
     assert "get_available_gpu" in planning
     assert "training_validation" in planning
     assert "只读核对" in planning and "prepare-init.json" in planning
-    rubric = (ROOT / ".agents/skills/rubric-elicitation/SKILL.md").read_text()
-    assert 'dataflow_environment("vision")' in rubric
+    skills = ROOT / ".agents/skills"
+    assert not (skills / "rubric-elicitation/SKILL.md").exists()
+    preparation_refs = skills / "model-evaluation-preparation/references"
+    evaluation_refs = skills / "inference-evaluation/references"
+    review = (preparation_refs / "reward-review.md").read_text()
+    assert review_tool in review and iteration_review in review
+    assert "reward.py" in (preparation_refs / "reward-freeze.md").read_text()
+    assert "studio_reward" in (evaluation_refs / "reward-interface.md").read_text()
+    assert (
+        "stage_iteration_score" in (evaluation_refs / "reward-rescoring.md").read_text()
+    )
+    assert (
+        'dataflow_environment("vision")'
+        in (evaluation_refs / "visual-judge.md").read_text()
+    )
     workflow = (ROOT / ".agents/skills/workflow-execution/SKILL.md").read_text()
     assert "public_data/workflowPLAN.json" in workflow
     assert "retry the ledger update without resubmitting" in workflow
@@ -780,7 +801,7 @@ def test_preparation_policy_is_trusted_profile_configuration():
             ):
                 assert detail not in prompt
     assert DEFAULT_PRODUCT_PROFILE.development_product_instructions is None
-    assert "rubric-elicitation" in (ECHOMIND_PRODUCT_PROFILE.skill_allowlist or ())
+    assert "rubric-elicitation" not in (ECHOMIND_PRODUCT_PROFILE.skill_allowlist or ())
     assert review_tool not in (
         ECHOMIND_PRODUCT_PROFILE.development_tool_allowlist or ()
     )
@@ -837,7 +858,6 @@ def test_preparation_policy_is_trusted_profile_configuration():
     }
     assert set(ECHOMIND_PRODUCT_PROFILE.development_skill_allowlist or ()) == {
         "model-evaluation-preparation",
-        "rubric-elicitation",
         "dataset-labeling",
         "data-processing",
         "label-studio",
@@ -1066,10 +1086,12 @@ def test_session_relay_is_opt_in_and_keeps_business_tools_in_execution():
     assert "submit_workflow" not in (profile.tool_allowlist or ())
     assert "submit_workflow" in (profile.development_tool_allowlist or ())
     assert "dataset-labeling" in relay.skill_allowlist
-    platform_skills = {"data-processing", "label-studio", "rubric-elicitation"}
+    assert "rubric-elicitation" not in relay.skill_allowlist
+    platform_skills = {"data-processing", "label-studio"}
     assert platform_skills.isdisjoint(relay.skill_allowlist)
     for skills in (profile.skill_allowlist, profile.development_skill_allowlist):
         assert platform_skills <= set(skills or ())
+        assert "rubric-elicitation" not in (skills or ())
     for tools in (profile.tool_allowlist, profile.development_tool_allowlist):
         assert {t for t in tools or () if t.startswith("label_studio_")} == {
             "label_studio_project"

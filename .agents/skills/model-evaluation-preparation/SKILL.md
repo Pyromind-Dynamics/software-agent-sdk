@@ -44,7 +44,7 @@ description: 仅用于用户明确要求制定实验计划、执行 Dataset 标�
    `from pyromind_common.platform.workflows import submit_prediction_init`
    `submit_prediction_init(validated_workflow_path, replay_declaration_path)`
    `PY`
-6. submit_prediction_init 自动绑定当前会话的 evaluation 回调，收到平台响应后打印任务号并核对 prepare-init.json。同一次提交不再另写 Python 查回执，不再调用 submit_validated_workflow。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定或遇到 .prepare-init.claim 时按原 out_id 核对，不删除标记、不直接重投。收到已核验回调后核对预测和报告。有 `handoff_to_main` 时，先交回关键结果和文件路径供 Main 分析。否则按任务要求交付。技术路线确定后再按「可审阅计划」保存方案。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。按下文约定在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
+6. submit_prediction_init 自动绑定当前会话的 evaluation 回调，收到平台响应后打印任务号并核对 prepare-init.json。同一次提交不再另写 Python 查回执，不再调用 submit_validated_workflow。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定或遇到 .prepare-init.claim 时按原 out_id 核对，不删除标记、不直接重投。收到已核验回调后核对预测和报告。有 `handoff_to_main` 时，先交回关键结果和文件路径供 Main 分析。否则按任务要求交付。技术路线确定后再按「可审阅计划」保存方案。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL。保存草稿后等待用户确认，不能直接启动。
 
 ## Dataset 标注与复核
 
@@ -77,7 +77,11 @@ Storage 路径使用 /workspace/<path>，不把 knowledge/ 拼成 Storage 挂载
 
 ## 训练前 Init
 
-选卡、暂存、提交和恢复按需读取 [基线评测与恢复](references/baseline-init.md)。未确定 GPU 型号时，用 get_available_gpu 查询。只读核对 prepare-init.json，受理后等回调。状态不明时用 `client.studio.list_tasks_by_out_id(out_id)` 核对原 out_id 的全部匹配项，确认未创建后才能重投。
+选卡、暂存、提交和恢复按需读取 [基线评测与恢复](references/baseline-init.md)。未确定 GPU 型号时，用 get_available_gpu 查询。首次提交 Init 时只读核对 prepare-init.json，受理后等回调。状态不明时用 `client.studio.list_tasks_by_out_id(out_id)` 核对原 out_id 的全部匹配项，确认未创建后才能重投。
+
+## 平台 Reward
+
+已确认的完整确定性奖励可用 `rule_rl`。使用平台冻结包的 `rubric_rl` 可复用适用的已批准版本。新建或修订包时，按需查阅[逐例复核](references/reward-review.md)和[候选文件与计划绑定](references/reward-freeze.md)。
 
 ## 可审阅计划
 

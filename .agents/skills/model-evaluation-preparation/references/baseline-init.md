@@ -36,7 +36,7 @@ PY
 仅规划时用 `wait_for_available=false` 查一次快照，暂无可用卡时继续准备。
 尚未选卡且确需等卡时用 `wait_for_available=true` 等待可用资源，按结果继续执行。遇到访问或查询错误先排查修复。
 
-普通 GT 对照可用 `agent_rubric` 直接评分。后续要冻结 Reward 并和 checkpoint 对照时，即使有 GT 也优先用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测，冻结后复用原预测评分。`agent_rubric` 的 `init_task_prompt` 用于回执，不能代替推理请求中的系统提示。确保正式基线、训练及平台 Eval 使用同一系统提示、媒体处理方式，基线和 Eval 使用相同生成参数。基模生成预测，视觉 Judge 按 rubric 复核原图、逐条问题和预测。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
+普通 GT 对照可用 `agent_rubric` 直接评分。后续要冻结 Reward 并和 checkpoint 对照时，即使有 GT 也优先用 `mode="baseline_predictions"`、`task_prompt` 和 `baseline_dataset_sha256` 保存预测，冻结后复用原预测评分。`agent_rubric` 的 `init_task_prompt` 用于回执，不能代替推理请求中的系统提示。确保正式基线、训练及平台 Eval 使用同一系统提示、媒体处理方式，基线和 Eval 使用相同生成参数。保留标签来源，区分机器预测与人工 GT，核对训练、校准与独立测试分组，保持原任务指令和输入图片。
 
 必要输入齐全后直接准备；只有具体验证错误才定向查对应字段，不预先反复导出 schema 或源码。
 新建预测 Init 时，stage_prediction_init 对单卡 H20、挂载的非量化小型 Qwen3-VL 稠密模型检查输入。显式图片列至少 128 行、系统和用户文本一致、每行图片数量与对应尺寸一致，且实测输入加最大输出不超过 4096 token 时，默认用 8 路请求。其他情况按原配置，默认 4 路。已传 generation 则不自动调整。workers 表示单个模型服务的请求并发，后续 checkpoint 复用 Init 的值。不能为提速降低输出长度、减少样本或改动已冻结的协议。
@@ -44,7 +44,7 @@ PY
 
 要求 Thinking 的预测 Init，暂存前或收到格式失败回调时按[响应解析与修复](../../inference-evaluation/references/thinking-init.md)核对。
 
-下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../../inference-evaluation/references/rubric-authoring.md)选择评分器。示例演示区分大小写的文本精确匹配，按实际规则选择真值字段、评分项和大小写设置。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
+下面是首次 Init 的两种配置。使用内置 `agent_rubric` 随 Init 评分时设 `scored=True`，示例为区分大小写的文本精确匹配。各算子支持的字段见[评分配置](../../inference-evaluation/references/rubric-authoring.md)。仅生成预测或后续使用冻结 Reward 时设 `scored=False`。
 新建纯预测 Init 优先按主文第 4 步用 `stage_prediction_init(max_model_len="auto", ...)`，无需另测预算。下例直接调用 `stage_evaluation`，只传用户指定或单独核算的整数长度，调整输出时同步设置 config 中的 generation.max_tokens。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
 `task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。纯预测暂存必须提供非空任务指令，已映射系统提示列也保留这项。此例映射 `user_prompt`、
@@ -137,14 +137,10 @@ if receipt.get("run_id") != str(run_id) or receipt.get("task_id") != str(task.ta
 提交状态不确定时，用 `client.studio.list_tasks_by_out_id(out_id)` 和回调核对本次任务。同一 out_id 可对应多个任务，确认未创建后才能重投。
 受理并核对成功后立即结束本轮。Pending 或 Running 是正常等待状态，勿调用 studio_task_status、sleep 或用终端轮询状态、日志和进度文件。Runtime 收到终态回调后自动恢复。恢复时按通知的 init_files 或回执的 output_dir 读取 report.json、predictions.jsonl，不重复推理。仅评测请求交付报告即结束。有 `handoff_to_main` 时，先将核验后的基线结果与产物路径交回 Main 分析，技术路线确定后再编制训练计划。写入失败时，按本会话已校验且被 Studio 接受的真实任务和 evaluation-definition.json 补齐 `{run_id, task_id, output_dir, source_path, task_prompt, purpose}`。输出和输入使用 /workspace 下的绝对路径，保留已有评分记录。Runtime 核验基线后继续原训练目标。
 
-用真实预测对照任务契约和 GT，分开看训练示例与验证样本。标出评分器、参考答案或格式约定造成的误差。按核心能力的逐项表现给出**本轮**推荐路线、样本依据和复评条件；单一总分或少量样本不足以推断全量水平。
+## Init 与首次训练计划
 
-- 核心能力尚不稳定且可构造正确示范：选 SFT。按任务准备监督目标；需要推理示范时补齐有依据的 CoT，再训练、按同口径复评。后续可能使用 RL 写成复评后的决策条件。
-- 基模已能生成有意义的候选且选择 RL 时，先读取 [rubric-elicitation](../../rubric-elicitation/SKILL.md)，包括可用代码评分的任务。已有完整、已确认的确定性奖励可复用为规则 RL；仅有 GT 或仍需设计匹配、阈值、权重、聚合时，先用真实预测定义、校准并冻结 rubric。评分实现按条目选 code、LLM 或混合。
-- 关键证据缺失时指出哪项会改变路线，用最小补测或具体选择题解决。达到目标可结束。
+核验完成后，`set_preparation_plan` 的 `training_method` 只填本轮训练方式，`route_evidence` 引用实测指标或样本 ID。默认省略 `baseline_run_id`，显式指定时用回执或 `sdk_query(context)` 中的同名字段。
 
-用户给的样本足以推进目标时，按现有数据与资源准备并执行计划，注明小样本能验证的内容。基模评测后选择训练路线，再做数据清洗、训练、模型评测，并据 W&B 指标、badcase 和数据成分决定调参或定向合成，持续验证改进。范围内的修复和迭代沿用用户授权。
-
-只有用户明确要求先 SFT 再 RL 时，首次计划在可执行的 SFT 与选模阶段之外，必须在 plan.stages 加入一个无任务的占位 `{"id":"rl_after_sft","kind":"train","name":"RL 奖励校准与训练","enabled":false,"placeholder":true}`。不要把它作为入口，不给它添加任务或资源。选模及报告均成功后，运行时才会发出奖励校准的规划通知。只提到可能尝试 RL、只要求评估是否适合 RL 或只要求 SFT 时，省略此占位。首次计划明确传 `training_method="sft"`。后续 RL 写入 plan.next_steps，待选点和奖励审批完成后另起迭代。不要把后续 RL 作为当前训练方式。用已核实的标准答案选 SFT checkpoint 时，在本轮计划里明确标签来源、匹配规则、指标和选优方向，登记完整参数的 GT Watch。不得让当前选点依赖选点后才审核的 Reward。若用户明确要求 SFT 也使用冻结奖励，先完成奖励审核和基线重评。
-首次训练准备在本会话 Init 核验通过且路线确定后，用 set_preparation_plan 提交 training_method 和 route_evidence。默认省略 baseline_run_id，系统绑定本会话已完成的 Init。显式指定时只复制核验回执或 sdk_query(context) 中的 baseline_run_id，不填占位符或任务编号。规则 RL 复用已确认的完整确定性奖励。本次新定义的代码、LLM 或混合奖励在 rubric 冻结后以 rubric_rl 提交，Runtime 绑定本会话已批准的 Reward 包。明确的仅评测请求在报告处结束。
-已有完整基模预测时，提交 rubric_rl 训练计划前核对基线重评分已完成，且 `reward_manifest_sha256` 与批准版本一致。缺少匹配分数时按[冻结和计划](../../rubric-elicitation/SKILL.md#冻结和计划)复用原预测重评分，等回执核验通过再提交计划。
+- `rule_rl` 复用已确认的完整确定性奖励。`rubric_rl` 绑定本会话批准的 Reward。新建或修改冻结包见[逐例复核](reward-review.md)和[计划绑定](reward-freeze.md)。缺少同版基线分数时，使用[原 Init 预测重评分](../../inference-evaluation/references/reward-rescoring.md)。
+- 用户明确要求先 SFT 再 RL 时，首次提交 `training_method="sft"`，在 `plan.next_steps` 记录后续 RL，`plan.stages` 增加无任务、无资源的占位 `{"id":"rl_after_sft","kind":"train","name":"RL 奖励校准与训练","enabled":false,"placeholder":true}`。选模与报告成功后 Runtime 通知规划下一轮。仅讨论 RL 可行性时省略占位。
+- SFT 选模采用 GT 时，按本轮标签、匹配规则和选优方向登记完整参数的 Watch。若本轮选模也使用冻结 Reward，提交前绑定批准版本和同版基线分数。

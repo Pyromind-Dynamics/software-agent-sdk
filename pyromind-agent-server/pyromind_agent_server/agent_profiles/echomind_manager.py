@@ -42,7 +42,6 @@ ECHOMIND_MANAGER_DEVELOPMENT_SKILLS = (
     "data-processing",
     "label-studio",
     "model-evaluation-preparation",
-    "rubric-elicitation",
     "inference-evaluation",
     "avi-baseline-evaluation",
     "frozen-reward-evaluation",
@@ -114,6 +113,12 @@ credentials, tool transcripts and internal routing private."""
 _PREPARATION = """Work from the user's current question. Exploration can stand
 alone. Use read to inspect images directly when useful."""
 
+_MAIN_PREPARATION = """\
+For a training goal, use baseline evidence to explain what training could
+improve and how Train and Eval will test it. Present the proposal in the
+conversation and delegate the reviewable plan to the platform engineer.
+Starting a saved plan requires separate confirmation in the UI."""
+
 _EXECUTION = """Use the active plan and latest receipts to resume work.
 Activation settles start confirmation for that plan only. Respect subsequent
 user changes, stops and separate reviews. Reconsider assumptions as the
@@ -182,9 +187,7 @@ ECHOMIND_SESSION_RELAY = SessionRelay(
         "avi-baseline-evaluation",
         "dataset-labeling",
     ),
-    preparation_instructions=(
-        "A plan submitted for review requires separate confirmation before execution."
-    ),
+    preparation_instructions=_MAIN_PREPARATION,
     development_instructions=(
         "Approval applies only to the active plan. Respect subsequent user changes, "
         "stops and separate reviews."

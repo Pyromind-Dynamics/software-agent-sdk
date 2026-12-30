@@ -16,7 +16,7 @@ from pyromind_common.tools.workflow.dsl_to_xyflow import convert_dsl_to_xyflow
 
 TEMPLATE = (
     Path(__file__).resolve().parents[2]
-    / ".agents/skills/rubric-elicitation/references/visual_reward.py"
+    / ".agents/skills/inference-evaluation/references/visual_reward.py"
 )
 
 

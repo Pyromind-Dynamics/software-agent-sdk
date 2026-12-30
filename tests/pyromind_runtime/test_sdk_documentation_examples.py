@@ -44,6 +44,17 @@ EVAL_REFS = ".agents/skills/inference-evaluation/references"
 EVALUATION = f"{EVAL_REFS}/evaluation-submission.md"
 RECOVERY = f"{EVAL_REFS}/evaluation-recovery.md"
 PLANNING = ".agents/skills/model-evaluation-preparation/references"
+REWARD_REFERENCES = {
+    "model-evaluation-preparation": {
+        "references/reward-review.md",
+        "references/reward-freeze.md",
+    },
+    "inference-evaluation": {
+        "references/reward-interface.md",
+        "references/reward-rescoring.md",
+        "references/visual-judge.md",
+    },
+}
 
 
 def _example(path: str, heading: str, block_index: int | None = None) -> str:
@@ -391,7 +402,6 @@ def _reference(node: ast.expr, names: dict[str, Any]) -> Any:
         "generate-workflow-dsl",
         "model-evaluation-preparation",
         "frozen-reward-evaluation",
-        "rubric-elicitation",
         "debug-workflow",
         "workflow-execution",
         "inference-evaluation",
@@ -403,9 +413,17 @@ def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
     network = Mock(side_effect=AssertionError("Documentation must not send requests"))
     monkeypatch.setattr(requests.Session, "request", network)
     path = ROOT / ".agents/skills" / skill / "SKILL.md"
-    if skill == "rubric-elicitation":
+    text = path.read_text()
+    if skill in REWARD_REFERENCES:
+        refs = re.findall(r"\]\((references/[^)#]+[.]md)(?:#[^)]*)?\)", text)
+        assert REWARD_REFERENCES[skill] <= set(refs)
+        for ref in dict.fromkeys(refs):
+            text += "\n" + (path.parent / ref).read_text()
+
+        assert "rubric-elicitation" not in text
+
         # Match the skill's local-only PYTHONPATH, never the platform SDK bundle.
-        scripts = path.parent / "scripts"
+        scripts = (ROOT / PLANNING).parent / "scripts"
         spec = importlib.util.spec_from_file_location(
             "review_cards", scripts / "review_cards.py"
         )
@@ -413,11 +431,6 @@ def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
         review = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, "review_cards", review)
         spec.loader.exec_module(review)
-    text = path.read_text()
-    if skill in {"inference-evaluation", "model-evaluation-preparation"}:
-        refs = re.findall(r"\]\((references/[^)#]+[.]md)(?:#[^)]*)?\)", text)
-        for ref in dict.fromkeys(refs):
-            text += "\n" + (path.parent / ref).read_text()
     blocks = re.findall(r"```python\n(.*?)```", text, re.DOTALL)
     assert blocks
     with PyroMindAPIClient(
@@ -445,10 +458,7 @@ def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
                 target = _reference(call.func, names)
                 if target is None or not (
                     target.__module__.startswith(("pyromind_sdk", "pyromind_common"))
-                    or (
-                        skill == "rubric-elicitation"
-                        and target.__module__ == "review_cards"
-                    )
+                    or target.__module__ == "review_cards"
                 ):
                     continue
                 signature = inspect.signature(target)

@@ -216,13 +216,18 @@ async def test_relay_survives_approved_project_start(
                 assert "dataset-labeling" in prompt
                 assert "rubric-elicitation" not in prompt
                 assert "handoff_to_platform" not in prompt
-                assert "platform engineer" not in prompt.lower()
                 assert "system_reminder" not in json.dumps(messages)
             for turn in (1, 3):
                 assert {"label_studio_project", "validate_workflow_dsl"} <= tools[turn]
                 prompt = requests[turn]["messages"][0]["content"]
                 assert "data-processing" in prompt and "label-studio" in prompt
-                assert "rubric-elicitation" in prompt
+                assert "model-evaluation-preparation" in prompt
+                assert "inference-evaluation" in prompt
+                assert "rubric-elicitation" not in prompt
+                # Keep reference examples out of the initial platform prompt.
+                assert "from review_cards import" not in prompt
+                assert "stage_iteration_score(" not in prompt
+                assert 'dataflow_environment("vision")' not in prompt
             assert "set_preparation_plan" not in tools[3]
             assert (
                 "handoff_to_platform" in tools[4] and "record_plan_task" not in tools[4]
@@ -234,12 +239,16 @@ async def test_relay_survives_approved_project_start(
             experiment = requests[4]["messages"][0]["content"]
             assert relay.system_prompt in prepare and relay.system_prompt in experiment
             assert relay.preparation_instructions in prepare
+            assert "delegate the reviewable plan to the platform engineer" in prepare
+            assert "separate confirmation in the UI" in prepare
+            assert "platform engineer" not in experiment.lower()
             assert relay.development_instructions not in prepare
             assert relay.development_instructions in experiment
             assert relay.preparation_instructions not in experiment
             for turn in (1, 3):
                 platform = requests[turn]["messages"][0]["content"]
                 assert relay.execution_instructions in platform
+                assert "Summarize an unapproved draft for UI confirmation" in platform
                 assert relay.system_prompt not in platform
             main = json.dumps(requests[4]["messages"])
             assert (

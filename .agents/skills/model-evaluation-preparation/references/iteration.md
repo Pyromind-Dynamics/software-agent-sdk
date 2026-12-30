@@ -1,20 +1,14 @@
 ## 复评后的下一轮
 
-每轮 Eval 后，根据选定模型的逐项表现、可用监督或奖励、剩余预算和目标重新选择路线。
-SFT 冷启动后，模型已能产生有意义的候选且剩余质量差异可评分时，可转入 GRPO；
-仍缺基础能力时继续 SFT，达到目标或停止条件时结束。用户要求先 SFT 再 RL 时，保留完整目标。若奖励依赖 SFT 选模结果，首轮可执行任务只列 SFT 和同一 Eval 阶段的选模，用禁用的 rl_after_sft 阶段保留待规划工作并在 plan.next_steps 中说明。选模成功后，在同一项目读取最优候选的真实预测并用 review_iteration_reward 提交校准结果。审核通过后再保存下一轮。不要把尚缺输入的 RL 任务放入首轮，也不要在 Train 阶段放选模任务。
+续接 `rl_after_sft` 时，用登记的 `selected_step`、`selected_model` 和评测 Run 确认起点，沿用原训练划分和固定验证集。独立测试集保持隔离。
+已确认的完整确定性奖励可用 `rule_rl`。使用冻结包时，`get_project_reward` 返回当前生效版本。新建或修订包见[逐例复核](reward-review.md)和[版本切换](reward-freeze.md)。
 
-进入 RL 时读取 [rubric-elicitation](../../rubric-elicitation/SKILL.md)。复用适用的已确认奖励，
-或使用本轮选定模型的真实预测完成定义、逐例复核和冻结。记录来源模型、checkpoint、
-评测 run、预测摘要和样本用途；已有合适的校准预测直接复用，缺失部分才补推理。
-独立测试集保持测试用途。
-
-奖励就绪后，在同一 Project 内按实际需求规划下一轮。已验证的带标注 JSONL
+在同一 Project 内按实际需求规划下一轮。已验证的带标注 JSONL
 可由 Train 直接读取时，使用 Train → Eval，将 source_batch 绑定到训练文件资源，
 training_data.splits.train 指向同一文件。固定验证集独立绑定，不能作为训练批次。
 需要清洗、转换、标注或筛选时使用 Dataset → Train → Eval，按本轮 reader 与 Reward 约定导出；
 Train 绑定选定的模型产物，LoRA 同时保留对应基模；Eval 使用同版 Reward、同一评测集
-比较本轮起点和 RL 候选。奖励变化时按 [Reward 复核与基模重评](../../rubric-elicitation/SKILL.md#冻结和计划) 绑定新版本和对应基线。
+比较本轮起点和 RL 候选。切换冻结版本时用[原 Init 预测重评分](../../inference-evaluation/references/reward-rescoring.md)绑定同版基线。
 新轮次使用新的阶段和任务 ID，保留已有计划、任务状态和产物；技术修复递增原任务 attempt。
 已有 Project 的当前工作结束后，用 `set_iteration_plan(plan, entry_task_id)` 保存下一轮计划，
 展示本轮数据和参数变化，结束回合等待用户在 UI 确认。确认前不提交新任务；确认后 Runtime

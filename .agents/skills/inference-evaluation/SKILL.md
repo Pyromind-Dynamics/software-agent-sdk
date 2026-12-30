@@ -42,7 +42,8 @@ Prepare 和实验阶段都支持数据分析与基模评测。Prepare 按[基线
 ## 按当前任务读取
 
 - 准备期或迭代期要求 Thinking 时，按[Thinking Init 响应解析与修复](references/thinking-init.md)核对配置。仅在校验通过且仍获授权时允许一次格式修复重试。
-- 更新已激活项目的 SFT 或 RL 基线，先核对[实验阶段基模复评](references/iteration-baseline.md)。沿用原预测重评分时无需新建推理。
+- 接入冻结 Reward 时，按需查阅 [reward.py 回调](references/reward-interface.md)或[视觉 Judge 模板](references/visual-judge.md)。
+- 使用新批准的 Reward 复算基线见[原 Init 预测重评分](references/reward-rescoring.md)。需要重新推理时见[实验阶段基模复评](references/iteration-baseline.md)。
 - 配置 Watch、选择或调整 Init / Eval 报告布局、核对漏评、已有预测或补充报告时，读[平台 Eval 报告与评分恢复](references/checkpoint-report.md)。
-- 新推理的字段、评分、资源、暂存与平台提交见[推理输入与执行](references/evaluation-submission.md)。先核验已有的任务 ID 和回执，结果不明时禁止重复提交。配置评分时按所选 evaluator 的[字段白名单逐项检查](references/rubric-authoring.md)，避免混用不同算子的字段。
+- 新推理的字段、评分、资源、暂存与平台提交见[推理输入与执行](references/evaluation-submission.md)。先核验已有的任务 ID 和回执，结果不明时禁止重复提交。内置 `agent_rubric` 的[算子字段](references/rubric-authoring.md)可按需查阅。
 - 查询进度、停止、恢复、打标或交付前，读[结果验证与恢复](references/evaluation-recovery.md)。区分阶段看板与用户要求的独立附件。平台成功后仍需核对实际产物和评测覆盖。

@@ -18,7 +18,7 @@ from pyromind_runtime.domain.preparation import BaselineInputs, PreparationBasel
 MODULE = runpy.run_path(
     str(
         Path(__file__).resolve().parents[2]
-        / ".agents/skills/rubric-elicitation/scripts/review_cards.py"
+        / ".agents/skills/model-evaluation-preparation/scripts/review_cards.py"
     )
 )
 ReviewCards = MODULE["ReviewCards"]

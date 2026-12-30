@@ -144,7 +144,6 @@ def test_echomind_manager_planning_and_development_capabilities_are_explicit():
         "data-processing",
         "label-studio",
         "training-resource-config",
-        "rubric-elicitation",
         "avi-baseline-evaluation",
         "inference-evaluation",
         "workflow-execution",

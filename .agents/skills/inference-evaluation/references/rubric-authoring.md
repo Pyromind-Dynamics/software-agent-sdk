@@ -1,8 +1,6 @@
-# Agent 编写 Rubric
+# 内置 `agent_rubric` 评分配置
 
-评价项来自测试集字段、GT 和任务输出要求，运行时不会创建新评价项。
-每项评价一个目标，权重为正；权重自动归一化。required 项失败会否决整体通过。
-避免对同一个错误重复计分，不添加无关风格偏好。
+内置算子只执行配置中的评价项。权重为正，运行时自动归一化。`required` 项失败时样本不通过。
 
 ## GT 与字段路径
 
@@ -71,4 +69,4 @@ Precision/Recall/F1、Macro-F1（按 GT 中出现的类别平均），并给出�
 `bbox_iou` 复用逐例匹配规则汇总框级 Precision/Recall/F1，不把逐例 F1 均值当总体指标；
 空分母记 0，非法预测单列 invalid_predictions。指标位于 metrics.json 的 rubric_metrics，
 HTML 的“评测指标（全部样本）”可展开查看；请求延迟另见 mean_latency_seconds。
-开放式生成仅评价可确定性验证的部分，交付时说明覆盖范围；不使用语义 Judge。
+这些内置算子不调用语义 Judge。

@@ -1,24 +1,17 @@
 ## 输入与评价标准
 
-仅需预测或评分标准待校准时，可用 `mode="baseline_predictions"` 保留真实预测。样本只需稳定 ID、输入和媒体，配置写 `task_prompt` 和样本 JSONL 的 `baseline_dataset_sha256`。评分标准和视觉 Judge 在预测落盘后校准。需要确定性指标且已有 GT 和评分标准时按下列规则随 Init 评分。
+仅需预测或评分标准待校准时，可用 `mode="baseline_predictions"` 保留真实预测。样本只需稳定 ID、输入和媒体，配置写 `task_prompt` 和样本 JSONL 的 `baseline_dataset_sha256`。需要确定性指标且已有 GT 和评分标准时按下列规则随 Init 评分。
 
 用 `read`/`terminal` 直读 `/workspace` 下的测试集 JSONL，确认输入字段、GT、
 媒体路径和代表性样本。媒体相对路径基于 JSONL 所在目录；不要重复设置数据集
 目录为 `media_base_dir`。
-读取 [输入字段与媒体映射](input-contract.md) 和
-[GT 解析与 Rubric 配置](rubric-authoring.md)，
 在当前工作区写出 `public_data/inference_dataset_config.json` 和
-`public_data/inference_evaluation_config.json`。
-写完评价配置后，按 Rubric 文档中所选 evaluator 的字段白名单逐项检查；
-不同 evaluator 的字段不得混用，检查通过后再提交。
+`public_data/inference_evaluation_config.json`。字段映射见[输入字段与媒体映射](input-contract.md)。
 
-选择少量互不重复的评价维度，每项包含 name、criterion、weight、required 和 evaluator。
-关键业务正确性高于格式要求。核心项可设 required，该项未通过时该样本的质量判定为不通过。
-只评价能从数据和输出要求中确定的内容。GT 对照指标使用确定性 evaluator。
-分类任务配置类别字段判等；要求结构化输出时检查 JSON；有框 GT 时按同坐标系配置 IoU。
-读取 report.json / metrics.json 的 rubric_metrics：字符串类别有混淆矩阵、各类 Precision/Recall/F1
-和 Macro-F1，框有总体 Precision/Recall/F1；关注业务关键类别的漏检、错放行和格式率、延迟。
-未给出业务验收阈值时报告对照结果与差距，不将默认 rubric 通过阈值宣称为上线标准。
+使用内置 `agent_rubric` 时，每项包含 `name`、`criterion`、`weight`、`required` 和 `evaluator`。
+可按[所选 evaluator 的字段白名单逐项检查](rubric-authoring.md)，不同算子的字段不能混用。
+`required` 项未通过时，该样本的质量判定为不通过。
+`report.json` 和 `metrics.json` 的 `rubric_metrics` 包含类别混淆矩阵、各类 Precision/Recall/F1、Macro-F1 或框的总体 Precision/Recall/F1。
 
 ## 执行
 

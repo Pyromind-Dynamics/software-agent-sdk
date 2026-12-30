@@ -25,7 +25,7 @@
 |---|---|---|
 | [Prepare Prompt](../pyromind-agent-server/pyromind_agent_server/agent_profiles/echomind_manager.py#L367) | 已允许数据分析独立结束，但把 Studio Init 引向实验准备，基模评测又引向评测 Skill | 单次操作按交付物选知识，正式计划才进入规划 |
 | [评测 Skill](../.agents/skills/inference-evaluation/SKILL.md#L145) | 为了拿 Init 提交示例，反向加载整份规划 Skill | 提交示例归评测模块，规划单向引用它 |
-| [Rubric Skill](../.agents/skills/rubric-elicitation/SKILL.md#L67) 和 [末尾](../.agents/skills/rubric-elicitation/SKILL.md#L106) | 审批、重评分与提交计划连在一起 | 评分交付证据，规划消费证据 |
+| [Reward 复核](../.agents/skills/model-evaluation-preparation/references/reward-review.md) 和 [基线重评分](../.agents/skills/inference-evaluation/references/reward-rescoring.md) | 审批、重评分与提交计划连在一起 | 评分交付证据，规划消费证据 |
 | [保存审核](../pyromind-runtime/pyromind_runtime/application/conversation_runtime.py#L1544) 和 [构建计划](../pyromind-runtime/pyromind_runtime/application/preparation.py#L505) | 送审就写入 rubric_rl，计划允许继承。修改候选会清除当前批准版本和评分 | 候选、已批准版本、草稿选择分别存储 |
 | [回执导入](../pyromind-runtime/pyromind_runtime/application/preparation_baseline.py#L779) | 换 run 时替换当前基线、清空计划及批准结果 | 新证据先存档，显式选用才改变绑定 |
 | [查询准备状态](../pyromind-runtime/pyromind_runtime/application/conversation_runtime.py#L1901) 和 [planning_evidence](../pyromind-runtime/pyromind_runtime/domain/preparation.py#L311) | 查询可能入队。evaluation_only 被排除；training_plan 或重评分完成可能触发续跑 | 用待交付目标判断是否需要继续，保留查询时恢复能力 |
@@ -60,7 +60,7 @@ Only the user's confirmation of the displayed revision starts execution.
 | 文件 | 保留或迁入 | 移出或改写 |
 |---|---|---|
 | [inference-evaluation](../.agents/skills/inference-evaluation/SKILL.md) | 把基模选择、固定清单、prediction-only / scored Init、回执恢复收进自身的 `references/init.md`。研究用 `init_purpose="evaluation_only"`，明确为正式训练补证时才用 `training_plan` | 把已激活项目 Watch 细节拆为按需参考。评测结束交付预测与分析 |
-| [rubric-elicitation](../.agents/skills/rubric-elicitation/SKILL.md) | 区分讨论草案、用真实预测校准、用户冻结、按需重评分。交付 case 差异、版本、分数与适用范围 | 删除“直接复用并提交计划”及首次审批后调用计划工具。后续轮次也只在明确要求修订时调用迭代计划 |
+| [Reward 冻结和计划绑定](../.agents/skills/model-evaluation-preparation/references/reward-freeze.md) | 区分讨论草案、用真实预测校准、用户冻结、按需重评分。交付 case 差异、版本、分数与适用范围 | 删除“直接复用并提交计划”及首次审批后调用计划工具。后续轮次也只在明确要求修订时调用迭代计划 |
 | [model-evaluation-preparation](../.agents/skills/model-evaluation-preparation/SKILL.md) | 先保留目录和 `workflow-nodes.json`。只负责组装正式草稿、验证依赖、记录 route_evidence、资源和验收条件 | 删除第 24、159、288–291 行一类自动启动或自动迭代指令。把执行账本维护留给执行阶段。把 SFT/RL 比较依据拆为可独立读取的短参考 |
 | [training-resource-config](../.agents/skills/training-resource-config/SKILL.md#L22) | 估算和参数建议可独立交付 | 仅在已有定案请求时写入草稿，参数就绪不触发工作流 |
 | [profiles.py](../pyromind-agent-server/pyromind_agent_server/profiles.py#L76) | 研究阶段保留评测、校准、数据工具。仅目标 Profile 启用新策略，升级 configuration_version | AVI 业务口径可跟随实际评测按需读取；同步检查资源镜像、可见列表、打包和链接。首个工具是否 read 只作诊断指标 |

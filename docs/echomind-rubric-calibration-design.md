@@ -10,7 +10,7 @@ EchoMind Manager 在创建 Project 前与用户定义任务、审阅 rubric、�
 
 | 当前实现 | 本方案接入 |
 | --- | --- |
-| [EchoMind Profile](../pyromind-agent-server/pyromind_agent_server/profiles.py) 为准备期 Manager 启用工作区工具、`ask_user`、`set_preparation_plan` 与 `model-evaluation-preparation`。创建 Project 后才打开委派。 | 准备期增挂 `rubric-elicitation` Skill 和准备审阅策略。Rubric 是准备期活动，无需新增子 Agent 或 workflow 节点。 |
+| [EchoMind Profile](../pyromind-agent-server/pyromind_agent_server/profiles.py) 为准备期 Manager 启用工作区工具、`ask_user`、`set_preparation_plan` 与 `model-evaluation-preparation`。创建 Project 后才打开委派。 | Prepare 和实验阶段按需使用[逐例复核](../.agents/skills/model-evaluation-preparation/references/reward-review.md)、[冻结与版本绑定](../.agents/skills/model-evaluation-preparation/references/reward-freeze.md)和[评分回调](../.agents/skills/inference-evaluation/references/reward-interface.md)。 |
 | [Preparations.set_plan](../pyromind-runtime/pyromind_runtime/application/preparation.py) 接收 `ExperimentContext`，校验节点、入口任务和非空输入路径。[`create_project`](../pyromind-runtime/pyromind_runtime/application/conversation_runtime.py) 使用准备 revision，激活后通知 Manager 写 `workflowPLAN.json` 并委派。 | 在同一准备状态保存训练范式与冻结产物绑定。提交计划和创建 Project 时检查绑定，并在开放执行前完成版本登记。 |
 | [UserInputRequest](../pyromind-runtime/pyromind_runtime/domain/user_input.py) 已有 `presentation` 图文证据、稳定问题和选项 ID，以及结构化 `input_response`。现行限制是每次 1–3 问，单请求或回答上限 64 KiB。 | 校准继续使用现有卡片。最后确认增加可选的服务端审阅绑定，继续走同一个 `input_response` 和可恢复输入链。 |
 | [generate-workflow-dsl](../.agents/skills/generate-workflow-dsl/references/custom-python-assets.md) 有自定义 reward 入口约定。[inference-evaluation](../.agents/skills/inference-evaluation/SKILL.md) 将推理与已有预测的 CPU 评分分开，并已冻结评分脚本和规则。 | Train 引用登记的包，Eval 复用现有冻结和选模链路。给评分运行补入包的来源与摘要，保留独立 test 的规则。 |
