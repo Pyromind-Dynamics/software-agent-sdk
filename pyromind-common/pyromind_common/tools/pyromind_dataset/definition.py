@@ -276,7 +276,7 @@ def upload_local_file_to_pyromind(
     target_dir: str,
     storage_base_url: str,
     headers: dict[str, str],
-    timeout: float,
+    timeout: float | httpx.Timeout,
     transfer: StorageTransfer | None = None,
 ) -> str:
     """Upload a trusted local runtime file and return its Storage path."""
@@ -304,7 +304,7 @@ def _upload_local_file_once(
     target_dir: str,
     storage_base_url: str,
     headers: dict[str, str],
-    timeout: float,
+    timeout: float | httpx.Timeout,
     transfer: StorageTransfer | None = None,
 ) -> str:
     filename = local_path.name
@@ -383,7 +383,7 @@ def _presigned_put(
     content: Any,
     method: str,
     extra_headers: Any,
-    timeout: float,
+    timeout: float | httpx.Timeout,
     error_label: str,
     transfer: StorageTransfer | None = None,
 ) -> None:
@@ -417,7 +417,7 @@ def _upload_local_file_multipart(
     file_size: int,
     storage_base_url: str,
     headers: dict[str, str],
-    timeout: float,
+    timeout: float | httpx.Timeout,
 ) -> None:
     """Upload a presigned multipart payload part-by-part, then complete it."""
     upload_id = data_result.get("upload_id")
@@ -495,7 +495,7 @@ def request_storage_url(
     storage_path: str,
     storage_base_url: str,
     headers: dict[str, str],
-    timeout: float,
+    timeout: float | httpx.Timeout,
     force_download: bool | None = None,
     transfer: StorageTransfer | None = None,
 ) -> str:
@@ -546,7 +546,7 @@ def download_file_from_pyromind(
     storage_path: str,
     storage_base_url: str,
     headers: dict[str, str],
-    timeout: float,
+    timeout: float | httpx.Timeout,
     max_bytes: int,
     attempts: int = 3,
     transfer: StorageTransfer | None = None,
@@ -574,7 +574,7 @@ def _download_file_once(
     storage_path: str,
     storage_base_url: str,
     headers: dict[str, str],
-    timeout: float,
+    timeout: float | httpx.Timeout,
     max_bytes: int,
     transfer: StorageTransfer | None = None,
 ) -> bytes:

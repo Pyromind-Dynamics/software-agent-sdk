@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import pytest
 
+from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
 from pyromind_agent_server.profiles import ECHOMIND_PRODUCT_PROFILE
 from pyromind_common.platform.evaluation_jobs import CheckpointEvalWatch
 from pyromind_runtime.application.baseline_reports import build_baseline_document
@@ -31,12 +32,16 @@ from pyromind_runtime.application.versions import Versions
 from pyromind_runtime.domain.content import JsonObject
 from pyromind_runtime.domain.context import RequestContext
 from pyromind_runtime.domain.events import ProductEvent
-from pyromind_runtime.domain.preparation import PREPARATION_TOOLS, PreparationState
+from pyromind_runtime.domain.preparation import (
+    PREPARATION_TOOLS,
+    BaselineScore,
+    PreparationState,
+)
 from pyromind_runtime.domain.reward_bundle import RewardBundle
 from pyromind_runtime.domain.task_correlation import (
     TaskCorrelation,
 )
-from pyromind_runtime.domain.versions import SnapshotSource
+from pyromind_runtime.domain.versions import SnapshotResult, SnapshotSource
 from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     FileArtifactSnapshots,
 )
@@ -135,7 +140,10 @@ async def test_training_init_is_reported_before_a_train_draft_without_side_effec
         assert isinstance(init, dict) and isinstance(init["next_action"], str)
         assert init == (await read())["training_init"]
         assert init["status"] == "unverified"
+        assert "dataset_scan ROOT --preview" in init["next_action"]
         assert "stage_prediction_init" in init["next_action"]
+        assert "nonempty task_prompt" in init["next_action"]
+        assert 'max_model_len="auto"' in init["next_action"]
         assert "Never submit twice" in init["next_action"]
         assert "training_init" not in await read("get_task")
         assert runtime._store(scope).load_snapshot() == snapshot
@@ -160,6 +168,7 @@ async def test_training_init_is_reported_before_a_train_draft_without_side_effec
                 assert requirement and requirement["status"] == status
                 assert isinstance(requirement["next_action"], str)
                 assert "stage_prediction_init" not in requirement["next_action"]
+                assert "dataset_scan" not in requirement["next_action"]
         store.save(owner, update, expected_revision=before.revision)
         assert "training_init" not in await runtime.preparation_model_context(
             scope, ctx
@@ -171,6 +180,61 @@ async def test_training_init_is_reported_before_a_train_draft_without_side_effec
         assert isinstance(other["training_init"], dict)
         assert other["training_init"]["status"] == "unavailable"
         assert baseline.run_id not in str(other)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["first", "sft", "report", "rl", "restart", "restricted", "no_read"]
+)
+async def test_first_sft_plan_batches_only_authorized_references(tmp_path, mode):
+    profile = ECHOMIND_PRODUCT_PROFILE
+    context = RequestContext(
+        user_id="42", profile_id=profile.profile_id, x_cluster="test"
+    )
+    runtime = ConversationRuntime(tmp_path, FakeAdapter())
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id="draft",
+                workspace_root=str(tmp_path / "draft"),
+                user_id=context.user_id,
+                profile_id=profile.profile_id,
+                skill_allowlist=() if mode == "restricted" else profile.skill_allowlist,
+                tool_allowlist=() if mode == "no_read" else profile.tool_allowlist,
+            ),
+            context,
+        )
+        product = runtime._store("draft")
+        history = _restarted_plan(str(uuid4())).plan_history
+        baseline = history[0].baseline
+        assert baseline
+        report = mode == "report"
+        state = PreparationState(
+            baseline=baseline.model_copy(
+                update={
+                    "purpose": "evaluation_only" if report else "training_plan",
+                    "scoring": None,
+                }
+            ),
+            training_method="sft"
+            if mode == "sft"
+            else "rule_rl"
+            if mode == "rl"
+            else None,
+            plan_history=history if mode == "restart" else (),
+        )
+        for _ in range(2):
+            runtime._queue_verified_preparation(product, state, report_only=report)
+        (queued,) = [e for e in product.replay() if e.type == "task.queued"]
+        text, body = str(queued.payload["instruction"]).rsplit("\n", 1)
+        assert json.loads(body)["task_id"] == baseline.task_id
+        assert ("batch independent read calls" in text) == (mode in {"first", "sft"})
+        if mode in {"first", "sft"}:
+            assert "UI confirmation" in text
+            assert "references/plan.md" in text and "workflow-nodes.json" in text
+            assert "references/decision-rules.md" in text
+            assert "DatasetConfigBuilderVisionNode" in text
     finally:
         await runtime.close()
 
@@ -1781,3 +1845,504 @@ async def test_sft_iteration_init_requires_new_verified_studio_result(
         )
     finally:
         await runtime.close()
+
+
+@pytest.fixture
+async def signed_init_callback(preparation_setup, tmp_path, request):
+    database, owner, policy = preparation_setup
+    if getattr(request, "param", None):
+        owner = owner.model_copy(update={"profile_id": request.param})
+        database.initialize(owner)
+    scope = owner.conversation_id
+    context = RequestContext(
+        user_id=owner.user_id, profile_id=owner.profile_id, x_cluster="test"
+    )
+    run = str(uuid4())
+    output = f"/agent-runs/{scope}/baseline/{run}"
+    storage, digest = _review_init_files(output, run, "baseline_predictions")
+    read = storage.read.side_effect
+    receipt = dict(
+        task_id="4390",
+        run_id=run,
+        source_path="/workspace/val.jsonl",
+        purpose="training_plan",
+    )
+
+    def read_with_receipt(path):
+        if path == f"/agent-runs/{scope}/prepare-init.json":
+            return json.dumps(receipt).encode()
+        return read(path)
+
+    storage.read.side_effect = read_with_receipt
+    studio = AsyncMock(spec=ExternalTaskQueryPort)
+    studio.query.return_value = {"status": "Succeeded"}
+    adapter = FakeAdapter()
+    runtime = ConversationRuntime(
+        tmp_path / "conversations",
+        adapter,
+        preparation_store=database,
+        external_task_query=studio,
+        evaluation_storage_factory=lambda _: storage,
+    )
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=scope,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / "conversations" / scope),
+                preparation_policy=_single_main_policy(policy).model_copy(
+                    update={"baseline_required_for": ("measure",)}
+                ),
+                command_allowlist=("enqueue_task",),
+            ),
+            context,
+        )
+        product = runtime._store(scope)
+
+        async def deliver(status="Succeeded", kind="evaluation", *, task_id="4390"):
+            address = product.issue_task_correlation(
+                TaskCorrelation(
+                    conversation_id=scope,
+                    cluster="test",
+                    task_kind=kind,
+                    origin_run_id="init-turn",
+                )
+            )
+            await runtime.deliver_external_task_status(
+                scope,
+                task_id=task_id,
+                status=status,
+                correlation=address,
+                trusted_platform=True,
+            )
+
+        yield runtime, owner, adapter, deliver, receipt, digest
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.parametrize("signed_init_callback", ["echomind"], indirect=True)
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "live",
+        "failed_first",
+        "callback_first",
+        "suspended",
+        "changed_during_notify",
+        "blocked_notify",
+        "failed_registry",
+        "registry_changed",
+        "changed",
+        "owner",
+        "cluster",
+        "name",
+        "graph",
+        "other_run",
+        "signed",
+        "auto",
+        "not_saved",
+        "untracked",
+    ],
+)
+async def test_recovered_init_finishes_only_the_verified_wait(
+    signed_init_callback, inference_graph, monkeypatch, tmp_path, mode
+):
+    runtime, owner, adapter, deliver, receipt, _ = signed_init_callback
+    scope = owner.conversation_id
+    active = runtime._active[scope]
+    context = active.context
+    product = runtime._store(scope)
+    product.save_x_cluster("test")
+    registry = WorkflowExternalTaskRegistry(tmp_path / "registry")
+    monkeypatch.setattr(runtime, "_external_tasks", registry)
+    task_id = receipt["task_id"]
+    run = str(uuid4()) if mode == "other_run" else receipt["run_id"]
+    output = f"/agent-runs/{scope}/baseline/{run}"
+    graph = _init_graph(inference_graph, output, run)
+    reader = AsyncMock(return_value=graph)
+    monkeypatch.setattr(runtime, "_accepted_workflow_reader", reader)
+    query = runtime._external_task_query.query
+    query.return_value = {"name": graph["name"], "status": "Running"}
+
+    def record(kind, **payload):
+        product.append(
+            ProductEvent(
+                conversation_id=scope, run_id="init-turn", type=kind, payload=payload
+            )
+        )
+
+    record("status.changed", status="running")
+    validation = dict(operation_id="validation", name="validate_workflow_dsl")
+    record("operation.started", **validation)
+    record(
+        "operation.completed",
+        **validation,
+        details={
+            "valid": True,
+            "workflow_id": graph["id"],
+            "raw_response": {"data": {"workflow": graph}},
+        },
+    )
+    if mode != "untracked":
+        storage = runtime._evaluation_storage_factory(context)
+        read = storage.read.side_effect
+
+        def missing_report(path):
+            if path.endswith("/report.json"):
+                raise EvaluationStorageMissingError(path)
+            return read(path)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(storage.read, "side_effect", missing_report)
+            assert (await runtime.get_preparation(scope, context)).baseline is None
+        (initial,) = product.load_snapshot().external_tasks
+        assert initial.status == "running" and not initial.resume_auto_run
+        assert initial.run_id == "init-turn"
+    record("status.changed", status="idle")
+    if mode == "name":
+        record("external_task.updated", task_id=task_id, workflow_name="different")
+    if mode == "auto":
+        record("external_task.updated", task_id=task_id, resume_auto_run=True)
+    if mode == "signed":
+        address = product.issue_task_correlation(
+            TaskCorrelation(
+                conversation_id=scope,
+                cluster="test",
+                task_kind="evaluation",
+                origin_run_id="init-turn",
+            )
+        )
+        record(
+            "external_task.updated",
+            task_id=task_id,
+            correlation=address.model_dump(mode="json"),
+        )
+    if mode == "graph":
+        reader.return_value = {**graph, "edges": []}
+    if mode == "not_saved":
+        monkeypatch.setattr(
+            runtime._preparations.store, "save", Mock(side_effect=ValueError)
+        )
+    if mode == "suspended":
+        record("execution.policy.updated", automatic_turns_suspended=True)
+    if mode == "failed_registry":
+        monkeypatch.setattr(registry, "update_status", Mock(side_effect=OSError))
+    if mode in {"changed_during_notify", "blocked_notify"}:
+        notify = adapter.notify_external_task
+
+        async def notify_and_rebind(*args):
+            if mode == "blocked_notify":
+                if not args[1].trigger_turn:
+                    await asyncio.Event().wait()
+                return await notify(*args)
+            result = await notify(*args)
+            record(
+                "external_task.updated", task_id=task_id, status="succeeded", attempt=2
+            )
+            return result
+
+        monkeypatch.setattr(adapter, "notify_external_task", notify_and_rebind)
+
+    async def finish_query(*args):
+        if mode == "changed":
+            record("external_task.updated", task_id=task_id, attempt=2)
+        if mode == "owner":
+            monkeypatch.setattr(registry, "owner", lambda _: "someone-else")
+        if mode == "cluster":
+            product.save_x_cluster("other")
+        if mode == "failed_first":
+            record("external_task.completed", task_id=task_id, status="failed")
+        if mode == "registry_changed":
+            registry.update_status(scope, task_id, "failed")
+        if mode == "callback_first":
+            query.side_effect = None
+            query.return_value = {"name": graph["name"], "status": "Succeeded"}
+            await runtime.deliver_external_task_status(
+                scope, task_id=task_id, status="succeeded", trusted_platform=True
+            )
+        return {"name": graph["name"], "status": "Succeeded"}
+
+    query.side_effect = finish_query
+    reconcile = AsyncMock(wraps=runtime.reconcile_versions)
+    monkeypatch.setattr(runtime, "reconcile_versions", reconcile)
+    async with asyncio.timeout(5), active.notification_resume_lock:
+        view = await runtime.get_preparation(scope, context)
+        if mode in {"graph", "not_saved"}:
+            assert view.baseline is None
+        else:
+            assert view.baseline and view.baseline.status == "completed"
+        tasks = product.load_snapshot().external_tasks
+        if mode == "untracked":
+            assert not tasks
+            return
+        (task,) = tasks
+        if mode not in {
+            "live",
+            "callback_first",
+            "suspended",
+            "changed_during_notify",
+            "blocked_notify",
+            "failed_registry",
+        }:
+            assert task.status == ("failed" if mode == "failed_first" else "running")
+            assert not adapter.external_task_notifications
+            assert not any(
+                e.event_id == f"external-task:{task_id}:terminal"
+                for e in product.replay()
+            )
+            return
+        assert task.status == "succeeded"
+        assert not task.resume_pending and not task.resume_auto_run
+        resolved = registry.resolve(scope, task_id)
+        if mode != "failed_registry":
+            assert resolved and resolved["status"] == "succeeded"
+        if mode == "suspended":
+            await runtime._resume_notifications(active, product)
+            assert not adapter.external_task_notifications
+            return
+        if mode == "changed_during_notify":
+            assert task.attempt == 2
+        if mode != "callback_first":
+            assert query.await_count == 2
+            reconcile.assert_not_awaited()
+        await runtime._resume_notifications(active, product)
+        await runtime.deliver_external_task_status(
+            scope, task_id=task_id, status="succeeded", trusted_platform=True
+        )
+        if mode == "live":
+            await deliver(kind="workflow_run")
+        await runtime.get_preparation(scope, context)
+        await runtime._resume_notifications(active, product)
+    assert [
+        (n.task_id, n.trigger_turn) for _, n, _ in adapter.external_task_notifications
+    ] == ([] if mode == "blocked_notify" else [(task_id, False)]) + [
+        (f"preparation-evidence:{run}", True)
+    ]
+    assert (
+        len([e for e in product.replay() if e.type == "external_task.completed"]) == 1
+    )
+    assert not any(":continuation:" in e.event_id for e in product.replay())
+
+
+@pytest.mark.parametrize(
+    "mode", ["live", "suspended", "during_read", "declined", "changed"]
+)
+async def test_signed_init_dispatches_only_verified_evidence(
+    signed_init_callback, mode, monkeypatch
+):
+    runtime, owner, adapter, deliver, receipt, digest = signed_init_callback
+    scope = owner.conversation_id
+    product = runtime._store(scope)
+    active = runtime._active[scope]
+
+    def suspend(value):
+        product.append(
+            ProductEvent(
+                conversation_id=scope,
+                type="execution.policy.updated",
+                payload={"automatic_turns_suspended": value},
+            )
+        )
+
+    async with active.notification_resume_lock:
+        if mode == "suspended":
+            suspend(True)
+        await deliver()
+        await deliver()
+        if mode == "suspended":
+            await runtime._resume_notifications(active, product)
+            assert product.load_snapshot().external_tasks[0].resume_pending
+            assert not adapter.external_task_notifications
+            suspend(False)
+        if mode == "during_read":
+            refresh = runtime.get_preparation
+
+            async def pause_on_read(*args):
+                suspend(True)
+                return await refresh(*args)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(runtime, "get_preparation", pause_on_read)
+                await runtime._resume_notifications(active, product)
+            assert product.load_snapshot().external_tasks[0].resume_pending
+            assert not adapter.external_task_notifications
+            suspend(False)
+        if mode == "declined":
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    adapter,
+                    "notify_external_task",
+                    AsyncMock(return_value={"accepted": False}),
+                )
+                await runtime._resume_notifications(active, product)
+                assert product.load_snapshot().external_tasks[0].resume_pending
+        if mode == "changed":
+            product.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    type="status.changed",
+                    run_id="later-user-turn",
+                    payload={"status": "running"},
+                )
+            )
+        await runtime._resume_notifications(active, product)
+        if mode == "changed":
+            assert not any(
+                n.trigger_turn for _, n, _ in adapter.external_task_notifications
+            )
+            product.append(
+                ProductEvent(
+                    conversation_id=scope,
+                    type="status.changed",
+                    run_id="later-user-turn",
+                    payload={"status": "idle"},
+                )
+            )
+        await runtime._resume_notifications(active, product)
+        await runtime.get_preparation(scope, active.context)
+        await runtime._resume_notifications(active, product)
+    notifications = [n for _, n, _ in adapter.external_task_notifications]
+    assert [(n.task_id, n.trigger_turn) for n in notifications] == [
+        ("4390", False),
+        (f"preparation-evidence:{receipt['run_id']}", True),
+    ]
+    assert digest in notifications[-1].hidden_text
+    assert "Respect the latest user constraints" in notifications[-1].hidden_text
+    assert "Only the user can start the saved plan" in notifications[-1].hidden_text
+    assert not product.load_snapshot().external_tasks[0].resume_pending
+    assert not product.load_snapshot().experiment_queue
+    assert not any(":continuation:" in e.event_id for e in product.replay())
+
+
+async def test_signed_score_resumes_without_a_runtime_chat_notice(
+    signed_init_callback, preparation_setup
+):
+    runtime, owner, adapter, deliver, _, _ = signed_init_callback
+    database, _, _ = preparation_setup
+    scope = owner.conversation_id
+    product = runtime._store(scope)
+    active = runtime._active[scope]
+    async with active.notification_resume_lock:
+        await deliver()
+        await runtime._resume_notifications(active, product)
+        state = database.get(owner)
+        baseline = state.baseline
+        assert baseline and baseline.task_id == "4390"
+        # A preparation refresh can persist a verified score before its callback.
+        reward = RewardBundle(
+            approval_id="approved",
+            manifest_digest="b" * 64,
+            snapshot=SnapshotResult(storage_ref="/rewards/frozen"),
+            cluster=baseline.cluster,
+        )
+        score = BaselineScore(
+            task_id="4391",
+            run_id=str(uuid4()),
+            status="completed",
+            output_dir=baseline.output_dir + "/scores",
+            reward_directory=reward.snapshot.storage_ref,
+            reward_manifest_sha256=reward.manifest_digest,
+        )
+        database.save(
+            owner,
+            state.model_copy(
+                update={
+                    "approved_reward": reward,
+                    "baseline": baseline.model_copy(update={"scoring": score}),
+                }
+            ),
+            state.revision,
+        )
+        await deliver(task_id="4391")
+        await runtime._resume_notifications(active, product)
+    notifications = [n for _, n, _ in adapter.external_task_notifications]
+    assert [(n.task_id, n.trigger_turn) for n in notifications[-2:]] == [
+        ("4391", False),
+        (f"preparation-evidence:{score.run_id}", True),
+    ]
+    assert not any(":continuation:" in e.event_id for e in product.replay())
+
+
+@pytest.mark.parametrize(
+    "mode", ["dataset", "missing", "report", "failed", "stopped", "timeout"]
+)
+async def test_signed_init_keeps_unrelated_or_unverified_callback(
+    signed_init_callback, mode, monkeypatch
+):
+    runtime, owner, adapter, deliver, receipt, _ = signed_init_callback
+    scope = owner.conversation_id
+    product = runtime._store(scope)
+    active = runtime._active[scope]
+    if mode == "timeout":
+        monkeypatch.setattr(
+            runtime, "get_preparation", AsyncMock(side_effect=TimeoutError)
+        )
+    if mode == "missing":
+        receipt.clear()
+    if mode == "report":
+        receipt["purpose"] = "evaluation_only"
+    async with active.notification_resume_lock:
+        await deliver(
+            status=mode if mode in {"failed", "stopped"} else "Succeeded",
+            kind="data_preparation" if mode == "dataset" else "evaluation",
+        )
+        await runtime._resume_notifications(active, product)
+    assert [
+        (n.task_id, n.trigger_turn) for _, n, _ in adapter.external_task_notifications
+    ] == [("4390", True)]
+    assert not product.load_snapshot().experiment_queue
+
+
+@pytest.mark.parametrize("released", [False, True])
+async def test_signed_init_callback_wakes_once_without_an_overview_read(
+    signed_init_callback, released
+):
+    runtime, owner, adapter, deliver, receipt, _ = signed_init_callback
+    scope = owner.conversation_id
+    context = runtime._active[scope].context
+    if released:
+        assert await runtime._release(scope, reason="test")
+    await deliver()
+    await deliver()
+    if released:
+        assert not adapter.external_task_notifications
+        await runtime._ensure_active(scope, context)
+    async with asyncio.timeout(5):
+        while len(adapter.external_task_notifications) < 2:
+            await asyncio.sleep(0.01)
+    active = runtime._active[scope]
+    async with active.notification_resume_lock:
+        await runtime._resume_notifications(active, runtime._store(scope))
+    assert [
+        n.task_id for _, n, _ in adapter.external_task_notifications if n.trigger_turn
+    ] == [f"preparation-evidence:{receipt['run_id']}"]
+
+
+def test_parallel_evidence_is_opt_in_ordered_and_propagates_failures():
+    from threading import Barrier
+
+    from pyromind_runtime.application.preparation_baseline import _read_evidence
+
+    gate = Barrier(3, timeout=4)
+    calls = []
+
+    class Reader:
+        parallel_evaluation_io = False
+
+        def read(self, path: str) -> bytes:
+            calls.append(path)
+            if self.parallel_evaluation_io:
+                gate.wait()
+            if path == "missing":
+                raise FileNotFoundError(path)
+            return path.encode()
+
+    reader = Reader()
+    assert _read_evidence(reader, "b", "a") == [b"b", b"a"]
+    assert calls == ["b", "a"]
+    reader.parallel_evaluation_io = True
+    assert _read_evidence(reader, "c", "b", "a") == [b"c", b"b", b"a"]
+    with pytest.raises(FileNotFoundError, match="missing"):
+        _read_evidence(reader, "c", "missing", "a")

@@ -641,6 +641,34 @@ class CheckpointEvaluations:
                 return True
         return any(row["status"] not in {"completed", "failed"} for row in rows)
 
+    def has_managed_success_event(self, key: str) -> bool:
+        """A task-level notification is a polling hint, never proof of a result."""
+        uri = self.path.absolute().as_uri() + "?mode=ro"
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
+                row = db.execute(
+                    """
+                    SELECT 1 FROM eval_attempt a
+                    JOIN eval_watch w USING (
+                        owner,conversation,project,route,training_run
+                    )
+                    JOIN eval_event e ON e.route=a.route AND e.workflow_id IN (
+                        a.workflow_id, CAST(json_extract(a.receipt,'$.task_id') AS TEXT)
+                    )
+                    WHERE a.id=? AND a.kind='checkpoint'
+                      AND json_extract(w.config,'$.managed')=1
+                      AND json_extract(w.config,'$.node_id')=a.node
+                      AND e.node IS NULL
+                      AND json_extract(e.payload,'$.status')='Succeeded'
+                    LIMIT 1
+                    """,
+                    (key,),
+                ).fetchone()
+        except sqlite3.OperationalError:
+            # Never delay a status GET while this optional lookup is locked.
+            return False
+        return row is not None
+
     def add_event(
         self,
         *,

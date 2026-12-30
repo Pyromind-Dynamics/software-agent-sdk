@@ -21,6 +21,13 @@ async def run_worker(url: str, token: str, *, idle_interval: float = 5) -> None:
                     f"{url.rstrip('/')}/internal/task-monitor/check",
                     headers={"x-task-monitor-token": token},
                 )
+                if response.status_code == 403 and response.json() == {
+                    "detail": "Invalid task monitor credential"
+                }:
+                    # The token belongs to one server lifetime. Only the
+                    # supervisor can launch a worker with a replacement.
+                    logger.warning("Task monitor credential expired; exiting")
+                    return
                 response.raise_for_status()
                 if response.json().get("checked", 0) > 0:
                     continue

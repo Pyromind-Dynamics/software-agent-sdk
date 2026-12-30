@@ -27,7 +27,11 @@ from pydantic import (
 )
 
 from pyromind_common.platform.paths import to_agent_storage_path, to_storage_api_path
-from pyromind_common.platform.token_budget import InitImageBatch, check_token_budget
+from pyromind_common.platform.token_budget import (
+    InitImageBatch,
+    check_token_budget,
+    plan_token_budget,
+)
 from pyromind_common.platform.workflow_replay import render_workflow_template
 
 
@@ -595,6 +599,7 @@ def build_inference_dsl(
     files: _InferenceFiles,
     *,
     init_batch: InitImageBatch | None = None,
+    auto_context: bool = False,
 ) -> str:
     options = definition["inference"]
     config = EvaluationConfig.model_validate(definition["evaluation_config"])
@@ -608,16 +613,51 @@ def build_inference_dsl(
         else None
     )
     dataset = Path(to_agent_storage_path(definition["input_path"]))
-    measured = check_token_budget(
-        stage="Init" if config.mode == "baseline_predictions" else "Eval",
-        model=to_agent_storage_path(processor_model) if processor_model else "",
-        datasets={dataset: config.generation.limit},
-        fields=definition["dataset_config"],
-        capacity=options.get("max_model_len"),
-        reserve=config.generation.max_tokens,
-        instruction=config.task_prompt or "",
-        init_batch=init_batch,
-    )
+    model = to_agent_storage_path(processor_model) if processor_model else ""
+    generation = config.generation
+    if auto_context:
+        if (
+            config.mode != "baseline_predictions"
+            or options.get("max_model_len") is not None
+        ):
+            raise ValueError(
+                "Automatic sizing requires a new prediction Init without a fixed window"
+            )
+        # The planner scans the same frozen inputs as the length check, including
+        # the combined image/text peak. Never use estimates as measured evidence.
+        budget = plan_token_budget(
+            stage="Init",
+            model=model,
+            datasets={dataset: generation.limit},
+            fields=definition["dataset_config"],
+            reserve=generation.max_tokens,
+            instruction=config.task_prompt or "",
+            chat_template_kwargs=(
+                generation.chat_template_kwargs.model_dump()
+                if generation.chat_template_kwargs is not None
+                else None
+            ),
+            _init_batch=init_batch,
+        )
+        capacity = budget["suggested"].get("max_model_len")
+        if not capacity:
+            raise ValueError(
+                f"Init requires {budget['required_context']} tokens, "
+                f"model limit is {budget['model_limit']}. Check token budgets."
+            )
+        options["max_model_len"] = capacity
+        measured = budget["input_tokens"] if budget["source"] == "measured" else None
+    else:
+        measured = check_token_budget(
+            stage="Init" if config.mode == "baseline_predictions" else "Eval",
+            model=model,
+            datasets={dataset: generation.limit},
+            fields=definition["dataset_config"],
+            capacity=options.get("max_model_len"),
+            reserve=generation.max_tokens,
+            instruction=config.task_prompt or "",
+            init_batch=init_batch,
+        )
     if measured is not None:
         definition["measured_input_tokens"] = measured
     output = to_agent_storage_path(output_dir, field="output_dir")

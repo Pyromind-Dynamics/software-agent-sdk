@@ -122,8 +122,10 @@ export class ExecutionCatalog {
         const terms = q.split(/[\s,，]+/).filter(Boolean);
         const found = names.includes(q) ? [q] : names.filter(name =>
           terms.some(t => (name + " " + optional[name]).toLowerCase().includes(t)));
-        const matches = q === "*" ? [] : found.slice(0, 4);
-        const add = matches.filter(name => !this.loaded.has(name));
+        // A primary tool can already be callable but absent from the optional catalog.
+        const active = pi.getActiveTools().filter(name => name !== "tool_search" && terms.includes(name));
+        const matches = q === "*" ? [] : [...new Set([...found.slice(0, 4), ...active.slice(0, 4)])];
+        const add = matches.filter(name => this.available.has(name) && !this.loaded.has(name));
         if (add.length) {
           pi.setActiveTools([...new Set([...pi.getActiveTools(), ...add])]);
           for (const name of add) this.loaded.add(name);

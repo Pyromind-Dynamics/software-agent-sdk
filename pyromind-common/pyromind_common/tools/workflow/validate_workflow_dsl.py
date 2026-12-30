@@ -253,7 +253,8 @@ and validate again after editing. For transport failures, stop when retryable=fa
 and do not use terminal commands to probe credentials.
 For an explicitly requested debug run set test_mode=true. Validation consumes no
 debug attempts. For SDK submission pass validated_workflow_path unchanged to
-submit_validated_workflow. Do not open or edit this receipt.
+submit_validated_workflow or its first prediction Init wrapper
+submit_prediction_init. Do not open or edit this receipt.
 """
 
 
@@ -305,8 +306,18 @@ class ValidateWorkflowDslExecutor(ToolExecutor):
                 text=str(exc),
                 is_error=True,
             )
+        return self._validate_structure(action, dsl, headers)
+
+    def _validate_structure(
+        self,
+        action: ValidateWorkflowDslAction,
+        dsl: str,
+        headers: Mapping[str, str],
+        client: httpx.Client | None = None,
+    ) -> ValidateWorkflowDslObservation:
         try:
-            response = httpx.post(
+            post = client.post if client is not None else httpx.post
+            response = post(
                 platform_portal_url(self._endpoint_url, headers),
                 headers=platform_headers(headers),
                 json={"name": action.name, "dsl": dsl},
@@ -552,8 +563,53 @@ def _grpo_issues(workflow: dict[str, Any]) -> list[WorkflowValidationIssue]:
 
     issues = []
     for node_id, data in nodes.items():
+        if data.get("nodeType") == "ModelValidateGRPODataloaderNode":
+            if any(
+                isinstance(item, dict) and item.get("execution_mode") == "test"
+                for item in workflow.get("execution_argos") or []
+            ):
+                issues.append(
+                    WorkflowValidationIssue(
+                        code="GRPO_READER_TEST_MODE",
+                        level="warning",
+                        node_id=str(node_id),
+                        message=(
+                            "Test mode can succeed with validated_rows=0. Do not "
+                            "retry it for real samples. Only if separately authorized, "
+                            "validate a reader-only graph with a small positive limit, "
+                            "test_mode=False and use the session workflow_run. "
+                            "Never switch a debug request to a real run."
+                        ),
+                    )
+                )
+            continue
         if data.get("nodeType") != "ModelTrainGRPONode":
             continue
+        # Optional in the DSL schema, but Studio training images can still
+        # initialize W&B at the first step. Never inject a tracking service.
+        if (
+            (node_id, "wandb_config") not in sources
+            and not (data.get("config") or {}).get("wandb_config")
+            and not any(
+                isinstance(arg, dict) and arg.get("execution_mode") == "test"
+                for arg in workflow.get("execution_argos") or []
+            )
+        ):
+            issues.append(
+                WorkflowValidationIssue(
+                    code="GRPO_TRACKING_UNBOUND",
+                    level="warning",
+                    node_id=str(node_id),
+                    message=(
+                        "GRPO may start W&B even without a wandb_config edge and "
+                        "fail before step 1. For Studio training, connect "
+                        "PyroMindWandbConfigBuilderNode.wandb_config with a "
+                        "wandb_project and wandb_api_key='Auto-fill' before "
+                        "registering Watch, unless tracking is explicitly disabled. "
+                        "Do not ask for a key."
+                    ),
+                )
+            )
         dataset = sources.get((node_id, "dataset_config"))
         if dataset is not None and missing_vision_collator(dataset):
             issues.append(
@@ -640,10 +696,13 @@ def _observation_from_payload(
     if errors:
         valid = False
     if valid is True and isinstance(workflow, dict):
-        grpo_issues = _grpo_issues(workflow)
-        if grpo_issues:
+        for issue in _grpo_issues(workflow):
+            if issue.level == "warning":
+                warnings.append(issue)
+            else:
+                errors.append(issue)
+        if errors:
             valid = False
-            errors.extend(grpo_issues)
             payload = {
                 **payload,
                 "data": {

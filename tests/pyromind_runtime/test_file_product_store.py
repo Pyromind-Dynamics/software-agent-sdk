@@ -522,6 +522,47 @@ def test_append_deduplicates_within_the_trailing_window(
     assert snapshot.through_seq == 1
 
 
+def test_stream_reuses_admission_ids_until_another_writer_appends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _store(tmp_path)
+    store.append(_status_event("initial", "running"))
+    first = _status_event("a", "paused").model_copy(update={"source_event_id": "one"})
+    persisted, _ = store.append(first)
+    limits = []
+    read = store._load_events_tail
+
+    def track(limit: int):
+        limits.append(limit)
+        return read(limit)
+
+    monkeypatch.setattr(store, "_load_events_tail", track)
+    store.append(_status_event("b", "running"))
+    assert limits == [1]
+    duplicate, snap = store.append(first.model_copy(update={"event_id": "other"}))
+    assert duplicate == persisted
+    assert snap.through_seq == 3
+    store.append(_status_event("c", "paused"))
+    external = FileProductStore(store.conversation_dir)
+    prior, _ = external.append(_status_event("d", "running"))
+    external.append(_status_event("e", "paused"))
+    saved, snap = store.append(_status_event("d", "running"))
+    assert saved == prior
+    assert snap.through_seq == 6
+    assert snap.status == "paused"
+
+
+def test_append_window_recovers_truncation_after_fast_append(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    for i in range(5):
+        store.append(_status_event(str(i), "running"))
+    with store.events_path.open("ab") as stream:
+        stream.write(b'{"partial"')
+    persisted, _ = store.append(_status_event("next", "paused"))
+    assert persisted.seq == 6
+    assert store.replay()[-1] == persisted
+
+
 def test_append_falls_back_when_the_log_outruns_the_watermark(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.append(_status_event("event-1", "running"))

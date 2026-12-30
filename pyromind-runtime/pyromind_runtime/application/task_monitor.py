@@ -6,6 +6,7 @@ import random
 import time
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
 from pathlib import Path
 
 from pyromind_runtime.domain.snapshot import ExternalTaskState
@@ -37,6 +38,8 @@ _PLATFORM_KINDS = frozenset(
     }
 )
 _TERMINAL = frozenset({"succeeded", "failed", "terminated", "stopped"})
+_DEFAULT_FIRST_DELAY = 60
+_EARLY_EVAL_DELAY = 20
 
 
 class TaskMonitor:
@@ -48,7 +51,7 @@ class TaskMonitor:
         query: TaskStatusQuery,
         host: TaskMonitorHost,
         *,
-        first_delay: float = 60,
+        first_delay: float = _DEFAULT_FIRST_DELAY,
         interval: float = 180,
         query_timeout: float = 30,
         clock: Callable[[], float] = time.time,
@@ -70,18 +73,54 @@ class TaskMonitor:
     def tracks(task: ExternalTaskState) -> bool:
         return task.kind in _PLATFORM_KINDS and task.status not in _TERMINAL
 
-    def register(self, conversation_id: str, task: ExternalTaskState) -> None:
+    def _early_eval_start(
+        self, conversation_id: str, task: ExternalTaskState
+    ) -> float | None:
+        # Standalone signed evaluation callbacks can be short rescoring jobs.
+        # Only advance a status read. Delivery still verifies the signature.
+        ref = task.correlation
+        if not (
+            self.first_delay == _DEFAULT_FIRST_DELAY
+            and task.kind == "data_preparation"
+            and task.status in {"pending", "running"}
+            and task.resume_auto_run
+            and task.graph_run_id is None
+            and task.attempt is None
+            and ref
+            and ref.signature
+            and ref.type == "main"
+            and ref.task_kind == "evaluation"
+            and ref.execution is None
+            and ref.conversation_id == conversation_id
+            and ref.cluster
+            and ref.cluster == task.x_cluster
+            and ref.origin_run_id
+            and ref.origin_run_id == task.run_id
+        ):
+            return None
+        try:
+            submitted = datetime.fromisoformat(task.submitted_at)
+            return submitted.timestamp() if submitted.tzinfo else None
+        except (ValueError, OSError, OverflowError):
+            return None
+
+    def register(
+        self, conversation_id: str, task: ExternalTaskState, *, recovered: bool = False
+    ) -> None:
         if self.tracks(task):
-            self.store.register(
-                conversation_id, task.task_id, self.clock() + self.first_delay
-            )
+            now = self.clock()
+            due = now + self.first_delay
+            start = None if recovered else self._early_eval_start(conversation_id, task)
+            if start is not None and start <= now < start + _EARLY_EVAL_DELAY:
+                due = start + _EARLY_EVAL_DELAY
+            self.store.register(conversation_id, task.task_id, due)
 
     def recover(self, root: Path) -> None:
         for path in root.glob("*/product/snapshot.json"):
             try:
                 snapshot = FileProductStore(path.parent.parent).load_snapshot()
                 for task in snapshot.external_tasks:
-                    self.register(snapshot.conversation_id, task)
+                    self.register(snapshot.conversation_id, task, recovered=True)
             except (OSError, ProductStoreError):
                 logger.warning("Could not recover task monitoring for %s", path.parent)
 
@@ -224,7 +263,18 @@ class TaskMonitor:
                     1000 * (time.monotonic() - start),
                 )
             else:
-                self.store.postpone(claimed, self.clock() + self.interval, 0)
+                now = self.clock()
+                due = now + self.interval
+                # An extra read must not push the regular first check out by
+                # a full interval. This includes a successful retry. Failed
+                # requests are still scheduled by the normal backoff path.
+                submitted = self._early_eval_start(claimed.conversation_id, task)
+                if (
+                    submitted is not None
+                    and _EARLY_EVAL_DELAY <= now - submitted < self.first_delay
+                ):
+                    due = submitted + self.first_delay
+                self.store.postpone(claimed, due, 0)
             return int(queried)
         except asyncio.CancelledError:
             self.store.postpone(claimed, self.clock(), claimed.failures)

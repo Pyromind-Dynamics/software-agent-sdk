@@ -630,10 +630,12 @@ def _operation_observation(
         if not isinstance(command, str):
             return None
         source = command[:8192] + "\n" + command[-8192:]
-        if re.search(r"\bsubmit_(?:validated_)?workflow\s*\(", source):
+        if re.search(
+            r"\bsubmit_(?:(?:validated_)?workflow|prediction_init)\s*\(", source
+        ):
             if re.search(
                 r"\b(?:submit_init|stage_init)\.py\b|/init/|\bprepare-init\.json\b|"
-                r"\bstage_prediction_init\b|\bPYROMIND_PREPARATION_CONVERSATION_ID\b",
+                r"\b(?:stage|submit)_prediction_init\b|\bPYROMIND_PREPARATION_CONVERSATION_ID\b",
                 source,
             ):
                 stage = "init"

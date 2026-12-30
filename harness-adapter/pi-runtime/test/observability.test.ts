@@ -388,6 +388,7 @@ test("EchoMind workflow actions are bounded and report their own stage", async (
     ["sdk_query", {operation:"iteration_baseline"}, "Reward · Check Baseline Binding"],
     ["sdk_query", {operation:"checkpoint_status"}, "Eval · Check Checkpoint Progress"],
     ["terminal", {command:"stage_prediction_init(credential)"}, "Init · Build Evaluation Workflow"],
+    ["terminal", {command:"submit_prediction_init(receipt, declaration)"}, "Init · Submit Platform Workflow"],
     ["get_available_gpu", {purpose:"eval"}, "Eval · Check GPU Availability"],
     ["get_available_gpu", {purpose:"evaluation"}, "Eval · Check GPU Availability"],
     ["run_checkpoint_eval", {operation:"watch"}, "Eval · Register Checkpoint Watch"],

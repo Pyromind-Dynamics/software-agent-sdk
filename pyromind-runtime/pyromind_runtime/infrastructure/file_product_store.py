@@ -274,6 +274,10 @@ class FileProductStore:
         self._thread_lock = threading.RLock()
         self._lock_depth = threading.local()
         self._projector = SnapshotProjector()
+        self._append_stamp: tuple[int, ...] | None = None
+        self._recent_ids: deque[tuple[str, tuple[str, str] | None]] = deque(
+            maxlen=_TAIL_WINDOW
+        )
 
     @asynccontextmanager
     async def lock_chat_creation(self):
@@ -419,6 +423,25 @@ class FileProductStore:
                 path.parent.mkdir(mode=_DIR_MODE, exist_ok=True)
                 self._atomic_write(path, correlation.context_json())
         return correlation.model_copy(update={"signature": signature})
+
+    def issued_evaluation_address(self, run_id: str, cluster: str) -> str | None:
+        """Find an issued evaluation address without creating one."""
+        context = TaskCorrelation(
+            conversation_id=self._load_metadata().conversation_id,
+            task_kind="evaluation",
+            origin_run_id=run_id,
+            cluster=cluster,
+        )
+        path = self.directory / "task-correlations" / context.context_id()
+        try:
+            if json.loads(path.read_bytes()) != json.loads(context.context_json()):
+                return None
+            key = self._task_correlation_key_path().read_text()
+        except FileNotFoundError:
+            return None
+        return context.model_copy(
+            update={"signature": self._task_signature(context, key)}
+        ).to_out_id()
 
     def training_out_ids(
         self, execution: ProjectTaskReference, cluster: str
@@ -942,7 +965,7 @@ class FileProductStore:
             metadata = self._load_metadata()
             if event.conversation_id != metadata.conversation_id:
                 raise ValueError("event belongs to another conversation")
-            window = self._load_events_tail(_TAIL_WINDOW)
+            window = self._admission_window(event, metadata.last_sequence)
             if window:
                 snapshot = self._read_snapshot(metadata)
                 if (
@@ -953,6 +976,37 @@ class FileProductStore:
                     return self._append_within_window(metadata, snapshot, window, event)
             return self._append_from_full_log(metadata, event)
 
+    def _log_stamp(self, sequence: int) -> tuple[int, ...]:
+        info = self.events_path.stat()
+        return (
+            sequence,
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def _admission_window(
+        self, event: ProductEvent, sequence: int
+    ) -> list[ProductEvent] | None:
+        # Under the store lock, a successful append can rule out a duplicate
+        # on the next write. Keep only identities, never messages or tool data.
+        stamp, self._append_stamp = self._append_stamp, None
+        if stamp is not None and stamp == self._log_stamp(sequence):
+            source = self._source_identity(event)
+            if not any(
+                key == event.event_id or (source is not None and source == prior)
+                for key, prior in self._recent_ids
+            ):
+                return self._load_events_tail(1)
+        window = self._load_events_tail(_TAIL_WINDOW)
+        self._recent_ids.clear()
+        self._recent_ids.extend(
+            (item.event_id, self._source_identity(item)) for item in window or ()
+        )
+        return window
+
     def _append_within_window(
         self,
         metadata: _Metadata,
@@ -962,9 +1016,9 @@ class FileProductStore:
     ) -> tuple[ProductEvent, ConversationSnapshot]:
         """Admit an event using only the trailing window of the log.
 
-        Sound because the caller verified that the window ends exactly at
-        ``metadata.last_sequence`` and that the snapshot already covers it, so
-        no record outside the window can influence admission or projection.
+        The caller checks the latest sequence and snapshot. A one-record
+        window is sufficient when the identity check already ruled out a
+        duplicate in the full trailing window.
         """
         duplicate = self._find_duplicate(window, event)
         if duplicate is not None:
@@ -986,7 +1040,13 @@ class FileProductStore:
             return self._append_from_full_log(metadata, event)
         if event.event_id.startswith("execution-notice:"):
             return self._append_from_full_log(metadata, event)
-        return self._commit(metadata, snapshot, event, metadata.last_sequence + 1)
+        result = self._commit(metadata, snapshot, event, metadata.last_sequence + 1)
+        self._recent_ids.append((event.event_id, self._source_identity(event)))
+        try:
+            self._append_stamp = self._log_stamp(metadata.last_sequence + 1)
+        except OSError:
+            self._append_stamp = None
+        return result
 
     def _append_from_full_log(
         self, metadata: _Metadata, event: ProductEvent

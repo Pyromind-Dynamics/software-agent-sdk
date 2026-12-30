@@ -658,6 +658,11 @@ export async function createPiSession(
                 "Set continue=false for a completed request, a submitted job awaiting its callback, " +
                 "execution already queued by Runtime, a user stop, or a concrete blocker that " +
                 "requires unavailable information, credentials or expanded authorization. " +
+                (params.project_dialogue === true && granted?.includes("run_checkpoint_eval")
+                  ? "A managed checkpoint Watch progressing in the background is queued work. " +
+                    "Do not continue solely to poll checkpoint_status or repeat a progress update. " +
+                    "Target missing training artifacts, failures or independent requests directly. "
+                  : "") +
                 "A timed-out submission has an unknown creation result. First reconcile the " +
                 "original submission using its workflow and execution context. A new attempt " +
                 "requires evidence that the original was not created or has terminated; " +

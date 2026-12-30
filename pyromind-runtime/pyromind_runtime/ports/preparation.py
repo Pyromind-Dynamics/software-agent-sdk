@@ -95,6 +95,15 @@ class PreparationStore(Protocol):
 
 
 @runtime_checkable
+class PreparationSnapshotReader(Protocol):
+    def read_preparation_snapshot(
+        self, owner: PlanOwner
+    ) -> tuple[PreparationState, ProjectView | None, ProjectIdentity | None]:
+        """Read the preparation and its optional project in one database view."""
+        ...
+
+
+@runtime_checkable
 class ResourceMediaReader(Protocol):
     def read_media(self, path: str, context: RequestContext) -> tuple[bytes, str]:
         """Read a bounded raster preview with current request credentials."""

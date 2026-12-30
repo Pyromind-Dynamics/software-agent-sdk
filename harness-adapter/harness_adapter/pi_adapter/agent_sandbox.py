@@ -44,6 +44,7 @@ from harness_adapter.pi_adapter.fixed_actor import (
     prepare_actor_workspace,
 )
 from harness_adapter.pi_adapter.fixed_actor_resources import (
+    actor_sdk_archive,
     actor_sdk_directory,
     actor_sdk_version,
     prepare_actor_sdk,
@@ -317,13 +318,18 @@ def _sdk_version() -> str:
 def _prepare_sdk(workspace: AgentWorkspace, cluster: str, revision: str) -> str:
     directory = actor_sdk_directory(revision)
     root = shlex.quote(directory)
+    archive = actor_sdk_archive(workspace.storage_path, revision)
     probe = workspace.checked_command(
         "if ! test -x /opt/pyromind/sdk-venv/bin/python; then echo bootstrap; "
         f"elif test -f {root}/.ready && test -f {root}/bin/python "
-        f"&& test -x {root}/bin/python; then echo ready; else echo activate; fi"
+        f"&& test -x {root}/bin/python; then echo ready; "
+        f"elif test -f {shlex.quote(str(archive))}; then echo cached; "
+        "else echo activate; fi"
     ).strip()
     if probe == "ready":
         return f"{directory}/bin/python"
+    if probe == "cached":
+        return prepare_actor_sdk(workspace, cached_archive=archive)
     if probe == "activate":
         return prepare_actor_sdk(workspace)
     if probe != "bootstrap":

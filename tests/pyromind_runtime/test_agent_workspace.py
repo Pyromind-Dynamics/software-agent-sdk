@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -15,6 +16,7 @@ import pytest
 from aiohttp import WSMsgType, web
 from aiohttp.test_utils import TestServer
 from pyromind_sdk import PyroMindAPIClient
+from pyromind_sdk.client.models import SandboxExecStreamChunk
 from pyromind_sdk.client.sandbox import SandboxClient
 from pyromind_sdk.rift import RiftWsClient, load_rift_config
 from pyromind_sdk.rift.errors import (
@@ -257,6 +259,46 @@ async def test_sdk_middleware_4003_uses_bound_rift_only_before_output(partial):
             assert output.get_nowait() == b"result"
             assert workspace.connected
         assert output.empty()
+
+
+@pytest.mark.parametrize("silent", [False, True])
+async def test_slow_stream_separates_first_frame_from_output_without_payloads(
+    silent, monkeypatch, caplog
+):
+    now = 10.0
+
+    def chunks():
+        nonlocal now
+        now += 61
+        if not silent:
+            yield SandboxExecStreamChunk(type="stdout", data=b"private-output")
+            now += 2
+        yield SandboxExecStreamChunk(type="exit", returncode=0, channel="rift")
+
+    async def forward(data):
+        nonlocal now
+        assert data == b"private-output"
+        now += 0.25
+
+    sdk = Mock(spec=SandboxClient)
+    sdk.exec_command_stream.return_value = chunks()
+    workspace = AgentWorkspace(
+        "/workspace", Mock(spec=RiftWsClient, sandbox_id=_SANDBOX_ID), sdk=sdk
+    )
+    monkeypatch.setattr(agent_workspace, "monotonic", lambda: now)
+    stream = agent_workspace._CommandStream(_SANDBOX_ID, started=9.5)
+    with caplog.at_level(logging.INFO, logger=agent_workspace.__name__):
+        assert await workspace._stream(
+            stream, ["private-command"], "/private-directory", 300, forward
+        ) == (0, b"", b"")
+    sdk.exec_command_stream.assert_called_once()
+    assert "channel=rift" in caplog.text
+    assert "worker_wait_ms=500" in caplog.text
+    assert "first_frame_ms=61000" in caplog.text
+    assert f"first_frame={'exit' if silent else 'stdout'}" in caplog.text
+    assert f"after_first_frame_ms={0 if silent else 2250}" in caplog.text
+    assert f"forward_ms={0 if silent else 250}" in caplog.text
+    assert "private-" not in caplog.text
 
 
 async def test_agent_rift_cancel_returns_while_sdk_waits_for_exit() -> None:

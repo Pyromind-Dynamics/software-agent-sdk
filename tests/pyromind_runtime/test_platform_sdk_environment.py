@@ -13,7 +13,9 @@ import pytest
 from pyromind_sdk import PyroMindAPIClient
 from pyromind_sdk.client.base import PyroMindAPIError
 from pyromind_sdk.client.evaluation import EvaluationClient
+from pyromind_sdk.exec_stream import SandboxExecStreamError
 from pyromind_sdk.token import TokenError
+from requests.exceptions import ReadTimeout
 
 import harness_adapter.pi_adapter.business_tool_host as host_module
 from harness_adapter.pi_adapter.actor_workspace import (
@@ -21,6 +23,7 @@ from harness_adapter.pi_adapter.actor_workspace import (
     ActorTransport,
 )
 from harness_adapter.pi_adapter.adapter import PI_CAPABILITIES, PiAdapter, _PiSession
+from harness_adapter.pi_adapter.agent_workspace import AgentWorkspace
 from harness_adapter.pi_adapter.business_tool_host import (
     PLATFORM_SDK_TOOL_NAMES,
     ToolExecutionContext,
@@ -52,6 +55,7 @@ from pyromind_runtime.domain.task_correlation import TaskOrigin
 from pyromind_runtime.infrastructure.sqlite_checkpoint_evaluations import (
     CheckpointEvaluations,
 )
+from pyromind_runtime.ports.checkpoint_evaluations import current_eval_claim
 
 
 _LEGACY_SUBMISSION_TOOLS = frozenset(
@@ -602,6 +606,68 @@ async def test_sdk_setup_failure_is_explicit_without_leaking_credentials(
     assert migrated.isdisjoint(spec["name"] for spec in adapter._tool_specs(session))
     assert "derived-sdk-key" not in str(error.value)
     assert "derived-sdk-key" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (
+            "timeout",
+            {"connection_reason": "token_exchange", "transport_error": "ReadTimeout"},
+        ),
+        ("denied", {"connection_reason": "token_exchange", "http_status": 403}),
+        ("gateway", {"connection_reason": "access_denied", "ws_close_code": 4001}),
+    ],
+)
+async def test_debug_budget_setup_reports_safe_stream_failure_once(
+    sdk_session, monkeypatch, caplog, failure, expected
+):
+    adapter, session, host = sdk_session
+    adapter._terminal_backend = "sandbox"
+    monkeypatch.setattr(
+        host, "sdk_environment", AsyncMock(return_value={"PYROMIND_API_KEY": "sdk-key"})
+    )
+    manager = adapter._sandbox_for(session)
+    monkeypatch.setattr(manager, "sdk_python", AsyncMock(return_value="/sdk/python"))
+
+    def reject(**kwargs):
+        if failure == "timeout":
+            raise TokenError("private-message") from ReadTimeout("private-cause")
+        if failure == "denied":
+            raise TokenError("token exchange rejected (HTTP 403) at private-url")
+        raise SandboxExecStreamError(
+            "exec stream closed by server before any exit: private-reason", "4001"
+        )
+
+    sdk = Mock()
+    sdk.exec_command_stream.side_effect = reject
+    workspace = AgentWorkspace(
+        "/workspace", Mock(sandbox_id="private-sandbox"), sdk=sdk
+    )
+
+    async def sync(*args, **kwargs):
+        return await asyncio.to_thread(workspace.checked_command, "private-script")
+
+    monkeypatch.setattr(manager, "debug_state_path", sync)
+    with pytest.raises(RuntimeError, match="Platform SDK setup failed") as caught:
+        await adapter._runner_request(session, "platform.sdk_environment", {})
+    details = json.loads(str(caught.value).split(": ", 1)[1])
+    assert details.pop("elapsed_ms") >= 0
+    if failure == "timeout":
+        hint = details.pop("next_action")
+        assert "before the requested terminal command started" in hint
+        assert "no earlier write is unresolved" in hint
+        assert "identical command once" in hint
+    assert details == {
+        "stage": "debug_budget_sync",
+        "exception": "AgentCommandRejected",
+        "channel": "middleware" if failure == "gateway" else "unknown",
+        "output_bytes": 0,
+        **expected,
+    }
+    sdk.exec_command_stream.assert_called_once()
+    for secret in ("private-", "sdk-key"):
+        assert secret not in str(caught.value) + caplog.text
 
 
 @pytest.mark.parametrize("stage", ["sdk_interpreter", "debug_budget_sync"])
@@ -1938,6 +2004,67 @@ async def test_inspect_cannot_register_or_supersede_an_attempt(
     work.submit.assert_not_called()
 
 
+async def test_managed_completion_only_shortens_the_status_get(
+    eval_session, watched_checkpoint, monkeypatch
+):
+    adapter, session, ledger, _ = eval_session
+    watch, _, attempt = watched_checkpoint
+    route = watch["route"]
+    receipt = {"phase": "submitted", "run_id": 924, "task_id": 4471}
+    ledger.record(attempt, receipt)
+    (row,) = ledger.attempts(watch["owner"], session.session_id, "test-project", route)
+    work = adapter._checkpoint_evaluation_work(
+        session,
+        CheckpointEvalRequest.model_validate(row["config"]),
+        "test-project",
+        route,
+    )
+    work.receipt.write_text(json.dumps(receipt))
+    monkeypatch.setattr(adapter, "_checkpoint_evaluation_work", Mock(return_value=work))
+    monkeypatch.setattr(work, "submit", Mock(side_effect=AssertionError))
+    sdk = PyroMindAPIClient(api_key="test", cluster=route, timeout=30, max_retries=0)
+    monkeypatch.setattr(adapter, "_cluster_sdk_client", AsyncMock(return_value=sdk))
+    monkeypatch.setattr(sdk.evaluations, "_tokens", Mock(api_base_url=None))
+    timeouts = []
+
+    def transport(method, url, timeout, **kwargs):
+        assert method == "GET" and url.endswith("/evaluations/runs/924")
+        timeouts.append(timeout)
+        if len(timeouts) == 2:
+            raise ReadTimeout()
+        response = Mock()
+        response.json.return_value = {"data": {"task_status": "Running", "live": True}}
+        return response
+
+    monkeypatch.setattr(sdk.evaluations.session, "request", transport)
+    event = dict(
+        owner=watch["owner"],
+        route=route,
+        workflow_id="4471",
+        payload={"status": "Succeeded", "finished_at": "2026-12-29T08:54:23Z"},
+    )
+    query = {"operation": "inspect", "attempt_id": attempt}
+    claim = ledger.claim_attempt(attempt, receipt)
+    assert claim
+    token = current_eval_claim.set((attempt, claim))
+    try:
+        assert ledger.add_event(**event, message_id="node", node="10")
+        assert (await adapter._checkpoint_eval(session, query))["live"]
+        assert ledger.add_event(**event, message_id="task", node=None)
+        pending = await adapter._checkpoint_eval(session, query)
+        assert pending["stage"] == "get_run" and pending["phase"] == "submitted"
+        assert pending["run_id"] == 924 and ledger.terminal_receipt(attempt) is None
+        assert sdk.evaluations.timeout == 30
+        recovered = await adapter._checkpoint_eval(session, query)
+        assert recovered["live"] and "error" not in recovered
+    finally:
+        current_eval_claim.reset(token)
+        ledger.release_attempt(attempt, claim)
+    assert (await adapter._checkpoint_eval(session, query))["live"]
+    assert timeouts == [30, 5, 30, 30]
+    work.submit.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("first_status", "second_status"), [(401, 200), (401, 401), (403, None)]
 )
@@ -2665,6 +2792,70 @@ def test_sdk_read_receipts_keep_all_pages_and_hide_credentials(
     client.studio.get_node_info.assert_called_once_with("A")
     assert "private-key" not in text and "sensitive" not in text
     assert list(json.loads(text)["nodes"]) == ["A"]
+
+
+async def test_grpo_reader_callback_exposes_only_task_metrics(
+    read_session, monkeypatch
+):
+    adapter, session, _, scope = read_session
+    monkeypatch.setenv("PYROMIND_ECHOMIND_TOOL_ROLLOUT", "100")
+    specs = {tool["name"]: tool for tool in adapter._tool_specs(session)}
+    assert "grpo_reader" in specs["sdk_query"]["description"]
+    client = MagicMock()
+    client.studio.api_key = "private-key"
+    client.studio.cluster = session.context.x_cluster
+    monkeypatch.setattr(
+        host_module, "create_workflow_api_client", lambda **kwargs: nullcontext(client)
+    )
+    metrics = {"validated_rows": 0, "grpo_collator_invoked": False}
+    output = {
+        "name": "metrics_json",
+        "truncated": False,
+        "value": json.dumps({**metrics, "ids": ["private-sample"]}),
+    }
+    node = {
+        "node_id": "7",
+        "status": "Succeeded",
+        "error": "private-error",
+        "outputs": [output],
+        "node_type": "ModelValidateGRPODataloaderNode",
+    }
+    client.studio.get.return_value = {
+        "data": {"task_id": "standalone", "status": "Succeeded", "nodes": [node]}
+    }
+
+    async def inspect():
+        return await adapter._runner_request(
+            session,
+            "tool.execute",
+            {
+                "tool_name": "sdk_query",
+                "arguments": {
+                    "operation": "inspect_workflow_task",
+                    "task_id": "standalone",
+                },
+            },
+        )
+
+    assert (await inspect())["is_error"]
+    client.studio.get.assert_not_called()
+    scope.return_value["workflow_callback"] = {
+        "task_id": "standalone",
+        "status": "succeeded",
+    }
+    response = await inspect()
+    assert not response["is_error"]
+    body = json.loads(response["content"][0]["text"])
+    assert body["nodes"][0]["grpo_reader"] == {
+        "source": "node_type",
+        "metrics": metrics,
+    }
+    assert "Zero rows" in body["next_action"]
+    assert "private-" not in str(response)
+    del scope.return_value["workflow_callback"]
+    assert (await inspect())["is_error"]
+    client.studio.get.assert_called_once_with("/studio/tasks/standalone")
+    client.studio.get_node_logs.assert_not_called()
 
 
 async def test_checkpoint_status_reads_receipts_without_running_inspection(

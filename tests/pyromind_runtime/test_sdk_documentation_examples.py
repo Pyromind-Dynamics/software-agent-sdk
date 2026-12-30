@@ -3,9 +3,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import json
 import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,6 +31,7 @@ from pyromind_common.platform import (
 from pyromind_common.platform.evaluation_core import EvaluationConfig, EvaluationOptions
 from pyromind_common.platform.scene_options import PipelineOptions
 from pyromind_runtime.application.plan_execution import independent_plan_steps
+from pyromind_runtime.application.training_evaluations import digest as batch_digest
 from pyromind_runtime.domain.capabilities import HarnessCapabilities
 from pyromind_runtime.domain.experiment_execution import ExperimentExecutionView
 from pyromind_runtime.domain.preparation import ProjectView
@@ -400,6 +403,16 @@ def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
     network = Mock(side_effect=AssertionError("Documentation must not send requests"))
     monkeypatch.setattr(requests.Session, "request", network)
     path = ROOT / ".agents/skills" / skill / "SKILL.md"
+    if skill == "rubric-elicitation":
+        # Match the skill's local-only PYTHONPATH, never the platform SDK bundle.
+        scripts = path.parent / "scripts"
+        spec = importlib.util.spec_from_file_location(
+            "review_cards", scripts / "review_cards.py"
+        )
+        assert spec and spec.loader
+        review = importlib.util.module_from_spec(spec)
+        monkeypatch.setitem(sys.modules, "review_cards", review)
+        spec.loader.exec_module(review)
     text = path.read_text()
     if skill in {"inference-evaluation", "model-evaluation-preparation"}:
         refs = re.findall(r"\]\((references/[^)#]+[.]md)(?:#[^)]*)?\)", text)
@@ -430,8 +443,12 @@ def test_skill_sdk_examples_import_real_modules_and_bind_call_signatures(
             checked = 0
             for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
                 target = _reference(call.func, names)
-                if target is None or not target.__module__.startswith(
-                    ("pyromind_sdk", "pyromind_common")
+                if target is None or not (
+                    target.__module__.startswith(("pyromind_sdk", "pyromind_common"))
+                    or (
+                        skill == "rubric-elicitation"
+                        and target.__module__ == "review_cards"
+                    )
                 ):
                     continue
                 signature = inspect.signature(target)
@@ -606,6 +623,10 @@ def test_stage_approved_iteration_score_from_mounted_init(tmp_path, monkeypatch)
         (workflow.parent / "evaluation-definition.json").read_bytes()
     )
     assert workflows.matches_iteration_baseline(definition)
+    source_bytes = (workflow.parent / "source_manifest.json").read_bytes()
+    assert hashlib.sha256(source_bytes).hexdigest() == batch_digest(
+        definition["source_manifest"]
+    )
     assert definition["source_manifest"]["evaluations"][0]["generation"] == generation
     assert (
         definition["source_manifest"]["datasets"]["validation"] == binding["validation"]

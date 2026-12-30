@@ -57,7 +57,8 @@ Python interpreter for direct SDK calls. Read sdk/agent-operations.mdx and the
 matching skill's SDK execution reference as needed. Use the supplied conversation
 or Project out_id, construct submission clients with max_retries=0, and preserve
 returned task IDs. Validate workflow.py with validate_workflow_dsl and pass the
-returned validated_workflow_path unchanged to submit_validated_workflow.
+returned validated_workflow_path unchanged to submit_validated_workflow
+or its first prediction Init wrapper submit_prediction_init.
 Edit only the DSL and revalidate after edits. Leave the receipt unopened.
 For uncertain submissions, check list_tasks_by_out_id and callbacks before
 another attempt. Multiple tasks can share an out_id.

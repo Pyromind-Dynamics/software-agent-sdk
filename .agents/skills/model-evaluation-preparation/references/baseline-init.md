@@ -45,9 +45,9 @@ PY
 要求 Thinking 的预测 Init，暂存前或收到格式失败回调时按[响应解析与修复](../../inference-evaluation/references/thinking-init.md)核对。
 
 下面是首次 Init 的两种配置。已有 GT 和确定性评分标准时设 `scored=True`，先按[评分说明](../../inference-evaluation/references/rubric-authoring.md)选择评分器。示例演示区分大小写的文本精确匹配，按实际规则选择真值字段、评分项和大小写设置。仅生成预测时设 `scored=False`。冻结 Reward 沿用原流程。
-下例的 `max_model_len` 取自第 4 步选定的上下文长度，调整输出时同步设置 config 中的 generation.max_tokens。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。
+新建纯预测 Init 优先按主文第 4 步用 `stage_prediction_init(max_model_len="auto", ...)`，无需另测预算。下例直接调用 `stage_evaluation`，只传用户指定或单独核算的整数长度，调整输出时同步设置 config 中的 generation.max_tokens。先按任务和划分汇总重复输入、媒体交集及示例，区分辅助图和检测输入，避免因一处重复中止并重扫全量图片。
 `source_path` 是已核对的代表性 JSONL 绝对路径；`model_path`、`model_source`、
-`task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。此例映射 `user_prompt`、
+`task_prompt`、`gpu_product`、`gpu_count` 使用本轮已确认值。纯预测暂存必须提供非空任务指令，已映射系统提示列也保留这项。此例映射 `user_prompt`、
 `images`；实际为结构化消息时将数据映射改为 `{"messages_field": "messages"}`。
 下例可保存为 `public_data/init/stage.py`，在终端起始目录执行
 `"$PYROMIND_SDK_PYTHON" public_data/init/stage.py`。

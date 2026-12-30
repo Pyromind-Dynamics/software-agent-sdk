@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +21,7 @@ from harness_adapter.version_tools import (
     submission_bridge,
 )
 from pyromind_agent_server.external_task_registry import WorkflowExternalTaskRegistry
+from pyromind_common.tools.pyromind_dataset.definition import StorageFileNotFoundError
 from pyromind_common.tools.workflow.task_submission import (
     submit_workflow_task,
     workflow_submission_scope,
@@ -1542,3 +1544,154 @@ def test_single_snapshot_reuses_separate_clients_and_verifies_in_parallel(
     )
     assert receipt.storage_ref == "/v/content/train.py"
     assert len(seen) == 6 and len(clients) == 2 and all(c.is_closed for c in clients)
+
+
+def test_review_retry_validates_remote_before_reusing_staging(tmp_path, monkeypatch):
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    context = RequestContext(user_id="42", x_cluster="a", authorization="current")
+    text = "review case"
+    source = SnapshotSource(text=text, filename="case.html")
+    target = (
+        "/.pyromind-agent/c/review-evidence/"
+        + hashlib.sha256(text.encode()).hexdigest()
+    )
+    files = {}
+    calls = []
+    blocked = False
+    current = context
+
+    def download(*, storage_path, timeout, headers, **kwargs):
+        calls.append(("GET", storage_path, timeout))
+        assert headers["authorization"] == current.authorization
+        assert headers["x-cluster"] == current.x_cluster
+        if blocked:
+            raise platform.StorageReadError("get_url", status_code=403)
+        if storage_path not in files:
+            raise StorageFileNotFoundError("absent")
+        return files[storage_path]
+
+    def upload(*, local_path, target_dir, timeout, **kwargs):
+        path = str(Path(target_dir) / local_path.name)
+        calls.append(("PUT", path, timeout))
+        files[path] = local_path.read_bytes()
+
+    monkeypatch.setattr(platform, "download_file_from_pyromind", download)
+    monkeypatch.setattr(platform, "upload_local_file_to_pyromind", upload)
+    first = snapshots.save(source, target, context)
+    assert len(calls) == 5
+    assert all(
+        timeout.connect == 5 and timeout.read == timeout.write == 60
+        for _, _, timeout in calls
+    )
+    calls.clear()
+    current = replace(context, authorization="refreshed")
+    assert snapshots.save(source, target, current) == first
+    assert sorted((method, path) for method, path, _ in calls) == sorted(
+        ("GET", path) for path in files
+    )
+
+    calls.clear()
+    current = replace(context, x_cluster="b")
+    blocked = True
+    with pytest.raises(platform.StorageReadError):
+        snapshots.save(source, target, current)
+    blocked = False
+    current = context
+    manifest = target + "/manifest.json"
+    valid = files[manifest]
+    files[manifest] = b'{"storage_ref":"/other"}'
+    with pytest.raises(ValueError, match="receipt changed"):
+        snapshots.save(source, target, context)
+    files[manifest] = valid
+    files[first.storage_ref] = b"changed"
+    with pytest.raises(ValueError, match="digest changed"):
+        snapshots.save(source, target, context)
+    assert all(method == "GET" for method, _, _ in calls)
+
+    # No remote receipt was issued if the previous upload stopped halfway.
+    files.clear()
+    assert snapshots.save(source, target, context) == first
+    assert files[first.storage_ref] == text.encode()
+
+
+def test_snapshot_timeout_limited_to_review_targets(tmp_path, monkeypatch):
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    timeouts = []
+
+    def download(*, timeout, **kwargs):
+        timeouts.append(timeout)
+        return b"ok"
+
+    monkeypatch.setattr(platform, "download_file_from_pyromind", download)
+    for folder in ("prepared", "versions"):
+        snapshots._download(
+            f"/.pyromind-agent/c/{folder}/{'b' * 64}/content/reward.py",
+            RequestContext(user_id="42"),
+        )
+    assert timeouts[0].connect == 5 and timeouts[0].read == 60
+    assert timeouts[1] == 60
+
+
+@pytest.mark.parametrize(
+    "absent",
+    [
+        ("content/case.html",),
+        ("files.json",),
+        ("manifest.json",),
+        ("content/case.html", "files.json"),
+        ("files.json", "manifest.json"),
+    ],
+)
+def test_review_repair_writes_only_missing_objects(tmp_path, monkeypatch, absent):
+    snapshots = platform.PlatformArtifactSnapshots(tmp_path)
+    context = RequestContext(user_id="42", x_cluster="a")
+    source = SnapshotSource(text="case", filename="case.html")
+    target = "/.pyromind-agent/c/review-evidence/" + hashlib.sha256(b"case").hexdigest()
+    first = snapshots.staging.save(source, target, context)
+    root = snapshots.staging.path(target, context)
+    current = {
+        name: (root / name).read_bytes()
+        for name in ("content/case.html", "files.json", "manifest.json")
+        if name not in absent
+    }
+    writes = []
+    failed = {}
+    dropped = False
+
+    def download(*, storage_path, **kwargs):
+        name = storage_path.removeprefix(target + "/")
+        if name in failed:
+            raise failed[name]
+        if name not in current:
+            raise StorageFileNotFoundError("absent")
+        return current[name]
+
+    def upload(*, local_path, **kwargs):
+        name = local_path.relative_to(root).as_posix()
+        writes.append(name)
+        if not dropped:
+            current[name] = local_path.read_bytes()
+
+    monkeypatch.setattr(platform, "download_file_from_pyromind", download)
+    monkeypatch.setattr(platform, "upload_local_file_to_pyromind", upload)
+    existing = next(iter(current))
+    for code in (401, 403, 503):
+        failed[existing] = platform.StorageReadError("get_url", status_code=code)
+        with pytest.raises(platform.StorageReadError):
+            snapshots.save(source, target, context)
+    failed.clear()
+    valid = current[existing]
+    current[existing] = b"{}"
+    with pytest.raises(ValueError):
+        snapshots.save(source, target, context)
+    assert not writes
+    current[existing] = valid
+    dropped = True
+    with pytest.raises(StorageFileNotFoundError):
+        snapshots.save(source, target, context)
+    assert writes == list(absent)
+    writes.clear()
+    dropped = False
+    assert snapshots.save(source, target, context) == first
+    assert writes == list(absent)
+    assert len(current) == 3

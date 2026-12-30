@@ -213,6 +213,20 @@ def file_digest(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _adapter_flags(chunk: bytes, width: int, exponent: int) -> tuple[bool, bool]:
+    """Check packed little-endian floats without decoding individual values."""
+    lanes = int.from_bytes(
+        (b"\x01" + bytes(width - 1)) * (len(chunk) // width), "little"
+    )
+    bits = int.from_bytes(chunk, "little")
+    signs = lanes << (width * 8 - 1)
+    # Clearing sign and fraction isolates each exponent. Adding its low bit
+    # reaches that lane's sign only for NaN/Inf, never spilling into the next.
+    increment = exponent & -exponent
+    finite = not (((bits & (lanes * exponent)) + lanes * increment) & signs)
+    return finite, not (bits & (signs - lanes))
+
+
 def _adapter_signal(path: Path) -> tuple[dict, dict]:
     """Bounded, CPU-only inspection. Do not load pickles or trust header offsets."""
     size = path.stat().st_size
@@ -257,18 +271,15 @@ def _adapter_signal(path: Path) -> tuple[dict, dict]:
                 return {}, {}
             sha = hashlib.sha256()
             zero = True
-            magnitude = (1 << (8 * width - 1)) - 1
             while position < end:
                 chunk = stream.read(min(end - position, 1024**2))
                 if not chunk or len(chunk) % width:
                     return {}, {}
                 position += len(chunk)
                 sha.update(chunk)
-                for (bits,) in struct.iter_unpack(fmt, chunk):
-                    if bits & mask == mask:
-                        finite = False
-                    if bits & magnitude:
-                        zero = False
+                chunk_finite, chunk_zero = _adapter_flags(chunk, width, mask)
+                finite = finite and chunk_finite
+                zero = zero and chunk_zero
             digests[name] = (item["dtype"], shape, sha.hexdigest())
             if "lora_B" in name.split("."):
                 b_count += 1
@@ -285,6 +296,39 @@ def _adapter_signal(path: Path) -> tuple[dict, dict]:
         },
         digests,
     )
+
+
+def _training_log_summary(history: Any, step: int) -> dict:
+    """Summarize observed log entries, not unlogged steps or evaluation scores."""
+    if not isinstance(history, list):
+        return {}
+    metrics = (
+        "step_time",
+        "completions/mean_length",
+        "completions/max_length",
+        "completions/clipped_ratio",
+        "reward_std",
+        "grad_norm",
+    )
+    summary = {}
+    for key in metrics:
+        values = [
+            row[key]
+            for row in history
+            if isinstance(row, dict)
+            and type(row.get("step")) is int
+            and 0 < row["step"] <= step
+            and type(row.get(key)) in (int, float)
+            and 0 <= row[key] < 1e100
+        ]
+        if values:
+            summary[key] = {
+                "count": len(values),
+                "mean": sum(values) / len(values),
+                "max": max(values),
+                "zero": values.count(0),
+            }
+    return summary
 
 
 def inspect_checkpoint(
@@ -333,12 +377,16 @@ def inspect_checkpoint(
             or file.stat().st_size == 0
         ):
             issues.append("missing_or_empty_weight:" + name)
+    summary = {}
     state_file = path / "trainer_state.json"
     if state_file.exists():
         state = json.loads(state_file.read_text())
         if state.get("global_step") is not None and state["global_step"] != step:
             issues.append("trainer_state_step_mismatch")
+        elif type(state.get("global_step")) is int and state["global_step"] == step:
+            summary = _training_log_summary(state.get("log_history"), step)
     return {
+        **({"training_log_summary": summary} if summary else {}),
         "step": step,
         "path": reference,
         "kind": kind,

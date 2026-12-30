@@ -377,6 +377,45 @@ test("missing write receipts prevent dispatch even with the original prompt avai
   assert.equal(events.length, 0);
 });
 
+test("recovery ignores an aborted generation's unissued write without replaying it", async () => {
+  const { runtime, manager, request, sent } = interruptedTurn("continue", "deferred");
+  manager.appendMessage({ ...assistant("toolUse") as AssistantMessage,
+    content: [{ type: "toolCall", id: "saved", name: "write", arguments: {path: "ready"} }] });
+  manager.appendMessage({ role: "toolResult", toolCallId: "saved", toolName: "write",
+    content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 });
+  manager.appendMessage({ ...assistant("aborted") as AssistantMessage,
+    content: [{ type: "toolCall", id: "draft", name: "write", arguments: {path: "partial"} }] });
+  assert.equal(await runtime.handle("turn.recover", {
+    ...request, commands: [], completed_operations: ["saved"],
+  }), "accepted");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(sent.length, 1);
+  assert.equal((sent[0] as JsonObject).customType, "pyromind.recovery");
+  assert.equal(manager.getBranch().filter(e => e.type === "message" && e.message.role === "toolResult").length, 1);
+});
+
+test("aborted drafts cannot hide an unacknowledged write or contradictory execution evidence", async () => {
+  for (const evidence of ["open", "completed", "other", "duplicate", "receipt"]) {
+    const {runtime, manager, request, sent} = interruptedTurn();
+    if (evidence === "other" || evidence === "duplicate") {
+      manager.appendMessage({ ...assistant("toolUse") as AssistantMessage,
+        content: [{ type: "toolCall", id: evidence === "other" ? "other" : "draft", name: "write", arguments: {} }] });
+    }
+    manager.appendMessage({ ...assistant("aborted") as AssistantMessage,
+      content: [{ type: "toolCall", id: "draft", name: "write", arguments: {} }] });
+    if (evidence === "receipt") manager.appendMessage({
+      role: "toolResult", toolCallId: "draft", toolName: "write",
+      content: [{ type: "text", text: "ok" }], isError: false, timestamp: 3,
+    });
+    assert.equal(await runtime.handle("turn.recover", {
+      ...request,
+      open_operations: evidence === "open" ? ["draft"] : [],
+      completed_operations: evidence === "completed" ? ['turn:["original","draft"]'] : [],
+    }), "submission_unknown", evidence);
+    assert.equal(sent.length, 0);
+  }
+});
+
 test("only a session-local tool_search can recover without a receipt", async () => {
   for (const localToolSearch of [false, true]) {
     const { runtime, manager, request, sent } = interruptedTurn();

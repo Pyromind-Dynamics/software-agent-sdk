@@ -15,6 +15,25 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 
 当用户要求先 SFT 再 RL 时，读取已登记选模报告，按 selected_step 和平台 Run 核对胜出模型。优先用 sdk_query(operation="checkpoint_status") 或 eval_inspect(run_id=...) 返回的 predictions_path 读取胜出 Run 的真实预测。需要时从同一项目正式比较报告中核对 selected_model 及 reports 对应条目。不要猜测目录、遍历其他 Run、从预览 HTML 还原预测或重跑推理。按固定验证集 ID 对齐真值，独立测试集不参与校准。沿用训练集指 RL 的训练输入，除非用户另有要求，校准使用选模 Run 的真实预测和对应验证样本即可，不要求训练集预测或训练集另有 id 列。
 
+对按 ID 绑定的双图像素框检测，先核实待检图、模板顺序及 images、system_prompt、prompt、answer 字段。确定性 scorer 采用下方 [ReviewCards](scripts/review_cards.py) 生成初稿。使用本轮已核验的原始训练和验证 JSONL。一次完成两组全量预测评分、训练行解析和批量接口抽查，无需重写拼图或遍历逻辑。用本轮候选模块提供回调，保留隔离校验、真实训练字段和边界测试。不要读取独立测试集。
+
+```python
+from review_cards import ReviewCards
+
+cards = ReviewCards(init_dir, comparison, predictions_path)
+if cards.task_prompt != task_prompt:
+    raise ValueError("请保留已核验的 Init 指令")
+scores = cards.calibrate_pairs(train_path, validation_path, parse_record=parse_record,
+    score_case=score_case, studio_reward=studio_reward)
+# 根据两侧实际分数、输出格式和错误类型选择代表样例。两个回调返回 [(类别, 原图像素 xyxy), ...]。
+for key, title in chosen.items():
+    cards.add_detection(key, title=title, scores=scores,
+        reference_boxes=reference_boxes, predicted_boxes=predicted_boxes)
+print(cards.save(new_revision))
+```
+
+仅在 sample 与验证行一致、预测均完整、studio_reward 接收 cases 参数时使用。其他情况按下方通用接口制卡，不丢弃失败预测。保存后按原流程逐条复核、冻结。
+
 ## 定义和校准
 
 配置 `agent_rubric` 的 GT 解析、`reference_path` 或确定性 evaluator 时，用 `read` 读取 `.agents/skills/inference-evaluation/references/rubric-authoring.md`。Reward 复核批次按下文的逐例协议生成。
@@ -54,6 +73,28 @@ rubric 的评分实现可以是 code、LLM 或混合。规则可准确判断的�
 ```json
 {"case_id":"<真实样本ID>","overall_score":0.8,"html_artifact":{"path":"public_data/rubric_work/case_1.html","sha256":"<文件摘要>"},"criteria":[{"id":"coverage","label":"信息完整性","levels":["完整","部分覆盖","未覆盖"],"machine_level":"部分覆盖","reason":"0.8/1，列出五项要求中的四项，遗漏截止日期。"}]}
 ```
+
+SFT 转 RL 时优先在 local 用[离线助手](scripts/review_cards.py)生成卡片。将本项目已登记的选模报告解析为 comparison，核对胜出 Run 的 predictions_path。init_dir 指向原 Init 运行目录。原 Init 目录、胜出预测和卡片都在本地处理。生成脚本用 `PYTHONPATH=.agents/skills/rubric-elicitation/scripts python -B 脚本路径` 运行，复用下列接口，无需重写图片拼接、HTML 和批次摘要。
+
+```python
+from review_cards import ReviewCards, image_sheet
+
+cards = ReviewCards(init_dir, comparison, predictions_path)
+if cards.task_prompt != task_prompt:
+    raise ValueError("须使用原 Init 任务指令")
+scores = {}
+for key, sample, original, winner in cards.pairs():
+    scores[key] = (score_case(parse_record(sample), original),
+                   score_case(parse_record(sample), winner))
+# 完成正式训练行、边界和批量入口验证后，按任务证据选例。
+for key, title in chosen.items():
+    initial, selected = scores[key]
+    cards.add(key, title=title, prompt=inputs[key], reference=references[key],
+              init=initial, selected=selected, image=image_sheet(panels[key]))
+print(cards.save(new_revision))
+```
+
+两份逐例结果均需提供 `overall_score` 与上面的 `criteria`。卡片只对原 Init 判分，胜出模型的实际输出和分数单列。文本省略 image。图像 panels 按顺序提供 `(分区标题, 已核验的 PIL 图像, [(类别, 原图像素 xyxy), ...])`，无框用空列表。按任务准备完整输入、参考、两种输出标注和必要图例。new_revision 是未使用的英文、数字、下划线或连字符目录名。保留选例依据和校准记录。证据缺失先核对来源，其他展示形式可按上述契约自建。生成批次后仍须提交原审核工具并等待用户裁决。
 
 首次 Prepare 在 platform 终端用 `"$PYROMIND_SDK_PYTHON"` 读取已核验的 Init 回执。用 `receipt["output_dir"]` 下的完整 `predictions.jsonl` 计算摘要，保留原始换行和错误行，禁止手抄摘要。用该文件中 1–12 条真实预测生成 `cases`。已激活项目使用原 Init 的运行 ID 和预测文件。
 
@@ -109,8 +150,8 @@ judge_config = {"judge_profile": "vision", "judge_model": judge_model}
 冻结前做轻量接口小样：复用本批真实预测和输入，按已知回调契约组织少量批次，比较 `studio_reward` 与 `score_case` 的分数、顺序和有限值。按契约构造的批次如实标记，不称为真实 reader 集成验证。文本任务的回调须同时用纯字符串和仅含一条 assistant 文本消息的列表检查，同一内容应同分。传入多条或非文本消息时明确处理异常，不要将消息对象转成字符串评分。
 图像任务统一处理图片路径、data URL 和 `PIL.Image.Image`，保留多图对应关系；Pillow 可用时用同一原图验证这些输入形式，依赖写入 requirements。
 已有可直接使用的训练 reader 时可复用它；缺少训练运行环境不阻塞奖励校准、冻结和计划。完整训练栈、独立沙箱和 reader 平台校验都不是冻结前置条件。
-计划要求提交前检查真实 GRPO reader，且已获准单独试跑时，按 debug-workflow 用 `validate_workflow_dsl(test_mode=True)`、会话级 `PYROMIND_TASK_CONTEXTS["workflow_debug"]` 和本轮 DebugBudget 执行独立校验。不要占用 Train 的 project_task_out_id 或 Watch。DSL 校验成功只说明结构有效。
-真实 reader 的集成检查放在训练准备或首轮试跑，发现具体接口错误后定向修复。不要用 SDK 是否安装 train、trl 或 processor 判断平台训练能力。可用 ModelValidateGRPODataloaderNode 检查数据、奖励和 rollout，核对两条不同标签样本多次生成时每个 completion 的对应关系。预览未暴露实际回调时，在获准的试跑中验证，禁止猜测广播顺序。
+计划要求提交前检查真实 GRPO reader 时，按[独立读取检查](../workflow-execution/references/submission-context.md#grpo-独立读取检查)核对授权、输入和结果。仅获调试授权时保留 test 模式与调试预算，不能自动改为正式执行。DSL 合法、测试任务成功或读取 0 行都不能证明真实样本通过。
+预览未暴露实际回调时，在获准的试跑中验证，禁止猜测广播顺序。不要用本地 SDK 是否安装 train、trl 或 processor 判断平台训练能力。
 
 在 `public_data/rubric_work/` 保存草稿、case 索引、版本和反馈。生成复用键包含输入、任务描述、模型版本和生成配置，评分复用再加输出和评分包摘要。凭据、模型地址和签名 URL 由运行环境提供。
 
@@ -170,7 +211,20 @@ with PyroMindAPIClient(max_retries=0) as client:
 print(task.task_id, task.status)
 ```
 
-提交前保存暂存结果，提交成功即等待回调，不要另调 write 补回执。回调已给出任务状态，直接核验 batch_result.json 的 completed_scores、摘要和预测一致性，不再查询任务状态。
+提交前保存暂存结果，提交成功即等待回调，不要另调 write 补回执。任务成功后，在一次 local 调用内核验本轮回执目录和原 Init。只打印计数、核验结果和异常原因，避免输出完整清单或逐条预测。
+
+对于已激活项目、原 Init 完整成功且 sample 为原验证行的任务，直接用下方函数完成核验，成功后进入计划。传入已核对的本地目录和验证文件路径、暂存返回的 run_id、原 Init 绑定的预测摘要及批准的 Reward 摘要。检查报错时核对原始证据，不重投。local 命令用 `PYTHONPATH=.agents/skills/rubric-elicitation/scripts python -` 读取下方代码。
+
+```python
+from review_cards import verify_iteration_score
+print(verify_iteration_score(init_dir, score_dir, validation_path, run_id=run_id,
+    predictions_sha256=predictions_sha256, reward_manifest_sha256=reward_manifest_sha256))
+```
+
+其他数据布局按下面两项核验。source_manifest_sha256 按解析后 JSON 的 sort_keys=True、ensure_ascii=False、separators=(",", ":") 序列化计算，不能直接比对旧清单文件字节。预测及验证 JSONL 则按原始字节核验。set_iteration_plan 始终由后端独立核验。
+
+- 对比 batch_result.json 顶层的 run_id、reward_manifest_sha256 与本次重评回执和冻结版本。唯一的 steps[0] 应为 role=baseline。读取 steps[0].metrics 的 completed_scores、source_sha256、request_count 和 integrity_issues。完成数应与原 Init 有效预测数一致，无新推理、无完整性异常。
+- 复算原 predictions.jsonl 摘要，比对原 Init、批准绑定和 source_sha256。逐项核对 steps/0/predictions.jsonl 的 ID、预测、错误和有限的 0–1 分数，拒绝重复 ID。对照 source_manifest.json 的 datasets.validation、原 Init 的 run_manifest.json 和实际验证文件摘要。任何差异均先查明。set_iteration_plan 仍由后端独立核验。
 
 复用 SFT 训练集时，先核对已登记的读入字段。分列样本的 training_data.train_fields 必须保留 assistant_response_field，指向实际答案列，同时保留原有提示词、图像和系统指令映射。消息格式样本沿用 messages_field。不要把答案列并入模型输入。
 

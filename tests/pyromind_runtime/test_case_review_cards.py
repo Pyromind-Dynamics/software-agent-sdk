@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import json
 from dataclasses import replace
@@ -11,6 +12,7 @@ from pyromind_common.platform.evaluation_jobs import sample_ids_digest
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.preparation import Preparations
 from pyromind_runtime.application.reward_reviews import (
+    _review_batch,
     case_review_card,
     checkpoint_review_baseline,
     read_case_html,
@@ -1197,9 +1199,7 @@ async def _check_new_init(
 
 
 @pytest.mark.asyncio
-async def test_review_snapshots_parallel_order_prior_and_failure(tmp_path):
-    import asyncio
-
+async def test_review_snapshots_parallel_order_prior_and_failure(tmp_path, monkeypatch):
     from pyromind_runtime.application.reward_reviews import snapshot_case_evidence
     from pyromind_runtime.domain.user_input import UserInputQuestion, UserInputRequest
 
@@ -1244,7 +1244,10 @@ async def test_review_snapshots_parallel_order_prior_and_failure(tmp_path):
         finally:
             active -= 1
 
+    save = Mock(wraps=snapshots.save)
+    monkeypatch.setattr(snapshots, "save", save)
     result = await snapshot_case_evidence(batch, "c", ctx, read, snapshots)
+    assert save.call_count == 4
     assert peak == 4
     assert [q.id for q in result.questions] == list(map(str, range(8)))
     assert all(q.evidence_snapshot for q in result.questions)
@@ -1257,3 +1260,25 @@ async def test_review_snapshots_parallel_order_prior_and_failure(tmp_path):
     with pytest.raises(PermissionError, match="no access"):
         await snapshot_case_evidence(batch, "c", ctx, forbidden, snapshots)
     assert forbidden.await_count == 4
+
+
+@pytest.mark.asyncio
+async def test_review_moves_on_before_slowest_case_and_drains_on_error():
+    last_started = asyncio.Event()
+    drained = asyncio.Event()
+    started = []
+
+    async def process(i):
+        started.append(i)
+        if i == 0:
+            await asyncio.wait_for(last_started.wait(), 2)
+            drained.set()
+        elif i == 4:
+            last_started.set()
+            raise PermissionError("case denied")
+        return i
+
+    with pytest.raises(PermissionError, match="case denied"):
+        await _review_batch(tuple(range(8)), process)
+    assert drained.is_set()
+    assert set(started) == set(range(5))

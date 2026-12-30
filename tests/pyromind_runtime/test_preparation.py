@@ -732,9 +732,9 @@ async def test_listing_after_database_switch_keeps_missing_owners_isolated(
     loaded = []
     load = runtime._load_saved_snapshot
 
-    async def track_loaded(cid, *args):
+    async def track_loaded(cid, *args, **kwargs):
         loaded.append(cid)
-        return await load(cid, *args)
+        return await load(cid, *args, **kwargs)
 
     monkeypatch.setattr(runtime, "_load_saved_snapshot", track_loaded)
     try:
@@ -1399,3 +1399,75 @@ def test_experiment_context_preserves_optional_research_notes():
     notes["hypotheses"][0]["evidence"] = []
     with pytest.raises(ValidationError, match="needs evidence"):
         ExperimentContext.model_validate(notes)
+
+
+def test_preparation_snapshot_matches_individual_reads_and_owner_boundary(
+    preparation_setup, ready_request
+):
+    store, owner, policy = preparation_setup
+
+    def check():
+        assert store.read_preparation_snapshot(owner) == (
+            store.get(owner),
+            store.project(owner),
+            store.identity(owner),
+        )
+
+    check()
+    store.ensure_identity(owner, "cluster")
+    check()
+    ready = Preparations(store).set_plan(owner, ready_request, policy, 0)
+    store.activate(owner, ready.revision, "activate", cluster="cluster")
+    check()
+    for field in ("user_id", "profile_id", "conversation_id"):
+        foreign = owner.model_copy(update={field: "other"})
+        with pytest.raises(PermissionError, match="preparation not found"):
+            store.read_preparation_snapshot(foreign)
+    store.restart_preparation(owner, ready.revision, cluster="cluster")
+    check()
+    with store.engine.begin() as conn:
+        conn.execute(preparations.update().values(document={"phase": "unknown"}))
+    with pytest.raises(ValueError):
+        store.read_preparation_snapshot(owner)
+
+
+async def test_summary_loads_one_consistent_preparation_per_authorized_session(
+    preparation_setup, ready_request, tmp_path
+):
+    store, owner, policy = preparation_setup
+    runtime = ConversationRuntime(
+        tmp_path / "sessions", FakeAdapter(), preparation_store=store
+    )
+    context = RequestContext(user_id=owner.user_id, profile_id=owner.profile_id)
+    statements = []
+
+    def trace(_conn, _cursor, statement, _parameters, _context, _executemany):
+        if statement.startswith("SELECT"):
+            statements.append(statement)
+
+    try:
+        await runtime.create_conversation(
+            SessionSpec(
+                conversation_id=owner.conversation_id,
+                user_id=owner.user_id,
+                profile_id=owner.profile_id,
+                workspace_root=str(tmp_path / "sessions" / owner.conversation_id),
+                preparation_policy=policy,
+                delegated_roles=(DelegatedRole(name="eval"),),
+            ),
+            context,
+        )
+        ready = Preparations(store).set_plan(owner, ready_request, policy, 0)
+        project = store.activate(owner, ready.revision, "create")
+        event.listen(store.engine, "before_cursor_execute", trace)
+        try:
+            assert not await runtime.list_summaries(replace(context, user_id="other"))
+            assert not statements
+            (summary,) = await runtime.list_summaries(context)
+            assert summary.project_id == project.project_id
+            # One existence check and one read for state, identity and project.
+            assert len(statements) == 2
+        finally:
+            event.remove(store.engine, "before_cursor_execute", trace)
+    finally:
+        await runtime.close()

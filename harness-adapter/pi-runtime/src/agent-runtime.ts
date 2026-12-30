@@ -765,6 +765,7 @@ export class PiAgentRuntime {
     let session = platform;
     const calls = new Map<string, { name: string; owner: AgentSession }>();
     const results = new Set<string>();
+    const abortedDrafts = new Set<string>();
     const delivered = new Set<string>();
     let finalText: string | undefined;
     let hasPrompt = false;
@@ -794,13 +795,22 @@ export class PiAgentRuntime {
         finalText = message.stopReason === "stop" && !message.content.some(b => b.type === "toolCall")
           ? message.content.flatMap(b => b.type === "text" ? [b.text] : []).join("\n").trim() : undefined;
         for (const block of message.content) {
-          if (block.type === "toolCall") calls.set(block.id, { name: block.name, owner });
+          if (block.type !== "toolCall") continue;
+          // Pi's agent loop returns before tool dispatch on an aborted generation.
+          // A streamed draft is neither an issued call nor a missing receipt.
+          if (message.stopReason === "aborted") abortedDrafts.add(block.id);
+          else calls.set(block.id, { name: block.name, owner });
         }
       }
     }
     if (commands.slice(1).some(c => typeof c.command_id !== "string" || !delivered.has(c.command_id))) return "pending_input";
+    // Never discard conflicting evidence. Open/completed operations below
+    // must still match an issued call, even for a read-only tool.
+    for (const id of abortedDrafts) {
+      if (calls.has(id) || results.has(id)) return "submission_unknown";
+    }
     if (!hasPrompt) {
-      if (!mayReplay || calls.size || results.size || finalText) return "history_missing";
+      if (!mayReplay || abortedDrafts.size || calls.size || results.size || finalText) return "history_missing";
       this.deferAutomaticTurns = false;
       await this.prompt({run_id: runId, content: command.content, root_run_id: rootId}, false);
       return "accepted";

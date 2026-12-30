@@ -27,6 +27,7 @@ from pyromind_common.sdk.utils import env_util
 
 
 logger = get_logger(__name__)
+_CONSUMER_CLOSE_TIMEOUT = 10.0
 
 
 # ──────────────────────────────────────────────
@@ -419,12 +420,18 @@ class KafkaMessageBus:
             await asyncio.gather(*self._pending_handlers, return_exceptions=True)
             self._pending_handlers.clear()
 
-        # 关闭所有 consumer
-        for consumer in self._consumers:
+        # Bound broker cleanup only after handlers have drained. A disconnected
+        # broker can otherwise block the reload supervisor for minutes.
+        async def close_consumer(consumer: AIOKafkaConsumer) -> None:
             try:
-                await consumer.stop()
+                async with asyncio.timeout(_CONSUMER_CLOSE_TIMEOUT):
+                    await consumer.stop()
+            except TimeoutError:
+                logger.warning("Kafka consumer shutdown timed out")
             except Exception:
-                pass
+                logger.warning("Kafka consumer shutdown failed", exc_info=True)
+
+        await asyncio.gather(*(close_consumer(c) for c in self._consumers))
         self._consumers.clear()
 
         if self._producer is not None:

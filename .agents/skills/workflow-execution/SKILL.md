@@ -22,7 +22,12 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
    in `sdk_local` to check identity and weights. Never require a specific template
    filename. Before sizing new SFT or GRPO workflows, follow
    [training length planning](../training-resource-config/SKILL.md) on the actual
-   splits. Use the estimate if the offline processor is unavailable.
+   splits. For the same model and fields, measure train and validation together
+   in one `plan_token_budget` call with `datasets={train_path: train_limit, val_path: val_limit}`.
+   Each split keeps its own limit (0 for all rows) and contributes its own peak.
+   Use the estimate if the offline processor is unavailable. For Studio GRPO check
+   the tracking configuration in [the training DSL](../generate-workflow-dsl/SKILL.md)
+   before validation and address any GRPO_TRACKING_UNBOUND warning.
    Set ModelConfigBuilderNode.model_path directly to that /workspace/ directory.
    A registry ID or download edge cannot serve as the fixed base for merging.
    Call `validate_workflow_dsl` on the intended DSL. Keep the same `dsl_path`
@@ -30,7 +35,11 @@ task ID, or pass one bound `studio_task_id`. In older catalogs use `sdk_query` w
    Leave the receipt unopened. If it is missing or `artifact_unavailable` is
    returned, fix the issue and revalidate before submission. Revalidate edits.
 2. For each EchoMind Train attempt, register the [checkpoint Watch](../inference-evaluation/SKILL.md#echomind-平台评测)
-   before submission and confirm `managed=true`. Fix any rejected binding first.
+   before submission and confirm `managed=true`. When `run_checkpoint_eval` is
+   already available, call it directly with `operation="watch"`. It is a primary
+   tool, so searching the optional catalog repeatedly will not load it.
+   If unavailable, check the active stage and stop before submitting unmonitored
+   training. Fix any rejected binding first.
    This includes Frozen Reward. Use the same validation dataset as Prepare Init.
    Check sdk_query(context).executions[].checkpoint_watch. Reuse a registered
    directory. For a new Watch, prefer suggested_directory unless the output

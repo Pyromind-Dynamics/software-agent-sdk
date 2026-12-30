@@ -254,6 +254,7 @@ def test_recovered_sdk_requires_matching_ready_executable(tmp_path, monkeypatch)
     python = root / "bin/python"
     python.touch(mode=0o700)
     workspace = Mock(spec=agent_sandbox.AgentWorkspace)
+    workspace.storage_path = str(tmp_path)
     workspace.checked_command.side_effect = probe
     activate = Mock(return_value="activated")
     monkeypatch.setattr(agent_sandbox, "prepare_actor_sdk", activate)
@@ -957,3 +958,60 @@ async def test_sibling_tools_share_quota_failure_only_within_turn(
     assert prepare.call_count == client.connect.await_count == 2
     assert files.load_sandbox()["workspace_ready"]
     await manager.shutdown()
+
+
+def test_sandbox_sdk_combines_ready_and_exact_bundle_checks(tmp_path, monkeypatch):
+    from harness_adapter.pi_adapter import fixed_actor_resources as resources
+
+    workspace = Mock(spec=agent_sandbox.AgentWorkspace)
+    workspace.storage_path = str(tmp_path)
+    revision = agent_sandbox._sdk_version()
+    archive = (
+        tmp_path
+        / resources.PYROMIND_AGENT_RESOURCES_ROOT.lstrip("/")
+        / f"actor-sdk-{revision}.zip"
+    )
+    archive.parent.mkdir(parents=True)
+    archive.touch()
+    root = tmp_path / "env"
+    monkeypatch.setattr(agent_sandbox, "actor_sdk_directory", lambda version: str(root))
+
+    def execute(command, **kwargs):
+        if command.startswith("if ! test"):
+            test = command.replace("/opt/pyromind/sdk-venv/bin/python", "/bin/sh")
+            return subprocess.check_output(["/bin/sh", "-c", test], text=True)
+        if command.startswith("mkdir"):
+            return "cached"
+        assert str(archive) in command and "subprocess.run" in command
+        return ""
+
+    workspace.checked_command.side_effect = execute
+    result = agent_sandbox._prepare_sdk(workspace, "cn-east-1", revision)
+    assert result.endswith("/bin/python")
+    assert workspace.checked_command.call_count == 2
+    workspace.write_file.assert_not_called()
+
+
+def test_sandbox_sdk_rechecks_bundle_when_revision_changes(tmp_path):
+    from harness_adapter.pi_adapter import fixed_actor_resources as resources
+
+    workspace = Mock(spec=agent_sandbox.AgentWorkspace)
+    workspace.storage_path = str(tmp_path)
+    workspace.checked_command.side_effect = ["cached", ""]
+    resources.prepare_actor_sdk(
+        workspace, cached_archive=tmp_path / "actor-sdk-stale.zip"
+    )
+    assert workspace.checked_command.call_count == 2
+    assert "mkdir" in workspace.checked_command.call_args_list[0].args[0]
+    workspace.write_file.assert_not_called()
+
+
+def test_prechecked_sdk_archive_does_not_repeat_uncertain_activation(tmp_path):
+
+    workspace = Mock(spec=AgentWorkspace)
+    workspace.storage_path = str(tmp_path)
+    workspace.checked_command.side_effect = ["cached", AgentConnectionLost("closed")]
+    with pytest.raises(AgentConnectionLost):
+        agent_sandbox._prepare_sdk(workspace, "cn-east-1", agent_sandbox._sdk_version())
+    assert workspace.checked_command.call_count == 2
+    workspace.write_file.assert_not_called()

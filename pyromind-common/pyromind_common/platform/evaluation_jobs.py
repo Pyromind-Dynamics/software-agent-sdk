@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
+from copy import copy
 from importlib.metadata import version
 from inspect import getsource
 from pathlib import Path, PurePosixPath
@@ -67,7 +68,7 @@ from pyromind_common.platform.evaluation_html import (
     stored_report_inputs,
     validate_report_fragment,
 )
-from pyromind_common.platform.evaluation_timing import read_task_timings
+from pyromind_common.platform.evaluation_timing import start_task_timings
 from pyromind_common.platform.frozen_checkpoint import (
     MAX_ATIF_PREVIEW_FILES,
     frozen_checkpoint_script,
@@ -857,6 +858,24 @@ def _scoring_proof(receipt: dict, aggregate: dict) -> dict:
         "sample_ids_sha256": receipt.get("verified_sample_ids_sha256"),
         "metrics_sha256": digest(json.dumps(aggregate, sort_keys=True)),
     }
+
+
+def matches_frozen_preflight(receipt: dict) -> bool:
+    checked = receipt.get("preflight")
+    return (
+        isinstance(checked, dict)
+        and checked.get("frozen") is True
+        and checked.get("validation_failures") == 0
+        and all(
+            checked.get(source) and checked[source] == receipt.get(target)
+            for source, target in (
+                ("script_sha256", "script_sha256"),
+                ("dataset_sha256", "dataset_sha256"),
+                ("sample_ids_sha256", "verified_sample_ids_sha256"),
+                ("sample_count", "expected_sample_count"),
+            )
+        )
+    )
 
 
 def read_run_output_manifest(storage: EvaluationStorage, run_id: int) -> dict:
@@ -2490,6 +2509,7 @@ class CheckpointEvaluation:
         self,
         client: PyroMindAPIClient,
         *,
+        completion_notified: bool = False,
         status_changed: Callable[[dict], None] | None = None,
         validate_html: Callable[[EvaluationHtml], dict] | None = None,
         copy_assets: Callable[[dict[str, str]], set[str]] | None = None,
@@ -2497,7 +2517,12 @@ class CheckpointEvaluation:
     ) -> dict:
         with FileLock(str(self.receipt) + ".lock"):
             return self._inspect(
-                client, status_changed, validate_html, copy_assets, defer_report
+                client,
+                status_changed,
+                validate_html,
+                copy_assets,
+                defer_report,
+                completion_notified,
             )
 
     def _report_atifs(
@@ -2612,6 +2637,7 @@ class CheckpointEvaluation:
         validate_html: Callable[[EvaluationHtml], dict] | None,
         copy_assets: Callable[[dict[str, str]], set[str]] | None,
         defer_report: bool,
+        completion_notified: bool,
     ) -> dict:
         state = self.read()
         if state.get("phase") == "report_ready":
@@ -2619,7 +2645,17 @@ class CheckpointEvaluation:
         if not state.get("run_id"):
             return state
         try:
-            run = client.evaluations.get_run(state["run_id"])
+            evaluations = client.evaluations
+            if (
+                completion_notified
+                and state.get("phase") == "submitted"
+                and state.get("reason") != "Platform Eval Run lookup failed"
+            ):
+                # Use the usual timeout on the next poll after a failed lookup.
+                # Keep ATIF reads and publication on the original SDK client.
+                evaluations = copy(evaluations)
+                evaluations.timeout = min(evaluations.timeout, 5)
+            run = evaluations.get_run(state["run_id"])
         except (TokenError, PyroMindAPIError) as error:
             result = {
                 **state,
@@ -2682,7 +2718,7 @@ class CheckpointEvaluation:
         # Only read from the Run we just observed as successful. The storage
         # proof and its callback never wait for the preview. Recovery writes,
         # media access, browser validation and publishing stay behind the proof.
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             preview = None
             platform = None
             if (
@@ -2700,8 +2736,7 @@ class CheckpointEvaluation:
 
                 preview = pool.submit(fetch)
                 if self.request.inference_mode == "local" and run.get("task_id"):
-                    platform = pool.submit(
-                        read_task_timings,
+                    platform = start_task_timings(
                         client,
                         {
                             **state,
@@ -2835,7 +2870,10 @@ class CheckpointEvaluation:
                     if (
                         self.request.kind == "checkpoint"
                         and state.get("preflight")
-                        and not self.request.frozen_reward
+                        and (
+                            not self.request.frozen_reward
+                            or matches_frozen_preflight(result)
+                        )
                         and not {
                             "per_sample",
                             "samples",

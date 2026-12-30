@@ -41,8 +41,8 @@ GRPO 提交前对照奖励校准样本核对训练和验证的实际输入。Dat
 - 数据处理、训练和推理由 Pyromind 平台节点执行；上游数据、模型及训练产物通过输出端口绑定，不写死下游产物路径，不用 Agent 本地运行替代平台节点。
 - 节点写入用户 Storage 的持久化输出路径统一使用 `/workspace/...`；不要把 `/models/...`、`/tmp/...` 或其他容器目录当作持久化产物目录。
 - 自定义命令需要 LLM 网关时，连接 `LLMConfigBuilderNode.llm_config` → `AnythingToString.anything`，再由 `AnythingToString.string` → `CustomCommandCPUNode.param` 满足平台严格类型校验，不在命令中明文注入 Key。默认显式 `source="TokenPlan", api_key="Auto-fill"`，端点和模型取 `DF_API_BASE_URL`、`DF_MODEL_NAME` 的实际公开值；用户指定时按该端点的授权配置覆盖。转换后仍是 YAML 文本，消费方式和最小 DSL 见 `knowledge/nodes/LLMConfigBuilderNode/LLMConfigBuilderNode.md`。
-- SFT 的 `wandb_config` 必填；单独运行 DPO/GRPO 时该输入可选。要固化成飞轮时，发布校验要求三种训练节点都配置 `wandb_config`，研发时就连接平台 Builder。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
-- 使用 Vision 数据训练 GRPO 时，将 `DatasetConfigBuilderVisionNode.dataset_kind_config` 和 `DatasetExtraConfigBuilderNode.dataset_extra_config` 接入同一个 `DatasetConfigBuilderNode`。后者提供训练必需的 `grpo_collator_entry`，平台默认值为 `train.data.default_vision_grpo_collate:create_grpo_collate_fn`。按展开后的图片、提示和回答长度设置 `max_seq_length`。
+- SFT 的 `wandb_config` 必填；单独运行 DPO 时该输入可选。新建 Studio GRPO 默认也连接平台 PyroMindWandbConfigBuilderNode.wandb_config。虽然 GRPO 端口在 DSL 中可选，部署的训练器仍可能在第一步启动 W&B，漏接会在模型加载后报 No API key configured。已有可用配置或用户明确关闭追踪时保留原选择。要固化成飞轮时，发布校验要求三种训练节点都配置 `wandb_config`，研发时就连接平台 Builder。SFT/DPO/GRPO 的 `accelerate_config` 均必填。
+- 使用 Vision 数据训练 GRPO 时，将 `DatasetConfigBuilderVisionNode.dataset_kind_config` 和 `DatasetExtraConfigBuilderNode.dataset_extra_config` 接入同一个 `DatasetConfigBuilderNode`。后者提供训练必需的 `grpo_collator_entry`，平台默认值为 `train.data.default_vision_grpo_collate:create_grpo_collate_fn`。已审 `training_data` 未声明自定义 collator 时省略该参数，显式写入默认字符串也会被视为覆盖。声明过入口时原样使用。按展开后的图片、提示和回答长度设置 `max_seq_length`。
 - 新建 `PyroMindWandbConfigBuilderNode` 默认显式 `wandb_api_key="Auto-fill"`，平台在提交 Argo 前按当前执行用户填入账号的 WORB Key，无需询问 Key 或检查终端 `WANDB_API_KEY`。填写 `wandb_project`，将 `wandb_config` 输出连接到训练节点；固化工作流保留 `Auto-fill`。
 - 用户明确指定其他 W&B/WORB Key 时，按授权保留该选择；项目 SDK 仍支持 `"WANDB_API_KEY"` 绑定并在提交前填入获批的终端值。普通 Builder 不解析环境变量名。回复、日志、报告和固化快照不回显真实 Key。
 - 内置 Metric/Reward 不满足目标时才读取 `custom-python-assets.md`；脚本校验并上传成功后，使用真实返回的 Storage 路径填写入口，上传失败时根据错误修复并重试，不伪造路径；确实无法上传时说明具体阻塞。

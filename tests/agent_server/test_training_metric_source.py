@@ -1,6 +1,8 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -478,6 +480,94 @@ async def test_checkpoint_history_recovers_curves_when_studio_has_no_metrics(
     )
     assert len(requests) == 2
     assert reads == ["/training/2113"]
+
+
+@pytest.fixture
+def checkpoint_poll(checkpoint_training_source, monkeypatch):
+    checkpoint = checkpoint_training_source[4]
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr(
+        training_metric_source, "time", SimpleNamespace(monotonic=lambda: clock.now)
+    )
+    storage = Mock(spec=["list", "read_bounded"])
+    storage.list.return_value = {"checkpoint-1000"}
+    storage.read_bounded.side_effect = lambda *_: json.dumps(checkpoint).encode()
+    monkeypatch.setattr(
+        training_metric_source, "build_evaluation_storage", lambda *a, **kw: storage
+    )
+    return clock, storage
+
+
+async def test_checkpoint_tail_lists_new_steps_without_redownloading_current_history(
+    checkpoint_training_source, checkpoint_poll
+):
+    source, binding, metrics, context, checkpoint, _, _, _ = checkpoint_training_source
+    clock, storage = checkpoint_poll
+    listing, download = storage.list, storage.read_bounded
+
+    first = await source.read(binding, metrics, 0, 10, context)
+
+    async def tail():
+        return await source.read(
+            binding, metrics, 20, 10, context, previous_source=first.source_run_id
+        )
+
+    for now in (15, 30, 45):
+        clock.now = now
+        assert (await tail()).points == first.points[-1:]
+    assert listing.call_count == 4 and download.call_count == 1
+    clock.now = 60
+    checkpoint["log_history"][-1]["loss"] = 0.4
+    assert (await tail()).points[-1].value == 0.4
+    clock.now = 75
+    listing.return_value.add("checkpoint-1200")
+    checkpoint["global_step"] = 1200
+    checkpoint["log_history"].append({"step": 30, "loss": 0.3})
+    assert (await tail()).points[-1].value == 0.3
+    assert download.call_count == 3
+    assert "checkpoint-1200/" in download.call_args.args[0]
+
+    clock.now = 90
+    binding = binding.model_copy(update={"business_status": "succeeded"})
+    await tail()
+    assert download.call_count == 4
+
+
+async def test_checkpoint_tail_does_not_pin_history_from_an_older_step(
+    checkpoint_training_source, checkpoint_poll
+):
+    source, binding, metrics, context, checkpoint, _, _, _ = checkpoint_training_source
+    clock, storage = checkpoint_poll
+    storage.list.return_value.add("checkpoint-500")
+    storage.read_bounded.side_effect = [
+        json.dumps({**checkpoint, "log_history": []}),
+        json.dumps({**checkpoint, "global_step": 500}),
+        json.dumps(checkpoint),
+    ]
+    first = await source.read(binding, metrics, 0, 10, context)
+    clock.now = 15
+    await source.read(
+        binding, metrics, 20, 10, context, previous_source=first.source_run_id
+    )
+    assert storage.read_bounded.call_count == 3
+
+
+async def test_checkpoint_tail_is_scoped_to_credentials_and_stage(
+    checkpoint_training_source, checkpoint_poll
+):
+    source, binding, metrics, context, _, _, _, _ = checkpoint_training_source
+    clock, storage = checkpoint_poll
+    first = await source.read(binding, metrics, 0, 10, context)
+    clock.now = 15
+    for run, actor in (
+        (binding, replace(context, cookie="rotated")),
+        (binding.model_copy(update={"project_node_id": "another-stage"}), context),
+        (binding.model_copy(update={"run_id": "another:train:1"}), context),
+    ):
+        await source.read(
+            run, metrics, 20, 10, actor, previous_source=first.source_run_id
+        )
+    assert storage.read_bounded.call_count == 4
 
 
 @pytest.mark.parametrize("metric_source", ["logs", "worb"])

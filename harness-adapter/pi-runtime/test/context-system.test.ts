@@ -57,6 +57,33 @@ test("search never widens the current stage and loaded definitions expire on the
   assert.equal(call({ toolName: "tool_search", input: {} }).block, true);
 });
 
+test("search identifies active primary tools without granting them to later tasks", async () => {
+  const metrics = new ContextMetrics(100000);
+  const catalog = new ExecutionCatalog(metrics);
+  let active = catalog.reset(["run_checkpoint_eval", "get_available_gpu", "tool_search"]);
+  let lookup: any;
+  let changes = 0;
+  catalog.install({
+    registerTool: (tool: any) => { lookup = tool; },
+    getActiveTools: () => active,
+    setActiveTools: (tools: string[]) => { changes++; active = tools; },
+  } as any);
+  const find = async (query: string) => (await lookup.execute("id", { query })).details;
+  assert.deepEqual(await find("run_checkpoint_eval watch operation"), { available_now: ["run_checkpoint_eval"] });
+  assert.equal(changes, 0);
+  assert.deepEqual(await find("run_checkpoint_eval get_available_gpu"),
+    { available_now: ["get_available_gpu", "run_checkpoint_eval"] });
+  assert.equal(changes, 1);
+  active = catalog.reset(["read", "edit", "write", "terminal", "get_available_gpu", "tool_search"]);
+  const mixed = await find("get_available_gpu read edit write terminal");
+  assert(mixed.available_now.includes("get_available_gpu"));
+  assert(active.includes("get_available_gpu"));
+  active = catalog.reset(["read", "tool_search", "get_storage_url"]);
+  assert.deepEqual(await find("run_checkpoint_eval"), { searchable: ["get_storage_url"] });
+  assert.deepEqual(await find("*"), { searchable: ["get_storage_url"] });
+  assert.deepEqual(metrics.searches, { calls: 5, loaded: 2, misses: 1 });
+});
+
 test("isolated analysis rejects unknown citations, excludes protected rows and uses no tools", async t => {
   const root = await mkdtemp("/tmp/echo-analysis-");
   t.after(() => rm(root, { recursive: true, force: true }));

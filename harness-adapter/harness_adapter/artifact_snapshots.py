@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -13,6 +14,7 @@ from uuid import uuid4
 import httpx
 
 from pyromind_common.tools.pyromind_dataset.definition import (
+    StorageFileNotFoundError,
     StorageReadError,
     StorageTransfer,
     _default_storage_base_url,
@@ -33,6 +35,17 @@ from pyromind_runtime.infrastructure.file_artifact_snapshots import (
     storage_path,
 )
 from pyromind_runtime.ports.observability import stage_step
+
+
+_REVIEW_TARGET = re.compile(
+    r"/\.pyromind-agent/[^/]+/(?:review-evidence|prepared)/[0-9a-f]{64}(?=/|$)"
+)
+
+
+def _snapshot_timeout(path: str) -> float | httpx.Timeout:
+    if _REVIEW_TARGET.match(path):
+        return httpx.Timeout(60, connect=5)
+    return 60
 
 
 @contextmanager
@@ -69,11 +82,12 @@ class PlatformArtifactSnapshots:
         context: RequestContext,
         transfer: StorageTransfer | None = None,
     ) -> bytes:
+        path = to_storage_api_path(reference)
         return download_file_from_pyromind(
-            storage_path=to_storage_api_path(reference),
+            storage_path=path,
             storage_base_url=_default_storage_base_url(),
             headers=self._headers(context),
-            timeout=60,
+            timeout=_snapshot_timeout(path),
             max_bytes=32 * 1024 * 1024,
             transfer=transfer,
         )
@@ -100,7 +114,8 @@ class PlatformArtifactSnapshots:
         transfer: StorageTransfer,
     ) -> SnapshotResult:
         receipt = self.staging.path(target + "/manifest.json", context)
-        if receipt.exists():
+        staged = receipt.exists()
+        if staged:
             result = SnapshotResult.model_validate_json(receipt.read_text())
             with _snapshot_step("local_snapshot"):
                 self.staging.verify(result, context)
@@ -138,9 +153,31 @@ class PlatformArtifactSnapshots:
                 ),
                 storage_base_url=_default_storage_base_url(),
                 headers=self._headers(context),
-                timeout=60,
+                timeout=_snapshot_timeout(target),
                 transfer=transfer,
             )
+
+        if (
+            staged
+            and source.text is not None
+            and source.filename == "case.html"
+            and _REVIEW_TARGET.fullmatch(target)
+            and PurePosixPath(target).parent.name == "review-evidence"
+        ):
+            with _snapshot_step("reuse_evidence"):
+                missing = self._missing_evidence(
+                    source.text, target, result, context, transfer
+                )
+            if missing:
+                with _snapshot_step("upload"):
+                    for name in missing:
+                        upload(root / name)
+                with _snapshot_step("verification"):
+                    if self._missing_evidence(
+                        source.text, target, result, context, transfer
+                    ):
+                        raise StorageFileNotFoundError("review evidence still missing")
+            return result
 
         with _snapshot_step("upload"):
             content = sorted(p for p in (root / "content").rglob("*") if p.is_file())
@@ -167,6 +204,48 @@ class PlatformArtifactSnapshots:
             with _snapshot_step("verification"):
                 self.verify(result, context, transfer=transfer)
         return result
+
+    def _missing_evidence(
+        self,
+        html: str,
+        target: str,
+        result: SnapshotResult,
+        context: RequestContext,
+        transfer: StorageTransfer,
+    ) -> list[str]:
+        digest = hashlib.sha256(html.encode()).hexdigest()
+        receipt = target + "/manifest.json"
+        if PurePosixPath(target).name != digest or result != SnapshotResult(
+            storage_ref=target + "/content/case.html",
+            manifest_ref=receipt,
+            digest=fingerprint({"case.html": digest}),
+        ):
+            raise ValueError("review evidence differs from the staged snapshot")
+
+        def missing(name: str) -> bool:
+            try:
+                remote = self._download(target + "/" + name, context, transfer)
+            except StorageFileNotFoundError:
+                return True
+            if name == "manifest.json":
+                if SnapshotResult.model_validate_json(remote) != result:
+                    raise ValueError("remote review receipt changed")
+            elif name == "files.json":
+                if json.loads(remote) != {"case.html": digest}:
+                    raise ValueError("snapshot manifest changed")
+            elif hashlib.sha256(remote).hexdigest() != digest:
+                raise ValueError("snapshot missing or content digest changed")
+            return False
+
+        # An absent sibling must not hide a denied or corrupted object. Wait
+        # for every check before writing, with the receipt always last.
+        names = ("content/case.html", "files.json", "manifest.json")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            return [
+                name
+                for name, absent in zip(names, pool.map(missing, names), strict=True)
+                if absent
+            ]
 
     @staticmethod
     def _snapshot_root(result: SnapshotResult) -> str:

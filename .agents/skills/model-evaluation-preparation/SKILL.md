@@ -1,6 +1,6 @@
 ---
 name: model-evaluation-preparation
-description: 仅用于用户明确要求制定实验计划、执行 Dataset 标注与复核、训练或模型改进、开展基模 Init 或规划下一轮实验。新 SFT 请求先读「已有标注的 SFT 首次准备」六步，并行浅查数据目录，验证 Init 后再读规划细节。
+description: 仅用于用户明确要求制定实验计划、执行 Dataset 标注与复核、训练或模型改进、开展基模 Init 或规划下一轮实验。新 SFT 首批读前 50 行，给定数据目录时同批用 sdk_local 执行 python -m pyromind_common.platform.dataset_scan ROOT --preview（ROOT 换成该目录，勿先 ls）。未选基座时同批用 tool_search 查 get_available_gpu。验证 Init 后再读规划细节。
 ---
 
 # 实验准备
@@ -12,40 +12,39 @@ description: 仅用于用户明确要求制定实验计划、执行 Dataset 标�
 
 ## 已有标注的 SFT 首次准备
 
-仅限明确要求训练的任务。已有回执或输入不明确时，按后文对应段落处理。保留用户限定的模型、资源、划分和人工审核。仅规划时不提交。选好模型并核对输入后，先执行下文第 4 至 6 步。收到已核验的 Init 回调前，不读规划细节、不提交训练计划。省略 baseline_run_id 只会绑定已有基线，不能启动 Init。
+仅限明确要求训练的任务。已有回执或输入不明确时，按后文对应段落处理。保留用户限定的模型、资源、划分和人工审核。仅规划时不提交。选好模型后按第 3 步审计输入，再执行第 4 至 6 步。收到已核验的 Init 回调前，不读规划细节、不提交训练计划。省略 baseline_run_id 只会绑定已有基线，不能启动 Init。
 1. terminal 所有模式均执行 Bash。下列 Python 代码放入 `python - <<'PY'` 与独占一行的 `PY` 之间，不能直接以 from 或 import 开头。读技能时根据本文件的 grep 结果定位，不猜其他文件的行号。
-   数据目录先用 terminal 的 sdk_local 单条命令 `python -m pyromind_common.platform.dataset_scan ROOT --preview`。ROOT 替换为指定目录。优先并行查模型资源。该命令覆盖根目录和一级子目录常见训练、验证 JSONL，返回相对路径、字段频次、各媒体列的数量分布。若 truncated、partial 或未列出明确指定的文件，再定向列出缺失清单并用 `preview_jsonl_schemas(root, files)` 抽查。不要用递归枚举的前一百项判定不存在其他版本。绝不遍历整个图片目录。**先排除 outside_root_rows 非空的媒体列和缺真值的候选**。这类清单不参与跨集审计、全量哈希或自动重定向。只在用户限定范围内检查带真值的同版验证清单，尤其是与训练图片同目录的配对版本。用户明确指定清单或划分不适用时须确认。少量样本核对任务、图像角色和顺序、标签、真实父路径与输入列。测试集保持隔离。预览仅用于选清单，正式审计会再次验证路径和内容。
-2. 未指定基座时，一批并行查询本地缓存（local 模式 find /workspace/models/ -name config.json）、中心仓（sdk_query get_node_info，names=["CloneAndCacheModel"]）和 get_available_gpu(purpose="workflow")，已知集群附 expected_cluster。合并核对候选来源、模态和权重，用 ask_user 提供少量适用候选、查看更多和自选。先选基座再启动 Init。纯文字选项只传 questions，省略 presentation。单侧不可用时说明范围。训练参数留到规划阶段。
+   数据目录先用 terminal 的 sdk_local 单条命令 `python -m pyromind_common.platform.dataset_scan ROOT --preview`。ROOT 替换为指定目录。首次预览与第 2 步资源查询同批发起，避免先列目录再逐个查资源。该命令覆盖根目录和一级子目录常见训练、验证 JSONL，返回相对路径、字段频次、各媒体列的数量分布。若 truncated、partial 或未列出明确指定的文件，再定向列出缺失清单并用 `preview_jsonl_schemas(root, files)` 抽查。不要用递归枚举的前一百项判定不存在其他版本。绝不遍历整个图片目录。**先排除 outside_root_rows 非空的媒体列和缺真值的候选**。这类清单不参与跨集审计、全量哈希或自动重定向。只在用户限定范围内检查带真值的同版验证清单，尤其是与训练图片同目录的配对版本。用户明确指定清单或划分不适用时须确认。少量样本核对任务、图像角色和顺序、标签、真实父路径与输入列。测试集保持隔离。预览仅用于选清单，正式审计会再次验证路径和内容。
+2. 未指定基座时，一批并行查询本地缓存（local 模式 find /workspace/models/ -name config.json）、中心仓（sdk_query get_node_info，names=["CloneAndCacheModel"]）和 get_available_gpu(purpose="workflow")，已知集群附 expected_cluster。同批一次抽看候选训练、验证清单每种图片数量各一条的输入、标签、图片顺序和真实父目录。已核对候选来源、模态和权重，且初查足以判断数据类型时立即提问，不要在选基座前分轮统计提示词或读遍图片。用 ask_user 提供少量适用候选、查看更多和自选。先选基座再启动 Init。纯文字选项只传 questions，省略 presentation。单侧不可用时说明范围。训练参数留到规划阶段。
 3. 图文 JSONL 先检查**两份清单各自的真实字段**。同名文件必须按目录区分。使用下面的 sdk_local 单命令优先完成跨集检查。优先选择同一输入版本且保留角色和顺序的训练、验证清单。若有原始、prepared、paired、Init 等多个版本，先交叉核对同一 ID 的图片个数、顺序、真实父目录和提示词。只检查样本 ID 或路径不同不能排除内容重复。模型输入包含系统指令时两侧都要核对。独立的模板单图不作为双图检测任务的负样本。若清单混合了单图模板与有序双图检测行，确认任务后直接对两侧原始 JSONL 使用下方的双图筛选选项。不要只删除重叠行，不要给源数据目录新增文件。
    `python -m pyromind_common.platform.dataset_scan TRAIN --validation VAL --media-root ROOT --media-field images --prompt-field prompt`
+   **首次双图像素框预测 Init**。先看预览中各清单的 paired_images。训练侧需 system_prompt 为 uniform_nonempty，双方的 nonempty_text_answers 都应等于各自双图数（标签列为 answer 时）。同目录下训练清单缺指令时，检查数据根目录内是否有同源且带指令的训练清单，核对输入后再配对。--media-root 取两侧图片共同的数据根目录。预览不完整或缺少这些统计时核对原始字段。当已确认第一张为待检图、第二张为参考图、单图仅为辅助记录、输出为待检图原图像素框、共用唯一非空训练系统指令、双方都有文本 GT，且采用单卡挂载模型、默认生成参数和自动上下文长度，无 Thinking 要求或已有报告布局时，用下行**替代**上条审计和第 4 步。仅适用于需要先保存预测再定评分的任务。按当前选择替换路径、列名和 GPU。
+   `python -m pyromind_common.platform.dataset_scan TRAIN --validation VAL --media-root ROOT --media-field images --prompt-field prompt --select-images 2 --copy-train-system --stage-box-init MODEL --gpu-product GPU --reference-field answer`
+   这是 sdk_local 暂存命令，不会提交。沿用完整审计，核对全部图片同一正方形边长，生成原图像素对照布局，系统列保持映射并用同一指令暂存预测，GT 仅作报告对照。成功后核对 manifests、audit、init.context_source，直接用 init.workflow_path 和 init.name 执行第 5 步。无需再查 SDK 源码、量图、写布局或另跑预算。输入冲突先查明原因。自定义配置、其他布局或不满足条件时仍按下文分步准备。
    对含有明确辅助图记录的任务，如目标是输入两张有序图像进行对比且独立模板行不参与训练和评测，在上条命令附加 `--select-images 2`。此时工具将两侧 id 唯一的目标行写入本会话全新目录并回读验证，无需手写过滤或重复扫图。若训练有且仅有一个非空 system_prompt，验证侧缺此列且任务要求相同指令，同时显式附加 `--copy-train-system`。存在冲突时不能覆盖。
    核对返回的 manifests、排除数量、audit 的重复计数和完整摘要。选择了图像数量后按返回的原路径继续，训练用 train、Init 用 validation，禁止覆盖或再次改写。返回的 mapping 可直接传给 stage_prediction_init。Init 输入可用返回的绝对路径或当前会话的 public_data/ 相对文件路径，无需复制到数据目录。避免临时文件名或占位路径。只做只读审计时省略两个派生选项，两侧确有系统列才再加一次 `--prompt-field system_prompt`。不同媒体字段走以下只读函数。
    `from pyromind_common.platform.dataset_scan import audit_image_splits`
    `print(audit_image_splits(train, validation, media_root=root, media_field="images", prompt_fields=("prompt",)))`
-   上例只适用两侧都有 images 路径数组和 prompt 列的情况。验证侧若为 media 对象数组且 url 是本地图片路径，显式加 `validation_media_field="media[].url"`。root 是用户指定的数据目录，先用 Path.resolve 核对两侧实际路径均在目录内，不扩大授权范围。即使是相对路径也要检查软链接终点。只含推理输入的 Init 文件可能没有标注、系统指令或使用旧挂载路径，优先检查同版带标注的验证清单。缺字段或路径越界时检查清单版本，不换根目录盲试。两侧有效文本不一致时先统一输入约定。按最终清单实际存在的输入列传 prompt_fields，只传训练和验证两个位置参数。独立核对 GT、覆盖与 ID，测试集隔离。
+   上例只适用两侧都有 images 路径数组和 prompt 列的情况。验证侧若为 media 对象数组且 url 是本地图片路径，显式加 `validation_media_field="media[].url"`。root 是用户指定的数据目录，先用 Path.resolve 核对两侧实际路径均在目录内，不扩大授权范围。即使是相对路径也要检查软链接终点。只含推理输入的 Init 文件可能没有标注、系统指令或使用旧挂载路径，优先检查同版带标注的验证清单。缺字段或路径越界时检查清单版本，不换根目录盲试。两侧有效文本不一致时先统一输入约定。按最终清单实际存在的输入列传 prompt_fields。Python 函数 `audit_image_splits(train, validation, ...)` 接收两个位置参数。命令行统一写 `TRAIN --validation VAL`。独立核对 GT、覆盖与 ID，测试集隔离。
    函数按图片内容、顺序和提示词汇总划分内重复、跨集同输入行和各位置共图计数。检查失败时不能宣称无重叠。区分共享辅助图和完整输入重复，先排除不属于目标任务的辅助记录，再核对最终用于训练和验证的清单。
-4. 新建 Init 先按回答需求选择输出预算（默认 1024），用 sdk_local 测量后再配置工作流。
+4. 新建预测 Init 仅需一次 sdk_local 调用。未指定上下文长度时传 max_model_len="auto"，暂存时同步测量输入、预留输出（默认 1024）和余量。直接使用返回的 max_model_len，context_source=estimated 时说明为估算。不要另跑 plan_token_budget。用户指定长度时传原整数。
+   仅直接评分或需要单独核算时运行以下预算示例。
    `from pyromind_common.platform.token_budget import plan_token_budget`
    `print(plan_token_budget(stage="Init", model=model, datasets={validation: limit}, fields=mapping, instruction=prompt, reserve=output_tokens))`
    传挂载模型目录、实际列映射、指令和生成条数限制（0 为全部）。直接评分用 stage="Eval"，无指令传空串。按返回值中 `suggested` 的 `max_model_len` 设置上下文，已为长样本输入预留约 15% 并另加输出。缺包时按估算继续并注明。实测放不下时核对模型上限，调整方案再测。保留用户指定值和已冻结配置。
    先确定评分方式。已有真值和明确的确定性评分规则时，直接按[训练前 Init](references/baseline-init.md#训练前-init)的 `scored=True` 示例暂存和提交，映射 `reference_field` 仅供评分，沿用相同的样本 ID、系统指令和评分规则做 checkpoint 对照。
    仅在用户只要预测、评分规则待定或需冻结 Reward 时，使用下列预测流程。用 sdk_local 暂存固定 JSONL，按实际列名映射唯一的 `id_field` 和输入。挂载模型使用 model_source={"type":"storage"}。提交后保留验证文件原路径和内容。
-   新建预测 Init 使用下列函数。要求 Thinking 时先核对[响应解析与修复](../inference-evaluation/references/thinking-init.md)。无 Thinking 或其他生成参数要求且采用默认输出预算时省略 generation，保留自动并发选择。调整输出时在 generation 中设置 max_tokens，保留其他约定。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
+   新建预测 Init 使用下列函数。要求 Thinking 时先核对[响应解析与修复](../inference-evaluation/references/thinking-init.md)。task_prompt 必须传本轮已确认的非空任务指令，即使已映射 system_prompt_field 也不能留空。若 --copy-train-system 已确认两侧使用同一条任务指令，可直接读取验证清单首行对应的系统文本原样传入，并保留字段映射。多种系统提示时不能拿首行替代任务指令。无 Thinking 或其他生成参数要求且采用默认输出预算时省略 generation，保留自动并发选择。调整输出时传 generation={"max_tokens":output_tokens}。用户已指定的参数原样传入。配置有 system_prompt 列需映射 system_prompt_field，标注不得进入请求。
    Init 采用 [Eval 报告展示约定](../inference-evaluation/references/checkpoint-report.md#平台-eval-报告展示)。所有任务均根据样本与用户目标选择、调整或生成布局，已有布局适合时直接复用。普通图文展示原图和文字对照，定位任务再使用叠加绘制。有 GT 时另传 report_reference_field="实际标注列名"，只用于展示，禁止将答案拼进推理输入。
    `from pyromind_common.platform.evaluation import stage_prediction_init`
-   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count, max_model_len=max_model_len))`
+   `print(stage_prediction_init(source_path=validation, mapping={"user_prompt_field":"prompt","media_field":"images"}, model_path=model, model_source=source, task_prompt=prompt, gpu_product=gpu, gpu_count=count, max_model_len="auto"))`
    `stage_prediction_init` 返回字典。只需打印一次，按键读取 `result["workflow_path"]`、`result["name"]` 和 `result["replay_declaration_path"]`。若路径已经打印，直接沿用这份工作流，无需重新暂存。
-5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。通过后在单独的 platform 终端执行下例，使用校验回执路径和上一步 replay_declaration_path。sdk_local 无凭证。初次提交前不探测空回执或 SDK 源码。
-   `import os, json`
-   `from pyromind_sdk import PyroMindAPIClient`
-   `from pyromind_common.platform.workflows import submit_validated_workflow`
-   `with PyroMindAPIClient(max_retries=0) as client:`
-   `    task = submit_validated_workflow(client, validated_workflow_path, out_id=json.loads(os.environ["PYROMIND_TASK_CONTEXTS"])["evaluation"], replay_declaration_path=replay_declaration_path)`
-   `    print(task.task_id, task.status, flush=True)`
-   `from pathlib import Path`
-   `receipt = json.loads((Path("/workspace/agent-runs") / os.environ["PYROMIND_PREPARATION_CONVERSATION_ID"] / "prepare-init.json").read_bytes())`
-   `assert str(receipt["task_id"]) == str(task.task_id), "核对已提交的原任务，勿重投"`
-6. 在上面的同一条 platform 命令内核对 SDK 自动写入的回执。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定时按原 out_id 核对，禁止直接重投。收到已核验回调后核对预测和报告。有 `handoff_to_main` 时，先交回关键结果和文件路径供 Main 分析。否则按任务要求交付。技术路线确定后再按「可审阅计划」保存方案。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。按[基线评测流程](references/baseline-init.md)在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
+5. 用 validate_workflow_dsl(dsl_path=workflow_path, name=name) 校验返回的工作流。仅本会话首次训练前的纯预测 Init，校验通过后单独用 platform 终端运行以下命令。两个参数依次填校验返回的 validated_workflow_path 和暂存返回的 replay_declaration_path，均用引号包住原路径。sdk_local 无凭证。直接评分或非首次预测按 [基线准备](references/baseline-init.md) 提交。
+   `python - <<'PY'`
+   `from pyromind_common.platform.workflows import submit_prediction_init`
+   `submit_prediction_init(validated_workflow_path, replay_declaration_path)`
+   `PY`
+6. submit_prediction_init 自动绑定当前会话的 evaluation 回调，收到平台响应后打印任务号并核对 prepare-init.json。同一次提交不再另写 Python 查回执，不再调用 submit_validated_workflow。出现受理结果后立即结束回合，不再调用 read 或 terminal，等待回调。public_data/init/ 下没有这个回执。结果不确定或遇到 .prepare-init.claim 时按原 out_id 核对，不删除标记、不直接重投。收到已核验回调后核对预测和报告。有 `handoff_to_main` 时，先交回关键结果和文件路径供 Main 分析。否则按任务要求交付。技术路线确定后再按「可审阅计划」保存方案。用户明确要求先 SFT 再 RL 时，首轮只执行 SFT 与选模。按下文约定在 plan.stages 登记禁用的 rl_after_sft 占位，并在 plan.next_steps 写明后续 RL，奖励另行审核。保存草稿后等待用户确认，不能直接启动。
 
 ## Dataset 标注与复核
 

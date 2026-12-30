@@ -101,7 +101,8 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         fields = query["input_schema"]["properties"]
         fields["operation"]["enum"].remove("get_task")
         fields["task_id"]["description"] = (
-            "Bound execution Studio ID for inspect_workflow_task only."
+            "For inspect_workflow_task only. Bound execution Studio ID or "
+            "current signed workflow callback ID."
         )
         fields["names"]["description"] = (
             "Workflow node names for get_node_info only. Never project names."
@@ -121,8 +122,9 @@ def catalog(specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "against Init from the final comparison. Do not run a second scorer. "
             "For Train task IDs use studio_task_status and "
             "checkpoint_status for combined status, then answer without further "
-            "reads when covered. inspect_workflow_task diagnoses a bound workflow "
-            "failure. For active RL use iteration_baseline for the exact "
+            "reads when covered. inspect_workflow_task diagnoses bound workflows "
+            "and returns available grpo_reader metrics in a reader callback. "
+            "For active RL use iteration_baseline for the exact "
             "task_prompt before review or approved Reward metadata. Never resubmit on "
             "missing evidence."
         )

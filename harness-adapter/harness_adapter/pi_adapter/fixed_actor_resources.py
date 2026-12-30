@@ -42,17 +42,24 @@ def _prepare_cached_file(
     content: Callable[[], bytes],
     command: list[str],
     seed: list[str] | None = None,
+    *,
+    cached_archive: PurePosixPath | None = None,
 ) -> None:
-    parent = shlex.quote(str(remote.parent))
-    path = shlex.quote(str(remote))
-    on_miss = shlex.join(seed) if seed else ":"
-    output = workspace.checked_command(
-        f"mkdir -p -- {parent} && if test -f {path}; then echo cached; "
-        f"else {on_miss}; fi",
-        timeout=120,
-    )
+    # The sandbox readiness probe may have already found the exact SDK
+    # archive. A newer helper revision still needs its own existence check.
+    cached = cached_archive == remote
+    if not cached:
+        parent = shlex.quote(str(remote.parent))
+        path = shlex.quote(str(remote))
+        on_miss = shlex.join(seed) if seed else ":"
+        output = workspace.checked_command(
+            f"mkdir -p -- {parent} && if test -f {path}; then echo cached; "
+            f"else {on_miss}; fi",
+            timeout=120,
+        )
+        cached = output.strip() == "cached"
     activate = shlex.join(command)
-    if output.strip() == "cached":
+    if cached:
         try:
             workspace.checked_command(activate, timeout=120)
             return
@@ -228,7 +235,18 @@ def actor_sdk_directory(version: str) -> str:
     return f"/tmp/pyromind-actor-sdk-bundle-v3-{version}"
 
 
-def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
+def actor_sdk_archive(storage_path: str, version: str) -> PurePosixPath:
+    return (
+        PurePosixPath(storage_path + PYROMIND_AGENT_RESOURCES_ROOT)
+        / f"actor-sdk-{version}.zip"
+    )
+
+
+def prepare_actor_sdk(
+    workspace: ActorWorkspace | AgentWorkspace,
+    *,
+    cached_archive: PurePosixPath | None = None,
+) -> str:
     with tempfile.TemporaryDirectory() as directory:
         bundle = build_platform_helper_wheel(Path(directory))
         sdk = distribution("pyromind-sdk")
@@ -277,10 +295,7 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
                         target.write(str(protobuf.locate_file(entry)), str(entry))
             return archive.read_bytes()
 
-        remote = (
-            PurePosixPath(workspace.storage_path + PYROMIND_AGENT_RESOURCES_ROOT)
-            / archive.name
-        )
+        remote = actor_sdk_archive(workspace.storage_path, version)
         sdk_dir = actor_sdk_directory(version)
         try:
             _prepare_cached_file(
@@ -297,6 +312,7 @@ def prepare_actor_sdk(workspace: ActorWorkspace | AgentWorkspace) -> str:
                     PLATFORM_SDK_VERSION,
                     bundle.version,
                 ],
+                cached_archive=cached_archive,
             )
         except ActorCommandFailed as error:
             raise PlatformSDKSetupError(

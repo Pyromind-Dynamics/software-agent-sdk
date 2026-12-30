@@ -17,4 +17,4 @@
 3. 先查运行目录下 iteration-init.json。已有 task_id 就沿用它。若为 unconfirmed，核对 Studio 任务和回调，禁止重复提交。确认创建前被拒绝且没有已提交记录时才可重试。提交后报告任务 ID，等待成功，核对全量 ID、预测及分数。未完成前保持原计划。
 4. 只有已授权启动下一轮时，set_iteration_plan 才能传 training_method="rubric_rl"、reward_approval_id、本次 iteration-init.json 内容作为 new_init（run_id、task_id、output_dir 均为字符串），省略 baseline_score 和旧 baseline_run_id。Eval 绑定新验证集。计划提交成功后才切换基线。
 
-新训练的 Prepare Init 优先按 [实验准备](../../model-evaluation-preparation/SKILL.md) 的「已有标注的 SFT 首次准备」第 4 至 6 步暂存和提交。查找本文件章节先 grep 标题再用返回行号。不同技能的行号不能通用。
+新训练的 Prepare Init 优先按 [实验准备](../../model-evaluation-preparation/SKILL.md) 的「已有标注的 SFT 首次准备」第 3 至 6 步暂存和提交。查找本文件章节先 grep 标题再用返回行号。不同技能的行号不能通用。

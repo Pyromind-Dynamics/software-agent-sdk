@@ -1,10 +1,12 @@
+import hashlib
 import json
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 from PIL import Image
 
+from pyromind_common.platform import dataset_scan
 from pyromind_common.platform.dataset_scan import preview_jsonl_schemas, scan_jsonl
 
 
@@ -101,6 +103,48 @@ def test_scan_rejects_media_escape_and_unsupported_shapes(tmp_path):
         source.write_text(json.dumps(data))
         with pytest.raises(ValueError):
             scan_jsonl(source, media_field="image", cache=tmp_path / "cache")
+
+
+def test_fingerprint_buffers_small_images_once_and_streams_large_ones(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "image.png"
+    Image.new("RGB", (32, 32), "red").save(path)
+    data = path.read_bytes()
+    expected = hashlib.sha256(data).digest()
+    monkeypatch.setattr(dataset_scan, "_IMAGE_BUFFER_LIMIT", len(data))
+    with (
+        path.open("rb") as stream,
+        patch.object(Path, "open", return_value=stream),
+        patch.object(stream, "read", wraps=stream.read) as read,
+        patch.object(stream, "seek", wraps=stream.seek) as seek,
+    ):
+        assert dataset_scan._fingerprint(path) == expected
+        read.assert_called_once_with(len(data) + 1)
+        seek.assert_not_called()
+
+    monkeypatch.setattr(dataset_scan, "_IMAGE_BUFFER_LIMIT", len(data) - 1)
+    with patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as digest:
+        assert dataset_scan._fingerprint(path) == expected
+        digest.assert_called_once()
+
+
+@pytest.mark.parametrize("change", ["grew", "replaced"])
+def test_fingerprint_rejects_file_changes(tmp_path, monkeypatch, change):
+    path = tmp_path / "image.png"
+    Image.new("RGB", (1, 1), "blue").save(path)
+    before = dataset_scan._stamp(path)
+    if change == "grew":
+        path.write_bytes(path.read_bytes() + b"extra")
+        after = before  # Simulate stale metadata on the mount.
+    else:
+        other = tmp_path / "other.png"
+        other.write_bytes(path.read_bytes())
+        other.replace(path)
+        after = dataset_scan._stamp(path)
+    monkeypatch.setattr(dataset_scan, "_stamp", Mock(side_effect=[before, after]))
+    with pytest.raises(ValueError, match="Image changed"):
+        dataset_scan._fingerprint(path)
 
 
 def test_image_split_audit_reads_once_and_separates_role_reuse(tmp_path, monkeypatch):
@@ -383,6 +427,7 @@ def test_training_preview_finds_nested_labeled_pairs_without_reading_images(
     scan.main()
     got = json.loads(capsys.readouterr().out)
     assert not got["truncated"]
+    assert "TRAIN --validation VAL" in got["mixed_image_counts"]
     assert "--select-images 2" in got["mixed_image_counts"]
     manifests = got["manifests"]
     assert set(manifests) == {
@@ -425,3 +470,244 @@ def test_training_preview_bounds_candidates_and_reports_partial_reads(tmp_path):
     assert got["truncated"] and len(got["manifests"]) == 24
     assert "train_024.jsonl" not in got["manifests"]
     assert "mixed_image_counts" not in got
+
+
+@pytest.mark.parametrize(
+    "issue",
+    [
+        None,
+        "non-square",
+        "different-size",
+        "overlap",
+        "missing-gt",
+        "conflicting-system",
+        "existing-layout",
+        "mixed-roles",
+        "same-id",
+        "label-input",
+        "freeze",
+    ],
+)
+@pytest.mark.parametrize("validation_flag", [[], ["--validation"]])
+def test_box_init_runs_only_after_full_paired_audit(
+    tmp_path, monkeypatch, capsys, issue, validation_flag
+):
+    import sys
+
+    from pyromind_common.platform import evaluation
+    from pyromind_common.platform.evaluation_html import validate_report_fragment
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "data"
+    root.mkdir()
+    for i, name in enumerate(("a", "b", "c", "d")):
+        size = (9, 9)
+        if name == "d" and issue in ("non-square", "different-size"):
+            size = (9, 8) if issue == "non-square" else (8, 8)
+        Image.new("RGB", size, ["blue", "red", "green", "white"][i]).save(
+            root / f"{name}.png"
+        )
+    system = "Localize on the first image, second is reference."
+    train = {
+        "id": "train",
+        "prompt": "Locate",
+        "system_prompt": system,
+        "images": ["a.png", "b.png"],
+        "answer": "train label",
+    }
+    val = {
+        "id": "val",
+        "prompt": "Locate",
+        "images": ["c.png", "d.png"],
+        "answer": "val label",
+    }
+    if issue == "missing-gt":
+        val.pop("answer")
+    if issue == "overlap":
+        val["images"][0] = "a.png"
+    if issue == "conflicting-system":
+        val["system_prompt"] = "unrelated"
+    if issue == "same-id":
+        val["id"] = "train"
+    template = {
+        "id": "template",
+        "images": ["b.png"],
+        "answer": "none",
+        "prompt": "Observe",
+    }
+    if issue == "mixed-roles":
+        template["images"] = ["a.png", "b.png", "c.png"]
+    files = [root / "train.jsonl", root / "val.jsonl"]
+    for path, row in zip(files, (train, val), strict=True):
+        path.write_text(json.dumps(row) + "\n" + json.dumps(template) + "\n")
+    before = [p.read_bytes() for p in files]
+    layout = Path("public_data/eval-report-layout.html")
+    if issue == "existing-layout":
+        layout.parent.mkdir()
+        layout.write_text("user layout")
+    args = [
+        "scan",
+        str(files[0]),
+        *validation_flag,
+        str(files[1]),
+        "--media-root",
+        str(root),
+        "--media-field",
+        "images",
+        "--select-images",
+        "2",
+        "--copy-train-system",
+        "--stage-box-init",
+        "/workspace/models/chosen",
+        "--gpu-product",
+        "NVIDIA-H20",
+        "--reference-field",
+        ("prompt" if issue == "label-input" else "answer"),
+    ]
+    monkeypatch.setattr(sys, "argv", args)
+    if issue == "freeze":
+        from pyromind_common.platform import token_budget
+        from pyromind_common.platform.preparation import StagingDirectory
+
+        (tmp_path / ".agents").symlink_to(
+            Path(__file__).resolve().parents[2] / ".agents"
+        )
+        original = token_budget._input_request
+
+        def local_request(stage, model, datasets, fields, instruction, mount):
+            source = Path(str(next(iter(datasets))).removeprefix("/workspace"))
+            return original(
+                stage, str(tmp_path), {source: 0}, fields, instruction, str(tmp_path)
+            )
+
+        def mounted(cls, path):
+            return cls(Path(path), f"/workspace/{Path(path).relative_to(tmp_path)}")
+
+        def measure(request):
+            [(name, line, _, vision)] = request["samples"]
+            assert vision and request["instruction"] == system
+            assert "val label" not in str(request["samples"])
+            return [[name, line, 973, 4096]], "python"
+
+        monkeypatch.setattr(StagingDirectory, "mounted", classmethod(mounted))
+        monkeypatch.setattr(token_budget, "_input_request", local_request)
+        monkeypatch.setattr(token_budget, "_measure_inputs", measure)
+        dataset_scan.main()
+        result = json.loads(capsys.readouterr().out)
+        workflow = Path(result["init"]["workflow_path"])
+        assert workflow.is_file()
+        definition = json.loads(
+            (workflow.parent / "evaluation-definition.json").read_text()
+        )
+        assert (
+            definition["evaluation_config"]["baseline_dataset_sha256"]
+            == result["audit"]["sha256"]["validation"]
+        )
+        assert definition["report_reference_field"] == "answer"
+        assert definition["report_html"] == layout.read_text()
+        assert definition["measured_input_tokens"] == 973
+        assert definition["inference"]["max_model_len"] == 2304
+        return
+    stage = Mock(
+        return_value={"name": "prediction", "run_id": "staged", "workflow_path": "test"}
+    )
+    monkeypatch.setattr(evaluation, "stage_prediction_init", stage)
+    if issue:
+        with pytest.raises(ValueError):
+            dataset_scan.main()
+        stage.assert_not_called()
+        if issue == "existing-layout":
+            assert layout.read_text() == "user layout"
+        else:
+            assert not layout.exists()
+        return
+    with patch.object(Image, "open", wraps=Image.open) as opened:
+        dataset_scan.main()
+        assert opened.call_count == 4
+    result = json.loads(capsys.readouterr().out)
+    assert result["init"] == stage.return_value
+    assert result["audit"]["unique_paths"] == 4
+    assert result["validation_system_prompts_copied"] == 1
+    assert [p.read_bytes() for p in files] == before
+    stage.assert_called_once()
+    params = stage.call_args.kwargs
+    assert params["source_path"] == result["manifests"]["validation"]
+    assert params["mapping"] == result["mapping"]
+    assert params["expected_dataset_sha256"] == result["audit"]["sha256"]["validation"]
+    assert params["task_prompt"] == system
+    assert params["report_reference_field"] == "answer"
+    assert "reference_field" not in params["mapping"]
+    assert "val label" not in str(params)
+    assert params["max_model_len"] == "auto"
+    assert params["gpu_count"] == 1
+    assert params["model_source"] == {"type": "storage"}
+    assert params["model_path"] == "/workspace/models/chosen"
+    assert params["gpu_product"] == "NVIDIA-H20"
+    assert 'data-scale="9"' in validate_report_fragment(params["report_html"])
+    assert layout.read_text() == params["report_html"]
+    assert "label" not in json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["val.jsonl", "--validation", "other.jsonl"],
+        ["--validation", "val.jsonl", "--validation", "other.jsonl"],
+        ["val.jsonl", "--preview"],
+        ["val.jsonl", "--media-root", ".", "--media-field", "images", "--limit", "1"],
+    ],
+)
+def test_split_cli_rejects_ambiguous_or_partial_validation(monkeypatch, extra):
+    monkeypatch.setattr("sys.argv", ["scan", "train.jsonl", *extra])
+    with pytest.raises(SystemExit) as exc:
+        dataset_scan.main()
+    assert exc.value.code == 2
+
+
+def test_preview_checks_instruction_and_text_labels_only_on_paired_rows(tmp_path):
+    from pyromind_common.platform.dataset_scan import preview_training_manifests
+
+    def write(path, *rows):
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    root = tmp_path / "dataset"
+    folder = root / "paired"
+    folder.mkdir(parents=True)
+    pair = {"images": ["a", "b"], "answer": "private label"}
+    training = {**pair, "system_prompt": "private shared"}
+    write(root / "sft_train.jsonl", {"images": ["a"]}, training, training)
+    write(folder / "train.jsonl", pair, pair)
+    write(folder / "validation.jsonl", pair, {**pair, "answer": " "})
+    write(folder / "validation_init.jsonl", {"images": ["a", "b"]})
+    write(root / "train_partial.jsonl", *([training] * 4097))
+    (root / "train_invalid.jsonl").write_text(json.dumps(training) + "\n{}")
+    for i, other in enumerate(
+        [
+            pair,
+            {**pair, "system_prompt": "private other"},
+            {**pair, "system_prompt": " "},
+        ]
+    ):
+        write(root / f"train_{i}.jsonl", other, training)
+
+    data = preview_training_manifests(root)["manifests"]
+    assert "private" not in str(data)
+    assert data["sft_train.jsonl"]["paired_images"] == {
+        "system_prompt": "uniform_nonempty",
+        "nonempty_text_answers": 2,
+    }
+    assert data["paired/train.jsonl"]["paired_images"]["system_prompt"] == "absent"
+    assert (
+        data["paired/validation.jsonl"]["paired_images"]["nonempty_text_answers"] == 1
+    )
+    assert (
+        data["paired/validation_init.jsonl"]["paired_images"]["nonempty_text_answers"]
+        == 0
+    )
+    for i in range(3):
+        assert (
+            data[f"train_{i}.jsonl"]["paired_images"]["system_prompt"]
+            == "inconsistent_or_empty"
+        )
+    for name in ["partial", "invalid"]:
+        assert "paired_images" not in data[f"train_{name}.jsonl"]

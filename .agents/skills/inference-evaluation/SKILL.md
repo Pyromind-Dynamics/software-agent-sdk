@@ -5,7 +5,7 @@ description: 模型效果评测的统一入口，包括 EchoMind 逐 checkpoint 
 
 # 模型推理评测
 
-明确要求首次训练且仅需预测的 Init，按 [实验准备](../model-evaluation-preparation/SKILL.md) 开头的第 4 至 6 步使用 stage_prediction_init、校验并提交。无显式生成参数时保留自动配置。已提交则沿用原回执，收到核验结果后再制定训练计划。
+明确要求首次训练且仅需预测的 Init，按 [实验准备](../model-evaluation-preparation/SKILL.md) 开头的第 3 至 6 步准备预测、校验并提交。符合双图像素框条件时，--stage-box-init 已调用 stage_prediction_init，不要重复暂存。无显式生成参数时保留自动配置。已提交则沿用原回执，收到核验结果后再制定训练计划。
 
 新建本地推理配置前，模型、模板、清单、映射、指令和生成参数与 Init 一致时复用长度依据。否则在 sdk_local 先测量再配置。
 `from pyromind_common.platform.token_budget import plan_token_budget`
@@ -44,5 +44,5 @@ Prepare 和实验阶段都支持数据分析与基模评测。Prepare 按[基线
 - 准备期或迭代期要求 Thinking 时，按[Thinking Init 响应解析与修复](references/thinking-init.md)核对配置。仅在校验通过且仍获授权时允许一次格式修复重试。
 - 更新已激活项目的 SFT 或 RL 基线，先核对[实验阶段基模复评](references/iteration-baseline.md)。沿用原预测重评分时无需新建推理。
 - 配置 Watch、选择或调整 Init / Eval 报告布局、核对漏评、已有预测或补充报告时，读[平台 Eval 报告与评分恢复](references/checkpoint-report.md)。
-- 新推理的字段、评分、资源、暂存与平台提交见[推理输入与执行](references/evaluation-submission.md)。先核验已有的任务 ID 和回执，结果不明时禁止重复提交。
+- 新推理的字段、评分、资源、暂存与平台提交见[推理输入与执行](references/evaluation-submission.md)。先核验已有的任务 ID 和回执，结果不明时禁止重复提交。配置评分时按所选 evaluator 的[字段白名单逐项检查](references/rubric-authoring.md)，避免混用不同算子的字段。
 - 查询进度、停止、恢复、打标或交付前，读[结果验证与恢复](references/evaluation-recovery.md)。区分阶段看板与用户要求的独立附件。平台成功后仍需核对实际产物和评测覆盖。

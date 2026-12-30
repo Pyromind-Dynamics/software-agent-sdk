@@ -11,6 +11,8 @@ description: >-
 处理已授权的工作流测试。请求含配置修改时，先使用 generate-workflow-dsl 完成 DSL 修改
 和校验，再继续测试。只要求生成或修改工作流时，交付校验后的 DSL。
 
+GRPO reader 的测试模式可能读取 0 行，不能证明样本映射通过。不要重投相同测试或自行切换模式。另有真实样本运行授权时，参见[独立读取检查](../workflow-execution/references/submission-context.md#grpo-独立读取检查)。
+
 ## 入口与准备
 
 确认当前 DSL 已存在后，用 `validate_workflow_dsl(test_mode=True)` 校验，

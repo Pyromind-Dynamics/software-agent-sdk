@@ -261,6 +261,7 @@ from pyromind_runtime.application.preparation_baseline import (
     recover_review_init,
     require_frozen_baseline_score,
     review_init_submission,
+    score_submission,
     sft_init_graphs,
     validated_init_graphs,
     verify_baseline_score,
@@ -593,7 +594,11 @@ from pyromind_runtime.ports.observability import (
     stage_slot,
     stage_step,
 )
-from pyromind_runtime.ports.preparation import PreparationStore, ResourceMediaReader
+from pyromind_runtime.ports.preparation import (
+    PreparationSnapshotReader,
+    PreparationStore,
+    ResourceMediaReader,
+)
 from pyromind_runtime.ports.project_flywheel import ProjectFlywheel
 from pyromind_runtime.ports.storage import (
     BoundedStorageReader,
@@ -844,6 +849,10 @@ class ConversationRuntime:
         # execution boundary because one check cannot cover cancellation races.
         self._auto_execution_wakeups: dict[str, asyncio.Event] = {}
         self._closing = False
+        self._summary_reads: dict[
+            tuple[str, str | None, tuple[str, ...]],
+            asyncio.Task[tuple[ConversationSnapshot, ...]],
+        ] = {}
         self.turn_recovery: ConversationRecoveryCoordinator | None = None
         self._workflows = (
             ReusableWorkflows(
@@ -2654,7 +2663,7 @@ class ConversationRuntime:
         jobs: list[BaselineJob] = [updated.baseline]
         if updated.baseline.scoring:
             jobs.append(updated.baseline.scoring)
-        await self._verify_init_jobs(owner, context, jobs, tasks, graphs)
+        graph = await self._verify_init_jobs(owner, context, jobs, tasks, graphs)
         assert self._preparations is not None
         saved = await self._plan_io(
             self._preparations.store.save, owner, updated, state.revision
@@ -2669,6 +2678,26 @@ class ConversationRuntime:
             and saved.baseline != state.baseline
         ):
             observe_workflow(self._observer, owner.conversation_id, preparation=saved)
+            if (
+                graph
+                and owner.profile_id == MANAGER_PROFILE
+                and not state.baseline
+                and not state.plan_history
+                and not receipt.get("score")
+                and saved.baseline == updated.baseline
+                and saved.baseline.status == "completed"
+                and saved.baseline.purpose == "training_plan"
+            ):
+                # Never make a saved baseline or its evidence handoff depend on
+                # this refresh. The monitor still owns delayed status checks.
+                try:
+                    await self._complete_recovered_init(
+                        store, owner, snapshot, saved.baseline, graph
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Init status refresh deferred: %s", type(exc).__name__
+                    )
             # A recovered Init has no automatic Studio turn. Hand off only a
             # newly verified result so reopening an old report cannot wake Main.
             if (
@@ -2710,7 +2739,8 @@ class ConversationRuntime:
         jobs: list[BaselineJob],
         tasks: set[str],
         graphs: dict[str, JsonObject],
-    ) -> None:
+    ) -> JsonObject | None:
+        verified = None
         for job in jobs:
             if not job.task_id or not self._external_task_query:
                 raise ValueError("A Studio evaluation receipt is required")
@@ -2731,11 +2761,124 @@ class ConversationRuntime:
                         "Studio graph differs from this session's validation"
                     )
                 name = accepted["name"]
+                if job is jobs[0]:
+                    verified = graphs[str(accepted["id"])]
             detail = await self._external_task_query.query(job.task_id, context)
             if (name is not None and detail.get("name") != name) or str(
                 detail.get("status")
             ).lower() != "succeeded":
                 raise ValueError("Studio has not completed this evaluation")
+        return verified
+
+    async def _complete_recovered_init(
+        self,
+        store: FileProductStore,
+        owner: PlanOwner,
+        snapshot: ConversationSnapshot,
+        baseline: PreparationBaseline,
+        graph: JsonObject,
+    ) -> None:
+        task = next(
+            (t for t in snapshot.external_tasks if t.task_id == baseline.task_id),
+            None,
+        )
+        if (
+            not task
+            or task.kind != "workflow_run"
+            or task.status not in {"pending", "running"}
+            or task.resume_auto_run
+            or task.resume_pending
+            or task.correlation is not None
+            or task.graph_run_id
+            or task.x_cluster != baseline.cluster
+            or not task.run_id
+            or task.workflow_name != graph["name"]
+        ):
+            return
+        init = init_inference(graph.get("nodes"), owner.conversation_id)
+        if (
+            not init
+            or init.run_id != baseline.run_id
+            or to_storage_api_path(init.output_dir) != baseline.output_dir
+            or to_storage_api_path(init.input_path) != baseline.request.dataset_path
+        ):
+            return
+        scope = owner.conversation_id
+        completed = task.model_copy(
+            update={
+                "status": "succeeded",
+                "updated_at": datetime.now().astimezone().isoformat(),
+                "error_summary": None,
+            }
+        )
+        # Recheck under the same store lock as the append. A callback,
+        # rebind or cluster change during Studio verification wins.
+        with store.lock_cleanup(owner.user_id, MANAGER_PROFILE) as current:
+            if (
+                store.load_x_cluster() != baseline.cluster
+                or task not in current.external_tasks
+                or not self._registry_only_update(store, task)
+                or task.task_id in _project_platform_task_ids(current)
+                or validated_init_graphs(current, origin_run_id=task.run_id).get(
+                    str(graph["id"])
+                )
+                != graph
+            ):
+                return
+            if self._external_tasks:
+                registered = self._external_tasks.resolve(scope, task.task_id)
+                if (
+                    not registered
+                    or self.resolve_external_task_owner(task.task_id) != scope
+                    or ExternalTaskState.model_validate(registered) != task
+                ):
+                    return
+            # Same identity as callbacks and the monitor. No graph resume,
+            # version sweep or second preparation refresh for this passive wait.
+            event, updated = store.append(
+                ProductEvent(
+                    event_id=f"external-task:{task.task_id}:terminal",
+                    conversation_id=scope,
+                    type="external_task.completed",
+                    payload=completed.model_dump(mode="json"),
+                )
+            )
+        if event.seq <= current.through_seq:
+            return
+        self._publish(event)
+        self._observe_transition(event, updated)
+        if self._external_tasks:
+            try:
+                self._external_tasks.update_status(
+                    scope, task.task_id, completed.status
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Init task registry refresh failed: %s", type(exc).__name__
+                )
+        active = self._active.get(scope)
+        if (
+            active
+            and not active.stopping
+            and active.context.x_cluster == baseline.cluster
+            and not self._suspends_auto_execution(scope)
+        ):
+            # Clear the adapter's wait only. Nothing is pending to acknowledge,
+            # and no stale task payload is written after the asynchronous call.
+            # A slow context append must not hold up the evidence handoff.
+            async with asyncio.timeout(1), self._use(scope):
+                await self._notify_with_observation(
+                    active,
+                    updated,
+                    await self._task_notification(
+                        active,
+                        store,
+                        completed,
+                        status=completed.status,
+                        error_summary=None,
+                        auto_run=False,
+                    ),
+                )
 
     async def _import_legacy_eval_baseline(
         self,
@@ -2909,6 +3052,33 @@ class ConversationRuntime:
             "If preparing a plan, save it for UI confirmation and stop "
             "after a brief summary. Only the user can start the saved plan."
         )
+        # The first draft can start before a training method is recorded.
+        # Give locations, not a route decision or a prefilled plan.
+        access = store.access_policy()
+        if (
+            not report_only
+            and not baseline.scoring
+            and not state.plan_history
+            and state.training_method in (None, "sft")
+            and access["profile_id"] == MANAGER_PROFILE
+            and {"read", "set_preparation_plan"} <= set(access["tool_allowlist"] or ())
+            and {"model-evaluation-preparation", "training-resource-config"}
+            <= set(access["skill_allowlist"] or ())
+        ):
+            instruction += (
+                " For an initial SFT draft, batch independent read calls with "
+                "the Init inspection. For guidance still needed, read directly "
+                "under .agents/skills/model-evaluation-preparation/ (SKILL.md "
+                "planning section, references/plan.md, workflow-nodes.json) and "
+                ".agents/skills/training-resource-config/ (SKILL.md, "
+                "references/decision-rules.md). For unresolved fields read "
+                "knowledge/nodes/<Node>/<Node>.md in that batch, e.g. "
+                "TrainingConfigBuilderNode, DatasetConfigBuilderNode or "
+                "DatasetConfigBuilderVisionNode for images. Search only if "
+                "these paths do not resolve the question. Defer wiring details "
+                "to execution unless they affect the plan. Keep required bindings "
+                "and evidence, stating each decision once."
+            )
         self._queue_task(
             store,
             scope.conversation_id,
@@ -3027,6 +3197,76 @@ class ConversationRuntime:
         )
         return baseline
 
+    async def _recover_iteration_score(
+        self,
+        store: FileProductStore,
+        snapshot: ConversationSnapshot,
+        context: RequestContext,
+        *,
+        origin: str | None = None,
+        score: BaselineScore | None = None,
+    ) -> None:
+        """Verify a missing Studio callback for a validated rescore."""
+        query, reader = self._external_task_query, self._accepted_workflow_reader
+        cluster = context.x_cluster
+        if not query or not reader or not cluster or cluster != store.load_x_cluster():
+            return
+        try:
+            candidate = score_submission(
+                snapshot, origin=origin, output=score.output_dir if score else None
+            )
+            if not candidate:
+                return
+            run, graphs = candidate
+            address = await asyncio.to_thread(
+                store.issued_evaluation_address, run, cluster
+            )
+            if not address:
+                return
+            async with asyncio.timeout(12):
+                receipt = await query.unique_training_receipt((address,), context)
+                if not receipt or receipt[0] != address:
+                    return
+                task_id = receipt[1]
+                scope = snapshot.conversation_id
+                if (
+                    score and task_id != score.task_id
+                ) or self.resolve_external_task_owner(task_id) not in (None, scope):
+                    return
+                correlation = store.resolve_task_correlation(address)
+                accepted = await reader(task_id, context)
+                if not matches_validated_init(accepted, graphs):
+                    return
+                detail = await query.query(task_id, context)
+                if str(detail.get("task_id")) != task_id or detail.get(
+                    "name"
+                ) != accepted.get("name"):
+                    return
+                status = _normalize_external_status(str(detail.get("status") or ""))
+        except Exception:
+            # Read failures leave the existing signed-callback gate in force.
+            logger.info("Studio rescore receipt not yet verified")
+            return
+        current = await asyncio.to_thread(store.load_snapshot)
+        if (
+            current.active_run_id != snapshot.active_run_id
+            or current.automatic_turns_suspended
+            or any(
+                t.run_id == run or t.task_id == task_id for t in current.external_tasks
+            )
+            or cluster != store.load_x_cluster()
+        ):
+            return
+        await self.deliver_external_task_status(
+            scope,
+            task_id=task_id,
+            status=status,
+            correlation=correlation,
+            trusted_platform=True,
+            workflow_name=str(accepted["name"]),
+            auto_run=score is None,
+        )
+
     async def _iteration_reward_score(
         self,
         owner: PlanOwner,
@@ -3064,6 +3304,9 @@ class ConversationRuntime:
         if score.task_id == baseline.task_id:
             raise ValueError("Scoring requires a separate Studio task")
         store = self._store(owner.conversation_id)
+        if not any(task.task_id == score.task_id for task in snapshot.external_tasks):
+            await self._recover_iteration_score(store, snapshot, context, score=score)
+            snapshot = await asyncio.to_thread(store.load_snapshot)
         if not any(
             task.task_id == score.task_id
             and task.status == "succeeded"
@@ -11508,6 +11751,56 @@ class ConversationRuntime:
             + "Submit at most one corrected attempt. Preserve the old receipt."
         )
 
+    def _signed_init_candidate(
+        self, store: FileProductStore, task: ExternalTaskState, context: RequestContext
+    ) -> bool:
+        # Studio labels signed evaluation callbacks as data_preparation. A real
+        # Dataset task, a project execution or a parked graph keeps its own turn.
+        ref = task.correlation
+        return bool(
+            task.kind == "data_preparation"
+            and task.status == "succeeded"
+            and task.resume_auto_run
+            and ref
+            and ref.task_kind == "evaluation"
+            and ref.execution is None
+            and ref.cluster
+            and ref.cluster == context.x_cluster
+            and task.x_cluster in (None, ref.cluster)
+            and self._preparations
+            and self._registry_only_update(store, task)
+            and (policy := store.preparation_policy())
+            and policy.baseline_required_for
+            and store.verify_task_correlation(ref)
+        )
+
+    async def _verified_init_queued(
+        self, active: _ActiveConversation, store: FileProductStore, task_id: str
+    ) -> bool:
+        # Import the receipt before asking Main to investigate an unbound Init.
+        # Re-read the durable state: an overview refresh can win the save race.
+        scope = active.handle.session_id
+        try:
+            await self.get_preparation(scope, active.context)
+        except Exception as exc:
+            # Studio/Storage may be unavailable after the terminal callback.
+            # Keep the normal notification unless durable evidence already won.
+            logger.warning("Init receipt refresh failed: %s", type(exc).__name__)
+        owner = self._preparation_owner(scope, active.context)
+        assert self._preparations
+        state = await self._plan_io(self._preparations.store.get, owner)
+        job = state.planning_evidence()
+        return bool(
+            job
+            and job.task_id == task_id
+            and state.baseline
+            and state.baseline.cluster == active.context.x_cluster
+            and any(
+                item.get("task_id") == f"preparation-evidence:{job.run_id}"
+                for item in store.load_snapshot().experiment_queue or ()
+            )
+        )
+
     async def _task_notification(
         self,
         active: _ActiveConversation,
@@ -11601,6 +11894,26 @@ class ConversationRuntime:
                 "platform task, include its task ID. If you need the user's input, "
                 "explain the result and the blocker in the input request."
             )
+            if (
+                status == "succeeded"
+                and stage_kind == "train"
+                and task.kind == "workflow_run"
+                and task.correlation
+                and task.correlation.signature
+                and not blocks_origin_turn
+                and self.checkpoint_evaluations is not None
+                and {"sdk_query", "training_analysis", "run_checkpoint_eval"}
+                <= set(store.access_policy()["tool_allowlist"] or ())
+            ):
+                facts["reporting_instruction"] += (
+                    " If this run has a managed checkpoint Watch, combine any "
+                    "needed training_analysis(operation=artifacts) and "
+                    "sdk_query(operation=checkpoint_status) checks before one "
+                    "update. Distinguish saved checkpoints from evaluated ones. "
+                    "While evaluation is progressing, leave polling and queued "
+                    "report delivery to Runtime. Address failures, missing "
+                    "artifacts and independent user requests directly."
+                )
         repair = None
         if (
             auto_run
@@ -15923,6 +16236,7 @@ class ConversationRuntime:
         context: RequestContext,
         *,
         recover_inputs: bool = True,
+        for_listing: bool = False,
     ) -> ConversationSnapshot:
         if store.harness_id() not in self.adapters:
             snapshot = await asyncio.to_thread(store.load_snapshot)
@@ -15982,11 +16296,17 @@ class ConversationRuntime:
             conversation_id=conversation_id,
             profile_id=context.profile_id,
         )
-        preparation, project, identity = await asyncio.gather(
-            self._plan_io(self._preparations.store.get, owner),
-            self._plan_io(self._preparations.store.project, owner),
-            self._plan_io(self._preparations.store.identity, owner),
-        )
+        plans = self._preparations.store
+        if for_listing and isinstance(plans, PreparationSnapshotReader):
+            preparation, project, identity = await self._plan_io(
+                plans.read_preparation_snapshot, owner
+            )
+        else:
+            preparation, project, identity = await asyncio.gather(
+                self._plan_io(plans.get, owner),
+                self._plan_io(plans.project, owner),
+                self._plan_io(plans.identity, owner),
+            )
         if project is not None and not policy.allowed_roles:
             project = self._preserve_started_iteration(project, snapshot)
             if (
@@ -16959,7 +17279,9 @@ class ConversationRuntime:
             return await asyncio.shield(task)
         if self._workflows and isinstance(command, CancelCommand):
             await self._workflows.cancel(conversation_id)
-        return await self._send_claimed(conversation_id, command, receipt, context)
+        return await self._send_claimed(
+            conversation_id, command, receipt, context, recovery=recovery
+        )
 
     def _input_response_done(self, task: asyncio.Task[CommandReceipt]) -> None:
         self._input_response_tasks.discard(task)
@@ -16972,6 +17294,8 @@ class ConversationRuntime:
         command: ProductCommand,
         receipt: CommandReceipt,
         context: RequestContext,
+        *,
+        recovery: TurnRecovery | None = None,
     ) -> CommandReceipt:
         store = self._store(conversation_id)
         current = self._active.get(conversation_id)
@@ -17111,7 +17435,7 @@ class ConversationRuntime:
                     conversation_id, command.command_id, "completed"
                 )
                 # The runner completes this message when it consumes the instruction.
-                pending, _ = store.append(
+                pending, snapshot = store.append(
                     ProductEvent(
                         conversation_id=conversation_id,
                         type="message.started",
@@ -17129,6 +17453,26 @@ class ConversationRuntime:
                     )
                 )
                 self._publish(pending)
+                # A gate can retire the callback's recovery record while its
+                # runner stays alive. Supervise that runner, keeping the durable
+                # command root so recovery cannot replay this admission.
+                if (
+                    self.turn_recovery
+                    and recovery
+                    and recovery.phase == "executing"
+                    and recovery.command == command
+                    and recovery.run_id == command.command_id != run_id
+                    and response.get("accepted") is True
+                    and response["steered"] is True
+                    and run_id
+                    and pre_send
+                    and pre_send.active_run_id == run_id == snapshot.active_run_id
+                    and not gated(pre_send)
+                    and not gated(snapshot)
+                ):
+                    bound = self.turn_recovery.save(store, recovery, run_id=run_id)
+                    if bound:
+                        self.turn_recovery.admitted(store, bound)
             if isinstance(command, UserMessageCommand):
                 await self._deliver_backlog_after_message(
                     active, store, conversation_id
@@ -17990,6 +18334,11 @@ class ConversationRuntime:
             if not await self._resume_graph(conversation_id, task.graph_run_id):
                 return persisted
         if active is not None and notify:
+            if self._signed_init_candidate(store, task, active.context):
+                # Use the same serialized dispatcher as reconnects. The callback
+                # is already durable, so receipt I/O need not block Studio.
+                self._schedule_notification_retry(conversation_id, immediate=True)
+                return persisted
             async with self._use(conversation_id):
                 try:
                     response: JsonObject = {"accepted": True}
@@ -18041,14 +18390,18 @@ class ConversationRuntime:
                     self._schedule_notification_retry(conversation_id)
         return persisted
 
-    def _schedule_notification_retry(self, conversation_id: str) -> None:
+    def _schedule_notification_retry(
+        self, conversation_id: str, *, immediate: bool = False
+    ) -> None:
         if conversation_id in self._notification_retries or self._closing:
             return
 
         async def retry() -> None:
+            delay = 0 if immediate else 2
             try:
                 while not self._closing:
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(delay)
+                    delay = 2
                     active = self._active.get(conversation_id)
                     store = self._store(conversation_id)
                     snapshot = store.load_snapshot()
@@ -18601,7 +18954,9 @@ class ConversationRuntime:
                 try:
                     await asyncio.wait_for(registration[1].wait(), timeout=2)
                 except TimeoutError:
-                    pass
+                    await self._recover_iteration_score(
+                        store, snapshot, context, origin=run_id
+                    )
                 finally:
                     if active.iteration_registration is registration:
                         active.iteration_registration = None
@@ -18704,6 +19059,10 @@ class ConversationRuntime:
         # Release admission waiters first so shutdown can fail them immediately
         # instead of blocking on a suspended graph.
         self._closing = True
+        listings = tuple(self._summary_reads.values())
+        for listing in listings:
+            listing.cancel()
+        await asyncio.gather(*listings, return_exceptions=True)
         if self.turn_recovery:
             await self.turn_recovery.stop()
         scheduling = tuple(self._dashboard_schedule_tasks.values())
@@ -19481,12 +19840,20 @@ class ConversationRuntime:
         *,
         conversation_ids: tuple[str, ...] | None = None,
     ) -> tuple[ConversationSnapshot, ...]:
-        snapshots: list[ConversationSnapshot] = []
         if not self.conversation_root.is_dir():
             return ()
         authorized, owners = await asyncio.to_thread(
             self._listing_candidates, context, conversation_ids
         )
+        return await self._load_listed_snapshots(context, authorized, owners)
+
+    async def _load_listed_snapshots(
+        self,
+        context: RequestContext,
+        authorized: list[FileProductStore],
+        owners: list[PlanOwner],
+    ) -> tuple[ConversationSnapshot, ...]:
+        snapshots: list[ConversationSnapshot] = []
         missing: set[str] = set()
         if owners and self._preparations is not None:
             try:
@@ -19510,7 +19877,9 @@ class ConversationRuntime:
                 continue
             try:
                 snapshots.append(
-                    await self._load_saved_snapshot(conversation_id, store, context)
+                    await self._load_saved_snapshot(
+                        conversation_id, store, context, for_listing=True
+                    )
                 )
             except Exception:
                 # A single unreadable conversation must not take down the
@@ -19529,6 +19898,44 @@ class ConversationRuntime:
         )
         return tuple(snapshots)
 
+    async def _summary_snapshots(
+        self,
+        context: RequestContext,
+        conversation_ids: tuple[str, ...] | None,
+    ) -> tuple[ConversationSnapshot, ...]:
+        if context.profile_id != MANAGER_PROFILE or not self.conversation_root.is_dir():
+            return await self.list_snapshots(context, conversation_ids=conversation_ids)
+
+        # A workspace can be archived without changing the router's list of
+        # IDs. Authorize each request before joining an in-flight scan.
+        authorized, owners = await asyncio.to_thread(
+            self._listing_candidates, context, conversation_ids
+        )
+        if not authorized:
+            return ()
+        if self._closing:
+            return await self._load_listed_snapshots(context, authorized, owners)
+        key = (
+            context.user_id,
+            context.x_cluster,
+            tuple(store.conversation_dir.name for store in authorized),
+        )
+        pending = self._summary_reads.get(key)
+        if pending is None or pending.done():
+            pending = asyncio.create_task(
+                self._load_listed_snapshots(context, authorized, owners)
+            )
+            self._summary_reads[key] = pending
+
+            def release(task: asyncio.Task[tuple[ConversationSnapshot, ...]]) -> None:
+                if self._summary_reads.get(key) is task:
+                    del self._summary_reads[key]
+                if not task.cancelled():
+                    task.exception()  # All HTTP waiters may already have disconnected.
+
+            pending.add_done_callback(release)
+        return await asyncio.shield(pending)
+
     async def list_summaries(
         self,
         context: RequestContext,
@@ -19538,9 +19945,7 @@ class ConversationRuntime:
         started = time.perf_counter()
         result = "error"
         try:
-            snapshots = await self.list_snapshots(
-                context, conversation_ids=conversation_ids
-            )
+            snapshots = await self._summary_snapshots(context, conversation_ids)
             summaries = []
             for snapshot in snapshots:
                 summary = ConversationSummary.from_snapshot(snapshot)
@@ -20030,6 +20435,15 @@ class ConversationRuntime:
                     continue
             else:
                 try:
+                    auto_run = task.resume_auto_run
+                    if self._signed_init_candidate(store, task, active.context):
+                        # Always clear the adapter's outstanding platform wait.
+                        # Only the matching verified queue item may own the turn.
+                        auto_run = not await self._verified_init_queued(
+                            active, store, task.task_id
+                        )
+                        if store.load_snapshot().automatic_turns_suspended:
+                            return
                     response = await self._notify_with_observation(
                         active,
                         snapshot,
@@ -20039,7 +20453,7 @@ class ConversationRuntime:
                             task,
                             status=task.status,
                             error_summary=task.error_summary,
-                            auto_run=task.resume_auto_run,
+                            auto_run=auto_run,
                         ),
                     )
                 except Exception:

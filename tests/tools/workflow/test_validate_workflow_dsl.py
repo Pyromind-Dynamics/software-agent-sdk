@@ -120,6 +120,33 @@ def _edge(source, target, port):
     return {"source": source, "target": target, "targetHandle": port}
 
 
+@pytest.mark.parametrize("debug", [False, True])
+def test_grpo_reader_warns_about_empty_test_runs_without_changing_mode(
+    monkeypatch, debug
+):
+    response = _valid_response()
+    workflow = {
+        "nodes": [_node("14", "ModelValidateGRPODataloaderNode", limit=2)],
+        "edges": [],
+    }
+    response.json()["data"]["workflow"] = workflow
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: response)
+    result = ValidateWorkflowDslExecutor()(
+        ValidateWorkflowDslAction(dsl="reader", test_mode=debug)
+    )
+    assert result.valid and not result.errors
+    assert result.raw_response is not None
+    graph = result.raw_response["data"]["workflow"]
+    assert graph.get("execution_argos", []) == (
+        [{"execution_mode": "test"}] if debug else []
+    )
+    if debug:
+        assert [w.code for w in result.warnings] == ["GRPO_READER_TEST_MODE"]
+        assert "validated_rows=0" in result.text and "workflow_run" in result.text
+    else:
+        assert not result.warnings
+
+
 @pytest.mark.parametrize(
     ("extra", "valid"),
     [(None, False), ({}, True), ({"grpo_collator_entry": " "}, False)],
@@ -709,3 +736,46 @@ def test_validate_workflow_dsl_output_schema_describes_api_fields() -> None:
     assert "408/429/5xx" in retryable_description
     assert failure_stage_description is not None
     assert "SDK workflow schema" in failure_stage_description
+
+
+@pytest.mark.parametrize(
+    "tracking", ["missing", "other", "connected", "inline", "debug"]
+)
+def test_grpo_tracking_warning_does_not_mutate_or_block_graph(monkeypatch, tracking):
+    response = _valid_response()
+    graph = {
+        "nodes": [
+            _node(
+                "4",
+                "ModelTrainGRPONode",
+                **(
+                    {"wandb_config": {"project": "old"}} if tracking == "inline" else {}
+                ),
+            ),
+            _node(
+                "5",
+                "PyroMindWandbConfigBuilderNode",
+                wandb_project="sample",
+                wandb_api_key="Auto-fill",
+            ),
+            _node("6", "ModelTrainSFTNode"),
+        ],
+        "edges": [_edge("5", "4" if tracking == "connected" else "6", "wandb_config")]
+        if tracking in {"connected", "other"}
+        else [],
+    }
+    response.json()["data"]["workflow"] = graph
+    monkeypatch.setattr(httpx, "post", lambda *a, **kw: response)
+    result = ValidateWorkflowDslExecutor()(
+        ValidateWorkflowDslAction(dsl="grpo", test_mode=tracking == "debug")
+    )
+    assert result.valid and not result.errors
+    assert result.raw_response is not None
+    assert result.raw_response["data"]["workflow"]["edges"] == graph["edges"]
+    if tracking in {"missing", "other"}:
+        assert [(w.node_id, w.code) for w in result.warnings] == [
+            ("4", "GRPO_TRACKING_UNBOUND")
+        ]
+        assert "Auto-fill" in result.text and "wandb_config" in result.text
+    else:
+        assert not result.warnings

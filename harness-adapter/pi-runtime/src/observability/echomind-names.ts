@@ -133,6 +133,7 @@ const nodeReferences = new Map([
 function terminalLabel(stage: Stage, command: string): EchoMindLabel {
   // Inspect a bounded prefix and tail for known helper calls, not free-form titles.
   const source = command.length > 16384 ? command.slice(0, 8192) + "\n" + command.slice(-8192) : command;
+  if (/\bsubmit_prediction_init\s*\(/.test(source)) return label("init", "Submit Platform Workflow");
   const target = /\bstage_iteration_score\b|\bbaseline_score\b/.test(source) ? "reward"
     : /\b(?:submit_init|stage_init)\.py\b|\bprepare-init\.json\b|\bstage_prediction_init\b|\bPYROMIND_PREPARATION_CONVERSATION_ID\b|\/init\//.test(source) ? "init" : stage;
   if (/\.studio\.(?:create|submit)\w*\s*\(|\bsubmit_(?:validated_)?workflow\s*\(/.test(source)) return label(target, "Submit Platform Workflow");
