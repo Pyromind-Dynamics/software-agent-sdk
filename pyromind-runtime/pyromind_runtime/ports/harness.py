@@ -279,6 +279,38 @@ class SessionContextReader(Protocol):
         ...
 
 
+class SessionModel(ContractModel):
+    model: str
+    base_url: str
+    managed: bool = False
+    key_ref: str | None = None
+    key_owner: str | None = None
+    model_revision: str | None = Field(default=None, exclude=True)
+    api: str | None = None
+    thinking_level: str | None = None
+    context_window: int | None = None
+
+    def configuration(self) -> JsonObject:
+        return {
+            "model": self.model,
+            "base_url": self.base_url,
+            "managed_gateway": self.managed,
+            "api": self.api,
+            "thinking_level": self.thinking_level,
+            "context_window": self.context_window,
+            **(
+                {"key_ref": self.key_ref, "key_owner": self.key_owner}
+                if self.key_ref
+                else {}
+            ),
+        }
+
+
+@runtime_checkable
+class SessionModelSource(Protocol):
+    def session_model(self, conversation_id: str) -> SessionModel: ...
+
+
 @runtime_checkable
 class SessionModelReader(Protocol):
     async def session_model_id(self, conversation_id: str) -> str | None:

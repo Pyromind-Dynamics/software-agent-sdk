@@ -572,6 +572,7 @@ from pyromind_runtime.ports.harness import (
     SessionHandle,
     SessionLivenessAdapter,
     SessionModelReader,
+    SessionModelSource,
     SessionSpec,
     StageAnalysisModelError,
     WorkflowStorageProvider,
@@ -10633,10 +10634,22 @@ class ConversationRuntime:
                 ready_projection_finished,
             ),
         )
+        revision = None
+        if isinstance(active.adapter, SessionModelSource) and any(
+            (prior := jobs.get(item.job_id)) is None or prior.failure_step == "model"
+            for item in candidates
+        ):
+            revision = active.adapter.session_model(
+                active.handle.session_id
+            ).model_revision
         for candidate in candidates:
-            job = jobs.get(candidate.job_id)
-            if job is None:
-                job = candidate
+            prior = jobs.get(candidate.job_id)
+            job = (
+                prior.for_model_revision(revision)
+                if prior
+                else candidate.model_copy(update={"model_revision": revision})
+            )
+            if job != prior:
                 self._record_stage_analysis(store, job)
             if (
                 job.status == "queued"
@@ -10822,10 +10835,13 @@ class ConversationRuntime:
     def _record_stage_analysis(
         self, store: FileProductStore, job: StageAnalysisJob
     ) -> None:
+        event_id = f"stage-analysis:{job.job_id}:{job.status}"
+        if job.model_revision:
+            event_id += f":{job.model_revision}"
         event, _ = store.append(
             ProductEvent(
                 conversation_id=store.conversation_dir.name,
-                event_id=f"stage-analysis:{job.job_id}:{job.status}",
+                event_id=event_id,
                 type="project_stage_analysis.changed",
                 payload={"job": job.model_dump(mode="json")},
             )

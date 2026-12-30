@@ -20,6 +20,7 @@ from pyromind_agent_server.api.execution_view import execution_event, execution_
 from pyromind_agent_server.api.schemas import (
     CreateConversationRequest,
     ForkConversationRequest,
+    ModelSelection,
 )
 from pyromind_agent_server.auth_context import request_context
 from pyromind_agent_server.bootstrap import ensure_product_runtime
@@ -32,6 +33,11 @@ from pyromind_agent_server.echomind_storage_cleanup import StorageCleanupError
 from pyromind_agent_server.profiles import DEFAULT_PRODUCT_PROFILE, ConversationProfile
 from pyromind_agent_server.service_context import ProductServiceContext
 from pyromind_common.platform.evaluation_html import InvalidEvaluationHtml
+from pyromind_common.platform.llm_gateways import (
+    TOKEN_PLAN_URL,
+    gateway_keys,
+    normalize_gateway_url,
+)
 from pyromind_runtime.application.baseline_reports import LayoutConflict
 from pyromind_runtime.application.conversation_runtime import ConversationRuntime
 from pyromind_runtime.application.conversation_storage_cleanup import (
@@ -291,13 +297,25 @@ def create_product_router(
         conversation_id = uuid4().hex
         conversations_dir = get_conversation_service(request).conversations_dir
         selected = profile.for_model(body.llm.model or os.getenv("LLM_MODEL"))
+        try:
+            model_config = (
+                body.llm.echomind_configuration(context.user_id)
+                if profile.profile_id == MANAGER_PROFILE
+                else body.llm.model_dump(mode="json")
+            )
+        except OSError as exc:
+            raise HTTPException(503, detail="会话密钥暂时无法保存") from exc
+        except ValueError as exc:
+            raise HTTPException(
+                422, detail="模型、网关或密钥不可用，请重新打开模型设置"
+            ) from exc
         spec = SessionSpec(
             conversation_id=conversation_id,
             user_id=context.user_id,
             workspace_root=str(conversations_dir / conversation_id),
             initial_message=((TextContent(text=body.message),) if body.message else ()),
             workflow_xyflow=body.workflow_xyflow,
-            model_configuration=body.llm.model_dump(mode="json"),
+            model_configuration=model_config,
             user_input_enabled=body.user_input_enabled
             or profile.preparation_policy is not None,
             extra=body.extra,
@@ -356,6 +374,37 @@ def create_product_router(
         )
 
     if profile.profile_id == MANAGER_PROFILE:
+
+        @router.get("/model-settings")
+        async def model_settings():
+            try:
+                keys = gateway_keys()
+                url = normalize_gateway_url(
+                    os.getenv("LLM_BASE_URL") or "https://api.openai.com/v1"
+                )
+            except ValueError as exc:
+                raise HTTPException(503, detail="模型网关配置无法读取") from exc
+            urls = sorted({*keys, url, TOKEN_PLAN_URL})
+            return {
+                "default": {"model": os.getenv("LLM_MODEL", "gpt-4o"), "base_url": url},
+                "gateways": urls,
+                "requires_api_key": [item for item in urls if item not in keys],
+            }
+
+        @router.put("/model-settings")
+        async def prepare_model_settings(body: ModelSelection, request: Request):
+            context = context_for(request)
+            try:
+                selection = body.resolve(context.user_id)
+                return {
+                    "model": selection.model,
+                    "base_url": selection.base_url,
+                    **({"key_ref": selection.key_ref} if selection.key_ref else {}),
+                }
+            except ValueError as exc:
+                raise HTTPException(422, detail="网关或密钥不可用，请重新设置") from exc
+            except OSError as exc:
+                raise HTTPException(503, detail="模型设置暂时无法保存") from exc
 
         @router.get("/{conversation_id}/lifecycle/{kind}/{target}")
         @router.post("/{conversation_id}/lifecycle/{kind}/{target}")

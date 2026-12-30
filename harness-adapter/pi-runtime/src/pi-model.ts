@@ -196,9 +196,15 @@ function deepSeekModel(
       supportsStore: false,
       maxTokensField: "max_tokens",
       requiresReasoningContentOnAssistantMessages: true,
-      thinkingFormat: openRouter ? "openrouter" : "deepseek",
+      thinkingFormat: openRouter ? "openrouter" : deepSeekThinkingFormat(baseUrl),
     },
   };
+}
+
+function deepSeekThinkingFormat(baseUrl: string): "openai" | "deepseek" {
+  // Token Plan accepts reasoning_effort but rejects DeepSeek's extra thinking field.
+  return new URL(baseUrl).hostname === "token-plan-cn-east-1.pyromind-asia.cn"
+    ? "openai" : "deepseek";
 }
 
 function isOfficialOpenAIBaseUrl(value: string): boolean {
