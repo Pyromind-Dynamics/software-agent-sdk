@@ -2078,7 +2078,10 @@ def test_sft_submission_checks_answer_field_in_both_inputs(
                 }
             )
     if missing:
-        with pytest.raises(ValueError, match=f"SFT {missing}_data_path.*cot_target"):
+        with pytest.raises(
+            ValueError,
+            match=rf"{missing} \({missing}\.jsonl\) row 1: cannot read cot_target",
+        ):
             submit_workflow(direct_sdk, graph, out_id="signed-context")
         assert studio_http.requests == []
     else:
@@ -2641,6 +2644,46 @@ def test_replay_workflow_name_is_preserved_before_submission(
         )
         task = submit_workflow(direct_sdk, workflow, out_id="ctx", name=supplied_name)
         assert str(task.task_id) == "991"
+
+
+@pytest.mark.parametrize("grpo", [True, False])
+def test_flat_reader_default_is_checked_in_plan_and_submission(
+    tmp_path, monkeypatch, grpo
+):
+    monkeypatch.setattr(sdk_workflows, "WORKSPACE_ROOT", str(tmp_path))
+    fields = {"user_prompt_field": "prompt"}
+    spec = sdk_workflows.TrainingDataSpec(
+        splits={"train": "/workspace/train.jsonl"}, train_fields=fields
+    )
+    assert spec.train_fields == {**fields, "assistant_response_field": "gt"}
+    trainer = "ModelTrainGRPONode" if grpo else "ModelTrainSFTNode"
+    graph = {
+        "nodes": [
+            {"id": "t", "data": {"nodeType": trainer}},
+            {
+                "id": "r",
+                "data": {"nodeType": "DatasetConfigBuilderTextNode", "config": fields},
+            },
+            {
+                "id": "d",
+                "data": {
+                    "nodeType": "DatasetConfigBuilderNode",
+                    "config": {"train_data_path": spec.splits["train"]},
+                },
+            },
+        ],
+        "edges": [
+            {"source": "r", "target": "d", "targetHandle": "dataset_kind_config"},
+            {"source": "d", "target": "t", "targetHandle": "dataset_config"},
+        ],
+    }
+    path = tmp_path / "train.jsonl"
+    path.write_text('{"prompt":"question","gt":"A"}\n')
+    sdk_workflows.verify_training_data(spec, str(tmp_path))
+    sdk_workflows._check_training_data(graph, spec, grpo=grpo, digests={})
+    path.write_text('{"prompt":"question"}\n')
+    with pytest.raises(ValueError, match="cannot read gt"):
+        sdk_workflows._check_training_data(graph, spec, grpo=grpo, digests={})
 
 
 @pytest.mark.parametrize(

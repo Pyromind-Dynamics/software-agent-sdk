@@ -1,4 +1,4 @@
-"""Read-only training input checks shared by planning and SFT submission."""
+"""Read-only training input checks shared by planning and submission."""
 
 from __future__ import annotations
 
@@ -240,7 +240,6 @@ class TrainingDataSpec(BaseModel):
     @field_validator("train_fields")
     @classmethod
     def validate_fields(cls, fields: dict[str, str]) -> dict[str, str]:
-        runpy.run_path(str(VERIFIER))["validate_train_fields"](fields)
         fields = {
             role: name
             for role, name in fields.items()
@@ -248,6 +247,11 @@ class TrainingDataSpec(BaseModel):
         }
         if not fields:
             raise ValueError("Specify the actual training reader fields")
+        if "messages_field" not in fields and (
+            "user_prompt_field" in fields or "image_field" in fields
+        ):
+            fields.setdefault("assistant_response_field", "gt")
+        runpy.run_path(str(VERIFIER))["validate_train_fields"](fields)
         return fields
 
     def mounted_splits(self, mount: str) -> dict[str, Path]:

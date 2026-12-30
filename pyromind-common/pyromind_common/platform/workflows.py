@@ -678,11 +678,7 @@ def _check_training_data(
         if reader_probe:
             continue
         require_inline_images = messages and collator_entry is None
-        field = (
-            config.get("messages_field", "messages")
-            if messages
-            else config.get("assistant_response_field", "gt")
-        )
+        field = reader_config.get("messages_field", "messages")
         for port in ("train_data_path", "val_data_path"):
             path = data.get("config", {}).get(port)
             upstream = source(identity, port)
@@ -707,6 +703,9 @@ def _check_training_data(
                 raise FileNotFoundError(
                     f"{method} input is not mounted or missing: {path}"
                 )
+            # verify_training_data checks every split, including flat reader fields.
+            if not messages:
+                continue
             content_type = None
             with local.open(encoding="utf-8") as stream:
                 for line_number, line in enumerate(stream, 1):
@@ -716,43 +715,41 @@ def _check_training_data(
                     if not isinstance(record, dict) or field not in record:
                         raise ValueError(
                             f"{method} {port} {path}, line {line_number}: missing "
-                            f"{'messages' if messages else 'answer'} field {field!r}. "
-                            "Prepare matching datasets or correct the reader."
+                            f"messages field {field!r}"
                         )
-                    if messages:
-                        if not isinstance(record[field], list):
-                            raise ValueError(
-                                f"{method} {field!r} must contain a message list"
-                            )
-                        for message in record[field]:
-                            content = (
-                                message.get("content")
-                                if isinstance(message, dict)
-                                else None
-                            )
-                            if content is None:
-                                continue
-                            if not isinstance(content, (str, list)) or (
-                                content_type is not None
-                                and type(content) is not content_type
-                            ):
-                                raise ValueError(
-                                    f"{method} {port} {path}, line {line_number}: "
-                                    "messages.content cannot mix strings and lists. "
-                                    "For multimodal data wrap text as "
-                                    '[{"type":"text","text":value}] for every role.'
-                                )
-                            content_type = type(content)
-                        if require_inline_images and _invalid_message_media(
-                            record[field], record.get("images")
+                    if not isinstance(record[field], list):
+                        raise ValueError(
+                            f"{method} {field!r} must contain a message list"
+                        )
+                    for message in record[field]:
+                        content = (
+                            message.get("content")
+                            if isinstance(message, dict)
+                            else None
+                        )
+                        if content is None:
+                            continue
+                        if not isinstance(content, (str, list)) or (
+                            content_type is not None
+                            and type(content) is not content_type
                         ):
                             raise ValueError(
                                 f"{method} {port} {path}, line {line_number}: "
-                                "the Message Train reader requires "
-                                "inline image blocks with populated image or "
-                                "image_url fields. "
-                                "Use the Vision reader for a top-level images column."
+                                "messages.content cannot mix strings and lists. "
+                                "For multimodal data wrap text as "
+                                '[{"type":"text","text":value}] for every role.'
                             )
+                        content_type = type(content)
+                    if require_inline_images and _invalid_message_media(
+                        record[field], record.get("images")
+                    ):
+                        raise ValueError(
+                            f"{method} {port} {path}, line {line_number}: "
+                            "the Message Train reader requires "
+                            "inline image blocks with populated image or "
+                            "image_url fields. "
+                            "Use the Vision reader for a top-level images column."
+                        )
 
         fields = (
             {"messages_field": reader_config.get("messages_field", "messages")}
