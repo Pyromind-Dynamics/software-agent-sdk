@@ -25,6 +25,17 @@ from .test_native_preparation import stream
 
 
 @pytest.fixture
+def register_model_gateway(tmp_path, monkeypatch):
+    def register(url: str) -> None:
+        gateways = tmp_path / "gateways.json"
+        gateways.write_text(json.dumps({url: "local-test-key"}))
+        monkeypatch.setenv("ECHOMIND_LLM_GATEWAYS_FILE", str(gateways))
+        monkeypatch.delenv("LLM_BASE_URL", raising=False)
+
+    return register
+
+
+@pytest.fixture
 def pi_stop_session(tmp_path):
     adapter = PiAdapter(tmp_path, terminal_backend="os-sandbox")
     session = _PiSession(

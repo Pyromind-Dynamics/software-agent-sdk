@@ -83,10 +83,9 @@ def stream(
 
 @pytest.mark.parametrize("handoff", [{}, {"objective": "Plan the audit"}])
 async def test_relay_survives_approved_project_start(
-    preparation_setup, tmp_path, monkeypatch, handoff
+    preparation_setup, tmp_path, register_model_gateway, handoff
 ):
     store, _, _ = preparation_setup
-    monkeypatch.setenv("LLM_API_KEY", "local-test-key")
     requests = []
     plan = {
         "entry_task_id": "inspect",
@@ -160,10 +159,12 @@ async def test_relay_survives_approved_project_start(
                 headers={"x-pyromind-debug-user-id": "42", "x-cluster": "test"},
             ) as client,
         ):
+            base_url = str(server.make_url("/v1"))
+            register_model_gateway(base_url)
             created = await client.post(
                 profile.route_prefix,
                 json={
-                    "llm": {"model": "mock", "base_url": str(server.make_url("/v1"))},
+                    "llm": {"model": "mock", "base_url": base_url},
                     "message": "Audit the input distribution.",
                 },
             )

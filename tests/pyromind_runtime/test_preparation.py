@@ -905,7 +905,7 @@ async def test_http_prepare_create_and_cross_profile_denial(
 
 
 async def test_prompt_refresh_uses_the_saved_model_after_release(
-    preparation_setup, tmp_path, monkeypatch
+    preparation_setup, tmp_path, monkeypatch, register_model_gateway
 ):
     store, _, _ = preparation_setup
     root = tmp_path / "conversations"
@@ -938,7 +938,8 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
     model = "openai/deepseek-v4-flash-0731"
     selected = profile.for_model(model)
     assert selected is not profile
-    monkeypatch.setenv("OPENAI_API_KEY", "local-test-key")
+    base_url = "http://localhost:8000/v1"
+    register_model_gateway(base_url)
     monkeypatch.setenv("LLM_MODEL", "gpt-4o")
     runtime = ConversationRuntime(
         root,
@@ -961,12 +962,7 @@ async def test_prompt_refresh_uses_the_saved_model_after_release(
             for version in (old, profile):
                 response = await client.post(
                     version.route_prefix,
-                    json={
-                        "llm": {
-                            "model": model,
-                            "base_url": "http://localhost:8000/v1",
-                        }
-                    },
+                    json={"llm": {"model": model, "base_url": base_url}},
                 )
                 assert response.status_code == 201, response.text
                 conversation_id = response.json()["conversation_id"]
