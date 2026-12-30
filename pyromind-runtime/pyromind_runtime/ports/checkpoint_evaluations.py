@@ -58,6 +58,7 @@ class CheckpointEvaluationStore(Protocol):
         kind: str,
         attempt: int,
         config: dict,
+        recovered_model: str | None = None,
     ) -> tuple[str, str]: ...
 
     def terminal_receipt(self, key: str) -> dict | None: ...

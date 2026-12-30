@@ -4506,8 +4506,9 @@ def _proxy_before_dispatch():
 
 
 @pytest.mark.parametrize("stage", ["create_job", "create_run"])
-def test_connect_reset_retries_only_after_exact_empty_lookup(
-    environment, stage, monkeypatch
+@pytest.mark.parametrize("status", [None, 400, 429])
+def test_submission_retries_only_after_exact_empty_lookup(
+    environment, stage, monkeypatch, status
 ):
     from pyromind_common.platform import evaluation_jobs
 
@@ -4516,17 +4517,29 @@ def test_connect_reset_retries_only_after_exact_empty_lookup(
     work = create(request)
     api = client.evaluations
     send = getattr(api, stage)
-    send.side_effect = [_proxy_before_dispatch(), send.return_value]
+    error = (
+        _proxy_before_dispatch()
+        if status is None
+        else PyroMindAPIError(
+            "sensitive",
+            status,
+            {"detail": {"error": {"message": "Instance quota exceeded: studio busy"}}},
+        )
+    )
+    send.side_effect = [error, send.return_value]
     lookup = api.list_jobs if stage == "create_job" else api.list_runs
     lookup.return_value = {"items": [], "total": 0}
     monkeypatch.setattr(evaluation_jobs.time, "time", lambda: 1000.0)
     result = work.submit(client, "pass")
-    assert result["submission_failure"]["delivery"] == "not_sent"
-    assert result["error"] == "ProxyError"
+    assert result["submission_failure"]["delivery"] == (
+        "not_sent" if status is None else "capacity_rejected"
+    )
+    assert result["error"] == ("ProxyError" if status is None else "PyroMindAPIError")
     assert "sensitive" not in work.receipt.read_text()
-    assert create(request).submit(client, None)["submission_retry_at"] == 1005
+    deadline = 1005 if status is None else 1030
+    assert create(request).submit(client, None)["submission_retry_at"] == deadline
     lookup.assert_not_called()
-    monkeypatch.setattr(evaluation_jobs.time, "time", lambda: 1010.0)
+    monkeypatch.setattr(evaluation_jobs.time, "time", lambda: deadline)
     result = create(request).submit(client, None)
     assert result["run_id"] == 8
     assert "submission_failure" not in result and "submission_retry_at" not in result
@@ -4540,6 +4553,49 @@ def test_connect_reset_retries_only_after_exact_empty_lookup(
         api.create_job.assert_called_once()
     assert work.submit(client, None) == result
     assert send.call_count == 2
+
+
+@pytest.mark.parametrize("stage", ["create_job", "create_run"])
+def test_eval_uses_shared_submission_and_ignores_throttling_with_accepted_id(
+    environment, stage, monkeypatch
+):
+    from pyromind_common.platform import evaluation_jobs, workflows
+
+    request, _, create, client = environment
+    api = client.evaluations
+    send = getattr(api, stage)
+    send.side_effect = PyroMindAPIError("busy", 429, {"data": {"task_id": 55}})
+    shared = Mock(wraps=workflows.submit_workflow_request)
+    monkeypatch.setattr(evaluation_jobs, "submit_workflow_request", shared)
+    result = create(request).submit(client, "pass")
+    assert "submission_retry_at" not in result
+    assert "delivery" not in result["submission_failure"]
+    assert shared.call_count == (1 if stage == "create_job" else 2)
+    assert all(c.kwargs["deferred_retries"] == 0 for c in shared.call_args_list)
+    send.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["create_job", "create_run"])
+def test_exhausted_quota_stops_after_bounded_retries(environment, stage, monkeypatch):
+    from pyromind_common.platform import evaluation_jobs, workflows
+
+    monkeypatch.setattr(workflows, "sleep", pytest.fail)
+    request, _, create, client = environment
+    api = client.evaluations
+    send = getattr(api, stage)
+    send.side_effect = PyroMindAPIError("busy", 429)
+    lookup = api.list_jobs if stage == "create_job" else api.list_runs
+    lookup.return_value = {"items": [], "total": 0}
+    now = 1000
+    monkeypatch.setattr(evaluation_jobs.time, "time", lambda: now)
+    result = create(request).submit(client, "pass")
+    for delay in [30, 60] + [120] * 10:
+        assert result["submission_retry_at"] == now + delay
+        now += delay
+        result = create(request).submit(client, None)
+    assert result["phase"] == "failed"
+    assert create(request).submit(client, None)["phase"] == "failed"
+    assert send.call_count == 13
 
 
 def test_connect_retry_adopts_existing_job_and_blocks_partial_lookup(environment):

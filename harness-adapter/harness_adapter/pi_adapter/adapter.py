@@ -2043,8 +2043,8 @@ class PiAdapter:
                 latest.values(),
                 key=lambda item: bool(item["receipt"].get("scoring_verified")),
             ):
-                # Reconcile existing work only. A new attempt requires an explicit
-                # decision after the agent has inspected the terminal failure.
+                # Reconcile registered work only. A confirmed quota rejection
+                # may already have a separately registered, delayed successor.
                 if row["status"] in {"completed", "failed"}:
                     continue
                 retry_at = max(
@@ -2556,6 +2556,7 @@ class PiAdapter:
         observed_steps = await asyncio.to_thread(
             ledger.remember_watch_steps, watch, steps
         )
+        registered: dict[int, dict] = {}
         if steps and (not terminal or status == "succeeded"):
             rows = await asyncio.to_thread(
                 ledger.attempts,
@@ -2683,6 +2684,24 @@ class PiAdapter:
                     error="Saved checkpoint failed validation before platform Eval",
                 )
         if status == "succeeded":
+            if any(preparation_failed(row) for row in registered.values()):
+                progress = await asyncio.to_thread(
+                    ledger.progress,
+                    watch["owner"],
+                    watch["conversation"],
+                    watch["project"],
+                    watch["route"],
+                )
+                if any(
+                    item["phase"] == "merge"
+                    and item["training_run"] == watch["training_run"]
+                    and item["stage"] == watch["config"]["node_id"]
+                    and item["step"] in observed_steps
+                    and item["attempt"] > 1
+                    and item["status"] == "running"
+                    for item in progress
+                ):
+                    return result
             await self._summarize_checkpoint_watch(
                 session, ledger, watch, storage, observed_steps
             )
@@ -4585,18 +4604,25 @@ class PiAdapter:
                         continue
                     if phase == "creating_run" and recorded.get("phase") != phase:
                         continue
-                    # An older cache must not reinstate an exhausted retry or
-                    # claim an ambiguous POST was never sent.
-                    if recorded.get("phase") == phase and (
-                        (proof.get("job_retried") and not recorded.get("job_retried"))
-                        or (
-                            recorded.get("submission_failure", {}).get("delivery")
-                            == "not_sent"
-                            and proof.get("submission_failure", {}).get("delivery")
-                            != "not_sent"
-                        )
-                    ):
-                        continue
+                    # A crash can leave a newer retry on disk. Trace IDs change
+                    # on every rejection. Compare delivery proof and counters,
+                    # never allowing stale caches to authorize another POST.
+                    if recorded.get("phase") == phase:
+                        if proof.get("job_retried") and not recorded.get("job_retried"):
+                            continue
+                        local_failure = recorded.get("submission_failure", {})
+                        delivery = local_failure.get("delivery")
+                        if delivery in {"not_sent", "capacity_rejected"}:
+                            prior = proof.get("submission_failure", {})
+                            if (
+                                delivery != prior.get("delivery")
+                                or local_failure.get("stage") != prior.get("stage")
+                                or recorded.get("capacity_retries", 0)
+                                < proof.get("capacity_retries", 0)
+                                or recorded.get("connect_failures", 0)
+                                < proof.get("connect_failures", 0)
+                            ):
+                                continue
                     if recorded.get("job_id"):
                         break
                     if phase == recorded.get("phase") == "creating_job":
@@ -4766,7 +4792,7 @@ class PiAdapter:
                 or (
                     recorded.get("phase") == "creating_job"
                     and recorded.get("submission_failure", {}).get("delivery")
-                    == "not_sent"
+                    in {"not_sent", "capacity_rejected"}
                 )
             ):
                 _, criteria = await self._checkpoint_watch_with_criteria(

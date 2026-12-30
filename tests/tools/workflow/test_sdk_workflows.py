@@ -1514,9 +1514,11 @@ def test_training_validation_failure_identifies_phase_before_create(
 
 
 @pytest.mark.parametrize(("limit", "used"), [(5, 5), (3, 4)])
-def test_studio_quota_rejection_reports_usage_without_retry(
-    studio_http, direct_sdk, limit, used, caplog, capsys
+def test_studio_quota_rejection_reports_usage_after_retries(
+    studio_http, direct_sdk, limit, used, caplog, capsys, monkeypatch
 ):
+    waits = []
+    monkeypatch.setattr(sdk_workflows, "sleep", waits.append)
     error = {
         "code": "FORBIDDEN",
         "message": (
@@ -1525,7 +1527,7 @@ def test_studio_quota_rejection_reports_usage_without_retry(
         ),
     }
     body = {"detail": {"error": error, "metadata": PRIVATE_SUBMISSION_DETAILS}}
-    studio_http.responses.append((400, body))
+    studio_http.responses.extend([(400, body)] * 5)
     with caplog.at_level("DEBUG", logger="pyromind_sdk"):
         with pytest.raises(PyroMindAPIError) as failure:
             submit_workflow(
@@ -1540,7 +1542,8 @@ def test_studio_quota_rejection_reports_usage_without_retry(
     assert failure.value.response is None
     captured = capsys.readouterr()
     assert "fakeKey" not in message + caplog.text + captured.out + captured.err
-    assert len(studio_http.requests) == 1
+    assert len(studio_http.requests) == 5
+    assert waits == [5, 10, 20, 40]
 
 
 @pytest.mark.parametrize("status", [403, 503])
@@ -1663,6 +1666,104 @@ def test_submit_rejects_default_sdk_retry_configuration(studio_http):
     assert not studio_http.requests
 
 
+def test_quota_retries_only_the_rejected_batch_member(
+    studio_http, direct_sdk, monkeypatch
+):
+    waits = []
+    monkeypatch.setattr(sdk_workflows, "sleep", waits.append)
+
+    def accepted(name, task):
+        return 200, {
+            "success": True,
+            "data": {"task_id": task, "name": name, "status": "Pending"},
+        }
+
+    studio_http.responses.extend(
+        [
+            accepted("a", "101"),
+            (429, {"message": "busy"}),
+            (
+                400,
+                {"error": {"message": "Instance quota exceeded: studio busy"}},
+            ),
+            accepted("b", "102"),
+        ]
+    )
+    result = submit_workflow_batch(
+        direct_sdk, [{"name": name} for name in "ab"], out_id="ctx"
+    )
+    assert [task.task_id for task in result] == ["101", "102"]
+    assert waits == [5, 10]
+    assert len(studio_http.requests) == 4
+    assert (
+        studio_http.requests[1][1]
+        == studio_http.requests[2][1]
+        == studio_http.requests[3][1]
+    )
+
+
+@pytest.mark.parametrize(
+    "retries,delay", [(0, 30), (1, 60), (2, 120), (11, 120), (12, None)]
+)
+def test_receipt_backed_studio_submission_never_sleeps(monkeypatch, retries, delay):
+    client = MagicMock()
+    monkeypatch.setattr(sdk_workflows, "sleep", pytest.fail)
+    monkeypatch.setattr(sdk_workflows.time, "time", lambda: 1000)
+    error = PyroMindAPIError("private", 429, {"message": "private"})
+    client.studio.create.side_effect = error
+    request = sdk_workflows.studio_task_request(name="test", workflow={}, out_id="ctx")
+    with pytest.raises(sdk_workflows.SubmissionCapacityError) as rejected:
+        sdk_workflows.create_studio_task(client, request, deferred_retries=retries)
+    assert rejected.value.response is None
+    assert "private" not in str(rejected.value)
+    if delay is None:
+        assert rejected.value.retry is None
+    else:
+        assert rejected.value.retry == {
+            "status_code": 429,
+            "reason": "rate_limit",
+            "retries": retries + 1,
+            "retry_at": 1000 + delay,
+        }
+    client.studio.create.assert_called_once_with(request)
+
+
+def test_studio_dsl_stops_on_uncertain_response(monkeypatch):
+    client = MagicMock()
+    waits = []
+    monkeypatch.setattr(sdk_workflows, "sleep", waits.append)
+    request = sdk_workflows.studio_task_request(name="a", workflow={}, out_id="ctx")
+    client.studio.submit_dsl.side_effect = [
+        PyroMindAPIError("busy", 429),
+        ReadTimeout(),
+    ]
+    with pytest.raises(ReadTimeout):
+        sdk_workflows.create_studio_task(client, request, dsl="source")
+    assert waits == [5]
+    first, second = client.studio.submit_dsl.call_args_list
+    assert first == second and first.kwargs["out_id"] == "ctx"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PyroMindAPIError("invalid", 400, {"error": {"message": "invalid graph"}}),
+        PyroMindAPIError("busy", 429, {"data": {"task_id": 1}}),
+        PyroMindAPIError("busy", 429, {"data": {"workflow_id": "accepted"}}),
+        PyroMindAPIError(
+            "busy", 429, {"detail": {"error": {"details": {"task_id": 1}}}}
+        ),
+    ],
+)
+def test_studio_other_rejections_never_retry(error, monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(sdk_workflows, "sleep", pytest.fail)
+    client.studio.create.side_effect = error
+    with pytest.raises(PyroMindAPIError):
+        sdk_workflows.create_studio_task(client, MagicMock())
+    client.studio.create.assert_called_once()
+
+
 def test_failed_batch_preserves_accepted_tasks_and_stops(studio_http, direct_sdk):
     studio_http.responses.extend(
         [
@@ -1717,7 +1818,11 @@ def test_debug_forces_test_mode_without_mutating_source():
     ]
 
 
-def test_debug_budget_counts_only_accepted_submissions(studio_http, direct_sdk):
+def test_debug_budget_counts_only_accepted_submissions(
+    studio_http, direct_sdk, monkeypatch
+):
+    waits = []
+    monkeypatch.setattr(sdk_workflows, "sleep", waits.append)
     seen = []
 
     def resource_validation(request: httpx.Request) -> httpx.Response:
@@ -1727,6 +1832,7 @@ def test_debug_budget_counts_only_accepted_submissions(studio_http, direct_sdk):
     studio_http.responses.extend(
         [
             (403, {"message": "rejected"}),
+            (429, {"message": "busy"}),
             (
                 200,
                 {
@@ -1766,7 +1872,9 @@ def test_debug_budget_counts_only_accepted_submissions(studio_http, direct_sdk):
                 budget=budget,
                 validator=validator,
             )
-    assert len(studio_http.requests) == 2
+    assert len(studio_http.requests) == 3
+    assert waits == [5]
+    assert len(seen) == 2
     assert all(
         item["workflow"]["execution_argos"] == [{"execution_mode": "test"}]
         for item in seen

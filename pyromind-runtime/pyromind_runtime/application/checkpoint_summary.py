@@ -39,6 +39,8 @@ def checkpoint_submission_blocker(receipt: dict) -> str | None:
         failure = receipt.get("submission_failure") or {}
         if "ambiguous" in str(receipt.get("reason", "")):
             return f"{target} 查询结果不唯一，已暂停提交以避免重复。"
+        if failure.get("delivery") == "capacity_rejected":
+            return f"{target} 提交受限，系统将等待名额并核对平台记录后自动重试。"
         if failure.get("delivery") == "not_sent":
             return f"{target} 建连失败，请求未发出。系统将核对平台记录后自动重试。"
         status = failure.get("http_status")
